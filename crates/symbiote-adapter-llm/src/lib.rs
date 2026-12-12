@@ -9,6 +9,7 @@
 mod config;
 mod gateway;
 mod transport;
+mod worker;
 
 pub use crate::config::{
     DEFAULT_TIMEOUT_SECS, EndpointUrl, HttpScheme, HttpSchemeError, ModelName, OpenResponsesConfig,
@@ -22,3 +23,4 @@ pub use crate::gateway::{
 pub use crate::transport::{
     CurlHttpTransport, FakeHttpTransport, HttpRequest, HttpResponse, HttpTransport, TransportError,
 };
+pub use crate::worker::OpenResponsesWorkerPort;

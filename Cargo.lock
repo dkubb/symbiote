@@ -320,6 +320,11 @@ dependencies = [
  "serde",
  "serde_json",
  "symbiote-adapter-cli",
+ "symbiote-atlas",
+ "symbiote-context",
+ "symbiote-kernel",
+ "symbiote-petri",
+ "symbiote-runtime",
  "verin",
 ]
 
