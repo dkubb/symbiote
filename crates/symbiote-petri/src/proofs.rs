@@ -602,6 +602,10 @@ verin::verus! {
             spec_fresh_ids(old(out)@, existing@, max_id),
             forall|k: int| 0 <= k < old(out)@.len() ==> (#[trigger] old(out)@[k]) < lo,
         ensures
+            forall|k: int| 0 <= k < old(out)@.len()
+                ==> (#[trigger] final(out)@[k]) == old(out)@[k],
+            forall|k: int| old(out)@.len() <= k < final(out)@.len()
+                ==> lo <= (#[trigger] final(out)@[k]),
             final(out)@.len() <= target_count,
             final(out)@.len() >= old(out)@.len(),
             final(out)@.len() == if old(out)@.len() + spec_fresh_count_in_range(existing@, lo as int, hi as int) <= target_count as nat {
@@ -643,6 +647,11 @@ verin::verus! {
         requires
             max_id >= 1,
         ensures
+            out@.len() == (if spec_fresh_count_in_range(existing@, 1, max_id as int) <= count as nat {
+                spec_fresh_count_in_range(existing@, 1, max_id as int)
+            } else {
+                count as nat
+            }),
             out@.len() <= count,
             existing@.len() + count <= max_id as int ==> out@.len() == count,
             spec_fresh_ids(out@, existing@, max_id),
@@ -706,6 +715,11 @@ verin::verus! {
     ) -> (out: Vec<PlaceId>)
         ensures
             out@.len() <= count,
+            out@.len() == (if spec_fresh_count_in_range(existing_raw@, 1, 4096) <= count as nat {
+                spec_fresh_count_in_range(existing_raw@, 1, 4096)
+            } else {
+                count as nat
+            }),
             existing_raw@.len() + count <= 4096 ==> out@.len() == count,
             forall|a: int, b: int|
                 0 <= a < b < out@.len() ==> (#[trigger] out@[a])@ < (#[trigger] out@[b])@,
@@ -728,6 +742,11 @@ verin::verus! {
     ) -> (out: Vec<TransitionId>)
         ensures
             out@.len() <= count,
+            out@.len() == (if spec_fresh_count_in_range(existing_raw@, 1, 4096) <= count as nat {
+                spec_fresh_count_in_range(existing_raw@, 1, 4096)
+            } else {
+                count as nat
+            }),
             existing_raw@.len() + count <= 4096 ==> out@.len() == count,
             forall|a: int, b: int|
                 0 <= a < b < out@.len() ==> (#[trigger] out@[a])@ < (#[trigger] out@[b])@,
