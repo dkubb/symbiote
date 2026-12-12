@@ -165,6 +165,10 @@ deterministically?"**
     1. `spec/GLOSSARY.md` has unique canonical terms with no duplicate entries.
     1. Trace IDs referenced in tests, `.feature` files, or formal models
        resolve cleanly with no dangling references.
+- **Verifier honesty**: every `cargo xtask verify` status message and check
+  name must state the exact scope it actually inspects. Never print
+  `AST hygiene` for a substring scan or `TCB manifest` for a file-existence
+  check.
 - **Keep checks fast and proportionate**: run structural artifact verifiers in
   the fast dev loop (`cargo xtask verify`) so drift fails immediately in
   milliseconds.
