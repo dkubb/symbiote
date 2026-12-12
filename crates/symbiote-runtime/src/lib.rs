@@ -25,7 +25,8 @@ pub use crate::artifact_store::{
     InMemoryArtifactStore,
 };
 pub use crate::coordinator::{
-    COORDINATOR_PRODUCER, Coordinator, RuntimeError, TickOutcome, WORKER_PRODUCER,
+    COORDINATOR_PRODUCER, Coordinator, MAX_LATE_NOTIFICATION_DETAIL_BYTES, RuntimeError,
+    TickOutcome, WORKER_PRODUCER,
 };
 pub use crate::domain::{
     ArtifactDigest, ArtifactDigestError, ArtifactStatus, TickKind, fnv1a_128_hex,

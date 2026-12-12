@@ -133,6 +133,9 @@ pub const COORDINATOR_PRODUCER: ProducerId = ProducerId::const_new::<1>();
 /// Canonical [`ProducerId`] used by [`Coordinator`] when admitting polled [`WorkerReport`]s.
 pub const WORKER_PRODUCER: ProducerId = ProducerId::const_new::<2>();
 
+/// Maximum permitted byte length of diagnostic detail persisted for a late worker notification.
+pub const MAX_LATE_NOTIFICATION_DETAIL_BYTES: usize = 4096;
+
 /// Typed runtime error returned by [`Coordinator`] operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeError {
@@ -570,7 +573,7 @@ where
         }
 
         if self.pending_report.is_none() {
-            self.pending_report = self.worker.poll_report();
+            self.pending_report = self.worker.poll_report().map(normalize_worker_report);
         }
         if let Some(report) = self.pending_report.as_ref() {
             self.ensure_event_log_capacity()?;
@@ -784,6 +787,16 @@ fn collect_fact_context_ids(fact: &Fact, out: &mut Vec<ContextId>) {
         | Fact::SpliceAdmitted { .. }
         | Fact::SpliceRejected { .. } => {}
     }
+}
+
+fn normalize_worker_report<Item>(mut report: WorkerReport<Item>) -> WorkerReport<Item> {
+    if let WorkerReport::LateNotification { detail, .. } = &mut report
+        && detail.len() > MAX_LATE_NOTIFICATION_DETAIL_BYTES
+    {
+        let cut = detail.floor_char_boundary(MAX_LATE_NOTIFICATION_DETAIL_BYTES);
+        detail.truncate(cut);
+    }
+    report
 }
 
 fn translate_worker_report<Item, S, P, C>(
@@ -3123,6 +3136,63 @@ mod tests {
                 )
                 .ok()?;
                 assert_eq!(recovered.context_sink().persisted.len(), 0);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn truncates_oversized_late_notification_detail_on_utf8_boundary_without_wedging() {
+            let checked = (|| -> Option<()> {
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+
+                let mut coord = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::new(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                coord.start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag).ok()?;
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                coord
+                    .worker_mut()
+                    .reports
+                    .push_back(WorkerReport::Failed { job: j1, reason: FailureKind::TimedOut });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                // 5 MiB multi-byte UTF-8 detail (exceeding MAX_EVENT_LOG_LINE_BYTES) is truncated
+                // cleanly on a UTF-8 char boundary and persists without wedging pending_report.
+                let mut huge_detail =
+                    "a".repeat(super::super::MAX_LATE_NOTIFICATION_DETAIL_BYTES - 1);
+                huge_detail.push('\u{1F680}');
+                huge_detail.push_str(&"b".repeat(5 * 1024 * 1024));
+                coord
+                    .worker_mut()
+                    .reports
+                    .push_back(WorkerReport::LateNotification { job: j1, detail: huge_detail });
+                let outcome = coord.tick().ok()?;
+                assert!(coord.pending_report.is_none());
+                match outcome {
+                    TickOutcome::Progressed(accepted) => match accepted.payload() {
+                        Fact::LateNotificationRecorded { detail, .. } => {
+                            assert_eq!(
+                                detail.len(),
+                                super::super::MAX_LATE_NOTIFICATION_DETAIL_BYTES - 1
+                            );
+                        }
+                        _ => return None,
+                    },
+                    _ => return None,
+                }
+                // Next tick proceeds cleanly instead of wedging.
+                assert_eq!(coord.tick(), Ok(TickOutcome::Idle));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
