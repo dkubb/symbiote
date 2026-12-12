@@ -8,7 +8,9 @@
 #![forbid(unsafe_code)]
 
 mod id;
+mod port;
 
 pub use crate::id::{
     GuardTag, PlaceId, PortKind, TransitionId, WorkflowEndpoints, WorkflowEndpointsError,
 };
+pub use crate::port::InputPort;
