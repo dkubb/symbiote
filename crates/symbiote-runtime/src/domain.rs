@@ -1,5 +1,11 @@
 //! Verus-verified `verin` domain types for `symbiote-runtime`.
 
+use core::fmt;
+
+use symbiote_kernel::SessionId;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::{SpecBitOr, SpecShl, SpecShr, View, old};
+
 /// Content-addressed 128-bit lowercase hexadecimal digest for an artifact payload.
 ///
 /// Valid values contain exactly 32 lowercase ASCII hexadecimal bytes (`0-9`, `a-f`).
@@ -64,19 +70,27 @@ pub enum WorkerJobOwnership {
     Owned,
 }
 
-/// Compute the 32-character lowercase hexadecimal FNV-1a 128-bit digest for `bytes`.
+/// Compute the 128-bit FNV-1a hash value for `bytes`.
+#[inline]
 #[must_use]
-pub fn fnv1a_128_hex(bytes: &[u8]) -> String {
+pub(crate) fn fnv1a_128(bytes: &[u8]) -> u128 {
     const OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
     const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
-    const HEX_DIGITS: [u8; 16] = *b"0123456789abcdef";
 
     let mut hash = OFFSET_BASIS;
     for &byte in bytes {
         hash ^= u128::from(byte);
         hash = hash.wrapping_mul(PRIME);
     }
+    hash
+}
 
+/// Compute the 32-character lowercase hexadecimal FNV-1a 128-bit digest for `bytes`.
+#[must_use]
+pub fn fnv1a_128_hex(bytes: &[u8]) -> String {
+    const HEX_DIGITS: [u8; 16] = *b"0123456789abcdef";
+
+    let hash = fnv1a_128(bytes);
     let mut hex = String::with_capacity(32);
     for byte in hash.to_be_bytes() {
         hex.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
@@ -98,6 +112,221 @@ impl ArtifactDigest {
 }
 
 verin::verus! {
+    /// 128-bit content-addressed digest anchoring a `Session`'s durable origin.
+    ///
+    /// Represented as big-endian `(high, low)` 64-bit halves so every representable
+    /// inhabitant is a valid 128-bit digest with zero heap allocation.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct SessionOriginDigest {
+        high: u64,
+        low: u64,
+    }
+
+    impl SessionOriginDigest {
+        /// Spec accessor for the upper 64 bits of this digest.
+        pub closed spec fn spec_high(self) -> u64 {
+            self.high
+        }
+
+        /// Spec accessor for the lower 64 bits of this digest.
+        pub closed spec fn spec_low(self) -> u64 {
+            self.low
+        }
+
+        /// Construct a [`SessionOriginDigest`] from explicit big-endian 64-bit halves.
+        #[inline]
+        #[must_use]
+        pub const fn from_parts(high: u64, low: u64) -> (out: Self)
+            ensures
+                out.spec_high() == high,
+                out.spec_low() == low,
+        {
+            Self { high, low }
+        }
+
+        /// Construct a [`SessionOriginDigest`] from a raw 128-bit hash value.
+        #[inline]
+        #[must_use]
+        #[cfg_attr(
+            not(verus_keep_ghost),
+            expect(
+                clippy::cast_possible_truncation,
+                reason = "explicitly splits a 128-bit digest into high and low 64-bit halves"
+            )
+        )]
+        pub const fn from_u128(value: u128) -> (out: Self)
+            ensures
+                out.spec_high() == (value >> 64u32) as u64,
+                out.spec_low() == value as u64,
+        {
+            Self { high: (value >> 64u32) as u64, low: value as u64 }
+        }
+
+        /// Return the upper 64 bits of this digest.
+        #[inline]
+        #[must_use]
+        pub const fn high(self) -> (out: u64)
+            ensures
+                out == self.spec_high(),
+        {
+            self.high
+        }
+
+        /// Return the lower 64 bits of this digest.
+        #[inline]
+        #[must_use]
+        pub const fn low(self) -> (out: u64)
+            ensures
+                out == self.spec_low(),
+        {
+            self.low
+        }
+
+        /// Reconstruct the 128-bit big-endian integer value of this digest.
+        #[inline]
+        #[must_use]
+        pub const fn as_u128(self) -> (out: u128)
+            ensures
+                out == (((self.spec_high() as u128) << 64u32) | (self.spec_low() as u128)),
+        {
+            ((self.high as u128) << 64u32) | (self.low as u128)
+        }
+    }
+
+    /// Durable identity binding a [`crate::WorkerPort`] to one `Session`.
+    ///
+    /// Pairs the `Session`'s [`SessionId`] with a deterministic [`SessionOriginDigest`]
+    /// derived from the persisted `Fact::SessionStarted` origin (`EventId`, `SessionId`,
+    /// initial `WorkflowNet`, initial `Context` contents, and entry outcome `GuardTag`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct SessionBinding {
+        session_id: SessionId,
+        origin_digest: SessionOriginDigest,
+    }
+
+    impl SessionBinding {
+        /// Spec accessor for the bound [`SessionId`].
+        pub closed spec fn spec_session_id(self) -> SessionId {
+            self.session_id
+        }
+
+        /// Spec accessor for the bound [`SessionOriginDigest`].
+        pub closed spec fn spec_origin_digest(self) -> SessionOriginDigest {
+            self.origin_digest
+        }
+
+        /// Construct a [`SessionBinding`] from a `SessionId` and its [`SessionOriginDigest`].
+        #[inline]
+        #[must_use]
+        pub const fn new(session_id: SessionId, origin_digest: SessionOriginDigest) -> (out: Self)
+            ensures
+                out.spec_session_id() == session_id,
+                out.spec_origin_digest() == origin_digest,
+        {
+            Self { session_id, origin_digest }
+        }
+
+        /// Return the bound [`SessionId`].
+        #[inline]
+        #[must_use]
+        pub const fn session_id(self) -> (out: SessionId)
+            ensures
+                out == self.spec_session_id(),
+        {
+            self.session_id
+        }
+
+        /// Return the bound [`SessionOriginDigest`].
+        #[inline]
+        #[must_use]
+        pub const fn origin_digest(self) -> (out: SessionOriginDigest)
+            ensures
+                out == self.spec_origin_digest(),
+        {
+            self.origin_digest
+        }
+    }
+
+    /// Write-once durable [`SessionBinding`] slot for retaining [`crate::WorkerPort`]s.
+    ///
+    /// Starts unbound, accepts one [`SessionBinding`] on first attachment, succeeds
+    /// idempotently for identical bindings, and fails closed with the existing
+    /// binding on any cross-`Session` mismatch.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct WorkerSessionSlot {
+        bound: Option<SessionBinding>,
+    }
+
+    impl WorkerSessionSlot {
+        /// Spec accessor for the bound [`SessionBinding`].
+        pub closed spec fn spec_bound(self) -> Option<SessionBinding> {
+            self.bound
+        }
+
+        /// Construct an unbound [`WorkerSessionSlot`].
+        #[inline]
+        #[must_use]
+        pub const fn new() -> (out: Self)
+            ensures
+                out.spec_bound() is None,
+        {
+            Self { bound: None }
+        }
+
+        /// Return the currently bound [`SessionBinding`], if any.
+        #[inline]
+        #[must_use]
+        pub const fn binding(&self) -> (out: Option<SessionBinding>)
+            ensures
+                out == self.spec_bound(),
+        {
+            self.bound
+        }
+
+        /// Bind once to `expected`, succeeding idempotently for identical bindings
+        /// and failing closed with `Err(existing)` without overwriting on mismatch.
+        ///
+        /// # Errors
+        ///
+        /// Returns `Err(existing)` when this slot is already bound to a different
+        /// [`SessionBinding`].
+        pub fn bind_or_verify(&mut self, expected: SessionBinding) -> (out: Result<(), SessionBinding>)
+            ensures
+                match old(self).spec_bound() {
+                    None => out is Ok && final(self).spec_bound() == Some(expected),
+                    Some(existing) => {
+                        if existing.spec_session_id()@ == expected.spec_session_id()@
+                            && existing.spec_origin_digest().spec_high()
+                                == expected.spec_origin_digest().spec_high()
+                            && existing.spec_origin_digest().spec_low()
+                                == expected.spec_origin_digest().spec_low()
+                        {
+                            out is Ok && final(self).spec_bound() == Some(existing)
+                        } else {
+                            out == Err(existing) && final(self).spec_bound() == Some(existing)
+                        }
+                    }
+                },
+        {
+            match self.bound {
+                None => {
+                    self.bound = Some(expected);
+                    Ok(())
+                }
+                Some(existing) => {
+                    if existing.session_id.as_u64() == expected.session_id.as_u64()
+                        && existing.origin_digest.high == expected.origin_digest.high
+                        && existing.origin_digest.low == expected.origin_digest.low
+                    {
+                        Ok(())
+                    } else {
+                        Err(existing)
+                    }
+                }
+            }
+        }
+    }
+
     impl ArtifactDigest {
         /// Return the leading ASCII hexadecimal byte of this validated [`ArtifactDigest`].
         ///
@@ -177,13 +406,85 @@ verin::verus! {
     }
 }
 
+impl SessionOriginDigest {
+    /// Compute the deterministic 128-bit FNV-1a [`SessionOriginDigest`] of `bytes`.
+    #[inline]
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        Self::from_u128(fnv1a_128(bytes))
+    }
+}
+
+impl fmt::Display for SessionOriginDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:016x}{:016x}", self.high, self.low)
+    }
+}
+
+impl fmt::Display for SessionBinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "session {} ({})", self.session_id, self.origin_digest)
+    }
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionOriginDigestWire {
+    high: u64,
+    low: u64,
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for SessionOriginDigest {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        SessionOriginDigestWire { high: self.high(), low: self.low() }.serialize(serializer)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for SessionOriginDigest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = SessionOriginDigestWire::deserialize(deserializer)?;
+        Ok(Self::from_parts(wire.high, wire.low))
+    }
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionBindingWire {
+    session_id: SessionId,
+    origin_digest: SessionOriginDigest,
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for SessionBinding {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        SessionBindingWire { session_id: self.session_id(), origin_digest: self.origin_digest() }
+            .serialize(serializer)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for SessionBinding {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = SessionBindingWire::deserialize(deserializer)?;
+        Ok(Self::new(wire.session_id, wire.origin_digest))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::str::FromStr;
 
+    use symbiote_kernel::SessionId;
     use verin::{ClosedSet, DomainType};
 
-    use super::{ArtifactDigest, ArtifactStatus, TickKind, WorkerJobOwnership, fnv1a_128_hex};
+    use super::{
+        ArtifactDigest, ArtifactStatus, SessionBinding, SessionOriginDigest, TickKind,
+        WorkerJobOwnership, WorkerSessionSlot, fnv1a_128_hex,
+    };
 
     mod fnv1a_128_hex {
         use super::*;
@@ -463,14 +764,123 @@ mod tests {
             assert!(serde_json::from_str::<WorkerJobOwnership>("\"other\"").is_err());
         }
     }
+
+    mod session_origin_digest {
+        use super::*;
+
+        #[test]
+        fn constructs_from_parts_u128_and_bytes_with_display_and_serde() {
+            let from_u128 =
+                SessionOriginDigest::from_u128(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
+            assert_eq!(from_u128.high(), 0x0123_4567_89ab_cdef);
+            assert_eq!(from_u128.low(), 0xfedc_ba98_7654_3210);
+            assert_eq!(from_u128.as_u128(), 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
+            assert_eq!(
+                from_u128,
+                SessionOriginDigest::from_parts(from_u128.high(), from_u128.low())
+            );
+            assert_eq!(from_u128.to_string(), "0123456789abcdeffedcba9876543210");
+
+            let empty = SessionOriginDigest::from_bytes(b"");
+            assert_eq!(empty.to_string(), "6c62272e07bb014262b821756295c58d");
+            let foobar = SessionOriginDigest::from_bytes(b"foobar");
+            assert_eq!(foobar.to_string(), "343e1662793c64bf6f0d3597ba446f18");
+            assert_ne!(empty, foobar);
+
+            #[cfg(feature = "serde")]
+            {
+                let encoded = serde_json::to_string(&from_u128);
+                assert!(encoded.is_ok());
+                if let Ok(json) = encoded {
+                    assert_eq!(
+                        serde_json::from_str::<SessionOriginDigest>(&json).ok(),
+                        Some(from_u128)
+                    );
+                }
+                assert!(
+                    serde_json::from_str::<SessionOriginDigest>(
+                        r#"{"high":1,"low":2,"extra":true}"#
+                    )
+                    .is_err()
+                );
+            }
+        }
+    }
+
+    mod session_binding {
+        use super::*;
+
+        #[test]
+        fn pairs_session_id_and_origin_digest_with_display_and_serde() {
+            let sid = SessionId::const_new::<42>();
+            let digest = SessionOriginDigest::from_bytes(b"origin-a");
+            let binding = SessionBinding::new(sid, digest);
+            assert_eq!(binding.session_id(), sid);
+            assert_eq!(binding.origin_digest(), digest);
+            assert_eq!(binding.to_string(), format!("session {sid} ({digest})"));
+
+            #[cfg(feature = "serde")]
+            {
+                let encoded = serde_json::to_string(&binding);
+                assert!(encoded.is_ok());
+                if let Ok(json) = encoded {
+                    assert_eq!(serde_json::from_str::<SessionBinding>(&json).ok(), Some(binding));
+                }
+                assert!(
+                    serde_json::from_str::<SessionBinding>(
+                        r#"{"session_id":42,"origin_digest":{"high":1,"low":2},"extra":1}"#
+                    )
+                    .is_err()
+                );
+            }
+        }
+    }
+
+    mod worker_session_slot {
+        use super::*;
+
+        #[test]
+        fn binds_once_succeeds_idempotently_and_rejects_mismatches_without_overwrite() {
+            let b_a = SessionBinding::new(
+                SessionId::const_new::<41>(),
+                SessionOriginDigest::from_bytes(b"goal-A"),
+            );
+            let b_b_same_id = SessionBinding::new(
+                SessionId::const_new::<41>(),
+                SessionOriginDigest::from_bytes(b"goal-B"),
+            );
+            let b_c_diff_id = SessionBinding::new(
+                SessionId::const_new::<42>(),
+                SessionOriginDigest::from_bytes(b"goal-A"),
+            );
+
+            let mut slot = WorkerSessionSlot::new();
+            assert_eq!(slot, WorkerSessionSlot::default());
+            assert_eq!(slot.binding(), None);
+
+            assert_eq!(slot.bind_or_verify(b_a), Ok(()));
+            assert_eq!(slot.binding(), Some(b_a));
+            assert_eq!(slot.bind_or_verify(b_a), Ok(()));
+            assert_eq!(slot.binding(), Some(b_a));
+
+            assert_eq!(slot.bind_or_verify(b_b_same_id), Err(b_a));
+            assert_eq!(slot.binding(), Some(b_a));
+            assert_eq!(slot.bind_or_verify(b_c_diff_id), Err(b_a));
+            assert_eq!(slot.binding(), Some(b_a));
+        }
+    }
 }
 
 #[cfg(test)]
 mod proptests {
     use proptest::prelude::*;
+    use symbiote_kernel::SessionId;
     use verin::ClosedSet;
 
-    use super::{ArtifactDigest, ArtifactStatus, TickKind, WorkerJobOwnership, fnv1a_128_hex};
+    use super::{
+        ArtifactDigest, ArtifactStatus, SessionBinding, SessionOriginDigest, TickKind,
+        WorkerJobOwnership, WorkerSessionSlot, fnv1a_128_hex,
+    };
 
     mod fnv1a_128_hex {
         use super::*;
@@ -649,6 +1059,78 @@ mod proptests {
                 fn matches_owned_variant(idx in 0usize..2) {
                     let ownership = WorkerJobOwnership::members()[idx];
                     prop_assert_eq!(ownership.is_owned(), ownership == WorkerJobOwnership::Owned);
+                }
+            }
+        }
+    }
+
+    mod session_origin_digest {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn round_trips_u128_parts_and_matches_fnv1a_hex(
+                value in any::<u128>(),
+                bytes in prop::collection::vec(any::<u8>(), 0..=128),
+            ) {
+                let d = SessionOriginDigest::from_u128(value);
+                prop_assert_eq!(d.as_u128(), value);
+                prop_assert_eq!(SessionOriginDigest::from_parts(d.high(), d.low()), d);
+                prop_assert_eq!(d.to_string().len(), 32);
+
+                let from_bytes = SessionOriginDigest::from_bytes(&bytes);
+                prop_assert_eq!(from_bytes.to_string(), fnv1a_128_hex(&bytes));
+            }
+        }
+    }
+
+    mod session_binding {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn preserves_session_id_and_origin_digest(
+                raw_sid in 1u64..=10_000,
+                high in any::<u64>(),
+                low in any::<u64>(),
+            ) {
+                if let Ok(sid) = SessionId::try_new(raw_sid) {
+                    let digest = SessionOriginDigest::from_parts(high, low);
+                    let binding = SessionBinding::new(sid, digest);
+                    prop_assert_eq!(binding.session_id(), sid);
+                    prop_assert_eq!(binding.origin_digest(), digest);
+                }
+            }
+        }
+    }
+
+    mod worker_session_slot {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn enforces_write_once_idempotence_and_mismatch_immutability(
+                raw_sid_a in 1u64..=10_000,
+                raw_sid_b in 1u64..=10_000,
+                digest_a in any::<u128>(),
+                digest_b in any::<u128>(),
+            ) {
+                if let (Ok(sid_a), Ok(sid_b)) =
+                    (SessionId::try_new(raw_sid_a), SessionId::try_new(raw_sid_b))
+                {
+                    let b_a = SessionBinding::new(sid_a, SessionOriginDigest::from_u128(digest_a));
+                    let b_b = SessionBinding::new(sid_b, SessionOriginDigest::from_u128(digest_b));
+                    let mut slot = WorkerSessionSlot::new();
+                    prop_assert_eq!(slot.binding(), None);
+                    prop_assert_eq!(slot.bind_or_verify(b_a), Ok(()));
+                    prop_assert_eq!(slot.binding(), Some(b_a));
+                    prop_assert_eq!(slot.bind_or_verify(b_a), Ok(()));
+                    if b_a == b_b {
+                        prop_assert_eq!(slot.bind_or_verify(b_b), Ok(()));
+                    } else {
+                        prop_assert_eq!(slot.bind_or_verify(b_b), Err(b_a));
+                    }
+                    prop_assert_eq!(slot.binding(), Some(b_a));
                 }
             }
         }

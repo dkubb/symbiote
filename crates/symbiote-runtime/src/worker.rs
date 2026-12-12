@@ -7,7 +7,7 @@ use symbiote_context::EffectiveInput;
 use symbiote_kernel::{CapabilityId, FailureKind, JobId, RetrySafetyEvidence, ScopeInstanceId};
 use symbiote_petri::{GuardTag, TransitionId, WorkflowNet};
 
-use crate::domain::WorkerJobOwnership;
+use crate::domain::{SessionBinding, WorkerJobOwnership};
 
 /// Worker-proposed dynamic `Splice` expansion resolved either inline or via [`PatternCatalog`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,6 +200,31 @@ pub trait WorkerPort<Item> {
     fn job_ownership(&self, _job: JobId) -> WorkerJobOwnership {
         WorkerJobOwnership::Unknown
     }
+
+    /// Return the durable [`SessionBinding`] currently bound to this worker port, if any.
+    ///
+    /// Retaining or stateful workers must track their binding with
+    /// [`crate::WorkerSessionSlot`] so `Coordinator` rejects cross-`Session` reuse
+    /// before polling, cancelling, or acknowledging retained work.
+    #[must_use]
+    fn session_binding(&self) -> Option<SessionBinding> {
+        None
+    }
+
+    /// Bind this worker port to `binding` on first attachment, or verify that it
+    /// already matches `binding`.
+    ///
+    /// Retaining or stateful workers must delegate to
+    /// [`crate::WorkerSessionSlot::bind_or_verify`] so the first `Session` binds
+    /// once and any mismatched `Session` fails closed with `Err(existing)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(existing)` when this worker port is already bound to a
+    /// different [`SessionBinding`].
+    fn bind_session(&mut self, _binding: SessionBinding) -> Result<(), SessionBinding> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -214,7 +239,7 @@ mod tests {
     use symbiote_petri::{GuardTag, TransitionId};
 
     use super::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};
-    use crate::domain::WorkerJobOwnership;
+    use crate::domain::{SessionBinding, WorkerJobOwnership};
 
     mod expansion_proposal {
         use super::*;
@@ -403,6 +428,13 @@ mod tests {
             worker.reports.push_back(WorkerReport::Started { job });
 
             assert_eq!(worker.job_ownership(job), WorkerJobOwnership::Unknown);
+            assert_eq!(worker.session_binding(), None);
+            let binding = SessionBinding::new(
+                symbiote_kernel::SessionId::const_new::<1>(),
+                crate::domain::SessionOriginDigest::from_bytes(b"default-worker"),
+            );
+            assert_eq!(worker.bind_session(binding), Ok(()));
+            assert_eq!(worker.session_binding(), None);
             assert_eq!(worker.poll_durable_report(), Some(WorkerReport::Started { job }));
             worker.acknowledge_report(job);
             assert_eq!(worker.poll_durable_report(), None);
@@ -421,7 +453,7 @@ mod proptests {
     use symbiote_petri::GuardTag;
 
     use super::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};
-    use crate::domain::WorkerJobOwnership;
+    use crate::domain::{SessionBinding, WorkerJobOwnership};
 
     mod expansion_proposal {
         use super::*;
@@ -534,6 +566,13 @@ mod proptests {
                 raw_jobs in prop::collection::vec(1u64..=10_000, 0..=8)
             ) {
                 let mut worker = PropMinimalWorker::default();
+                let binding = SessionBinding::new(
+                    symbiote_kernel::SessionId::const_new::<1>(),
+                    crate::domain::SessionOriginDigest::from_bytes(b"prop-worker"),
+                );
+                prop_assert_eq!(worker.session_binding(), None);
+                prop_assert_eq!(worker.bind_session(binding), Ok(()));
+                prop_assert_eq!(worker.session_binding(), None);
                 let mut expected = Vec::new();
                 for raw in raw_jobs {
                     if let Ok(job) = JobId::try_new(raw) {
