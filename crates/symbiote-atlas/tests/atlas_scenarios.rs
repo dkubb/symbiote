@@ -4,7 +4,10 @@
 
 use std::error::Error;
 
-use symbiote_atlas::{PatternId, PatternVersion};
+use symbiote_atlas::{Pattern, PatternId, PatternVersion, pattern_json_schema};
+use symbiote_petri::{
+    GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
+};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -43,4 +46,95 @@ fn atlas_03_pattern_version_bounds_and_next_version() -> TestResult {
     assert_eq!(v1.next_version(), Some(v2));
     assert_eq!(max.next_version(), None);
     Ok(())
+}
+
+/// Scenario `@ATLAS-04`: `Pattern` round-trips through JSON and preserves identity, version, and `WorkflowNet`.
+#[test]
+fn atlas_04_pattern_json_round_trip() -> TestResult {
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let tr = Transition::try_atomic(
+        TransitionId::const_new::<1>(),
+        vec![InputPort::dependency(p1, None)],
+        vec![p2],
+        "analyze".to_owned(),
+    )?;
+    let net = PetriNet::try_new(vec![p1, p2], vec![tr])?;
+    let wf = WorkflowNet::try_new(net, p1, p2, Vec::new())?;
+    let pattern = Pattern::new(
+        PatternId::try_new("core/analyze".to_owned())?,
+        PatternVersion::const_new::<1>(),
+        wf,
+    );
+
+    let json = pattern.to_json()?;
+    let decoded = Pattern::<String>::from_json(&json)?;
+    assert_eq!(decoded, pattern);
+    Ok(())
+}
+
+/// Scenario `@ATLAS-05`: `Pattern` JSON deserialization rejects unknown fields and invalid `WorkflowNet` payloads.
+#[test]
+fn atlas_05_pattern_json_rejects_unknown_fields_and_invalid_workflows() {
+    let unknown_field = r#"{
+        "id": "core/analyze",
+        "version": 1,
+        "unexpected": 42,
+        "workflow": {
+            "net": {
+                "places": [1, 2],
+                "transitions": [{
+                    "id": 1,
+                    "inputs": [{"place": 1, "kind": "dependency", "guard": null}],
+                    "outputs": [2],
+                    "body": {"Atomic": "analyze"}
+                }]
+            },
+            "entry": 1,
+            "exit": 2,
+            "terminals": []
+        }
+    }"#;
+    assert!(Pattern::<String>::from_json(unknown_field).is_err());
+
+    let unguarded_conflict = r#"{
+        "id": "core/conflict",
+        "version": 1,
+        "workflow": {
+            "net": {
+                "places": [1, 2],
+                "transitions": [
+                    {
+                        "id": 1,
+                        "inputs": [{"place": 1, "kind": "dependency", "guard": null}],
+                        "outputs": [2],
+                        "body": {"Atomic": "a"}
+                    },
+                    {
+                        "id": 2,
+                        "inputs": [{"place": 1, "kind": "dependency", "guard": null}],
+                        "outputs": [2],
+                        "body": {"Atomic": "b"}
+                    }
+                ]
+            },
+            "entry": 1,
+            "exit": 2,
+            "terminals": []
+        }
+    }"#;
+    assert!(Pattern::<String>::from_json(unguarded_conflict).is_err());
+}
+
+/// Scenario `@ATLAS-06`: `pattern_json_schema` exports a closed JSON Schema for `Pattern`.
+#[test]
+fn atlas_06_pattern_json_schema_exports_closed_object() {
+    let schema = pattern_json_schema::<String, GuardTag>();
+    let value = schema.as_value();
+    assert_eq!(value.get("title").and_then(serde_json::Value::as_str), Some("Pattern"));
+    assert_eq!(value.get("additionalProperties").and_then(serde_json::Value::as_bool), Some(false));
+    let props = value.get("properties").and_then(serde_json::Value::as_object);
+    assert!(props.is_some_and(|map| {
+        map.contains_key("id") && map.contains_key("version") && map.contains_key("workflow")
+    }));
 }

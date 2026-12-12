@@ -10,5 +10,9 @@
 extern crate alloc;
 
 mod id;
+mod pattern;
 
 pub use crate::id::{PatternId, PatternVersion};
+pub use crate::pattern::Pattern;
+#[cfg(feature = "schemars")]
+pub use crate::pattern::pattern_json_schema;

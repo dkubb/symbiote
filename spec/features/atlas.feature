@@ -21,3 +21,23 @@ Feature: Externalized WorkflowNet Pattern Catalog and Combinators
       Then PatternVersion rejects 0
       And PatternVersion 1 increments to 2
       And PatternVersion 65535 returns None from next_version
+
+  Rule: Pattern validates externalized WorkflowNet values across JSON and JSON Schema
+
+    @ATLAS-04
+    Scenario: Pattern round-trips through JSON and preserves identity, version, and WorkflowNet
+      Given a valid Pattern containing a PatternId, PatternVersion, and WorkflowNet
+      When Pattern serializes to JSON and deserializes back
+      Then deserialization succeeds with an equal Pattern
+
+    @ATLAS-05
+    Scenario: Pattern JSON deserialization rejects unknown fields and invalid WorkflowNet payloads
+      Given JSON payloads with an unknown top-level field, an invalid PatternId, an invalid PatternVersion, or an unguarded PetriNet conflict
+      When Pattern::from_json runs on each payload
+      Then deserialization fails for every invalid payload
+
+    @ATLAS-06
+    Scenario: pattern_json_schema exports a closed JSON Schema for Pattern
+      When pattern_json_schema runs for String actions and GuardTag guards
+      Then the schema title is Pattern with additionalProperties set to false
+      And the schema defines id, version, and workflow properties

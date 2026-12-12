@@ -13,21 +13,22 @@ verify = true
 
 [features]
 default  = ["serde", "schemars"]
-verus    = ["verin/verus", "dep:vstd"]
-serde    = ["verin/serde", "dep:serde"]
-schemars = ["verin/schemars", "dep:schemars"]
-proptest = ["verin/proptest", "dep:proptest"]
+verus    = ["verin/verus", "symbiote-petri/verus", "dep:vstd"]
+serde    = ["verin/serde", "symbiote-petri/serde", "dep:serde", "dep:serde_json"]
+schemars = ["verin/schemars", "symbiote-petri/schemars", "dep:schemars"]
+proptest = ["verin/proptest", "symbiote-petri/proptest", "dep:proptest"]
 
 [dependencies]
-proptest = { version = "1.6", default-features = false, features = ["std"], optional = true }
-schemars = { version = "1.2", default-features = false, features = ["derive"], optional = true }
-serde    = { version = "1.0", default-features = false, features = ["alloc", "derive"], optional = true }
-verin    = { path = "../../../symbiote-2026-dec/.tools/verin-pin", default-features = false }
-vstd     = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["alloc"], optional = true }
+proptest       = { version = "1.6", default-features = false, features = ["std"], optional = true }
+schemars       = { version = "1.2", default-features = false, features = ["derive"], optional = true }
+serde          = { version = "1.0", default-features = false, features = ["alloc", "derive"], optional = true }
+serde_json     = { version = "1.0", default-features = false, features = ["alloc"], optional = true }
+symbiote-petri = { path = "../symbiote-petri", default-features = false }
+verin          = { path = "../../../symbiote-2026-dec/.tools/verin-pin", default-features = false }
+vstd           = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["alloc"], optional = true }
 
 [dev-dependencies]
-proptest   = { version = "1.6", default-features = false, features = ["std"] }
-serde_json = "1.0"
+proptest = { version = "1.6", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true
