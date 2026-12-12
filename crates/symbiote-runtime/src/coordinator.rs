@@ -454,6 +454,7 @@ where
         Item: PartialEq,
         C: ContextStoreSink<Item>,
     {
+        self.ensure_no_pending_dispatch_failure()?;
         self.ensure_event_log_capacity()?;
         self.intern_and_persist_context(initial_context).and_then(|initial_context_id| {
             self.apply_coordinator_command(Command::StartSession {
@@ -3135,6 +3136,13 @@ mod tests {
                     expansion: None,
                 });
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                coord.context_sink.fail_next = true;
+                assert_eq!(
+                    coord.tick(),
+                    Err(RuntimeError::Store(StoreError::Backend("sink disk full".to_owned())))
+                );
+                assert!(coord.pending_report.is_some());
+                assert_eq!(coord.contexts().len(), 1);
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
 
                 let recorded = order.borrow().clone();
@@ -3348,6 +3356,17 @@ mod tests {
                 assert_eq!(coord.view().event_log().len(), 3);
 
                 // Direct commands fail closed without consuming the last slot or sending cancel.
+                let wf_again = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                assert_eq!(
+                    coord.start_session(
+                        SessionId::const_new::<2>(),
+                        wf_again,
+                        Context::try_new(vec!["blocked".to_owned()]).ok()?,
+                        tag,
+                    ),
+                    Err(RuntimeError::PendingDispatchFailure(j1))
+                );
+                assert_eq!(coord.contexts().len(), 1);
                 assert_eq!(coord.request_cancel(j1), Err(RuntimeError::PendingDispatchFailure(j1)));
                 assert_eq!(coord.worker().cancelled.len(), 0);
                 assert_eq!(coord.mark_in_doubt(j1), Err(RuntimeError::PendingDispatchFailure(j1)));
