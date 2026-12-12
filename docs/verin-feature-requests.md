@@ -106,3 +106,30 @@ workspace coverage clean under Cargo feature unification.
 - **Targeted diagnostic for `each_char(printable_line)`:** Emit a hint pointing
     callers to top-level `printable_line` when `printable_line` is mistakenly
     nested inside `each_char(...)`.
+
+## 7. Niche-Optimized `NonZero*` Backing for Positive Integer Domains
+
+**Observed friction:** `#[verin::domain(lo..=hi)]` currently stores the raw
+integer primitive (`u16`, `u64`, `usize`) even when `lo >= 1` excludes zero by
+construction. As a result, `Option<T>` loses Rust's null-pointer-style niche
+optimization (`Option<SessionId>` occupies 16 bytes instead of 8 bytes).
+
+To guarantee that zero is unrepresentable in layout representation and keep
+`Option<RetryWitnessId>` at 8 bytes, `crates/symbiote-kernel/src/domain.rs` had
+to hand-write `pub struct RetryWitnessId(NonZeroU64)` with manual `const_new`,
+`try_new`, `FromStr`, `Display`, `serde`, `proptest::Arbitrary`, and Verus
+proof plumbing instead of using `#[verin::domain(1..=9223372036854775807)]`.
+
+Across the `symbiote` workspace, 16 `#[verin::domain(1..=...)]` integer domains
+(`SessionId`, `RevisionId`, `JobId`, `ScopeInstanceId`, `CapabilityId`,
+`ContextId`, `ProducerId`, `LocalSeq`, `PlaceId`, `TransitionId`, `GuardTag`,
+`PatternVersion`, `Capacity`, `RequestTimeoutSecs`, `MaxTicks`, and
+`SeedCount`) exclude zero and would immediately benefit from niche layout
+compaction (dropping `Option<T>` from 16 to 8 bytes on every `u64` identifier).
+
+**Requested enhancement:** Either automatically back `#[verin::domain(lo..=hi)]`
+integer newtypes with `core::num::NonZero*` whenever `0` falls outside the
+declared range, or accept explicit `NonZeroU*` / `NonZeroI*` inner types in
+`#[verin::domain]` while preserving `const_new`, `try_new`, `serde`, `schemars`,
+0%-rejection `proptest::Arbitrary`, and Verus `View` / `type_invariant`
+generation.
