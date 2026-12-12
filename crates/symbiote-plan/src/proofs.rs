@@ -121,16 +121,22 @@ verin::verus! {
                     && leaves >= 1
                     && leaves < tasks
                     && max_in_degree >= 1
-                    && max_in_degree < tasks
+                    && max_in_degree <= tasks - leaves
                     && max_in_degree <= edges
                     && max_out_degree >= 1
-                    && max_out_degree < tasks
+                    && max_out_degree <= tasks - roots
                     && max_out_degree <= edges
                     && edges >= tasks - roots
                     && (edges - 1) / (max_in_degree as int) < tasks - roots
                     && edges >= tasks - leaves
                     && (edges - 1) / (max_out_degree as int) < tasks - leaves
                     && (edges as int) <= (tasks as int) * ((tasks - 1) as int) / 2
+                        - if (roots as int) + (leaves as int) <= (tasks as int) {
+                            (roots as int) * ((roots - 1) as int) / 2
+                                + (leaves as int) * ((leaves - 1) as int) / 2
+                        } else {
+                            0
+                        }
             }
         }
 
@@ -177,24 +183,43 @@ verin::verus! {
                 && leaves >= 1
                 && leaves < tasks
                 && max_in_degree >= 1
-                && max_in_degree < tasks
+                && max_in_degree <= tasks - leaves
                 && max_in_degree <= edges
                 && max_out_degree >= 1
-                && max_out_degree < tasks
+                && max_out_degree <= tasks - roots
                 && max_out_degree <= edges
                 && edges >= tasks - roots
                 && (edges - 1) / max_in_degree < tasks - roots
                 && edges >= tasks - leaves
                 && (edges - 1) / max_out_degree < tasks - leaves
             {
+                let t = tasks as u128;
+                let r = roots as u128;
+                let l = leaves as u128;
                 proof {
-                    assert((tasks as int) * ((tasks - 1) as int) <= u128::MAX as int)
+                    assert((t as int) * ((t - 1) as int) <= u128::MAX as int)
                         by (nonlinear_arith)
                         requires
-                            2 <= tasks as int,
-                            tasks as int <= u64::MAX as int;
+                            2 <= t as int,
+                            t as int <= u64::MAX as int;
+                    if r + l <= t {
+                        assert(
+                            (r as int) * ((r - 1) as int) / 2
+                                + (l as int) * ((l - 1) as int) / 2
+                                <= (t as int) * ((t - 1) as int) / 2
+                        ) by (nonlinear_arith)
+                            requires
+                                1 <= r as int,
+                                1 <= l as int,
+                                (r as int) + (l as int) <= t as int;
+                    }
                 }
-                (edges as u128) <= (tasks as u128) * ((tasks - 1) as u128) / 2
+                let excluded = if r + l <= t {
+                    r * (r - 1) / 2 + l * (l - 1) / 2
+                } else {
+                    0
+                };
+                (edges as u128) <= t * (t - 1) / 2 - excluded
             } else {
                 false
             }
@@ -470,6 +495,12 @@ mod tests {
                 (20, 191, 1, 1, 19, 19),
                 (20, 255, 1, 1, 19, 19),
                 (64, 2017, 1, 1, 63, 63),
+                // Exceeding root/leaf-refined simple-DAG bounds.
+                (4, 3, 1, 3, 3, 3),
+                (4, 3, 3, 1, 3, 3),
+                (4, 2, 3, 3, 2, 2),
+                (4, 2, 3, 3, 1, 1),
+                (5, 9, 2, 2, 3, 3),
             ];
             for (tasks, edges, roots, leaves, max_in, max_out) in inconsistent {
                 assert!(
@@ -493,6 +524,9 @@ mod tests {
                     max_edges + 1
                 );
             }
+            // Valid tight root/leaf-refined shapes: `roots + leaves <= tasks` and `roots + leaves > tasks`.
+            assert!(PlanTopology::try_new(5, 8, 2, 2, 3, 3).is_ok());
+            assert!(PlanTopology::try_new(4, 1, 3, 3, 1, 1).is_ok());
         }
     }
 
