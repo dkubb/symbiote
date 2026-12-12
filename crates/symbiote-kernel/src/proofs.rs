@@ -3,7 +3,9 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{SpecNeg, View, int};
 
-use crate::domain::{FailureKind, JobPhase, RevisionId, ScopeOutputState};
+use crate::domain::{
+    ExpansionState, FailureKind, JobPhase, RevisionId, ScopeOutputState, SpliceAdmissibility,
+};
 
 #[cfg(not(all(feature = "verus", verus_keep_ghost)))]
 /// Closed transition input for a materialized `Job` lifecycle check.
@@ -59,8 +61,20 @@ pub enum ScopeAction {
     EnterComposite,
     /// Admit a pending dynamic `Splice` expansion into the scope's `WorkflowNet`.
     AdmitSplice,
+    /// Reject an inadmissible pending dynamic `Splice` expansion in the scope.
+    RejectSplice,
     /// Return a child `ScopeInstance`'s `exit` `Token` to its parent scope.
     ExitComposite,
+}
+
+#[cfg(not(all(feature = "verus", verus_keep_ghost)))]
+/// Closed terminal resolution action targeting a pending dynamic `Splice` expansion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExpansionAction {
+    /// Admit an admissible pending `Splice` under a strictly greater `RevisionId`.
+    Admit,
+    /// Reject an inadmissible pending `Splice` without mutating the `WorkflowNet`.
+    Reject,
 }
 
 #[cfg(all(feature = "verus", verus_keep_ghost))]
@@ -87,8 +101,19 @@ mod verus_types {
             EnterComposite,
             /// Admit a pending dynamic `Splice` expansion into the scope's `WorkflowNet`.
             AdmitSplice,
+            /// Reject an inadmissible pending dynamic `Splice` expansion in the scope.
+            RejectSplice,
             /// Return a child `ScopeInstance`'s `exit` `Token` to its parent scope.
             ExitComposite,
+        }
+
+        /// Closed terminal resolution action targeting a pending dynamic `Splice` expansion.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum ExpansionAction {
+            /// Admit an admissible pending `Splice` under a strictly greater `RevisionId`.
+            Admit,
+            /// Reject an inadmissible pending `Splice` without mutating the `WorkflowNet`.
+            Reject,
         }
 
         /// Closed transition input for a materialized `Job` lifecycle check.
@@ -126,7 +151,9 @@ mod verus_types {
 }
 
 #[cfg(all(feature = "verus", verus_keep_ghost))]
-pub use self::verus_types::{LifecycleAction, ScopeAction, ScopeRole, TransitionOutcome};
+pub use self::verus_types::{
+    ExpansionAction, LifecycleAction, ScopeAction, ScopeRole, TransitionOutcome,
+};
 
 verin::verus! {
 
@@ -412,9 +439,9 @@ verin::verus! {
     ///
     /// Only `ExitComposite` requires `ScopeRole::Child` and `ScopeOutputState::Pending`,
     /// enforcing at-most-once output return for child scopes. All remaining operations
-    /// (`CreateJob`, `EnterComposite`, `AdmitSplice`) remain valid after output return
-    /// so nested `Terminal` side-branches and concurrent sibling branches execute
-    /// identically to the root `WorkflowNet`.
+    /// (`CreateJob`, `EnterComposite`, `AdmitSplice`, `RejectSplice`) remain valid after
+    /// output return so nested `Terminal` side-branches and concurrent sibling branches
+    /// execute identically to the root `WorkflowNet`.
     pub open spec fn spec_valid_scope_action(
         output_state: ScopeOutputState,
         role: ScopeRole,
@@ -423,7 +450,8 @@ verin::verus! {
         match action {
             ScopeAction::CreateJob
             | ScopeAction::EnterComposite
-            | ScopeAction::AdmitSplice => Some(output_state),
+            | ScopeAction::AdmitSplice
+            | ScopeAction::RejectSplice => Some(output_state),
             ScopeAction::ExitComposite => match (role, output_state) {
                 (ScopeRole::Child, ScopeOutputState::Pending) => Some(ScopeOutputState::Returned),
                 _ => None,
@@ -449,7 +477,8 @@ verin::verus! {
         match action {
             ScopeAction::CreateJob
             | ScopeAction::EnterComposite
-            | ScopeAction::AdmitSplice => Some(output_state),
+            | ScopeAction::AdmitSplice
+            | ScopeAction::RejectSplice => Some(output_state),
             ScopeAction::ExitComposite => match (role, output_state) {
                 (ScopeRole::Child, ScopeOutputState::Pending) => Some(ScopeOutputState::Returned),
                 _ => None,
@@ -505,15 +534,127 @@ verin::verus! {
             first@ != third@,
     {
     }
+
+    /// Canonical specification of valid pending `Splice` expansion resolution transitions.
+    ///
+    /// Every `ExpansionState::Pending` proposal resolves into exactly one terminal state:
+    /// `ExpansionState::Admitted` when `SpliceAdmissibility::Admissible`, or
+    /// `ExpansionState::Rejected` when `SpliceAdmissibility::Inadmissible`. Once resolved,
+    /// no further resolution action succeeds.
+    pub open spec fn spec_valid_expansion_resolution(
+        state: ExpansionState,
+        admissibility: SpliceAdmissibility,
+        action: ExpansionAction,
+    ) -> Option<ExpansionState> {
+        match (state, admissibility, action) {
+            (
+                ExpansionState::Pending,
+                SpliceAdmissibility::Admissible,
+                ExpansionAction::Admit,
+            ) => Some(ExpansionState::Admitted),
+            (
+                ExpansionState::Pending,
+                SpliceAdmissibility::Inadmissible,
+                ExpansionAction::Reject,
+            ) => Some(ExpansionState::Rejected),
+            _ => None,
+        }
+    }
+
+    /// Check one pending `Splice` expansion resolution action and return its terminal [`ExpansionState`].
+    #[inline]
+    #[must_use]
+    pub const fn check_expansion_resolution(
+        state: ExpansionState,
+        admissibility: SpliceAdmissibility,
+        action: ExpansionAction,
+    ) -> (out: Option<ExpansionState>)
+        ensures
+            out == spec_valid_expansion_resolution(state, admissibility, action),
+            state.spec_is_resolved() ==> out is None,
+            (action == ExpansionAction::Admit && !admissibility.spec_is_admissible())
+                ==> out is None,
+            (action == ExpansionAction::Reject && admissibility.spec_is_admissible())
+                ==> out is None,
+            out matches Some(next) ==> (state == ExpansionState::Pending && next.spec_is_resolved()),
+    {
+        match (state, admissibility, action) {
+            (
+                ExpansionState::Pending,
+                SpliceAdmissibility::Admissible,
+                ExpansionAction::Admit,
+            ) => Some(ExpansionState::Admitted),
+            (
+                ExpansionState::Pending,
+                SpliceAdmissibility::Inadmissible,
+                ExpansionAction::Reject,
+            ) => Some(ExpansionState::Rejected),
+            _ => None,
+        }
+    }
+
+    /// Prove that every resolved expansion rejects all subsequent resolution attempts.
+    pub proof fn expansion_resolves_at_most_once(
+        state: ExpansionState,
+        admissibility: SpliceAdmissibility,
+        action: ExpansionAction,
+    )
+        requires
+            state.spec_is_resolved(),
+        ensures
+            spec_valid_expansion_resolution(state, admissibility, action) is None,
+    {
+    }
+
+    /// Prove that every pending expansion has a unique valid terminal action for any admissibility.
+    pub proof fn pending_expansion_has_unique_valid_action(admissibility: SpliceAdmissibility)
+        ensures
+            (spec_valid_expansion_resolution(
+                ExpansionState::Pending,
+                admissibility,
+                ExpansionAction::Admit,
+            ) == Some(ExpansionState::Admitted)
+                && spec_valid_expansion_resolution(
+                    ExpansionState::Pending,
+                    admissibility,
+                    ExpansionAction::Reject,
+                ) is None)
+                || (spec_valid_expansion_resolution(
+                    ExpansionState::Pending,
+                    admissibility,
+                    ExpansionAction::Reject,
+                ) == Some(ExpansionState::Rejected)
+                    && spec_valid_expansion_resolution(
+                        ExpansionState::Pending,
+                        admissibility,
+                        ExpansionAction::Admit,
+                    ) is None),
+    {
+    }
+
+    /// Prove that every valid expansion resolution moves strictly from `Pending` to a resolved state.
+    pub proof fn expansion_resolution_always_terminates(
+        state: ExpansionState,
+        admissibility: SpliceAdmissibility,
+        action: ExpansionAction,
+    )
+        ensures
+            spec_valid_expansion_resolution(state, admissibility, action) matches Some(next)
+                ==> (state == ExpansionState::Pending && next.spec_is_resolved()),
+    {
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        LifecycleAction, ScopeAction, ScopeRole, TransitionOutcome, check_phase_transition,
-        check_revision_strictly_increasing, check_scope_action,
+        ExpansionAction, LifecycleAction, ScopeAction, ScopeRole, TransitionOutcome,
+        check_expansion_resolution, check_phase_transition, check_revision_strictly_increasing,
+        check_scope_action,
     };
-    use crate::domain::{FailureKind, JobPhase, RevisionId, ScopeOutputState};
+    use crate::domain::{
+        ExpansionState, FailureKind, JobPhase, RevisionId, ScopeOutputState, SpliceAdmissibility,
+    };
 
     #[test]
     fn check_phase_transition_enforces_all_lifecycle_laws() {
@@ -732,9 +873,12 @@ mod tests {
     fn check_scope_action_separates_output_return_from_remaining_work() {
         for role in [ScopeRole::Root, ScopeRole::Child] {
             for state in [ScopeOutputState::Pending, ScopeOutputState::Returned] {
-                for action in
-                    [ScopeAction::CreateJob, ScopeAction::EnterComposite, ScopeAction::AdmitSplice]
-                {
+                for action in [
+                    ScopeAction::CreateJob,
+                    ScopeAction::EnterComposite,
+                    ScopeAction::AdmitSplice,
+                    ScopeAction::RejectSplice,
+                ] {
                     assert_eq!(check_scope_action(state, role, action), Some(state));
                 }
             }
@@ -772,6 +916,51 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn check_expansion_resolution_enforces_at_most_once_and_unique_outcome() {
+        assert_eq!(
+            check_expansion_resolution(
+                ExpansionState::Pending,
+                SpliceAdmissibility::Admissible,
+                ExpansionAction::Admit,
+            ),
+            Some(ExpansionState::Admitted)
+        );
+        assert_eq!(
+            check_expansion_resolution(
+                ExpansionState::Pending,
+                SpliceAdmissibility::Admissible,
+                ExpansionAction::Reject,
+            ),
+            None
+        );
+        assert_eq!(
+            check_expansion_resolution(
+                ExpansionState::Pending,
+                SpliceAdmissibility::Inadmissible,
+                ExpansionAction::Reject,
+            ),
+            Some(ExpansionState::Rejected)
+        );
+        assert_eq!(
+            check_expansion_resolution(
+                ExpansionState::Pending,
+                SpliceAdmissibility::Inadmissible,
+                ExpansionAction::Admit,
+            ),
+            None
+        );
+        for resolved in [ExpansionState::Admitted, ExpansionState::Rejected] {
+            for admissibility in
+                [SpliceAdmissibility::Admissible, SpliceAdmissibility::Inadmissible]
+            {
+                for action in [ExpansionAction::Admit, ExpansionAction::Reject] {
+                    assert_eq!(check_expansion_resolution(resolved, admissibility, action), None);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -779,18 +968,23 @@ mod proptests {
     use proptest::prelude::*;
 
     use super::{
-        LifecycleAction, ScopeAction, ScopeRole, check_phase_transition,
-        check_revision_strictly_increasing, check_scope_action,
+        ExpansionAction, LifecycleAction, ScopeAction, ScopeRole, check_expansion_resolution,
+        check_phase_transition, check_revision_strictly_increasing, check_scope_action,
     };
-    use crate::domain::{FailureKind, JobPhase, RevisionId, ScopeOutputState};
+    use crate::domain::{
+        ExpansionState, FailureKind, JobPhase, RevisionId, ScopeOutputState, SpliceAdmissibility,
+    };
 
     const ALL_SCOPE_ROLES: [ScopeRole; 2] = [ScopeRole::Root, ScopeRole::Child];
-    const ALL_SCOPE_ACTIONS: [ScopeAction; 4] = [
+    const ALL_SCOPE_ACTIONS: [ScopeAction; 5] = [
         ScopeAction::CreateJob,
         ScopeAction::EnterComposite,
         ScopeAction::AdmitSplice,
+        ScopeAction::RejectSplice,
         ScopeAction::ExitComposite,
     ];
+    const ALL_EXPANSION_ACTIONS: [ExpansionAction; 2] =
+        [ExpansionAction::Admit, ExpansionAction::Reject];
 
     const ALL_ACTIONS: [LifecycleAction; 11] = [
         LifecycleAction::Submit,
@@ -853,7 +1047,7 @@ mod proptests {
         fn scope_action_preserves_work_after_output_return_and_limits_exit(
             state_idx in 0usize..2,
             role_idx in 0usize..2,
-            action_idx in 0usize..4,
+            action_idx in 0usize..5,
         ) {
             let output_state = ScopeOutputState::members()[state_idx];
             let role = ALL_SCOPE_ROLES[role_idx];
@@ -868,6 +1062,35 @@ mod proptests {
                 prop_assert_eq!(res, expected);
             } else {
                 prop_assert_eq!(res, Some(output_state));
+            }
+        }
+
+        #[test]
+        fn expansion_resolution_terminates_uniquely_and_at_most_once(
+            state_idx in 0usize..3,
+            admissibility_idx in 0usize..2,
+            action_idx in 0usize..2,
+        ) {
+            let state = ExpansionState::members()[state_idx];
+            let admissibility = SpliceAdmissibility::members()[admissibility_idx];
+            let action = ALL_EXPANSION_ACTIONS[action_idx];
+            let res = check_expansion_resolution(state, admissibility, action);
+            if state.is_resolved() {
+                prop_assert_eq!(res, None);
+            } else {
+                let expected = match (admissibility, action) {
+                    (SpliceAdmissibility::Admissible, ExpansionAction::Admit) => {
+                        Some(ExpansionState::Admitted)
+                    }
+                    (SpliceAdmissibility::Inadmissible, ExpansionAction::Reject) => {
+                        Some(ExpansionState::Rejected)
+                    }
+                    _ => None,
+                };
+                prop_assert_eq!(res, expected);
+                if let Some(next) = res {
+                    prop_assert!(next.is_resolved());
+                }
             }
         }
     }
