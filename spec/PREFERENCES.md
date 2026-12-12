@@ -12,9 +12,14 @@ Verus gates over time.
     cannot drift during design evolution.
 - **Sparing Lean at the edges:** Reserve Lean for subtle cross-cutting edge
     laws that outgrow local Verus proofs.
+- **Gherkin first:** Write behavioral `.feature` scenarios before
+    implementation code, cross-check and iterate until code and spec agree at
+    each medium's level of specificity, and bind 100% of `@TAG` scenarios to
+    executable tests.
 - **Common DDD terms:** Prefer standard, well-known names from Petri net theory
     and event-sourced systems over bespoke terminology. Enforce one canonical
-    term per concept in `spec/GLOSSARY.md`.
+    term per concept in `spec/GLOSSARY.md` (scoped by architectural layer so
+    mechanical checks avoid false positives on external adapter boundaries).
 
 ## 2. Architecture and Modularity
 
@@ -38,3 +43,10 @@ Verus gates over time.
 - **Automate preferences via `dylint`:** Candidate custom rules observed during
     execution are logged in task handoffs and promoted into `dylint` lints with
     auto-fixes wherever safe.
+- **Prefer `#[expect(..., reason = "...")]` over bare `#[allow(...)]`:** Use
+    Rust 2024 `#[expect]` with an explicit reason so stale lint suppressions
+    fail automatically once the underlying issue is removed.
+- **No silent fallback evasion:** Never bypass `clippy::unwrap_used` or
+    `expect_used` (especially in tests) with silent `.ok().unwrap_or(dummy)`
+    fallbacks that mask invalid inputs. Return `Result` with `?` or fail
+    loudly.
