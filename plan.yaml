@@ -636,6 +636,10 @@ tasks:
   depends_on:
   - T-BUG-REPORT-ACK-RECOVERY
   - T-BUG-CONTEXT-MONOTONE-CODEX
+  git_branch: dkubb/fix/recovery-cancel-codex
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-recovery-cancel-codex
+  git_base_revision: af4cf47ea84137aea1733d45c7f02c92f8a81a99
+  git_head_revision: af4cf47ea84137aea1733d45c7f02c92f8a81a99
 - id: T-RUN-PLAN-CLI
   title: Add symbiote run-plan and status CLI commands for self-hosted agy DAG execution
   description: 'Maturity: publishable. Wire symbiote-plan, durable FileEventLogStore/FileContextStore, and non-blocking CliWorkerPort into apps/symbiote (symbiote run-plan <plan.yaml> [--provider agy|codex] [--capacity N] [--state-dir DIR] [--dry-run] [--json], plus symbiote status <state-dir>) with live structured NDJSON tick/event monitoring so a coordinator can observe, steer, and dogfood Symbiote driving agy CLI workers on real plan.yaml tasks.'
@@ -657,14 +661,14 @@ tasks:
 - id: T-ADAPTER-CLI-EXEC-MODE
   title: Add opt-in CliExecutionMode (read-only vs workspace-write) and --json-schema support for self-hosted run-plan
   description: 'Dogfooding follow-up after first live 3-task agy diamond run succeeded: symbiote-adapter-cli currently hardcodes --sandbox --mode plan (agy) and --sandbox read-only (codex), which is ideal as a safe default for read-only/audit plans, but blocks symbiote run-plan from driving agy/codex to edit code and commit in task worktrees. Add (1) #[verin::closed_set] CliExecutionMode { ReadOnly, WorkspaceWrite } defaulting to ReadOnly on CliProviderConfig; (2) pass --json-schema <provider_response_json_schema> for agy when appropriate (or verified structured-output enforcement); (3) map ReadOnly -> agy --sandbox --mode plan / codex --sandbox read-only, and WorkspaceWrite -> agy --sandbox --mode accept-edits / codex --sandbox workspace-write; (4) expose opt-in --worker-mode read-only|workspace-write (default read-only) on symbiote run-plan and symbiote run, preserving 0 primitive-audit findings in apps/symbiote.'
-  status: active
+  status: completed
   assignee: antigravity:worker-adapter-cli-exec-mode
   depends_on:
   - T-RUN-PLAN-CLI
   git_branch: dkubb/add/adapter-cli-exec-mode
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-adapter-cli-exec-mode
   git_base_revision: b816e1f73d08c302e31b3aea760f2662faee5b2e
-  git_head_revision: b816e1f73d08c302e31b3aea760f2662faee5b2e
+  git_head_revision: af4cf47ea84137aea1733d45c7f02c92f8a81a99
 - id: T-BUG-PLAN-RUNNER-SCOPE-LOOKUP
   title: Fix scope-blind TransitionId lookup forging RetrySafetyEvidence in run-plan
   description: 'Confirmed production bug from Continuous DST Hunter Wave 7 (surface-hardening): classify_admitted_jobs (apps/symbiote/src/plan_runner.rs:787-805) and job_fact_progress_json (547-568) look up compiled.binding_for_transition(record.transition) without verifying record.scope == ROOT_SCOPE_ID and record.capability == binding.capability_id(). A spliced child-scope external job at TransitionId(1) collides with root PlanFork(TransitionId(1)), causing run-plan --resume to forge RetrySafetyEvidence::typed_semantics and silently re-execute a non-idempotent external job, and misattributes child-scope JobCreated / InDoubtJobSummary task_ids. Fix: add scope-checked compiled_binding_for_job helper requiring scope == ROOT_SCOPE_ID (and capability match in classify_admitted_jobs), include scope on InDoubtJobSummary if helpful, and add an integration test proving a crashed spliced child-scope TransitionId(1) job halts fail-closed with AppError::JobsInDoubt on --resume without forging retry evidence.'
@@ -673,6 +677,10 @@ tasks:
   depends_on:
   - T-RUN-PLAN-CLI
   - T-ADAPTER-CLI-EXEC-MODE
+  git_branch: dkubb/fix/plan-runner-scope-lookup
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-plan-runner-scope
+  git_base_revision: af4cf47ea84137aea1733d45c7f02c92f8a81a99
+  git_head_revision: af4cf47ea84137aea1733d45c7f02c92f8a81a99
 - id: T-BUG-STATUS-DISPOSITION-ORDER
   title: Fix symbiote status reporting Completed instead of Stuck when unmatched guarded tokens exist
   description: 'Confirmed production bug #4 from Continuous DST Hunter Wave 7 (surface-hardening): classify_status_disposition in apps/symbiote/src/status.rs:196-202 checks view.is_root_exited() && view.is_all_scopes_drained() BEFORE !view.unmatched_guarded_tokens().is_empty(), inverting the authoritative precedence of symbiote-scheduler::plan_submissions and plan_runner::classify_terminal_view. When a workflow emits both an exit token and an unmatched guarded side-branch token, Coordinator::tick() and run-plan halt as Stuck while symbiote status reports Completed and extracts final_context. Fix: check unmatched_guarded_tokens() BEFORE Completed in apps/symbiote/src/status.rs (never extracting final_context when Stuck), align with plan_submissions/classify_terminal_view, and add a regression unit test in apps/symbiote/src/status.rs proving status reports StatusDisposition::Stuck with final_context == None for that exact scenario.'
@@ -681,6 +689,10 @@ tasks:
   depends_on:
   - T-RUN-PLAN-CLI
   - T-ADAPTER-CLI-EXEC-MODE
+  git_branch: dkubb/fix/status-disposition-order
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-status-disposition
+  git_base_revision: af4cf47ea84137aea1733d45c7f02c92f8a81a99
+  git_head_revision: af4cf47ea84137aea1733d45c7f02c92f8a81a99
 - id: T-VERIFY-RATCHET
   title: Add SDLC mechanical checks to xtask verify and fix cargo-deny
   description: 'Maturity: publishable. Promote overnight SDLC ratchet candidates into xtask verify: glossary forbidden-synonym check parsed from spec/GLOSSARY.md, OSS hardcoded personal-path check (/Users/, /home/), Verus cross-crate feature-forwarding check, mod-tests-before-proptests check, and fix .cargo/deny.toml so cargo xtask deny passes green.'
