@@ -57,3 +57,26 @@ Feature: Constrained Colored PetriNet and Hierarchical WorkflowNet
       When parent WorkflowNet construction runs
       Then parent WorkflowNet construction succeeds
       And the Composite Transition exposes the nested WorkflowNet body
+
+  Rule: Colored Marking firing preserves multiset counts and declared port order
+
+    @PETRI-08
+    Scenario: Firing consumes non-FIFO colored tokens in declared input-port order and emits outputs
+      Given a valid WorkflowNet with a multi-input guarded Transition
+      And a Marking containing multiple tokens at each input Place
+      When the Transition fires with non-FIFO selected indices
+      Then the returned consumed tokens match the declared input-port order
+      And the post-firing Marking removes only the selected tokens and appends one output Token per output Place
+
+    @PETRI-09
+    Scenario: Enablement and firing reject unknown transitions, wrong arity, invalid indices, duplicates, and guard mismatch
+      Given a valid PetriNet and a Marking
+      When enablement checks and firing run with each invalid selection
+      Then enablement returns false and firing returns the matching FireError
+
+    @PETRI-10
+    Scenario: Input-disjoint transitions commute on multiset token counts
+      Given a valid PetriNet with two enabled transitions reading disjoint input places
+      When both transitions fire in either order
+      Then both orders produce identical token counts at every Place
+

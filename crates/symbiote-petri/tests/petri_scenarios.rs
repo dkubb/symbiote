@@ -4,10 +4,11 @@
 
 use std::error::Error;
 
+use proptest::prelude::*;
 use symbiote_petri::{
-    GuardTag, InputPort, MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS, PetriNet,
-    PetriNetError, PlaceId, PortKind, Transition, TransitionBody, TransitionError, TransitionId,
-    WorkflowNet, WorkflowNetError,
+    ColoredToken, FireError, GuardTag, InputPort, MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, MAX_PLACES,
+    MAX_TRANSITIONS, Marking, PetriNet, PetriNetError, PlaceId, PortKind, Transition,
+    TransitionBody, TransitionError, TransitionId, WorkflowNet, WorkflowNetError,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -522,4 +523,185 @@ fn petri_07_composite_transition_nests_child_workflow_net() -> TestResult {
     assert_eq!(parent_wf.entry(), p(10));
     assert_eq!(parent_wf.exit(), p(20));
     Ok(())
+}
+
+/// Scenario `@PETRI-08`: Non-FIFO colored firing preserves declared input-port order and emits outputs.
+#[test]
+fn petri_08_non_fifo_colored_fire_preserves_port_order_and_emits_outputs() -> TestResult {
+    let t_split = Transition::try_atomic(t(1), vec![dep_un(p(1))], vec![p(2), p(3)], "split")?;
+    let t_join = Transition::try_atomic(
+        t(2),
+        vec![
+            InputPort::dependency(p(3), Some(g(1))),
+            InputPort::control(p(2), Some(g(2))),
+            InputPort::dependency(p(2), Some(g(3))),
+        ],
+        vec![p(4), p(5)],
+        "join",
+    )?;
+    let net = PetriNet::try_new(vec![p(1), p(2), p(3), p(4), p(5)], vec![t_split, t_join])?;
+    let wf = WorkflowNet::try_new(net, p(1), p(4), vec![p(5)])?;
+
+    let tok_p2_a = ColoredToken::new(1u32, 10u32, g(3));
+    let tok_p2_keep = ColoredToken::new(2u32, 20u32, g(9));
+    let tok_p2_b = ColoredToken::new(3u32, 30u32, g(2));
+    let tok_p3_keep = ColoredToken::new(4u32, 40u32, g(9));
+    let tok_p3_match = ColoredToken::new(5u32, 50u32, g(1));
+    let produced = ColoredToken::new(6u32, 60u32, g(4));
+
+    let mut marking = Marking::empty();
+    marking.push(p(2), tok_p2_a);
+    marking.push(p(2), tok_p2_keep);
+    marking.push(p(2), tok_p2_b);
+    marking.push(p(3), tok_p3_keep);
+    marking.push(p(3), tok_p3_match);
+
+    // Select non-FIFO indices: port 0 -> P3[1], port 1 -> P2[2], port 2 -> P2[0].
+    assert!(wf.is_enabled(&marking, t(2), &[1, 2, 0]));
+    let outcome = wf.fire(&marking, t(2), &[1, 2, 0], &produced)?;
+    assert_eq!(outcome.consumed(), &[tok_p3_match, tok_p2_b, tok_p2_a]);
+    assert_eq!(outcome.marking().tokens_at(p(2)), &[tok_p2_keep]);
+    assert_eq!(outcome.marking().tokens_at(p(3)), &[tok_p3_keep]);
+    assert_eq!(outcome.marking().tokens_at(p(4)), &[produced]);
+    assert_eq!(outcome.marking().tokens_at(p(5)), &[produced]);
+
+    let (post, consumed) = outcome.into_parts();
+    assert_eq!(consumed, vec![tok_p3_match, tok_p2_b, tok_p2_a]);
+    assert_eq!(post.total_tokens(), 4);
+    Ok(())
+}
+
+/// Scenario `@PETRI-09`: `is_enabled` and `fire` reject all invalid firing selections.
+#[test]
+fn petri_09_fire_rejects_invalid_selections() -> TestResult {
+    let tr = Transition::try_atomic(
+        t(1),
+        vec![InputPort::dependency(p(1), Some(g(1))), InputPort::control(p(1), Some(g(2)))],
+        vec![p(2)],
+        "dual",
+    )?;
+    let net = PetriNet::try_new(vec![p(1), p(2)], vec![tr])?;
+
+    let tok_g1 = ColoredToken::new(1u32, 1u32, g(1));
+    let tok_g9 = ColoredToken::new(2u32, 2u32, g(9));
+    let produced = ColoredToken::new(3u32, 3u32, g(3));
+
+    let mut marking = Marking::empty();
+    marking.push(p(1), tok_g1);
+    marking.push(p(1), tok_g9);
+
+    assert!(!net.is_enabled(&marking, t(99), &[0, 1]));
+    let err_unknown = net.fire(&marking, t(99), &[0, 1], &produced);
+    assert_eq!(err_unknown, Err(FireError::UnknownTransition(t(99))));
+    assert!(FireError::UnknownTransition(t(99)).to_string().contains("not declared"));
+
+    assert!(!net.is_enabled(&marking, t(1), &[0]));
+    let err_arity = net.fire(&marking, t(1), &[0], &produced);
+    assert_eq!(err_arity, Err(FireError::InputArityMismatch { expected: 2, actual: 1 }));
+    assert!(
+        FireError::InputArityMismatch { expected: 2, actual: 1 }.to_string().contains("expected 2")
+    );
+
+    assert!(!net.is_enabled(&marking, t(1), &[0, 5]));
+    let err_oob = net.fire(&marking, t(1), &[0, 5], &produced);
+    assert_eq!(
+        err_oob,
+        Err(FireError::TokenIndexOutOfBounds { place: p(1), index: 5, available: 2 })
+    );
+    assert!(
+        FireError::TokenIndexOutOfBounds { place: p(1), index: 5, available: 2 }
+            .to_string()
+            .contains("out of bounds")
+    );
+
+    assert!(!net.is_enabled(&marking, t(1), &[0, 0]));
+    let err_dup = net.fire(&marking, t(1), &[0, 0], &produced);
+    assert_eq!(err_dup, Err(FireError::DuplicateTokenSelection { place: p(1), index: 0 }));
+    assert!(
+        FireError::DuplicateTokenSelection { place: p(1), index: 0 }
+            .to_string()
+            .contains("selected twice")
+    );
+
+    assert!(!net.is_enabled(&marking, t(1), &[0, 1]));
+    let err_guard = net.fire(&marking, t(1), &[0, 1], &produced);
+    assert_eq!(err_guard, Err(FireError::GuardMismatch { place: p(1), port_index: 1 }));
+    assert!(
+        FireError::GuardMismatch { place: p(1), port_index: 1 }
+            .to_string()
+            .contains("failed guard")
+    );
+    Ok(())
+}
+
+/// Scenario `@PETRI-10`: Firing two input-disjoint enabled transitions commutes on multiset counts.
+#[test]
+fn petri_10_input_disjoint_transitions_commute() -> TestResult {
+    let t1 = Transition::try_atomic(t(1), vec![dep_un(p(1))], vec![p(3)], "left")?;
+    let t2 = Transition::try_atomic(t(2), vec![dep_un(p(2))], vec![p(3), p(4)], "right")?;
+    let net = PetriNet::try_new(vec![p(1), p(2), p(3), p(4)], vec![t1, t2])?;
+
+    let mut m0 = Marking::empty();
+    m0.push(p(1), ColoredToken::new(1u32, 1u32, g(1)));
+    m0.push(p(2), ColoredToken::new(2u32, 2u32, g(1)));
+    let out_a = ColoredToken::new(10u32, 10u32, g(1));
+    let out_b = ColoredToken::new(20u32, 20u32, g(1));
+
+    let ab = net.fire(net.fire(&m0, t(1), &[0], &out_a)?.marking(), t(2), &[0], &out_b)?;
+    let ba = net.fire(net.fire(&m0, t(2), &[0], &out_b)?.marking(), t(1), &[0], &out_a)?;
+
+    for place in [p(1), p(2), p(3), p(4)] {
+        assert_eq!(ab.marking().count_at(place), ba.marking().count_at(place));
+    }
+    Ok(())
+}
+
+proptest! {
+    #[test]
+    fn prop_fire_preserves_multiset_counts_and_disjoint_commutation(
+        n1 in 1usize..=5,
+        n2 in 1usize..=5,
+        n3 in 0usize..=4,
+        idx1_raw in 0usize..=10,
+        idx2_raw in 0usize..=10,
+    ) {
+        let t1 = Transition::try_atomic(t(1), vec![dep_un(p(1))], vec![p(3)], "a");
+        let t2 = Transition::try_atomic(t(2), vec![dep_un(p(2))], vec![p(3), p(4)], "b");
+        prop_assert!(t1.is_ok() && t2.is_ok());
+        if let (Ok(t1), Ok(t2)) = (t1, t2)
+            && let Ok(net) = PetriNet::try_new(vec![p(1), p(2), p(3), p(4)], vec![t1, t2])
+        {
+            let mut m = Marking::empty();
+            for k in 0..n1 {
+                m.push(p(1), ColoredToken::new(k, 1u8, g(1)));
+            }
+            for k in 0..n2 {
+                m.push(p(2), ColoredToken::new(k, 2u8, g(1)));
+            }
+            for k in 0..n3 {
+                m.push(p(3), ColoredToken::new(k, 3u8, g(1)));
+            }
+            let i1 = idx1_raw % n1;
+            let i2 = idx2_raw % n2;
+            let prod_a = ColoredToken::new(100usize, 10u8, g(1));
+            let prod_b = ColoredToken::new(200usize, 20u8, g(1));
+
+            let m_a = net.fire(&m, t(1), &[i1], &prod_a);
+            prop_assert!(m_a.is_ok());
+            let m_b = net.fire(&m, t(2), &[i2], &prod_b);
+            prop_assert!(m_b.is_ok());
+            if let (Ok(fa), Ok(fb)) = (m_a, m_b) {
+                prop_assert_eq!(fa.marking().count_at(p(1)), n1 - 1);
+                prop_assert_eq!(fa.marking().count_at(p(3)), n3 + 1);
+                let fab = net.fire(fa.marking(), t(2), &[i2], &prod_b);
+                let fba = net.fire(fb.marking(), t(1), &[i1], &prod_a);
+                prop_assert!(fab.is_ok() && fba.is_ok());
+                if let (Ok(ab), Ok(ba)) = (fab, fba) {
+                    for place in [p(1), p(2), p(3), p(4)] {
+                        prop_assert_eq!(ab.marking().count_at(place), ba.marking().count_at(place));
+                    }
+                }
+            }
+        }
+    }
 }

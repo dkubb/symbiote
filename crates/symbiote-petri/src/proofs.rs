@@ -1,7 +1,7 @@
 //! Verus-verified structural kernels and formal proofs for `symbiote-petri`.
 
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::{Seq, int, nat};
+use vstd::prelude::{Map, Seq, int, nat};
 
 /// Flattened input-arc tuple `(transition_idx, place_raw, guard_class)` for Verus checking.
 pub(crate) type RawInputArc = (usize, u16, Option<usize>);
@@ -247,5 +247,161 @@ verin::verus! {
             assert(places@.subrange(0, places@.len() as int) =~= places@);
         }
         count_in_range(places, 0, places.len(), target)
+    }
+
+    /// Multiset token count at `place` under a total `Map<u16, nat>` marking.
+    pub open spec fn spec_marking_count(m: Map<u16, nat>, place: u16) -> nat {
+        if m.dom().contains(place) {
+            m[place]
+        } else {
+            0
+        }
+    }
+
+    /// Multiset enablement predicate: every place holds at least as many tokens as consumed.
+    pub open spec fn spec_enabled(m: Map<u16, nat>, inputs: Seq<u16>) -> bool {
+        forall|p: u16| #[trigger] spec_count_in_seq(inputs, p) <= spec_marking_count(m, p)
+    }
+
+    /// Post-firing multiset marking for consuming `inputs` and producing `outputs`.
+    pub open spec fn spec_fire_marking(
+        m: Map<u16, nat>,
+        inputs: Seq<u16>,
+        outputs: Seq<u16>,
+    ) -> Map<u16, nat> {
+        let dom = m.dom().union(inputs.to_set()).union(outputs.to_set());
+        Map::new(
+            dom,
+            |p: u16| (spec_marking_count(m, p) - spec_count_in_seq(inputs, p)
+                + spec_count_in_seq(outputs, p)) as nat,
+        )
+    }
+
+    /// Two transitions have disjoint inputs when no place appears in both input sequences.
+    pub open spec fn spec_inputs_disjoint(inputs_a: Seq<u16>, inputs_b: Seq<u16>) -> bool {
+        forall|i: int, j: int|
+            0 <= i < inputs_a.len() && 0 <= j < inputs_b.len()
+            ==> (#[trigger] inputs_a[i]) != (#[trigger] inputs_b[j])
+    }
+
+    /// Lemma: a positive occurrence count implies an index witnessing that element.
+    pub proof fn lemma_count_pos_implies_exists(places: Seq<u16>, target: u16) -> (idx: int)
+        requires
+            spec_count_in_seq(places, target) > 0,
+        ensures
+            0 <= idx < places.len(),
+            places[idx] == target,
+        decreases places.len(),
+    {
+        if places.last() == target {
+            places.len() - 1
+        } else {
+            let prefix = places.drop_last();
+            let idx = lemma_count_pos_implies_exists(prefix, target);
+            assert(places[idx] == prefix[idx]);
+            idx
+        }
+    }
+
+    /// Lemma: disjoint input sequences cannot both consume a positive count from the same place.
+    pub proof fn lemma_disjoint_counts_exclusive(
+        inputs_a: Seq<u16>,
+        inputs_b: Seq<u16>,
+        p: u16,
+    )
+        requires
+            spec_inputs_disjoint(inputs_a, inputs_b),
+        ensures
+            spec_count_in_seq(inputs_a, p) == 0 || spec_count_in_seq(inputs_b, p) == 0,
+    {
+        if spec_count_in_seq(inputs_a, p) > 0 && spec_count_in_seq(inputs_b, p) > 0 {
+            let i = lemma_count_pos_implies_exists(inputs_a, p);
+            let j = lemma_count_pos_implies_exists(inputs_b, p);
+            assert(inputs_a[i] == inputs_b[j]);
+        }
+    }
+
+    /// Prove exact multiset count preservation on `fire`:
+    /// `post_count == pre_count - consumed + produced`.
+    pub proof fn fire_count_preservation(
+        m: Map<u16, nat>,
+        inputs: Seq<u16>,
+        outputs: Seq<u16>,
+        p: u16,
+    )
+        requires
+            spec_enabled(m, inputs),
+        ensures
+            spec_marking_count(spec_fire_marking(m, inputs, outputs), p)
+                == spec_marking_count(m, p) - spec_count_in_seq(inputs, p)
+                    + spec_count_in_seq(outputs, p),
+    {
+        assert(spec_count_in_seq(inputs, p) <= spec_marking_count(m, p));
+        let post = spec_fire_marking(m, inputs, outputs);
+        if !post.dom().contains(p) {
+            if spec_count_in_seq(inputs, p) > 0 {
+                let idx = lemma_count_pos_implies_exists(inputs, p);
+                assert(inputs.contains(p)) by {
+                    assert(inputs[idx] == p);
+                };
+                assert(inputs.to_set().contains(p));
+            }
+            if spec_count_in_seq(outputs, p) > 0 {
+                let idx = lemma_count_pos_implies_exists(outputs, p);
+                assert(outputs.contains(p)) by {
+                    assert(outputs[idx] == p);
+                };
+                assert(outputs.to_set().contains(p));
+            }
+            assert(!m.dom().contains(p));
+        }
+    }
+
+    /// Prove the diamond commutation law for two input-disjoint enabled transitions:
+    /// firing `a` then `b` preserves mutual enablement and yields the exact same
+    /// multiset marking as firing `b` then `a`.
+    pub proof fn fire_disjoint_commutes(
+        m: Map<u16, nat>,
+        in_a: Seq<u16>,
+        out_a: Seq<u16>,
+        in_b: Seq<u16>,
+        out_b: Seq<u16>,
+    )
+        requires
+            spec_enabled(m, in_a),
+            spec_enabled(m, in_b),
+            spec_inputs_disjoint(in_a, in_b),
+        ensures
+            spec_enabled(spec_fire_marking(m, in_a, out_a), in_b),
+            spec_enabled(spec_fire_marking(m, in_b, out_b), in_a),
+            spec_fire_marking(spec_fire_marking(m, in_a, out_a), in_b, out_b)
+                =~= spec_fire_marking(spec_fire_marking(m, in_b, out_b), in_a, out_a),
+    {
+        let m_a = spec_fire_marking(m, in_a, out_a);
+        let m_b = spec_fire_marking(m, in_b, out_b);
+        let m_ab = spec_fire_marking(m_a, in_b, out_b);
+        let m_ba = spec_fire_marking(m_b, in_a, out_a);
+
+        assert forall|p: u16| #[trigger] spec_count_in_seq(in_b, p) <= spec_marking_count(m_a, p)
+        by {
+            lemma_disjoint_counts_exclusive(in_a, in_b, p);
+            fire_count_preservation(m, in_a, out_a, p);
+        };
+
+        assert forall|p: u16| #[trigger] spec_count_in_seq(in_a, p) <= spec_marking_count(m_b, p)
+        by {
+            lemma_disjoint_counts_exclusive(in_a, in_b, p);
+            fire_count_preservation(m, in_b, out_b, p);
+        };
+
+        assert(m_ab.dom() =~= m_ba.dom());
+        assert forall|p: u16| #[trigger] m_ab.dom().contains(p) implies m_ab[p] == m_ba[p]
+        by {
+            lemma_disjoint_counts_exclusive(in_a, in_b, p);
+            fire_count_preservation(m, in_a, out_a, p);
+            fire_count_preservation(m_a, in_b, out_b, p);
+            fire_count_preservation(m, in_b, out_b, p);
+            fire_count_preservation(m_b, in_a, out_a, p);
+        };
     }
 }

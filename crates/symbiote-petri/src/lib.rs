@@ -9,6 +9,7 @@
 
 extern crate alloc;
 
+mod fire;
 mod id;
 mod marking;
 mod net;
@@ -17,6 +18,7 @@ mod proofs;
 mod token;
 mod workflow;
 
+pub use crate::fire::{FireError, FireOutcome};
 pub use crate::id::{
     GuardTag, PlaceId, PortKind, TransitionId, WorkflowEndpoints, WorkflowEndpointsError,
 };
