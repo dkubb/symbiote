@@ -1425,6 +1425,25 @@ impl LoopCancelProbes {
                     &mut self.invalid_cancels_refused,
                     store_faults_recovered,
                 )?;
+                // Also exercise Coordinator::record_retry_evidence directly under store faults.
+                drop(retry_store_write(
+                    coord,
+                    |c| {
+                        c.record_retry_evidence(
+                            *job,
+                            RetrySafetyEvidence::explicit_policy(
+                                RetryWitnessId::const_new::<7001>(),
+                            ),
+                        )
+                    },
+                    |c| {
+                        check_step_invariants(&c.view(), capacity)?;
+                        check_store_parity(&c.view(), c.store())
+                    },
+                    store_faults_recovered,
+                )?);
+                check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
+                check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
             }
             Fact::JobRunning { job, .. } => {
                 let is_victim = coord
