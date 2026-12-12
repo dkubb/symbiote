@@ -1,0 +1,59 @@
+Feature: Constrained Colored PetriNet and Hierarchical WorkflowNet
+
+  Rule: PetriNet enforces structural bounds and ConflictsResolved
+
+    @PETRI-01
+    Scenario: Valid PetriNet accepts declared places and guarded conflicting transitions
+      Given places P1, P2, and P3
+      And transition T1 reads P1 with Dependency port and guard G1 and writes P2
+      And transition T2 reads P1 with Control port and guard G2 and writes P3
+      When PetriNet construction runs
+      Then PetriNet construction succeeds
+      And PetriNet exposes T1 and T2 reading P1
+
+    @PETRI-02
+    Scenario: PetriNet rejects conflicting transitions when an input arc has no guard
+      Given places P1, P2, and P3
+      And transition T1 reads P1 with Dependency port and no guard and writes P2
+      And transition T2 reads P1 with Dependency port and guard G2 and writes P3
+      When PetriNet construction runs
+      Then PetriNet construction fails with UnguardedConflict on P1
+
+    @PETRI-03
+    Scenario: PetriNet rejects conflicting transitions with identical guards
+      Given places P1, P2, and P3
+      And transition T1 reads P1 with Dependency port and guard G1 and writes P2
+      And transition T2 reads P1 with Dependency port and guard G1 and writes P3
+      When PetriNet construction runs
+      Then PetriNet construction fails with DuplicateConflictGuard on P1
+
+    @PETRI-04
+    Scenario: PetriNet rejects undeclared places, duplicate identifiers, and bound violations
+      Given invalid Transition and PetriNet inputs with empty sets, duplicate IDs, undeclared places, and excess counts
+      When Transition and PetriNet construction runs
+      Then construction returns the matching typed rejection for each violation
+
+  Rule: WorkflowNet enforces entry, exit, Terminal, reachability, and nesting invariants
+
+    @PETRI-05
+    Scenario: Valid WorkflowNet accepts unique unwritten entry, unread exit, and single-predecessor Terminal
+      Given a valid PetriNet with entry P1, exit P2, and side-branch Terminal P3
+      And transition T1 reads P1 with guard G1 and writes P2
+      And transition T2 reads P1 with guard G2 and writes P3
+      When WorkflowNet construction runs
+      Then WorkflowNet construction succeeds
+      And WorkflowNet records P1 as entry, P2 as exit, and P3 as Terminal
+
+    @PETRI-06
+    Scenario: WorkflowNet rejects invalid entry, exit, Terminal, and reachability structures
+      Given PetriNet inputs that violate endpoint uniqueness, unwritten entry, unread exit, Terminal degree, or path reachability
+      When WorkflowNet construction runs
+      Then construction returns the matching WorkflowNetError for each violation
+
+    @PETRI-07
+    Scenario: Composite Transition nests a validated child WorkflowNet
+      Given a validated child WorkflowNet
+      And a parent WorkflowNet containing a Composite Transition that wraps the child WorkflowNet
+      When parent WorkflowNet construction runs
+      Then parent WorkflowNet construction succeeds
+      And the Composite Transition exposes the nested WorkflowNet body

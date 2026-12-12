@@ -11,12 +11,20 @@ extern crate alloc;
 
 mod id;
 mod marking;
+mod net;
 mod port;
+mod proofs;
 mod token;
+mod workflow;
 
 pub use crate::id::{
     GuardTag, PlaceId, PortKind, TransitionId, WorkflowEndpoints, WorkflowEndpointsError,
 };
 pub use crate::marking::Marking;
+pub use crate::net::{
+    MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS, PetriNet, PetriNetError,
+    Transition, TransitionBody, TransitionError,
+};
 pub use crate::port::InputPort;
 pub use crate::token::{ColoredToken, GuardedToken};
+pub use crate::workflow::{WorkflowNet, WorkflowNetError};
