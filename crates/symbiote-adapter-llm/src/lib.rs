@@ -7,8 +7,14 @@
 #![forbid(unsafe_code)]
 
 mod config;
+mod gateway;
 
 pub use crate::config::{
     DEFAULT_TIMEOUT_SECS, EndpointUrl, HttpScheme, HttpSchemeError, ModelName, OpenResponsesConfig,
     TimeoutSecs,
+};
+pub use crate::gateway::{
+    ApiErrorDto, ContentPartDto, GatewayError, OutputItemDto, PROVIDER_RESPONSE_SCHEMA_NAME,
+    ResponsesRequestDto, ResponsesResponseDto, TextConfigDto, TextFormatDto,
+    build_responses_request, extract_output_text,
 };
