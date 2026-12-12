@@ -680,7 +680,7 @@ fn resolve_context_target(path: &Path) -> Result<(&Path, &str), StoreError> {
 /// # Errors
 ///
 /// Returns [`StoreError::Backend`] when reading or validating `path` fails.
-pub fn load_context_store<Item: serde::de::DeserializeOwned + PartialEq>(
+pub fn load_context_store<Item: serde::de::DeserializeOwned + Eq>(
     path: impl AsRef<Path>,
 ) -> Result<ContextStore<Item>, StoreError> {
     load_context_store_with_limit(path.as_ref(), MAX_CONTEXTS_FILE_BYTES)
@@ -742,7 +742,7 @@ fn write_sync_and_rename(
     sync_dir(parent_dir_or_dot(target_path))
 }
 
-fn load_context_store_with_limit<Item: serde::de::DeserializeOwned + PartialEq>(
+fn load_context_store_with_limit<Item: serde::de::DeserializeOwned + Eq>(
     path: &Path,
     max_bytes: usize,
 ) -> Result<ContextStore<Item>, StoreError> {
@@ -820,7 +820,7 @@ impl FileContextLog {
     ///
     /// Returns [`StoreError::Backend`] when `dir` is invalid, another writer holds
     /// the lock, I/O fails, or existing log content fails validation.
-    pub fn open<Item: PartialEq + serde::de::DeserializeOwned>(
+    pub fn open<Item: Eq + serde::de::DeserializeOwned>(
         dir: impl AsRef<Path>,
     ) -> Result<(Self, ContextStore<Item>), StoreError> {
         let dir = dir.as_ref().to_path_buf();
@@ -877,7 +877,7 @@ impl FileContextLog {
     ///
     /// Returns [`StoreError::Backend`] when `dir` is invalid or missing, I/O fails,
     /// or any complete line fails validation.
-    pub fn load_readonly<Item: PartialEq + serde::de::DeserializeOwned>(
+    pub fn load_readonly<Item: Eq + serde::de::DeserializeOwned>(
         dir: impl AsRef<Path>,
     ) -> Result<ContextStore<Item>, StoreError> {
         let dir = dir.as_ref();
@@ -1027,7 +1027,7 @@ impl<Item: serde::Serialize> ContextStoreSink<Item> for FileContextLog {
     }
 }
 
-fn parse_context_log_reader<R: BufRead, Item: PartialEq + serde::de::DeserializeOwned>(
+fn parse_context_log_reader<R: BufRead, Item: Eq + serde::de::DeserializeOwned>(
     reader: R,
     path: &Path,
     max_line_bytes: usize,
@@ -1044,10 +1044,7 @@ fn parse_context_log_reader<R: BufRead, Item: PartialEq + serde::de::Deserialize
     )
 }
 
-fn parse_context_log_reader_with_policy<
-    R: BufRead,
-    Item: PartialEq + serde::de::DeserializeOwned,
->(
+fn parse_context_log_reader_with_policy<R: BufRead, Item: Eq + serde::de::DeserializeOwned>(
     mut reader: R,
     path: &Path,
     max_line_bytes: usize,
@@ -1192,7 +1189,7 @@ impl SessionPersistence {
     /// # Errors
     ///
     /// Returns [`StoreError`] when the context log cannot be opened, locked, or validated.
-    pub fn open_context_log<Item: PartialEq + serde::de::DeserializeOwned>(
+    pub fn open_context_log<Item: Eq + serde::de::DeserializeOwned>(
         &self,
     ) -> Result<(FileContextLog, ContextStore<Item>), StoreError> {
         FileContextLog::open(&self.dir)
@@ -1217,7 +1214,7 @@ impl SessionPersistence {
     /// # Errors
     ///
     /// Returns [`StoreError`] when the snapshot fails reading or validation.
-    pub fn load_contexts<Item: serde::de::DeserializeOwned + PartialEq>(
+    pub fn load_contexts<Item: serde::de::DeserializeOwned + Eq>(
         &self,
     ) -> Result<ContextStore<Item>, StoreError> {
         load_context_store(self.contexts_path())
@@ -1249,7 +1246,7 @@ impl SessionPersistence {
     /// # Errors
     ///
     /// Returns [`StoreError`] when the stored contexts fail reading or validation.
-    pub fn load_readonly_contexts<Item: serde::de::DeserializeOwned + PartialEq>(
+    pub fn load_readonly_contexts<Item: serde::de::DeserializeOwned + Eq>(
         &self,
     ) -> Result<ContextStore<Item>, StoreError> {
         if self.context_log_path().exists() {

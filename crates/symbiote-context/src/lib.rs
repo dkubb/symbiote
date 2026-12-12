@@ -410,7 +410,7 @@ impl<Item> ContextStore<Item> {
     #[must_use]
     pub fn find_id(&self, context: &Context<Item>) -> Option<ContextId>
     where
-        Item: PartialEq,
+        Item: Eq,
     {
         self.entries.iter().find_map(|(&id, stored)| (stored == context).then_some(id))
     }
@@ -418,13 +418,24 @@ impl<Item> ContextStore<Item> {
     /// Returns the existing [`ContextId`] for `context` or stores `context`
     /// under the next deterministic [`ContextId`].
     ///
+    /// Requires `Item: Eq` so non-reflexive `PartialEq` types such as `f64`
+    /// cannot break bijection:
+    ///
+    /// ```compile_fail,E0277
+    /// use symbiote_context::{Context, ContextStore};
+    ///
+    /// let mut store = ContextStore::<f64>::new();
+    /// let ctx = Context::try_new(vec![f64::NAN]).unwrap();
+    /// let _ = store.intern(ctx);
+    /// ```
+    ///
     /// # Errors
     ///
     /// Returns [`ContextError::LimitExceeded`] when `context` is not present
     /// and the [`ContextId`] range is exhausted.
     pub fn intern(&mut self, context: Context<Item>) -> Result<ContextId, ContextError>
     where
-        Item: PartialEq,
+        Item: Eq,
     {
         let Ok(outcome) =
             self.intern_with_persist(context, |_, _| Ok::<(), core::convert::Infallible>(()));
@@ -449,7 +460,7 @@ impl<Item> ContextStore<Item> {
         persist: impl FnOnce(ContextId, &Context<Item>) -> Result<(), E>,
     ) -> Result<Result<ContextId, ContextError>, E>
     where
-        Item: PartialEq,
+        Item: Eq,
     {
         if let Some(existing) = self.find_id(&context) {
             return Ok(Ok(existing));
@@ -478,6 +489,19 @@ impl<Item> ContextStore<Item> {
     /// between [`ContextId`] and [`Context`] values, and advances the next
     /// allocation identifier strictly past the maximum restored [`ContextId`].
     ///
+    /// Requires `Item: Eq` so non-reflexive `PartialEq` types such as `f64`
+    /// cannot bypass duplicate-context checks:
+    ///
+    /// ```compile_fail,E0277
+    /// use symbiote_context::{Context, ContextId, ContextStore};
+    ///
+    /// let ctx = Context::try_new(vec![f64::NAN]).unwrap();
+    /// let _ = ContextStore::from_entries([
+    ///     (ContextId::const_new::<1>(), ctx.clone()),
+    ///     (ContextId::const_new::<2>(), ctx),
+    /// ]);
+    /// ```
+    ///
     /// # Errors
     ///
     /// Returns [`ContextStoreError::DuplicateId`] when `entries` contains two
@@ -487,7 +511,7 @@ impl<Item> ContextStore<Item> {
         entries: impl IntoIterator<Item = (ContextId, Context<Item>)>,
     ) -> Result<Self, ContextStoreError>
     where
-        Item: PartialEq,
+        Item: Eq,
     {
         let map = collect_unique_entries(entries)?;
         let next_id =
@@ -515,7 +539,7 @@ impl<Item> ContextStore<Item> {
         next_id: Option<ContextId>,
     ) -> Result<Self, ContextStoreError>
     where
-        Item: PartialEq,
+        Item: Eq,
     {
         let map = collect_unique_entries(entries)?;
         if let (Some(&max_id), Some(candidate)) = (map.keys().next_back(), next_id)
@@ -527,7 +551,7 @@ impl<Item> ContextStore<Item> {
     }
 }
 
-fn collect_unique_entries<Item: PartialEq>(
+fn collect_unique_entries<Item: Eq>(
     entries: impl IntoIterator<Item = (ContextId, Context<Item>)>,
 ) -> Result<BTreeMap<ContextId, Context<Item>>, ContextStoreError> {
     let mut map = BTreeMap::new();
