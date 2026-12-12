@@ -53,6 +53,11 @@ rti *args:
 rti-all *args:
     cargo xtask rti-all "$@"
 
+# Run ast-grep primitive-obsession audit across crates and apps
+[positional-arguments]
+primitive-audit *args:
+    cargo xtask primitive-audit "$@"
+
 # Run the full local PR verification gate
 ci:
     cargo xtask ci
