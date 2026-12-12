@@ -34,6 +34,9 @@ Match `vs-next` from the first workspace commit and ratchet upward:
 - **Domain refinement types**: prefer `verin` (from `vs-next`) for
   parse-don't-validate refinement types, closed sets, and cross-field domain
   models.
+- **Repo-local skills**: store repo skills under `skills/symbiote-<name>/` with
+  matching `name: symbiote-<name>` frontmatter, and index each one in
+  `skills/README.md`.
 
 ## 3. Tiered verification cadence
 
