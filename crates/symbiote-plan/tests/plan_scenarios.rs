@@ -13,9 +13,10 @@ use symbiote_petri::{
     TransitionBody,
 };
 use symbiote_plan::{
-    CAP_PLAN_FORK, CAP_PLAN_JOIN, CompileError, CompiledPlan, FIRST_TASK_CAPABILITY_ID, PlanFilter,
-    PlanParseError, PlanStepKind, PlanTask, PlanYaml, TaskAssignee, TaskBranch, TaskDescription,
-    TaskGraph, TaskGraphError, TaskId, TaskStatus, TaskTitle, TaskWorktreePath, parse_plan_yaml,
+    CAP_PLAN_FORK, CAP_PLAN_JOIN, CompileError, CompiledBudget, CompiledBudgetError, CompiledPlan,
+    FIRST_TASK_CAPABILITY_ID, PlanFilter, PlanParseError, PlanStepKind, PlanTask, PlanYaml,
+    TaskAssignee, TaskBranch, TaskDescription, TaskGraph, TaskGraphError, TaskId, TaskStatus,
+    TaskTitle, TaskWorktreePath, parse_plan_yaml,
 };
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -476,6 +477,31 @@ fn plan_08_live_repository_plan_yaml_parses_compiles_and_fires_end_to_end() -> T
             }
         }
         fire_topologically(&compiled_runnable)?;
+    }
+
+    Ok(())
+}
+
+/// Scenario `@PLAN-09`: `CompiledBudget` rejects synthetic fork and join counts with zero remaining `PlanTask` `Transition`s.
+#[test]
+fn plan_09_compiled_budget_requires_at_least_one_task_transition() -> TestResult {
+    for (places, transitions, fork, join) in
+        [(2, 1, 0, 0), (2, 2, 1, 0), (2, 2, 0, 1), (2, 3, 1, 1)]
+    {
+        let budget = CompiledBudget::try_new(places, transitions, fork, join)?;
+        assert_eq!(*budget.places(), places);
+        assert_eq!(*budget.transitions(), transitions);
+        assert_eq!(*budget.fork_transitions(), fork);
+        assert_eq!(*budget.join_transitions(), join);
+    }
+
+    for (places, transitions, fork, join) in
+        [(2, 1, 1, 0), (2, 1, 0, 1), (2, 1, 1, 1), (2, 2, 1, 1)]
+    {
+        assert_eq!(
+            CompiledBudget::try_new(places, transitions, fork, join),
+            Err(CompiledBudgetError::MissingTask)
+        );
     }
 
     Ok(())

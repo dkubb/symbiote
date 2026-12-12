@@ -28,7 +28,8 @@ pub use crate::graph::{TaskGraph, TaskGraphError};
 pub use crate::graph::{arb_plan_filter, arb_task_graph, arb_task_status};
 pub use crate::parser::{PlanParseError, parse_plan_yaml};
 pub use crate::proofs::{
-    CompiledBudget, PETRI_MAX_INPUT_PORTS, PETRI_MAX_OUTPUT_PLACES, PETRI_MAX_PLACES,
-    PETRI_MAX_TRANSITIONS, PLAN_FIRST_TASK_CAP, PLAN_FORK_CAP_RAW, PLAN_JOIN_CAP_RAW, PlanTopology,
-    compiled_net_budget, is_topologically_ordered, task_capability_raw,
+    CompiledBudget, CompiledBudgetError, PETRI_MAX_INPUT_PORTS, PETRI_MAX_OUTPUT_PLACES,
+    PETRI_MAX_PLACES, PETRI_MAX_TRANSITIONS, PLAN_FIRST_TASK_CAP, PLAN_FORK_CAP_RAW,
+    PLAN_JOIN_CAP_RAW, PlanTopology, compiled_net_budget, is_topologically_ordered,
+    task_capability_raw,
 };

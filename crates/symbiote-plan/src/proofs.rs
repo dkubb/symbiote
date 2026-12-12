@@ -47,6 +47,12 @@ pub struct PlanTopology {
 
 /// Exact `Place` and `Transition` resource budget verified against `symbiote-petri` bounds.
 #[verin::model]
+#[verin::check(
+    MissingTask,
+    "a compiled budget must leave at least one task transition after synthetic fork/join",
+    exec = Self::check_has_task,
+    spec = Self::spec_has_task
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompiledBudget {
     /// Exact `Place` count in `2..=256`.
@@ -227,6 +233,32 @@ verin::verus! {
     }
 
     impl CompiledBudget {
+        /// Specification predicate enforcing that at least one `PlanTask` `Transition`
+        /// remains after accounting for synthetic `PlanFork` and `PlanJoin` counts.
+        pub open spec fn spec_has_task(
+            _places: usize,
+            transitions: usize,
+            fork: usize,
+            join: usize,
+        ) -> bool {
+            fork + join < transitions
+        }
+
+        /// Executable predicate matching [`Self::spec_has_task`].
+        #[inline]
+        const fn check_has_task(
+            places: &usize,
+            transitions: &usize,
+            fork: &usize,
+            join: &usize,
+        ) -> (ok: bool)
+            ensures
+                ok == Self::spec_has_task(*places, *transitions, *fork, *join),
+        {
+            let _ = places;
+            *fork < *transitions && *join < *transitions - *fork
+        }
+
         /// Return `true` when compilation inserts a synthetic `PlanFork` `Transition`.
         #[inline]
         #[must_use]
@@ -421,9 +453,9 @@ verin::verus! {
 #[cfg(test)]
 mod tests {
     use super::{
-        CompiledBudget, PETRI_MAX_INPUT_PORTS, PETRI_MAX_OUTPUT_PLACES, PETRI_MAX_PLACES,
-        PETRI_MAX_TRANSITIONS, PLAN_FIRST_TASK_CAP, PlanTopology, compiled_net_budget,
-        is_topologically_ordered, task_capability_raw,
+        CompiledBudget, CompiledBudgetError, PETRI_MAX_INPUT_PORTS, PETRI_MAX_OUTPUT_PLACES,
+        PETRI_MAX_PLACES, PETRI_MAX_TRANSITIONS, PLAN_FIRST_TASK_CAP, PlanTopology,
+        compiled_net_budget, is_topologically_ordered, task_capability_raw,
     };
 
     mod plan_topology {
@@ -527,6 +559,67 @@ mod tests {
             // Valid tight root/leaf-refined shapes: `roots + leaves <= tasks` and `roots + leaves > tasks`.
             assert!(PlanTopology::try_new(5, 8, 2, 2, 3, 3).is_ok());
             assert!(PlanTopology::try_new(4, 1, 3, 3, 1, 1).is_ok());
+        }
+    }
+
+    mod compiled_budget {
+        use super::*;
+
+        #[test]
+        fn accepts_budgets_with_at_least_one_task_and_rejects_missing_task() {
+            for (places, transitions, fork, join) in
+                [(2, 1, 0, 0), (2, 2, 1, 0), (2, 2, 0, 1), (2, 3, 1, 1), (256, 256, 1, 1)]
+            {
+                let budget = CompiledBudget::try_new(places, transitions, fork, join);
+                assert_eq!(
+                    budget.map(|b| (
+                        *b.places(),
+                        *b.transitions(),
+                        *b.fork_transitions(),
+                        *b.join_transitions(),
+                        b.has_fork(),
+                        b.has_join(),
+                    )),
+                    Ok((places, transitions, fork, join, fork == 1, join == 1))
+                );
+            }
+
+            for (places, transitions, fork, join) in
+                [(2, 1, 1, 0), (2, 1, 0, 1), (2, 1, 1, 1), (2, 2, 1, 1)]
+            {
+                assert_eq!(
+                    CompiledBudget::try_new(places, transitions, fork, join),
+                    Err(CompiledBudgetError::MissingTask)
+                );
+            }
+
+            assert!(CompiledBudget::try_new(1, 1, 0, 0).is_err());
+            assert!(CompiledBudget::try_new(257, 1, 0, 0).is_err());
+            assert!(CompiledBudget::try_new(2, 0, 0, 0).is_err());
+            assert!(CompiledBudget::try_new(2, 257, 0, 0).is_err());
+            assert!(CompiledBudget::try_new(2, 4, 2, 0).is_err());
+            assert!(CompiledBudget::try_new(2, 4, 0, 2).is_err());
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn serde_round_trips_valid_budgets_and_rejects_missing_task() {
+            let valid = CompiledBudget::try_new(6, 4, 1, 1);
+            assert!(valid.is_ok());
+            if let Ok(budget) = valid {
+                let encoded = serde_json::to_string(&budget);
+                assert!(encoded.is_ok());
+                if let Ok(json) = encoded {
+                    assert_eq!(serde_json::from_str::<CompiledBudget>(&json).ok(), Some(budget));
+                }
+            }
+
+            for (transitions, fork, join) in [(1, 1, 0), (1, 0, 1), (1, 1, 1), (2, 1, 1)] {
+                let raw = alloc::format!(
+                    r#"{{"places":2,"transitions":{transitions},"fork_transitions":{fork},"join_transitions":{join}}}"#
+                );
+                assert!(serde_json::from_str::<CompiledBudget>(&raw).is_err());
+            }
         }
     }
 
@@ -677,9 +770,35 @@ mod proptests {
     use proptest::prelude::*;
 
     use super::{
-        PETRI_MAX_INPUT_PORTS, PETRI_MAX_OUTPUT_PLACES, PETRI_MAX_PLACES, PETRI_MAX_TRANSITIONS,
-        PlanTopology, compiled_net_budget, task_capability_raw,
+        CompiledBudget, CompiledBudgetError, PETRI_MAX_INPUT_PORTS, PETRI_MAX_OUTPUT_PLACES,
+        PETRI_MAX_PLACES, PETRI_MAX_TRANSITIONS, PlanTopology, compiled_net_budget,
+        task_capability_raw,
     };
+
+    mod compiled_budget {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn try_new_matches_bounds_and_requires_task_transition(
+                places in 0usize..=260,
+                transitions in 0usize..=260,
+                fork in 0usize..=3,
+                join in 0usize..=3,
+            ) {
+                let fields_ok = (2..=256).contains(&places)
+                    && (1..=256).contains(&transitions)
+                    && fork <= 1
+                    && join <= 1;
+                let expected_ok = fields_ok && fork + join < transitions;
+                let res = CompiledBudget::try_new(places, transitions, fork, join);
+                prop_assert_eq!(res.is_ok(), expected_ok);
+                if fields_ok && !expected_ok {
+                    prop_assert_eq!(res, Err(CompiledBudgetError::MissingTask));
+                }
+            }
+        }
+    }
 
     proptest! {
         #[test]

@@ -70,3 +70,12 @@ Feature: Plan YAML to Validated WorkflowNet Compilation
       When parse_plan_yaml parses plan.yaml and TaskGraph::compile compiles Runnable and All subgraphs
       Then both compiled WorkflowNets pass WorkflowNet validation with complete TaskBinding catalogs
       And firing every Transition in topological order delivers one Token to exit with zero residual Tokens elsewhere
+
+  Rule: CompiledBudget enforces PetriNet bounds and leaves at least one PlanTask Transition
+
+    @PLAN-09
+    Scenario: CompiledBudget rejects synthetic fork and join counts with zero remaining PlanTask Transitions
+      Given CompiledBudget counts within Place, Transition, and synthetic fork or join bounds
+      When CompiledBudget::try_new validates each count tuple
+      Then tuples where fork_transitions plus join_transitions is strictly less than transitions succeed
+      And tuples with zero remaining PlanTask Transitions fail closed with MissingTask
