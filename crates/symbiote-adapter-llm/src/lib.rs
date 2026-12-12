@@ -8,6 +8,7 @@
 
 mod config;
 mod gateway;
+mod transport;
 
 pub use crate::config::{
     DEFAULT_TIMEOUT_SECS, EndpointUrl, HttpScheme, HttpSchemeError, ModelName, OpenResponsesConfig,
@@ -17,4 +18,7 @@ pub use crate::gateway::{
     ApiErrorDto, ContentPartDto, GatewayError, OutputItemDto, PROVIDER_RESPONSE_SCHEMA_NAME,
     ResponsesRequestDto, ResponsesResponseDto, TextConfigDto, TextFormatDto,
     build_responses_request, extract_output_text,
+};
+pub use crate::transport::{
+    CurlHttpTransport, FakeHttpTransport, HttpRequest, HttpResponse, HttpTransport, TransportError,
 };
