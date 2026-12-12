@@ -11,13 +11,13 @@ use vstd::prelude::View;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Capacity(usize);
 
-/// Bounded count of currently admitted in-flight `Job`s in `0..=65_536`.
-#[verin::domain(0..=65_536)]
+/// Bounded count of currently admitted in-flight `Job`s in `0..=2_147_483_647`.
+#[verin::domain(0..=2_147_483_647)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AdmissionCount(usize);
 
-/// Bounded count of queued `Created` `Job`s awaiting submission in `0..=65_536`.
-#[verin::domain(0..=65_536)]
+/// Bounded count of queued `Created` `Job`s awaiting submission in `0..=2_147_483_647`.
+#[verin::domain(0..=2_147_483_647)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CreatedJobCount(usize);
 
@@ -132,26 +132,26 @@ verin::verus! {
     }
 
     impl AdmissionCount {
-        /// Return the underlying raw `usize` admitted count in `0..=65_536`.
+        /// Return the underlying raw `usize` admitted count in `0..=2_147_483_647`.
         #[inline]
         #[must_use]
         pub const fn as_usize(self) -> (out: usize)
             ensures
                 out == self@,
-                out <= 65_536,
+                out <= 2_147_483_647,
         {
             *self.as_inner()
         }
     }
 
     impl CreatedJobCount {
-        /// Return the underlying raw `usize` created-job count in `0..=65_536`.
+        /// Return the underlying raw `usize` created-job count in `0..=2_147_483_647`.
         #[inline]
         #[must_use]
         pub const fn as_usize(self) -> (out: usize)
             ensures
                 out == self@,
-                out <= 65_536,
+                out <= 2_147_483_647,
         {
             *self.as_inner()
         }
@@ -203,13 +203,15 @@ mod tests {
         use super::*;
 
         #[test]
-        fn enforces_bounds_0_to_65_536() {
+        fn enforces_bounds_0_to_2_147_483_647() {
             let zero = AdmissionCount::const_new::<0>();
-            let max = AdmissionCount::const_new::<65_536>();
+            let above_legacy = AdmissionCount::const_new::<100_000>();
+            let max = AdmissionCount::const_new::<2_147_483_647>();
             assert_eq!(zero.as_usize(), 0);
-            assert_eq!(max.as_usize(), 65_536);
+            assert_eq!(above_legacy.as_usize(), 100_000);
+            assert_eq!(max.as_usize(), 2_147_483_647);
             assert_eq!(AdmissionCount::try_new(4).map(AdmissionCount::as_usize), Ok(4));
-            assert!(AdmissionCount::try_new(65_537).is_err());
+            assert!(AdmissionCount::try_new(2_147_483_648).is_err());
         }
     }
 
@@ -217,13 +219,15 @@ mod tests {
         use super::*;
 
         #[test]
-        fn enforces_bounds_0_to_65_536() {
+        fn enforces_bounds_0_to_2_147_483_647() {
             let zero = CreatedJobCount::const_new::<0>();
-            let max = CreatedJobCount::const_new::<65_536>();
+            let above_legacy = CreatedJobCount::const_new::<100_000>();
+            let max = CreatedJobCount::const_new::<2_147_483_647>();
             assert_eq!(zero.as_usize(), 0);
-            assert_eq!(max.as_usize(), 65_536);
+            assert_eq!(above_legacy.as_usize(), 100_000);
+            assert_eq!(max.as_usize(), 2_147_483_647);
             assert_eq!(CreatedJobCount::try_new(7).map(CreatedJobCount::as_usize), Ok(7));
-            assert!(CreatedJobCount::try_new(65_537).is_err());
+            assert!(CreatedJobCount::try_new(2_147_483_648).is_err());
         }
     }
 
@@ -320,7 +324,8 @@ mod tests {
             }
             assert!(serde_json::from_str::<BlockedCounts>(r#"{"admitted":0,"queued":0}"#).is_err());
             assert!(
-                serde_json::from_str::<BlockedCounts>(r#"{"admitted":65537,"queued":0}"#).is_err()
+                serde_json::from_str::<BlockedCounts>(r#"{"admitted":2147483648,"queued":0}"#)
+                    .is_err()
             );
         }
     }
@@ -495,8 +500,13 @@ mod proptests {
 
         proptest! {
             #[test]
-            fn try_new_matches_inclusive_bound(raw in 0usize..=70_000) {
-                let expected = raw <= 65_536;
+            fn try_new_matches_inclusive_bound(
+                raw in prop_oneof![
+                    0usize..=100_000,
+                    2_147_483_600usize..=2_147_483_700,
+                ]
+            ) {
+                let expected = raw <= 2_147_483_647;
                 let res = AdmissionCount::try_new(raw);
                 prop_assert_eq!(res.is_ok(), expected);
                 if let Ok(val) = res {
@@ -511,8 +521,13 @@ mod proptests {
 
         proptest! {
             #[test]
-            fn try_new_matches_inclusive_bound(raw in 0usize..=70_000) {
-                let expected = raw <= 65_536;
+            fn try_new_matches_inclusive_bound(
+                raw in prop_oneof![
+                    0usize..=100_000,
+                    2_147_483_600usize..=2_147_483_700,
+                ]
+            ) {
+                let expected = raw <= 2_147_483_647;
                 let res = CreatedJobCount::try_new(raw);
                 prop_assert_eq!(res.is_ok(), expected);
                 if let Ok(val) = res {

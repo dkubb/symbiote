@@ -75,10 +75,10 @@ pub fn plan_submissions<R: Ranker>(
 ) -> SessionDisposition {
     let created = view.created_jobs();
     let admitted_raw = view.admission_count();
-    let admitted =
-        AdmissionCount::try_new(admitted_raw).unwrap_or(AdmissionCount::const_new::<65_536>());
-    let created_count =
-        CreatedJobCount::try_new(created.len()).unwrap_or(CreatedJobCount::const_new::<65_536>());
+    let admitted = AdmissionCount::try_new(admitted_raw)
+        .unwrap_or(AdmissionCount::const_new::<2_147_483_647>());
+    let created_count = CreatedJobCount::try_new(created.len())
+        .unwrap_or(CreatedJobCount::const_new::<2_147_483_647>());
     let available_raw = remaining_capacity(policy.capacity(), admitted);
     let available =
         AvailableCapacity::try_new(available_raw).unwrap_or(AvailableCapacity::const_new::<0>());
@@ -128,9 +128,9 @@ pub fn verify_ranked_prefix<R: Ranker>(
 ) -> bool {
     let created = view.created_jobs();
     let admitted = AdmissionCount::try_new(view.admission_count())
-        .unwrap_or(AdmissionCount::const_new::<65_536>());
-    let created_count =
-        CreatedJobCount::try_new(created.len()).unwrap_or(CreatedJobCount::const_new::<65_536>());
+        .unwrap_or(AdmissionCount::const_new::<2_147_483_647>());
+    let created_count = CreatedJobCount::try_new(created.len())
+        .unwrap_or(CreatedJobCount::const_new::<2_147_483_647>());
     let max_batch = selected_count(policy.capacity(), admitted, created_count);
     if submitted_batch.len() > max_batch {
         return false;
@@ -466,6 +466,127 @@ mod test_support {
                 }),
         }
     }
+
+    fn enlarged_generator_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+        let p1 = PlaceId::const_new::<1>();
+        let p_loop = PlaceId::const_new::<2>();
+        let p2 = PlaceId::const_new::<3>();
+        let p3 = PlaceId::const_new::<4>();
+        let mut gen_outputs = Vec::with_capacity(64);
+        gen_outputs.push(p_loop);
+        gen_outputs.resize(64, p2);
+        let t_start = Transition::try_atomic(
+            TransitionId::const_new::<1>(),
+            vec![InputPort::dependency(p1, None)],
+            vec![p_loop],
+            CapabilityId::const_new::<1>(),
+        )
+        .ok();
+        let t_gen = Transition::try_atomic(
+            TransitionId::const_new::<2>(),
+            vec![InputPort::dependency(p_loop, None)],
+            gen_outputs,
+            CapabilityId::const_new::<2>(),
+        )
+        .ok();
+        let t_work = Transition::try_atomic(
+            TransitionId::const_new::<3>(),
+            vec![InputPort::dependency(p2, None)],
+            vec![p3],
+            CapabilityId::const_new::<3>(),
+        )
+        .ok();
+        t_start
+            .zip(t_gen)
+            .zip(t_work)
+            .and_then(|((s, g), w)| PetriNet::try_new(vec![p1, p_loop, p2, p3], vec![s, g, w]).ok())
+            .and_then(|net| WorkflowNet::try_new(net, p1, p3, Vec::new()).ok())
+    }
+
+    pub(super) fn build_enlarged_created_state(work_jobs: usize) -> Option<ExecutionState> {
+        let workflow = enlarged_generator_workflow()?;
+        let ctx = ContextId::const_new::<1>();
+        let tag = GuardTag::const_new::<1>();
+        let mut state = ExecutionState::with_max_events(work_jobs.saturating_add(16_384));
+        let mut seq: u64 = 0;
+        let mut apply_cmd = |cmd: Command| -> Option<()> {
+            seq += 1;
+            let eid = EventId::try_new(1, seq).ok()?;
+            drop(state.apply(Proposal::new(eid, cmd)).ok()?);
+            Some(())
+        };
+
+        apply_cmd(Command::StartSession {
+            session: SessionId::const_new::<1>(),
+            workflow,
+            initial_context_id: ctx,
+            entry_outcome: tag,
+        })?;
+
+        let mut next_job_id: u64 = 1;
+        let start_job = JobId::const_new::<1>();
+        for cmd in [
+            Command::CreateJob {
+                scope: ROOT_SCOPE_ID,
+                job: start_job,
+                transition: TransitionId::const_new::<1>(),
+                selected_indices: vec![0],
+            },
+            Command::SubmitJob { job: start_job },
+            Command::MarkRunning { job: start_job },
+            Command::ReportSuccess {
+                job: start_job,
+                outcome: tag,
+                output_context_id: ctx,
+                proposed_expansion: None,
+            },
+        ] {
+            apply_cmd(cmd)?;
+        }
+
+        let mut created_work: usize = 0;
+        let mut first_work_job: Option<JobId> = None;
+        while created_work < work_jobs {
+            next_job_id += 1;
+            let gen_job = JobId::try_new(next_job_id).ok()?;
+            for cmd in [
+                Command::CreateJob {
+                    scope: ROOT_SCOPE_ID,
+                    job: gen_job,
+                    transition: TransitionId::const_new::<2>(),
+                    selected_indices: vec![0],
+                },
+                Command::SubmitJob { job: gen_job },
+                Command::MarkRunning { job: gen_job },
+                Command::ReportSuccess {
+                    job: gen_job,
+                    outcome: tag,
+                    output_context_id: ctx,
+                    proposed_expansion: None,
+                },
+            ] {
+                apply_cmd(cmd)?;
+            }
+
+            let batch = (work_jobs - created_work).min(63);
+            for remaining_in_batch in (0..batch).rev() {
+                next_job_id += 1;
+                let work_job = JobId::try_new(next_job_id).ok()?;
+                if first_work_job.is_none() {
+                    first_work_job = Some(work_job);
+                }
+                apply_cmd(Command::CreateJob {
+                    scope: ROOT_SCOPE_ID,
+                    job: work_job,
+                    transition: TransitionId::const_new::<3>(),
+                    selected_indices: vec![remaining_in_batch],
+                })?;
+                created_work += 1;
+            }
+        }
+        apply_cmd(Command::SubmitJob { job: first_work_job? })?;
+        Some(state)
+    }
 }
 
 #[cfg(test)]
@@ -479,8 +600,8 @@ mod tests {
     use symbiote_petri::{GuardTag, PlaceId, TransitionId};
 
     use super::test_support::{
-        apply_all, build_parallel_state, build_ready_work_state, guarded_with_sibling,
-        single_atomic_workflow,
+        apply_all, build_enlarged_created_state, build_parallel_state, build_ready_work_state,
+        guarded_with_sibling, single_atomic_workflow,
     };
     use super::{SessionDisposition, plan_submissions, rank_created_jobs, verify_ranked_prefix};
     use crate::domain::{
@@ -824,6 +945,21 @@ mod tests {
                 });
             assert_eq!(checked, Some(()));
         }
+
+        #[test]
+        fn preserves_exact_blocked_counts_above_65536_on_enlarged_event_log() {
+            let checked = build_enlarged_created_state(65_538).map(|state| {
+                let policy = SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker);
+                let disposition = plan_submissions(&state.view(), &policy);
+                assert!(matches!(
+                    disposition,
+                    SessionDisposition::Blocked(counts)
+                        if counts.admitted().as_usize() == 1
+                            && counts.queued().as_usize() == 65_537
+                ));
+            });
+            assert_eq!(checked, Some(()));
+        }
     }
 
     mod verify_ranked_prefix {
@@ -1034,9 +1170,9 @@ mod proptests {
                         let expected_selected = selected_count(
                             cap,
                             AdmissionCount::try_new(admitted)
-                                .unwrap_or(AdmissionCount::const_new::<65_536>()),
+                                .unwrap_or(AdmissionCount::const_new::<2_147_483_647>()),
                             CreatedJobCount::try_new(created.len())
-                                .unwrap_or(CreatedJobCount::const_new::<65_536>()),
+                                .unwrap_or(CreatedJobCount::const_new::<2_147_483_647>()),
                         );
 
                         let disp = if use_cap_ranker {
@@ -1112,9 +1248,9 @@ mod proptests {
                         let max_batch = selected_count(
                             cap,
                             AdmissionCount::try_new(view.admission_count())
-                                .unwrap_or(AdmissionCount::const_new::<65_536>()),
+                                .unwrap_or(AdmissionCount::const_new::<2_147_483_647>()),
                             CreatedJobCount::try_new(created.len())
-                                .unwrap_or(CreatedJobCount::const_new::<65_536>()),
+                                .unwrap_or(CreatedJobCount::const_new::<2_147_483_647>()),
                         );
                         let check_with = |ranked: Vec<JobId>,
                                           verify: &dyn Fn(&[JobId]) -> bool| {

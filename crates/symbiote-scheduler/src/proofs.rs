@@ -368,7 +368,8 @@ mod tests {
             assert_eq!(remaining_capacity(cap, AdmissionCount::const_new::<3>()), 1);
             assert_eq!(remaining_capacity(cap, AdmissionCount::const_new::<4>()), 0);
             assert_eq!(remaining_capacity(cap, AdmissionCount::const_new::<5>()), 0);
-            assert_eq!(remaining_capacity(cap, AdmissionCount::const_new::<65_536>()), 0);
+            assert_eq!(remaining_capacity(cap, AdmissionCount::const_new::<100_000>()), 0);
+            assert_eq!(remaining_capacity(cap, AdmissionCount::const_new::<2_147_483_647>()), 0);
         }
     }
 
