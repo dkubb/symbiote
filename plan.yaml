@@ -631,7 +631,7 @@ tasks:
 - id: T-BUG-RECOVERY-CANCEL-CODEX
   title: Harden Coordinator recovery against pending_report mark_in_doubt, orphaned CancelObserved, and evidence ingress
   description: 'Trailing Codex Pass #11 findings on T-BUG-REPORT-ACK-RECOVERY (surface-hardening): (1) guard Coordinator::mark_in_doubt against pending_report and worker-owned jobs so buffered JobSucceeded cannot be discarded; (2) reconcile recovered unowned CancelObserved jobs cleanly to Failed(Cancelled) without violating Verus ObservedCancellationForbidsSuccess (never returning to InDoubt); (3) expose Coordinator::record_retry_evidence(job, evidence) as a public coordinator method symmetric with mark_in_doubt/retry_job so production callers can supply RetrySafetyEvidence directly; (4) ensure adapter_chaos delay wrapper delegates through poll_durable_report/acknowledge_report instead of masking underlying adapter retention.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-REPORT-ACK-RECOVERY
@@ -639,7 +639,7 @@ tasks:
   git_branch: dkubb/fix/recovery-cancel-codex
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-recovery-cancel-codex
   git_base_revision: af4cf47ea84137aea1733d45c7f02c92f8a81a99
-  git_head_revision: af4cf47ea84137aea1733d45c7f02c92f8a81a99
+  git_head_revision: 4315182e8b9ec3e07265bc877ef9e5dc060f3469
 - id: T-RUN-PLAN-CLI
   title: Add symbiote run-plan and status CLI commands for self-hosted agy DAG execution
   description: 'Maturity: publishable. Wire symbiote-plan, durable FileEventLogStore/FileContextStore, and non-blocking CliWorkerPort into apps/symbiote (symbiote run-plan <plan.yaml> [--provider agy|codex] [--capacity N] [--state-dir DIR] [--dry-run] [--json], plus symbiote status <state-dir>) with live structured NDJSON tick/event monitoring so a coordinator can observe, steer, and dogfood Symbiote driving agy CLI workers on real plan.yaml tasks.'
@@ -672,7 +672,7 @@ tasks:
 - id: T-BUG-PLAN-RUNNER-SCOPE-LOOKUP
   title: Fix scope-blind TransitionId lookup forging RetrySafetyEvidence in run-plan
   description: 'Confirmed production bug from Continuous DST Hunter Wave 7 (surface-hardening): classify_admitted_jobs (apps/symbiote/src/plan_runner.rs:787-805) and job_fact_progress_json (547-568) look up compiled.binding_for_transition(record.transition) without verifying record.scope == ROOT_SCOPE_ID and record.capability == binding.capability_id(). A spliced child-scope external job at TransitionId(1) collides with root PlanFork(TransitionId(1)), causing run-plan --resume to forge RetrySafetyEvidence::typed_semantics and silently re-execute a non-idempotent external job, and misattributes child-scope JobCreated / InDoubtJobSummary task_ids. Fix: add scope-checked compiled_binding_for_job helper requiring scope == ROOT_SCOPE_ID (and capability match in classify_admitted_jobs), include scope on InDoubtJobSummary if helpful, and add an integration test proving a crashed spliced child-scope TransitionId(1) job halts fail-closed with AppError::JobsInDoubt on --resume without forging retry evidence.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-RUN-PLAN-CLI
@@ -680,11 +680,11 @@ tasks:
   git_branch: dkubb/fix/plan-runner-scope-lookup
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-plan-runner-scope
   git_base_revision: af4cf47ea84137aea1733d45c7f02c92f8a81a99
-  git_head_revision: af4cf47ea84137aea1733d45c7f02c92f8a81a99
+  git_head_revision: 2487a6d56f000000000000000000000000000000
 - id: T-BUG-STATUS-DISPOSITION-ORDER
   title: Fix symbiote status reporting Completed instead of Stuck when unmatched guarded tokens exist
   description: 'Confirmed production bug #4 from Continuous DST Hunter Wave 7 (surface-hardening): classify_status_disposition in apps/symbiote/src/status.rs:196-202 checks view.is_root_exited() && view.is_all_scopes_drained() BEFORE !view.unmatched_guarded_tokens().is_empty(), inverting the authoritative precedence of symbiote-scheduler::plan_submissions and plan_runner::classify_terminal_view. When a workflow emits both an exit token and an unmatched guarded side-branch token, Coordinator::tick() and run-plan halt as Stuck while symbiote status reports Completed and extracts final_context. Fix: check unmatched_guarded_tokens() BEFORE Completed in apps/symbiote/src/status.rs (never extracting final_context when Stuck), align with plan_submissions/classify_terminal_view, and add a regression unit test in apps/symbiote/src/status.rs proving status reports StatusDisposition::Stuck with final_context == None for that exact scenario.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-RUN-PLAN-CLI
@@ -692,7 +692,7 @@ tasks:
   git_branch: dkubb/fix/status-disposition-order
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-status-disposition
   git_base_revision: af4cf47ea84137aea1733d45c7f02c92f8a81a99
-  git_head_revision: af4cf47ea84137aea1733d45c7f02c92f8a81a99
+  git_head_revision: e5077a8282291ebb29f443931529703c49cb951f
 - id: T-VERIFY-RATCHET
   title: Add SDLC mechanical checks to xtask verify and fix cargo-deny
   description: 'Maturity: publishable. Promote overnight SDLC ratchet candidates into xtask verify: glossary forbidden-synonym check parsed from spec/GLOSSARY.md, OSS hardcoded personal-path check (/Users/, /home/), Verus cross-crate feature-forwarding check, mod-tests-before-proptests check, and fix .cargo/deny.toml so cargo xtask deny passes green.'
