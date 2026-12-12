@@ -167,6 +167,41 @@ impl FileEventLogStore {
         })
     }
 
+    /// Read and validate `<dir>/event_log.jsonl` without acquiring the exclusive
+    /// writer lock, enabling live read-only inspection while a `Session` runs.
+    ///
+    /// Complete newline-terminated lines undergo the exact same causal, depth,
+    /// duplicate, and size checks as [`Self::open`]. An incomplete trailing line
+    /// without a terminating newline (as observed if an active writer is mid-flush)
+    /// is ignored rather than treated as corruption.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Backend`] when `dir` is invalid or missing,
+    /// `event_log.jsonl` does not exist or cannot be read, or any complete line
+    /// fails validation.
+    pub fn load_snapshot_readonly(dir: impl AsRef<Path>) -> Result<EventLogSnapshot, StoreError> {
+        let dir = dir.as_ref();
+        ensure_existing_session_dir(dir)?;
+        let path = dir.join(EVENT_LOG_FILE_NAME);
+        let file = File::open(&path)
+            .map_err(|err| io_backend_error("open event log read-only", &path, &err))?;
+        let replayed = parse_event_log_reader_with_policy(
+            BufReader::new(&file),
+            &path,
+            EventLogReplayLimits {
+                line_bytes: MAX_EVENT_LOG_LINE_BYTES,
+                rejected_events: MAX_REJECTED_EVENTS,
+                rejected_reason_bytes: MAX_REJECTED_REASON_TOTAL_BYTES,
+            },
+            TrailingLinePolicy::IgnoreIncomplete,
+        )?;
+        Ok(EventLogSnapshot {
+            accepted: replayed.accepted,
+            rejected: replayed.rejected.into_iter().map(|(id, _)| id).collect(),
+        })
+    }
+
     fn ensure_not_poisoned(&self) -> Result<(), StoreError> {
         if let Some(reason) = &self.poisoned_reason {
             return Err(StoreError::Backend(format!("event log store is poisoned: {reason}")));
@@ -348,11 +383,31 @@ fn ensure_session_dir(dir: &Path) -> Result<(), StoreError> {
     fs::create_dir_all(dir).map_err(|err| io_backend_error("create session directory", dir, &err))
 }
 
+fn ensure_existing_session_dir(dir: &Path) -> Result<(), StoreError> {
+    if dir.as_os_str().is_empty() {
+        return Err(StoreError::Backend("session directory path must not be empty".to_owned()));
+    }
+    if !dir.is_dir() {
+        return Err(StoreError::Backend(format!(
+            "session directory `{}` does not exist or is not a directory",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrailingLinePolicy {
+    FailClosed,
+    IgnoreIncomplete,
+}
+
 fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     path: &Path,
     max_line_bytes: usize,
     line_num: usize,
+    trailing_policy: TrailingLinePolicy,
 ) -> Result<Option<Vec<u8>>, StoreError> {
     let limit = u64::try_from(max_line_bytes).unwrap_or(u64::MAX).saturating_add(1);
     let mut buf = Vec::new();
@@ -370,6 +425,9 @@ fn read_bounded_line<R: BufRead>(
         )));
     }
     if !buf.ends_with(b"\n") {
+        if trailing_policy == TrailingLinePolicy::IgnoreIncomplete {
+            return Ok(None);
+        }
         return Err(StoreError::Backend(format!(
             "event log `{}` line {line_num} is truncated without trailing newline",
             path.display()
@@ -408,15 +466,26 @@ fn check_rejected_bounds(
 }
 
 fn parse_event_log_reader<R: BufRead>(
+    reader: R,
+    path: &Path,
+    limits: EventLogReplayLimits,
+) -> Result<ReplayedLog, StoreError> {
+    parse_event_log_reader_with_policy(reader, path, limits, TrailingLinePolicy::FailClosed)
+}
+
+fn parse_event_log_reader_with_policy<R: BufRead>(
     mut reader: R,
     path: &Path,
     limits: EventLogReplayLimits,
+    trailing_policy: TrailingLinePolicy,
 ) -> Result<ReplayedLog, StoreError> {
     let mut replayed = ReplayedLog::empty();
     let mut causal_log: EventLog<Fact> = EventLog::new();
     let mut line_num = 0usize;
 
-    while let Some(line) = read_bounded_line(&mut reader, path, limits.line_bytes, line_num + 1)? {
+    while let Some(line) =
+        read_bounded_line(&mut reader, path, limits.line_bytes, line_num + 1, trailing_policy)?
+    {
         line_num += 1;
         let raw_line_len = u64::try_from(line.len()).unwrap_or(u64::MAX).saturating_add(1);
         replayed.committed_len = replayed.committed_len.saturating_add(raw_line_len);
@@ -781,6 +850,39 @@ impl FileContextLog {
         ))
     }
 
+    /// Read and replay `<dir>/contexts.jsonl` without acquiring the exclusive
+    /// writer lock, enabling live read-only inspection while a `Session` runs.
+    ///
+    /// Returns an empty [`ContextStore`] when `contexts.jsonl` does not yet exist.
+    /// Ignores an incomplete trailing line without `\n` if caught mid-flush while
+    /// failing closed on corrupt complete lines or bound violations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Backend`] when `dir` is invalid or missing, I/O fails,
+    /// or any complete line fails validation.
+    pub fn load_readonly<Item: PartialEq + serde::de::DeserializeOwned>(
+        dir: impl AsRef<Path>,
+    ) -> Result<ContextStore<Item>, StoreError> {
+        let dir = dir.as_ref();
+        ensure_existing_session_dir(dir)?;
+        let path = dir.join(CONTEXT_LOG_FILE_NAME);
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(ContextStore::new()),
+            Err(err) => return Err(io_backend_error("open context log read-only", &path, &err)),
+        };
+        let (store, _, _, _) = parse_context_log_reader_with_policy::<_, Item>(
+            BufReader::new(&file),
+            &path,
+            MAX_CONTEXT_LOG_LINE_BYTES,
+            MAX_CONTEXT_LOG_ENTRIES,
+            MAX_CONTEXT_LOG_LINES,
+            TrailingLinePolicy::IgnoreIncomplete,
+        )?;
+        Ok(store)
+    }
+
     fn ensure_not_poisoned(&self) -> Result<(), StoreError> {
         if let Some(reason) = &self.poisoned_reason {
             return Err(StoreError::Backend(format!("context log is poisoned: {reason}")));
@@ -910,18 +1012,41 @@ impl<Item: serde::Serialize> ContextStoreSink<Item> for FileContextLog {
 }
 
 fn parse_context_log_reader<R: BufRead, Item: PartialEq + serde::de::DeserializeOwned>(
+    reader: R,
+    path: &Path,
+    max_line_bytes: usize,
+    max_entries: usize,
+    max_lines: usize,
+) -> Result<(ContextStore<Item>, BTreeSet<ContextId>, u64, usize), StoreError> {
+    parse_context_log_reader_with_policy(
+        reader,
+        path,
+        max_line_bytes,
+        max_entries,
+        max_lines,
+        TrailingLinePolicy::FailClosed,
+    )
+}
+
+fn parse_context_log_reader_with_policy<
+    R: BufRead,
+    Item: PartialEq + serde::de::DeserializeOwned,
+>(
     mut reader: R,
     path: &Path,
     max_line_bytes: usize,
     max_entries: usize,
     max_lines: usize,
+    trailing_policy: TrailingLinePolicy,
 ) -> Result<(ContextStore<Item>, BTreeSet<ContextId>, u64, usize), StoreError> {
     let mut entries = Vec::new();
     let mut watermark: Option<Option<ContextId>> = None;
     let mut committed_len = 0u64;
     let mut line_num = 0usize;
 
-    while let Some(line) = read_bounded_line(&mut reader, path, max_line_bytes, line_num + 1)? {
+    while let Some(line) =
+        read_bounded_line(&mut reader, path, max_line_bytes, line_num + 1, trailing_policy)?
+    {
         if line_num >= max_lines {
             return Err(StoreError::Backend(format!(
                 "context log `{}` line count exceeds maximum {max_lines}",
@@ -993,6 +1118,18 @@ impl SessionPersistence {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, StoreError> {
         let dir = dir.as_ref().to_path_buf();
         ensure_session_dir(&dir)?;
+        Ok(Self { dir })
+    }
+
+    /// Validate an existing `Session` directory at `dir` without creating it or
+    /// acquiring any writer locks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Backend`] when `dir` is empty, does not exist, or is not a directory.
+    pub fn open_readonly(dir: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let dir = dir.as_ref().to_path_buf();
+        ensure_existing_session_dir(&dir)?;
         Ok(Self { dir })
     }
 
@@ -1068,6 +1205,32 @@ impl SessionPersistence {
         &self,
     ) -> Result<ContextStore<Item>, StoreError> {
         load_context_store(self.contexts_path())
+    }
+
+    /// Read and validate `<dir>/event_log.jsonl` without acquiring the exclusive
+    /// writer lock, allowing live inspection while a `Session` runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the event log is missing, unreadable, or corrupt.
+    pub fn load_readonly_event_log_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+        FileEventLogStore::load_snapshot_readonly(&self.dir)
+    }
+
+    /// Read and replay `<dir>/contexts.jsonl` (falling back to `<dir>/contexts.json`
+    /// when no append-only context log exists) without acquiring writer locks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the stored contexts fail reading or validation.
+    pub fn load_readonly_contexts<Item: serde::de::DeserializeOwned + PartialEq>(
+        &self,
+    ) -> Result<ContextStore<Item>, StoreError> {
+        if self.context_log_path().exists() {
+            FileContextLog::load_readonly(&self.dir)
+        } else {
+            self.load_contexts()
+        }
     }
 }
 
@@ -2247,6 +2410,120 @@ mod tests {
                 assert!(reopened.is_ok(), "reopen failed while dup fd lived: {reopened:?}");
                 drop(reopened);
                 drop(dup_fd);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod readonly_inspection {
+        use std::io::Write as _;
+
+        use super::*;
+
+        #[test]
+        fn inspects_live_locked_session_and_ignores_incomplete_trailing_line() {
+            let dir = TempSessionDir::new("readonly-live");
+            let checked = (|| -> Option<()> {
+                let (ev1, ev2) = sample_two_accepted()?;
+                let rej_id = EventId::try_new(2, 1).ok()?;
+                let persistence = SessionPersistence::open(dir.path()).ok()?;
+
+                // Hold both exclusive writer locks simultaneously.
+                let mut event_store = persistence.open_event_log().ok()?;
+                let (mut context_log, mut contexts) =
+                    persistence.open_context_log::<String>().ok()?;
+
+                let c1 = Context::try_new(vec!["goal".to_owned()]).ok()?;
+                let id1 = contexts
+                    .intern_with_persist(c1.clone(), |id, ctx| context_log.persist_context(id, ctx))
+                    .ok()?
+                    .ok()?;
+                assert_eq!(event_store.persist_accepted(&ev1), Ok(()));
+                assert_eq!(event_store.persist_rejected(rej_id, "late"), Ok(()));
+                assert_eq!(event_store.persist_accepted(&ev2), Ok(()));
+
+                // Live read-only inspection succeeds without lock contention.
+                let ro = SessionPersistence::open_readonly(dir.path()).ok()?;
+                let snap = ro.load_readonly_event_log_snapshot().ok()?;
+                assert_eq!(snap.accepted, vec![ev1.clone(), ev2.clone()]);
+                assert_eq!(snap.rejected, vec![rej_id]);
+
+                let ro_contexts = ro.load_readonly_contexts::<String>().ok()?;
+                assert_eq!(ro_contexts.get(id1), Some(&c1));
+
+                // Simulate mid-flush partial trailing line without '\n' on both logs.
+                drop(event_store);
+                drop(context_log);
+                let mut ev_append =
+                    fs::OpenOptions::new().append(true).open(ro.event_log_path()).ok()?;
+                ev_append.write_all(br#"{"kind":"rejected","id":"partial"#).ok()?;
+                let mut ctx_append =
+                    fs::OpenOptions::new().append(true).open(ro.context_log_path()).ok()?;
+                ctx_append.write_all(br#"{"kind":"entry","id":99"#).ok()?;
+
+                // Strict writer open rejects truncated trailing lines, while read-only ignores them.
+                assert!(FileEventLogStore::open(dir.path()).is_err());
+                assert!(FileContextLog::open::<String>(dir.path()).is_err());
+                let partial_snap = ro.load_readonly_event_log_snapshot().ok()?;
+                assert_eq!(partial_snap.accepted, vec![ev1, ev2]);
+                assert_eq!(partial_snap.rejected, vec![rej_id]);
+                let partial_ctx = ro.load_readonly_contexts::<String>().ok()?;
+                assert_eq!(partial_ctx.get(id1), Some(&c1));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn falls_back_to_contexts_json_and_fails_closed_on_missing_or_corrupt_files() {
+            let checked = (|| -> Option<()> {
+                // Empty and nonexistent paths fail closed without creating directories.
+                assert!(matches!(
+                    SessionPersistence::open_readonly(""),
+                    Err(StoreError::Backend(_))
+                ));
+                let missing = TempSessionDir::new("readonly-missing");
+                assert!(matches!(
+                    SessionPersistence::open_readonly(missing.path()),
+                    Err(StoreError::Backend(_))
+                ));
+                assert!(!missing.path().exists());
+
+                // Existing directory without event_log.jsonl fails event log read-only load,
+                // returns empty ContextStore for FileContextLog::load_readonly, and loads
+                // contexts.json fallback via SessionPersistence::load_readonly_contexts.
+                let dir = TempSessionDir::new("readonly-fallback");
+                let persistence = SessionPersistence::open(dir.path()).ok()?;
+                let ro = SessionPersistence::open_readonly(dir.path()).ok()?;
+                assert!(matches!(
+                    ro.load_readonly_event_log_snapshot(),
+                    Err(StoreError::Backend(_))
+                ));
+                assert_eq!(
+                    FileContextLog::load_readonly::<String>(dir.path()).map(|c| c.entries().len()),
+                    Ok(0)
+                );
+
+                let mut store = ContextStore::new();
+                let ctx = Context::try_new(vec!["snapshot-only".to_owned()]).ok()?;
+                let id = store.intern(ctx.clone()).ok()?;
+                assert_eq!(persistence.save_contexts(&store), Ok(()));
+                let fallback = ro.load_readonly_contexts::<String>().ok()?;
+                assert_eq!(fallback.get(id), Some(&ctx));
+
+                // Directory in place of contexts.jsonl fails closed on open.
+                let bad_ctx_dir = TempSessionDir::new("readonly-bad-ctx");
+                fs::create_dir_all(bad_ctx_dir.path().join(CONTEXT_LOG_FILE_NAME)).ok()?;
+                assert!(matches!(
+                    FileContextLog::load_readonly::<String>(bad_ctx_dir.path()),
+                    Err(StoreError::Backend(_))
+                ));
+                assert!(matches!(
+                    SessionPersistence::open_readonly(bad_ctx_dir.path())
+                        .and_then(|p| p.load_readonly_contexts::<String>()),
+                    Err(StoreError::Backend(_))
+                ));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
