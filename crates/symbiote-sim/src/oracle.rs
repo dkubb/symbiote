@@ -3,6 +3,7 @@
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 
+use symbiote_context::ContextStore;
 use symbiote_event_log::{Accepted, CausalRecord, EventId};
 use symbiote_kernel::{
     CapabilityId, CreatedJobSummary, ExecutionState, ExecutionView, Fact, JobId, JobRecord,
@@ -200,6 +201,20 @@ impl InvariantOracle {
         check_step_invariants(view, capacity)
     }
 
+    /// Verify step-level admission capacity, `EventLog` disjointness, `ContextStore`
+    /// bijection, and full context-verified `ExecutionState::replay_with_contexts` parity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OracleError`] if any invariant or context-verified replay check fails.
+    pub fn check_step_invariants_with_contexts<Item: Clone + Eq>(
+        view: &ExecutionView<'_>,
+        contexts: &ContextStore<Item>,
+        capacity: Capacity,
+    ) -> Result<(), OracleError> {
+        check_step_invariants_with_contexts(view, contexts, capacity)
+    }
+
     /// Verify `EventLogStore` snapshot parity against the live [`ExecutionView`].
     ///
     /// # Errors
@@ -257,6 +272,23 @@ impl InvariantOracle {
         trials: usize,
     ) -> Result<ConfluenceReport, OracleError> {
         verify_replay_confluence(snapshot, seed, trials)
+    }
+
+    /// Verify that `trials` random valid causal linearizations of `snapshot.accepted`
+    /// replay via [`ExecutionState::replay_with_contexts`] against `contexts` to an
+    /// identical [`StateFingerprint`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OracleError`] if the snapshot has overlapping accepted/rejected IDs,
+    /// fails context-verified replay, or produces a differing [`StateFingerprint`].
+    pub fn verify_replay_confluence_with_contexts<Item: Clone + Eq>(
+        snapshot: &EventLogSnapshot,
+        contexts: &ContextStore<Item>,
+        seed: u64,
+        trials: usize,
+    ) -> Result<ConfluenceReport, OracleError> {
+        verify_replay_confluence_with_contexts(snapshot, contexts, seed, trials)
     }
 }
 
@@ -358,6 +390,43 @@ pub fn check_step_invariants(
     check_disjoint_event_ids(&accepted_ids, &rejected_ids)
         .and_then(|()| {
             ExecutionState::replay(view.event_log().accepted()).map_err(OracleError::ReplayFailed)
+        })
+        .and_then(|replayed| {
+            let replayed_fp = StateFingerprint::from_view(&replayed.view());
+            check_fingerprint_match(&live_fp, &replayed_fp)
+        })
+}
+
+/// Check admission capacity, accepted/rejected `EventId` disjointness, bijective
+/// [`ContextStore::from_entries`] integrity, and full context-verified
+/// `ExecutionState::replay_with_contexts` parity against `view`.
+///
+/// # Errors
+///
+/// Returns [`OracleError`] when admission count exceeds `capacity`, accepted and
+/// rejected `EventId` sets overlap, `contexts` fails bijective reconstruction,
+/// context-verified replay fails, or replay diverges from `view`.
+pub fn check_step_invariants_with_contexts<Item: Clone + Eq>(
+    view: &ExecutionView<'_>,
+    contexts: &ContextStore<Item>,
+    capacity: Capacity,
+) -> Result<(), OracleError> {
+    let admitted = view.admission_count();
+    if admitted > capacity.as_usize() {
+        return Err(OracleError::CapacityExceeded { admitted, capacity });
+    }
+    if ContextStore::from_entries(contexts.entries()).is_err() {
+        return Err(OracleError::StateMismatch { field: "context_store_bijection" });
+    }
+
+    let accepted_ids: Vec<EventId> = view.event_log().accepted().iter().map(Accepted::id).collect();
+    let rejected_ids: Vec<EventId> = view.event_log().rejected().iter().copied().collect();
+    let live_fp = StateFingerprint::from_view(view);
+
+    check_disjoint_event_ids(&accepted_ids, &rejected_ids)
+        .and_then(|()| {
+            ExecutionState::replay_with_contexts(view.event_log().accepted(), contexts)
+                .map_err(OracleError::ReplayFailed)
         })
         .and_then(|replayed| {
             let replayed_fp = StateFingerprint::from_view(&replayed.view());
@@ -471,6 +540,56 @@ pub fn verify_replay_confluence(
                     check_fingerprint_match(&baseline_fp, &trial_fp)
                 },
             )
+        })
+        .map(|()| ConfluenceReport {
+            seed: SimSeed(seed),
+            trials_passed: trials,
+            accepted_events: snapshot.accepted.len(),
+            distinct_linearizations: distinct.len(),
+            fingerprint: baseline_fp,
+        })
+}
+
+/// Generate `trials` randomized valid causal linearizations of `snapshot.accepted`
+/// using Kahn's topological sort with [`SimRng`] tie-breaking and verify that every
+/// linearization passes [`ExecutionState::replay_with_contexts`] against `contexts`
+/// and converges to an identical 15-field [`StateFingerprint`].
+///
+/// # Errors
+///
+/// Returns [`OracleError`] when `snapshot` lists an overlapping accepted/rejected
+/// `EventId`, fails context-verified baseline or trial replay, or violates replay confluence.
+pub fn verify_replay_confluence_with_contexts<Item: Clone + Eq>(
+    snapshot: &EventLogSnapshot,
+    contexts: &ContextStore<Item>,
+    seed: u64,
+    trials: usize,
+) -> Result<ConfluenceReport, OracleError> {
+    let accepted_ids: Vec<EventId> = snapshot.accepted.iter().map(Accepted::id).collect();
+    check_disjoint_event_ids(&accepted_ids, &snapshot.rejected)?;
+
+    let baseline = ExecutionState::replay_with_contexts(&snapshot.accepted, contexts)
+        .map_err(OracleError::ReplayFailed)?;
+    let baseline_fp = StateFingerprint::from_view(&baseline.view());
+    let (adj, base_in_degree) = build_precedence_table(&snapshot.accepted);
+
+    let mut rng = SimRng::from_u64(seed);
+    let mut distinct: BTreeSet<Vec<EventId>> = BTreeSet::new();
+
+    (0..trials)
+        .try_for_each(|_| {
+            let order = kahn_linearize(&adj, &base_in_degree, &mut rng);
+            let reordered: Vec<Accepted<Fact>> =
+                order.iter().map(|&idx| snapshot.accepted[idx].clone()).collect();
+            let order_ids: Vec<EventId> = reordered.iter().map(Accepted::id).collect();
+            let _ = distinct.insert(order_ids);
+
+            ExecutionState::replay_with_contexts(&reordered, contexts)
+                .map_err(OracleError::ReplayFailed)
+                .and_then(|replayed| {
+                    let trial_fp = StateFingerprint::from_view(&replayed.view());
+                    check_fingerprint_match(&baseline_fp, &trial_fp)
+                })
         })
         .map(|()| ConfluenceReport {
             seed: SimSeed(seed),
@@ -1267,6 +1386,57 @@ mod tests {
                         capacity: Capacity::const_new::<1>(),
                     })
                 );
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn with_contexts_passes_valid_store_and_rejects_missing_context() {
+            let checked = build_fork_join_state().map(|st| {
+                let mut valid_contexts = ContextStore::<String>::new();
+                let _ = valid_contexts.intern(symbiote_context::Context::empty());
+                let cap = Capacity::const_new::<4>();
+                assert_eq!(
+                    InvariantOracle::check_step_invariants_with_contexts(
+                        &st.view(),
+                        &valid_contexts,
+                        cap,
+                    ),
+                    Ok(())
+                );
+                let snap = EventLogSnapshot {
+                    accepted: st.view().event_log().accepted().to_vec(),
+                    rejected: Vec::new(),
+                };
+                assert!(
+                    InvariantOracle::verify_replay_confluence_with_contexts(
+                        &snap,
+                        &valid_contexts,
+                        19,
+                        8,
+                    )
+                    .is_ok()
+                );
+
+                // Empty ContextStore lacks ContextId(1) -> ReplayFailed(MissingContext).
+                let empty_contexts = ContextStore::<String>::new();
+                assert!(matches!(
+                    InvariantOracle::check_step_invariants_with_contexts(
+                        &st.view(),
+                        &empty_contexts,
+                        cap,
+                    ),
+                    Err(OracleError::ReplayFailed(KernelError::MissingContext(_)))
+                ));
+                assert!(matches!(
+                    InvariantOracle::verify_replay_confluence_with_contexts(
+                        &snap,
+                        &empty_contexts,
+                        19,
+                        4,
+                    ),
+                    Err(OracleError::ReplayFailed(KernelError::MissingContext(_)))
+                ));
             });
             assert_eq!(checked, Some(()));
         }

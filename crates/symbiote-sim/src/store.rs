@@ -13,7 +13,8 @@ use symbiote_scheduler::{Capacity, Ranker};
 
 use crate::fault::Percent;
 use crate::oracle::{
-    OracleError, check_last_submission_ranked_prefix, check_step_invariants, check_store_parity,
+    OracleError, check_last_submission_ranked_prefix, check_step_invariants_with_contexts,
+    check_store_parity,
 };
 use crate::rng::{SimRng, SimSeed};
 use crate::scenario::SimError;
@@ -67,13 +68,14 @@ where
             coord,
             |c| c.start_session(session, workflow.clone(), initial_context.clone(), entry_outcome),
             |c| {
-                check_step_invariants(&c.view(), capacity)?;
+                check_step_invariants_with_contexts(&c.view(), c.contexts(), capacity)?;
                 check_store_parity(&c.view(), c.store())
             },
             store_faults_recovered,
         )?);
     }
-    check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
+    check_step_invariants_with_contexts(&coord.view(), coord.contexts(), capacity)
+        .map_err(SimError::Oracle)?;
     check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)
 }
 
@@ -98,7 +100,8 @@ where
     *ticks += 1;
     match result {
         Ok(outcome) => {
-            check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
+            check_step_invariants_with_contexts(&coord.view(), coord.contexts(), capacity)
+                .map_err(SimError::Oracle)?;
             check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
             if let TickOutcome::Progressed(ref accepted) = outcome
                 && matches!(accepted.payload(), Fact::JobSubmitted { .. })
@@ -110,7 +113,8 @@ where
         }
         Err(RuntimeError::Store(_)) => {
             *store_faults_recovered += 1;
-            check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
+            check_step_invariants_with_contexts(&coord.view(), coord.contexts(), capacity)
+                .map_err(SimError::Oracle)?;
             check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
             Ok(None)
         }

@@ -25,7 +25,9 @@ use symbiote_scheduler::{
 };
 
 use crate::fault::{FaultProfile, Percent};
-use crate::oracle::{check_step_invariants, check_store_parity, verify_replay_confluence};
+use crate::oracle::{
+    check_step_invariants_with_contexts, check_store_parity, verify_replay_confluence_with_contexts,
+};
 use crate::rng::{SimRng, SimSeed};
 use crate::scenario::SimError;
 use crate::scheduler_stress::RankerKind;
@@ -113,6 +115,8 @@ pub struct GeneratedChaosReport {
     pub splices_admitted: usize,
     /// Dynamic `SpliceRejected` facts committed during the chaos run.
     pub splices_rejected: usize,
+    /// `CompositeEntryRejected` facts admitted from genuinely overflowing divergent branches.
+    pub composite_entry_rejections: usize,
     /// Protocol-hostile or stale worker reports refused via `ReportRefused`.
     pub reports_refused: usize,
     /// Total randomized causal linearizations verified via `verify_replay_confluence`.
@@ -203,7 +207,7 @@ impl WorldGenState {
         depth: usize,
         max_depth: usize,
     ) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
-        let choice = self.rng.next_usize_below(8);
+        let choice = self.rng.next_usize_below(9);
         match choice {
             0 => self.gen_sequence_stage(),
             1 => self.gen_fan_out_join_stage(),
@@ -214,7 +218,8 @@ impl WorldGenState {
             4 => self.gen_terminal_branch_stage(),
             5 => self.gen_multi_port_same_place_stage(),
             6 => self.gen_control_only_atomic_stage(),
-            _ => self.gen_bounded_feedback_loop_stage(),
+            7 => self.gen_bounded_feedback_loop_stage(),
+            _ => self.gen_divergent_composite_overflow_stage(),
         }
     }
 
@@ -341,6 +346,41 @@ impl WorldGenState {
         );
         self.context_outcomes.push((body_cap, marker, TAG_LOOP_DONE));
         build_bounded_feedback_loop(init_cap, body_cap, exit_cap)
+    }
+
+    fn gen_divergent_composite_overflow_stage(
+        &mut self,
+    ) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+        let main_cap = self.alloc_cap("ovf-main");
+        self.main_splice_candidates.push(main_cap);
+        let fill_a = self.alloc_cap("ovf-fill-a");
+        let fill_b = self.alloc_cap("ovf-fill-b");
+        let inner_cap = self.alloc_cap("ovf-inner");
+        let a_raw = fill_a.as_u16();
+        let b_raw = fill_b.as_u16();
+        let items_a: Vec<String> = (0..130usize).map(|i| format!("ovf-a-{a_raw}-{i}")).collect();
+        let items_b: Vec<String> = (0..130usize).map(|i| format!("ovf-b-{b_raw}-{i}")).collect();
+        drop(self.behaviors.insert(
+            fill_a,
+            CapabilityBehavior {
+                outcome: TAG_DEFAULT,
+                context_delta: items_a,
+                expansion: None,
+                expand_once: false,
+                isolated_branch: false,
+            },
+        ));
+        drop(self.behaviors.insert(
+            fill_b,
+            CapabilityBehavior {
+                outcome: TAG_DEFAULT,
+                context_delta: items_b,
+                expansion: None,
+                expand_once: false,
+                isolated_branch: false,
+            },
+        ));
+        build_divergent_composite_overflow(main_cap, fill_a, fill_b, inner_cap)
     }
 
     fn build_catalog_and_wire_splices(&mut self) -> InMemoryPatternCatalog<CapabilityId, GuardTag> {
@@ -637,6 +677,63 @@ fn build_bounded_feedback_loop(
     WorkflowNet::try_new(net, p1, p3, Vec::new()).ok()
 }
 
+/// Build a `WorkflowNet` fragment whose healthy main step advances `p1 -> p2` while forking two
+/// control-gated filler branches (`fill_a` and `fill_b`) whose distinct 130-item
+/// outputs converge into a 2-port `Composite` targeting a `Terminal` place.
+/// Because `130 + 130 = 260 > MAX_CONTEXT_ITEMS (256)` across two distinct
+/// `ContextId`s, `Coordinator` admits genuine `Fact::CompositeEntryRejected`
+/// while the main path completes cleanly.
+fn build_divergent_composite_overflow(
+    main_cap: CapabilityId,
+    fill_a: CapabilityId,
+    fill_b: CapabilityId,
+    inner_cap: CapabilityId,
+) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+    let p_entry = PlaceId::const_new::<1>();
+    let p_exit = PlaceId::const_new::<2>();
+    let left_in = PlaceId::const_new::<3>();
+    let right_in = PlaceId::const_new::<4>();
+    let left_out = PlaceId::const_new::<5>();
+    let right_out = PlaceId::const_new::<6>();
+    let p_term = PlaceId::const_new::<7>();
+
+    let t_main = Transition::try_atomic(
+        TransitionId::const_new::<1>(),
+        vec![InputPort::dependency(p_entry, None)],
+        vec![p_exit, left_in, right_in],
+        main_cap,
+    )
+    .ok()?;
+    let t_fill_a = Transition::try_atomic(
+        TransitionId::const_new::<2>(),
+        vec![InputPort::control(left_in, None)],
+        vec![left_out],
+        fill_a,
+    )
+    .ok()?;
+    let t_fill_b = Transition::try_atomic(
+        TransitionId::const_new::<3>(),
+        vec![InputPort::control(right_in, None)],
+        vec![right_out],
+        fill_b,
+    )
+    .ok()?;
+    let inner = sequence(vec![inner_cap]).ok()?;
+    let t_comp = Transition::try_composite(
+        TransitionId::const_new::<4>(),
+        vec![InputPort::dependency(left_out, None), InputPort::dependency(right_out, None)],
+        vec![p_term],
+        inner,
+    )
+    .ok()?;
+    let net = PetriNet::try_new(
+        vec![p_entry, p_exit, left_in, right_in, left_out, right_out, p_term],
+        vec![t_main, t_fill_a, t_fill_b, t_comp],
+    )
+    .ok()?;
+    WorkflowNet::try_new(net, p_entry, p_exit, vec![p_term]).ok()
+}
+
 /// Build a valid single-transition `WorkflowNet` with `MAX_OUTPUT_PLACES` (64)
 /// output places (`1 exit + 63 terminals`). When spliced into a target transition
 /// with `>= 2` outputs, rewritten output arity is `63 + target_outputs >= 65 > 64`,
@@ -732,6 +829,7 @@ struct GenRunMetrics {
     store_faults_recovered: usize,
     splices_admitted: usize,
     splices_rejected: usize,
+    composite_entry_rejections: usize,
     reports_refused: usize,
     confluence_trials_passed: usize,
     final_context_items: Vec<String>,
@@ -766,14 +864,21 @@ fn finalize_generated_run<R: Ranker>(
     let snapshot =
         coord.store().load_snapshot().map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
     let trials = if clean { 4 } else { 12 };
-    let conf = verify_replay_confluence(&snapshot, seed ^ 0x369d_ea0f_31a5_3f85, trials)
-        .map_err(SimError::Oracle)?;
+    let conf = verify_replay_confluence_with_contexts(
+        &snapshot,
+        coord.contexts(),
+        seed ^ 0x369d_ea0f_31a5_3f85,
+        trials,
+    )
+    .map_err(SimError::Oracle)?;
     let mut splices_admitted = 0usize;
     let mut splices_rejected = 0usize;
+    let mut composite_entry_rejections = 0usize;
     for ev in &snapshot.accepted {
         match ev.payload() {
             Fact::SpliceAdmitted { .. } => splices_admitted += 1,
             Fact::SpliceRejected { .. } => splices_rejected += 1,
+            Fact::CompositeEntryRejected { .. } => composite_entry_rejections += 1,
             _ => {}
         }
     }
@@ -787,6 +892,7 @@ fn finalize_generated_run<R: Ranker>(
         store_faults_recovered: counters.store_faults_recovered,
         splices_admitted,
         splices_rejected,
+        composite_entry_rejections,
         reports_refused: counters.reports_refused,
         confluence_trials_passed: counters.confluence_trials_passed + conf.trials_passed,
         final_context_items,
@@ -812,7 +918,8 @@ fn recover_generated_coord<R: Ranker + Clone>(
         durable_contexts,
     )
     .map_err(SimError::Runtime)?;
-    check_step_invariants(&recovered.view(), capacity).map_err(SimError::Oracle)?;
+    check_step_invariants_with_contexts(&recovered.view(), recovered.contexts(), capacity)
+        .map_err(SimError::Oracle)?;
     check_store_parity(&recovered.view(), recovered.store()).map_err(SimError::Oracle)?;
     Ok(recovered)
 }
@@ -890,9 +997,13 @@ fn execute_generated_with_ranker<R: Ranker + Clone>(
                         .store()
                         .load_snapshot()
                         .map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
-                    let mid_conf =
-                        verify_replay_confluence(&mid_snap, seed ^ 0x94d0_49bb_1331_11eb, 6)
-                            .map_err(SimError::Oracle)?;
+                    let mid_conf = verify_replay_confluence_with_contexts(
+                        &mid_snap,
+                        coord.contexts(),
+                        seed ^ 0x94d0_49bb_1331_11eb,
+                        6,
+                    )
+                    .map_err(SimError::Oracle)?;
                     counters.confluence_trials_passed += mid_conf.trials_passed;
                 }
             }
@@ -949,12 +1060,13 @@ fn handle_progressed_fact<R: Ranker>(
                     coord,
                     |c| c.request_cancel(job),
                     |c| {
-                        check_step_invariants(&c.view(), capacity)?;
+                        check_step_invariants_with_contexts(&c.view(), c.contexts(), capacity)?;
                         check_store_parity(&c.view(), c.store())
                     },
                     store_faults_recovered,
                 )?);
-                check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
+                check_step_invariants_with_contexts(&coord.view(), coord.contexts(), capacity)
+                    .map_err(SimError::Oracle)?;
                 check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
             }
         }
@@ -963,7 +1075,7 @@ fn handle_progressed_fact<R: Ranker>(
                 coord,
                 |c| c.retry_job(job, accepted.id()),
                 |c| {
-                    check_step_invariants(&c.view(), capacity)?;
+                    check_step_invariants_with_contexts(&c.view(), c.contexts(), capacity)?;
                     check_store_parity(&c.view(), c.store())
                 },
                 store_faults_recovered,
@@ -971,7 +1083,8 @@ fn handle_progressed_fact<R: Ranker>(
             if let Fact::JobRetried { superseded, .. } = retried.payload() {
                 coord.worker_mut().notify_job_retried(*superseded);
             }
-            check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
+            check_step_invariants_with_contexts(&coord.view(), coord.contexts(), capacity)
+                .map_err(SimError::Oracle)?;
             check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
         }
         _ => {}
@@ -1030,6 +1143,7 @@ pub fn run_generated_workflow_chaos(seed: u64) -> Result<GeneratedChaosReport, S
         store_faults_recovered: chaos_metrics.store_faults_recovered,
         splices_admitted: chaos_metrics.splices_admitted,
         splices_rejected: chaos_metrics.splices_rejected,
+        composite_entry_rejections: chaos_metrics.composite_entry_rejections,
         reports_refused: chaos_metrics.reports_refused,
         confluence_trials_passed: chaos_metrics.confluence_trials_passed
             + ref_metrics.confluence_trials_passed,
@@ -1187,6 +1301,7 @@ mod tests {
         fn fifty_generated_worlds_converge_under_bimodal_chaos_and_differential_policies() {
             let mut total_admitted = 0usize;
             let mut total_rejected = 0usize;
+            let mut total_comp_rejected = 0usize;
             let mut total_refused = 0usize;
             let mut total_crashes = 0usize;
             let mut total_store_faults = 0usize;
@@ -1201,6 +1316,7 @@ mod tests {
                     assert_ne!(rep.final_context_items, Vec::<String>::new());
                     total_admitted += rep.splices_admitted;
                     total_rejected += rep.splices_rejected;
+                    total_comp_rejected += rep.composite_entry_rejections;
                     total_refused += rep.reports_refused;
                     total_crashes += rep.crashes_recovered;
                     total_store_faults += rep.store_faults_recovered;
@@ -1209,6 +1325,10 @@ mod tests {
 
             assert!(total_admitted > 0, "expected valid splices to be admitted");
             assert!(total_rejected > 0, "expected adversarial splices to be rejected");
+            assert!(
+                total_comp_rejected > 0,
+                "expected divergent composite overflow rejections to be admitted"
+            );
             assert!(total_refused > 0, "expected hostile/stale reports to be refused");
             assert!(total_crashes > 0, "expected mid-flight crashes to be recovered");
             assert!(total_store_faults > 0, "expected transient store faults to be recovered");
