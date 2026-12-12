@@ -109,6 +109,11 @@ verin::verus! {
             ensures
                 out == self@[0],
                 self@.len() == 32,
+                self@ == vstd::utf8::encode_utf8(self.spec_chars()),
+                forall|i: vstd::prelude::int| 0 <= i < self@.len() ==> (
+                    (b'0' <= #[trigger] self@[i] && self@[i] <= b'9')
+                        || (b'a' <= self@[i] && self@[i] <= b'f')
+                ),
                 (b'0' <= out && out <= b'9') || (b'a' <= out && out <= b'f'),
         {
             self.as_str().as_bytes()[0]
