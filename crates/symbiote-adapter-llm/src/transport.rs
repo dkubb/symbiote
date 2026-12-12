@@ -25,12 +25,31 @@ const CURL_EXIT_TIMED_OUT: ExitCode = ExitCode::const_new::<28>();
 /// Maximum number of HTTP request headers permitted in [`HttpHeaders`].
 pub const MAX_HTTP_HEADERS: usize = 64;
 
+/// Maximum UTF-8 byte length permitted in [`HttpBody`] (`1 MiB`).
+///
+/// Fits the worst-case JSON-escaped `ResponsesRequestDto` built from maximum
+/// `PromptText` (`131_072 * 6`), `SystemInstructions` (`32_768 * 6`),
+/// `ModelName`, and the structured response JSON Schema.
+const MAX_HTTP_BODY_BYTES: usize = 1_048_576;
+
+/// Worst-case byte length of a `ResponsesRequestDto` JSON payload built from
+/// maximum `PromptText` (`131_072` bytes, 6x worst-case `\u00XX` JSON escape),
+/// `SystemInstructions` (`32_768` bytes, 6x escape), `ModelName` (`128` bytes),
+/// and schema plus JSON object framing (`16_384` bytes).
+const MAX_RESPONSES_REQUEST_JSON_BYTES: usize = (131_072 * 6) + (32_768 * 6) + 128 + 16_384;
+
+const _: () = assert!(
+    MAX_RESPONSES_REQUEST_JSON_BYTES <= MAX_HTTP_BODY_BYTES,
+    "MAX_HTTP_BODY_BYTES must fit every JSON-serialized ResponsesRequestDto"
+);
+
 /// Worst-case byte length of a `curl -K -` stdin config built from any valid [`HttpRequest`]:
 /// - `url = "<escaped>"\n`: `9 + 2 * 2_048 = 4_105` bytes
 /// - optional default `Content-Type` header: `44` bytes
 /// - up to `MAX_HTTP_HEADERS` (64) headers (`header = "<128>: Bearer <2 * 4_096>"\n`): `64 * 8_341` bytes
-/// - `data-raw = "<2 * 262_144>"\n`: `14 + 524_288 = 524_302` bytes
-const MAX_CURL_STDIN_CONFIG_BYTES: usize = 4_105 + 44 + (MAX_HTTP_HEADERS * 8_341) + 524_302;
+/// - `data-raw = "<2 * MAX_HTTP_BODY_BYTES>"\n`: `14 + 2 * 1_048_576 = 2_097_166` bytes
+const MAX_CURL_STDIN_CONFIG_BYTES: usize =
+    4_105 + 44 + (MAX_HTTP_HEADERS * 8_341) + 14 + (2 * MAX_HTTP_BODY_BYTES);
 
 const _: () = assert!(
     MAX_CURL_STDIN_CONFIG_BYTES <= symbiote_adapter_cli::MAX_COMMAND_STDIN_BYTES,
@@ -392,8 +411,8 @@ impl Deref for HttpHeaders {
     }
 }
 
-/// Bounded non-empty UTF-8 JSON HTTP request body (`1..=262_144` bytes).
-#[verin::domain(bytes(1..=262_144))]
+/// Bounded non-empty UTF-8 JSON HTTP request body (`1..=1_048_576` bytes).
+#[verin::domain(bytes(1..=1_048_576))]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HttpBody(String);
 
@@ -1041,11 +1060,13 @@ mod tests {
                     let max_secret = format!("{}\"", "\\".repeat(4_095));
                     let body_prefix = "{\"p\":\"";
                     let body_suffix = "\"}";
-                    let inner_len = 262_144 - body_prefix.len() - body_suffix.len();
+                    let inner_len = crate::transport::MAX_HTTP_BODY_BYTES
+                        - body_prefix.len()
+                        - body_suffix.len();
                     let max_body =
                         format!("{body_prefix}{}{body_suffix}", "\\\"ab".repeat(inner_len / 4));
                     assert_eq!(max_url.len(), 2_048);
-                    assert_eq!(max_body.len(), 262_144);
+                    assert_eq!(max_body.len(), crate::transport::MAX_HTTP_BODY_BYTES);
 
                     let checked = EndpointUrl::try_new(max_url)
                         .ok()
@@ -1078,6 +1099,42 @@ mod tests {
                             assert_eq!(recorded.len(), 1);
                             assert!(recorded[0].stdin.len() > 262_144);
                             assert!(recorded[0].stdin.contains("data-raw = "));
+                        });
+                    assert_eq!(checked, Some(()));
+                }
+
+                #[test]
+                fn transmits_maximum_escaped_responses_request_dto_without_overflow() {
+                    let mut runner = FakeProcessRunner::new();
+                    runner.push_stdout("{\"id\":\"resp_dto\",\"status\":\"completed\"}\n200");
+                    let mut transport = CurlHttpTransport::new(runner);
+
+                    // Maximum PromptText (131_072 bytes) + SystemInstructions (32_768 bytes)
+                    // filled with control characters that JSON-escape 6x (\u0001).
+                    let max_prompt = format!("a{}b", "\x01".repeat(131_070));
+                    let max_instructions = format!("c{}d", "\x01".repeat(32_766));
+                    let checked = EndpointUrl::from_str("https://api.example.com/v1")
+                        .ok()
+                        .zip(crate::config::ModelName::from_str("gpt-5.4").ok())
+                        .zip(crate::config::SystemInstructions::try_new(max_instructions).ok())
+                        .zip(symbiote_adapter_cli::PromptText::try_new(max_prompt).ok())
+                        .and_then(|(((url, model), instructions), prompt)| {
+                            let cfg = crate::config::OpenResponsesConfig::new(url, model)
+                                .with_instructions(instructions);
+                            let dto = crate::gateway::build_responses_request(&cfg, &prompt);
+                            let body = HttpBody::try_new(dto.to_json_value().to_string()).ok()?;
+                            let responses_url = cfg.validate_responses_endpoint().ok()?;
+                            Some(HttpRequest {
+                                url: responses_url,
+                                headers: HttpHeaders::empty(),
+                                body,
+                                timeout_secs: cfg.timeout_secs,
+                            })
+                        })
+                        .map(|req| {
+                            assert!(req.body.as_str().len() > 980_000);
+                            assert!(transport.post_json(&req).is_ok());
+                            assert_eq!(transport.runner().recorded().len(), 1);
                         });
                     assert_eq!(checked, Some(()));
                 }
