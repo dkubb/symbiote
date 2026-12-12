@@ -413,6 +413,51 @@ pub fn composite_step<A>(inner: WorkflowNet<A>) -> Result<WorkflowNet<A>, Combin
     .and_then(|tr| build_workflow(vec![entry, exit], vec![tr], entry, exit, Vec::new()))
 }
 
+/// Construct a `WorkflowNet` that runs `main_step -> exit` while forking a non-returning
+/// `Terminal` side-branch executing `side_step -> terminal`.
+///
+/// The `Terminal` place has exact in-degree 1 and does not gate `exit`.
+///
+/// # Errors
+///
+/// Returns [`CombinatorError`] if underlying `Transition`, `PetriNet`, or
+/// `WorkflowNet` validation fails.
+pub fn with_terminal_branch<A>(
+    main_step: A,
+    side_step: A,
+) -> Result<WorkflowNet<A>, CombinatorError> {
+    let entry = PlaceId::const_new::<1>();
+    let side_in = PlaceId::const_new::<2>();
+    let exit = PlaceId::const_new::<3>();
+    let terminal = PlaceId::const_new::<4>();
+
+    let main_res = Transition::try_atomic(
+        TransitionId::const_new::<1>(),
+        vec![InputPort::dependency(entry, None)],
+        vec![exit, side_in],
+        main_step,
+    );
+    let side_res = Transition::try_atomic(
+        TransitionId::const_new::<2>(),
+        vec![InputPort::dependency(side_in, None)],
+        vec![terminal],
+        side_step,
+    );
+
+    main_res
+        .and_then(|main_tr| side_res.map(|side_tr| vec![main_tr, side_tr]))
+        .map_err(CombinatorError::Transition)
+        .and_then(|transitions| {
+            build_workflow(
+                vec![entry, side_in, exit, terminal],
+                transitions,
+                entry,
+                exit,
+                vec![terminal],
+            )
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::string::ToString;
@@ -427,7 +472,7 @@ mod tests {
     use super::{
         CombinatorError, MAX_FAN_OUT_BRANCHES, composite_step, fan_out_join,
         fan_out_join_place_count, guarded_branch, guarded_branch_place_count, sequence,
-        sequence_place_count,
+        sequence_place_count, with_terminal_branch,
     };
 
     mod combinator_error {
@@ -801,6 +846,43 @@ mod tests {
             assert_eq!(checked, Ok(()));
         }
     }
+
+    mod with_terminal_branch {
+        use super::*;
+
+        #[test]
+        fn forks_non_returning_terminal_branch_alongside_main_exit() {
+            let checked = with_terminal_branch("deliver", "audit_log").map(|wf| {
+                assert_eq!(wf.entry(), PlaceId::const_new::<1>());
+                assert_eq!(wf.exit(), PlaceId::const_new::<3>());
+                assert_eq!(wf.terminals(), &[PlaceId::const_new::<4>()]);
+                assert!(wf.is_terminal(PlaceId::const_new::<4>()));
+                assert_eq!(wf.net().places().len(), 4);
+                assert_eq!(wf.net().transitions().len(), 2);
+
+                let g = GuardTag::const_new::<1>();
+                let tok = ColoredToken::new(1u64, 10u64, g);
+                let side_tok = ColoredToken::new(2u64, 20u64, g);
+
+                // Firing main_step delivers to exit immediately without waiting on side_step.
+                let after_main =
+                    wf.fire(&wf.initial_marking(tok), TransitionId::const_new::<1>(), &[0], &tok);
+                let after_both = after_main.and_then(|r| {
+                    assert_eq!(r.marking().count_at(wf.exit()), 1);
+                    assert_eq!(r.marking().count_at(PlaceId::const_new::<4>()), 0);
+                    wf.fire(r.marking(), TransitionId::const_new::<2>(), &[0], &side_tok)
+                });
+                assert_eq!(
+                    after_both.map(|r| (
+                        r.marking().count_at(wf.exit()),
+                        r.marking().count_at(PlaceId::const_new::<4>())
+                    )),
+                    Ok((1, 1))
+                );
+            });
+            assert_eq!(checked, Ok(()));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -813,7 +895,7 @@ mod proptests {
     use super::{
         CombinatorError, MAX_FAN_OUT_BRANCHES, composite_step, fan_out_join,
         fan_out_join_place_count, guarded_branch, guarded_branch_place_count, sequence,
-        sequence_place_count,
+        sequence_place_count, with_terminal_branch,
     };
 
     mod sequence_place_count {
@@ -981,6 +1063,29 @@ mod proptests {
                     })
                 });
                 prop_assert_eq!(wrapped, Ok((2, 1, true)));
+            }
+        }
+    }
+
+    mod with_terminal_branch {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn always_produces_valid_workflow_with_one_terminal(
+                main_id in any::<u32>(),
+                side_id in any::<u32>(),
+            ) {
+                let summary = with_terminal_branch(main_id, side_id).map(|wf| {
+                    (
+                        wf.net().places().len(),
+                        wf.net().transitions().len(),
+                        wf.terminals().len(),
+                        wf.net().transitions()[0].body() == &TransitionBody::Atomic(main_id),
+                        wf.net().transitions()[1].body() == &TransitionBody::Atomic(side_id),
+                    )
+                });
+                prop_assert_eq!(summary, Ok((4, 2, 1, true, true)));
             }
         }
     }

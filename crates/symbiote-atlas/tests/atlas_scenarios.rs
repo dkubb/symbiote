@@ -7,7 +7,7 @@ use std::error::Error;
 use symbiote_atlas::{
     CombinatorError, MAX_FAN_OUT_BRANCHES, Pattern, PatternId, PatternVersion, composite_step,
     fan_out_join, fan_out_join_place_count, guarded_branch, guarded_branch_place_count,
-    pattern_json_schema, sequence, sequence_place_count,
+    pattern_json_schema, sequence, sequence_place_count, with_terminal_branch,
 };
 use symbiote_petri::{
     ColoredToken, GuardTag, InputPort, MAX_PLACES, PetriNet, PlaceId, PortKind, Transition,
@@ -259,5 +259,24 @@ fn atlas_10_composite_step_combinator() -> TestResult {
     );
     let json = pattern.to_json()?;
     assert_eq!(Pattern::<String>::from_json(&json)?, pattern);
+    Ok(())
+}
+
+/// Scenario `@ATLAS-11`: `with_terminal_branch` forks a non-returning `Terminal` side-branch alongside `exit`.
+#[test]
+fn atlas_11_with_terminal_branch_combinator() -> TestResult {
+    let wf = with_terminal_branch("publish", "emit_telemetry")?;
+    assert_eq!(wf.terminals().len(), 1);
+    let term = wf.terminals()[0];
+
+    let g = GuardTag::const_new::<1>();
+    let tok = ColoredToken::new(1u64, 1u64, g);
+    let m1 = wf.fire(&wf.initial_marking(tok), TransitionId::const_new::<1>(), &[0], &tok)?;
+    assert_eq!(m1.marking().count_at(wf.exit()), 1);
+    assert_eq!(m1.marking().count_at(term), 0);
+
+    let m2 = wf.fire(m1.marking(), TransitionId::const_new::<2>(), &[0], &tok)?;
+    assert_eq!(m2.marking().count_at(wf.exit()), 1);
+    assert_eq!(m2.marking().count_at(term), 1);
     Ok(())
 }

@@ -74,3 +74,10 @@ Feature: Externalized WorkflowNet Pattern Catalog and Combinators
       When composite_step wraps the child WorkflowNet
       Then the enclosing WorkflowNet contains one Composite Transition from entry to exit
       And the Composite Transition preserves the exact child WorkflowNet body
+
+    @ATLAS-11
+    Scenario: with_terminal_branch forks a non-returning Terminal side-branch alongside exit
+      Given a main action and a side action
+      When with_terminal_branch constructs the WorkflowNet and the main Transition fires
+      Then the exit Place receives a Token without waiting for the side Transition
+      And firing the side Transition deposits a Token into the single Terminal Place
