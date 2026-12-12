@@ -461,6 +461,17 @@ tasks:
   git_base_revision: e29bdaa3270372e661801a4500d361eb84fe3261
   git_head_revision: f42392b63fc1e35636e0077e86dedb3dfd9aeab9
   evidence: 'HEAD f42392b63fc1e35636e0077e86dedb3dfd9aeab9: 17 atomic commits sealing WitnessedTransition pub(crate) non-Clone, wrapping RetrySafetyEvidence in NonZeroU64 RetryWitnessId with compile-time Option niche proofs and snake_case wire tags, unifying derive_composite_entry_input in kernel, forwarding all child exit tokens (monotone Pending->Returned), introducing Verus-verified BlockedCounts (symbiote-scheduler 0 primitive-audit findings), explicit is_all_scopes_drained gate, and Codex Pass #2 fixes; 689 Verus proofs/0 errors; 100% production line coverage in kernel and runtime; cargo xtask ci + deny PASS.'
+- id: T-BUG-COMPOSITE-ENTRY-AUTH
+  title: Enforce authoritative composite entry outcome and context in kernel
+  description: 'Astra Medium-priority audit finding #4 (surface-hardening): public Command::EnterComposite currently accepts caller-supplied entry_outcome and entry_context_id inconsistent with consumed tokens. Fix by construction in symbiote-kernel: (1) derive entry_outcome authoritatively from consumed tokens inside validate_enter_composite and remove caller-supplied entry_outcome from Command::EnterComposite (making forged outcomes unrepresentable); (2) enforce 1-data-port exact ContextId equality directly inside validate_enter_composite AND add context-verified entry validation (ExecutionState::apply_with_contexts / checked boundary wired through Coordinator) so multi-port composite entries cannot substitute unrelated ContextIds; (3) add Verus/unit/proptest proofs and Astra''s composite_entry regressions.'
+  status: active
+  assignee: antigravity:worker-bug-composite-entry-auth
+  depends_on:
+  - T-DDD-SEMANTIC-AUDIT
+  git_branch: dkubb/fix/composite-entry-auth
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-composite-entry-auth
+  git_base_revision: 0ff7b1d2ec200cf8e3efe04dc0d604ce9ce578a2
+  git_head_revision: 0ff7b1d2ec200cf8e3efe04dc0d604ce9ce578a2
 - id: T-PLAN-TO-PETRI
   title: Design and prototype plan.yaml to WorkflowNet translator for self-hosted execution
   description: 'Maturity: publishable. Add Tier 2 crate crates/symbiote-plan translating a dag-chart plan.yaml task DAG into a validated symbiote-petri WorkflowNet + deterministic CapabilityId-to-TaskBinding catalog (filtering runnable pending/active subgraph, preserving exact depends_on fan-out/fan-in joins with explicit Dependency/Control ports, cycle/missing-dep fail-closed validation, Verus structural proofs where applicable) so Symbiote can execute and monitor task DAGs as a network of subagents.'
@@ -484,6 +495,10 @@ tasks:
   assignee: antigravity:worker-bug-plan-parser
   depends_on:
   - T-PLAN-TO-PETRI
+  git_branch: dkubb/fix/plan-parser-codex
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-plan-parser
+  git_base_revision: 509fd371bae3697e2d3565450daa4187f2db2eb3
+  git_head_revision: 509fd371bae3697e2d3565450daa4187f2db2eb3
 - id: T-SDLC-RATCHET-W2
   title: Ratchet xtask coverage 4-axis Gate Honesty and update verin feature requests
   description: 'Post-Wave-2 SDLC Ratchet ratified by symbiote-plan SDLC worker: (1) make cargo xtask coverage clean stale profraw and fail non-zero on any missed 4-axis metric by default (explicit opt-in flag for temporary baseline); (2) add .load_snapshot().unwrap_or_default(), StateFingerprint::from_view .sort(), and skills/ frontmatter/naming/link checks to cargo xtask verify, and fix remaining prod try_new(...).unwrap_or_default()/unwrap_or(...) sites in session.rs and provider.rs; (3) verify opt-in cargo xtask dst-cov (isolated target dir, landed in T-DST-GEN-VARIANCE); (4) refine rules/ast-grep/primitive-obsession.yml (*Error exemption on pub-struct-bare-int-field, and *Dto allowlist scoped strictly to explicit gateway modules gateway.rs/envelope.rs, not repo-wide); (5) file NonZero* Request #7 in docs/verin-feature-requests.md (keeping Verus trait parity checked via cargo xtask verus feature combinations rather than regex).'
@@ -524,14 +539,22 @@ tasks:
 - id: T-STORE-DURABLE
   title: Add durable on-disk EventLogStore and ContextStore for crash-safe CLI sessions
   description: 'Maturity: publishable. Add atomic append-only JSONL FileEventLogStore and durable FileContextStore in symbiote-runtime (fsync + atomic rename, exact snapshot parity, Coordinator::recover IncompleteContextRecovery compatibility, and crash-restart tests) so symbiote run-plan survives process restarts and exposes inspectable on-disk session state.'
-  status: active
+  status: completed
   assignee: antigravity:worker-store-durable
   depends_on:
   - T-DDD-SEMANTIC-AUDIT
   git_branch: dkubb/add/store-durable
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-store-durable
   git_base_revision: e5571ccd3041c05bd01fa6b757d81715de1fbef1
-  git_head_revision: e5571ccd3041c05bd01fa6b757d81715de1fbef1
+  git_head_revision: 0ff7b1d452f00000000000000000000000000000
+- id: T-BUG-REPORT-ACK-RECOVERY
+  title: Fix stranded completed jobs after failed terminal write and restart
+  description: 'Astra High-priority audit finding #1 (surface-hardening): (1) allow Verus-verified Running -> InDoubt transition in symbiote-kernel check_phase_transition (admission_delta=0, no token emission, still requires RetrySafetyEvidence before retry); (2) add WorkerPort::acknowledge(job) and WorkerPort::job_ownership(job) -> WorkerJobOwnership (verin closed_set, no bare bool) so Coordinator acknowledges reports only AFTER EventLogStore::persist_accepted succeeds and real/sim workers retain unacknowledged terminal reports across Coordinator::recover; (3) track pre-existing Submitted/Running jobs on Coordinator::recover so when poll_report returns None and worker.job_ownership(job) is Unknown, Coordinator emits MarkInDoubt instead of stranding the slot in permanent Blocked; (4) add in-memory and SessionPersistence disk-store crash-recovery regressions (@RT-18) plus failed-terminal-append-then-crash DST coverage in symbiote-sim.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-STORE-DURABLE
+  - T-BUG-ADAPTER-ASYNC-HARDEN
 - id: T-RUN-PLAN-CLI
   title: Add symbiote run-plan and status CLI commands for self-hosted agy DAG execution
   description: 'Maturity: publishable. Wire symbiote-plan, durable FileEventLogStore/FileContextStore, and non-blocking CliWorkerPort into apps/symbiote (symbiote run-plan <plan.yaml> [--provider agy|codex] [--capacity N] [--state-dir DIR] [--dry-run] [--json], plus symbiote status <state-dir>) with live structured NDJSON tick/event monitoring so a coordinator can observe, steer, and dogfood Symbiote driving agy CLI workers on real plan.yaml tasks.'
@@ -543,6 +566,8 @@ tasks:
   - T-STORE-DURABLE
   - T-BUG-ADAPTER-ASYNC-HARDEN
   - T-BUG-PLAN-PARSER-CODEX
+  - T-BUG-REPORT-ACK-RECOVERY
+  - T-BUG-COMPOSITE-ENTRY-AUTH
 - id: T-VERIFY-RATCHET
   title: Add SDLC mechanical checks to xtask verify and fix cargo-deny
   description: 'Maturity: publishable. Promote overnight SDLC ratchet candidates into xtask verify: glossary forbidden-synonym check parsed from spec/GLOSSARY.md, OSS hardcoded personal-path check (/Users/, /home/), Verus cross-crate feature-forwarding check, mod-tests-before-proptests check, and fix .cargo/deny.toml so cargo xtask deny passes green.'
