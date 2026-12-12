@@ -1071,6 +1071,72 @@ mod tests {
                 });
             assert!(matches!(checked, Some(Ok(_))));
         }
+
+        /// Minimal reproducer for sibling bug 3: concurrent `LateNotificationRecorded`
+        /// facts on the same terminal `Job` both replay cleanly under `Fact::causes()`
+        /// yet diverge in `ExecutionView::late_notifications`.
+        #[test]
+        #[ignore = "blocked on concurrent late-notification view confluence"]
+        fn concurrent_late_notifications_converge_to_identical_view() {
+            let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok();
+            let ctx = ContextId::const_new::<1>();
+            let tag = GuardTag::const_new::<1>();
+            let j1 = JobId::const_new::<1>();
+            let checked = wf
+                .and_then(|wf| {
+                    apply_seq(vec![
+                        (
+                            1,
+                            1,
+                            Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: wf,
+                                initial_context_id: ctx,
+                                entry_outcome: tag,
+                            },
+                        ),
+                        (
+                            1,
+                            2,
+                            create_cmd(ROOT_SCOPE_ID, j1, TransitionId::const_new::<1>(), vec![0]),
+                        ),
+                        (1, 3, Command::SubmitJob { job: j1 }),
+                        (2, 1, Command::ReportFailure { job: j1, reason: FailureKind::TimedOut }),
+                        (
+                            2,
+                            2,
+                            Command::RecordLateNotification {
+                                job: j1,
+                                detail: "late-1".to_owned(),
+                            },
+                        ),
+                        (
+                            3,
+                            1,
+                            Command::RecordLateNotification {
+                                job: j1,
+                                detail: "late-2".to_owned(),
+                            },
+                        ),
+                    ])
+                })
+                .map(|st| {
+                    let orig = st.view().event_log().accepted().to_vec();
+                    let mut swapped = orig.clone();
+                    let len = swapped.len();
+                    swapped.swap(len - 2, len - 1);
+                    let ids: Vec<EventId> =
+                        swapped.iter().map(symbiote_event_log::Accepted::id).collect();
+                    assert!(st.event_log().is_valid_causal_order(&ids));
+                    let r1 = ExecutionState::replay(&orig);
+                    let r2 = ExecutionState::replay(&swapped);
+                    (
+                        r1.map(|s| s.view().late_notifications(j1).to_vec()),
+                        r2.map(|s| s.view().late_notifications(j1).to_vec()),
+                    )
+                });
+            assert!(matches!(checked, Some((Ok(ref a), Ok(ref b))) if a == b));
+        }
     }
 }
 
