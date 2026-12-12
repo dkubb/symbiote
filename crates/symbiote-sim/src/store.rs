@@ -53,7 +53,7 @@ pub(crate) fn start_session_with_retries<Item, P, W, E, R>(
     store_faults_recovered: &mut usize,
 ) -> Result<(), SimError>
 where
-    Item: Clone + PartialEq,
+    Item: Clone + Eq,
     E: RuntimeEnv,
 {
     if coord.store().fault_pct().is_zero() {

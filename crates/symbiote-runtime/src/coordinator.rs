@@ -88,7 +88,10 @@ mod persisted {
     }
 
     impl<S: EventLogStore> PersistedState<S> {
-        pub(super) fn recover(store: S) -> Result<Self, RuntimeError> {
+        pub(super) fn recover<Item: Clone + Eq>(
+            store: S,
+            contexts: &ContextStore<Item>,
+        ) -> Result<Self, RuntimeError> {
             store.load_snapshot().map_err(RuntimeError::Store).and_then(|snapshot| {
                 ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel).and_then(
                     |mut state| {
@@ -97,20 +100,26 @@ mod persisted {
                                 return Err(RuntimeError::SnapshotConflict(rejected_id));
                             }
                         }
+                        super::verify_recovered_contexts(state.view(), contexts)?;
+                        drop(
+                            ExecutionState::replay_with_contexts(&snapshot.accepted, contexts)
+                                .map_err(RuntimeError::Kernel)?,
+                        );
                         Ok(Self { state, store })
                     },
                 )
             })
         }
 
-        pub(super) fn apply_and_persist<Diag>(
+        pub(super) fn apply_and_persist<Item: Clone + Eq, Diag>(
             &mut self,
             proposal: Proposal<Command, Diag>,
+            contexts: &ContextStore<Item>,
         ) -> Result<PersistedOutcome, RuntimeError> {
             let event_id = proposal.id();
             let store = &mut self.store;
             self.state
-                .apply_with_persist(proposal, |decision| match decision {
+                .apply_with_contexts_and_persist(proposal, contexts, |decision| match decision {
                     Ok(accepted) => store.persist_accepted(accepted).map_err(RuntimeError::Store),
                     Err((rejected_id, refusal)) => {
                         let reason = refusal.to_string();
@@ -352,12 +361,14 @@ impl<Item, S, P, W, E, R, C> Coordinator<Item, S, P, W, E, R, C> {
 
 impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R, NoopContextSink>
 where
+    Item: Clone + Eq,
     S: EventLogStore,
     E: RuntimeEnv,
 {
     /// Recover a [`Coordinator`] by replaying the durable [`crate::EventLogSnapshot`] from `store`.
     ///
-    /// Replays accepted [`Fact`]s via [`symbiote_kernel::ExecutionState::replay`], restores permanently
+    /// Replays accepted [`Fact`]s via [`symbiote_kernel::ExecutionState::replay`] and
+    /// [`symbiote_kernel::ExecutionState::replay_with_contexts`], restores permanently
     /// rejected [`EventId`]s (rejecting snapshots where an ID appears in both sets),
     /// verifies that every [`ContextId`] referenced by the replayed `EventLog` exists in `contexts`,
     /// and advances `env` strictly past all replayed identifiers.
@@ -388,6 +399,7 @@ where
 
 impl<Item, S, P, W, E, R, C> Coordinator<Item, S, P, W, E, R, C>
 where
+    Item: Clone + Eq,
     S: EventLogStore,
     E: RuntimeEnv,
 {
@@ -406,8 +418,7 @@ where
         contexts: ContextStore<Item>,
         context_sink: C,
     ) -> Result<Self, RuntimeError> {
-        let persisted = PersistedState::recover(store)?;
-        verify_recovered_contexts(persisted.view(), &contexts)?;
+        let persisted = PersistedState::recover(store, &contexts)?;
         env.advance_past_state(&persisted.view());
         Ok(Self {
             persisted,
@@ -451,7 +462,6 @@ where
         entry_outcome: GuardTag,
     ) -> Result<Accepted<Fact>, RuntimeError>
     where
-        Item: PartialEq,
         C: ContextStoreSink<Item>,
     {
         self.ensure_no_pending_dispatch_failure()?;
@@ -544,10 +554,12 @@ where
             |event_id| {
                 let proposal =
                     Proposal::with_diagnostic(event_id, command, self.env.diagnostic_timestamp());
-                self.persisted.apply_and_persist(proposal).and_then(|outcome| match outcome {
-                    PersistedOutcome::Accepted(accepted) => Ok(accepted),
-                    PersistedOutcome::Refused { id, refusal } => {
-                        Err(RuntimeError::Refused { id, refusal })
+                self.persisted.apply_and_persist(proposal, &self.contexts).and_then(|outcome| {
+                    match outcome {
+                        PersistedOutcome::Accepted(accepted) => Ok(accepted),
+                        PersistedOutcome::Refused { id, refusal } => {
+                            Err(RuntimeError::Refused { id, refusal })
+                        }
                     }
                 })
             },
@@ -667,16 +679,18 @@ where
         self.env.next_event_id(WORKER_PRODUCER).map_err(RuntimeError::Env).and_then(|event_id| {
             let proposal =
                 Proposal::with_diagnostic(event_id, command, self.env.diagnostic_timestamp());
-            self.persisted.apply_and_persist(proposal).map(|outcome| match outcome {
-                PersistedOutcome::Accepted(accepted) => {
-                    self.pending_report = None;
-                    TickOutcome::Progressed(accepted)
-                }
-                PersistedOutcome::Refused { id, refusal } => {
-                    self.pending_report = None;
-                    TickOutcome::ReportRefused { id, reason: refusal.to_string() }
-                }
-            })
+            self.persisted.apply_and_persist(proposal, &self.contexts).map(
+                |outcome| match outcome {
+                    PersistedOutcome::Accepted(accepted) => {
+                        self.pending_report = None;
+                        TickOutcome::Progressed(accepted)
+                    }
+                    PersistedOutcome::Refused { id, refusal } => {
+                        self.pending_report = None;
+                        TickOutcome::ReportRefused { id, reason: refusal.to_string() }
+                    }
+                },
+            )
         })
     }
 
@@ -3608,6 +3622,91 @@ mod tests {
                             }
                         )
                 ));
+                Some(())
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn recover_rejects_forged_zero_port_composite_entry_context() {
+            let p1 = PlaceId::const_new::<1>();
+            let p2 = PlaceId::const_new::<2>();
+            let child = Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, None)],
+                vec![p2],
+                CapabilityId::const_new::<10>(),
+            )
+            .ok()
+            .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+            .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
+            let wf = child.and_then(|child_wf| {
+                Transition::try_composite(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::control(p1, None)],
+                    vec![p2],
+                    child_wf,
+                )
+                .ok()
+                .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok())
+            });
+            let mut contexts = ContextStore::<String>::new();
+            let seed = Context::try_new(vec!["unrelated".to_owned()])
+                .ok()
+                .and_then(|c| contexts.intern(c).ok());
+            let empty = contexts.intern(Context::empty()).ok();
+            let checked = wf.zip(seed.zip(empty)).and_then(|(wf, (seed_id, empty_id))| {
+                let mut forged = symbiote_kernel::ExecutionState::new();
+                for (seq, cmd) in [
+                    (
+                        1,
+                        symbiote_kernel::Command::StartSession {
+                            session: SessionId::const_new::<1>(),
+                            workflow: wf,
+                            initial_context_id: seed_id,
+                            entry_outcome: GuardTag::const_new::<1>(),
+                        },
+                    ),
+                    (
+                        2,
+                        symbiote_kernel::Command::EnterComposite {
+                            parent_scope: ROOT_SCOPE_ID,
+                            child_scope: ScopeInstanceId::const_new::<2>(),
+                            transition: TransitionId::const_new::<1>(),
+                            selected_indices: vec![0],
+                            entry_context_id: seed_id,
+                        },
+                    ),
+                ] {
+                    drop(
+                        forged
+                            .apply(symbiote_event_log::Proposal::new(
+                                EventId::try_new(1, seq).ok()?,
+                                cmd,
+                            ))
+                            .ok()?,
+                    );
+                }
+                let mut store = InMemoryEventLogStore::new();
+                for acc in forged.event_log().accepted() {
+                    store.persist_accepted(acc).ok()?;
+                }
+                let recovered = Coordinator::recover(
+                    store,
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    contexts,
+                );
+                assert_eq!(
+                    recovered.err(),
+                    Some(RuntimeError::Kernel(KernelError::CompositeEntryContextMismatch {
+                        expected: Some(empty_id),
+                        supplied: seed_id,
+                    }))
+                );
                 Some(())
             });
             assert_eq!(checked, Some(()));
