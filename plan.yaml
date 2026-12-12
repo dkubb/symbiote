@@ -696,10 +696,14 @@ tasks:
 - id: T-DEPS-UPDATE-VERIN
   title: Upgrade verin-pin to latest vs-next main and verify all Verus proofs and crates
   description: Fetch and advance .tools/verin-pin from 81be491 to latest /Users/dkubb/workspace/dkubb/vs-next main (48+ new commits including NonZero* domain carriers, composite/collection/serde_caps soundness fixes, verus! parsing fixes, and schemars-vs-serde_json oracle), update any affected workspace sites or Cargo.lock, and verify full cargo xtask ci, verus (both verus and verus,serde), deny, and primitive-audit.
-  status: pending
-  assignee: https://github.com/dkubb
+  status: active
+  assignee: antigravity:coordinator
   depends_on:
   - T-RUN-PLAN-CLI
+  git_branch: dkubb/upgrade/verin-pin
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-deps-update-verin
+  git_base_revision: 0d05597d3731ddfbb2d71cf798c938137dd13835
+  git_head_revision: 0d05597d3731ddfbb2d71cf798c938137dd13835
 - id: T-BUG-COORD-CMD-ORDER-AND-CANCEL
   title: Guard all Coordinator commands against buffered reports, redeliver cancel on recovery, and bind run identity
   description: 'Astra Deep Audit High #5 complete + durable run identity: (1) block conflicting request_cancel and record_retry_evidence (matching mark_in_doubt and retry_job) while pending_report awaits persistence; (2) idempotently redeliver outstanding CancelRequested on Coordinator::recover before polling launches queued work on retained workers; (3) bind retained worker ports to a durable run identity so recovering Session B with Session A worker cannot consume A JobId(1).'
