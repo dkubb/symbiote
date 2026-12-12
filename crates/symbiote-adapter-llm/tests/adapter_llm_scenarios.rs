@@ -542,8 +542,17 @@ fn allm_08_validated_config_types_enforce_bounds_and_normalize_responses_url() {
         url.and_then(|u| u.responses_url()).as_ref().map(EndpointUrl::as_str),
         Ok("http://127.0.0.1:8080/v1/responses")
     );
+    let query_url = EndpointUrl::try_new("https://api.example.com/v1?tenant=t".to_owned());
+    assert_eq!(
+        query_url.and_then(|u| u.responses_url()).as_ref().map(EndpointUrl::as_str),
+        Ok("https://api.example.com/v1/responses?tenant=t")
+    );
     assert!(EndpointUrl::try_new("ftp://127.0.0.1:8080".to_owned()).is_err());
     assert!(EndpointUrl::try_new("https://example.com/bad space".to_owned()).is_err());
+    assert!(EndpointUrl::try_new("https:///foo".to_owned()).is_err());
+    assert!(EndpointUrl::try_new("https://?q=1".to_owned()).is_err());
+    assert!(EndpointUrl::try_new("https://:8080/v1".to_owned()).is_err());
+    assert!(EndpointUrl::try_new("https://example.com/v1#frag".to_owned()).is_err());
 
     let model = ModelName::try_new("  openai/gpt-5.4:2026_12-01  ".to_owned());
     assert_eq!(model.as_ref().map(ModelName::as_str), Ok("openai/gpt-5.4:2026_12-01"));

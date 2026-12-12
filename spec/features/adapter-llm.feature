@@ -76,8 +76,8 @@ Feature: OpenResponses HTTP provider adapter for Symbiote
     Scenario: EndpointUrl, ModelName, and TimeoutSecs enforce domain bounds and compute /responses URLs
       Given raw endpoint URL, model identifier, and timeout inputs
       When callers construct EndpointUrl, ModelName, and TimeoutSecs
-      Then valid trimmed values succeed and EndpointUrl::responses_url normalizes trailing slashes
-      And invalid schemes, whitespace, disallowed characters, and out-of-range timeouts fail closed
+      Then valid trimmed values succeed and EndpointUrl::responses_url normalizes trailing slashes and appends /responses to the path before any query string
+      And invalid schemes, missing or invalid hosts, invalid ports, URL fragments, whitespace, disallowed characters, and out-of-range timeouts fail closed
 
   Rule: ConcurrentOpenResponsesWorkerPort dispatches and polls multiple HTTP Jobs concurrently without blocking
 

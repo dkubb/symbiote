@@ -1,6 +1,7 @@
 //! Validated configuration domain types for the `OpenResponses` HTTP adapter.
 
 use core::fmt;
+use core::net::Ipv6Addr;
 use core::str::FromStr;
 
 /// Default per-request HTTP timeout in seconds (`60`).
@@ -103,6 +104,12 @@ pub enum HttpSchemeError {
     UnsupportedScheme,
     /// URL lacks a non-empty host segment immediately after the scheme prefix.
     MissingHost,
+    /// URL authority contains an invalid hostname, malformed IPv6 literal, or userinfo (`@`).
+    InvalidHost,
+    /// URL authority contains an invalid or out-of-range TCP port (`1..=65535`).
+    InvalidPort,
+    /// URL contains a `#fragment` segment not transmitted over HTTP.
+    ContainsFragment,
     /// URL contains ASCII whitespace characters.
     ContainsWhitespace,
 }
@@ -114,6 +121,11 @@ impl fmt::Display for HttpSchemeError {
                 write!(f, "endpoint URL must start with http:// or https://")
             }
             Self::MissingHost => write!(f, "endpoint URL must include a non-empty host"),
+            Self::InvalidHost => write!(f, "endpoint URL host is invalid"),
+            Self::InvalidPort => {
+                write!(f, "endpoint URL port must be an integer in 1..=65535")
+            }
+            Self::ContainsFragment => write!(f, "endpoint URL must not contain a `#` fragment"),
             Self::ContainsWhitespace => write!(f, "endpoint URL must not contain whitespace"),
         }
     }
@@ -121,8 +133,74 @@ impl fmt::Display for HttpSchemeError {
 
 impl core::error::Error for HttpSchemeError {}
 
+fn validate_port(port_str: &str) -> Result<(), HttpSchemeError> {
+    if !port_str.is_empty()
+        && port_str.bytes().all(|byte| byte.is_ascii_digit())
+        && port_str.parse::<u16>().is_ok_and(|port| port > 0)
+    {
+        Ok(())
+    } else {
+        Err(HttpSchemeError::InvalidPort)
+    }
+}
+
+fn validate_hostname(host: &str) -> Result<(), HttpSchemeError> {
+    let trimmed = host.strip_suffix('.').unwrap_or(host);
+    if trimmed.is_empty() {
+        return Err(HttpSchemeError::InvalidHost);
+    }
+    for label in trimmed.split('.') {
+        if label.is_empty()
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err(HttpSchemeError::InvalidHost);
+        }
+    }
+    Ok(())
+}
+
+fn validate_authority(authority: &str) -> Result<(), HttpSchemeError> {
+    if authority.is_empty() {
+        return Err(HttpSchemeError::MissingHost);
+    }
+    if authority.contains('@') {
+        return Err(HttpSchemeError::InvalidHost);
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6_str, rest)) = after_open.split_once(']') else {
+            return Err(HttpSchemeError::InvalidHost);
+        };
+        if ipv6_str.parse::<Ipv6Addr>().is_err() {
+            return Err(HttpSchemeError::InvalidHost);
+        }
+        if rest.is_empty() {
+            return Ok(());
+        }
+        let Some(port_str) = rest.strip_prefix(':') else {
+            return Err(HttpSchemeError::InvalidHost);
+        };
+        return validate_port(port_str);
+    }
+
+    if let Some((host, port_str)) = authority.split_once(':') {
+        if host.is_empty() {
+            return Err(HttpSchemeError::MissingHost);
+        }
+        if port_str.contains(':') {
+            return Err(HttpSchemeError::InvalidHost);
+        }
+        validate_hostname(host)?;
+        validate_port(port_str)
+    } else {
+        validate_hostname(authority)
+    }
+}
+
 /// Pure `verin` predicate requiring an `http://` or `https://` prefix, a
-/// non-empty host, and zero ASCII whitespace.
+/// valid host (with optional port and IPv6 literal support), zero fragments,
+/// and zero ASCII whitespace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HttpScheme;
 
@@ -137,9 +215,12 @@ impl verin::Predicate<str> for HttpScheme {
             .strip_prefix("https://")
             .or_else(|| value.strip_prefix("http://"))
             .ok_or(HttpSchemeError::UnsupportedScheme)?;
-        let host = rest.split('/').next().unwrap_or("");
-        if host.is_empty() {
-            return Err(HttpSchemeError::MissingHost);
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        let tail = &rest[auth_end..];
+        validate_authority(authority)?;
+        if tail.contains('#') {
+            return Err(HttpSchemeError::ContainsFragment);
         }
         Ok(())
     }
@@ -149,7 +230,8 @@ impl verin::Predicate<str> for HttpScheme {
 ///
 /// Trims leading and trailing ASCII whitespace on construction, enforces byte
 /// length `8..=2048` and single-line printable characters, and requires an
-/// `http://` or `https://` scheme with a non-empty host.
+/// `http://` or `https://` scheme with a valid host, optional port, and no
+/// `#fragment`.
 #[verin::domain(
     normalize(trim_ascii),
     bytes(8..=2048),
@@ -163,16 +245,26 @@ pub struct EndpointUrl(String);
 impl EndpointUrl {
     /// Compute the canonical validated `<base>/responses` endpoint URL.
     ///
-    /// Strips any trailing `/` characters from the base URL before appending
-    /// `/responses` and re-validates the combined length bound (`<= 2048` bytes).
+    /// Strips any trailing `/` characters from the URL path before appending
+    /// `/responses`, preserves any `?query` string after the path, and
+    /// re-validates the combined length bound (`<= 2048` bytes).
     ///
     /// # Errors
     ///
     /// Returns [`EndpointUrlError`] if appending `/responses` exceeds the
     /// `2048`-byte upper bound of [`EndpointUrl`].
     pub fn responses_url(&self) -> Result<Self, EndpointUrlError> {
-        let trimmed = self.as_str().trim_end_matches('/');
-        Self::try_new(format!("{trimmed}/responses"))
+        let raw = self.as_str();
+        let (before_query, query) = match raw.split_once('?') {
+            Some((path_part, query_part)) => (path_part, Some(query_part)),
+            None => (raw, None),
+        };
+        let trimmed = before_query.trim_end_matches('/');
+        let combined = match query {
+            Some(query_part) => format!("{trimmed}/responses?{query_part}"),
+            None => format!("{trimmed}/responses"),
+        };
+        Self::try_new(combined)
     }
 }
 
@@ -350,6 +442,9 @@ mod tests {
             let variants = [
                 HttpSchemeError::UnsupportedScheme,
                 HttpSchemeError::MissingHost,
+                HttpSchemeError::InvalidHost,
+                HttpSchemeError::InvalidPort,
+                HttpSchemeError::ContainsFragment,
                 HttpSchemeError::ContainsWhitespace,
             ];
             for err in variants {
@@ -373,6 +468,9 @@ mod tests {
                 fn accepts_http_and_https_hosts_and_rejects_invalid_schemes_or_whitespace() {
                     assert_eq!(HttpScheme::check("http://127.0.0.1:8080"), Ok(()));
                     assert_eq!(HttpScheme::check("https://api.example.com/v1"), Ok(()));
+                    assert_eq!(HttpScheme::check("https://api.example.com./v1?x=1"), Ok(()));
+                    assert_eq!(HttpScheme::check("http://[::1]:8080/v1"), Ok(()));
+                    assert_eq!(HttpScheme::check("https://[2001:db8::1]/v1%20a?k=v"), Ok(()));
                     assert_eq!(
                         HttpScheme::check("ftp://example.com"),
                         Err(HttpSchemeError::UnsupportedScheme)
@@ -382,6 +480,70 @@ mod tests {
                         Err(HttpSchemeError::MissingHost)
                     );
                     assert_eq!(HttpScheme::check("https://"), Err(HttpSchemeError::MissingHost));
+                    assert_eq!(
+                        HttpScheme::check("https://?q=1"),
+                        Err(HttpSchemeError::MissingHost)
+                    );
+                    assert_eq!(
+                        HttpScheme::check("https://#frag"),
+                        Err(HttpSchemeError::MissingHost)
+                    );
+                    assert_eq!(
+                        HttpScheme::check("https://:8080/v1"),
+                        Err(HttpSchemeError::MissingHost)
+                    );
+                    assert_eq!(
+                        HttpScheme::check("https://user@example.com/v1"),
+                        Err(HttpSchemeError::InvalidHost)
+                    );
+                    assert_eq!(
+                        HttpScheme::check("https://./v1"),
+                        Err(HttpSchemeError::InvalidHost)
+                    );
+                    assert_eq!(
+                        HttpScheme::check("https://bad..host/v1"),
+                        Err(HttpSchemeError::InvalidHost)
+                    );
+                    assert_eq!(
+                        HttpScheme::check("https://-bad/v1"),
+                        Err(HttpSchemeError::InvalidHost)
+                    );
+                    assert_eq!(
+                        HttpScheme::check("https://[::1/v1"),
+                        Err(HttpSchemeError::InvalidHost)
+                    );
+                    assert_eq!(
+                        HttpScheme::check("https://[not-ipv6]/v1"),
+                        Err(HttpSchemeError::InvalidHost)
+                    );
+                    assert_eq!(
+                        HttpScheme::check("https://[::1]junk/v1"),
+                        Err(HttpSchemeError::InvalidHost)
+                    );
+                    assert_eq!(
+                        HttpScheme::check("https://a:b:c/v1"),
+                        Err(HttpSchemeError::InvalidHost)
+                    );
+                    assert_eq!(
+                        HttpScheme::check("https://example.com:0/v1"),
+                        Err(HttpSchemeError::InvalidPort)
+                    );
+                    assert_eq!(
+                        HttpScheme::check("https://example.com:70000/v1"),
+                        Err(HttpSchemeError::InvalidPort)
+                    );
+                    assert_eq!(
+                        HttpScheme::check("https://example.com:/v1"),
+                        Err(HttpSchemeError::InvalidPort)
+                    );
+                    assert_eq!(
+                        HttpScheme::check("https://[::1]:0/v1"),
+                        Err(HttpSchemeError::InvalidPort)
+                    );
+                    assert_eq!(
+                        HttpScheme::check("https://example.com/v1#frag"),
+                        Err(HttpSchemeError::ContainsFragment)
+                    );
                     assert_eq!(
                         HttpScheme::check("https://api.example.com/v1 bad"),
                         Err(HttpSchemeError::ContainsWhitespace)
@@ -452,6 +614,33 @@ mod tests {
                 assert_eq!(
                     multi_slash.and_then(|u| u.responses_url()).as_ref().map(EndpointUrl::as_str),
                     Ok("https://api.example.com/v1/responses")
+                );
+
+                let with_query = EndpointUrl::from_str("https://api.example.com/v1?x=1&tenant=t");
+                assert_eq!(
+                    with_query.and_then(|u| u.responses_url()).as_ref().map(EndpointUrl::as_str),
+                    Ok("https://api.example.com/v1/responses?x=1&tenant=t")
+                );
+
+                let slash_and_query = EndpointUrl::from_str("https://api.example.com/v1///?x=1");
+                assert_eq!(
+                    slash_and_query
+                        .and_then(|u| u.responses_url())
+                        .as_ref()
+                        .map(EndpointUrl::as_str),
+                    Ok("https://api.example.com/v1/responses?x=1")
+                );
+
+                let root_query = EndpointUrl::from_str("https://api.example.com?x=1");
+                assert_eq!(
+                    root_query.and_then(|u| u.responses_url()).as_ref().map(EndpointUrl::as_str),
+                    Ok("https://api.example.com/responses?x=1")
+                );
+
+                let ipv6_escaped = EndpointUrl::from_str("https://[::1]:8080/v1%20a/?tenant=t");
+                assert_eq!(
+                    ipv6_escaped.and_then(|u| u.responses_url()).as_ref().map(EndpointUrl::as_str),
+                    Ok("https://[::1]:8080/v1%20a/responses?tenant=t")
                 );
 
                 let near_limit =
@@ -680,14 +869,24 @@ mod proptests {
                     #[test]
                     fn accepts_valid_http_and_https_urls(
                         https in any::<bool>(),
-                        host in "[a-z0-9.-]{1,24}",
+                        host in "[a-z0-9]{1,8}(\\.[a-z0-9]{1,8}){0,2}",
+                        port in prop::option::of(1u16..=65535),
                         path in "[a-z0-9/_-]{0,24}",
+                        query in prop::option::of("[a-z0-9=&_-]{1,16}"),
                     ) {
                         let scheme = if https { "https://" } else { "http://" };
-                        let url = if path.is_empty() {
-                            format!("{scheme}{host}")
+                        let authority = match port {
+                            Some(p) => format!("{host}:{p}"),
+                            None => host,
+                        };
+                        let base = if path.is_empty() {
+                            format!("{scheme}{authority}")
                         } else {
-                            format!("{scheme}{host}/{path}")
+                            format!("{scheme}{authority}/{path}")
+                        };
+                        let url = match query {
+                            Some(q) => format!("{base}?{q}"),
+                            None => base,
                         };
                         prop_assert_eq!(HttpScheme::check(&url), Ok(()));
                     }
@@ -706,15 +905,22 @@ mod proptests {
                 #[test]
                 fn always_ends_with_single_slash_responses(
                     https in any::<bool>(),
-                    host in "[a-z0-9.-]{1,20}",
+                    host in "[a-z0-9]{1,8}(\\.[a-z0-9]{1,8}){0,2}",
                     slashes in 0usize..=4,
+                    query in prop::option::of("[a-z0-9=&_-]{1,16}"),
                 ) {
                     let scheme = if https { "https://" } else { "http://" };
                     let suffix = "/".repeat(slashes);
-                    let raw = format!("{scheme}{host}/v1{suffix}");
+                    let raw = match &query {
+                        Some(q) => format!("{scheme}{host}/v1{suffix}?{q}"),
+                        None => format!("{scheme}{host}/v1{suffix}"),
+                    };
                     if let Ok(url) = EndpointUrl::try_new(raw) {
                         let computed = url.responses_url();
-                        let expected = format!("{scheme}{host}/v1/responses");
+                        let expected = match &query {
+                            Some(q) => format!("{scheme}{host}/v1/responses?{q}"),
+                            None => format!("{scheme}{host}/v1/responses"),
+                        };
                         prop_assert_eq!(
                             computed.as_ref().map(EndpointUrl::as_str).ok(),
                             Some(expected.as_str())
