@@ -155,18 +155,26 @@ impl<W: WorkerPort<String>> WorkerPort<String> for SharedWorker<W> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DelayGate {
+    /// No report currently gated; next poll delegates to `inner.poll_durable_report()` and rolls delay.
+    Idle,
+    /// `inner` retains an unacknowledged report behind `remaining` additional `None` polls.
+    Delaying { remaining: usize },
+    /// Current unacknowledged report in `inner` is exposed until `acknowledge_report` matches `JobId`.
+    Exposed(JobId),
+}
+
 #[derive(Debug)]
 struct DelayState {
     rng: SimRng,
     inject_delays: bool,
-    empty_polls_remaining: usize,
-    buffered: Option<WorkerReport<String>>,
-    unacked: Option<WorkerReport<String>>,
+    gate: DelayGate,
 }
 
 /// Async empty-poll delay wrapper over [`SharedWorker`] injecting `0..=2`
-/// `None` polls before delivering each [`WorkerReport`] while preserving
-/// buffered state across simulated `Coordinator::recover` restarts.
+/// `None` polls before delivering each [`WorkerReport`] while delegating
+/// report retention and ownership directly through the underlying adapter.
 #[derive(Debug)]
 struct DelayedSharedWorker<W> {
     inner: SharedWorker<W>,
@@ -186,9 +194,7 @@ impl<W> DelayedSharedWorker<W> {
             delay: Rc::new(RefCell::new(DelayState {
                 rng: SimRng::from_u64(seed),
                 inject_delays,
-                empty_polls_remaining: 0,
-                buffered: None,
-                unacked: None,
+                gate: DelayGate::Idle,
             })),
         }
     }
@@ -204,55 +210,50 @@ impl<W: WorkerPort<String>> WorkerPort<String> for DelayedSharedWorker<W> {
     }
 
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
-        let mut state = self.delay.borrow_mut();
-        if let Some(report) = state.unacked.take() {
-            return Some(report);
-        }
-        if state.buffered.is_some() {
-            if state.empty_polls_remaining > 0 {
-                state.empty_polls_remaining -= 1;
-                return None;
-            }
-            return state.buffered.take();
-        }
-        let report = self.inner.poll_report()?;
-        if state.inject_delays {
-            let delay = state.rng.next_usize_below(3);
-            if delay > 0 {
-                state.empty_polls_remaining = delay - 1;
-                state.buffered = Some(report);
-                return None;
-            }
-        }
+        let report = self.poll_durable_report()?;
+        self.acknowledge_report(report.job_id());
         Some(report)
     }
 
     fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
-        if let Some(report) = self.delay.borrow().unacked.as_ref() {
-            return Some(report.clone());
+        let gate = self.delay.borrow().gate;
+        match gate {
+            DelayGate::Exposed(_) => self.inner.poll_durable_report(),
+            DelayGate::Delaying { remaining } if remaining > 0 => {
+                self.delay.borrow_mut().gate = DelayGate::Delaying { remaining: remaining - 1 };
+                None
+            }
+            DelayGate::Delaying { .. } => {
+                let report = self.inner.poll_durable_report();
+                self.delay.borrow_mut().gate =
+                    report.as_ref().map_or(DelayGate::Idle, |rep| DelayGate::Exposed(rep.job_id()));
+                report
+            }
+            DelayGate::Idle => {
+                let report = self.inner.poll_durable_report()?;
+                let mut state = self.delay.borrow_mut();
+                if state.inject_delays {
+                    let delay = state.rng.next_usize_below(3);
+                    if delay > 0 {
+                        state.gate = DelayGate::Delaying { remaining: delay - 1 };
+                        return None;
+                    }
+                }
+                state.gate = DelayGate::Exposed(report.job_id());
+                Some(report)
+            }
         }
-        let next = self.poll_report()?;
-        self.delay.borrow_mut().unacked = Some(next.clone());
-        Some(next)
     }
 
     fn acknowledge_report(&mut self, job: JobId) {
-        let mut state = self.delay.borrow_mut();
-        if state.unacked.as_ref().is_some_and(|report| report.job_id() == job) {
-            state.unacked = None;
-        }
-        drop(state);
         self.inner.acknowledge_report(job);
+        let mut state = self.delay.borrow_mut();
+        if matches!(state.gate, DelayGate::Exposed(exposed) if exposed == job) {
+            state.gate = DelayGate::Idle;
+        }
     }
 
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
-        let state = self.delay.borrow();
-        if state.unacked.as_ref().is_some_and(|report| report.job_id() == job)
-            || state.buffered.as_ref().is_some_and(|report| report.job_id() == job)
-        {
-            return WorkerJobOwnership::Owned;
-        }
-        drop(state);
         self.inner.job_ownership(job)
     }
 }
@@ -1398,6 +1399,140 @@ mod tests {
                     "adapter snapshot read failed".to_owned(),
                 ))))
             );
+        }
+
+        #[derive(Default)]
+        struct SpyDurableWorker {
+            reports: std::collections::VecDeque<symbiote_runtime::WorkerReport<String>>,
+            unacked: Option<symbiote_runtime::WorkerReport<String>>,
+            poll_report_calls: usize,
+            poll_durable_calls: usize,
+            ack_calls: usize,
+        }
+
+        impl symbiote_runtime::WorkerPort<String> for SpyDurableWorker {
+            fn dispatch(
+                &mut self,
+                _job: symbiote_runtime::DispatchedJob<String>,
+            ) -> Result<(), symbiote_runtime::WorkerError> {
+                Ok(())
+            }
+
+            fn send_cancel(&mut self, _job: symbiote_kernel::JobId) {}
+
+            fn poll_report(&mut self) -> Option<symbiote_runtime::WorkerReport<String>> {
+                self.poll_report_calls += 1;
+                self.unacked.take().or_else(|| self.reports.pop_front())
+            }
+
+            fn poll_durable_report(&mut self) -> Option<symbiote_runtime::WorkerReport<String>> {
+                self.poll_durable_calls += 1;
+                if let Some(report) = self.unacked.as_ref() {
+                    return Some(report.clone());
+                }
+                let next = self.reports.pop_front()?;
+                self.unacked = Some(next.clone());
+                Some(next)
+            }
+
+            fn acknowledge_report(&mut self, job: symbiote_kernel::JobId) {
+                self.ack_calls += 1;
+                if self.unacked.as_ref().is_some_and(|rep| rep.job_id() == job) {
+                    self.unacked = None;
+                }
+            }
+
+            fn job_ownership(
+                &self,
+                job: symbiote_kernel::JobId,
+            ) -> symbiote_runtime::WorkerJobOwnership {
+                if self.unacked.as_ref().is_some_and(|rep| rep.job_id() == job)
+                    || self.reports.iter().any(|rep| rep.job_id() == job)
+                {
+                    symbiote_runtime::WorkerJobOwnership::Owned
+                } else {
+                    symbiote_runtime::WorkerJobOwnership::Unknown
+                }
+            }
+        }
+
+        #[derive(Default)]
+        struct NonRetainingWorker {
+            reports: std::collections::VecDeque<symbiote_runtime::WorkerReport<String>>,
+        }
+
+        impl symbiote_runtime::WorkerPort<String> for NonRetainingWorker {
+            fn dispatch(
+                &mut self,
+                _job: symbiote_runtime::DispatchedJob<String>,
+            ) -> Result<(), symbiote_runtime::WorkerError> {
+                Ok(())
+            }
+
+            fn send_cancel(&mut self, _job: symbiote_kernel::JobId) {}
+
+            fn poll_report(&mut self) -> Option<symbiote_runtime::WorkerReport<String>> {
+                self.reports.pop_front()
+            }
+        }
+
+        #[test]
+        fn delayed_shared_worker_delegates_durable_polling_without_masking_retention() {
+            use symbiote_kernel::JobId;
+            use symbiote_runtime::{WorkerJobOwnership, WorkerPort, WorkerReport};
+
+            use super::super::{DelayedSharedWorker, SharedWorker};
+
+            let j1 = JobId::const_new::<1>();
+            let j2 = JobId::const_new::<2>();
+            let r1 = WorkerReport::Started { job: j1 };
+            let r2 = WorkerReport::Started { job: j2 };
+
+            // 1. Retaining inner adapter: DelayedSharedWorker must delegate through
+            //    poll_durable_report and acknowledge_report (zero destructive poll_report calls).
+            let mut spy = SpyDurableWorker::default();
+            spy.reports.push_back(r1.clone());
+            spy.reports.push_back(r2.clone());
+            let shared = SharedWorker::new(spy);
+            let mut delayed = DelayedSharedWorker::new(shared.clone(), 42, true);
+
+            let mut first = None;
+            for _ in 0..4 {
+                assert_eq!(delayed.job_ownership(j1), WorkerJobOwnership::Owned);
+                if let Some(rep) = delayed.poll_durable_report() {
+                    first = Some(rep);
+                    break;
+                }
+            }
+            assert_eq!(first, Some(r1.clone()));
+            assert_eq!(delayed.poll_durable_report(), Some(r1.clone()));
+            // Mismatched acknowledge leaves r1 retained.
+            delayed.acknowledge_report(j2);
+            assert_eq!(delayed.poll_durable_report(), Some(r1));
+            // Matching acknowledge clears inner retention and advances to r2.
+            delayed.acknowledge_report(j1);
+            assert_eq!(delayed.job_ownership(j1), WorkerJobOwnership::Unknown);
+            let mut second = None;
+            for _ in 0..4 {
+                if let Some(rep) = delayed.poll_report() {
+                    second = Some(rep);
+                    break;
+                }
+            }
+            assert_eq!(second, Some(r2));
+            assert_eq!(shared.0.borrow().poll_report_calls, 0);
+            assert!(shared.0.borrow().poll_durable_calls >= 4);
+            assert!(shared.0.borrow().ack_calls >= 3);
+
+            // 2. Non-retaining inner adapter: DelayedSharedWorker must NOT mask lost retention.
+            let mut non_retaining = NonRetainingWorker::default();
+            non_retaining.reports.push_back(WorkerReport::Started { job: j1 });
+            let mut nr_delayed =
+                DelayedSharedWorker::new(SharedWorker::new(non_retaining), 1, false);
+            assert_eq!(nr_delayed.job_ownership(j1), WorkerJobOwnership::Unknown);
+            assert_eq!(nr_delayed.poll_durable_report(), Some(WorkerReport::Started { job: j1 }));
+            assert_eq!(nr_delayed.poll_durable_report(), None);
+            assert_eq!(nr_delayed.job_ownership(j1), WorkerJobOwnership::Unknown);
         }
     }
 }
