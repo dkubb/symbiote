@@ -324,15 +324,20 @@ tasks:
 - id: T-BUG-SPLICE-ADMISSION
   title: Prevent permanently pending invalid expansion splice refusal loops
   description: 'Confirmed advisory audit bug (audit_splice_too_large): when parent.splice(target, child) exceeds MAX_PLACES, AdmitSplice fails repeatedly on every tick under fresh EventIds while leaving the expansion permanently pending. Resolve failed expansion admission deterministically (either validate spliceability at admission or emit terminal ExpansionRejected fact clearing pending_expansions), add audit_splice_too_large regression test, and sibling-sweep all pending_expansions failure modes.'
-  status: active
+  status: completed
   assignee: antigravity:worker-bug-splice-admission
   depends_on:
   - T-KERNEL-CAUSAL
+  git_branch: dkubb/fix/splice-admission
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-splice-admission
+  git_base_revision: 88691578d50e227b22d317886a4e677e1829db5a
+  git_head_revision: ab654e0a74549e5843ea0a4af37af265e2f4a974
+  evidence: 'HEAD ab654e0a74549e5843ea0a4af37af265e2f4a974: 6 atomic commits adding Verus-verified ExpansionState/SpliceAdmissibility/SpliceRejectionReason, Command::RejectSplice, Fact::SpliceRejected, and rejected_splices_at_current_revision causal tracking; fixed audit_splice_too_large (@KERNEL-13, @RT-11) with pure-causal replay confluence; symbiote-kernel Verus proofs grew to 208 verified/0 errors (634 total); 100.00% line/fn coverage on state/proofs/protocol; cargo xtask ci + deny + primitive-audit PASS.'
 - id: T-BUG-SPLICE-CAUSALITY
   title: Fix pre-splice JobCreated/CompositeEntered pure-causes replay confluence
   description: 'Confirmed Sibling Bug 2 from T-BUG-CANCEL-CONFLUENCE sweep: pre-splice JobCreated and CompositeEntered read mutable scope.active_revision and scope.latest_structural_event without advancing structural causality, so replaying [..., SpliceAdmitted, JobCreated] fails ReplayLogMismatch under pure Fact::causes() (currently masked by synthetic Section 2 in symbiote-sim/src/oracle.rs). Fix in symbiote-kernel (prevent-by-design causal tracking or revision-pinned replay), remove synthetic Section 2 workaround from oracle.rs, un-ignore pre_splice_job_created_replays_confluently_under_pure_fact_causes, and run independent sibling sweep.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: active
+  assignee: antigravity:worker-bug-splice-causality
   depends_on:
   - T-BUG-SPLICE-ADMISSION
 - id: T-BUG-LATE-NOTIF-CONFLUENCE
@@ -351,7 +356,7 @@ tasks:
   - T-BUG-LATE-NOTIF-CONFLUENCE
 - id: T-DDD-SEMANTIC-AUDIT
   title: Tighten core DDD abstractions and simplify public interfaces
-  description: Review and tighten WitnessedTransition, RetrySafetyEvidence, EffectiveInput, ScopeInstance, and SessionDisposition so each represents precisely what its name promises with minimal public surface before adding new functionality.
+  description: 'Post-bugfix DDD semantic tightening and API simplification: review WitnessedTransition, RetrySafetyEvidence, EffectiveInput, ScopeInstance (including multi-token child exit parity/fail-closed contract from scope-retirement sweep), and SessionDisposition (including explicit all_scopes_drained gate in Coordinator::schedule_or_diagnose, BlockedCounts hardening with symbiote-runtime, and residual pre-split wording cleanup in app.feature/docstrings). Simplify public APIs where semantics are clearer and verify with Verus + cargo xtask ci.'
   status: pending
   assignee: https://github.com/dkubb
   depends_on:
@@ -374,7 +379,7 @@ tasks:
   - T-BUG-ASYNC-BLOCKED
 - id: T-SIM-STORE-FAULTS
   title: Add EventLogStore parity oracle and transient store-fault injection to symbiote-sim
-  description: 'Confirmed hardening gaps from independent sibling sweeps: (1) add per-tick check_store_parity verifying EventLogStore::load_snapshot() == view.event_log(); (2) replace silent .load_snapshot().unwrap_or_default() across symbiote-sim and apps/symbiote; (3) add FaultyEventLogStore transient write-failure injection with retry-to-completion verification in DST chaos sweeps; (4) fix adapter_chaos.rs:484 treating TickOutcome::Blocked as fatal and add async empty-poll chaos coverage.'
+  description: 'Confirmed hardening gaps from independent sibling sweeps: (1) add per-tick check_store_parity verifying EventLogStore::load_snapshot() == view.event_log(); (2) replace silent .load_snapshot().unwrap_or_default() across symbiote-sim and apps/symbiote; (3) add FaultyEventLogStore transient write-failure injection with retry-to-completion verification in DST chaos sweeps; (4) fix adapter_chaos.rs:484 treating TickOutcome::Blocked as fatal and add async empty-poll chaos coverage; (5) add oversized-inline splice rejection fault mode + splices_rejected metric in DST sweeps.'
   status: pending
   assignee: https://github.com/dkubb
   depends_on:
