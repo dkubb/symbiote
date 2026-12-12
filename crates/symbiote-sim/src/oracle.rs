@@ -1004,6 +1004,73 @@ mod tests {
                 });
             assert!(matches!(checked, Some(Ok(ref rep)) if rep.trials_passed == 16));
         }
+
+        /// Minimal reproducer for sibling bug 2: pre-splice `JobCreated` and
+        /// same-scope `SpliceAdmitted` are concurrent under `Fact::causes()`,
+        /// so replaying the valid causal order `[..., SpliceAdmitted, JobCreated]`
+        /// fails with `KernelError::ReplayLogMismatch` (currently masked in
+        /// `verify_replay_confluence` by synthetic Section 2 precedence edges).
+        #[test]
+        #[ignore = "blocked on pre-splice JobCreated vs Fact::causes replay confluence"]
+        fn pre_splice_job_created_replays_confluently_under_pure_fact_causes() {
+            let wf = build_fork_with_side_terminal(None);
+            let exp_wf = sequence(vec![CapabilityId::const_new::<9>()]).ok();
+            let ctx = ContextId::const_new::<1>();
+            let tag = GuardTag::const_new::<1>();
+            let j1 = JobId::const_new::<1>();
+            let j2 = JobId::const_new::<2>();
+            let j3 = JobId::const_new::<3>();
+            let succ_j2 = EventId::try_new(2, 4).ok();
+            let checked = wf
+                .zip(exp_wf)
+                .zip(succ_j2)
+                .and_then(|((wf, exp), succ_j2)| {
+                    apply_seq(vec![
+                        (
+                            1,
+                            1,
+                            Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: wf,
+                                initial_context_id: ctx,
+                                entry_outcome: tag,
+                            },
+                        ),
+                        (
+                            1,
+                            2,
+                            create_cmd(ROOT_SCOPE_ID, j1, TransitionId::const_new::<1>(), vec![0]),
+                        ),
+                        (1, 3, Command::SubmitJob { job: j1 }),
+                        (2, 1, Command::MarkRunning { job: j1 }),
+                        (2, 2, succeed_cmd(j1, ctx, tag, None)),
+                        (
+                            1,
+                            4,
+                            create_cmd(ROOT_SCOPE_ID, j2, TransitionId::const_new::<2>(), vec![0]),
+                        ),
+                        (1, 5, Command::SubmitJob { job: j2 }),
+                        (2, 3, Command::MarkRunning { job: j2 }),
+                        (2, 4, succeed_cmd(j2, ctx, tag, Some(exp))),
+                        (
+                            1,
+                            6,
+                            create_cmd(ROOT_SCOPE_ID, j3, TransitionId::const_new::<3>(), vec![0]),
+                        ),
+                        (1, 7, splice_cmd(ROOT_SCOPE_ID, succ_j2, RevisionId::const_new::<2>())),
+                    ])
+                })
+                .map(|st| {
+                    let mut reordered = st.view().event_log().accepted().to_vec();
+                    let len = reordered.len();
+                    reordered.swap(len - 2, len - 1);
+                    let ids: Vec<EventId> =
+                        reordered.iter().map(symbiote_event_log::Accepted::id).collect();
+                    assert!(st.event_log().is_valid_causal_order(&ids));
+                    ExecutionState::replay(&reordered)
+                });
+            assert!(matches!(checked, Some(Ok(_))));
+        }
     }
 }
 
