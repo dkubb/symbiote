@@ -508,6 +508,24 @@ pub trait HttpTransport {
     /// Returns [`TransportError`] if the request times out, transport I/O
     /// fails, or the response framing cannot be parsed.
     fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError>;
+
+    /// Prepare a worker-thread [`HttpTransport`] instance for one concurrent
+    /// dispatch of `request`.
+    ///
+    /// Defaults to cloning `self` so stateless or interior-synchronized
+    /// transports (such as barrier-coordinated parallel transports) execute
+    /// concurrently without holding a shared lock across blocking I/O.
+    /// Value-stateful scripted transports such as [`FakeHttpTransport`]
+    /// override this method to record `request` and dequeue the next scripted
+    /// outcome on `self` before returning a single-use worker transport.
+    #[must_use]
+    fn prepare_threaded(&mut self, request: &HttpRequest) -> Self
+    where
+        Self: Clone,
+    {
+        let _ = request;
+        self.clone()
+    }
 }
 
 /// Injectable handle to an active HTTP POST JSON exchange supporting
@@ -602,6 +620,12 @@ impl HttpTransport for FakeHttpTransport {
     fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
         self.recorded.push(request.clone());
         self.responses.pop_front().unwrap_or(Err(TransportError::NoScriptedResponse))
+    }
+
+    fn prepare_threaded(&mut self, request: &HttpRequest) -> Self {
+        self.recorded.push(request.clone());
+        let next = self.responses.pop_front().unwrap_or(Err(TransportError::NoScriptedResponse));
+        Self::with_responses([next])
     }
 }
 
@@ -774,7 +798,13 @@ impl Drop for ThreadedHttpHandle {
 }
 
 /// Concurrent [`HttpTransportSpawner`] executing each HTTP POST JSON call on a
-/// background thread via a cloned [`HttpTransport`].
+/// background thread via an [`HttpTransport`].
+///
+/// Each [`HttpTransportSpawner::spawn_post_json`] call prepares a per-thread
+/// worker via [`HttpTransport::prepare_threaded`] so barrier-synchronized and
+/// stateless transports execute concurrently without holding a shared lock
+/// across blocking I/O, while [`FakeHttpTransport`] records every request and
+/// advances through its scripted response queue in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadedHttpTransportSpawner<T> {
     transport: T,
@@ -809,7 +839,7 @@ impl<T: HttpTransport + Clone + Send + 'static> HttpTransportSpawner
     type Handle = ThreadedHttpHandle;
 
     fn spawn_post_json(&mut self, request: &HttpRequest) -> Result<Self::Handle, TransportError> {
-        let mut transport = self.transport.clone();
+        let mut transport = self.transport.prepare_threaded(request);
         let owned_request = request.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancelled_worker = Arc::clone(&cancelled);
@@ -1566,6 +1596,51 @@ mod tests {
                         assert!(handle.is_cancelled());
                         assert!(handle.try_poll().is_err());
                     }
+                });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn advances_fake_http_transport_queue_and_records_requests_without_aliasing_clones() {
+            let mut base_fake = FakeHttpTransport::new();
+            base_fake.push_json_ok(r#"{"value":"A"}"#);
+            base_fake.push_json_ok(r#"{"value":"B"}"#);
+            let mut sync_clone = base_fake.clone();
+
+            let mut spawner = ThreadedHttpTransportSpawner::new(base_fake);
+            let checked = sample_request(Vec::new(), r#"{"step":1}"#)
+                .zip(sample_request(Vec::new(), r#"{"step":2}"#))
+                .map(|(req_1, req_2)| {
+                    if let Ok(mut handle_1) = spawner.spawn_post_json(&req_1) {
+                        assert_eq!(
+                            poll_http_until_done(&mut handle_1, Duration::from_secs(5))
+                                .as_ref()
+                                .map(|r| r.body.as_str()),
+                            Ok(r#"{"value":"A"}"#)
+                        );
+                    }
+                    if let Ok(mut handle_2) = spawner.spawn_post_json(&req_2) {
+                        assert_eq!(
+                            poll_http_until_done(&mut handle_2, Duration::from_secs(5))
+                                .as_ref()
+                                .map(|r| r.body.as_str()),
+                            Ok(r#"{"value":"B"}"#)
+                        );
+                    }
+                    assert_eq!(spawner.transport().remaining(), 0);
+                    assert_eq!(spawner.transport().recorded(), &[req_1.clone(), req_2.clone()]);
+
+                    // Deep-copied clone remains completely independent of the threaded spawner.
+                    assert_eq!(sync_clone.remaining(), 2);
+                    assert_eq!(sync_clone.recorded(), &[]);
+                    assert_eq!(
+                        sync_clone.post_json(&req_1).as_ref().map(|r| r.body.as_str()),
+                        Ok(r#"{"value":"A"}"#)
+                    );
+                    assert_eq!(
+                        sync_clone.post_json(&req_2).as_ref().map(|r| r.body.as_str()),
+                        Ok(r#"{"value":"B"}"#)
+                    );
                 });
             assert_eq!(checked, Some(()));
         }
