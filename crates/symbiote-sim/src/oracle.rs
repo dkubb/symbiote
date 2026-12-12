@@ -744,6 +744,266 @@ mod tests {
             });
             assert!(matches!(checked, Some(Ok(ref rep)) if rep.trials_passed == 12));
         }
+
+        fn build_fork_with_side_terminal(
+            side_composite: Option<symbiote_petri::WorkflowNet<CapabilityId, GuardTag>>,
+        ) -> Option<symbiote_petri::WorkflowNet<CapabilityId, GuardTag>> {
+            use symbiote_petri::{InputPort, PetriNet, PlaceId, Transition, WorkflowNet};
+
+            let p1 = PlaceId::const_new::<1>();
+            let p2 = PlaceId::const_new::<2>();
+            let p3 = PlaceId::const_new::<3>();
+            let p4 = PlaceId::const_new::<4>();
+            let p5 = PlaceId::const_new::<5>();
+            let t1 = Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, None)],
+                vec![p2, p3],
+                CapabilityId::const_new::<1>(),
+            )
+            .ok()?;
+            let t2 = Transition::try_atomic(
+                TransitionId::const_new::<2>(),
+                vec![InputPort::dependency(p2, None)],
+                vec![p4],
+                CapabilityId::const_new::<2>(),
+            )
+            .ok()?;
+            let t3 = match side_composite {
+                Some(child) => Transition::try_composite(
+                    TransitionId::const_new::<3>(),
+                    vec![InputPort::dependency(p3, None)],
+                    vec![p5],
+                    child,
+                )
+                .ok()?,
+                None => Transition::try_atomic(
+                    TransitionId::const_new::<3>(),
+                    vec![InputPort::dependency(p3, None)],
+                    vec![p5],
+                    CapabilityId::const_new::<3>(),
+                )
+                .ok()?,
+            };
+            let net = PetriNet::try_new(vec![p1, p2, p3, p4, p5], vec![t1, t2, t3]).ok()?;
+            WorkflowNet::try_new(net, p1, p4, vec![p5]).ok()
+        }
+
+        /// Minimal reproducer for sibling bug 1a: `CompositeExited(child_scope)`
+        /// is causally concurrent with same-scope `JobCreated(child_scope)` and
+        /// fails `verify_replay_confluence` with `KernelError::ScopeAlreadyExited`.
+        #[test]
+        #[ignore = "blocked on child-scope exit vs concurrent JobCreated confluence"]
+        fn child_scope_exit_replays_confluently_across_concurrent_job_created() {
+            let parent_wf =
+                build_fork_with_side_terminal(None).and_then(|c| composite_step(c).ok());
+            let ctx = ContextId::const_new::<1>();
+            let tag = GuardTag::const_new::<1>();
+            let c_scope = ScopeInstanceId::const_new::<2>();
+            let j1 = JobId::const_new::<1>();
+            let j2 = JobId::const_new::<2>();
+            let j3 = JobId::const_new::<3>();
+            let checked = parent_wf
+                .and_then(|wf| {
+                    apply_seq(vec![
+                        (
+                            1,
+                            1,
+                            Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: wf,
+                                initial_context_id: ctx,
+                                entry_outcome: tag,
+                            },
+                        ),
+                        (
+                            1,
+                            2,
+                            Command::EnterComposite {
+                                parent_scope: ROOT_SCOPE_ID,
+                                child_scope: c_scope,
+                                transition: TransitionId::const_new::<1>(),
+                                selected_indices: vec![0],
+                                entry_context_id: ctx,
+                                entry_outcome: tag,
+                            },
+                        ),
+                        (1, 3, create_cmd(c_scope, j1, TransitionId::const_new::<1>(), vec![0])),
+                        (1, 4, Command::SubmitJob { job: j1 }),
+                        (2, 1, Command::MarkRunning { job: j1 }),
+                        (2, 2, succeed_cmd(j1, ctx, tag, None)),
+                        (1, 5, create_cmd(c_scope, j2, TransitionId::const_new::<2>(), vec![0])),
+                        (1, 6, Command::SubmitJob { job: j2 }),
+                        (2, 3, Command::MarkRunning { job: j2 }),
+                        (2, 4, succeed_cmd(j2, ctx, tag, None)),
+                        (1, 7, create_cmd(c_scope, j3, TransitionId::const_new::<3>(), vec![0])),
+                        (
+                            1,
+                            8,
+                            Command::ExitComposite { child_scope: c_scope, exit_token_index: 0 },
+                        ),
+                    ])
+                })
+                .map(|st| {
+                    let snapshot = EventLogSnapshot {
+                        accepted: st.view().event_log().accepted().to_vec(),
+                        rejected: Vec::new(),
+                    };
+                    verify_replay_confluence(&snapshot, 1, 16)
+                });
+            assert!(matches!(checked, Some(Ok(ref rep)) if rep.trials_passed == 16));
+        }
+
+        /// Minimal reproducer for sibling bug 1b: `CompositeExited(child_scope)`
+        /// is causally concurrent with same-scope `CompositeEntered(child_scope)`
+        /// and fails `verify_replay_confluence` with `KernelError::ScopeAlreadyExited`.
+        #[test]
+        #[ignore = "blocked on child-scope exit vs concurrent CompositeEntered confluence"]
+        fn child_scope_exit_replays_confluently_across_concurrent_composite_entered() {
+            let parent_wf = sequence(vec![CapabilityId::const_new::<9>()])
+                .ok()
+                .and_then(|gc| build_fork_with_side_terminal(Some(gc)))
+                .and_then(|c| composite_step(c).ok());
+            let ctx = ContextId::const_new::<1>();
+            let tag = GuardTag::const_new::<1>();
+            let c_scope = ScopeInstanceId::const_new::<2>();
+            let gc_scope = ScopeInstanceId::const_new::<3>();
+            let j1 = JobId::const_new::<1>();
+            let j2 = JobId::const_new::<2>();
+            let checked = parent_wf
+                .and_then(|wf| {
+                    apply_seq(vec![
+                        (
+                            1,
+                            1,
+                            Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: wf,
+                                initial_context_id: ctx,
+                                entry_outcome: tag,
+                            },
+                        ),
+                        (
+                            1,
+                            2,
+                            Command::EnterComposite {
+                                parent_scope: ROOT_SCOPE_ID,
+                                child_scope: c_scope,
+                                transition: TransitionId::const_new::<1>(),
+                                selected_indices: vec![0],
+                                entry_context_id: ctx,
+                                entry_outcome: tag,
+                            },
+                        ),
+                        (1, 3, create_cmd(c_scope, j1, TransitionId::const_new::<1>(), vec![0])),
+                        (1, 4, Command::SubmitJob { job: j1 }),
+                        (2, 1, Command::MarkRunning { job: j1 }),
+                        (2, 2, succeed_cmd(j1, ctx, tag, None)),
+                        (1, 5, create_cmd(c_scope, j2, TransitionId::const_new::<2>(), vec![0])),
+                        (1, 6, Command::SubmitJob { job: j2 }),
+                        (2, 3, Command::MarkRunning { job: j2 }),
+                        (2, 4, succeed_cmd(j2, ctx, tag, None)),
+                        (
+                            1,
+                            7,
+                            Command::EnterComposite {
+                                parent_scope: c_scope,
+                                child_scope: gc_scope,
+                                transition: TransitionId::const_new::<3>(),
+                                selected_indices: vec![0],
+                                entry_context_id: ctx,
+                                entry_outcome: tag,
+                            },
+                        ),
+                        (
+                            1,
+                            8,
+                            Command::ExitComposite { child_scope: c_scope, exit_token_index: 0 },
+                        ),
+                    ])
+                })
+                .map(|st| {
+                    let snapshot = EventLogSnapshot {
+                        accepted: st.view().event_log().accepted().to_vec(),
+                        rejected: Vec::new(),
+                    };
+                    verify_replay_confluence(&snapshot, 1, 16)
+                });
+            assert!(matches!(checked, Some(Ok(ref rep)) if rep.trials_passed == 16));
+        }
+
+        /// Minimal reproducer for sibling bug 1c: `CompositeExited(child_scope)`
+        /// is causally concurrent with same-scope `SpliceAdmitted(child_scope)` and
+        /// fails `verify_replay_confluence` with `KernelError::ScopeAlreadyExited`.
+        #[test]
+        #[ignore = "blocked on child-scope exit vs concurrent SpliceAdmitted confluence"]
+        fn child_scope_exit_replays_confluently_across_concurrent_splice_admitted() {
+            let parent_wf =
+                build_fork_with_side_terminal(None).and_then(|c| composite_step(c).ok());
+            let exp_wf = sequence(vec![CapabilityId::const_new::<9>()]).ok();
+            let ctx = ContextId::const_new::<1>();
+            let tag = GuardTag::const_new::<1>();
+            let c_scope = ScopeInstanceId::const_new::<2>();
+            let j1 = JobId::const_new::<1>();
+            let j2 = JobId::const_new::<2>();
+            let j3 = JobId::const_new::<3>();
+            let succ_j3 = EventId::try_new(2, 4).ok();
+            let checked = parent_wf
+                .zip(exp_wf)
+                .zip(succ_j3)
+                .and_then(|((wf, exp), succ_j3)| {
+                    apply_seq(vec![
+                        (
+                            1,
+                            1,
+                            Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: wf,
+                                initial_context_id: ctx,
+                                entry_outcome: tag,
+                            },
+                        ),
+                        (
+                            1,
+                            2,
+                            Command::EnterComposite {
+                                parent_scope: ROOT_SCOPE_ID,
+                                child_scope: c_scope,
+                                transition: TransitionId::const_new::<1>(),
+                                selected_indices: vec![0],
+                                entry_context_id: ctx,
+                                entry_outcome: tag,
+                            },
+                        ),
+                        (1, 3, create_cmd(c_scope, j1, TransitionId::const_new::<1>(), vec![0])),
+                        (1, 4, Command::SubmitJob { job: j1 }),
+                        (2, 1, Command::MarkRunning { job: j1 }),
+                        (2, 2, succeed_cmd(j1, ctx, tag, None)),
+                        (1, 5, create_cmd(c_scope, j2, TransitionId::const_new::<2>(), vec![0])),
+                        (1, 6, create_cmd(c_scope, j3, TransitionId::const_new::<3>(), vec![0])),
+                        (1, 7, Command::SubmitJob { job: j3 }),
+                        (2, 3, Command::MarkRunning { job: j3 }),
+                        (2, 4, succeed_cmd(j3, ctx, tag, Some(exp))),
+                        (1, 8, splice_cmd(c_scope, succ_j3, RevisionId::const_new::<2>())),
+                        (1, 9, Command::SubmitJob { job: j2 }),
+                        (2, 5, Command::MarkRunning { job: j2 }),
+                        (2, 6, succeed_cmd(j2, ctx, tag, None)),
+                        (
+                            1,
+                            10,
+                            Command::ExitComposite { child_scope: c_scope, exit_token_index: 0 },
+                        ),
+                    ])
+                })
+                .map(|st| {
+                    let snapshot = EventLogSnapshot {
+                        accepted: st.view().event_log().accepted().to_vec(),
+                        rejected: Vec::new(),
+                    };
+                    verify_replay_confluence(&snapshot, 1, 16)
+                });
+            assert!(matches!(checked, Some(Ok(ref rep)) if rep.trials_passed == 16));
+        }
     }
 }
 
