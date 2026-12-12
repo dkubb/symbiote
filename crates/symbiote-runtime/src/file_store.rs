@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use symbiote_context::{Context, ContextId, ContextStore};
 use symbiote_event_log::{Accepted, CausalDepth, EventId, EventLog};
 use symbiote_kernel::Fact;
 
@@ -13,8 +15,16 @@ use crate::event_store::{EventLogSnapshot, EventLogStore, StoreError};
 /// File name of the append-only JSONL `EventLog` inside a `Session` directory.
 pub const EVENT_LOG_FILE_NAME: &str = "event_log.jsonl";
 
+/// File name of the atomic JSON `ContextStore` snapshot inside a `Session` directory.
+pub const CONTEXTS_FILE_NAME: &str = "contexts.json";
+
 /// Maximum permitted serialized line length (in bytes, including `\n`) in `event_log.jsonl`.
 pub const MAX_EVENT_LOG_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum permitted serialized file size (in bytes) for `contexts.json`.
+pub const MAX_CONTEXTS_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -312,6 +322,166 @@ fn encode_jsonl_line<T: serde::Serialize>(
     Ok(bytes)
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContextEntryWire<Item> {
+    id: ContextId,
+    context: Context<Item>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContextStoreSnapshotWire<Item> {
+    entries: Vec<ContextEntryWire<Item>>,
+}
+
+/// Atomically persist `store` as JSON to `path` via temp-file, [`File::sync_all`],
+/// and [`fs::rename`].
+///
+/// Creates the parent directory when absent and preserves exact [`ContextId`]
+/// assignments in ascending order.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Backend`] when `path` is invalid, serialization exceeds
+/// [`MAX_CONTEXTS_FILE_BYTES`], or disk write, sync, or atomic rename fails.
+pub fn save_context_store<Item: Clone + serde::Serialize>(
+    path: impl AsRef<Path>,
+    store: &ContextStore<Item>,
+) -> Result<(), StoreError> {
+    let path = path.as_ref();
+    let (parent, file_name) = resolve_context_target(path)?;
+    fs::create_dir_all(parent)
+        .map_err(|err| io_backend_error("create context store directory", parent, &err))?;
+
+    let snapshot = ContextStoreSnapshotWire {
+        entries: store
+            .entries()
+            .into_iter()
+            .map(|(id, context)| ContextEntryWire { id, context })
+            .collect(),
+    };
+    let bytes = encode_context_snapshot(&snapshot, MAX_CONTEXTS_FILE_BYTES)?;
+    let tmp_path = next_temp_path(parent, file_name);
+    write_temp_and_rename(&tmp_path, path, &bytes)
+}
+
+fn resolve_context_target(path: &Path) -> Result<(&Path, &str), StoreError> {
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Err(StoreError::Backend(format!(
+            "context store path `{}` must end with a valid UTF-8 file name",
+            path.display()
+        )));
+    };
+    let parent =
+        path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    Ok((parent, file_name))
+}
+
+/// Load a durable [`ContextStore`] JSON snapshot from `path`.
+///
+/// Returns an empty [`ContextStore`] when `path` does not yet exist. Fails closed
+/// on corrupt or truncated JSON, unknown fields, duplicate [`ContextId`]s,
+/// [`Context`] payloads exceeding `MAX_CONTEXT_ITEMS`, or files larger than
+/// [`MAX_CONTEXTS_FILE_BYTES`].
+///
+/// # Errors
+///
+/// Returns [`StoreError::Backend`] when reading or validating `path` fails.
+pub fn load_context_store<Item: serde::de::DeserializeOwned>(
+    path: impl AsRef<Path>,
+) -> Result<ContextStore<Item>, StoreError> {
+    load_context_store_with_limit(path.as_ref(), MAX_CONTEXTS_FILE_BYTES)
+}
+
+fn encode_context_snapshot<T: serde::Serialize>(
+    snapshot: &T,
+    max_bytes: usize,
+) -> Result<Vec<u8>, StoreError> {
+    let bytes = serde_json::to_vec(snapshot)
+        .map_err(|err| StoreError::Backend(format!("failed to serialize context store: {err}")))?;
+    if bytes.len() > max_bytes {
+        return Err(StoreError::Backend(format!(
+            "serialized context store exceeds {max_bytes} bytes"
+        )));
+    }
+    Ok(bytes)
+}
+
+fn next_temp_path(parent: &Path, file_name: &str) -> PathBuf {
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()))
+}
+
+fn write_temp_and_rename(
+    tmp_path: &Path,
+    target_path: &Path,
+    bytes: &[u8],
+) -> Result<(), StoreError> {
+    let tmp_file =
+        OpenOptions::new().create_new(true).write(true).open(tmp_path).map_err(|err| {
+            io_backend_error("create temporary context store file", tmp_path, &err)
+        })?;
+    write_sync_and_rename(tmp_file, tmp_path, target_path, bytes)
+}
+
+fn write_sync_and_rename(
+    mut tmp_file: File,
+    tmp_path: &Path,
+    target_path: &Path,
+    bytes: &[u8],
+) -> Result<(), StoreError> {
+    let write_res = tmp_file
+        .write_all(bytes)
+        .and_then(|()| tmp_file.sync_all())
+        .map_err(|err| io_backend_error("write temporary context store file", tmp_path, &err));
+    drop(tmp_file);
+
+    if let Err(err) = write_res {
+        drop(fs::remove_file(tmp_path));
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(tmp_path, target_path) {
+        drop(fs::remove_file(tmp_path));
+        return Err(io_backend_error("atomically rename context store", target_path, &err));
+    }
+    Ok(())
+}
+
+fn load_context_store_with_limit<Item: serde::de::DeserializeOwned>(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<ContextStore<Item>, StoreError> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(ContextStore::new()),
+        Err(err) => return Err(io_backend_error("open context store", path, &err)),
+    };
+
+    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX).saturating_add(1);
+    let mut bytes = Vec::new();
+    let _ = file
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|err| io_backend_error("read context store", path, &err))?;
+    if bytes.len() > max_bytes {
+        return Err(StoreError::Backend(format!(
+            "context store `{}` exceeds {max_bytes} bytes",
+            path.display()
+        )));
+    }
+
+    let snapshot: ContextStoreSnapshotWire<Item> =
+        serde_json::from_slice(&bytes).map_err(|err| {
+            StoreError::Backend(format!("corrupt context store `{}`: {err}", path.display()))
+        })?;
+    ContextStore::from_entries(snapshot.entries.into_iter().map(|entry| (entry.id, entry.context)))
+        .map_err(|err| {
+            StoreError::Backend(format!("invalid context store `{}`: {err}", path.display()))
+        })
+}
+
 fn append_and_sync(file: &mut File, bytes: &[u8], path: &Path) -> Result<(), StoreError> {
     file.write_all(bytes)
         .and_then(|()| file.sync_data())
@@ -325,7 +495,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use symbiote_context::ContextId;
+    use symbiote_context::{Context, ContextId, ContextStore};
     use symbiote_event_log::{Accepted, EventId, Proposal};
     use symbiote_kernel::{
         CapabilityId, Command, ExecutionState, Fact, JobId, ROOT_SCOPE_ID, SessionId,
@@ -335,8 +505,10 @@ mod tests {
     };
 
     use super::{
-        EVENT_LOG_FILE_NAME, FileEventLogStore, append_and_sync, encode_jsonl_line,
-        parse_event_log_reader, replay_event_log_file,
+        CONTEXTS_FILE_NAME, EVENT_LOG_FILE_NAME, FileEventLogStore, append_and_sync,
+        encode_context_snapshot, encode_jsonl_line, load_context_store,
+        load_context_store_with_limit, parse_event_log_reader, replay_event_log_file,
+        resolve_context_target, save_context_store, write_sync_and_rename, write_temp_and_rename,
     };
     use crate::event_store::{EventLogSnapshot, EventLogStore, StoreError};
 
@@ -673,6 +845,166 @@ mod tests {
             assert_eq!(checked, Some(()));
         }
     }
+
+    mod context_store_persistence {
+        use super::*;
+
+        #[test]
+        fn saves_atomically_overwrites_cleanly_and_preserves_exact_ids_and_watermark() {
+            let dir = TempSessionDir::new("contexts-roundtrip");
+            let path = dir.path().join(CONTEXTS_FILE_NAME);
+            let checked = (|| -> Option<()> {
+                // Missing snapshot loads cleanly as empty ContextStore.
+                let missing: ContextStore<String> = load_context_store(&path).ok()?;
+                assert!(missing.is_empty());
+
+                // Save and reload non-contiguous IDs.
+                let c1 = Context::try_new(vec!["goal".to_owned()]).ok()?;
+                let c2 = Context::try_new(vec!["goal".to_owned(), "plan".to_owned()]).ok()?;
+                let id2 = ContextId::const_new::<2>();
+                let id5 = ContextId::const_new::<5>();
+                let original =
+                    ContextStore::from_entries(vec![(id2, c1.clone()), (id5, c2.clone())]).ok()?;
+                assert_eq!(save_context_store(&path, &original), Ok(()));
+
+                let mut loaded: ContextStore<String> = load_context_store(&path).ok()?;
+                assert_eq!(loaded.entries(), vec![(id2, c1.clone()), (id5, c2)]);
+                let c3 = Context::try_new(vec!["done".to_owned()]).ok()?;
+                assert_eq!(loaded.intern(c3), Ok(ContextId::const_new::<6>()));
+
+                // Overwriting replaces atomically with zero leftover temporary files.
+                assert_eq!(save_context_store(&path, &loaded), Ok(()));
+                let reloaded: ContextStore<String> = load_context_store(&path).ok()?;
+                assert_eq!(reloaded.entries(), loaded.entries());
+                let file_names: Vec<String> = fs::read_dir(dir.path())
+                    .ok()?
+                    .flatten()
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .collect();
+                assert_eq!(file_names, vec![CONTEXTS_FILE_NAME.to_owned()]);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn fails_closed_on_invalid_paths_corrupt_truncated_duplicate_and_oversized_snapshots() {
+            let dir = TempSessionDir::new("contexts-errors");
+            let checked = (|| -> Option<()> {
+                fs::create_dir_all(dir.path()).ok()?;
+                let empty_store = ContextStore::<String>::new();
+
+                // Bare filename resolves parent directory to current directory.
+                assert_eq!(
+                    resolve_context_target(Path::new(CONTEXTS_FILE_NAME)),
+                    Ok((Path::new("."), CONTEXTS_FILE_NAME))
+                );
+
+                // Invalid path with no file name and non-directory parent fail closed.
+                assert!(matches!(
+                    save_context_store("", &empty_store),
+                    Err(StoreError::Backend(_))
+                ));
+                let blocker = dir.path().join("blocker");
+                fs::write(&blocker, b"x").ok()?;
+                assert!(matches!(
+                    save_context_store(blocker.join(CONTEXTS_FILE_NAME), &empty_store),
+                    Err(StoreError::Backend(_))
+                ));
+
+                // Encoder errors: failing Serialize and byte limit.
+                assert!(matches!(
+                    encode_context_snapshot(&FailingSerialize, 1024),
+                    Err(StoreError::Backend(_))
+                ));
+                assert!(matches!(
+                    encode_context_snapshot(&"0123456789", 4),
+                    Err(StoreError::Backend(_))
+                ));
+
+                // Temp creation failure (missing parent) and atomic rename failure (target is a dir).
+                assert!(matches!(
+                    write_temp_and_rename(
+                        &dir.path().join("missing-subdir").join("tmp"),
+                        &dir.path().join("target.json"),
+                        b"{}",
+                    ),
+                    Err(StoreError::Backend(_))
+                ));
+                // Write failure removes temporary file cleanly before returning error.
+                let ro_tmp = dir.path().join("ro-write.tmp");
+                fs::write(&ro_tmp, b"").ok()?;
+                let ro_handle = File::open(&ro_tmp).ok()?;
+                assert!(matches!(
+                    write_sync_and_rename(
+                        ro_handle,
+                        &ro_tmp,
+                        &dir.path().join("never-created.json"),
+                        b"{}",
+                    ),
+                    Err(StoreError::Backend(_))
+                ));
+                assert!(!ro_tmp.exists());
+
+                let target_dir = dir.path().join("target-is-dir");
+                fs::create_dir_all(&target_dir).ok()?;
+                let tmp_path = dir.path().join("rename-src.tmp");
+                assert!(matches!(
+                    write_temp_and_rename(&tmp_path, &target_dir, b"{}"),
+                    Err(StoreError::Backend(_))
+                ));
+                assert!(!tmp_path.exists());
+
+                // Load errors: bad path (null byte), directory read error, byte cap, truncated, corrupt, unknown field, duplicate ID.
+                assert!(matches!(
+                    load_context_store::<String>("bad\0path"),
+                    Err(StoreError::Backend(_))
+                ));
+                assert!(matches!(
+                    load_context_store::<String>(&target_dir),
+                    Err(StoreError::Backend(_))
+                ));
+
+                let bad_file = dir.path().join("bad_contexts.json");
+                fs::write(&bad_file, b"").ok()?;
+                assert!(matches!(
+                    load_context_store::<String>(&bad_file),
+                    Err(StoreError::Backend(_))
+                ));
+
+                fs::write(&bad_file, br#"{"entries":["#).ok()?;
+                assert!(matches!(
+                    load_context_store::<String>(&bad_file),
+                    Err(StoreError::Backend(_))
+                ));
+
+                fs::write(&bad_file, br#"{"entries":[],"extra":true}"#).ok()?;
+                assert!(matches!(
+                    load_context_store::<String>(&bad_file),
+                    Err(StoreError::Backend(_))
+                ));
+
+                fs::write(
+                    &bad_file,
+                    br#"{"entries":[{"id":1,"context":["a"]},{"id":1,"context":["b"]}]}"#,
+                )
+                .ok()?;
+                assert!(matches!(
+                    load_context_store::<String>(&bad_file),
+                    Err(StoreError::Backend(_))
+                ));
+
+                fs::write(&bad_file, br#"{"entries":[{"id":1,"context":["oversized-payload"]}]}"#)
+                    .ok()?;
+                assert!(matches!(
+                    load_context_store_with_limit::<String>(&bad_file, 16),
+                    Err(StoreError::Backend(_))
+                ));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -682,9 +1014,10 @@ mod proptests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use proptest::prelude::*;
+    use symbiote_context::{Context, ContextId, ContextStore};
     use symbiote_event_log::EventId;
 
-    use super::FileEventLogStore;
+    use super::{CONTEXTS_FILE_NAME, FileEventLogStore, load_context_store, save_context_store};
     use crate::event_store::EventLogStore;
 
     static PROP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -740,6 +1073,50 @@ mod proptests {
                         if let Ok(snapshot) = snap {
                             prop_assert_eq!(snapshot.rejected, expected);
                             prop_assert!(snapshot.accepted.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod context_store_persistence {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(16))]
+
+            #[test]
+            fn save_then_load_round_trips_exact_entries_and_next_id(
+                pairs in prop::collection::btree_map(
+                    1_u64..=128,
+                    prop::collection::vec("[a-z]{1,6}", 0..=4),
+                    0..=8,
+                ),
+            ) {
+                let dir = PropTempDir::new();
+                let path = dir.0.join(CONTEXTS_FILE_NAME);
+                let entries: Vec<(ContextId, Context<String>)> = pairs
+                    .into_iter()
+                    .filter_map(|(raw_id, items)| {
+                        ContextId::try_new(raw_id).ok().zip(Context::try_new(items).ok())
+                    })
+                    .collect();
+                let original = ContextStore::from_entries(entries.clone());
+                prop_assert!(original.is_ok());
+                if let Ok(store) = original {
+                    prop_assert_eq!(save_context_store(&path, &store), Ok(()));
+                    let loaded = load_context_store::<String>(&path);
+                    prop_assert!(loaded.is_ok());
+                    if let Ok(mut restored) = loaded {
+                        prop_assert_eq!(restored.entries(), entries.clone());
+                        let max_id =
+                            entries.iter().map(|(id, _)| id.into_inner()).max().unwrap_or(0);
+                        if let Ok(fresh) = Context::try_new(vec!["fresh-item".to_owned()]) {
+                            prop_assert_eq!(
+                                restored.intern(fresh).map(ContextId::into_inner),
+                                Ok(max_id + 1)
+                            );
                         }
                     }
                 }

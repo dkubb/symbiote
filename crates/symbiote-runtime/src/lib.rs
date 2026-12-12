@@ -33,5 +33,8 @@ pub use crate::domain::{
 pub use crate::env::{DeterministicEnv, EnvError, RuntimeEnv};
 pub use crate::event_store::{EventLogSnapshot, EventLogStore, InMemoryEventLogStore, StoreError};
 #[cfg(feature = "serde")]
-pub use crate::file_store::{EVENT_LOG_FILE_NAME, FileEventLogStore, MAX_EVENT_LOG_LINE_BYTES};
+pub use crate::file_store::{
+    CONTEXTS_FILE_NAME, EVENT_LOG_FILE_NAME, FileEventLogStore, MAX_CONTEXTS_FILE_BYTES,
+    MAX_EVENT_LOG_LINE_BYTES, load_context_store, save_context_store,
+};
 pub use crate::worker::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};
