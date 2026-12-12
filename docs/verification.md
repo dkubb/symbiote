@@ -30,17 +30,23 @@ an optional `verus` feature wired to `verin/verus` and `vstd`.
     same-producer causal monotonicity, and view-independent `causal_depth`.
 - **`symbiote-context`:** Bounded `Context`, longest-common-prefix
     deduplication, declared port-order preservation, and join bound safety.
+- **`symbiote-atlas`:** Bounded normalized `PatternId`, overflow-safe
+    `PatternVersion`, and combinator place and transition capacity bounds.
 - **`symbiote-kernel`:** Lowering safety (only `Succeed` emits data tokens),
     `ObservedNoSuccess` after cancellation acknowledgment, `RetryAfterEvidence`
     requirement, and revision-transport preservation of open jobs.
 - **`symbiote-scheduler`:** Selected batch size within remaining capacity and
     deterministic `(rank, causal_depth, job_id)` ordering stability.
+- **`symbiote-runtime`:** Bounded `ArtifactDigest`, closed-set `ArtifactStatus`
+    (`is_available`, `is_retryable`), and `TickKind` (`made_progress`,
+    `is_terminal`).
+- **`symbiote-sim`:** Bounded `Percent` fault-profile domain (`0..=100`).
 
 ## 3. TCB Boundaries
 
-- **`verin` kernel (`../vs-next`):** Refinement constructors and Verus
-    `#[verifier::type_invariant]` bindings come from `verin`, audited in
-    `vs-next/docs/verification.md`.
+- **`verin` kernel (`.tools/verin-pin`, pinned at `vs-next` `81be491`):**
+    Refinement constructors and Verus `#[verifier::type_invariant]` bindings
+    come from `verin`, audited in `vs-next/docs/verification.md`.
 - **Rust standard library and `vstd`:** Standard Verus runtime and `alloc`
     specifications.
 - **No additional local TCB escapes** are recorded at this time.

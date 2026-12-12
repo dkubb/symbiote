@@ -1,0 +1,100 @@
+Feature: Externalized WorkflowNet Pattern Catalog and Combinators
+
+  Rule: PatternId and PatternVersion enforce bounded identifiers
+
+    @ATLAS-01
+    Scenario: PatternId trims ASCII whitespace and accepts valid lowercase identifiers
+      Given raw PatternId strings with surrounding ASCII spaces and allowed lowercase characters
+      When PatternId construction runs
+      Then PatternId construction succeeds with the trimmed identifier
+
+    @ATLAS-02
+    Scenario: PatternId rejects empty, oversized, uppercase, and non-ASCII identifiers
+      Given raw PatternId strings that are empty, whitespace-only, over 64 bytes, uppercase, or non-ASCII
+      When PatternId construction runs
+      Then PatternId construction fails for each invalid input
+
+    @ATLAS-03
+    Scenario: PatternVersion enforces positive bounds and overflow-safe incrementing
+      Given raw PatternVersion values 0, 1, and 65535
+      When PatternVersion construction and next_version run
+      Then PatternVersion rejects 0
+      And PatternVersion 1 increments to 2
+      And PatternVersion 65535 returns None from next_version
+
+  Rule: Pattern validates externalized WorkflowNet values across JSON and JSON Schema
+
+    @ATLAS-04
+    Scenario: Pattern round-trips through JSON and preserves identity, version, and WorkflowNet
+      Given a valid Pattern containing a PatternId, PatternVersion, and WorkflowNet
+      When Pattern serializes to JSON and deserializes back
+      Then deserialization succeeds with an equal Pattern
+
+    @ATLAS-05
+    Scenario: Pattern JSON deserialization rejects unknown fields and invalid WorkflowNet payloads
+      Given JSON payloads with an unknown top-level field, an invalid PatternId, an invalid PatternVersion, or an unguarded PetriNet conflict
+      When Pattern::from_json runs on each payload
+      Then deserialization fails for every invalid payload
+
+    @ATLAS-06
+    Scenario: pattern_json_schema exports a closed JSON Schema for Pattern
+      When pattern_json_schema runs for String actions and GuardTag guards
+      Then the schema title is Pattern with additionalProperties set to false
+      And the schema defines id, version, and workflow properties
+
+  Rule: Pure combinators produce validated WorkflowNet values with Z3-verified bounds
+
+    @ATLAS-07
+    Scenario: sequence builds a linear WorkflowNet and rejects empty or oversized inputs
+      Given action lists of length 0, 3, 255, and 256
+      When sequence runs on each action list
+      Then length 3 produces a linear WorkflowNet with 4 places and 3 transitions
+      And length 255 succeeds at MAX_PLACES
+      And length 0 fails with EmptySteps
+      And length 256 fails with PlaceLimitExceeded
+
+    @ATLAS-08
+    Scenario: fan_out_join forks parallel branches and rejoins in declared branch order
+      Given a starter action, three parallel branch actions, and a joiner action
+      When fan_out_join builds the WorkflowNet and branches fire out of order
+      Then the joiner consumes Dependency tokens in declared branch order
+      And empty or oversized branch lists fail with EmptyBranches or BranchLimitExceeded
+
+    @ATLAS-09
+    Scenario: guarded_branch builds conflict-resolved decisions with or without a joiner
+      Given a router action and branches paired with distinct GuardTag values
+      When guarded_branch builds WorkflowNets without a joiner and with a joiner
+      Then both WorkflowNets enforce ConflictsResolved on the shared decision Place
+      And duplicate GuardTag values fail with DuplicateGuard
+      And empty or oversized branch lists fail with EmptyBranches or BranchLimitExceeded
+
+    @ATLAS-10
+    Scenario: composite_step nests a child WorkflowNet inside a Composite Transition
+      Given a validated child WorkflowNet built by sequence
+      When composite_step wraps the child WorkflowNet
+      Then the enclosing WorkflowNet contains one Composite Transition from entry to exit
+      And the Composite Transition preserves the exact child WorkflowNet body
+
+    @ATLAS-11
+    Scenario: with_terminal_branch forks a non-returning Terminal side-branch alongside exit
+      Given a main action and a side action
+      When with_terminal_branch constructs the WorkflowNet and the main Transition fires
+      Then the exit Place receives a Token without waiting for the side Transition
+      And firing the side Transition deposits a Token into the single Terminal Place
+
+  Rule: PatternCatalog stores versioned Pattern entries deterministically
+
+    @ATLAS-12
+    Scenario: InMemoryPatternCatalog registers versions, resolves get and latest, and lists sorted IDs
+      Given an empty InMemoryPatternCatalog
+      When patterns for zeta/plan v1 and alpha/plan v3, v1, and v2 register out of order
+      Then get returns each exact version
+      And latest returns alpha/plan v3 and zeta/plan v1
+      And list_ids returns alpha/plan before zeta/plan
+
+    @ATLAS-13
+    Scenario: InMemoryPatternCatalog rejects duplicate PatternId and PatternVersion registration
+      Given an InMemoryPatternCatalog containing core/review at version 1
+      When a second Pattern with core/review at version 1 registers
+      Then registration fails with DuplicateVersion
+      And the original Pattern remains stored unchanged

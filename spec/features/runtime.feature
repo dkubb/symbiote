@@ -1,0 +1,85 @@
+Feature: Steppable Runtime Coordinator and injectable effect boundaries
+  The Runtime Coordinator advances a Session deterministically one tick at a
+  time through five injectable effect traits (EventLogStore, ArtifactStore,
+  PatternCatalog, WorkerPort, and RuntimeEnv) with zero async, network, or
+  filesystem I/O.
+
+  Rule: Coordinator executes atomic WorkflowNet Sessions to completion
+
+    @RT-01
+    Scenario: Coordinator drives an atomic WorkflowNet sequence from start_session to Completed
+      Given a Coordinator wired with InMemoryEventLogStore, InMemoryPatternCatalog, a mock WorkerPort, DeterministicEnv, SchedulerPolicy, and ContextStore
+      And a two-Transition atomic WorkflowNet sequence
+      When start_session installs the initial Context and tick advances through CreateJob, SubmitJob, Started, and Succeeded reports
+      Then each dispatched Job receives its derived EffectiveInput Context in sequence
+      And every accepted Fact persists to EventLogStore
+      And the final tick returns Completed with the root exit Token carrying the accumulated Context
+
+  Rule: Coordinator enters and exits hierarchical composite ScopeInstances
+
+    @RT-02
+    Scenario: Coordinator enters a composite Transition with joined Dependency Context and exits back to the parent scope
+      Given a parent WorkflowNet containing a composite Transition wrapping a child WorkflowNet
+      And an outer Dependency Context alongside a Control Token
+      When Coordinator ticks through EnterComposite, child Job execution, and ExitComposite
+      Then EnterComposite derives the child entry Context strictly from Dependency Tokens
+      And the child ScopeInstance runs isolated from the parent Marking
+      And ExitComposite emits the child exit Token to the parent output Place until root Completed
+
+  Rule: Coordinator resolves dynamic Splice proposals from PatternCatalog and Inline workflows
+
+    @RT-03
+    Scenario: Coordinator admits PatternRef and Inline Splices and fails missing PatternRef cleanly
+      Given a PatternCatalog containing a versioned Pattern for dynamic expansion
+      When a Running Job reports Succeeded with an ExpansionProposal::PatternRef or ExpansionProposal::Inline
+      Then Coordinator admits the Splice under a strictly greater RevisionId and executes the spliced WorkflowNet
+      And when a Running Job proposes a missing PatternRef, Coordinator fails that Job with ValidationRejected without crashing
+
+  Rule: Coordinator enforces cooperative cancellation races and persists refusals
+
+    @RT-04
+    Scenario: Coordinator refuses a late Succeeded report after CancelAcknowledged and persists the rejected EventId
+      Given a Running Job that receives request_cancel and reports CancelAcknowledged
+      When the WorkerPort then submits a stale Succeeded report followed by Failed with Cancelled
+      Then request_cancel delivers send_cancel to WorkerPort after persisting CancelRequested
+      And the stale Succeeded report returns ReportRefused and persists its rejected EventId in EventLogStore
+      And the Coordinator keeps executing and admits JobCancelled on the subsequent Failed report
+
+  Rule: Coordinator reconciles InDoubt Jobs and gates retries behind RetrySafetyEvidence
+
+    @RT-05
+    Scenario: Coordinator reconciles InDoubt Jobs, retries with RetrySafetyEvidence, and isolates LateNotifications
+      Given a Submitted Job that moves to InDoubt
+      When WorkerPort supplies RetrySafetyEvidence and Coordinator invokes retry_job
+      Then the superseded Job moves to Retried and a fresh replacement Job executes under a new JobId
+      And a LateNotification from the superseded Job persists without mutating any Marking
+      And an InDoubt replacement Job that reports Reconciled resumes Running and completes the Session
+
+  Rule: ArtifactStore enforces content-addressed digests and five-state availability
+
+    @RT-06
+    Scenario: InMemoryArtifactStore deduplicates payloads and reports all five ArtifactStatus states
+      Given an InMemoryArtifactStore with content-addressed ArtifactDigest keys
+      When identical payloads are stored and availability overrides are applied
+      Then identical payloads return the same 32-character lowercase hexadecimal ArtifactDigest
+      And get reports Available, TransientlyUnavailable, DurablyMissing, Invalid, and Redacted accurately
+
+  Rule: Coordinator recovers deterministically from persisted EventLogSnapshot after a crash
+
+    @RT-07
+    Scenario: Coordinator::recover replays accepted Facts, restores rejected EventIds, and advances DeterministicEnv
+      Given a Session that persists accepted Facts and a refused EventId before a mid-flight crash
+      When a fresh Coordinator recovers via Coordinator::recover from the persisted EventLogStore
+      Then ExecutionState replays to the exact pre-crash Marking and restores all rejected EventIds
+      And DeterministicEnv advances strictly past every replayed EventId, JobId, ScopeInstanceId, and RevisionId
+      And ticking the recovered Coordinator completes the Session with zero identifier collisions
+
+  Rule: Coordinator surfaces Scheduler Blocked, Stuck, and Idle outcomes without mutating state
+
+    @RT-08
+    Scenario: Coordinator reports Idle before start_session, Blocked at full capacity, and Stuck on unmatched guarded Tokens
+      Given a fresh Coordinator, a parallel Session at Capacity 1, and a Session with an unmatched guarded Token
+      When Coordinator::tick runs on each Session
+      Then the unstarted Coordinator returns Idle
+      And the saturated Coordinator returns Blocked with exact admitted_count and queued_count
+      And the unmatched guarded Session returns Stuck containing the UnmatchedDataToken

@@ -1,0 +1,629 @@
+//! Seeded deterministic `SimWorker` implementing `WorkerPort<String>` with fault injection.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use symbiote_atlas::PatternId;
+use symbiote_kernel::{CapabilityId, FailureKind, JobId, RetrySafetyEvidence, ScopeInstanceId};
+use symbiote_petri::{GuardTag, TransitionId};
+use symbiote_runtime::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};
+
+use crate::fault::FaultProfile;
+use crate::rng::{SimRng, SimSeed};
+
+/// Maximum repeated `InDoubt -> RetryEvidence` attempts injected per `(ScopeInstanceId, TransitionId)`.
+const MAX_TRANSITION_RETRIES: usize = 2;
+
+/// Programmable execution behavior registered for one simulated atomic `CapabilityId`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityBehavior {
+    /// Output outcome `GuardTag` emitted when the `Job` succeeds.
+    pub outcome: GuardTag,
+    /// Context items appended to the `Job`'s derived `Dependency` `Context`.
+    pub context_delta: Vec<String>,
+    /// Optional dynamic `Splice` expansion proposed on success.
+    pub expansion: Option<ExpansionProposal>,
+    /// Emit `expansion` at most once per `CapabilityId` during a `Session`.
+    pub expand_once: bool,
+    /// Mark this capability as belonging to an isolated `Terminal` side-branch
+    /// eligible for destructive cancellation and missing `PatternRef` fault injection.
+    pub isolated_branch: bool,
+}
+
+impl CapabilityBehavior {
+    /// Construct a standard succeeding capability appending one context item under `GuardTag(1)`.
+    #[must_use]
+    pub fn ok(delta: impl Into<String>) -> Self {
+        Self {
+            outcome: GuardTag::const_new::<1>(),
+            context_delta: vec![delta.into()],
+            expansion: None,
+            expand_once: false,
+            isolated_branch: false,
+        }
+    }
+
+    /// Override the output outcome `GuardTag`.
+    #[inline]
+    #[must_use]
+    pub const fn with_outcome(mut self, outcome: GuardTag) -> Self {
+        self.outcome = outcome;
+        self
+    }
+
+    /// Attach a dynamic `Splice` [`ExpansionProposal`] emitted on success.
+    #[inline]
+    #[must_use]
+    pub fn with_expansion(mut self, expansion: ExpansionProposal, expand_once: bool) -> Self {
+        self.expansion = Some(expansion);
+        self.expand_once = expand_once;
+        self
+    }
+
+    /// Mark this capability as an isolated `Terminal` side-branch.
+    #[inline]
+    #[must_use]
+    pub const fn isolated(mut self) -> Self {
+        self.isolated_branch = true;
+        self
+    }
+}
+
+/// Resolution mode controlling `Succeeded` vs. `CancelAcknowledged` race order on `send_cancel`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum CancelRaceMode {
+    /// Randomly race `CancelAcknowledged` before vs. after `Succeeded` on isolated branches,
+    /// and deliver `Succeeded` before late `CancelAcknowledged` on main-path jobs.
+    #[default]
+    Randomized,
+    /// Always deliver `CancelAcknowledged` before stale `Succeeded` (`ObservedNoSuccess`).
+    AlwaysAckFirst,
+    /// Always deliver `Succeeded` before stale `CancelAcknowledged`.
+    AlwaysSuccessFirst,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InFlightPhase {
+    Dispatched,
+    InDoubt { will_retry: bool },
+    AwaitingRetry,
+    Running,
+    CancelRace { ack_first: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InFlightJob {
+    job: DispatchedJob<String>,
+    phase: InFlightPhase,
+}
+
+/// Deterministic fault-injecting [`WorkerPort`] for single-threaded simulation worlds.
+#[derive(Debug, Clone)]
+pub struct SimWorker {
+    rng: SimRng,
+    profile: FaultProfile,
+    cancel_race_mode: CancelRaceMode,
+    behaviors: BTreeMap<CapabilityId, CapabilityBehavior>,
+    in_flight: Vec<InFlightJob>,
+    ready_reports: VecDeque<WorkerReport<String>>,
+    expanded_capabilities: BTreeSet<CapabilityId>,
+    retry_attempts: BTreeMap<(ScopeInstanceId, TransitionId), usize>,
+    dispatched_count: usize,
+    reorder_events: usize,
+    malformed_splices_injected: usize,
+    observed_cancel_races: usize,
+    success_won_cancel_races: usize,
+}
+
+impl SimWorker {
+    /// Construct a fresh [`SimWorker`] initialized with `seed` and `profile`.
+    #[must_use]
+    pub const fn new(seed: SimSeed, profile: FaultProfile) -> Self {
+        Self {
+            rng: SimRng::new(seed),
+            profile,
+            cancel_race_mode: CancelRaceMode::Randomized,
+            behaviors: BTreeMap::new(),
+            in_flight: Vec::new(),
+            ready_reports: VecDeque::new(),
+            expanded_capabilities: BTreeSet::new(),
+            retry_attempts: BTreeMap::new(),
+            dispatched_count: 0,
+            reorder_events: 0,
+            malformed_splices_injected: 0,
+            observed_cancel_races: 0,
+            success_won_cancel_races: 0,
+        }
+    }
+
+    /// Override how `send_cancel` resolves `Succeeded` vs. `CancelAcknowledged` races.
+    #[inline]
+    #[must_use]
+    pub const fn with_cancel_race_mode(mut self, mode: CancelRaceMode) -> Self {
+        self.cancel_race_mode = mode;
+        self
+    }
+
+    /// Register a programmable [`CapabilityBehavior`] for `capability`.
+    pub fn register_capability(
+        &mut self,
+        capability: CapabilityId,
+        behavior: CapabilityBehavior,
+    ) -> &mut Self {
+        drop(self.behaviors.insert(capability, behavior));
+        self
+    }
+
+    /// Return the active [`FaultProfile`].
+    #[inline]
+    #[must_use]
+    pub const fn profile(&self) -> FaultProfile {
+        self.profile
+    }
+
+    /// Return total `Job`s dispatched to this worker.
+    #[inline]
+    #[must_use]
+    pub const fn dispatched_count(&self) -> usize {
+        self.dispatched_count
+    }
+
+    /// Return how many multi-job delivery waves were shuffled under `reorder_pct`.
+    #[inline]
+    #[must_use]
+    pub const fn reorder_events(&self) -> usize {
+        self.reorder_events
+    }
+
+    /// Return how many missing `PatternRef` expansions were injected under `malformed_splice_pct`.
+    #[inline]
+    #[must_use]
+    pub const fn malformed_splices_injected(&self) -> usize {
+        self.malformed_splices_injected
+    }
+
+    /// Return how many cancel races delivered `CancelAcknowledged` before stale `Succeeded`.
+    #[inline]
+    #[must_use]
+    pub const fn observed_cancel_races(&self) -> usize {
+        self.observed_cancel_races
+    }
+
+    /// Return how many cancel races delivered `Succeeded` before late `CancelAcknowledged`.
+    #[inline]
+    #[must_use]
+    pub const fn success_won_cancel_races(&self) -> usize {
+        self.success_won_cancel_races
+    }
+
+    /// Return `true` when queued reports or in-flight `Job`s remain in this worker.
+    #[inline]
+    #[must_use]
+    pub fn has_pending_work(&self) -> bool {
+        !self.ready_reports.is_empty() || !self.in_flight.is_empty()
+    }
+
+    /// Notify this worker that `superseded` moved to `JobPhase::Retried` and optionally
+    /// enqueue a resurfaced [`WorkerReport::LateNotification`] for isolation testing.
+    pub fn notify_job_retried(&mut self, superseded: JobId) {
+        self.in_flight.retain(|entry| entry.job.job_id != superseded);
+        self.ready_reports.push_back(WorkerReport::LateNotification {
+            job: superseded,
+            detail: format!("resurfaced report from superseded job {}", superseded.as_u64()),
+        });
+    }
+
+    /// Advance all currently staged in-flight `Job`s by one delivery wave, shuffling
+    /// distinct-job report batches when `reorder_pct` triggers.
+    ///
+    /// Returns the number of [`WorkerReport`]s appended to the poll queue.
+    pub fn step_delivery(&mut self) -> usize {
+        let staged = core::mem::take(&mut self.in_flight);
+        let mut next_in_flight = Vec::with_capacity(staged.len());
+        let mut batches: Vec<Vec<WorkerReport<String>>> = Vec::new();
+
+        for mut entry in staged {
+            let job_id = entry.job.job_id;
+            match entry.phase {
+                InFlightPhase::Dispatched => {
+                    let report = self.step_dispatched(&mut entry);
+                    batches.push(vec![report]);
+                    next_in_flight.push(entry);
+                }
+                InFlightPhase::InDoubt { will_retry: false } => {
+                    batches.push(vec![WorkerReport::Reconciled { job: job_id }]);
+                    entry.phase = InFlightPhase::Running;
+                    next_in_flight.push(entry);
+                }
+                InFlightPhase::InDoubt { will_retry: true } => {
+                    batches.push(vec![WorkerReport::RetryEvidence {
+                        job: job_id,
+                        evidence: RetrySafetyEvidence::typed_semantics(job_id.as_u64()),
+                    }]);
+                    entry.phase = InFlightPhase::AwaitingRetry;
+                    next_in_flight.push(entry);
+                }
+                InFlightPhase::AwaitingRetry => {
+                    next_in_flight.push(entry);
+                }
+                InFlightPhase::Running => {
+                    let report = self.build_success_report(&entry.job, true);
+                    batches.push(vec![report]);
+                }
+                InFlightPhase::CancelRace { ack_first: true } => {
+                    self.observed_cancel_races += 1;
+                    let stale_success = self.build_success_report(&entry.job, false);
+                    batches.push(vec![
+                        WorkerReport::CancelAcknowledged { job: job_id },
+                        stale_success,
+                        WorkerReport::Failed { job: job_id, reason: FailureKind::Cancelled },
+                    ]);
+                }
+                InFlightPhase::CancelRace { ack_first: false } => {
+                    self.success_won_cancel_races += 1;
+                    let winning_success = self.build_success_report(&entry.job, false);
+                    batches.push(vec![
+                        winning_success,
+                        WorkerReport::CancelAcknowledged { job: job_id },
+                    ]);
+                }
+            }
+        }
+
+        self.in_flight = next_in_flight;
+        if batches.len() > 1 && self.rng.chance_percent(self.profile.reorder_pct.as_u8()) {
+            self.rng.shuffle(&mut batches);
+            self.reorder_events += 1;
+        }
+
+        let mut emitted = 0usize;
+        for batch in batches {
+            emitted += batch.len();
+            self.ready_reports.extend(batch);
+        }
+        emitted
+    }
+
+    fn step_dispatched(&mut self, entry: &mut InFlightJob) -> WorkerReport<String> {
+        let job_id = entry.job.job_id;
+        if self.rng.chance_percent(self.profile.in_doubt_pct.as_u8()) {
+            let key = (entry.job.scope, entry.job.transition);
+            let prior_retries = self.retry_attempts.get(&key).copied().unwrap_or(0);
+            let will_retry = prior_retries < MAX_TRANSITION_RETRIES && self.rng.chance_percent(50);
+            if will_retry {
+                let _ = self.retry_attempts.insert(key, prior_retries + 1);
+            }
+            entry.phase = InFlightPhase::InDoubt { will_retry };
+            WorkerReport::InDoubt { job: job_id }
+        } else {
+            entry.phase = InFlightPhase::Running;
+            WorkerReport::Started { job: job_id }
+        }
+    }
+
+    fn build_success_report(
+        &mut self,
+        dispatched: &DispatchedJob<String>,
+        allow_malformed_splice: bool,
+    ) -> WorkerReport<String> {
+        let cap = *dispatched.input.capability();
+        let behavior = self
+            .behaviors
+            .get(&cap)
+            .cloned()
+            .unwrap_or_else(|| CapabilityBehavior::ok(format!("cap:{}", cap.as_u16())));
+
+        let expansion = if allow_malformed_splice
+            && behavior.isolated_branch
+            && self.rng.chance_percent(self.profile.malformed_splice_pct.as_u8())
+        {
+            self.malformed_splices_injected += 1;
+            PatternId::try_new("missing/unregistered".to_owned())
+                .ok()
+                .map(|id| ExpansionProposal::PatternRef { id, version: None })
+        } else {
+            behavior
+                .expansion
+                .filter(|_| !behavior.expand_once || self.expanded_capabilities.insert(cap))
+        };
+
+        WorkerReport::Succeeded {
+            job: dispatched.job_id,
+            outcome: behavior.outcome,
+            context_delta: behavior.context_delta,
+            expansion,
+        }
+    }
+}
+
+impl WorkerPort<String> for SimWorker {
+    fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+        self.dispatched_count += 1;
+        self.in_flight.push(InFlightJob { job, phase: InFlightPhase::Dispatched });
+        Ok(())
+    }
+
+    fn send_cancel(&mut self, job: JobId) {
+        for entry in &mut self.in_flight {
+            if entry.job.job_id == job && entry.phase == InFlightPhase::Running {
+                let cap = *entry.job.input.capability();
+                let isolated = self.behaviors.get(&cap).is_some_and(|b| b.isolated_branch);
+                let ack_first = match self.cancel_race_mode {
+                    CancelRaceMode::AlwaysAckFirst => true,
+                    CancelRaceMode::AlwaysSuccessFirst => false,
+                    CancelRaceMode::Randomized => isolated && self.rng.chance_percent(50),
+                };
+                entry.phase = InFlightPhase::CancelRace { ack_first };
+            }
+        }
+    }
+
+    fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+        self.ready_reports.pop_front()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use symbiote_atlas::sequence;
+    use symbiote_context::{Context, EffectiveInput};
+    use symbiote_kernel::{CapabilityId, FailureKind, JobId, ROOT_SCOPE_ID};
+    use symbiote_petri::{GuardTag, TransitionId};
+    use symbiote_runtime::{DispatchedJob, ExpansionProposal, WorkerPort, WorkerReport};
+
+    use super::{CancelRaceMode, CapabilityBehavior, SimWorker};
+    use crate::fault::{FaultProfile, Percent};
+    use crate::rng::SimSeed;
+
+    fn dispatched(job: u64, cap: u16, tr: u16) -> DispatchedJob<String> {
+        DispatchedJob {
+            job_id: JobId::try_new(job).unwrap_or(JobId::const_new::<1>()),
+            scope: ROOT_SCOPE_ID,
+            transition: TransitionId::try_new(tr).unwrap_or(TransitionId::const_new::<1>()),
+            input: EffectiveInput::new(
+                CapabilityId::try_new(cap).unwrap_or(CapabilityId::const_new::<1>()),
+                Context::empty(),
+            ),
+        }
+    }
+
+    mod capability_behavior {
+        use super::*;
+
+        #[test]
+        fn configures_outcome_expansion_and_isolation_flags() {
+            let wf = sequence(vec![CapabilityId::const_new::<9>()]).ok();
+            let checked = wf.map(|wf| {
+                let b = CapabilityBehavior::ok("plan")
+                    .with_outcome(GuardTag::const_new::<2>())
+                    .with_expansion(ExpansionProposal::Inline(wf.clone()), true)
+                    .isolated();
+                assert_eq!(b.outcome, GuardTag::const_new::<2>());
+                assert_eq!(b.context_delta, vec!["plan".to_owned()]);
+                assert_eq!(b.expansion, Some(ExpansionProposal::Inline(wf)));
+                assert!(b.expand_once);
+                assert!(b.isolated_branch);
+            });
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod sim_worker {
+        use super::*;
+
+        #[test]
+        fn runs_clean_dispatch_expand_once_and_default_capability_fallback() {
+            let inline_wf = sequence(vec![CapabilityId::const_new::<8>()]).ok();
+            let checked = inline_wf.map(|wf| {
+                let mut worker = SimWorker::new(SimSeed(1), FaultProfile::clean());
+                assert_eq!(worker.profile(), FaultProfile::clean());
+                assert!(!worker.has_pending_work());
+                assert_eq!(worker.dispatched_count(), 0);
+                let _ = worker.register_capability(
+                    CapabilityId::const_new::<1>(),
+                    CapabilityBehavior::ok("plan")
+                        .with_expansion(ExpansionProposal::Inline(wf.clone()), true),
+                );
+
+                // Dispatch cap 1 twice (expand_once suppresses second expansion) and unregistered cap 2.
+                assert_eq!(worker.dispatch(dispatched(1, 1, 1)), Ok(()));
+                assert_eq!(worker.dispatch(dispatched(2, 1, 1)), Ok(()));
+                assert_eq!(worker.dispatch(dispatched(3, 2, 2)), Ok(()));
+                assert_eq!(worker.dispatched_count(), 3);
+                assert!(worker.has_pending_work());
+
+                assert_eq!(worker.step_delivery(), 3);
+                for expected_job in [1u64, 2, 3] {
+                    assert_eq!(
+                        worker.poll_report(),
+                        Some(WorkerReport::Started {
+                            job: JobId::try_new(expected_job).unwrap_or(JobId::const_new::<1>()),
+                        })
+                    );
+                }
+
+                assert_eq!(worker.step_delivery(), 3);
+                assert_eq!(
+                    worker.poll_report(),
+                    Some(WorkerReport::Succeeded {
+                        job: JobId::const_new::<1>(),
+                        outcome: GuardTag::const_new::<1>(),
+                        context_delta: vec!["plan".to_owned()],
+                        expansion: Some(ExpansionProposal::Inline(wf)),
+                    })
+                );
+                assert_eq!(
+                    worker.poll_report(),
+                    Some(WorkerReport::Succeeded {
+                        job: JobId::const_new::<2>(),
+                        outcome: GuardTag::const_new::<1>(),
+                        context_delta: vec!["plan".to_owned()],
+                        expansion: None,
+                    })
+                );
+                assert_eq!(
+                    worker.poll_report(),
+                    Some(WorkerReport::Succeeded {
+                        job: JobId::const_new::<3>(),
+                        outcome: GuardTag::const_new::<1>(),
+                        context_delta: vec!["cap:2".to_owned()],
+                        expansion: None,
+                    })
+                );
+                assert_eq!(worker.poll_report(), None);
+                assert!(!worker.has_pending_work());
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn injects_reorder_in_doubt_retry_late_notification_and_malformed_splice() {
+            let profile = FaultProfile {
+                reorder_pct: Percent::HUNDRED,
+                in_doubt_pct: Percent::HUNDRED,
+                cancel_race_pct: Percent::ZERO,
+                malformed_splice_pct: Percent::HUNDRED,
+                crash_recover_pct: Percent::ZERO,
+            };
+            let mut worker = SimWorker::new(SimSeed(7), profile);
+            let _ = worker.register_capability(
+                CapabilityId::const_new::<10>(),
+                CapabilityBehavior::ok("audit").isolated(),
+            );
+
+            // Dispatch 4 jobs on the same transition so both retry and reconcile paths trigger.
+            for idx in 1u64..=4 {
+                assert_eq!(worker.dispatch(dispatched(idx, 10, 1)), Ok(()));
+            }
+            assert_eq!(worker.step_delivery(), 4);
+            assert_eq!(worker.reorder_events(), 1);
+            for _ in 0..4 {
+                assert!(matches!(worker.poll_report(), Some(WorkerReport::InDoubt { .. })));
+            }
+
+            // Second wave emits either Reconciled or RetryEvidence; awaiting-retry stays staged.
+            assert_eq!(worker.step_delivery(), 4);
+            let mut retried_jobs = Vec::new();
+            while let Some(report) = worker.poll_report() {
+                if let WorkerReport::RetryEvidence { job, .. } = report {
+                    retried_jobs.push(job);
+                }
+            }
+            // Advance once while some jobs are still AwaitingRetry to exercise retention path.
+            let _ = worker.step_delivery();
+            while worker.poll_report().is_some() {}
+            for job in retried_jobs {
+                worker.notify_job_retried(job);
+                assert!(matches!(
+                    worker.poll_report(),
+                    Some(WorkerReport::LateNotification { .. })
+                ));
+            }
+            assert!(worker.malformed_splices_injected() >= 1);
+        }
+
+        #[test]
+        fn resolves_cancel_races_under_all_three_modes() {
+            let mut ack_worker = SimWorker::new(SimSeed(1), FaultProfile::clean())
+                .with_cancel_race_mode(CancelRaceMode::AlwaysAckFirst);
+            assert_eq!(ack_worker.dispatch(dispatched(1, 1, 1)), Ok(()));
+            // send_cancel before Started is ignored until Running.
+            ack_worker.send_cancel(JobId::const_new::<1>());
+            assert_eq!(ack_worker.step_delivery(), 1);
+            assert!(matches!(ack_worker.poll_report(), Some(WorkerReport::Started { .. })));
+            ack_worker.send_cancel(JobId::const_new::<1>());
+            assert_eq!(ack_worker.step_delivery(), 3);
+            assert_eq!(ack_worker.observed_cancel_races(), 1);
+            assert!(matches!(
+                ack_worker.poll_report(),
+                Some(WorkerReport::CancelAcknowledged { .. })
+            ));
+            assert!(matches!(ack_worker.poll_report(), Some(WorkerReport::Succeeded { .. })));
+            assert_eq!(
+                ack_worker.poll_report(),
+                Some(WorkerReport::Failed {
+                    job: JobId::const_new::<1>(),
+                    reason: FailureKind::Cancelled,
+                })
+            );
+
+            let mut succ_worker = SimWorker::new(SimSeed(2), FaultProfile::clean())
+                .with_cancel_race_mode(CancelRaceMode::AlwaysSuccessFirst);
+            assert_eq!(succ_worker.dispatch(dispatched(1, 1, 1)), Ok(()));
+            assert_eq!(succ_worker.step_delivery(), 1);
+            drop(succ_worker.poll_report());
+            succ_worker.send_cancel(JobId::const_new::<1>());
+            assert_eq!(succ_worker.step_delivery(), 2);
+            assert_eq!(succ_worker.success_won_cancel_races(), 1);
+            assert!(matches!(succ_worker.poll_report(), Some(WorkerReport::Succeeded { .. })));
+            assert!(matches!(
+                succ_worker.poll_report(),
+                Some(WorkerReport::CancelAcknowledged { .. })
+            ));
+
+            // Randomized mode on isolated vs main-path jobs.
+            let mut rand_worker = SimWorker::new(SimSeed(5), FaultProfile::clean());
+            let _ = rand_worker.register_capability(
+                CapabilityId::const_new::<10>(),
+                CapabilityBehavior::ok("side").isolated(),
+            );
+            assert_eq!(rand_worker.dispatch(dispatched(1, 1, 1)), Ok(()));
+            assert_eq!(rand_worker.dispatch(dispatched(2, 10, 2)), Ok(()));
+            assert_eq!(rand_worker.step_delivery(), 2);
+            while rand_worker.poll_report().is_some() {}
+            rand_worker.send_cancel(JobId::const_new::<1>());
+            rand_worker.send_cancel(JobId::const_new::<2>());
+            assert!(rand_worker.step_delivery() >= 4);
+            assert!(rand_worker.success_won_cancel_races() >= 1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use proptest::prelude::*;
+    use symbiote_context::{Context, EffectiveInput};
+    use symbiote_kernel::{CapabilityId, JobId, ROOT_SCOPE_ID};
+    use symbiote_petri::TransitionId;
+    use symbiote_runtime::{DispatchedJob, WorkerPort};
+
+    use super::SimWorker;
+    use crate::fault::FaultProfile;
+    use crate::rng::SimSeed;
+
+    mod sim_worker {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn produces_identical_report_stream_for_identical_seed(
+                seed in any::<u64>(),
+                job_count in 1u64..=6,
+            ) {
+                let run_once = |s: u64| {
+                    let mut worker = SimWorker::new(SimSeed(s), FaultProfile::chaos());
+                    for id in 1..=job_count {
+                        let job = DispatchedJob {
+                            job_id: JobId::try_new(id).unwrap_or(JobId::const_new::<1>()),
+                            scope: ROOT_SCOPE_ID,
+                            transition: TransitionId::const_new::<1>(),
+                            input: EffectiveInput::new(
+                                CapabilityId::const_new::<1>(),
+                                Context::empty(),
+                            ),
+                        };
+                        drop(worker.dispatch(job));
+                    }
+                    let mut reports = Vec::new();
+                    for _ in 0..4 {
+                        let _ = worker.step_delivery();
+                        while let Some(rep) = worker.poll_report() {
+                            reports.push(rep);
+                        }
+                    }
+                    reports
+                };
+                prop_assert_eq!(run_once(seed), run_once(seed));
+            }
+        }
+    }
+}

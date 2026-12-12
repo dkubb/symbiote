@@ -1,0 +1,919 @@
+//! Step-level `InvariantOracle` and randomized causal replay-confluence verifier.
+
+use core::fmt;
+use std::collections::{BTreeMap, BTreeSet};
+
+use symbiote_context::ContextId;
+use symbiote_event_log::{Accepted, CausalRecord, EventId};
+use symbiote_kernel::{
+    ExecutionState, ExecutionView, Fact, JobId, KernelError, RevisionId, ScopeInstanceId,
+    ScopeRollup,
+};
+use symbiote_petri::GuardTag;
+use symbiote_runtime::EventLogSnapshot;
+use symbiote_scheduler::Capacity;
+
+use crate::rng::{SimRng, SimSeed};
+
+/// Typed invariant violation returned by [`InvariantOracle`] checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OracleError {
+    /// Admitted `Job` count exceeded configured scheduler [`Capacity`].
+    CapacityExceeded {
+        /// Observed admitted `Job` count.
+        admitted: usize,
+        /// Configured scheduler [`Capacity`].
+        capacity: Capacity,
+    },
+    /// An [`EventId`] appeared in both accepted and rejected sets.
+    AcceptedRejectedOverlap(EventId),
+    /// Replaying accepted `Fact`s through [`ExecutionState::replay`] failed.
+    ReplayFailed(KernelError),
+    /// Two derived [`StateFingerprint`] snapshots disagreed on a confluence field.
+    StateMismatch {
+        /// Name of the first differing observable field.
+        field: &'static str,
+    },
+}
+
+impl fmt::Display for OracleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CapacityExceeded { admitted, capacity } => {
+                write!(f, "admitted job count {admitted} exceeded capacity {}", capacity.as_usize())
+            }
+            Self::AcceptedRejectedOverlap(id) => {
+                write!(f, "event id {id} appears in both accepted and rejected sets")
+            }
+            Self::ReplayFailed(err) => write!(f, "replay verification failed: {err}"),
+            Self::StateMismatch { field } => {
+                write!(f, "state fingerprint mismatch on field `{field}`")
+            }
+        }
+    }
+}
+
+impl core::error::Error for OracleError {}
+
+/// Replay-invariant observable summary derived from an [`ExecutionView`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateFingerprint {
+    /// Active admitted `Job` count (`Submitted`, `Running`, `InDoubt`, `CancelObserved`).
+    pub admission_count: usize,
+    /// Whether at least one `Token` reached the root `WorkflowNet`'s `exit` place.
+    pub is_root_exited: bool,
+    /// Sorted multiset of root `exit` tokens as `(EventId, ContextId, GuardTag)`.
+    pub root_exit_tokens: Vec<(EventId, ContextId, GuardTag)>,
+    /// Hierarchical [`ScopeRollup`] entries in ascending `ScopeInstanceId` order.
+    pub scope_rollup: Vec<ScopeRollup>,
+}
+
+impl StateFingerprint {
+    /// Capture the canonical [`StateFingerprint`] from a read-only [`ExecutionView`].
+    #[must_use]
+    pub fn from_view(view: &ExecutionView<'_>) -> Self {
+        let mut root_exit_tokens: Vec<(EventId, ContextId, GuardTag)> = view
+            .root_exit_tokens()
+            .into_iter()
+            .map(|tok| (*tok.origin(), *tok.data(), *tok.tag()))
+            .collect();
+        root_exit_tokens.sort();
+        Self {
+            admission_count: view.admission_count(),
+            is_root_exited: view.is_root_exited(),
+            root_exit_tokens,
+            scope_rollup: view.scope_rollup(),
+        }
+    }
+}
+
+/// Summary produced by [`verify_replay_confluence`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfluenceReport {
+    /// Seed used to drive randomized Kahn topological linearizations.
+    pub seed: SimSeed,
+    /// Number of valid causal linearizations replayed and matched against baseline.
+    pub trials_passed: usize,
+    /// Number of accepted `Fact`s present in the checked [`EventLogSnapshot`].
+    pub accepted_events: usize,
+    /// Count of distinct event linearizations explored across all trials.
+    pub distinct_linearizations: usize,
+    /// Shared [`StateFingerprint`] matched identically by every replayed linearization.
+    pub fingerprint: StateFingerprint,
+}
+
+/// Namespace for step-level invariant checks and causal replay-confluence verification.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InvariantOracle;
+
+impl InvariantOracle {
+    /// Verify step-level admission capacity, `EventLog` disjointness, and replay parity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OracleError`] if any invariant check fails.
+    pub fn check_step_invariants(
+        view: &ExecutionView<'_>,
+        capacity: Capacity,
+    ) -> Result<(), OracleError> {
+        check_step_invariants(view, capacity)
+    }
+
+    /// Verify that `trials` random valid causal linearizations of `snapshot.accepted`
+    /// replay to an identical [`StateFingerprint`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OracleError`] if the snapshot has overlapping accepted/rejected IDs,
+    /// fails replay, or produces a differing [`StateFingerprint`].
+    pub fn verify_replay_confluence(
+        snapshot: &EventLogSnapshot,
+        seed: u64,
+        trials: usize,
+    ) -> Result<ConfluenceReport, OracleError> {
+        verify_replay_confluence(snapshot, seed, trials)
+    }
+}
+
+/// Verify that `accepted` and `rejected` `EventId` slices are strictly disjoint.
+///
+/// # Errors
+///
+/// Returns [`OracleError::AcceptedRejectedOverlap`] on the first overlapping [`EventId`].
+pub fn check_disjoint_event_ids(
+    accepted: &[EventId],
+    rejected: &[EventId],
+) -> Result<(), OracleError> {
+    let accepted_set: BTreeSet<EventId> = accepted.iter().copied().collect();
+    for &id in rejected {
+        if accepted_set.contains(&id) {
+            return Err(OracleError::AcceptedRejectedOverlap(id));
+        }
+    }
+    Ok(())
+}
+
+/// Verify that two [`StateFingerprint`] values match across every confluence field.
+///
+/// # Errors
+///
+/// Returns [`OracleError::StateMismatch`] naming the first differing field.
+pub fn check_fingerprint_match(
+    expected: &StateFingerprint,
+    actual: &StateFingerprint,
+) -> Result<(), OracleError> {
+    if expected.admission_count != actual.admission_count {
+        return Err(OracleError::StateMismatch { field: "admission_count" });
+    }
+    if expected.is_root_exited != actual.is_root_exited {
+        return Err(OracleError::StateMismatch { field: "is_root_exited" });
+    }
+    if expected.root_exit_tokens != actual.root_exit_tokens {
+        return Err(OracleError::StateMismatch { field: "root_exit_tokens" });
+    }
+    if expected.scope_rollup != actual.scope_rollup {
+        return Err(OracleError::StateMismatch { field: "scope_rollup" });
+    }
+    Ok(())
+}
+
+/// Check admission capacity, accepted/rejected `EventId` disjointness, and full
+/// `ExecutionState::replay` parity against the live `view`.
+///
+/// # Errors
+///
+/// Returns [`OracleError`] when admission count exceeds `capacity`, accepted and
+/// rejected `EventId` sets overlap, replay fails, or replay diverges from `view`.
+pub fn check_step_invariants(
+    view: &ExecutionView<'_>,
+    capacity: Capacity,
+) -> Result<(), OracleError> {
+    let admitted = view.admission_count();
+    if admitted > capacity.as_usize() {
+        return Err(OracleError::CapacityExceeded { admitted, capacity });
+    }
+
+    let accepted_ids: Vec<EventId> = view.event_log().accepted().iter().map(Accepted::id).collect();
+    let rejected_ids: Vec<EventId> = view.event_log().rejected().iter().copied().collect();
+    let live_fp = StateFingerprint::from_view(view);
+
+    check_disjoint_event_ids(&accepted_ids, &rejected_ids)
+        .and_then(|()| {
+            ExecutionState::replay(view.event_log().accepted()).map_err(OracleError::ReplayFailed)
+        })
+        .and_then(|replayed| {
+            let replayed_fp = StateFingerprint::from_view(&replayed.view());
+            check_fingerprint_match(&live_fp, &replayed_fp)
+        })
+}
+
+/// Generate `trials` randomized valid causal linearizations of `snapshot.accepted`
+/// using Kahn's topological sort with [`SimRng`] tie-breaking and verify that every
+/// linearization replays to the exact same [`StateFingerprint`].
+///
+/// # Errors
+///
+/// Returns [`OracleError`] when `snapshot` lists an overlapping accepted/rejected
+/// `EventId`, fails baseline or trial replay, or violates replay confluence.
+pub fn verify_replay_confluence(
+    snapshot: &EventLogSnapshot,
+    seed: u64,
+    trials: usize,
+) -> Result<ConfluenceReport, OracleError> {
+    let accepted_ids: Vec<EventId> = snapshot.accepted.iter().map(Accepted::id).collect();
+    check_disjoint_event_ids(&accepted_ids, &snapshot.rejected)?;
+
+    let baseline = ExecutionState::replay(&snapshot.accepted).map_err(OracleError::ReplayFailed)?;
+    let baseline_fp = StateFingerprint::from_view(&baseline.view());
+    let (adj, base_in_degree) = build_precedence_table(&snapshot.accepted);
+
+    let mut rng = SimRng::from_u64(seed);
+    let mut distinct: BTreeSet<Vec<EventId>> = BTreeSet::new();
+
+    (0..trials)
+        .try_for_each(|_| {
+            let order = kahn_linearize(&adj, &base_in_degree, &mut rng);
+            let reordered: Vec<Accepted<Fact>> =
+                order.iter().map(|&idx| snapshot.accepted[idx].clone()).collect();
+            let order_ids: Vec<EventId> = reordered.iter().map(Accepted::id).collect();
+            let _ = distinct.insert(order_ids);
+
+            ExecutionState::replay(&reordered).map_err(OracleError::ReplayFailed).and_then(
+                |replayed| {
+                    let trial_fp = StateFingerprint::from_view(&replayed.view());
+                    check_fingerprint_match(&baseline_fp, &trial_fp)
+                },
+            )
+        })
+        .map(|()| ConfluenceReport {
+            seed: SimSeed(seed),
+            trials_passed: trials,
+            accepted_events: snapshot.accepted.len(),
+            distinct_linearizations: distinct.len(),
+            fingerprint: baseline_fp,
+        })
+}
+
+fn add_edge(adj: &mut [Vec<usize>], in_degree: &mut [usize], from: usize, to: usize) {
+    if !adj[from].contains(&to) {
+        adj[from].push(to);
+        in_degree[to] += 1;
+    }
+}
+
+fn build_precedence_table(events: &[Accepted<Fact>]) -> (Vec<Vec<usize>>, Vec<usize>) {
+    let count = events.len();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); count];
+    let mut in_degree: Vec<usize> = vec![0; count];
+    let mut id_to_index: BTreeMap<EventId, usize> = BTreeMap::new();
+
+    for (idx, event) in events.iter().enumerate() {
+        let _ = id_to_index.insert(event.id(), idx);
+    }
+
+    // 1. Direct causal ancestor edges declared on every Fact.
+    for (idx, event) in events.iter().enumerate() {
+        for cause_id in event.payload().causes() {
+            let _ = id_to_index.get(cause_id).map(|&cause_idx| {
+                add_edge(&mut adj, &mut in_degree, cause_idx, idx);
+            });
+        }
+    }
+
+    // 2. Per-job phase preservation for non-phase-mutating facts (CancelRequested,
+    //    RetryEvidenceRecorded) that must replay before the job leaves their required phase.
+    let mut cancel_req_idx: BTreeMap<JobId, usize> = BTreeMap::new();
+    let mut retry_evid_indices: BTreeMap<JobId, Vec<usize>> = BTreeMap::new();
+    for (idx, event) in events.iter().enumerate() {
+        match event.payload() {
+            Fact::CancelRequested { job, .. } => {
+                let _ = cancel_req_idx.insert(*job, idx);
+            }
+            Fact::RetryEvidenceRecorded { job, .. } => {
+                retry_evid_indices.entry(*job).or_default().push(idx);
+            }
+            Fact::JobSucceeded { job, .. }
+            | Fact::JobFailed { job, .. }
+            | Fact::JobCancelled { job, .. }
+            | Fact::JobInDoubt { job, .. } => {
+                if let Some(&req_idx) = cancel_req_idx.get(job) {
+                    add_edge(&mut adj, &mut in_degree, req_idx, idx);
+                }
+                if let Some(ev_list) = retry_evid_indices.get(job) {
+                    for &ev_idx in ev_list {
+                        add_edge(&mut adj, &mut in_degree, ev_idx, idx);
+                    }
+                }
+            }
+            Fact::JobRunning { job, .. } | Fact::JobRetried { superseded: job, .. } => {
+                if let Some(ev_list) = retry_evid_indices.get(job) {
+                    for &ev_idx in ev_list {
+                        add_edge(&mut adj, &mut in_degree, ev_idx, idx);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Session-global SpliceAdmitted strictly increasing revision ordering and
+    //    per-scope pre-splice revision consistency for JobCreated / CompositeEntered.
+    let mut splices: Vec<(RevisionId, ScopeInstanceId, usize)> = Vec::new();
+    for (idx, event) in events.iter().enumerate() {
+        if let Fact::SpliceAdmitted { scope, new_revision, .. } = event.payload() {
+            splices.push((*new_revision, *scope, idx));
+        }
+    }
+    splices.sort_by_key(|&(rev, _, _)| rev);
+    for pair in splices.windows(2) {
+        add_edge(&mut adj, &mut in_degree, pair[0].2, pair[1].2);
+    }
+    for (idx, event) in events.iter().enumerate() {
+        let scope_rev = match event.payload() {
+            Fact::JobCreated { scope, revision, .. } => Some((*scope, *revision)),
+            Fact::CompositeEntered { parent_scope, parent_revision, .. } => {
+                Some((*parent_scope, *parent_revision))
+            }
+            _ => None,
+        };
+        if let Some((ev_scope, ev_rev)) = scope_rev {
+            for &(splice_rev, splice_scope, splice_idx) in &splices {
+                if ev_scope == splice_scope && ev_rev < splice_rev {
+                    add_edge(&mut adj, &mut in_degree, idx, splice_idx);
+                }
+            }
+        }
+    }
+
+    (adj, in_degree)
+}
+
+fn kahn_linearize(adj: &[Vec<usize>], base_in_degree: &[usize], rng: &mut SimRng) -> Vec<usize> {
+    let count = adj.len();
+    let mut in_degree = base_in_degree.to_vec();
+    let mut ready: Vec<usize> = (0..count).filter(|&i| in_degree[i] == 0).collect();
+    let mut order = Vec::with_capacity(count);
+
+    while !ready.is_empty() {
+        let pick = rng.next_usize_below(ready.len());
+        let node = ready.swap_remove(pick);
+        order.push(node);
+        for &next in &adj[node] {
+            in_degree[next] -= 1;
+            if in_degree[next] == 0 {
+                ready.push(next);
+            }
+        }
+    }
+
+    order
+}
+
+#[cfg(test)]
+mod tests {
+    use symbiote_atlas::{composite_step, fan_out_join, sequence};
+    use symbiote_context::{Context, ContextId, ContextStore};
+    use symbiote_event_log::{EventId, Proposal};
+    use symbiote_kernel::{
+        CapabilityId, Command, ExecutionState, FailureKind, INITIAL_REVISION_ID, JobId,
+        KernelError, ROOT_SCOPE_ID, RetrySafetyEvidence, RevisionId, ScopeInstanceId, ScopeRollup,
+        SessionId,
+    };
+    use symbiote_petri::{GuardTag, TransitionId};
+    use symbiote_runtime::EventLogSnapshot;
+    use symbiote_scheduler::Capacity;
+
+    use super::{
+        InvariantOracle, OracleError, StateFingerprint, check_disjoint_event_ids,
+        check_fingerprint_match, check_step_invariants, verify_replay_confluence,
+    };
+
+    fn apply_seq(cmds: Vec<(u16, u64, Command)>) -> Option<ExecutionState> {
+        cmds.into_iter().try_fold(ExecutionState::new(), |mut st, (p, s, cmd)| {
+            EventId::try_new(p, s)
+                .ok()
+                .and_then(|eid| st.apply(Proposal::new(eid, cmd)).ok())
+                .map(|_| st)
+        })
+    }
+
+    fn create_cmd(
+        scope: ScopeInstanceId,
+        job: JobId,
+        transition: TransitionId,
+        selected_indices: Vec<usize>,
+    ) -> Command {
+        Command::CreateJob { scope, job, transition, selected_indices }
+    }
+
+    fn succeed_cmd(
+        job: JobId,
+        ctx: ContextId,
+        tag: GuardTag,
+        proposed_expansion: Option<symbiote_petri::WorkflowNet<CapabilityId, GuardTag>>,
+    ) -> Command {
+        Command::ReportSuccess { job, outcome: tag, output_context_id: ctx, proposed_expansion }
+    }
+
+    fn build_fork_join_state() -> Option<ExecutionState> {
+        let wf = fan_out_join(
+            CapabilityId::const_new::<1>(),
+            vec![CapabilityId::const_new::<2>(), CapabilityId::const_new::<3>()],
+            CapabilityId::const_new::<4>(),
+        )
+        .ok();
+        let ctx = ContextId::const_new::<1>();
+        let tag = GuardTag::const_new::<1>();
+        let j1 = JobId::const_new::<1>();
+        let j2 = JobId::const_new::<2>();
+        let j3 = JobId::const_new::<3>();
+        let j4 = JobId::const_new::<4>();
+        wf.and_then(|wf| {
+            apply_seq(vec![
+                (
+                    1,
+                    1,
+                    Command::StartSession {
+                        session: SessionId::const_new::<1>(),
+                        workflow: wf,
+                        initial_context_id: ctx,
+                        entry_outcome: tag,
+                    },
+                ),
+                (1, 2, create_cmd(ROOT_SCOPE_ID, j1, TransitionId::const_new::<1>(), vec![0])),
+                (1, 3, Command::SubmitJob { job: j1 }),
+                (2, 1, Command::MarkRunning { job: j1 }),
+                (2, 2, succeed_cmd(j1, ctx, tag, None)),
+                (1, 4, create_cmd(ROOT_SCOPE_ID, j2, TransitionId::const_new::<2>(), vec![0])),
+                (1, 5, create_cmd(ROOT_SCOPE_ID, j3, TransitionId::const_new::<3>(), vec![0])),
+                (1, 6, Command::SubmitJob { job: j2 }),
+                (1, 7, Command::SubmitJob { job: j3 }),
+                (2, 3, Command::MarkRunning { job: j2 }),
+                (2, 4, Command::MarkRunning { job: j3 }),
+                (1, 8, Command::RequestCancel { job: j2 }),
+                (2, 5, succeed_cmd(j2, ctx, tag, None)),
+                (2, 6, succeed_cmd(j3, ctx, tag, None)),
+                (1, 9, create_cmd(ROOT_SCOPE_ID, j4, TransitionId::const_new::<4>(), vec![0, 0])),
+                (1, 10, Command::SubmitJob { job: j4 }),
+                (2, 7, Command::MarkRunning { job: j4 }),
+                (2, 8, succeed_cmd(j4, ctx, tag, None)),
+            ])
+        })
+    }
+
+    fn evid_cmd(job: JobId, evidence: RetrySafetyEvidence) -> Command {
+        Command::RecordRetryEvidence { job, evidence }
+    }
+
+    fn splice_cmd(
+        scope: ScopeInstanceId,
+        source_result_event: EventId,
+        new_revision: RevisionId,
+    ) -> Command {
+        Command::AdmitSplice { scope, source_result_event, new_revision }
+    }
+
+    fn build_retry_splice_state() -> Option<ExecutionState> {
+        let wf = sequence(vec![CapabilityId::const_new::<2>()])
+            .ok()
+            .and_then(|c| composite_step(c).ok())?;
+        let e1 = sequence(vec![CapabilityId::const_new::<3>()]).ok()?;
+        let e2 = sequence(vec![CapabilityId::const_new::<4>()]).ok()?;
+        let mut ctx_store = ContextStore::<String>::new();
+        let ctx = ctx_store.intern(Context::empty()).ok()?;
+        let tag = GuardTag::const_new::<1>();
+        let c_scope = ScopeInstanceId::const_new::<2>();
+        let j1 = JobId::const_new::<1>();
+        let j2 = JobId::const_new::<2>();
+        let j3 = JobId::const_new::<3>();
+        let j4 = JobId::const_new::<4>();
+        let evid_id = EventId::try_new(2, 2).ok()?;
+        let succ_j2 = EventId::try_new(2, 4).ok()?;
+        let succ_j3 = EventId::try_new(2, 8).ok()?;
+
+        apply_seq(vec![
+            (
+                1,
+                1,
+                Command::StartSession {
+                    session: SessionId::const_new::<1>(),
+                    workflow: wf,
+                    initial_context_id: ctx,
+                    entry_outcome: tag,
+                },
+            ),
+            (
+                1,
+                2,
+                Command::EnterComposite {
+                    parent_scope: ROOT_SCOPE_ID,
+                    child_scope: c_scope,
+                    transition: TransitionId::const_new::<1>(),
+                    selected_indices: vec![0],
+                    entry_context_id: ctx,
+                    entry_outcome: tag,
+                },
+            ),
+            (1, 3, create_cmd(c_scope, j1, TransitionId::const_new::<1>(), vec![0])),
+            (1, 4, Command::SubmitJob { job: j1 }),
+            (2, 1, Command::MarkInDoubt { job: j1 }),
+            (2, 2, evid_cmd(j1, RetrySafetyEvidence::typed_semantics(1))),
+            (1, 5, Command::RetryJob { superseded: j1, replacement: j2, evidence_event: evid_id }),
+            (1, 6, Command::SubmitJob { job: j2 }),
+            (2, 3, Command::MarkRunning { job: j2 }),
+            (2, 4, succeed_cmd(j2, ctx, tag, Some(e1))),
+            (1, 7, splice_cmd(c_scope, succ_j2, RevisionId::const_new::<2>())),
+            (1, 8, create_cmd(c_scope, j3, TransitionId::const_new::<2>(), vec![0])),
+            (1, 9, Command::SubmitJob { job: j3 }),
+            (2, 5, Command::MarkInDoubt { job: j3 }),
+            (2, 6, evid_cmd(j3, RetrySafetyEvidence::explicit_policy(9))),
+            (2, 7, Command::ReconcileRunning { job: j3 }),
+            (2, 8, succeed_cmd(j3, ctx, tag, Some(e2))),
+            (1, 10, splice_cmd(c_scope, succ_j3, RevisionId::const_new::<3>())),
+            (1, 11, create_cmd(c_scope, j4, TransitionId::const_new::<3>(), vec![0])),
+            (1, 12, Command::SubmitJob { job: j4 }),
+            (2, 9, Command::MarkInDoubt { job: j4 }),
+            (2, 10, evid_cmd(j4, RetrySafetyEvidence::explicit_policy(10))),
+            (2, 11, Command::ReportFailure { job: j4, reason: FailureKind::TimedOut }),
+        ])
+    }
+
+    mod oracle_error {
+        use super::*;
+
+        #[test]
+        fn displays_all_variants() {
+            let checked = EventId::try_new(1, 2).ok().map(|eid| {
+                let cases = [
+                    OracleError::CapacityExceeded {
+                        admitted: 3,
+                        capacity: Capacity::const_new::<2>(),
+                    },
+                    OracleError::AcceptedRejectedOverlap(eid),
+                    OracleError::ReplayFailed(KernelError::SessionNotStarted),
+                    OracleError::StateMismatch { field: "admission_count" },
+                ];
+                for err in cases {
+                    assert_eq!(err.clone(), err);
+                    assert_ne!(format!("{err:?}"), "");
+                    assert_ne!(err.to_string(), "");
+                }
+            });
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod check_disjoint_event_ids {
+        use super::*;
+
+        #[test]
+        fn accepts_disjoint_sets_and_rejects_overlap() {
+            let checked =
+                EventId::try_new(1, 1).ok().zip(EventId::try_new(1, 2).ok()).map(|(a, b)| {
+                    assert_eq!(check_disjoint_event_ids(&[a], &[b]), Ok(()));
+                    assert_eq!(
+                        check_disjoint_event_ids(&[a, b], &[b]),
+                        Err(OracleError::AcceptedRejectedOverlap(b))
+                    );
+                });
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod check_fingerprint_match {
+        use super::*;
+
+        #[test]
+        fn detects_mismatch_on_every_observable_field() {
+            let checked = EventId::try_new(1, 1).ok().map(|eid| {
+                let base = StateFingerprint {
+                    admission_count: 1,
+                    is_root_exited: false,
+                    root_exit_tokens: Vec::new(),
+                    scope_rollup: vec![ScopeRollup {
+                        scope_id: ROOT_SCOPE_ID,
+                        parent: None,
+                        revision: INITIAL_REVISION_ID,
+                        open_jobs: 1,
+                        completed_jobs: 0,
+                        exited: false,
+                    }],
+                };
+                assert_eq!(check_fingerprint_match(&base, &base), Ok(()));
+
+                let mut diff_adm = base.clone();
+                diff_adm.admission_count = 2;
+                assert_eq!(
+                    check_fingerprint_match(&base, &diff_adm),
+                    Err(OracleError::StateMismatch { field: "admission_count" })
+                );
+
+                let mut diff_exited = base.clone();
+                diff_exited.is_root_exited = true;
+                assert_eq!(
+                    check_fingerprint_match(&base, &diff_exited),
+                    Err(OracleError::StateMismatch { field: "is_root_exited" })
+                );
+
+                let mut diff_tokens = base.clone();
+                diff_tokens.root_exit_tokens.push((
+                    eid,
+                    ContextId::const_new::<1>(),
+                    GuardTag::const_new::<1>(),
+                ));
+                assert_eq!(
+                    check_fingerprint_match(&base, &diff_tokens),
+                    Err(OracleError::StateMismatch { field: "root_exit_tokens" })
+                );
+
+                let mut diff_rollup = base.clone();
+                diff_rollup.scope_rollup.clear();
+                assert_eq!(
+                    check_fingerprint_match(&base, &diff_rollup),
+                    Err(OracleError::StateMismatch { field: "scope_rollup" })
+                );
+            });
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod check_step_invariants {
+        use super::*;
+
+        #[test]
+        fn passes_within_capacity_and_rejects_excess_admissions() {
+            let wf = fan_out_join(
+                CapabilityId::const_new::<1>(),
+                vec![CapabilityId::const_new::<2>(), CapabilityId::const_new::<3>()],
+                CapabilityId::const_new::<4>(),
+            )
+            .ok();
+            let ctx = ContextId::const_new::<1>();
+            let tag = GuardTag::const_new::<1>();
+            let j1 = JobId::const_new::<1>();
+            let j2 = JobId::const_new::<2>();
+            let j3 = JobId::const_new::<3>();
+            let state = wf.and_then(|wf| {
+                apply_seq(vec![
+                    (
+                        1,
+                        1,
+                        Command::StartSession {
+                            session: SessionId::const_new::<1>(),
+                            workflow: wf,
+                            initial_context_id: ctx,
+                            entry_outcome: tag,
+                        },
+                    ),
+                    (
+                        1,
+                        2,
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: j1,
+                            transition: TransitionId::const_new::<1>(),
+                            selected_indices: vec![0],
+                        },
+                    ),
+                    (1, 3, Command::SubmitJob { job: j1 }),
+                    (2, 1, Command::MarkRunning { job: j1 }),
+                    (
+                        2,
+                        2,
+                        Command::ReportSuccess {
+                            job: j1,
+                            outcome: tag,
+                            output_context_id: ctx,
+                            proposed_expansion: None,
+                        },
+                    ),
+                    (
+                        1,
+                        4,
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: j2,
+                            transition: TransitionId::const_new::<2>(),
+                            selected_indices: vec![0],
+                        },
+                    ),
+                    (
+                        1,
+                        5,
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: j3,
+                            transition: TransitionId::const_new::<3>(),
+                            selected_indices: vec![0],
+                        },
+                    ),
+                    (1, 6, Command::SubmitJob { job: j2 }),
+                    (1, 7, Command::SubmitJob { job: j3 }),
+                ])
+            });
+            let checked = state.map(|st| {
+                assert_eq!(
+                    InvariantOracle::check_step_invariants(&st.view(), Capacity::const_new::<2>()),
+                    Ok(())
+                );
+                assert_eq!(
+                    check_step_invariants(&st.view(), Capacity::const_new::<1>()),
+                    Err(OracleError::CapacityExceeded {
+                        admitted: 2,
+                        capacity: Capacity::const_new::<1>(),
+                    })
+                );
+            });
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod verify_replay_confluence {
+        use super::*;
+
+        #[test]
+        fn proves_confluence_across_random_linearizations_with_concurrent_branches() {
+            let checked = build_fork_join_state().map(|st| {
+                let snapshot = EventLogSnapshot {
+                    accepted: st.view().event_log().accepted().to_vec(),
+                    rejected: Vec::new(),
+                };
+                let report = InvariantOracle::verify_replay_confluence(&snapshot, 42, 16);
+                let verified = report.map(|rep| {
+                    assert_eq!(rep.trials_passed, 16);
+                    assert_eq!(rep.accepted_events, snapshot.accepted.len());
+                    assert!(rep.distinct_linearizations >= 2);
+                    assert!(rep.fingerprint.is_root_exited);
+                    assert_eq!(rep.fingerprint.admission_count, 0);
+                });
+                assert_eq!(verified, Ok(()));
+
+                // Reject overlapping accepted/rejected snapshot.
+                let overlap = EventLogSnapshot {
+                    accepted: snapshot.accepted.clone(),
+                    rejected: vec![snapshot.accepted[0].id()],
+                };
+                assert_eq!(
+                    verify_replay_confluence(&overlap, 42, 4),
+                    Err(OracleError::AcceptedRejectedOverlap(snapshot.accepted[0].id()))
+                );
+
+                // Reject invalid baseline snapshot (missing SessionStarted).
+                let broken = EventLogSnapshot {
+                    accepted: snapshot.accepted[1..].to_vec(),
+                    rejected: Vec::new(),
+                };
+                assert!(matches!(
+                    verify_replay_confluence(&broken, 42, 4),
+                    Err(OracleError::ReplayFailed(_))
+                ));
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn preserves_retry_evidence_reconcile_and_multi_splice_precedence() {
+            let checked = build_retry_splice_state().map(|st| {
+                let snapshot = EventLogSnapshot {
+                    accepted: st.view().event_log().accepted().to_vec(),
+                    rejected: Vec::new(),
+                };
+                verify_replay_confluence(&snapshot, 77, 12)
+            });
+            assert!(matches!(checked, Some(Ok(ref rep)) if rep.trials_passed == 12));
+        }
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use proptest::prelude::*;
+    use symbiote_atlas::fan_out_join;
+    use symbiote_context::ContextId;
+    use symbiote_event_log::{EventId, Proposal};
+    use symbiote_kernel::{CapabilityId, Command, ExecutionState, JobId, ROOT_SCOPE_ID, SessionId};
+    use symbiote_petri::{GuardTag, TransitionId};
+    use symbiote_runtime::EventLogSnapshot;
+    use symbiote_scheduler::Capacity;
+
+    use super::{
+        StateFingerprint, check_disjoint_event_ids, check_fingerprint_match, check_step_invariants,
+        verify_replay_confluence,
+    };
+
+    mod check_disjoint_event_ids {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn rejects_if_and_only_if_sets_intersect(
+                acc in prop::collection::vec(1u64..=16, 0..=8),
+                rej in prop::collection::vec(1u64..=16, 0..=8),
+            ) {
+                let acc_ids: Vec<EventId> =
+                    acc.iter().filter_map(|&s| EventId::try_new(1, s).ok()).collect();
+                let rej_ids: Vec<EventId> =
+                    rej.iter().filter_map(|&s| EventId::try_new(1, s).ok()).collect();
+                let overlaps = rej_ids.iter().any(|id| acc_ids.contains(id));
+                prop_assert_eq!(check_disjoint_event_ids(&acc_ids, &rej_ids).is_err(), overlaps);
+            }
+        }
+    }
+
+    mod check_fingerprint_match {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_equality_on_admission_and_exit_flags(
+                a_adm in 0usize..=8,
+                b_adm in 0usize..=8,
+                a_exit in any::<bool>(),
+                b_exit in any::<bool>(),
+            ) {
+                let lhs = StateFingerprint {
+                    admission_count: a_adm,
+                    is_root_exited: a_exit,
+                    root_exit_tokens: Vec::new(),
+                    scope_rollup: Vec::new(),
+                };
+                let rhs = StateFingerprint {
+                    admission_count: b_adm,
+                    is_root_exited: b_exit,
+                    root_exit_tokens: Vec::new(),
+                    scope_rollup: Vec::new(),
+                };
+                prop_assert_eq!(check_fingerprint_match(&lhs, &rhs).is_ok(), lhs == rhs);
+            }
+        }
+    }
+
+    mod verify_replay_confluence {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn any_seed_preserves_fork_join_confluence(seed in any::<u64>()) {
+                let wf = fan_out_join(
+                    CapabilityId::const_new::<1>(),
+                    vec![CapabilityId::const_new::<2>(), CapabilityId::const_new::<3>()],
+                    CapabilityId::const_new::<4>(),
+                );
+                if let Ok(workflow) = wf {
+                    let ctx = ContextId::const_new::<1>();
+                    let tag = GuardTag::const_new::<1>();
+                    let mut st = ExecutionState::new();
+                    let steps = [
+                        (1, 1, Command::StartSession {
+                            session: SessionId::const_new::<1>(),
+                            workflow,
+                            initial_context_id: ctx,
+                            entry_outcome: tag,
+                        }),
+                        (1, 2, Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: JobId::const_new::<1>(),
+                            transition: TransitionId::const_new::<1>(),
+                            selected_indices: vec![0],
+                        }),
+                        (1, 3, Command::SubmitJob { job: JobId::const_new::<1>() }),
+                        (2, 1, Command::MarkRunning { job: JobId::const_new::<1>() }),
+                        (2, 2, Command::ReportSuccess {
+                            job: JobId::const_new::<1>(),
+                            outcome: tag,
+                            output_context_id: ctx,
+                            proposed_expansion: None,
+                        }),
+                        (1, 4, Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: JobId::const_new::<2>(),
+                            transition: TransitionId::const_new::<2>(),
+                            selected_indices: vec![0],
+                        }),
+                        (1, 5, Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: JobId::const_new::<3>(),
+                            transition: TransitionId::const_new::<3>(),
+                            selected_indices: vec![0],
+                        }),
+                    ];
+                    for (p, s, cmd) in steps {
+                        if let Ok(eid) = EventId::try_new(p, s) {
+                            drop(st.apply(Proposal::new(eid, cmd)));
+                        }
+                    }
+                    prop_assert_eq!(check_step_invariants(&st.view(), Capacity::const_new::<2>()), Ok(()));
+                    let snapshot = EventLogSnapshot {
+                        accepted: st.view().event_log().accepted().to_vec(),
+                        rejected: Vec::new(),
+                    };
+                    let report = verify_replay_confluence(&snapshot, seed, 6);
+                    prop_assert!(report.is_ok());
+                    if let Ok(rep) = report {
+                        prop_assert_eq!(rep.trials_passed, 6);
+                    }
+                }
+            }
+        }
+    }
+}

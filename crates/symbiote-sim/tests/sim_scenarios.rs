@@ -1,0 +1,331 @@
+//! Behavioral scenario tests bound 1:1 to `spec/features/sim.feature`.
+
+#![forbid(unsafe_code)]
+
+use symbiote_atlas::{InMemoryPatternCatalog, sequence};
+use symbiote_context::{Context, ContextStore};
+use symbiote_kernel::{
+    Fact, FailureKind, JobId, JobPhase, ROOT_SCOPE_ID, RevisionId, ScopeInstanceId, SessionId,
+};
+use symbiote_petri::GuardTag;
+use symbiote_runtime::{
+    Coordinator, DeterministicEnv, EventLogStore, InMemoryEventLogStore, TickKind, TickOutcome,
+};
+use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
+use symbiote_sim::{
+    CAP_PLAN, CancelRaceMode, CapabilityBehavior, DemoScenario, EXPECTED_DEMO_CONTEXT,
+    FaultProfile, InvariantOracle, Percent, SimSeed, SimWorker, run_hierarchical_splice_demo,
+    run_seed_sweep, verify_replay_confluence,
+};
+
+fn canonical_context() -> Vec<String> {
+    EXPECTED_DEMO_CONTEXT.iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// Bound to `spec/features/sim.feature` (`@SIM-01`).
+#[test]
+fn sim_01_clean_hierarchical_splice_demo_completes_with_pattern_ref_and_inline_expansions() {
+    let report = run_hierarchical_splice_demo(1, FaultProfile::clean());
+    assert_eq!(
+        report.map(|rep| {
+            assert_eq!(rep.seed, SimSeed(1));
+            assert_eq!(rep.splices_admitted, 2);
+            assert_eq!(rep.crashes_recovered, 0);
+            assert_eq!(rep.retries_executed, 0);
+            assert_eq!(rep.cancel_races_tested, 0);
+            assert_eq!(rep.rejected_events, 0);
+            assert_eq!(rep.confluence_trials_passed, 12);
+            assert_eq!(rep.final_context_items, canonical_context());
+            assert_eq!(rep.scope_rollup.len(), 2);
+            assert_eq!(rep.scope_rollup[0].scope_id, ROOT_SCOPE_ID);
+            assert_eq!(rep.scope_rollup[0].revision, RevisionId::const_new::<3>());
+            assert!(rep.scope_rollup[0].exited);
+            assert_eq!(rep.scope_rollup[0].open_jobs, 0);
+            assert_eq!(rep.scope_rollup[1].scope_id, ScopeInstanceId::const_new::<2>());
+            assert!(rep.scope_rollup[1].exited);
+            assert_eq!(rep.scope_rollup[1].open_jobs, 0);
+        }),
+        Ok(())
+    );
+}
+
+/// Bound to `spec/features/sim.feature` (`@SIM-02`).
+#[test]
+fn sim_02_completion_reordering_preserves_determinism_and_declared_port_order_context() {
+    let profile = FaultProfile { reorder_pct: Percent::HUNDRED, ..FaultProfile::clean() };
+    let first = run_hierarchical_splice_demo(42, profile);
+    let second = run_hierarchical_splice_demo(42, profile);
+    assert_eq!(first, second);
+
+    let sweep = run_seed_sweep(100, 12, profile);
+    assert_eq!(
+        sweep.map(|reports| {
+            for rep in reports {
+                assert_eq!(rep.final_context_items, canonical_context());
+                assert_eq!(rep.splices_admitted, 2);
+                assert_eq!(rep.rejected_events, 0);
+                assert_eq!(rep.confluence_trials_passed, 12);
+            }
+        }),
+        Ok(())
+    );
+}
+
+/// Bound to `spec/features/sim.feature` (`@SIM-03`).
+#[test]
+fn sim_03_in_doubt_reconciliation_guarded_retry_and_late_notification_isolation() {
+    let profile = FaultProfile { in_doubt_pct: Percent::HUNDRED, ..FaultProfile::clean() };
+    let sweep = run_seed_sweep(10, 10, profile);
+    assert_eq!(
+        sweep.map(|reports| {
+            let total_retries: usize = reports.iter().map(|r| r.retries_executed).sum();
+            assert!(total_retries > 0);
+            for rep in reports {
+                assert_eq!(rep.final_context_items, canonical_context());
+                assert_eq!(rep.splices_admitted, 2);
+                assert_eq!(rep.confluence_trials_passed, 12);
+            }
+        }),
+        Ok(())
+    );
+
+    // Inspect the raw EventLog of one InDoubt run to confirm LateNotificationRecorded persisted.
+    let workflow = DemoScenario::build_workflow();
+    let init = Context::try_new(vec!["goal".to_owned()]).ok();
+    let checked = workflow.zip(init).map(|(wf, ctx)| {
+        let mut coord = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            DemoScenario::build_catalog(),
+            DemoScenario::build_worker(SimSeed(11), profile),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        assert!(
+            coord
+                .start_session(SessionId::const_new::<1>(), wf, ctx, GuardTag::const_new::<1>())
+                .is_ok()
+        );
+        let mut saw_in_doubt = false;
+        let mut saw_late = false;
+        let mut saw_reconciled_or_retried = false;
+        for _ in 0..512 {
+            let outcome = coord.tick();
+            assert!(outcome.is_ok());
+            assert_eq!(
+                InvariantOracle::check_step_invariants(&coord.view(), Capacity::const_new::<4>()),
+                Ok(())
+            );
+            match outcome {
+                Ok(TickOutcome::Completed(_)) => break,
+                Ok(TickOutcome::Progressed(acc)) => match acc.payload() {
+                    Fact::JobInDoubt { .. } => saw_in_doubt = true,
+                    Fact::RetryEvidenceRecorded { job, .. } => {
+                        let job_id = *job;
+                        assert!(coord.retry_job(job_id, acc.id()).is_ok());
+                        coord.worker_mut().notify_job_retried(job_id);
+                        saw_reconciled_or_retried = true;
+                    }
+                    Fact::LateNotificationRecorded { .. } => saw_late = true,
+                    _ => {}
+                },
+                Ok(TickOutcome::Blocked { .. }) => {
+                    let _ = coord.worker_mut().step_delivery();
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_in_doubt);
+        assert!(saw_reconciled_or_retried);
+        assert!(saw_late);
+    });
+    assert_eq!(checked, Some(()));
+}
+
+/// Bound to `spec/features/sim.feature` (`@SIM-04`).
+#[test]
+fn sim_04_cancel_races_enforce_observed_no_success_and_success_winning_races() {
+    let wf_ack = sequence(vec![CAP_PLAN]).ok();
+    let wf_succ = sequence(vec![CAP_PLAN]).ok();
+    let ctx_ack = Context::try_new(vec!["goal".to_owned()]).ok();
+    let ctx_succ = Context::try_new(vec!["goal".to_owned()]).ok();
+
+    let checked = wf_ack.zip(wf_succ).zip(ctx_ack.zip(ctx_succ)).map(|((w1, w2), (c1, c2))| {
+        // Race 1: CancelAcknowledged precedes stale Succeeded -> ObservedNoSuccess refusal -> JobCancelled.
+        let mut ack_coord = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            SimWorker::new(SimSeed(1), FaultProfile::clean())
+                .with_cancel_race_mode(CancelRaceMode::AlwaysAckFirst),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        assert!(
+            ack_coord
+                .start_session(SessionId::const_new::<1>(), w1, c1, GuardTag::const_new::<1>())
+                .is_ok()
+        );
+        // CreateJob, SubmitJob, Blocked -> step_delivery -> Started.
+        assert_eq!(ack_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(ack_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(ack_coord.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
+        assert_eq!(ack_coord.worker_mut().step_delivery(), 1);
+        assert_eq!(ack_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert!(ack_coord.request_cancel(JobId::const_new::<1>()).is_ok());
+        assert_eq!(ack_coord.worker_mut().step_delivery(), 3);
+
+        // CancelAcknowledged -> stale Succeeded refused -> Failed(Cancelled) -> JobCancelled.
+        assert_eq!(ack_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(
+            ack_coord.view().job(JobId::const_new::<1>()).map(|j| j.phase),
+            Some(JobPhase::CancelObserved)
+        );
+        assert_eq!(ack_coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+        assert_eq!(ack_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(
+            ack_coord.view().job(JobId::const_new::<1>()).map(|j| j.phase),
+            Some(JobPhase::Cancelled)
+        );
+        assert!(!ack_coord.view().is_root_exited());
+        assert_eq!(ack_coord.store().rejected_reasons().len(), 1);
+
+        // Race 2: Succeeded precedes late CancelAcknowledged -> JobSucceeded + ReportRefused.
+        let mut succ_coord = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            SimWorker::new(SimSeed(2), FaultProfile::clean())
+                .with_cancel_race_mode(CancelRaceMode::AlwaysSuccessFirst),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        assert!(
+            succ_coord
+                .start_session(SessionId::const_new::<1>(), w2, c2, GuardTag::const_new::<1>())
+                .is_ok()
+        );
+        assert_eq!(succ_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(succ_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(succ_coord.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
+        assert_eq!(succ_coord.worker_mut().step_delivery(), 1);
+        assert_eq!(succ_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert!(succ_coord.request_cancel(JobId::const_new::<1>()).is_ok());
+        assert_eq!(succ_coord.worker_mut().step_delivery(), 2);
+        assert_eq!(succ_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(succ_coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+        assert_eq!(succ_coord.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+        assert_eq!(succ_coord.store().rejected_reasons().len(), 1);
+    });
+    assert_eq!(checked, Some(()));
+}
+
+/// Bound to `spec/features/sim.feature` (`@SIM-05`).
+#[test]
+fn sim_05_mid_flight_crash_and_coordinator_recover_completes_without_id_collisions() {
+    let profile = FaultProfile { crash_recover_pct: Percent::HUNDRED, ..FaultProfile::clean() };
+    let report = run_hierarchical_splice_demo(7, profile);
+    assert_eq!(
+        report.map(|rep| {
+            assert!(rep.crashes_recovered >= 4);
+            assert_eq!(rep.splices_admitted, 2);
+            assert_eq!(rep.rejected_events, 0);
+            assert_eq!(rep.final_context_items, canonical_context());
+            assert_eq!(rep.confluence_trials_passed, 12);
+        }),
+        Ok(())
+    );
+}
+
+/// Bound to `spec/features/sim.feature` (`@SIM-06`).
+#[test]
+fn sim_06_malformed_pattern_ref_fails_closed_with_validation_rejected_and_isolates_side_branch() {
+    let profile = FaultProfile { malformed_splice_pct: Percent::HUNDRED, ..FaultProfile::clean() };
+    let report = run_hierarchical_splice_demo(9, profile);
+    assert_eq!(
+        report.map(|rep| {
+            assert_eq!(rep.splices_admitted, 2);
+            assert_eq!(rep.final_context_items, canonical_context());
+            assert_eq!(rep.confluence_trials_passed, 12);
+        }),
+        Ok(())
+    );
+
+    // Direct check: missing PatternRef produces Fact::JobFailed { reason: ValidationRejected }.
+    let wf = sequence(vec![CAP_PLAN]).ok();
+    let ctx = Context::try_new(vec!["goal".to_owned()]).ok();
+    let checked = wf.zip(ctx).map(|(wf, ctx)| {
+        let mut worker = SimWorker::new(SimSeed(3), profile);
+        let _ = worker.register_capability(CAP_PLAN, CapabilityBehavior::ok("probe").isolated());
+        let mut coord = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            worker,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        assert!(
+            coord
+                .start_session(SessionId::const_new::<1>(), wf, ctx, GuardTag::const_new::<1>())
+                .is_ok()
+        );
+        for _ in 0..16 {
+            match coord.tick() {
+                Ok(TickOutcome::Blocked { .. }) => {
+                    let _ = coord.worker_mut().step_delivery();
+                }
+                Ok(TickOutcome::Idle | TickOutcome::Completed(_)) => break,
+                _ => {}
+            }
+        }
+        let snapshot = coord.store().load_snapshot();
+        assert_eq!(
+            snapshot.map(|snap| {
+                let has_validation_rejected = snap.accepted.iter().any(|acc| {
+                    matches!(
+                        acc.payload(),
+                        Fact::JobFailed { reason: FailureKind::ValidationRejected, .. }
+                    )
+                });
+                assert!(has_validation_rejected);
+                assert!(verify_replay_confluence(&snap, 99, 6).is_ok());
+            }),
+            Ok(())
+        );
+    });
+    assert_eq!(checked, Some(()));
+}
+
+/// Bound to `spec/features/sim.feature` (`@SIM-07`).
+#[test]
+fn sim_07_sixty_seed_chaos_sweep_exercises_all_fault_classes_and_passes_replay_confluence() {
+    let sweep = run_seed_sweep(1000, 60, FaultProfile::chaos());
+    assert_eq!(
+        sweep.map(|reports| {
+            assert_eq!(reports.len(), 60);
+            let mut crashes = 0usize;
+            let mut retries = 0usize;
+            let mut cancels = 0usize;
+            let mut rejected = 0usize;
+
+            for rep in &reports {
+                assert_eq!(rep.final_context_items, canonical_context());
+                assert_eq!(rep.splices_admitted, 2);
+                assert_eq!(rep.confluence_trials_passed, 12);
+                assert_eq!(rep.scope_rollup.len(), 2);
+                assert!(rep.scope_rollup.iter().all(|s| s.exited && s.open_jobs == 0));
+                crashes += rep.crashes_recovered;
+                retries += rep.retries_executed;
+                cancels += rep.cancel_races_tested;
+                rejected += rep.rejected_events;
+            }
+
+            assert!(crashes > 0);
+            assert!(retries > 0);
+            assert!(cancels > 0);
+            assert!(rejected > 0);
+        }),
+        Ok(())
+    );
+}

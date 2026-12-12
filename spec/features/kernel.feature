@@ -1,0 +1,120 @@
+Feature: Lowered Petri execution authority and replayable kernel state
+  The kernel validates untrusted Command proposals into sealed
+  WitnessedTransition values, admits minimal Fact events into an
+  EventLog, derives ExecutionState purely by replay, and exposes a
+  read-only ExecutionView.
+
+  Rule: Session start and lowered atomic Job lifecycle enforce admission accounting
+
+    @KERNEL-01
+    Scenario: Start a Session and execute an atomic Job to root exit
+      Given a valid WorkflowNet with one atomic Transition from entry to exit
+      When StartSession is admitted at EventId 1:1
+      Then ExecutionView exposes the atomic Transition as ready
+      And admission_count equals 0 and is_root_exited is false
+      When CreateJob materializes Job 1 at EventId 1:2
+      Then Fact::JobCreated stores input tokens without duplicating Context
+      And created_jobs lists Job 1 with admission_count equal to 0
+      When SubmitJob, MarkRunning, and ReportSuccess without expansion are admitted for Job 1
+      Then admission_count moves from 0 to 1 on SubmitJob, stays 1 on MarkRunning, and returns to 0 on ReportSuccess
+      And root_exit_tokens contains the output Token and is_root_exited is true
+
+    @KERNEL-02
+    Scenario: Refused Commands leave ExecutionState unchanged and consume fresh EventIds
+      Given an unstarted ExecutionState
+      When CreateJob is proposed at EventId 1:1 before StartSession
+      Then apply returns Refusal::DomainRejected with SessionNotStarted
+      And EventId 1:1 is permanently rejected
+      When StartSession is admitted at EventId 1:2
+      And StartSession is proposed again at EventId 1:3
+      Then apply returns Refusal::DomainRejected with SessionAlreadyStarted
+      And resubmitting accepted EventId 1:2 returns Refusal::RepeatedAcceptedId
+      And resubmitting rejected EventId 1:3 returns Refusal::RepeatedRejectedId
+
+  Rule: EffectiveInput joins Dependency ports in declared order and ignores Control ports
+
+    @KERNEL-03
+    Scenario: Derive EffectiveInput from Dependency ports only in declared port order
+      Given a WorkflowNet whose atomic Transition has two Dependency ports and one Control port
+      And a ContextStore holding shared-prefix Context values for each port
+      When two distinct Jobs materialize on the atomic Transition with different Control Contexts
+      Then derive_effective_input joins only the two Dependency Contexts in declared port order
+      And both Jobs produce equal EffectiveInput values regardless of JobId or Control Context
+
+  Rule: Composite Transitions isolate concurrent ScopeInstances and expose hierarchical rollup
+
+    @KERNEL-04
+    Scenario: Enter and exit two concurrent ScopeInstances of the same Composite Transition
+      Given a parent WorkflowNet with a Composite Transition wrapping a child WorkflowNet
+      And two tokens available on the parent entry Place
+      When EnterComposite opens child ScopeInstance 2 and child ScopeInstance 3 concurrently
+      Then each child ScopeInstance holds an isolated Marking without token collision
+      And scope_rollup reports open and completed counts for root and both child scopes
+      When each child ScopeInstance finishes its internal atomic Job and executes ExitComposite
+      Then ExitComposite emits each child exit Token onto the parent Composite Transition output Place
+      And both child scopes report exited equal to true in scope_rollup
+
+  Rule: Dynamic Splice advances RevisionId strictly and transports open work safely
+
+    @KERNEL-05
+    Scenario: Admit a proposed Splice while transporting an open sibling Job across revisions
+      Given a WorkflowNet with parallel atomic Transitions T1 and T2
+      And T2 has an open Running Job while T1 succeeds with a proposed child WorkflowNet expansion
+      When ReportSuccess is admitted for T1 with proposed_expansion
+      Then pending_expansions lists T1's JobSucceeded EventId and T1's outputs remain unemitted
+      When AdmitSplice rejects a non-increasing RevisionId and then admits RevisionId 2
+      Then pending_expansions becomes empty and root scope revision advances to 2
+      And the held result Token appears on spliced_entry so the spliced child Transition executes
+      And the open sibling Job on T2 finishes cleanly under its transported revision
+      And the spliced child exit forwards onto T1's original output Place
+
+  Rule: Cooperative cancellation enforces ObservedNoSuccess and strict failure reasons
+
+    @KERNEL-06
+    Scenario: Racing success wins before AcknowledgeCancel and fails after CancelObserved
+      Given two Running Jobs with active RequestCancel signals
+      When Job 1 admits ReportSuccess before AcknowledgeCancel
+      Then Job 1 transitions to Succeeded and emits its output Token
+      When Job 2 admits AcknowledgeCancel and enters CancelObserved
+      Then admission_count still counts Job 2 until terminal completion
+      And ReportSuccess for Job 2 fails with ObservedCancellationForbidsSuccess
+      And ReportFailure with CapabilityError fails with InvalidObservedCancelFailure
+      When ReportFailure is admitted with Cancelled for Job 2
+      Then Job 2 transitions to Cancelled with zero data tokens emitted
+      And Fact::JobCancelled cites the CancelAcknowledged EventId
+      And admission_count decreases by 1
+
+  Rule: InDoubt reconciliation, evidence-gated retry, and late notifications preserve safety
+
+    @KERNEL-07
+    Scenario: Reconcile InDoubt, retry with RetrySafetyEvidence, and audit late notifications
+      Given two Submitted Jobs marked InDoubt while admission_count equals 2
+      When ReportSuccess is attempted directly on InDoubt Job 1
+      Then apply rejects it with InvalidPhaseTransition until ReconcileRunning is admitted
+      When ReconcileRunning moves Job 1 to Running and ReportSuccess is admitted
+      Then Job 1 reaches Succeeded and admission_count decreases to 1
+      When RetryJob is attempted for InDoubt Job 2 without accepted RetrySafetyEvidence
+      Then apply rejects it with RetryEvidenceNotFound
+      When RecordRetryEvidence and RetryJob are admitted for Job 2 with replacement Job 3
+      Then Job 2 moves to Retried, freeing its admission unit so admission_count equals 0
+      And replacement Job 3 materializes in Created with identical input tokens
+      And Fact::JobRetried cites both RetryEvidenceRecorded and JobInDoubt
+      When RecordLateNotification is admitted for Retried Job 2
+      Then late_notifications retains the event without modifying any Marking
+
+  Rule: Guarded places report unmatched data tokens for stuck detection
+
+    @KERNEL-08
+    Scenario: Detect an unmatched guarded Token on a guarded branch Place
+      Given a WorkflowNet with a branch Place whose outgoing arcs all carry guards G1 and G2
+      When a Token with GuardTag G3 arrives on that branch Place
+      Then unmatched_guarded_tokens reports that Token on the branch Place
+
+  Rule: ExecutionState derives purely from EventLog replay
+
+    @KERNEL-09
+    Scenario: Replay accepted Facts into an identical ExecutionState and reject tampered history
+      Given an ExecutionState with composite scopes, a Splice, a cancellation, a retry, and a late notification
+      When ExecutionState::replay executes over event_log().accepted()
+      Then the replayed ExecutionState matches every scope, Marking, Job, admission_count, and view
+      And ExecutionState::replay rejects missing or causally invalid Fact slices

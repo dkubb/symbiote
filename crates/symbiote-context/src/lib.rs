@@ -1,0 +1,927 @@
+//! Bounded immutable context values, longest-common-prefix join, and
+//! content-addressed input keys.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+use core::error::Error;
+
+#[cfg(all(feature = "verus", verus_keep_ghost))]
+use vstd::prelude::{Seq, View, nat};
+
+#[cfg(all(feature = "verus", verus_keep_ghost))]
+#[allow(missing_docs)]
+mod verus_proofs;
+
+#[cfg(not(all(feature = "verus", verus_keep_ghost)))]
+/// Maximum item count permitted inside one [`Context`].
+pub const MAX_CONTEXT_ITEMS: usize = 256;
+
+#[cfg(all(feature = "verus", verus_keep_ghost))]
+vstd::prelude::verus! {
+    /// Maximum item count permitted inside one [`Context`].
+    pub const MAX_CONTEXT_ITEMS: usize = 256;
+}
+
+/// Immutable identifier that references a [`Context`] value.
+///
+/// Valid identifiers lie in the inclusive range `1..=9_223_372_036_854_775_807`.
+#[verin::domain(1..=9223372036854775807)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ContextId(u64);
+
+/// Typed error returned when a [`Context`] operation violates a domain bound.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ContextError {
+    /// Join input slice is empty.
+    #[verin(wire = "empty_join")]
+    EmptyJoin,
+    /// Item count exceeds [`MAX_CONTEXT_ITEMS`].
+    #[verin(wire = "limit_exceeded")]
+    LimitExceeded,
+}
+
+impl Error for ContextError {}
+
+#[cfg(not(all(feature = "verus", verus_keep_ghost)))]
+/// Immutable, bounded sequence of context items.
+///
+/// Every [`Context`] holds at most [`MAX_CONTEXT_ITEMS`] items.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Context<Item> {
+    items: Vec<Item>,
+}
+
+#[cfg(all(feature = "verus", verus_keep_ghost))]
+vstd::prelude::verus! {
+    /// Immutable, bounded sequence of context items.
+    ///
+    /// Every [`Context`] holds at most [`MAX_CONTEXT_ITEMS`] items.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub struct Context<Item> {
+        items: Vec<Item>,
+    }
+}
+
+#[cfg(all(feature = "verus", verus_keep_ghost))]
+impl<Item: Clone> Clone for Context<Item> {
+    fn clone(&self) -> Self {
+        Self { items: self.items.clone() }
+    }
+}
+
+#[cfg(all(feature = "verus", verus_keep_ghost))]
+verin::verus! {
+    impl<Item> View for Context<Item> {
+        type V = Seq<Item>;
+
+        closed spec fn view(&self) -> Seq<Item> {
+            self.items@
+        }
+    }
+}
+
+verin::verus! {
+    impl<Item> Context<Item> {
+        /// Structural invariant enforcing `self.items@.len() <= MAX_CONTEXT_ITEMS`.
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            self.items@.len() <= MAX_CONTEXT_ITEMS
+        }
+
+        /// Returns an empty [`Context`] with zero items.
+        #[inline]
+        #[must_use]
+        pub fn empty() -> (out: Self)
+            ensures
+                out@.len() == 0,
+        {
+            Self { items: Vec::new() }
+        }
+
+        /// Constructs a [`Context`] when `items.len() <= MAX_CONTEXT_ITEMS`.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`ContextError::LimitExceeded`] when `items` contains more
+        /// than [`MAX_CONTEXT_ITEMS`] items.
+        #[inline]
+        pub fn try_new(items: Vec<Item>) -> (out: Result<Self, ContextError>)
+            ensures
+                out matches Ok(ctx) ==> (
+                    ctx@ == items@ && items@.len() <= MAX_CONTEXT_ITEMS
+                ),
+                out matches Err(err) ==> (
+                    err == ContextError::LimitExceeded && items@.len() > MAX_CONTEXT_ITEMS
+                ),
+        {
+            if items.len() > MAX_CONTEXT_ITEMS {
+                return Err(ContextError::LimitExceeded);
+            }
+            Ok(Self { items })
+        }
+
+        /// Returns the immutable slice of items in this [`Context`].
+        #[inline]
+        #[must_use]
+        pub fn items(&self) -> (out: &[Item])
+            ensures
+                out@ == self@,
+                out@.len() <= MAX_CONTEXT_ITEMS,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.items.as_slice()
+        }
+
+        /// Returns the number of items in this [`Context`].
+        #[inline]
+        #[must_use]
+        pub fn len(&self) -> (out: usize)
+            ensures
+                out as nat == self@.len(),
+                out <= MAX_CONTEXT_ITEMS,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.items.len()
+        }
+
+        /// Returns `true` when this [`Context`] contains zero items.
+        #[inline]
+        #[must_use]
+        pub fn is_empty(&self) -> (out: bool)
+            ensures
+                out <==> self@.len() == 0,
+        {
+            self.items.is_empty()
+        }
+    }
+}
+
+impl<Item> Default for Context<Item> {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl<Item: Clone> Context<Item> {
+    /// Returns a new [`Context`] containing this context's items followed by `suffix`.
+    ///
+    /// This method does not mutate `self` and does not allocate when the combined
+    /// length exceeds [`MAX_CONTEXT_ITEMS`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContextError::LimitExceeded`] when `self.len() + suffix.len()`
+    /// exceeds [`MAX_CONTEXT_ITEMS`].
+    pub fn extend(&self, suffix: &[Item]) -> Result<Self, ContextError> {
+        let remaining = MAX_CONTEXT_ITEMS - self.items.len();
+        if suffix.len() > remaining {
+            return Err(ContextError::LimitExceeded);
+        }
+        let mut combined = Vec::with_capacity(self.items.len() + suffix.len());
+        combined.extend_from_slice(&self.items);
+        combined.extend_from_slice(suffix);
+        Ok(Self { items: combined })
+    }
+}
+
+impl<Item: Clone + PartialEq + Eq> Context<Item> {
+    /// Joins contexts in declared input-port order.
+    ///
+    /// This method emits the longest common prefix once and then appends each
+    /// input suffix in the exact order of `inputs_in_port_order`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContextError::EmptyJoin`] when `inputs_in_port_order` is empty.
+    /// Returns [`ContextError::LimitExceeded`] when the combined item count
+    /// exceeds [`MAX_CONTEXT_ITEMS`], without allocating an oversized vector.
+    pub fn join(inputs_in_port_order: &[&Self]) -> Result<Self, ContextError> {
+        let Some((first, _)) = inputs_in_port_order.split_first() else {
+            return Err(ContextError::EmptyJoin);
+        };
+        let slices: Vec<&[Item]> = inputs_in_port_order.iter().map(|ctx| ctx.items()).collect();
+        let prefix_len = common_prefix_len(&slices);
+
+        let mut total_len = prefix_len;
+        for slice in &slices {
+            let suffix_len = slice.len() - prefix_len;
+            if suffix_len > MAX_CONTEXT_ITEMS - total_len {
+                return Err(ContextError::LimitExceeded);
+            }
+            total_len += suffix_len;
+        }
+
+        let mut joined = Vec::with_capacity(total_len);
+        joined.extend_from_slice(&first.items()[..prefix_len]);
+        for slice in &slices {
+            joined.extend_from_slice(&slice[prefix_len..]);
+        }
+        Ok(Self { items: joined })
+    }
+}
+
+/// Content-addressed `(capability, Context)` input key.
+///
+/// This key deliberately excludes runtime attempt identifiers and timing
+/// metadata so equal capabilities with equal [`Context`] values share one key.
+#[cfg(not(all(feature = "verus", verus_keep_ghost)))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub struct EffectiveInput<Cap, Item> {
+    capability: Cap,
+    context: Context<Item>,
+}
+
+#[cfg(all(feature = "verus", verus_keep_ghost))]
+vstd::prelude::verus! {
+    /// Content-addressed `(capability, Context)` input key.
+    ///
+    /// This key deliberately excludes runtime attempt identifiers and timing
+    /// metadata so equal capabilities with equal [`Context`] values share one key.
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    pub struct EffectiveInput<Cap, Item> {
+        capability: Cap,
+        context: Context<Item>,
+    }
+}
+
+verin::verus! {
+    impl<Cap, Item> EffectiveInput<Cap, Item> {
+        /// Specification accessor for the capability field.
+        pub closed spec fn spec_capability(self) -> Cap {
+            self.capability
+        }
+
+        /// Specification accessor for the [`Context`] field.
+        pub closed spec fn spec_context(self) -> Context<Item> {
+            self.context
+        }
+
+        /// Constructs an [`EffectiveInput`] pairing `capability` and `context`.
+        #[inline]
+        #[must_use]
+        pub const fn new(capability: Cap, context: Context<Item>) -> (out: Self)
+            ensures
+                out.spec_capability() == capability,
+                out.spec_context() == context,
+        {
+            Self { capability, context }
+        }
+
+        /// Returns the capability identifier stored in this key.
+        #[inline]
+        #[must_use]
+        pub const fn capability(&self) -> (out: &Cap)
+            ensures
+                *out == self.spec_capability(),
+        {
+            &self.capability
+        }
+
+        /// Returns the bounded [`Context`] stored in this key.
+        #[inline]
+        #[must_use]
+        pub const fn context(&self) -> (out: &Context<Item>)
+            ensures
+                *out == self.spec_context(),
+        {
+            &self.context
+        }
+
+        /// Consumes this key and returns its `(capability, context)` parts.
+        #[inline]
+        #[must_use]
+        pub fn into_parts(self) -> (out: (Cap, Context<Item>))
+            ensures
+                out.0 == self.spec_capability(),
+                out.1 == self.spec_context(),
+        {
+            (self.capability, self.context)
+        }
+    }
+}
+
+/// Pure in-memory registry mapping [`ContextId`] handles to [`Context`] values.
+///
+/// Identifiers allocate deterministically in ascending order, and identical
+/// [`Context`] values reuse their first assigned [`ContextId`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextStore<Item> {
+    entries: BTreeMap<ContextId, Context<Item>>,
+    next_id: Option<ContextId>,
+}
+
+impl<Item> ContextStore<Item> {
+    /// Creates an empty [`ContextStore`] that starts allocating at `ContextId(1)`.
+    #[inline]
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_start_id(ContextId::const_new::<1>())
+    }
+
+    /// Creates an empty [`ContextStore`] that starts allocating at `start_id`.
+    #[inline]
+    #[must_use]
+    pub fn with_start_id(start_id: ContextId) -> Self {
+        Self { entries: BTreeMap::new(), next_id: Some(start_id) }
+    }
+
+    /// Returns the number of stored [`Context`] values.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when the store contains zero [`Context`] values.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns the [`Context`] associated with `id`, if present.
+    #[inline]
+    #[must_use]
+    pub fn get(&self, id: ContextId) -> Option<&Context<Item>> {
+        self.entries.get(&id)
+    }
+
+    /// Finds the deterministic [`ContextId`] assigned to a stored [`Context`]
+    /// equal to `context`.
+    #[must_use]
+    pub fn find_id(&self, context: &Context<Item>) -> Option<ContextId>
+    where
+        Item: PartialEq,
+    {
+        self.entries.iter().find_map(|(&id, stored)| (stored == context).then_some(id))
+    }
+
+    /// Returns the existing [`ContextId`] for `context` or stores `context`
+    /// under the next deterministic [`ContextId`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContextError::LimitExceeded`] when `context` is not present
+    /// and the [`ContextId`] range is exhausted.
+    pub fn intern(&mut self, context: Context<Item>) -> Result<ContextId, ContextError>
+    where
+        Item: PartialEq,
+    {
+        if let Some(existing) = self.find_id(&context) {
+            return Ok(existing);
+        }
+        let Some(id) = self.next_id else {
+            return Err(ContextError::LimitExceeded);
+        };
+        self.next_id = ContextId::try_new(id.into_inner() + 1).ok();
+        drop(self.entries.insert(id, context));
+        Ok(id)
+    }
+}
+
+impl<Item> Default for ContextStore<Item> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Computes the length of the longest common prefix across all `inputs`.
+///
+/// Returns `0` when `inputs` is empty.
+#[must_use]
+pub fn common_prefix_len<Item: Eq>(inputs: &[&[Item]]) -> usize {
+    let Some((first, rest)) = inputs.split_first() else {
+        return 0;
+    };
+    let mut prefix_len = first.len();
+    for other in rest {
+        let limit = prefix_len.min(other.len());
+        let mut matched = 0;
+        while matched < limit && first[matched] == other[matched] {
+            matched += 1;
+        }
+        prefix_len = matched;
+    }
+    prefix_len
+}
+
+#[cfg(feature = "serde")]
+impl<Item: serde::Serialize> serde::Serialize for Context<Item> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.items.serialize(serializer)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de, Item: serde::Deserialize<'de>> serde::Deserialize<'de> for Context<Item> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BoundedItemsVisitor<Item>(core::marker::PhantomData<Item>);
+
+        impl<'de, Item: serde::Deserialize<'de>> serde::de::Visitor<'de> for BoundedItemsVisitor<Item> {
+            type Value = Context<Item>;
+
+            fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                formatter.write_str("a sequence of at most MAX_CONTEXT_ITEMS context items")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let cap = seq.size_hint().unwrap_or(0).min(MAX_CONTEXT_ITEMS);
+                let mut items = Vec::with_capacity(cap);
+                while let Some(item) = seq.next_element::<Item>()? {
+                    if items.len() == MAX_CONTEXT_ITEMS {
+                        return Err(serde::de::Error::custom(
+                            "context item count exceeds MAX_CONTEXT_ITEMS",
+                        ));
+                    }
+                    items.push(item);
+                }
+                Ok(Context { items })
+            }
+        }
+
+        deserializer.deserialize_seq(BoundedItemsVisitor(core::marker::PhantomData))
+    }
+}
+
+#[cfg(feature = "proptest")]
+impl<Item> proptest::arbitrary::Arbitrary for Context<Item>
+where
+    Item: proptest::arbitrary::Arbitrary + 'static,
+    Item::Strategy: 'static,
+{
+    type Parameters = Item::Parameters;
+    type Strategy = proptest::strategy::BoxedStrategy<Self>;
+
+    fn arbitrary_with(args: Self::Parameters) -> Self::Strategy {
+        use proptest::prelude::Strategy;
+
+        proptest::collection::vec(
+            proptest::arbitrary::any_with::<Item>(args),
+            0..=MAX_CONTEXT_ITEMS,
+        )
+        .prop_map(|items| Self { items })
+        .boxed()
+    }
+}
+
+#[cfg(feature = "proptest")]
+impl<Cap, Item> proptest::arbitrary::Arbitrary for EffectiveInput<Cap, Item>
+where
+    Cap: proptest::arbitrary::Arbitrary + 'static,
+    Cap::Strategy: 'static,
+    Item: proptest::arbitrary::Arbitrary + 'static,
+    Item::Strategy: 'static,
+{
+    type Parameters = (Cap::Parameters, Item::Parameters);
+    type Strategy = proptest::strategy::BoxedStrategy<Self>;
+
+    fn arbitrary_with(args: Self::Parameters) -> Self::Strategy {
+        use proptest::prelude::Strategy;
+
+        (
+            proptest::arbitrary::any_with::<Cap>(args.0),
+            proptest::arbitrary::any_with::<Context<Item>>(args.1),
+        )
+            .prop_map(|(capability, context)| Self::new(capability, context))
+            .boxed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::ToString;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use proptest::prelude::*;
+
+    use super::{
+        Context, ContextError, ContextId, ContextStore, EffectiveInput, MAX_CONTEXT_ITEMS,
+        common_prefix_len,
+    };
+
+    /// Bound to `spec/features/context.feature` (`@CTX-001`).
+    #[test]
+    fn ctx_001_context_id_accepts_valid_identifiers() {
+        let min = ContextId::try_new(1);
+        assert!(min.is_ok());
+        assert_eq!(min.map(ContextId::into_inner), Ok(1));
+
+        let max = ContextId::try_new(9_223_372_036_854_775_807);
+        assert!(max.is_ok());
+        assert_eq!(max.map(|id| *id.as_inner()), Ok(9_223_372_036_854_775_807));
+    }
+
+    /// Bound to `spec/features/context.feature` (`@CTX-002`).
+    #[test]
+    fn ctx_002_context_id_rejects_out_of_range_identifiers() {
+        assert!(ContextId::try_new(0).is_err());
+        assert!(ContextId::try_new(9_223_372_036_854_775_808).is_err());
+        assert!(ContextId::try_new(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn context_id_const_new_ordering_and_parsing() {
+        let first = ContextId::const_new::<1>();
+        let second = ContextId::const_new::<2>();
+        assert!(first < second);
+        assert_eq!(first.to_string(), "1");
+        assert_eq!(second.to_string(), "2");
+        assert_eq!("42".parse::<ContextId>().ok(), ContextId::try_new(42).ok());
+        assert!("0".parse::<ContextId>().is_err());
+        assert!("not-a-number".parse::<ContextId>().is_err());
+    }
+
+    #[test]
+    fn context_error_closed_set_round_trip_and_display() {
+        assert_eq!(
+            ContextError::members(),
+            &[ContextError::EmptyJoin, ContextError::LimitExceeded]
+        );
+        for &err in ContextError::members() {
+            assert_eq!(ContextError::parse(err.as_str()), Ok(err));
+            assert_eq!(err.to_string(), err.as_str());
+        }
+        assert!(ContextError::parse("unknown").is_err());
+    }
+
+    /// Bound to `spec/features/context.feature` (`@CTX-003`).
+    #[test]
+    fn ctx_003_empty_context_has_zero_items() {
+        let ctx: Context<u64> = Context::empty();
+        assert_eq!(ctx.len(), 0);
+        assert!(ctx.is_empty());
+        assert_eq!(ctx.items(), &[] as &[u64]);
+        assert_eq!(Context::<u64>::default(), ctx);
+    }
+
+    /// Bound to `spec/features/context.feature` (`@CTX-004`).
+    #[test]
+    fn ctx_004_context_accepts_up_to_max_items() {
+        let raw: Vec<usize> = (0..MAX_CONTEXT_ITEMS).collect();
+        let ctx = Context::try_new(raw.clone());
+        assert_eq!(ctx.as_ref().map(Context::len), Ok(MAX_CONTEXT_ITEMS));
+        assert_eq!(ctx.as_ref().map(Context::is_empty), Ok(false));
+        assert_eq!(ctx.as_ref().map(Context::items), Ok(raw.as_slice()));
+    }
+
+    /// Bound to `spec/features/context.feature` (`@CTX-005`).
+    #[test]
+    fn ctx_005_context_rejects_above_max_items() {
+        let raw: Vec<usize> = (0..=MAX_CONTEXT_ITEMS).collect();
+        assert_eq!(Context::try_new(raw), Err(ContextError::LimitExceeded));
+    }
+
+    /// Bound to `spec/features/context.feature` (`@CTX-006`).
+    #[test]
+    fn ctx_006_context_extend_appends_immutably() {
+        let base = Context::try_new(vec![1_u64, 2]);
+        let expected = Context::try_new(vec![1_u64, 2, 3, 4]);
+        assert_eq!(base.as_ref().map(|ctx| ctx.extend(&[3, 4])), Ok(expected));
+        assert_eq!(base.as_ref().map(Context::items), Ok(&[1_u64, 2][..]));
+    }
+
+    /// Bound to `spec/features/context.feature` (`@CTX-007`).
+    #[test]
+    fn ctx_007_context_extend_rejects_overflow_above_max() {
+        let base = Context::try_new(vec![7_u64; MAX_CONTEXT_ITEMS - 1]);
+        assert_eq!(
+            base.as_ref().map(|ctx| ctx.extend(&[1, 2])),
+            Ok(Err(ContextError::LimitExceeded))
+        );
+        assert_eq!(
+            base.as_ref().map(|ctx| ctx.extend(&[1]).map(|c| c.len())),
+            Ok(Ok(MAX_CONTEXT_ITEMS))
+        );
+    }
+
+    /// Bound to `spec/features/context.feature` (`@CTX-008`).
+    #[test]
+    fn ctx_008_common_prefix_len_finds_maximal_shared_prefix() {
+        let empty: &[&[u64]] = &[];
+        assert_eq!(common_prefix_len(empty), 0);
+        assert_eq!(common_prefix_len(&[&[1_u64, 2, 3][..]]), 3);
+        assert_eq!(common_prefix_len(&[&[1_u64, 2, 3][..], &[1, 2, 4][..], &[1, 2, 5, 6][..]]), 2);
+        assert_eq!(common_prefix_len(&[&[1_u64, 2, 3][..], &[1, 2][..]]), 2);
+        assert_eq!(common_prefix_len(&[&[1_u64, 2][..], &[3, 4][..]]), 0);
+    }
+
+    /// Bound to `spec/features/context.feature` (`@CTX-009`).
+    #[test]
+    fn ctx_009_join_rejects_empty_input_slice() {
+        let empty: &[&Context<u64>] = &[];
+        assert_eq!(Context::join(empty), Err(ContextError::EmptyJoin));
+    }
+
+    /// Bound to `spec/features/context.feature` (`@CTX-010`).
+    #[test]
+    fn ctx_010_join_singleton_is_identity() {
+        let single = Context::try_new(vec![1_u64, 2, 3]);
+        assert_eq!(single.as_ref().map(|ctx| Context::join(&[ctx])), Ok(single.clone()));
+    }
+
+    /// Bound to `spec/features/context.feature` (`@CTX-011`).
+    #[test]
+    fn ctx_011_join_deduplicates_longest_common_prefix() {
+        let left = Context::try_new(vec![1_u64, 2, 3]);
+        let right = Context::try_new(vec![1_u64, 2, 4]);
+        let expected = Context::try_new(vec![1_u64, 2, 3, 4]);
+        assert_eq!(
+            left.as_ref().ok().zip(right.as_ref().ok()).map(|(l, r)| Context::join(&[l, r])),
+            Some(expected)
+        );
+    }
+
+    /// Bound to `spec/features/context.feature` (`@CTX-012`).
+    #[test]
+    fn ctx_012_join_preserves_declared_port_order() {
+        let a = Context::try_new(vec![1_u64, 2]);
+        let b = Context::try_new(vec![1_u64, 3]);
+        let ab = Context::try_new(vec![1_u64, 2, 3]);
+        let ba = Context::try_new(vec![1_u64, 3, 2]);
+        assert_eq!(
+            a.as_ref().ok().zip(b.as_ref().ok()).map(|(lhs, rhs)| Context::join(&[lhs, rhs])),
+            Some(ab)
+        );
+        assert_eq!(
+            b.as_ref().ok().zip(a.as_ref().ok()).map(|(lhs, rhs)| Context::join(&[lhs, rhs])),
+            Some(ba)
+        );
+    }
+
+    /// Bound to `spec/features/context.feature` (`@CTX-013`).
+    #[test]
+    fn ctx_013_join_rejects_combined_length_above_max() {
+        let a = Context::try_new(vec![1_u64; 200]);
+        let b = Context::try_new(vec![2_u64; 100]);
+        assert_eq!(
+            a.as_ref().ok().zip(b.as_ref().ok()).map(|(lhs, rhs)| Context::join(&[lhs, rhs])),
+            Some(Err(ContextError::LimitExceeded))
+        );
+    }
+
+    /// Bound to `spec/features/context.feature` (`@CTX-014`).
+    #[test]
+    fn ctx_014_effective_input_equal_when_capability_and_context_match() {
+        use core::hash::{Hash, Hasher};
+
+        #[derive(Default)]
+        struct SumHasher(u64);
+        impl Hasher for SumHasher {
+            fn finish(&self) -> u64 {
+                self.0
+            }
+            fn write(&mut self, bytes: &[u8]) {
+                for &b in bytes {
+                    self.0 = self.0.wrapping_mul(31).wrapping_add(u64::from(b));
+                }
+            }
+        }
+
+        let ctx_a = Context::try_new(vec![1_u64, 2]);
+        let ctx_b = Context::try_new(vec![1_u64, 2]);
+        let pair = ctx_a.ok().zip(ctx_b.ok()).map(|(a, b)| {
+            let key_a = EffectiveInput::new("summarize", a);
+            let key_b = EffectiveInput::new("summarize", b);
+            assert_eq!(key_a, key_b);
+            assert_eq!(key_a.capability(), &"summarize");
+            assert_eq!(key_a.context().items(), &[1, 2]);
+
+            let mut h_a = SumHasher::default();
+            key_a.hash(&mut h_a);
+            let mut h_b = SumHasher::default();
+            key_b.hash(&mut h_b);
+            assert_eq!(h_a.finish(), h_b.finish());
+
+            let (cap, ctx) = key_a.into_parts();
+            assert_eq!(cap, "summarize");
+            assert_eq!(ctx.items(), &[1, 2]);
+        });
+        assert_eq!(pair, Some(()));
+    }
+
+    /// Bound to `spec/features/context.feature` (`@CTX-015`).
+    #[test]
+    fn ctx_015_effective_input_differs_when_capability_or_context_differs() {
+        let ctx_a = Context::try_new(vec![1_u64, 2]);
+        let ctx_b = Context::try_new(vec![1_u64, 3]);
+        let checked = ctx_a.ok().zip(ctx_b.ok()).map(|(a, b)| {
+            let base = EffectiveInput::new("summarize", a.clone());
+            let other_cap = EffectiveInput::new("translate", a);
+            let other_ctx = EffectiveInput::new("summarize", b);
+            assert_ne!(base, other_cap);
+            assert_ne!(base, other_ctx);
+        });
+        assert_eq!(checked, Some(()));
+    }
+
+    /// Bound to `spec/features/context.feature` (`@CTX-016`).
+    #[test]
+    fn ctx_016_context_store_allocates_and_deduplicates_deterministically() {
+        let mut store: ContextStore<u64> = ContextStore::default();
+        assert!(store.is_empty());
+        assert_eq!(store.len(), 0);
+        assert_eq!(store.get(ContextId::const_new::<1>()), None);
+
+        let a = Context::try_new(vec![1_u64, 2]);
+        let b = Context::try_new(vec![1_u64, 3]);
+        let checked = a.ok().zip(b.ok()).map(|(ctx_a, ctx_b)| {
+            assert_eq!(store.find_id(&ctx_a), None);
+            let id1 = store.intern(ctx_a.clone());
+            let id2 = store.intern(ctx_b.clone());
+            let id1_again = store.intern(ctx_a.clone());
+
+            assert_eq!(id1, Ok(ContextId::const_new::<1>()));
+            assert_eq!(id2, Ok(ContextId::const_new::<2>()));
+            assert_eq!(id1_again, id1);
+            assert_eq!(store.len(), 2);
+            assert!(!store.is_empty());
+            assert_eq!(store.get(ContextId::const_new::<1>()), Some(&ctx_a));
+            assert_eq!(store.get(ContextId::const_new::<2>()), Some(&ctx_b));
+            assert_eq!(store.find_id(&ctx_b), Some(ContextId::const_new::<2>()));
+        });
+        assert_eq!(checked, Some(()));
+    }
+
+    /// Bound to `spec/features/context.feature` (`@CTX-017`).
+    #[test]
+    fn ctx_017_context_store_rejects_new_entries_when_id_range_exhausted() {
+        let max_id = ContextId::const_new::<9_223_372_036_854_775_807>();
+        let mut store: ContextStore<u64> = ContextStore::with_start_id(max_id);
+        let a = Context::try_new(vec![1_u64]);
+        let b = Context::try_new(vec![2_u64]);
+        let checked = a.ok().zip(b.ok()).map(|(ctx_a, ctx_b)| {
+            assert_eq!(store.intern(ctx_a.clone()), Ok(max_id));
+            assert_eq!(store.intern(ctx_a), Ok(max_id));
+            assert_eq!(store.intern(ctx_b), Err(ContextError::LimitExceeded));
+            assert_eq!(store.len(), 1);
+        });
+        assert_eq!(checked, Some(()));
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn context_and_id_serde_round_trip_and_dos_cap() {
+        let id = ContextId::const_new::<7>();
+        assert_eq!(serde_json::to_string(&id).as_deref().ok(), Some("7"));
+        assert_eq!(serde_json::from_str::<ContextId>("7").ok(), Some(id));
+        assert!(serde_json::from_str::<ContextId>("0").is_err());
+
+        let ctx = Context::try_new(vec![1_u64, 2, 3]);
+        assert_eq!(
+            ctx.as_ref().ok().and_then(|c| serde_json::to_string(c).ok()).as_deref(),
+            Some("[1,2,3]")
+        );
+        assert_eq!(serde_json::from_str::<Context<u64>>("[1,2,3]").ok(), ctx.ok());
+
+        let oversized = vec![1_u64; MAX_CONTEXT_ITEMS + 1];
+        let oversized_res = serde_json::to_string(&oversized)
+            .ok()
+            .map(|json| serde_json::from_str::<Context<u64>>(&json).is_err());
+        assert_eq!(oversized_res, Some(true));
+
+        let key_json = Context::try_new(vec![10_u64, 20])
+            .ok()
+            .map(|ctx| EffectiveInput::new(7_u32, ctx))
+            .and_then(|key| {
+                serde_json::to_string(&key).ok().map(|json| {
+                    let decoded = serde_json::from_str::<EffectiveInput<u32, u64>>(&json).ok();
+                    decoded == Some(key)
+                })
+            });
+        assert_eq!(key_json, Some(true));
+        assert!(
+            serde_json::from_str::<EffectiveInput<u32, u64>>(
+                r#"{"capability":7,"context":[1],"extra":true}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(feature = "proptest")]
+    #[test]
+    fn context_id_and_context_proptest_strategies() {
+        verin::testing::assert_boundaries::<ContextId>();
+        let mut runner = proptest::test_runner::TestRunner::deterministic();
+        assert!(any::<ContextError>().new_tree(&mut runner).is_ok());
+        let sampled_len = any::<Context<u8>>()
+            .new_tree(&mut runner)
+            .map(|tree| tree.current().len() <= MAX_CONTEXT_ITEMS);
+        assert_eq!(sampled_len, Ok(true));
+        let sampled_key = any::<EffectiveInput<u16, u8>>()
+            .new_tree(&mut runner)
+            .map(|tree| tree.current().context().len() <= MAX_CONTEXT_ITEMS);
+        assert_eq!(sampled_key, Ok(true));
+    }
+
+    proptest! {
+        #[test]
+        fn prop_context_id_accepts_in_range(raw in 1_u64..=9_223_372_036_854_775_807) {
+            let id = ContextId::try_new(raw);
+            prop_assert!(id.is_ok());
+            prop_assert_eq!(id.map(ContextId::into_inner), Ok(raw));
+        }
+
+        #[test]
+        fn prop_context_id_rejects_above_max(raw in 9_223_372_036_854_775_808_u64..=u64::MAX) {
+            prop_assert!(ContextId::try_new(raw).is_err());
+        }
+
+        #[test]
+        fn prop_context_try_new_and_extend_respect_max_bound(
+            base in prop::collection::vec(any::<u16>(), 0..=MAX_CONTEXT_ITEMS),
+            suffix in prop::collection::vec(any::<u16>(), 0..=64),
+        ) {
+            let ctx = Context::try_new(base.clone());
+            prop_assert_eq!(ctx.as_ref().map(Context::items), Ok(base.as_slice()));
+            let res = ctx.and_then(|c| c.extend(&suffix));
+            if base.len() + suffix.len() <= MAX_CONTEXT_ITEMS {
+                let mut expected = base;
+                expected.extend_from_slice(&suffix);
+                prop_assert_eq!(res.as_ref().map(Context::items), Ok(expected.as_slice()));
+            } else {
+                prop_assert_eq!(res, Err(ContextError::LimitExceeded));
+            }
+        }
+
+        #[test]
+        fn prop_common_prefix_len_is_common_and_maximal(
+            inputs in prop::collection::vec(prop::collection::vec(0_u8..4, 0..16), 1..8),
+        ) {
+            let slices: Vec<&[u8]> = inputs.iter().map(Vec::as_slice).collect();
+            let prefix = common_prefix_len(&slices);
+            for slice in &slices {
+                prop_assert!(prefix <= slice.len());
+                prop_assert_eq!(&slice[..prefix], &slices[0][..prefix]);
+            }
+            let at_shortest = slices.iter().any(|slice| slice.len() == prefix);
+            let differs_at_prefix = slices
+                .iter()
+                .any(|slice| slice.len() > prefix && slices[0].len() > prefix && slice[prefix] != slices[0][prefix]);
+            prop_assert!(at_shortest || differs_at_prefix);
+        }
+
+        #[test]
+        fn prop_join_matches_lcp_and_port_order_and_bound(
+            raw_inputs in prop::collection::vec(prop::collection::vec(0_u8..4, 0..=80), 1..=6),
+        ) {
+            let contexts: Vec<Context<u8>> = raw_inputs
+                .iter()
+                .filter_map(|items| Context::try_new(items.clone()).ok())
+                .collect();
+            prop_assert_eq!(contexts.len(), raw_inputs.len());
+            let refs: Vec<&Context<u8>> = contexts.iter().collect();
+            let slices: Vec<&[u8]> = contexts.iter().map(Context::items).collect();
+            let prefix = common_prefix_len(&slices);
+
+            let mut expected = Vec::new();
+            expected.extend_from_slice(&slices[0][..prefix]);
+            for slice in &slices {
+                expected.extend_from_slice(&slice[prefix..]);
+            }
+
+            let joined = Context::join(&refs);
+            if expected.len() <= MAX_CONTEXT_ITEMS {
+                prop_assert_eq!(joined.as_ref().map(Context::items), Ok(expected.as_slice()));
+                prop_assert!(joined.as_ref().is_ok_and(|ctx| ctx.len() <= MAX_CONTEXT_ITEMS));
+            } else {
+                prop_assert_eq!(joined, Err(ContextError::LimitExceeded));
+            }
+        }
+
+        #[test]
+        fn prop_context_store_intern_is_idempotent_and_retrievable(
+            raw_inputs in prop::collection::vec(prop::collection::vec(0_u8..4, 0..=16), 0..=12),
+        ) {
+            let mut store = ContextStore::new();
+            for raw in raw_inputs {
+                let ctx = Context::try_new(raw);
+                prop_assert!(ctx.is_ok());
+                if let Ok(ctx) = ctx {
+                    let first = store.intern(ctx.clone());
+                    let second = store.intern(ctx.clone());
+                    prop_assert_eq!(first, second);
+                    prop_assert_eq!(first.ok().and_then(|id| store.get(id)), Some(&ctx));
+                    prop_assert_eq!(store.find_id(&ctx), first.ok());
+                }
+            }
+        }
+    }
+}

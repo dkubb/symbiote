@@ -1,0 +1,344 @@
+//! Behavioral scenario tests bound 1:1 to `spec/features/atlas.feature`.
+
+#![forbid(unsafe_code)]
+
+use std::error::Error;
+
+use symbiote_atlas::{
+    CatalogError, CombinatorError, InMemoryPatternCatalog, MAX_FAN_OUT_BRANCHES, Pattern,
+    PatternCatalog, PatternId, PatternVersion, composite_step, fan_out_join,
+    fan_out_join_place_count, guarded_branch, guarded_branch_place_count, pattern_json_schema,
+    sequence, sequence_place_count, with_terminal_branch,
+};
+use symbiote_petri::{
+    ColoredToken, GuardTag, InputPort, MAX_PLACES, PetriNet, PlaceId, PortKind, Transition,
+    TransitionBody, TransitionId, WorkflowNet,
+};
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+/// Scenario `@ATLAS-01`: `PatternId` trims ASCII whitespace and accepts valid lowercase identifiers.
+#[test]
+fn atlas_01_pattern_id_trims_and_accepts_valid_identifiers() -> TestResult {
+    let trimmed = PatternId::try_new(" \tcore/review_loop-1\n ".to_owned())?;
+    assert_eq!(trimmed.as_str(), "core/review_loop-1");
+
+    let max_raw = "a".repeat(64);
+    let max_id = PatternId::try_new(max_raw.clone())?;
+    assert_eq!(max_id.as_str(), max_raw.as_str());
+    Ok(())
+}
+
+/// Scenario `@ATLAS-02`: `PatternId` rejects empty, oversized, uppercase, and non-ASCII identifiers.
+#[test]
+fn atlas_02_pattern_id_rejects_invalid_identifiers() {
+    assert!(PatternId::try_new(String::new()).is_err());
+    assert!(PatternId::try_new("   \t\r\n ".to_owned()).is_err());
+    assert!(PatternId::try_new("a".repeat(65)).is_err());
+    assert!(PatternId::try_new("Invalid/Upper".to_owned()).is_err());
+    assert!(PatternId::try_new("bad.char".to_owned()).is_err());
+    assert!(PatternId::try_new("caf\u{00e9}".to_owned()).is_err());
+}
+
+/// Scenario `@ATLAS-03`: `PatternVersion` enforces positive bounds and overflow-safe incrementing.
+#[test]
+fn atlas_03_pattern_version_bounds_and_next_version() -> TestResult {
+    assert!(PatternVersion::try_new(0).is_err());
+
+    let v1 = PatternVersion::try_new(1)?;
+    let v2 = PatternVersion::try_new(2)?;
+    let max = PatternVersion::try_new(65535)?;
+
+    assert_eq!(v1.next_version(), Some(v2));
+    assert_eq!(max.next_version(), None);
+    Ok(())
+}
+
+/// Scenario `@ATLAS-04`: `Pattern` round-trips through JSON and preserves identity, version, and `WorkflowNet`.
+#[test]
+fn atlas_04_pattern_json_round_trip() -> TestResult {
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let tr = Transition::try_atomic(
+        TransitionId::const_new::<1>(),
+        vec![InputPort::dependency(p1, None)],
+        vec![p2],
+        "analyze".to_owned(),
+    )?;
+    let net = PetriNet::try_new(vec![p1, p2], vec![tr])?;
+    let wf = WorkflowNet::try_new(net, p1, p2, Vec::new())?;
+    let pattern = Pattern::new(
+        PatternId::try_new("core/analyze".to_owned())?,
+        PatternVersion::const_new::<1>(),
+        wf,
+    );
+
+    let json = pattern.to_json()?;
+    let decoded = Pattern::<String>::from_json(&json)?;
+    assert_eq!(decoded, pattern);
+    Ok(())
+}
+
+/// Scenario `@ATLAS-05`: `Pattern` JSON deserialization rejects unknown fields and invalid `WorkflowNet` payloads.
+#[test]
+fn atlas_05_pattern_json_rejects_unknown_fields_and_invalid_workflows() {
+    let unknown_field = r#"{
+        "id": "core/analyze",
+        "version": 1,
+        "unexpected": 42,
+        "workflow": {
+            "net": {
+                "places": [1, 2],
+                "transitions": [{
+                    "id": 1,
+                    "inputs": [{"place": 1, "kind": "dependency", "guard": null}],
+                    "outputs": [2],
+                    "body": {"Atomic": "analyze"}
+                }]
+            },
+            "entry": 1,
+            "exit": 2,
+            "terminals": []
+        }
+    }"#;
+    assert!(Pattern::<String>::from_json(unknown_field).is_err());
+
+    let unguarded_conflict = r#"{
+        "id": "core/conflict",
+        "version": 1,
+        "workflow": {
+            "net": {
+                "places": [1, 2],
+                "transitions": [
+                    {
+                        "id": 1,
+                        "inputs": [{"place": 1, "kind": "dependency", "guard": null}],
+                        "outputs": [2],
+                        "body": {"Atomic": "a"}
+                    },
+                    {
+                        "id": 2,
+                        "inputs": [{"place": 1, "kind": "dependency", "guard": null}],
+                        "outputs": [2],
+                        "body": {"Atomic": "b"}
+                    }
+                ]
+            },
+            "entry": 1,
+            "exit": 2,
+            "terminals": []
+        }
+    }"#;
+    assert!(Pattern::<String>::from_json(unguarded_conflict).is_err());
+}
+
+/// Scenario `@ATLAS-06`: `pattern_json_schema` exports a closed JSON Schema for `Pattern`.
+#[test]
+fn atlas_06_pattern_json_schema_exports_closed_object() {
+    let schema = pattern_json_schema::<String, GuardTag>();
+    let value = schema.as_value();
+    assert_eq!(value.get("title").and_then(serde_json::Value::as_str), Some("Pattern"));
+    assert_eq!(value.get("additionalProperties").and_then(serde_json::Value::as_bool), Some(false));
+    let props = value.get("properties").and_then(serde_json::Value::as_object);
+    assert!(props.is_some_and(|map| {
+        map.contains_key("id") && map.contains_key("version") && map.contains_key("workflow")
+    }));
+}
+
+/// Scenario `@ATLAS-07`: `sequence` builds a linear `WorkflowNet` and rejects empty or oversized inputs.
+#[test]
+fn atlas_07_sequence_combinator_and_bounds() -> TestResult {
+    assert_eq!(sequence::<&str>(Vec::new()), Err(CombinatorError::EmptySteps));
+    assert_eq!(sequence_place_count(3), Some(4));
+
+    let linear = sequence(vec!["plan", "build", "check"])?;
+    assert_eq!(linear.net().places().len(), 4);
+    assert_eq!(linear.net().transitions().len(), 3);
+    assert_eq!(linear.entry(), PlaceId::const_new::<1>());
+    assert_eq!(linear.exit(), PlaceId::const_new::<4>());
+
+    let max_linear = sequence((0..(MAX_PLACES - 1)).collect())?;
+    assert_eq!(max_linear.net().places().len(), MAX_PLACES);
+
+    assert_eq!(
+        sequence((0..MAX_PLACES).collect()),
+        Err(CombinatorError::PlaceLimitExceeded { required: MAX_PLACES + 1, max: MAX_PLACES })
+    );
+    Ok(())
+}
+
+/// Scenario `@ATLAS-08`: `fan_out_join` forks parallel branches and rejoins in declared branch order.
+#[test]
+fn atlas_08_fan_out_join_combinator_and_order() -> TestResult {
+    assert_eq!(fan_out_join_place_count(3), Some(8));
+    assert_eq!(
+        fan_out_join("start", Vec::<&str>::new(), "join"),
+        Err(CombinatorError::EmptyBranches)
+    );
+    assert_eq!(
+        fan_out_join(0usize, (0..=MAX_FAN_OUT_BRANCHES).collect(), 1usize),
+        Err(CombinatorError::BranchLimitExceeded {
+            count: MAX_FAN_OUT_BRANCHES + 1,
+            max: MAX_FAN_OUT_BRANCHES,
+        })
+    );
+
+    let wf = fan_out_join("dispatch", vec!["a", "b", "c"], "combine")?;
+    assert_eq!(wf.net().places().len(), 8);
+    assert_eq!(wf.net().transitions().len(), 5);
+
+    let join_tr = wf.net().transition(TransitionId::const_new::<5>()).ok_or("missing joiner")?;
+    assert!(join_tr.inputs().iter().all(|p| p.kind() == PortKind::Dependency));
+
+    let g = GuardTag::const_new::<1>();
+    let t0 = ColoredToken::new(1u64, 0u64, g);
+    let ta = ColoredToken::new(2u64, 10u64, g);
+    let tb = ColoredToken::new(3u64, 20u64, g);
+    let tc = ColoredToken::new(4u64, 30u64, g);
+    let tout = ColoredToken::new(5u64, 40u64, g);
+
+    let m1 = wf.fire(&wf.initial_marking(t0), TransitionId::const_new::<1>(), &[0], &t0)?;
+    let m2 = wf.fire(m1.marking(), TransitionId::const_new::<4>(), &[0], &tc)?;
+    let m3 = wf.fire(m2.marking(), TransitionId::const_new::<2>(), &[0], &ta)?;
+    let m4 = wf.fire(m3.marking(), TransitionId::const_new::<3>(), &[0], &tb)?;
+    let m5 = wf.fire(m4.marking(), TransitionId::const_new::<5>(), &[0, 0, 0], &tout)?;
+    assert_eq!(m5.consumed(), &[ta, tb, tc]);
+    assert_eq!(m5.marking().count_at(wf.exit()), 1);
+    Ok(())
+}
+
+/// Scenario `@ATLAS-09`: `guarded_branch` builds conflict-resolved decisions with or without a joiner.
+#[test]
+fn atlas_09_guarded_branch_combinator() -> TestResult {
+    let g1 = GuardTag::const_new::<1>();
+    let g2 = GuardTag::const_new::<2>();
+    assert_eq!(guarded_branch_place_count(2, false), Some(3));
+    assert_eq!(guarded_branch_place_count(2, true), Some(4));
+
+    assert_eq!(
+        guarded_branch("router", Vec::<(GuardTag, &str)>::new(), None),
+        Err(CombinatorError::EmptyBranches)
+    );
+    assert_eq!(
+        guarded_branch("router", vec![(g1, "a"), (g1, "b")], None),
+        Err(CombinatorError::DuplicateGuard(g1))
+    );
+
+    let direct = guarded_branch("router", vec![(g1, "pass"), (g2, "fail")], None)?;
+    assert_eq!(direct.net().places().len(), 3);
+    assert_eq!(direct.net().transitions().len(), 3);
+
+    let joined = guarded_branch("router", vec![(g1, "pass"), (g2, "fail")], Some("report"))?;
+    assert_eq!(joined.net().places().len(), 4);
+    assert_eq!(joined.net().transitions().len(), 4);
+
+    let tok = ColoredToken::new(1u64, 10u64, g2);
+    let m1 =
+        joined.fire(&joined.initial_marking(tok), TransitionId::const_new::<1>(), &[0], &tok)?;
+    assert!(!joined.is_enabled(m1.marking(), TransitionId::const_new::<2>(), &[0]));
+    let m2 = joined.fire(m1.marking(), TransitionId::const_new::<3>(), &[0], &tok)?;
+    let m3 = joined.fire(m2.marking(), TransitionId::const_new::<4>(), &[0], &tok)?;
+    assert_eq!(m3.marking().count_at(joined.exit()), 1);
+    Ok(())
+}
+
+/// Scenario `@ATLAS-10`: `composite_step` nests a child `WorkflowNet` inside a `Composite` `Transition`.
+#[test]
+fn atlas_10_composite_step_combinator() -> TestResult {
+    let child = sequence(vec!["draft".to_owned(), "polish".to_owned()])?;
+    let outer = composite_step(child.clone())?;
+    assert_eq!(outer.net().places().len(), 2);
+    assert_eq!(outer.net().transitions().len(), 1);
+    let tr = &outer.net().transitions()[0];
+    assert!(tr.is_composite());
+    assert_eq!(tr.body(), &TransitionBody::Composite(Box::new(child)));
+
+    let pattern = Pattern::new(
+        PatternId::try_new("core/nested_review".to_owned())?,
+        PatternVersion::const_new::<1>(),
+        outer,
+    );
+    let json = pattern.to_json()?;
+    assert_eq!(Pattern::<String>::from_json(&json)?, pattern);
+    Ok(())
+}
+
+/// Scenario `@ATLAS-11`: `with_terminal_branch` forks a non-returning `Terminal` side-branch alongside `exit`.
+#[test]
+fn atlas_11_with_terminal_branch_combinator() -> TestResult {
+    let wf = with_terminal_branch("publish", "emit_telemetry")?;
+    assert_eq!(wf.terminals().len(), 1);
+    let term = wf.terminals()[0];
+
+    let g = GuardTag::const_new::<1>();
+    let tok = ColoredToken::new(1u64, 1u64, g);
+    let m1 = wf.fire(&wf.initial_marking(tok), TransitionId::const_new::<1>(), &[0], &tok)?;
+    assert_eq!(m1.marking().count_at(wf.exit()), 1);
+    assert_eq!(m1.marking().count_at(term), 0);
+
+    let m2 = wf.fire(m1.marking(), TransitionId::const_new::<2>(), &[0], &tok)?;
+    assert_eq!(m2.marking().count_at(wf.exit()), 1);
+    assert_eq!(m2.marking().count_at(term), 1);
+    Ok(())
+}
+
+/// Scenario `@ATLAS-12`: `InMemoryPatternCatalog` registers versions, resolves `get` and `latest`, and lists sorted IDs.
+#[test]
+fn atlas_12_in_memory_catalog_versions_latest_and_list_ids() -> TestResult {
+    let mut catalog: InMemoryPatternCatalog<String> = InMemoryPatternCatalog::new();
+    let zeta = PatternId::try_new("zeta/plan".to_owned())?;
+    let alpha = PatternId::try_new("alpha/plan".to_owned())?;
+
+    let z1 = Pattern::new(
+        zeta.clone(),
+        PatternVersion::const_new::<1>(),
+        sequence(vec!["z1".to_owned()])?,
+    );
+    let a3 = Pattern::new(
+        alpha.clone(),
+        PatternVersion::const_new::<3>(),
+        sequence(vec!["a3".to_owned()])?,
+    );
+    let a1 = Pattern::new(
+        alpha.clone(),
+        PatternVersion::const_new::<1>(),
+        sequence(vec!["a1".to_owned()])?,
+    );
+    let a2 = Pattern::new(
+        alpha.clone(),
+        PatternVersion::const_new::<2>(),
+        sequence(vec!["a2".to_owned()])?,
+    );
+
+    catalog.register(z1.clone())?;
+    catalog.register(a3.clone())?;
+    catalog.register(a1.clone())?;
+    catalog.register(a2.clone())?;
+
+    assert_eq!(catalog.get(&alpha, PatternVersion::const_new::<1>()), Some(&a1));
+    assert_eq!(catalog.get(&alpha, PatternVersion::const_new::<2>()), Some(&a2));
+    assert_eq!(catalog.get(&alpha, PatternVersion::const_new::<3>()), Some(&a3));
+    assert_eq!(catalog.latest(&alpha), Some(&a3));
+    assert_eq!(catalog.latest(&zeta), Some(&z1));
+    assert_eq!(catalog.list_ids(), vec![alpha, zeta]);
+    Ok(())
+}
+
+/// Scenario `@ATLAS-13`: `InMemoryPatternCatalog` rejects duplicate `(PatternId, PatternVersion)` registration.
+#[test]
+fn atlas_13_in_memory_catalog_rejects_duplicate_version() -> TestResult {
+    let mut catalog: InMemoryPatternCatalog<String> = InMemoryPatternCatalog::new();
+    let id = PatternId::try_new("core/review".to_owned())?;
+    let v1 = PatternVersion::const_new::<1>();
+
+    let original = Pattern::new(id.clone(), v1, sequence(vec!["original".to_owned()])?);
+    let duplicate = Pattern::new(id.clone(), v1, sequence(vec!["duplicate".to_owned()])?);
+
+    catalog.register(original.clone())?;
+    assert_eq!(
+        catalog.register(duplicate),
+        Err(CatalogError::DuplicateVersion { id: id.clone(), version: v1 })
+    );
+    assert_eq!(catalog.get(&id, v1), Some(&original));
+    Ok(())
+}

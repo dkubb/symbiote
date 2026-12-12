@@ -1,0 +1,875 @@
+//! Composition root wiring starter `WorkflowNet`, `PatternCatalog`, provider
+//! configuration, and injectable `WorkerPort` execution into `Coordinator`.
+
+use core::fmt;
+
+use symbiote_adapter_cli::{CliProviderConfig, CliProviderKind};
+use symbiote_adapter_llm::{EndpointUrl, ModelName, OpenResponsesConfig};
+use symbiote_atlas::{
+    InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, fan_out_join,
+    sequence,
+};
+use symbiote_context::{Context, ContextStore};
+use symbiote_kernel::{CapabilityId, Fact, ScopeRollup, SessionId};
+use symbiote_petri::{GuardTag, WorkflowNet};
+use symbiote_runtime::{
+    Coordinator, DeterministicEnv, EventLogStore, InMemoryEventLogStore, RuntimeError, TickKind,
+    TickOutcome, WorkerPort,
+};
+use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
+use symbiote_sim::SimError;
+
+use crate::cli::{CliParseError, GoalText, MaxTicks, ProviderChoice, RunOptions};
+
+/// Capability identifier for the starter `Plan` `Transition`.
+pub const CAP_PLAN: CapabilityId = CapabilityId::const_new::<1>();
+
+/// Capability identifier for the starter `Verify` `Transition`.
+pub const CAP_VERIFY: CapabilityId = CapabilityId::const_new::<2>();
+
+/// Capability identifier inside the pre-registered `remediation` `Pattern`.
+pub const CAP_REMEDIATE: CapabilityId = CapabilityId::const_new::<3>();
+
+/// Capability identifier for the `draft` starter inside `fan-out-implement`.
+pub const CAP_DRAFT: CapabilityId = CapabilityId::const_new::<4>();
+
+/// Capability identifier for the parallel `code` branch inside `fan-out-implement`.
+pub const CAP_CODE: CapabilityId = CapabilityId::const_new::<5>();
+
+/// Capability identifier for the parallel `tests` branch inside `fan-out-implement`.
+pub const CAP_TESTS: CapabilityId = CapabilityId::const_new::<6>();
+
+/// Capability identifier for the `integrate` join inside `fan-out-implement`.
+pub const CAP_INTEGRATE: CapabilityId = CapabilityId::const_new::<7>();
+
+/// Registered `PatternId` name for the single-step remediation `Pattern`.
+pub const PATTERN_REMEDIATION: &str = "remediation";
+
+/// Registered `PatternId` name for the parallel fan-out implementation `Pattern`.
+pub const PATTERN_FAN_OUT_IMPLEMENT: &str = "fan-out-implement";
+
+/// Default scheduler concurrency capacity for composed `Session`s (`4`).
+pub const DEFAULT_SESSION_CAPACITY: Capacity = Capacity::const_new::<4>();
+
+/// Observable summary returned when a provider-backed `Session` completes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSummary {
+    /// Selected provider backend executed for this `Session`.
+    pub provider: ProviderChoice,
+    /// Total `Coordinator::tick` invocations executed.
+    pub ticks: usize,
+    /// Total `Accepted` `Fact`s persisted in `EventLogStore`.
+    pub accepted_events: usize,
+    /// Total permanently consumed rejected `EventId`s persisted in `EventLogStore`.
+    pub rejected_events: usize,
+    /// Total dynamic `SpliceAdmitted` `Fact`s recorded during this `Session`.
+    pub splices_admitted: usize,
+    /// Final accumulated `Context` items carried by the root `exit` `Token`.
+    pub final_context: Vec<String>,
+    /// Final hierarchical [`ScopeRollup`] across every `ScopeInstance`.
+    pub scope_rollup: Vec<ScopeRollup>,
+}
+
+/// Typed application error returned across CLI parsing, configuration, simulation, and execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppError {
+    /// Command-line argument parsing or validation failed.
+    Parse(CliParseError),
+    /// Deterministic simulation execution or oracle verification failed.
+    Sim(SimError),
+    /// `Runtime` `Coordinator` failed to start or step a `Session`.
+    Runtime(RuntimeError),
+    /// Required provider configuration flag or environment variable was absent.
+    MissingConfig(&'static str),
+    /// Provider configuration value failed domain validation.
+    InvalidConfig {
+        /// Configuration field name.
+        field: &'static str,
+        /// Validation failure detail.
+        detail: String,
+    },
+    /// `Session` halted in a non-completing [`TickKind`] before reaching root `exit`.
+    SessionHalted(TickKind),
+    /// `Session` exhausted its [`MaxTicks`] budget before reaching root `exit`.
+    TickBudgetExceeded {
+        /// Configured tick limit.
+        limit: usize,
+    },
+}
+
+impl fmt::Display for AppError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Parse(err) => write!(f, "{err}"),
+            Self::Sim(err) => write!(f, "{err}"),
+            Self::Runtime(err) => write!(f, "runtime error: {err}"),
+            Self::MissingConfig(name) => write!(f, "missing required configuration: {name}"),
+            Self::InvalidConfig { field, detail } => {
+                write!(f, "invalid configuration for `{field}`: {detail}")
+            }
+            Self::SessionHalted(kind) => {
+                write!(f, "session halted without root exit in tick kind `{kind}`")
+            }
+            Self::TickBudgetExceeded { limit } => {
+                write!(f, "session exceeded tick budget of {limit} ticks")
+            }
+        }
+    }
+}
+
+impl core::error::Error for AppError {}
+
+impl From<CliParseError> for AppError {
+    #[inline]
+    fn from(err: CliParseError) -> Self {
+        Self::Parse(err)
+    }
+}
+
+impl From<SimError> for AppError {
+    #[inline]
+    fn from(err: SimError) -> Self {
+        Self::Sim(err)
+    }
+}
+
+impl From<RuntimeError> for AppError {
+    #[inline]
+    fn from(err: RuntimeError) -> Self {
+        Self::Runtime(err)
+    }
+}
+
+/// Build the starter two-transition root `WorkflowNet` (`Plan -> Verify`).
+#[must_use]
+pub fn build_starter_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+    sequence(vec![CAP_PLAN, CAP_VERIFY]).ok()
+}
+
+/// Build the starter `InMemoryPatternCatalog` pre-populated with `remediation`
+/// and `fan-out-implement` `Pattern`s.
+#[must_use]
+pub fn build_starter_catalog() -> InMemoryPatternCatalog<CapabilityId, GuardTag> {
+    let mut catalog = InMemoryPatternCatalog::new();
+
+    drop(
+        PatternId::try_new(PATTERN_REMEDIATION.to_owned())
+            .ok()
+            .zip(sequence(vec![CAP_REMEDIATE]).ok())
+            .map(|(id, wf)| {
+                catalog.register(Pattern::new(id, PatternVersion::const_new::<1>(), wf))
+            }),
+    );
+
+    drop(
+        PatternId::try_new(PATTERN_FAN_OUT_IMPLEMENT.to_owned())
+            .ok()
+            .zip(fan_out_join(CAP_DRAFT, vec![CAP_CODE, CAP_TESTS], CAP_INTEGRATE).ok())
+            .map(|(id, wf)| {
+                catalog.register(Pattern::new(id, PatternVersion::const_new::<1>(), wf))
+            }),
+    );
+
+    catalog
+}
+
+/// Return the ordered list of pre-registered starter `PatternId`s advertised to providers.
+#[must_use]
+pub fn starter_catalog_ids() -> Vec<PatternId> {
+    [PATTERN_REMEDIATION, PATTERN_FAN_OUT_IMPLEMENT]
+        .into_iter()
+        .filter_map(|name| PatternId::try_new(name.to_owned()).ok())
+        .collect()
+}
+
+/// Build a [`CliProviderConfig`] for `agy` or `codex` with an optional model override.
+#[must_use]
+pub fn build_cli_provider_config(
+    provider: CliProviderKind,
+    model: Option<&str>,
+) -> CliProviderConfig {
+    let mut config = CliProviderConfig::new(provider);
+    config.model = model.map(ToOwned::to_owned);
+    config
+}
+
+fn non_empty_env<F>(env_get: &F, key: &str) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    env_get(key).map(|raw| raw.trim().to_owned()).filter(|val| !val.is_empty())
+}
+
+/// Resolve and validate an [`OpenResponsesConfig`] from [`RunOptions`] and an injectable
+/// environment lookup closure.
+///
+/// Lookup priority:
+/// - Base URL: `--base-url`, then `OPENRESPONSES_BASE_URL`, then `OPENAI_BASE_URL`.
+/// - Model: `--model`, then `OPENRESPONSES_MODEL`.
+/// - Optional bearer token: `OPENRESPONSES_API_KEY`, then `OPENAI_API_KEY` (never CLI flags).
+///
+/// # Errors
+///
+/// Returns [`AppError::MissingConfig`] if base URL or model cannot be resolved,
+/// or [`AppError::InvalidConfig`] if either fails domain validation.
+pub fn resolve_openresponses_config<F>(
+    options: &RunOptions,
+    env_get: F,
+) -> Result<OpenResponsesConfig, AppError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let raw_url = options
+        .base_url
+        .clone()
+        .or_else(|| non_empty_env(&env_get, "OPENRESPONSES_BASE_URL"))
+        .or_else(|| non_empty_env(&env_get, "OPENAI_BASE_URL"))
+        .ok_or(AppError::MissingConfig("--base-url, OPENRESPONSES_BASE_URL, or OPENAI_BASE_URL"))?;
+    let base_url = EndpointUrl::try_new(raw_url)
+        .map_err(|err| AppError::InvalidConfig { field: "base_url", detail: err.to_string() })?;
+
+    let raw_model = options
+        .model
+        .clone()
+        .or_else(|| non_empty_env(&env_get, "OPENRESPONSES_MODEL"))
+        .ok_or(AppError::MissingConfig("--model or OPENRESPONSES_MODEL"))?;
+    let model = ModelName::try_new(raw_model)
+        .map_err(|err| AppError::InvalidConfig { field: "model", detail: err.to_string() })?;
+
+    let token = non_empty_env(&env_get, "OPENRESPONSES_API_KEY")
+        .or_else(|| non_empty_env(&env_get, "OPENAI_API_KEY"));
+
+    let config = OpenResponsesConfig::new(base_url, model);
+    Ok(match token {
+        Some(secret) => config.with_bearer_token(secret),
+        None => config,
+    })
+}
+
+/// Compose the starter `WorkflowNet`, `PatternCatalog`, `InMemoryEventLogStore`,
+/// `DeterministicEnv`, and `SchedulerPolicy` into a `Coordinator` and execute a
+/// `Session` against any injectable [`WorkerPort`].
+///
+/// # Errors
+///
+/// Returns [`AppError`] if `Coordinator` fails, the `Session` halts in a
+/// non-completing [`TickKind`], or `max_ticks` is exceeded.
+pub fn execute_session_with_worker<W: WorkerPort<String>>(
+    provider: ProviderChoice,
+    goal: &GoalText,
+    max_ticks: MaxTicks,
+    worker: W,
+) -> Result<SessionSummary, AppError> {
+    let workflow = build_starter_workflow().ok_or(AppError::SessionHalted(TickKind::Idle))?;
+    let initial_context = Context::try_new(vec![goal.as_str().to_owned()]).unwrap_or_default();
+
+    let mut coord = Coordinator::new(
+        InMemoryEventLogStore::new(),
+        build_starter_catalog(),
+        worker,
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(DEFAULT_SESSION_CAPACITY, CausalFifoRanker),
+        ContextStore::new(),
+    );
+    drop(coord.start_session(
+        SessionId::const_new::<1>(),
+        workflow,
+        initial_context,
+        GuardTag::const_new::<1>(),
+    )?);
+
+    let limit = max_ticks.into_inner();
+    for tick in 1..=limit {
+        let outcome = coord.tick()?;
+        match outcome {
+            TickOutcome::Completed(exit_tokens) => {
+                let snapshot = coord.store().load_snapshot().unwrap_or_default();
+                let splices_admitted = snapshot
+                    .accepted
+                    .iter()
+                    .filter(|accepted| matches!(accepted.payload(), Fact::SpliceAdmitted { .. }))
+                    .count();
+                let final_context = exit_tokens
+                    .first()
+                    .and_then(|tok| coord.contexts().get(*tok.data()))
+                    .map_or_default(|ctx| ctx.items().to_vec());
+
+                return Ok(SessionSummary {
+                    provider,
+                    ticks: tick,
+                    accepted_events: snapshot.accepted.len(),
+                    rejected_events: snapshot.rejected.len(),
+                    splices_admitted,
+                    final_context,
+                    scope_rollup: coord.view().scope_rollup(),
+                });
+            }
+            TickOutcome::Progressed(_) | TickOutcome::ReportRefused { .. } => {}
+            TickOutcome::Blocked { .. } | TickOutcome::Stuck(_) | TickOutcome::Idle => {
+                return Err(AppError::SessionHalted(outcome.kind()));
+            }
+        }
+    }
+
+    Err(AppError::TickBudgetExceeded { limit })
+}
+
+#[cfg(test)]
+mod tests {
+    use core::str::FromStr;
+    use std::collections::BTreeMap;
+
+    use serde_json::json;
+    use symbiote_adapter_cli::{CliProviderKind, CliWorkerPort, FakeProcessRunner, ProcessOutput};
+    use symbiote_adapter_llm::{FakeHttpTransport, OpenResponsesWorkerPort};
+    use symbiote_atlas::{PatternCatalog, PatternId, PatternVersion};
+    use symbiote_kernel::{JobId, KernelError, ROOT_SCOPE_ID, RevisionId};
+    use symbiote_runtime::{
+        DispatchedJob, RuntimeError, TickKind, WorkerError, WorkerPort, WorkerReport,
+    };
+    use symbiote_sim::SimError;
+
+    use super::{
+        AppError, PATTERN_FAN_OUT_IMPLEMENT, PATTERN_REMEDIATION, build_cli_provider_config,
+        build_starter_catalog, build_starter_workflow, execute_session_with_worker,
+        resolve_openresponses_config, starter_catalog_ids,
+    };
+    use crate::cli::{CliParseError, GoalText, MaxTicks, ProviderChoice, RunOptions};
+
+    fn sample_run_options(
+        provider: ProviderChoice,
+        model: Option<&str>,
+        base_url: Option<&str>,
+    ) -> Option<RunOptions> {
+        GoalText::from_str("deliver milestone").ok().map(|goal| RunOptions {
+            provider,
+            goal,
+            model: model.map(ToOwned::to_owned),
+            base_url: base_url.map(ToOwned::to_owned),
+            max_ticks: MaxTicks::const_new::<64>(),
+            json: false,
+        })
+    }
+
+    fn agy_receipt(payload: &serde_json::Value) -> String {
+        json!({
+            "status": "SUCCESS",
+            "conversation_id": "conv-app",
+            "structured_output": payload
+        })
+        .to_string()
+    }
+
+    fn codex_jsonl(payload: &serde_json::Value) -> String {
+        json!({
+            "type": "item.completed",
+            "item": {
+                "id": "m-1",
+                "type": "agent_message",
+                "text": payload.to_string()
+            }
+        })
+        .to_string()
+    }
+
+    fn openresponses_completed(payload: &serde_json::Value) -> String {
+        json!({
+            "id": "resp-app",
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "content": [{
+                    "type": "output_text",
+                    "text": payload.to_string()
+                }]
+            }]
+        })
+        .to_string()
+    }
+
+    mod app_error {
+        use super::*;
+
+        #[test]
+        fn displays_and_converts_all_variants() {
+            let variants = [
+                AppError::from(CliParseError::MissingSubcommand),
+                AppError::from(SimError::TickBudgetExceeded { limit: 4 }),
+                AppError::from(RuntimeError::Kernel(KernelError::SessionNotStarted)),
+                AppError::MissingConfig("OPENRESPONSES_MODEL"),
+                AppError::InvalidConfig {
+                    field: "base_url",
+                    detail: "unsupported scheme".to_owned(),
+                },
+                AppError::SessionHalted(TickKind::Idle),
+                AppError::TickBudgetExceeded { limit: 10 },
+            ];
+            for err in variants {
+                assert_ne!(err.to_string(), "");
+                let dyn_err: &dyn core::error::Error = &err;
+                assert_eq!(dyn_err.to_string(), err.to_string());
+            }
+        }
+    }
+
+    mod build_starter_workflow {
+        use super::*;
+
+        #[test]
+        fn creates_valid_two_transition_workflow() {
+            let wf = build_starter_workflow();
+            assert!(wf.is_some());
+            if let Some(net) = wf {
+                assert_eq!(net.net().transitions().len(), 2);
+                assert_eq!(net.net().places().len(), 3);
+            }
+        }
+    }
+
+    mod build_starter_catalog {
+        use super::*;
+
+        #[test]
+        fn registers_remediation_and_fan_out_implement_patterns() {
+            let catalog = build_starter_catalog();
+            let ids = starter_catalog_ids();
+            assert_eq!(ids.len(), 2);
+            assert_eq!(ids[0].as_str(), PATTERN_REMEDIATION);
+            assert_eq!(ids[1].as_str(), PATTERN_FAN_OUT_IMPLEMENT);
+            for id in &ids {
+                assert!(catalog.get(id, PatternVersion::const_new::<1>()).is_some());
+            }
+            if let Ok(remediation_id) = PatternId::try_new(PATTERN_REMEDIATION.to_owned()) {
+                assert!(catalog.get(&remediation_id, PatternVersion::const_new::<1>()).is_some());
+            }
+        }
+    }
+
+    mod build_cli_provider_config {
+        use super::*;
+
+        #[test]
+        fn builds_agy_and_codex_configs_with_optional_model() {
+            let agy = build_cli_provider_config(CliProviderKind::Agy, Some("gemini-3.1-pro"));
+            assert_eq!(agy.provider, CliProviderKind::Agy);
+            assert_eq!(agy.program, "agy");
+            assert_eq!(agy.model.as_deref(), Some("gemini-3.1-pro"));
+
+            let codex = build_cli_provider_config(CliProviderKind::Codex, None);
+            assert_eq!(codex.provider, CliProviderKind::Codex);
+            assert_eq!(codex.program, "codex");
+            assert_eq!(codex.model, None);
+        }
+    }
+
+    mod resolve_openresponses_config {
+        use super::*;
+
+        #[test]
+        fn resolves_flag_and_env_fallbacks_and_redacts_api_key() {
+            let env_map = BTreeMap::from([
+                ("OPENAI_BASE_URL".to_owned(), "https://openai.example.com/v1".to_owned()),
+                ("OPENRESPONSES_MODEL".to_owned(), "gpt-5.4".to_owned()),
+                ("OPENAI_API_KEY".to_owned(), "sk-env-secret".to_owned()),
+            ]);
+
+            let checked =
+                sample_run_options(ProviderChoice::OpenResponses, None, None).map(|opts| {
+                    let cfg = resolve_openresponses_config(&opts, |k| env_map.get(k).cloned());
+                    assert!(cfg.is_ok());
+                    if let Ok(resolved) = cfg {
+                        assert_eq!(resolved.base_url.as_str(), "https://openai.example.com/v1");
+                        assert_eq!(resolved.model.as_str(), "gpt-5.4");
+                        assert_eq!(resolved.bearer_token.as_deref(), Some("sk-env-secret"));
+                        assert!(!format!("{resolved:?}").contains("sk-env-secret"));
+                    }
+
+                    let mut preferred_env = env_map.clone();
+                    drop(preferred_env.insert(
+                        "OPENRESPONSES_BASE_URL".to_owned(),
+                        "https://preferred.example.com/v1".to_owned(),
+                    ));
+                    drop(
+                        preferred_env
+                            .insert("OPENRESPONSES_API_KEY".to_owned(), "sk-preferred".to_owned()),
+                    );
+                    let preferred =
+                        resolve_openresponses_config(&opts, |k| preferred_env.get(k).cloned());
+                    assert!(preferred.is_ok());
+                    if let Ok(resolved) = preferred {
+                        assert_eq!(resolved.base_url.as_str(), "https://preferred.example.com/v1");
+                        assert_eq!(resolved.bearer_token.as_deref(), Some("sk-preferred"));
+                    }
+                });
+            assert_eq!(checked, Some(()));
+
+            let no_key_checked = sample_run_options(
+                ProviderChoice::OpenResponses,
+                Some("local-model"),
+                Some("http://127.0.0.1:8080"),
+            )
+            .map(|opts| {
+                let resolved = resolve_openresponses_config(&opts, |_| None);
+                assert!(resolved.is_ok());
+                if let Ok(cfg) = resolved {
+                    assert_eq!(cfg.base_url.as_str(), "http://127.0.0.1:8080");
+                    assert_eq!(cfg.model.as_str(), "local-model");
+                    assert_eq!(cfg.bearer_token, None);
+                }
+            });
+            assert_eq!(no_key_checked, Some(()));
+        }
+
+        #[test]
+        fn rejects_missing_or_invalid_url_and_model() {
+            let checked =
+                sample_run_options(ProviderChoice::OpenResponses, None, None).map(|opts| {
+                    assert!(matches!(
+                        resolve_openresponses_config(&opts, |_| None),
+                        Err(AppError::MissingConfig(_))
+                    ));
+                    assert!(matches!(
+                        resolve_openresponses_config(&opts, |k| {
+                            (k == "OPENRESPONSES_BASE_URL")
+                                .then(|| "https://api.example.com/v1".to_owned())
+                        }),
+                        Err(AppError::MissingConfig(_))
+                    ));
+                });
+            assert_eq!(checked, Some(()));
+
+            let bad_url = sample_run_options(
+                ProviderChoice::OpenResponses,
+                Some("gpt-5.4"),
+                Some("ftp://invalid"),
+            )
+            .map(|opts| {
+                assert!(matches!(
+                    resolve_openresponses_config(&opts, |_| None),
+                    Err(AppError::InvalidConfig { field: "base_url", .. })
+                ));
+            });
+            assert_eq!(bad_url, Some(()));
+
+            let bad_model = sample_run_options(
+                ProviderChoice::OpenResponses,
+                Some("bad model!"),
+                Some("https://api.example.com/v1"),
+            )
+            .map(|opts| {
+                assert!(matches!(
+                    resolve_openresponses_config(&opts, |_| None),
+                    Err(AppError::InvalidConfig { field: "model", .. })
+                ));
+            });
+            assert_eq!(bad_model, Some(()));
+        }
+    }
+
+    mod execute_session_with_worker {
+        use super::*;
+
+        struct RejectingWorker;
+
+        impl WorkerPort<String> for RejectingWorker {
+            fn dispatch(&mut self, _job: DispatchedJob<String>) -> Result<(), WorkerError> {
+                Err(WorkerError::DispatchRejected("offline".to_owned()))
+            }
+
+            fn send_cancel(&mut self, _job: JobId) {}
+
+            fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+                None
+            }
+        }
+
+        #[test]
+        fn runs_agy_and_codex_workers_with_dynamic_splice() {
+            let goal = GoalText::from_str("ship verified app").ok();
+            let checked = goal.map(|g| {
+                let mut agy_runner = FakeProcessRunner::new();
+                agy_runner.push_stdout(agy_receipt(&json!({
+                    "outcome": 1,
+                    "context_delta": ["plan-ok"],
+                    "expansion": { "PatternRef": { "id": "remediation", "version": 1 } }
+                })));
+                agy_runner.push_stdout(agy_receipt(&json!({
+                    "outcome": 1,
+                    "context_delta": ["remediated"]
+                })));
+                agy_runner.push_stdout(agy_receipt(&json!({
+                    "outcome": 1,
+                    "context_delta": ["verified"]
+                })));
+                let agy_worker = CliWorkerPort::new(
+                    build_cli_provider_config(CliProviderKind::Agy, Some("gemini-3.1-pro")),
+                    agy_runner,
+                    starter_catalog_ids(),
+                );
+                let agy_summary = execute_session_with_worker(
+                    ProviderChoice::Agy,
+                    &g,
+                    MaxTicks::const_new::<64>(),
+                    agy_worker,
+                );
+                assert!(agy_summary.is_ok());
+                if let Ok(rep) = agy_summary {
+                    assert_eq!(rep.provider, ProviderChoice::Agy);
+                    assert_eq!(rep.splices_admitted, 1);
+                    assert_eq!(
+                        rep.final_context,
+                        vec!["ship verified app", "plan-ok", "remediated", "verified"]
+                    );
+                    assert_eq!(rep.scope_rollup.len(), 1);
+                    assert_eq!(rep.scope_rollup[0].scope_id, ROOT_SCOPE_ID);
+                    assert_eq!(rep.scope_rollup[0].revision, RevisionId::const_new::<2>());
+                    assert!(rep.scope_rollup[0].exited);
+                }
+
+                let mut codex_runner = FakeProcessRunner::new();
+                codex_runner.push_stdout(codex_jsonl(&json!({
+                    "outcome": 1,
+                    "context_delta": ["codex-plan"]
+                })));
+                codex_runner.push_stdout(codex_jsonl(&json!({
+                    "outcome": 1,
+                    "context_delta": ["codex-verify"]
+                })));
+                let codex_worker = CliWorkerPort::new(
+                    build_cli_provider_config(CliProviderKind::Codex, Some("gpt-5.4")),
+                    codex_runner,
+                    starter_catalog_ids(),
+                );
+                let codex_summary = execute_session_with_worker(
+                    ProviderChoice::Codex,
+                    &g,
+                    MaxTicks::const_new::<64>(),
+                    codex_worker,
+                );
+                assert!(codex_summary.is_ok());
+                if let Ok(rep) = codex_summary {
+                    assert_eq!(rep.provider, ProviderChoice::Codex);
+                    assert_eq!(rep.splices_admitted, 0);
+                    assert_eq!(
+                        rep.final_context,
+                        vec!["ship verified app", "codex-plan", "codex-verify"]
+                    );
+                }
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn runs_openresponses_worker_over_fake_http_transport() {
+            let goal = GoalText::from_str("ship verified app").ok();
+            let opts = sample_run_options(
+                ProviderChoice::OpenResponses,
+                Some("gpt-5.4"),
+                Some("https://api.example.com/v1"),
+            );
+            let checked = goal.zip(opts).map(|(g, o)| {
+                let mut transport = FakeHttpTransport::new();
+                transport.push_json_ok(openresponses_completed(&json!({
+                    "outcome": 1,
+                    "context_delta": ["llm-plan"]
+                })));
+                transport.push_json_ok(openresponses_completed(&json!({
+                    "outcome": 1,
+                    "context_delta": ["llm-verify"]
+                })));
+                if let Ok(cfg) = resolve_openresponses_config(&o, |_| None) {
+                    let llm_worker =
+                        OpenResponsesWorkerPort::new(cfg, transport, starter_catalog_ids());
+                    let llm_summary = execute_session_with_worker(
+                        ProviderChoice::OpenResponses,
+                        &g,
+                        MaxTicks::const_new::<64>(),
+                        llm_worker,
+                    );
+                    assert!(llm_summary.is_ok());
+                    if let Ok(rep) = llm_summary {
+                        assert_eq!(rep.provider, ProviderChoice::OpenResponses);
+                        assert_eq!(
+                            rep.final_context,
+                            vec!["ship verified app", "llm-plan", "llm-verify"]
+                        );
+                    }
+                }
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn reports_tick_budget_exceeded_and_halted_sessions() {
+            let goal = GoalText::from_str("check failure modes").ok();
+            let checked = goal.map(|g| {
+                // Budget of 2 ticks cannot complete a 2-step workflow.
+                let mut fast_runner = FakeProcessRunner::new();
+                fast_runner.push_stdout(agy_receipt(&json!({
+                    "outcome": 1,
+                    "context_delta": ["plan"]
+                })));
+                let worker_budget = CliWorkerPort::new(
+                    build_cli_provider_config(CliProviderKind::Agy, None),
+                    fast_runner,
+                    starter_catalog_ids(),
+                );
+                assert_eq!(
+                    execute_session_with_worker(
+                        ProviderChoice::Agy,
+                        &g,
+                        MaxTicks::const_new::<2>(),
+                        worker_budget,
+                    ),
+                    Err(AppError::TickBudgetExceeded { limit: 2 })
+                );
+
+                // Non-zero exit fails the Plan job so Session halts in Idle.
+                let mut failing_runner = FakeProcessRunner::new();
+                failing_runner.push_output(ProcessOutput {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: "provider failed".to_owned(),
+                });
+                let worker_fail = CliWorkerPort::new(
+                    build_cli_provider_config(CliProviderKind::Agy, None),
+                    failing_runner,
+                    starter_catalog_ids(),
+                );
+                assert_eq!(
+                    execute_session_with_worker(
+                        ProviderChoice::Agy,
+                        &g,
+                        MaxTicks::const_new::<32>(),
+                        worker_fail,
+                    ),
+                    Err(AppError::SessionHalted(TickKind::Idle))
+                );
+
+                // Worker dispatch rejection surfaces as AppError::Runtime(RuntimeError::Worker(_)).
+                assert_eq!(
+                    execute_session_with_worker(
+                        ProviderChoice::Agy,
+                        &g,
+                        MaxTicks::const_new::<32>(),
+                        RejectingWorker,
+                    ),
+                    Err(AppError::Runtime(RuntimeError::Worker(WorkerError::DispatchRejected(
+                        "offline".to_owned()
+                    ))))
+                );
+            });
+            assert_eq!(checked, Some(()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use core::str::FromStr;
+
+    use proptest::prelude::*;
+    use serde_json::json;
+    use symbiote_adapter_cli::{CliProviderKind, CliWorkerPort, FakeProcessRunner};
+
+    use super::{
+        build_cli_provider_config, execute_session_with_worker, resolve_openresponses_config,
+        starter_catalog_ids,
+    };
+    use crate::cli::{GoalText, MaxTicks, ProviderChoice, RunOptions};
+
+    mod resolve_openresponses_config {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn prefers_explicit_flags_over_environment_and_redacts_secret_tokens(
+                host in "[a-z0-9]{1,12}",
+                model in "[a-zA-Z0-9._-]{1,24}",
+                secret in "sk-[a-zA-Z0-9]{8,20}",
+            ) {
+                let flag_url = format!("https://{host}.example.com/v1");
+                if let Ok(goal) = GoalText::from_str("goal") {
+                    let opts = RunOptions {
+                        provider: ProviderChoice::OpenResponses,
+                        goal,
+                        model: Some(model.clone()),
+                        base_url: Some(flag_url.clone()),
+                        max_ticks: MaxTicks::const_new::<32>(),
+                        json: false,
+                    };
+                    let resolved = resolve_openresponses_config(&opts, |key| match key {
+                        "OPENRESPONSES_BASE_URL" => Some("https://fallback.example.com/v1".to_owned()),
+                        "OPENRESPONSES_MODEL" => Some("fallback-model".to_owned()),
+                        "OPENRESPONSES_API_KEY" => Some(secret.clone()),
+                        _ => None,
+                    });
+                    prop_assert!(resolved.is_ok());
+                    if let Ok(cfg) = resolved {
+                        prop_assert_eq!(cfg.base_url.as_str(), flag_url.as_str());
+                        prop_assert_eq!(cfg.model.as_str(), model.as_str());
+                        prop_assert_eq!(cfg.bearer_token.as_deref(), Some(secret.as_str()));
+                        let rendered = format!("{cfg:?}");
+                        prop_assert!(!rendered.contains(&secret));
+                    }
+                }
+            }
+        }
+    }
+
+    mod execute_session_with_worker {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn accumulates_goal_and_provider_deltas_in_order(
+                goal_raw in "[a-zA-Z0-9_-]{1,24}",
+                plan_note in "[a-zA-Z0-9_-]{1,16}",
+                verify_note in "[a-zA-Z0-9_-]{1,16}",
+            ) {
+                if let Ok(goal) = GoalText::try_new(goal_raw.clone()) {
+                    let mut runner = FakeProcessRunner::new();
+                    runner.push_stdout(
+                        json!({
+                            "status": "SUCCESS",
+                            "structured_output": {
+                                "outcome": 1,
+                                "context_delta": [plan_note.clone()]
+                            }
+                        })
+                        .to_string(),
+                    );
+                    runner.push_stdout(
+                        json!({
+                            "status": "SUCCESS",
+                            "structured_output": {
+                                "outcome": 1,
+                                "context_delta": [verify_note.clone()]
+                            }
+                        })
+                        .to_string(),
+                    );
+                    let worker = CliWorkerPort::new(
+                        build_cli_provider_config(CliProviderKind::Agy, None),
+                        runner,
+                        starter_catalog_ids(),
+                    );
+                    let res = execute_session_with_worker(
+                        ProviderChoice::Agy,
+                        &goal,
+                        MaxTicks::const_new::<64>(),
+                        worker,
+                    );
+                    prop_assert!(res.is_ok());
+                    if let Ok(summary) = res {
+                        prop_assert_eq!(
+                            summary.final_context,
+                            vec![goal_raw, plan_note, verify_note]
+                        );
+                        prop_assert_eq!(summary.splices_admitted, 0);
+                    }
+                }
+            }
+        }
+    }
+}

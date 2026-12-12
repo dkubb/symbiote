@@ -1,0 +1,1754 @@
+//! Behavioral integration tests bound 1:1 to `spec/features/kernel.feature`.
+
+#![forbid(unsafe_code)]
+
+use std::error::Error;
+
+use symbiote_context::{Context, ContextError, ContextId, ContextStore, MAX_CONTEXT_ITEMS};
+use symbiote_event_log::{
+    Accepted, CausalDepth, CausalRecord, DiagnosticTimestamp, EventId, EventLog, Proposal, Refusal,
+};
+use symbiote_kernel::{
+    CapabilityId, Command, ExecutionState, Fact, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase,
+    KernelError, KernelToken, ROOT_SCOPE_ID, RetrySafetyEvidence, RevisionId, ScopeInstanceId,
+    SessionId,
+};
+use symbiote_petri::{
+    FireError, GuardTag, InputPort, PetriNet, PlaceId, PortKind, SpliceError, Transition,
+    TransitionId, WorkflowNet,
+};
+
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+struct Driver {
+    state: ExecutionState,
+    next_seq: u64,
+}
+
+impl Driver {
+    fn new() -> Self {
+        Self { state: ExecutionState::new(), next_seq: 1 }
+    }
+
+    fn next_id(&mut self) -> TestResult<EventId> {
+        let id = EventId::try_new(1, self.next_seq)?;
+        self.next_seq += 1;
+        Ok(id)
+    }
+
+    fn ok(&mut self, command: Command) -> TestResult<Accepted<Fact>> {
+        let id = self.next_id()?;
+        Ok(self.state.apply(Proposal::new(id, command))?)
+    }
+
+    fn reject(&mut self, command: Command) -> TestResult<Refusal<KernelError>> {
+        let id = self.next_id()?;
+        match self.state.apply(Proposal::new(id, command)) {
+            Ok(_) => Err("expected refusal".into()),
+            Err(refusal) => Ok(refusal),
+        }
+    }
+
+    fn start(
+        &mut self,
+        session: u64,
+        workflow: WorkflowNet<CapabilityId, GuardTag>,
+        ctx: ContextId,
+        outcome: GuardTag,
+    ) -> TestResult<Accepted<Fact>> {
+        self.ok(Command::StartSession {
+            session: SessionId::try_new(session)?,
+            workflow,
+            initial_context_id: ctx,
+            entry_outcome: outcome,
+        })
+    }
+
+    fn run_atomic(
+        &mut self,
+        scope: ScopeInstanceId,
+        job: JobId,
+        transition: TransitionId,
+        selected_indices: Vec<usize>,
+        outcome: GuardTag,
+        output_context_id: ContextId,
+    ) -> TestResult<Accepted<Fact>> {
+        self.ok(Command::CreateJob { scope, job, transition, selected_indices })?;
+        self.ok(Command::SubmitJob { job })?;
+        self.ok(Command::MarkRunning { job })?;
+        self.ok(Command::ReportSuccess {
+            job,
+            outcome,
+            output_context_id,
+            proposed_expansion: None,
+        })
+    }
+}
+
+fn ev(producer: u16, seq: u64) -> TestResult<EventId> {
+    Ok(EventId::try_new(producer, seq)?)
+}
+
+fn single_atomic_workflow(
+    cap: CapabilityId,
+    guard: Option<GuardTag>,
+) -> TestResult<WorkflowNet<CapabilityId, GuardTag>> {
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let t1 = TransitionId::const_new::<1>();
+    let tr = Transition::try_atomic(t1, vec![InputPort::dependency(p1, guard)], vec![p2], cap)?;
+    let net = PetriNet::try_new(vec![p1, p2], vec![tr])?;
+    Ok(WorkflowNet::try_new(net, p1, p2, Vec::new())?)
+}
+
+fn parallel_two_branch_workflow() -> TestResult<WorkflowNet<CapabilityId, GuardTag>> {
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let p3 = PlaceId::const_new::<3>();
+    let p4 = PlaceId::const_new::<4>();
+    let p5 = PlaceId::const_new::<5>();
+    let p6 = PlaceId::const_new::<6>();
+    let tr0 = Transition::try_atomic(
+        TransitionId::const_new::<1>(),
+        vec![InputPort::dependency(p1, None)],
+        vec![p2, p3],
+        CapabilityId::const_new::<1>(),
+    )?;
+    let tr1 = Transition::try_atomic(
+        TransitionId::const_new::<2>(),
+        vec![InputPort::dependency(p2, None)],
+        vec![p4],
+        CapabilityId::const_new::<2>(),
+    )?;
+    let tr2 = Transition::try_atomic(
+        TransitionId::const_new::<3>(),
+        vec![InputPort::dependency(p3, None)],
+        vec![p5],
+        CapabilityId::const_new::<3>(),
+    )?;
+    let tr3 = Transition::try_atomic(
+        TransitionId::const_new::<4>(),
+        vec![InputPort::dependency(p4, None), InputPort::dependency(p5, None)],
+        vec![p6],
+        CapabilityId::const_new::<4>(),
+    )?;
+    let net = PetriNet::try_new(vec![p1, p2, p3, p4, p5, p6], vec![tr0, tr1, tr2, tr3])?;
+    Ok(WorkflowNet::try_new(net, p1, p6, Vec::new())?)
+}
+
+fn three_branch_join_workflow() -> TestResult<WorkflowNet<CapabilityId, GuardTag>> {
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let p3 = PlaceId::const_new::<3>();
+    let p4 = PlaceId::const_new::<4>();
+    let p5 = PlaceId::const_new::<5>();
+    let p6 = PlaceId::const_new::<6>();
+    let p7 = PlaceId::const_new::<7>();
+    let p8 = PlaceId::const_new::<8>();
+    let cap_a = CapabilityId::const_new::<1>();
+    let cap_b = CapabilityId::const_new::<2>();
+    let tr_fan = Transition::try_atomic(
+        TransitionId::const_new::<1>(),
+        vec![InputPort::dependency(p1, None)],
+        vec![p2, p3, p4],
+        cap_a,
+    )?;
+    let tr_l = Transition::try_atomic(
+        TransitionId::const_new::<2>(),
+        vec![InputPort::dependency(p2, None)],
+        vec![p5],
+        cap_a,
+    )?;
+    let tr_r = Transition::try_atomic(
+        TransitionId::const_new::<3>(),
+        vec![InputPort::dependency(p3, None)],
+        vec![p6],
+        cap_a,
+    )?;
+    let tr_c = Transition::try_atomic(
+        TransitionId::const_new::<4>(),
+        vec![InputPort::dependency(p4, None)],
+        vec![p7],
+        cap_a,
+    )?;
+    let tr_join = Transition::try_atomic(
+        TransitionId::const_new::<5>(),
+        vec![
+            InputPort::dependency(p5, None),
+            InputPort::dependency(p6, None),
+            InputPort::control(p7, None),
+        ],
+        vec![p8],
+        cap_b,
+    )?;
+    let net = PetriNet::try_new(
+        vec![p1, p2, p3, p4, p5, p6, p7, p8],
+        vec![tr_fan, tr_l, tr_r, tr_c, tr_join],
+    )?;
+    Ok(WorkflowNet::try_new(net, p1, p8, Vec::new())?)
+}
+
+fn composite_parent_workflow() -> TestResult<WorkflowNet<CapabilityId, GuardTag>> {
+    let child_wf = single_atomic_workflow(CapabilityId::const_new::<50>(), None)?;
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let p3 = PlaceId::const_new::<3>();
+    let p4 = PlaceId::const_new::<4>();
+    let dup = Transition::try_atomic(
+        TransitionId::const_new::<1>(),
+        vec![InputPort::dependency(p1, None)],
+        vec![p2, p2],
+        CapabilityId::const_new::<1>(),
+    )?;
+    let comp = Transition::try_composite(
+        TransitionId::const_new::<2>(),
+        vec![InputPort::dependency(p2, None)],
+        vec![p3],
+        child_wf,
+    )?;
+    let join = Transition::try_atomic(
+        TransitionId::const_new::<3>(),
+        vec![InputPort::dependency(p3, None), InputPort::dependency(p3, None)],
+        vec![p4],
+        CapabilityId::const_new::<2>(),
+    )?;
+    let net = PetriNet::try_new(vec![p1, p2, p3, p4], vec![dup, comp, join])?;
+    Ok(WorkflowNet::try_new(net, p1, p4, Vec::new())?)
+}
+
+fn full_scenario_workflow() -> TestResult<WorkflowNet<CapabilityId, GuardTag>> {
+    let child_wf = single_atomic_workflow(CapabilityId::const_new::<20>(), None)?;
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let p3 = PlaceId::const_new::<3>();
+    let p4 = PlaceId::const_new::<4>();
+    let p5 = PlaceId::const_new::<5>();
+    let p6 = PlaceId::const_new::<6>();
+    let p7 = PlaceId::const_new::<7>();
+    let p8 = PlaceId::const_new::<8>();
+    let tr1 = Transition::try_atomic(
+        TransitionId::const_new::<1>(),
+        vec![InputPort::dependency(p1, None)],
+        vec![p2, p3, p4],
+        CapabilityId::const_new::<1>(),
+    )?;
+    let tr2 = Transition::try_composite(
+        TransitionId::const_new::<2>(),
+        vec![InputPort::dependency(p2, None)],
+        vec![p5],
+        child_wf,
+    )?;
+    let tr3 = Transition::try_atomic(
+        TransitionId::const_new::<3>(),
+        vec![InputPort::dependency(p3, None)],
+        vec![p6],
+        CapabilityId::const_new::<3>(),
+    )?;
+    let tr4 = Transition::try_atomic(
+        TransitionId::const_new::<4>(),
+        vec![InputPort::dependency(p4, None)],
+        vec![p7],
+        CapabilityId::const_new::<4>(),
+    )?;
+    let tr5 = Transition::try_atomic(
+        TransitionId::const_new::<5>(),
+        vec![InputPort::dependency(p5, None), InputPort::dependency(p6, None)],
+        vec![p8],
+        CapabilityId::const_new::<5>(),
+    )?;
+    let net =
+        PetriNet::try_new(vec![p1, p2, p3, p4, p5, p6, p7, p8], vec![tr1, tr2, tr3, tr4, tr5])?;
+    Ok(WorkflowNet::try_new(net, p1, p8, vec![p7])?)
+}
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-01`).
+#[test]
+fn kernel_01_start_session_and_lowered_atomic_lifecycle() -> TestResult {
+    let wf = single_atomic_workflow(CapabilityId::const_new::<10>(), None)?;
+    let mut state = ExecutionState::new();
+    let ctx1 = ContextId::const_new::<1>();
+    let ctx2 = ContextId::const_new::<2>();
+    let ok_tag = GuardTag::const_new::<1>();
+    let job1 = JobId::const_new::<1>();
+    let t1 = TransitionId::const_new::<1>();
+
+    state.apply(Proposal::with_diagnostic(
+        ev(1, 1)?,
+        Command::StartSession {
+            session: SessionId::const_new::<7>(),
+            workflow: wf,
+            initial_context_id: ctx1,
+            entry_outcome: ok_tag,
+        },
+        DiagnosticTimestamp::new(12_345),
+    ))?;
+    assert_eq!(state.view().session_id(), Some(SessionId::const_new::<7>()));
+    assert_eq!(state.view().admission_count(), 0);
+    assert!(!state.view().is_root_exited());
+    assert_eq!(state.view().ready_atomic_transitions().len(), 1);
+    assert_eq!(state.view().ready_atomic_transitions()[0].selected_indices, vec![0]);
+
+    let created = state.apply(Proposal::new(
+        ev(1, 2)?,
+        Command::CreateJob {
+            scope: ROOT_SCOPE_ID,
+            job: job1,
+            transition: t1,
+            selected_indices: vec![0],
+        },
+    ))?;
+    assert_eq!(created.depth(), CausalDepth::const_new::<1>());
+    assert!(matches!(
+        created.payload(),
+        Fact::JobCreated {
+            scope,
+            revision,
+            job,
+            transition,
+            input_tokens,
+            ..
+        } if *scope == ROOT_SCOPE_ID
+            && *revision == INITIAL_REVISION_ID
+            && *job == job1
+            && *transition == t1
+            && input_tokens.len() == 1
+            && input_tokens[0].0 == PortKind::Dependency
+    ));
+    assert_eq!(state.view().created_jobs().len(), 1);
+
+    state.apply(Proposal::new(ev(1, 3)?, Command::SubmitJob { job: job1 }))?;
+    assert_eq!(state.view().admission_count(), 1);
+    assert_eq!(state.view().created_jobs().len(), 0);
+
+    state.apply(Proposal::new(ev(1, 4)?, Command::MarkRunning { job: job1 }))?;
+    assert_eq!(state.view().admission_count(), 1);
+
+    state.apply(Proposal::new(
+        ev(1, 5)?,
+        Command::ReportSuccess {
+            job: job1,
+            outcome: ok_tag,
+            output_context_id: ctx2,
+            proposed_expansion: None,
+        },
+    ))?;
+    assert_eq!(state.view().admission_count(), 0);
+    assert!(state.view().is_root_exited());
+    assert_eq!(state.view().root_exit_tokens().len(), 1);
+    assert_eq!(*state.view().root_exit_tokens()[0].data(), ctx2);
+    Ok(())
+}
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-02`).
+#[test]
+fn kernel_02_refusals_leave_state_unchanged_and_consume_event_ids() -> TestResult {
+    let wf =
+        single_atomic_workflow(CapabilityId::const_new::<1>(), Some(GuardTag::const_new::<1>()))?;
+    let mut state = ExecutionState::new();
+    let t1 = TransitionId::const_new::<1>();
+    let job1 = JobId::const_new::<1>();
+
+    assert_eq!(
+        state.apply(Proposal::new(
+            ev(1, 1)?,
+            Command::CreateJob {
+                scope: ROOT_SCOPE_ID,
+                job: job1,
+                transition: t1,
+                selected_indices: vec![0],
+            },
+        )),
+        Err(Refusal::DomainRejected(KernelError::SessionNotStarted))
+    );
+    assert!(state.event_log().contains_rejected(ev(1, 1)?));
+    assert_eq!(
+        state.apply(Proposal::new(
+            ev(1, 1)?,
+            Command::StartSession {
+                session: SessionId::const_new::<1>(),
+                workflow: wf.clone(),
+                initial_context_id: ContextId::const_new::<1>(),
+                entry_outcome: GuardTag::const_new::<1>(),
+            },
+        )),
+        Err(Refusal::RepeatedRejectedId(ev(1, 1)?))
+    );
+
+    state.apply(Proposal::new(
+        ev(1, 2)?,
+        Command::StartSession {
+            session: SessionId::const_new::<1>(),
+            workflow: wf.clone(),
+            initial_context_id: ContextId::const_new::<1>(),
+            entry_outcome: GuardTag::const_new::<2>(),
+        },
+    ))?;
+    assert_eq!(
+        state.apply(Proposal::new(ev(1, 2)?, Command::SubmitJob { job: job1 })),
+        Err(Refusal::RepeatedAcceptedId(ev(1, 2)?))
+    );
+    assert!(!state.event_log().contains_rejected(ev(1, 2)?));
+    assert_eq!(
+        state.apply(Proposal::new(
+            ev(1, 3)?,
+            Command::StartSession {
+                session: SessionId::const_new::<2>(),
+                workflow: wf.clone(),
+                initial_context_id: ContextId::const_new::<1>(),
+                entry_outcome: GuardTag::const_new::<1>(),
+            },
+        )),
+        Err(Refusal::DomainRejected(KernelError::SessionAlreadyStarted))
+    );
+
+    let mut bounded = ExecutionState::with_max_events(1);
+    bounded.apply(Proposal::new(
+        ev(1, 1)?,
+        Command::StartSession {
+            session: SessionId::const_new::<1>(),
+            workflow: wf,
+            initial_context_id: ContextId::const_new::<1>(),
+            entry_outcome: GuardTag::const_new::<1>(),
+        },
+    ))?;
+    assert_eq!(
+        bounded.apply(Proposal::new(
+            ev(1, 2)?,
+            Command::CreateJob {
+                scope: ROOT_SCOPE_ID,
+                job: job1,
+                transition: t1,
+                selected_indices: vec![0],
+            },
+        )),
+        Err(Refusal::CapacityExceeded)
+    );
+    Ok(())
+}
+
+#[test]
+fn kernel_02_petri_and_scope_boundary_rejections() -> TestResult {
+    let wf =
+        single_atomic_workflow(CapabilityId::const_new::<1>(), Some(GuardTag::const_new::<1>()))?;
+    let mut d = Driver::new();
+    let t1 = TransitionId::const_new::<1>();
+    let job1 = JobId::const_new::<1>();
+    d.start(1, wf, ContextId::const_new::<1>(), GuardTag::const_new::<2>())?;
+
+    assert_eq!(
+        d.reject(Command::CreateJob {
+            scope: ScopeInstanceId::const_new::<99>(),
+            job: job1,
+            transition: t1,
+            selected_indices: vec![0],
+        })?,
+        Refusal::DomainRejected(KernelError::UnknownScope(ScopeInstanceId::const_new::<99>()))
+    );
+    assert_eq!(
+        d.reject(Command::CreateJob {
+            scope: ROOT_SCOPE_ID,
+            job: job1,
+            transition: TransitionId::const_new::<9>(),
+            selected_indices: vec![0],
+        })?,
+        Refusal::DomainRejected(KernelError::Petri(FireError::UnknownTransition(
+            TransitionId::const_new::<9>()
+        )))
+    );
+    assert_eq!(
+        d.reject(Command::CreateJob {
+            scope: ROOT_SCOPE_ID,
+            job: job1,
+            transition: t1,
+            selected_indices: vec![],
+        })?,
+        Refusal::DomainRejected(KernelError::Petri(FireError::InputArityMismatch {
+            expected: 1,
+            actual: 0,
+        }))
+    );
+    assert_eq!(
+        d.reject(Command::CreateJob {
+            scope: ROOT_SCOPE_ID,
+            job: job1,
+            transition: t1,
+            selected_indices: vec![5],
+        })?,
+        Refusal::DomainRejected(KernelError::Petri(FireError::TokenIndexOutOfBounds {
+            place: PlaceId::const_new::<1>(),
+            index: 5,
+            available: 1,
+        }))
+    );
+    assert_eq!(
+        d.reject(Command::CreateJob {
+            scope: ROOT_SCOPE_ID,
+            job: job1,
+            transition: t1,
+            selected_indices: vec![0],
+        })?,
+        Refusal::DomainRejected(KernelError::Petri(FireError::GuardMismatch {
+            place: PlaceId::const_new::<1>(),
+            port_index: 0,
+        }))
+    );
+    assert_eq!(
+        d.reject(Command::ExitComposite { child_scope: ROOT_SCOPE_ID, exit_token_index: 0 })?,
+        Refusal::DomainRejected(KernelError::CannotExitRootScope)
+    );
+    Ok(())
+}
+
+fn build_join_state(
+    wf: &WorkflowNet<CapabilityId, GuardTag>,
+    ctx_shared: ContextId,
+    ctx_left: ContextId,
+    ctx_right: ContextId,
+    ctrl_ctx: ContextId,
+    join_job_id: JobId,
+) -> TestResult<ExecutionState> {
+    let g1 = GuardTag::const_new::<1>();
+    let mut d = Driver::new();
+    d.start(1, wf.clone(), ctx_shared, g1)?;
+    for (tr_id, jid, out_ctx) in [
+        (TransitionId::const_new::<1>(), JobId::const_new::<1>(), ctx_shared),
+        (TransitionId::const_new::<2>(), JobId::const_new::<2>(), ctx_left),
+        (TransitionId::const_new::<3>(), JobId::const_new::<3>(), ctx_right),
+        (TransitionId::const_new::<4>(), JobId::const_new::<4>(), ctrl_ctx),
+    ] {
+        d.run_atomic(ROOT_SCOPE_ID, jid, tr_id, vec![0], g1, out_ctx)?;
+    }
+    d.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: join_job_id,
+        transition: TransitionId::const_new::<5>(),
+        selected_indices: vec![0, 0, 0],
+    })?;
+    Ok(d.state)
+}
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-03`).
+#[test]
+fn kernel_03_effective_input_joins_dependency_ports_only() -> TestResult {
+    let join_wf = three_branch_join_workflow()?;
+    let mut store: ContextStore<u64> = ContextStore::new();
+    let ctx_shared = store.intern(Context::try_new(vec![10, 20])?)?;
+    let ctx_left = store.intern(Context::try_new(vec![10, 20, 31])?)?;
+    let ctx_right = store.intern(Context::try_new(vec![10, 20, 42])?)?;
+    let ctx_ctrl_a = store.intern(Context::try_new(vec![999])?)?;
+    let ctx_ctrl_b = store.intern(Context::try_new(vec![888, 777])?)?;
+
+    let s1 = build_join_state(
+        &join_wf,
+        ctx_shared,
+        ctx_left,
+        ctx_right,
+        ctx_ctrl_a,
+        JobId::const_new::<100>(),
+    )?;
+    let s2 = build_join_state(
+        &join_wf,
+        ctx_shared,
+        ctx_left,
+        ctx_right,
+        ctx_ctrl_b,
+        JobId::const_new::<200>(),
+    )?;
+
+    let eff1 = s1.derive_effective_input(JobId::const_new::<100>(), &store)?;
+    let eff2 = s2.derive_effective_input(JobId::const_new::<200>(), &store)?;
+    assert_eq!(eff1, eff2);
+    assert_eq!(*eff1.capability(), CapabilityId::const_new::<2>());
+    assert_eq!(eff1.context().items(), &[10, 20, 31, 42]);
+
+    assert_eq!(
+        s1.derive_effective_input(JobId::const_new::<999>(), &store),
+        Err(KernelError::UnknownJob(JobId::const_new::<999>()))
+    );
+
+    let empty_store: ContextStore<u64> = ContextStore::new();
+    assert_eq!(
+        s1.derive_effective_input(JobId::const_new::<100>(), &empty_store),
+        Err(KernelError::MissingContext(ctx_left))
+    );
+
+    let mut big_store: ContextStore<u64> = ContextStore::new();
+    let big_a = big_store.intern(Context::try_new(vec![1u64; MAX_CONTEXT_ITEMS])?)?;
+    let big_b = big_store.intern(Context::try_new(vec![2u64; 10])?)?;
+    let big_state =
+        build_join_state(&join_wf, big_a, big_a, big_b, big_a, JobId::const_new::<5>())?;
+    assert_eq!(
+        big_state.derive_effective_input(JobId::const_new::<5>(), &big_store),
+        Err(KernelError::Context(ContextError::LimitExceeded))
+    );
+    Ok(())
+}
+
+#[test]
+fn kernel_03_control_only_effective_input_and_duplicate_token_rejection() -> TestResult {
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let g1 = GuardTag::const_new::<1>();
+    let g2 = GuardTag::const_new::<2>();
+    let tr_ctrl = Transition::try_atomic(
+        TransitionId::const_new::<1>(),
+        vec![InputPort::control(p1, Some(g1))],
+        vec![p2],
+        CapabilityId::const_new::<3>(),
+    )?;
+    let tr_dup = Transition::try_atomic(
+        TransitionId::const_new::<2>(),
+        vec![InputPort::dependency(p1, Some(g2)), InputPort::dependency(p1, Some(g2))],
+        vec![p2],
+        CapabilityId::const_new::<4>(),
+    )?;
+    let wf = WorkflowNet::try_new(
+        PetriNet::try_new(vec![p1, p2], vec![tr_ctrl, tr_dup])?,
+        p1,
+        p2,
+        Vec::new(),
+    )?;
+
+    let store: ContextStore<u64> = ContextStore::new();
+    let mut ctrl = Driver::new();
+    ctrl.start(1, wf.clone(), ContextId::const_new::<1>(), g1)?;
+    ctrl.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: JobId::const_new::<1>(),
+        transition: TransitionId::const_new::<1>(),
+        selected_indices: vec![0],
+    })?;
+    assert!(
+        ctrl.state.derive_effective_input(JobId::const_new::<1>(), &store)?.context().is_empty()
+    );
+
+    let mut dup = Driver::new();
+    dup.start(1, wf, ContextId::const_new::<1>(), g2)?;
+    assert_eq!(
+        dup.reject(Command::CreateJob {
+            scope: ROOT_SCOPE_ID,
+            job: JobId::const_new::<1>(),
+            transition: TransitionId::const_new::<2>(),
+            selected_indices: vec![0, 0],
+        })?,
+        Refusal::DomainRejected(KernelError::Petri(FireError::DuplicateTokenSelection {
+            place: p1,
+            index: 0,
+        }))
+    );
+    Ok(())
+}
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-04`).
+#[test]
+fn kernel_04_composite_enter_exit_and_concurrent_scope_isolation() -> TestResult {
+    let mut d = Driver::new();
+    let tag = GuardTag::const_new::<1>();
+    let ctx1 = ContextId::const_new::<1>();
+    let ctx2 = ContextId::const_new::<2>();
+    let ctx3 = ContextId::const_new::<3>();
+    let scope2 = ScopeInstanceId::const_new::<2>();
+    let scope3 = ScopeInstanceId::const_new::<3>();
+    let t1 = TransitionId::const_new::<1>();
+    let t2 = TransitionId::const_new::<2>();
+    let t3 = TransitionId::const_new::<3>();
+
+    d.start(1, composite_parent_workflow()?, ctx1, tag)?;
+    d.run_atomic(ROOT_SCOPE_ID, JobId::const_new::<1>(), t1, vec![0], tag, ctx1)?;
+    assert_eq!(d.state.view().ready_composite_entries().len(), 1);
+
+    d.ok(Command::EnterComposite {
+        parent_scope: ROOT_SCOPE_ID,
+        child_scope: scope2,
+        transition: t2,
+        selected_indices: vec![0],
+        entry_context_id: ctx2,
+        entry_outcome: tag,
+    })?;
+    d.ok(Command::EnterComposite {
+        parent_scope: ROOT_SCOPE_ID,
+        child_scope: scope3,
+        transition: t2,
+        selected_indices: vec![0],
+        entry_context_id: ctx3,
+        entry_outcome: tag,
+    })?;
+
+    d.run_atomic(scope2, JobId::const_new::<2>(), t1, vec![0], tag, ctx2)?;
+    d.run_atomic(scope3, JobId::const_new::<3>(), t1, vec![0], tag, ctx3)?;
+    assert_eq!(d.state.view().ready_composite_exits(), vec![(scope2, 0), (scope3, 0)]);
+
+    d.ok(Command::ExitComposite { child_scope: scope2, exit_token_index: 0 })?;
+    d.ok(Command::ExitComposite { child_scope: scope3, exit_token_index: 0 })?;
+
+    let rollup = d.state.view().scope_rollup();
+    assert_eq!(rollup.len(), 3);
+    assert!(!rollup[0].exited);
+    assert!(rollup[1].exited);
+    assert!(rollup[2].exited);
+    // Exited child scopes are skipped by ready_atomic_transitions, ready_composite_exits, and unmatched_guarded_tokens.
+    assert_eq!(d.state.view().ready_atomic_transitions().len(), 1);
+    assert_eq!(d.state.view().ready_composite_exits(), Vec::new());
+
+    d.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: JobId::const_new::<4>(),
+        transition: t3,
+        selected_indices: vec![0, 1],
+    })?;
+    assert_eq!(d.state.view().scope_rollup()[0].open_jobs, 1);
+    d.ok(Command::SubmitJob { job: JobId::const_new::<4>() })?;
+    d.ok(Command::MarkRunning { job: JobId::const_new::<4>() })?;
+    d.ok(Command::ReportSuccess {
+        job: JobId::const_new::<4>(),
+        outcome: tag,
+        output_context_id: ctx3,
+        proposed_expansion: None,
+    })?;
+    assert!(d.state.view().is_root_exited());
+    assert!(d.state.view().scope_rollup()[0].exited);
+    Ok(())
+}
+
+#[test]
+fn kernel_04_composite_enter_rejections() -> TestResult {
+    let mut d = Driver::new();
+    let tag = GuardTag::const_new::<1>();
+    let ctx1 = ContextId::const_new::<1>();
+    let scope2 = ScopeInstanceId::const_new::<2>();
+    let t1 = TransitionId::const_new::<1>();
+    let t2 = TransitionId::const_new::<2>();
+
+    d.start(1, composite_parent_workflow()?, ctx1, tag)?;
+    assert_eq!(
+        d.reject(Command::EnterComposite {
+            parent_scope: ROOT_SCOPE_ID,
+            child_scope: scope2,
+            transition: t1,
+            selected_indices: vec![0],
+            entry_context_id: ctx1,
+            entry_outcome: tag,
+        })?,
+        Refusal::DomainRejected(KernelError::ExpectedCompositeTransition(t1))
+    );
+
+    d.run_atomic(ROOT_SCOPE_ID, JobId::const_new::<1>(), t1, vec![0], tag, ctx1)?;
+    assert_eq!(
+        d.reject(Command::CreateJob {
+            scope: ROOT_SCOPE_ID,
+            job: JobId::const_new::<2>(),
+            transition: t2,
+            selected_indices: vec![0],
+        })?,
+        Refusal::DomainRejected(KernelError::ExpectedAtomicTransition(t2))
+    );
+
+    d.ok(Command::EnterComposite {
+        parent_scope: ROOT_SCOPE_ID,
+        child_scope: scope2,
+        transition: t2,
+        selected_indices: vec![0],
+        entry_context_id: ctx1,
+        entry_outcome: tag,
+    })?;
+    assert_eq!(d.state.view().ready_composite_exits(), Vec::new());
+    assert_eq!(
+        d.reject(Command::EnterComposite {
+            parent_scope: ScopeInstanceId::const_new::<99>(),
+            child_scope: ScopeInstanceId::const_new::<3>(),
+            transition: t2,
+            selected_indices: vec![0],
+            entry_context_id: ctx1,
+            entry_outcome: tag,
+        })?,
+        Refusal::DomainRejected(KernelError::UnknownScope(ScopeInstanceId::const_new::<99>()))
+    );
+    assert_eq!(
+        d.reject(Command::EnterComposite {
+            parent_scope: ROOT_SCOPE_ID,
+            child_scope: ScopeInstanceId::const_new::<3>(),
+            transition: t2,
+            selected_indices: vec![9],
+            entry_context_id: ctx1,
+            entry_outcome: tag,
+        })?,
+        Refusal::DomainRejected(KernelError::Petri(FireError::TokenIndexOutOfBounds {
+            place: PlaceId::const_new::<2>(),
+            index: 9,
+            available: 1,
+        }))
+    );
+    assert_eq!(
+        d.reject(Command::EnterComposite {
+            parent_scope: ROOT_SCOPE_ID,
+            child_scope: scope2,
+            transition: t2,
+            selected_indices: vec![0],
+            entry_context_id: ctx1,
+            entry_outcome: tag,
+        })?,
+        Refusal::DomainRejected(KernelError::ScopeAlreadyExists(scope2))
+    );
+    Ok(())
+}
+
+#[test]
+fn kernel_04_composite_exit_rejections() -> TestResult {
+    let mut d = Driver::new();
+    let tag = GuardTag::const_new::<1>();
+    let ctx1 = ContextId::const_new::<1>();
+    let scope2 = ScopeInstanceId::const_new::<2>();
+    let t1 = TransitionId::const_new::<1>();
+    let t2 = TransitionId::const_new::<2>();
+
+    d.start(1, composite_parent_workflow()?, ctx1, tag)?;
+    d.run_atomic(ROOT_SCOPE_ID, JobId::const_new::<1>(), t1, vec![0], tag, ctx1)?;
+    d.ok(Command::EnterComposite {
+        parent_scope: ROOT_SCOPE_ID,
+        child_scope: scope2,
+        transition: t2,
+        selected_indices: vec![0],
+        entry_context_id: ctx1,
+        entry_outcome: tag,
+    })?;
+    assert_eq!(
+        d.reject(Command::ExitComposite { child_scope: scope2, exit_token_index: 0 })?,
+        Refusal::DomainRejected(KernelError::MissingExitToken {
+            scope: scope2,
+            index: 0,
+            available: 0,
+        })
+    );
+    assert_eq!(
+        d.reject(Command::ExitComposite {
+            child_scope: ScopeInstanceId::const_new::<99>(),
+            exit_token_index: 0,
+        })?,
+        Refusal::DomainRejected(KernelError::UnknownScope(ScopeInstanceId::const_new::<99>()))
+    );
+
+    d.run_atomic(scope2, JobId::const_new::<2>(), t1, vec![0], tag, ctx1)?;
+    d.ok(Command::ExitComposite { child_scope: scope2, exit_token_index: 0 })?;
+    assert_eq!(
+        d.reject(Command::ExitComposite { child_scope: scope2, exit_token_index: 0 })?,
+        Refusal::DomainRejected(KernelError::ScopeAlreadyExited(scope2))
+    );
+    assert_eq!(
+        d.reject(Command::CreateJob {
+            scope: scope2,
+            job: JobId::const_new::<9>(),
+            transition: t1,
+            selected_indices: vec![0],
+        })?,
+        Refusal::DomainRejected(KernelError::ScopeAlreadyExited(scope2))
+    );
+    Ok(())
+}
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-05`).
+#[test]
+fn kernel_05_dynamic_splice_with_open_job_transport() -> TestResult {
+    let mut d = Driver::new();
+    let child_wf = single_atomic_workflow(CapabilityId::const_new::<77>(), None)?;
+    let ctx1 = ContextId::const_new::<1>();
+    let ctx2 = ContextId::const_new::<2>();
+    let tag = GuardTag::const_new::<1>();
+
+    d.start(1, parallel_two_branch_workflow()?, ctx1, tag)?;
+    d.run_atomic(
+        ROOT_SCOPE_ID,
+        JobId::const_new::<1>(),
+        TransitionId::const_new::<1>(),
+        vec![0],
+        tag,
+        ctx1,
+    )?;
+
+    let j1 = JobId::const_new::<2>();
+    let j2 = JobId::const_new::<3>();
+    d.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: j1,
+        transition: TransitionId::const_new::<2>(),
+        selected_indices: vec![0],
+    })?;
+    d.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: j2,
+        transition: TransitionId::const_new::<3>(),
+        selected_indices: vec![0],
+    })?;
+    d.ok(Command::SubmitJob { job: j1 })?;
+    d.ok(Command::MarkRunning { job: j1 })?;
+    d.ok(Command::SubmitJob { job: j2 })?;
+    d.ok(Command::MarkRunning { job: j2 })?;
+
+    let result_ev = d
+        .ok(Command::ReportSuccess {
+            job: j1,
+            outcome: tag,
+            output_context_id: ctx2,
+            proposed_expansion: Some(child_wf),
+        })?
+        .id();
+    assert_eq!(d.state.view().pending_expansions(), vec![(ROOT_SCOPE_ID, result_ev)]);
+    assert_eq!(
+        d.state.view().scope_marking(ROOT_SCOPE_ID).map(|m| m.count_at(PlaceId::const_new::<4>())),
+        Some(0)
+    );
+    assert_eq!(
+        d.reject(Command::AdmitSplice {
+            scope: ROOT_SCOPE_ID,
+            source_result_event: ev(1, 1)?,
+            new_revision: RevisionId::const_new::<2>(),
+        })?,
+        Refusal::DomainRejected(KernelError::PendingExpansionNotFound {
+            scope: ROOT_SCOPE_ID,
+            source_result_event: ev(1, 1)?,
+        })
+    );
+    assert_eq!(
+        d.reject(Command::AdmitSplice {
+            scope: ROOT_SCOPE_ID,
+            source_result_event: result_ev,
+            new_revision: INITIAL_REVISION_ID,
+        })?,
+        Refusal::DomainRejected(KernelError::RevisionNotStrictlyIncreasing {
+            current: INITIAL_REVISION_ID,
+            proposed: INITIAL_REVISION_ID,
+        })
+    );
+
+    let spliced = d.ok(Command::AdmitSplice {
+        scope: ROOT_SCOPE_ID,
+        source_result_event: result_ev,
+        new_revision: RevisionId::const_new::<2>(),
+    })?;
+    assert!(spliced.payload().causes().contains(&result_ev));
+    assert_eq!(d.state.view().pending_expansions(), Vec::new());
+    assert_eq!(d.state.view().scope_revision(ROOT_SCOPE_ID), Some(RevisionId::const_new::<2>()));
+
+    let ready = d.state.view().ready_atomic_transitions();
+    assert_eq!(ready.len(), 1);
+    d.run_atomic(ROOT_SCOPE_ID, JobId::const_new::<4>(), ready[0].transition, vec![0], tag, ctx2)?;
+    d.ok(Command::ReportSuccess {
+        job: j2,
+        outcome: tag,
+        output_context_id: ctx1,
+        proposed_expansion: None,
+    })?;
+    d.run_atomic(
+        ROOT_SCOPE_ID,
+        JobId::const_new::<5>(),
+        TransitionId::const_new::<4>(),
+        vec![0, 0],
+        tag,
+        ctx2,
+    )?;
+    assert!(d.state.view().is_root_exited());
+    Ok(())
+}
+
+#[test]
+fn kernel_05_splice_rejects_terminal_in_degree_and_scope_mismatch() -> TestResult {
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let p3 = PlaceId::const_new::<3>();
+    let g1 = GuardTag::const_new::<1>();
+    let g2 = GuardTag::const_new::<2>();
+    let ctx1 = ContextId::const_new::<1>();
+    let j0 = JobId::const_new::<1>();
+
+    let t_exit = Transition::try_atomic(
+        TransitionId::const_new::<1>(),
+        vec![InputPort::dependency(p1, Some(g1))],
+        vec![p2],
+        CapabilityId::const_new::<1>(),
+    )?;
+    let t_term = Transition::try_atomic(
+        TransitionId::const_new::<2>(),
+        vec![InputPort::dependency(p1, Some(g2))],
+        vec![p3],
+        CapabilityId::const_new::<2>(),
+    )?;
+    let term_parent = WorkflowNet::try_new(
+        PetriNet::try_new(vec![p1, p2, p3], vec![t_exit, t_term])?,
+        p1,
+        p2,
+        vec![p3],
+    )?;
+
+    let c_t1 = Transition::try_atomic(
+        TransitionId::const_new::<1>(),
+        vec![InputPort::dependency(p1, Some(g1))],
+        vec![p2],
+        CapabilityId::const_new::<3>(),
+    )?;
+    let c_t2 = Transition::try_atomic(
+        TransitionId::const_new::<2>(),
+        vec![InputPort::dependency(p1, Some(g2))],
+        vec![p2],
+        CapabilityId::const_new::<4>(),
+    )?;
+    let two_writer_child = WorkflowNet::try_new(
+        PetriNet::try_new(vec![p1, p2], vec![c_t1, c_t2])?,
+        p1,
+        p2,
+        Vec::new(),
+    )?;
+
+    let mut td = Driver::new();
+    td.start(2, term_parent, ctx1, g2)?;
+    td.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: j0,
+        transition: TransitionId::const_new::<2>(),
+        selected_indices: vec![0],
+    })?;
+    td.ok(Command::SubmitJob { job: j0 })?;
+    td.ok(Command::MarkRunning { job: j0 })?;
+    let res_ev = td
+        .ok(Command::ReportSuccess {
+            job: j0,
+            outcome: g2,
+            output_context_id: ctx1,
+            proposed_expansion: Some(two_writer_child),
+        })?
+        .id();
+    assert_eq!(
+        td.reject(Command::AdmitSplice {
+            scope: ROOT_SCOPE_ID,
+            source_result_event: res_ev,
+            new_revision: RevisionId::const_new::<2>(),
+        })?,
+        Refusal::DomainRejected(KernelError::SpliceRejected(
+            SpliceError::TerminalInDegreeExceeded { place: p3, in_degree: 2 }
+        ))
+    );
+    Ok(())
+}
+
+#[test]
+fn kernel_05_splice_rejects_wrong_scope_pending_expansion() -> TestResult {
+    let g1 = GuardTag::const_new::<1>();
+    let ctx1 = ContextId::const_new::<1>();
+    let j0 = JobId::const_new::<1>();
+    let child_s = single_atomic_workflow(CapabilityId::const_new::<88>(), None)?;
+    let mut md = Driver::new();
+    md.start(3, full_scenario_workflow()?, ctx1, g1)?;
+    md.run_atomic(ROOT_SCOPE_ID, j0, TransitionId::const_new::<1>(), vec![0], g1, ctx1)?;
+    let sc2 = ScopeInstanceId::const_new::<2>();
+    md.ok(Command::EnterComposite {
+        parent_scope: ROOT_SCOPE_ID,
+        child_scope: sc2,
+        transition: TransitionId::const_new::<2>(),
+        selected_indices: vec![0],
+        entry_context_id: ctx1,
+        entry_outcome: g1,
+    })?;
+    let j1 = JobId::const_new::<2>();
+    md.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: j1,
+        transition: TransitionId::const_new::<3>(),
+        selected_indices: vec![0],
+    })?;
+    md.ok(Command::SubmitJob { job: j1 })?;
+    md.ok(Command::MarkRunning { job: j1 })?;
+    let exp_ev = md
+        .ok(Command::ReportSuccess {
+            job: j1,
+            outcome: g1,
+            output_context_id: ctx1,
+            proposed_expansion: Some(child_s),
+        })?
+        .id();
+    assert_eq!(
+        md.reject(Command::AdmitSplice {
+            scope: ScopeInstanceId::const_new::<99>(),
+            source_result_event: exp_ev,
+            new_revision: RevisionId::const_new::<2>(),
+        })?,
+        Refusal::DomainRejected(KernelError::UnknownScope(ScopeInstanceId::const_new::<99>()))
+    );
+    assert_eq!(
+        md.reject(Command::AdmitSplice {
+            scope: sc2,
+            source_result_event: exp_ev,
+            new_revision: RevisionId::const_new::<2>(),
+        })?,
+        Refusal::DomainRejected(KernelError::PendingExpansionNotFound {
+            scope: sc2,
+            source_result_event: exp_ev,
+        })
+    );
+    Ok(())
+}
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-06`).
+#[test]
+fn kernel_06_cooperative_cancel_race_and_observed_no_success() -> TestResult {
+    let mut d = Driver::new();
+    let ctx1 = ContextId::const_new::<1>();
+    let tag = GuardTag::const_new::<1>();
+    let j0 = JobId::const_new::<1>();
+    let j1 = JobId::const_new::<2>();
+    let j2 = JobId::const_new::<3>();
+
+    d.start(1, parallel_two_branch_workflow()?, ctx1, tag)?;
+    d.run_atomic(ROOT_SCOPE_ID, j0, TransitionId::const_new::<1>(), vec![0], tag, ctx1)?;
+    for (jid, tid) in [(j1, TransitionId::const_new::<2>()), (j2, TransitionId::const_new::<3>())] {
+        d.ok(Command::CreateJob {
+            scope: ROOT_SCOPE_ID,
+            job: jid,
+            transition: tid,
+            selected_indices: vec![0],
+        })?;
+        d.ok(Command::SubmitJob { job: jid })?;
+        d.ok(Command::MarkRunning { job: jid })?;
+    }
+    assert_eq!(
+        d.reject(Command::CreateJob {
+            scope: ROOT_SCOPE_ID,
+            job: j2,
+            transition: TransitionId::const_new::<3>(),
+            selected_indices: vec![0],
+        })?,
+        Refusal::DomainRejected(KernelError::DuplicateJob(j2))
+    );
+
+    assert_eq!(
+        d.reject(Command::AcknowledgeCancel { job: j1 })?,
+        Refusal::DomainRejected(KernelError::CancelNotRequested(j1))
+    );
+    d.ok(Command::RequestCancel { job: j1 })?;
+    assert_eq!(
+        d.reject(Command::RequestCancel { job: j1 })?,
+        Refusal::DomainRejected(KernelError::CancelAlreadyRequested(j1))
+    );
+    d.ok(Command::RequestCancel { job: j2 })?;
+
+    d.ok(Command::ReportSuccess {
+        job: j1,
+        outcome: tag,
+        output_context_id: ctx1,
+        proposed_expansion: None,
+    })?;
+    assert_eq!(d.state.view().job(j1).map(|j| j.phase), Some(JobPhase::Succeeded));
+    assert_eq!(d.state.view().admission_count(), 1);
+
+    let ack_ev = d.ok(Command::AcknowledgeCancel { job: j2 })?.id();
+    assert_eq!(d.state.view().job(j2).map(|j| j.phase), Some(JobPhase::CancelObserved));
+    assert_eq!(d.state.view().admission_count(), 1);
+
+    assert_eq!(
+        d.reject(Command::ReportSuccess {
+            job: j2,
+            outcome: tag,
+            output_context_id: ctx1,
+            proposed_expansion: None,
+        })?,
+        Refusal::DomainRejected(KernelError::ObservedCancellationForbidsSuccess(j2))
+    );
+    assert_eq!(
+        d.reject(Command::ReportFailure { job: j2, reason: FailureKind::CapabilityError })?,
+        Refusal::DomainRejected(KernelError::InvalidObservedCancelFailure {
+            job: j2,
+            reason: FailureKind::CapabilityError,
+        })
+    );
+
+    let cancelled = d.ok(Command::ReportFailure { job: j2, reason: FailureKind::Cancelled })?;
+    assert_eq!(cancelled.payload().causes(), &[ack_ev]);
+    assert_eq!(d.state.view().job(j2).map(|j| j.phase), Some(JobPhase::Cancelled));
+    assert_eq!(d.state.view().admission_count(), 0);
+    assert_eq!(
+        d.reject(Command::ReportFailure { job: j2, reason: FailureKind::TimedOut })?,
+        Refusal::DomainRejected(KernelError::InvalidPhaseTransition {
+            job: j2,
+            phase: JobPhase::Cancelled,
+        })
+    );
+    Ok(())
+}
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-07`).
+#[test]
+fn kernel_07_in_doubt_reconcile_retry_evidence_and_late_notifications() -> TestResult {
+    let mut d = Driver::new();
+    let ctx1 = ContextId::const_new::<1>();
+    let tag = GuardTag::const_new::<1>();
+    let j0 = JobId::const_new::<1>();
+    let j1 = JobId::const_new::<2>();
+    let j2 = JobId::const_new::<3>();
+    let j3 = JobId::const_new::<4>();
+
+    d.start(1, parallel_two_branch_workflow()?, ctx1, tag)?;
+    d.run_atomic(ROOT_SCOPE_ID, j0, TransitionId::const_new::<1>(), vec![0], tag, ctx1)?;
+    d.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: j1,
+        transition: TransitionId::const_new::<2>(),
+        selected_indices: vec![0],
+    })?;
+    d.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: j2,
+        transition: TransitionId::const_new::<3>(),
+        selected_indices: vec![0],
+    })?;
+
+    d.ok(Command::SubmitJob { job: j1 })?;
+    d.ok(Command::SubmitJob { job: j2 })?;
+    d.ok(Command::MarkInDoubt { job: j1 })?;
+    let in_doubt_j2 = d.ok(Command::MarkInDoubt { job: j2 })?.id();
+    assert_eq!(d.state.view().admission_count(), 2);
+
+    assert_eq!(
+        d.reject(Command::ReportSuccess {
+            job: j1,
+            outcome: tag,
+            output_context_id: ctx1,
+            proposed_expansion: None,
+        })?,
+        Refusal::DomainRejected(KernelError::InvalidPhaseTransition {
+            job: j1,
+            phase: JobPhase::InDoubt,
+        })
+    );
+    d.ok(Command::ReconcileRunning { job: j1 })?;
+    d.ok(Command::ReportSuccess {
+        job: j1,
+        outcome: tag,
+        output_context_id: ctx1,
+        proposed_expansion: None,
+    })?;
+    assert_eq!(d.state.view().admission_count(), 1);
+
+    assert_eq!(
+        d.reject(Command::RetryJob { superseded: j2, replacement: j3, evidence_event: ev(1, 1)? })?,
+        Refusal::DomainRejected(KernelError::RetryEvidenceNotFound {
+            job: j2,
+            evidence_event: ev(1, 1)?,
+        })
+    );
+    assert_eq!(
+        d.reject(Command::RetryJob { superseded: j2, replacement: j1, evidence_event: ev(1, 1)? })?,
+        Refusal::DomainRejected(KernelError::DuplicateJob(j1))
+    );
+
+    let evidence_ev = d
+        .ok(Command::RecordRetryEvidence {
+            job: j2,
+            evidence: RetrySafetyEvidence::typed_semantics(42),
+        })?
+        .id();
+    let retried =
+        d.ok(Command::RetryJob { superseded: j2, replacement: j3, evidence_event: evidence_ev })?;
+    assert!(retried.payload().causes().contains(&evidence_ev));
+    assert!(retried.payload().causes().contains(&in_doubt_j2));
+    assert_eq!(d.state.view().job(j2).map(|j| j.phase), Some(JobPhase::Retried));
+    assert_eq!(d.state.view().job(j3).map(|j| j.phase), Some(JobPhase::Created));
+    assert_eq!(d.state.view().admission_count(), 0);
+
+    let before = d.state.view().scope_marking(ROOT_SCOPE_ID).cloned();
+    let late_ev =
+        d.ok(Command::RecordLateNotification { job: j2, detail: "resurfaced".to_owned() })?.id();
+    assert_eq!(d.state.view().scope_marking(ROOT_SCOPE_ID).cloned(), before);
+    assert_eq!(d.state.view().late_notifications(j2), &[late_ev]);
+
+    d.ok(Command::SubmitJob { job: j3 })?;
+    d.ok(Command::RequestCancel { job: j3 })?;
+    d.ok(Command::ReportFailure { job: j3, reason: FailureKind::Cancelled })?;
+    assert_eq!(d.state.view().job(j3).map(|j| j.phase), Some(JobPhase::Cancelled));
+    Ok(())
+}
+
+#[test]
+fn kernel_07_unknown_job_and_phase_rejections() -> TestResult {
+    let wf = single_atomic_workflow(CapabilityId::const_new::<1>(), None)?;
+    let ctx1 = ContextId::const_new::<1>();
+    let tag = GuardTag::const_new::<1>();
+    let unknown = JobId::const_new::<999>();
+    let j0 = JobId::const_new::<1>();
+
+    let mut d = Driver::new();
+    d.start(1, wf.clone(), ctx1, tag)?;
+    for cmd in [
+        Command::SubmitJob { job: unknown },
+        Command::RecordRetryEvidence {
+            job: unknown,
+            evidence: RetrySafetyEvidence::typed_semantics(1),
+        },
+        Command::RetryJob { superseded: unknown, replacement: j0, evidence_event: ev(1, 1)? },
+        Command::RequestCancel { job: unknown },
+        Command::AcknowledgeCancel { job: unknown },
+        Command::ReportSuccess {
+            job: unknown,
+            outcome: tag,
+            output_context_id: ctx1,
+            proposed_expansion: None,
+        },
+        Command::ReportFailure { job: unknown, reason: FailureKind::TimedOut },
+        Command::RecordLateNotification { job: unknown, detail: "none".to_owned() },
+    ] {
+        assert_eq!(d.reject(cmd)?, Refusal::DomainRejected(KernelError::UnknownJob(unknown)));
+    }
+
+    d.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: j0,
+        transition: TransitionId::const_new::<1>(),
+        selected_indices: vec![0],
+    })?;
+    assert_eq!(
+        d.reject(Command::MarkRunning { job: j0 })?,
+        Refusal::DomainRejected(KernelError::InvalidPhaseTransition {
+            job: j0,
+            phase: JobPhase::Created,
+        })
+    );
+    assert_eq!(
+        d.reject(Command::RequestCancel { job: j0 })?,
+        Refusal::DomainRejected(KernelError::InvalidPhaseTransition {
+            job: j0,
+            phase: JobPhase::Created,
+        })
+    );
+    assert_eq!(
+        d.reject(Command::AcknowledgeCancel { job: j0 })?,
+        Refusal::DomainRejected(KernelError::InvalidPhaseTransition {
+            job: j0,
+            phase: JobPhase::Created,
+        })
+    );
+    assert_eq!(
+        d.reject(Command::RecordRetryEvidence {
+            job: j0,
+            evidence: RetrySafetyEvidence::explicit_policy(1),
+        })?,
+        Refusal::DomainRejected(KernelError::InvalidPhaseTransition {
+            job: j0,
+            phase: JobPhase::Created,
+        })
+    );
+    assert_eq!(
+        d.reject(Command::RetryJob {
+            superseded: j0,
+            replacement: JobId::const_new::<2>(),
+            evidence_event: ev(1, 1)?,
+        })?,
+        Refusal::DomainRejected(KernelError::InvalidPhaseTransition {
+            job: j0,
+            phase: JobPhase::Created,
+        })
+    );
+    assert_eq!(
+        d.reject(Command::RecordLateNotification { job: j0, detail: "early".to_owned() })?,
+        Refusal::DomainRejected(KernelError::LateNotificationRequiresTerminalPredecessor {
+            job: j0,
+            phase: JobPhase::Created,
+        })
+    );
+    d.ok(Command::ReportFailure { job: j0, reason: FailureKind::Cancelled })?;
+    assert_eq!(d.state.view().job(j0).map(|j| j.phase), Some(JobPhase::Cancelled));
+
+    let mut d2 = Driver::new();
+    d2.start(2, wf, ctx1, tag)?;
+    d2.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: j0,
+        transition: TransitionId::const_new::<1>(),
+        selected_indices: vec![0],
+    })?;
+    d2.ok(Command::ReportFailure { job: j0, reason: FailureKind::ValidationRejected })?;
+    assert_eq!(d2.state.view().job(j0).map(|j| j.phase), Some(JobPhase::Failed));
+    Ok(())
+}
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-08`).
+#[test]
+fn kernel_08_unmatched_guarded_tokens_detects_stuck_tokens_only() -> TestResult {
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let p3 = PlaceId::const_new::<3>();
+    let g1 = GuardTag::const_new::<1>();
+    let g2 = GuardTag::const_new::<2>();
+    let g3 = GuardTag::const_new::<3>();
+    let t1 = Transition::try_atomic(
+        TransitionId::const_new::<1>(),
+        vec![InputPort::dependency(p1, Some(g1))],
+        vec![p2],
+        CapabilityId::const_new::<1>(),
+    )?;
+    let t2 = Transition::try_atomic(
+        TransitionId::const_new::<2>(),
+        vec![InputPort::dependency(p1, Some(g2))],
+        vec![p3],
+        CapabilityId::const_new::<2>(),
+    )?;
+    let wf =
+        WorkflowNet::try_new(PetriNet::try_new(vec![p1, p2, p3], vec![t1, t2])?, p1, p2, vec![p3])?;
+
+    let mut stuck = Driver::new();
+    stuck.start(1, wf.clone(), ContextId::const_new::<1>(), g3)?;
+    let unmatched = stuck.state.view().unmatched_guarded_tokens();
+    assert_eq!(unmatched.len(), 1);
+    assert_eq!(unmatched[0].scope, ROOT_SCOPE_ID);
+    assert_eq!(unmatched[0].place, p1);
+    assert_eq!(unmatched[0].token_index, 0);
+    assert_eq!(*unmatched[0].token.tag(), g3);
+
+    let mut ok = Driver::new();
+    ok.start(1, wf, ContextId::const_new::<1>(), g2)?;
+    assert_eq!(ok.state.view().unmatched_guarded_tokens(), Vec::new());
+    ok.run_atomic(
+        ROOT_SCOPE_ID,
+        JobId::const_new::<1>(),
+        TransitionId::const_new::<2>(),
+        vec![0],
+        g3,
+        ContextId::const_new::<1>(),
+    )?;
+    assert_eq!(ok.state.view().unmatched_guarded_tokens(), Vec::new());
+
+    let mut unguarded = Driver::new();
+    unguarded.start(
+        1,
+        single_atomic_workflow(CapabilityId::const_new::<1>(), None)?,
+        ContextId::const_new::<1>(),
+        g3,
+    )?;
+    assert_eq!(unguarded.state.view().unmatched_guarded_tokens(), Vec::new());
+    Ok(())
+}
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-09`).
+#[test]
+fn kernel_09_full_replay_equivalence() -> TestResult {
+    let splice_wf = single_atomic_workflow(CapabilityId::const_new::<30>(), None)?;
+    let mut d = Driver::new();
+    let ctx = ContextId::const_new::<1>();
+    let tag = GuardTag::const_new::<1>();
+
+    d.start(1, full_scenario_workflow()?, ctx, tag)?;
+    d.run_atomic(
+        ROOT_SCOPE_ID,
+        JobId::const_new::<1>(),
+        TransitionId::const_new::<1>(),
+        vec![0],
+        tag,
+        ctx,
+    )?;
+
+    let sc2 = ScopeInstanceId::const_new::<2>();
+    d.ok(Command::EnterComposite {
+        parent_scope: ROOT_SCOPE_ID,
+        child_scope: sc2,
+        transition: TransitionId::const_new::<2>(),
+        selected_indices: vec![0],
+        entry_context_id: ctx,
+        entry_outcome: tag,
+    })?;
+    d.run_atomic(sc2, JobId::const_new::<2>(), TransitionId::const_new::<1>(), vec![0], tag, ctx)?;
+    d.ok(Command::ExitComposite { child_scope: sc2, exit_token_index: 0 })?;
+
+    let j_splice = JobId::const_new::<3>();
+    d.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: j_splice,
+        transition: TransitionId::const_new::<3>(),
+        selected_indices: vec![0],
+    })?;
+    d.ok(Command::SubmitJob { job: j_splice })?;
+    d.ok(Command::MarkRunning { job: j_splice })?;
+    let res_ev = d
+        .ok(Command::ReportSuccess {
+            job: j_splice,
+            outcome: tag,
+            output_context_id: ctx,
+            proposed_expansion: Some(splice_wf),
+        })?
+        .id();
+    d.ok(Command::AdmitSplice {
+        scope: ROOT_SCOPE_ID,
+        source_result_event: res_ev,
+        new_revision: RevisionId::const_new::<2>(),
+    })?;
+
+    let j4 = JobId::const_new::<4>();
+    let j5 = JobId::const_new::<5>();
+    d.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: j4,
+        transition: TransitionId::const_new::<4>(),
+        selected_indices: vec![0],
+    })?;
+    d.ok(Command::SubmitJob { job: j4 })?;
+    d.ok(Command::MarkInDoubt { job: j4 })?;
+    let ev_retry = d
+        .ok(Command::RecordRetryEvidence {
+            job: j4,
+            evidence: RetrySafetyEvidence::explicit_policy(9),
+        })?
+        .id();
+    d.ok(Command::RetryJob { superseded: j4, replacement: j5, evidence_event: ev_retry })?;
+    d.ok(Command::RecordLateNotification { job: j4, detail: "late".to_owned() })?;
+    d.ok(Command::SubmitJob { job: j5 })?;
+    d.ok(Command::MarkInDoubt { job: j5 })?;
+    d.ok(Command::ReconcileRunning { job: j5 })?;
+    d.ok(Command::RequestCancel { job: j5 })?;
+    d.ok(Command::AcknowledgeCancel { job: j5 })?;
+    d.ok(Command::ReportFailure { job: j5, reason: FailureKind::TimedOut })?;
+
+    let replayed = ExecutionState::replay(d.state.event_log().accepted())?;
+    assert_eq!(replayed, d.state);
+    assert_eq!(replayed.view().scope_rollup(), d.state.view().scope_rollup());
+    assert_eq!(replayed.view().admission_count(), d.state.view().admission_count());
+    assert_eq!(replayed.view().unmatched_guarded_tokens(), Vec::new());
+    Ok(())
+}
+
+fn admit_forged(start: &Accepted<Fact>, fact: Fact) -> TestResult<Accepted<Fact>> {
+    let mut log: EventLog<Fact> = EventLog::new();
+    log.restore_accepted(start.id(), start.payload().clone())?;
+    log.admit(Proposal::new(ev(1, 2)?, fact), |_, _| Ok::<(), ()>(()))
+        .map_err(|e| format!("{e:?}").into())
+}
+
+#[test]
+fn kernel_09_replay_handles_cancel_and_rejects_tampered_facts() -> TestResult {
+    let wf = single_atomic_workflow(CapabilityId::const_new::<1>(), None)?;
+    let ctx = ContextId::const_new::<1>();
+    let tag = GuardTag::const_new::<1>();
+    let j1 = JobId::const_new::<1>();
+
+    let mut cancel_d = Driver::new();
+    cancel_d.start(1, wf.clone(), ctx, tag)?;
+    cancel_d.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: j1,
+        transition: TransitionId::const_new::<1>(),
+        selected_indices: vec![0],
+    })?;
+    cancel_d.ok(Command::ReportFailure { job: j1, reason: FailureKind::Cancelled })?;
+    assert_eq!(ExecutionState::replay(cancel_d.state.event_log().accepted()), Ok(cancel_d.state));
+
+    let mut raw_log: EventLog<Fact> = EventLog::new();
+    let bad_run = raw_log
+        .admit(
+            Proposal::new(
+                ev(1, 1)?,
+                Fact::JobRunning { job: JobId::const_new::<77>(), causes: vec![] },
+            ),
+            |_, _| Ok::<(), ()>(()),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        ExecutionState::replay(&[bad_run]),
+        Err(KernelError::UnknownJob(JobId::const_new::<77>()))
+    );
+
+    let mut base_log: EventLog<Fact> = EventLog::new();
+    let start = base_log
+        .admit(
+            Proposal::new(
+                ev(1, 1)?,
+                Fact::SessionStarted {
+                    session: SessionId::const_new::<1>(),
+                    workflow: wf.clone(),
+                    initial_context_id: ctx,
+                    entry_outcome: tag,
+                    causes: vec![],
+                },
+            ),
+            |_, _| Ok::<(), ()>(()),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+    let tok1 = KernelToken::new(ev(1, 1)?, ctx, tag);
+
+    let wrong_port = admit_forged(
+        &start,
+        Fact::JobCreated {
+            scope: ROOT_SCOPE_ID,
+            revision: INITIAL_REVISION_ID,
+            job: j1,
+            transition: TransitionId::const_new::<1>(),
+            input_tokens: vec![(PortKind::Control, tok1)],
+            causes: vec![ev(1, 1)?],
+        },
+    )?;
+    assert_eq!(
+        ExecutionState::replay(&[start.clone(), wrong_port]),
+        Err(KernelError::ReplayLogMismatch(ev(1, 2)?))
+    );
+
+    let wrong_arity = admit_forged(
+        &start,
+        Fact::JobCreated {
+            scope: ROOT_SCOPE_ID,
+            revision: INITIAL_REVISION_ID,
+            job: j1,
+            transition: TransitionId::const_new::<1>(),
+            input_tokens: vec![],
+            causes: vec![ev(1, 1)?],
+        },
+    )?;
+    assert_eq!(
+        ExecutionState::replay(&[start.clone(), wrong_arity]),
+        Err(KernelError::ReplayLogMismatch(ev(1, 2)?))
+    );
+    Ok(())
+}
+
+fn forged_start_event(
+    wf: &WorkflowNet<CapabilityId, GuardTag>,
+    ctx: ContextId,
+    tag: GuardTag,
+) -> Result<Accepted<Fact>, Box<dyn std::error::Error>> {
+    let mut base_log: EventLog<Fact> = EventLog::new();
+    base_log
+        .admit(
+            Proposal::new(
+                ev(1, 1)?,
+                Fact::SessionStarted {
+                    session: SessionId::const_new::<1>(),
+                    workflow: wf.clone(),
+                    initial_context_id: ctx,
+                    entry_outcome: tag,
+                    causes: vec![],
+                },
+            ),
+            |_, _| Ok::<(), ()>(()),
+        )
+        .map_err(|e| format!("{e:?}").into())
+}
+
+#[test]
+fn kernel_09_replay_rejects_missing_tokens_and_unknown_refs() -> TestResult {
+    let wf = single_atomic_workflow(CapabilityId::const_new::<1>(), None)?;
+    let ctx = ContextId::const_new::<1>();
+    let tag = GuardTag::const_new::<1>();
+    let j1 = JobId::const_new::<1>();
+    let start = forged_start_event(&wf, ctx, tag)?;
+    let tok1 = KernelToken::new(ev(1, 1)?, ctx, tag);
+
+    let missing_tok = admit_forged(
+        &start,
+        Fact::JobCreated {
+            scope: ROOT_SCOPE_ID,
+            revision: INITIAL_REVISION_ID,
+            job: j1,
+            transition: TransitionId::const_new::<1>(),
+            input_tokens: vec![(
+                PortKind::Dependency,
+                KernelToken::new(ev(1, 1)?, ContextId::const_new::<99>(), tag),
+            )],
+            causes: vec![ev(1, 1)?],
+        },
+    )?;
+    assert_eq!(
+        ExecutionState::replay(&[start.clone(), missing_tok]),
+        Err(KernelError::ReplayLogMismatch(ev(1, 2)?))
+    );
+
+    let unknown_tr = admit_forged(
+        &start,
+        Fact::JobCreated {
+            scope: ROOT_SCOPE_ID,
+            revision: INITIAL_REVISION_ID,
+            job: j1,
+            transition: TransitionId::const_new::<99>(),
+            input_tokens: vec![(PortKind::Dependency, tok1)],
+            causes: vec![ev(1, 1)?],
+        },
+    )?;
+    assert_eq!(
+        ExecutionState::replay(&[start.clone(), unknown_tr]),
+        Err(KernelError::Petri(FireError::UnknownTransition(TransitionId::const_new::<99>())))
+    );
+
+    let unknown_exit = admit_forged(
+        &start,
+        Fact::CompositeExited {
+            parent_scope: ROOT_SCOPE_ID,
+            child_scope: ScopeInstanceId::const_new::<88>(),
+            exit_token: tok1,
+            causes: vec![ev(1, 1)?],
+        },
+    )?;
+    assert_eq!(
+        ExecutionState::replay(&[start.clone(), unknown_exit]),
+        Err(KernelError::UnknownScope(ScopeInstanceId::const_new::<88>()))
+    );
+
+    let unknown_job_submit = admit_forged(
+        &start,
+        Fact::JobSubmitted { job: JobId::const_new::<77>(), causes: vec![ev(1, 1)?] },
+    )?;
+    assert_eq!(
+        ExecutionState::replay(&[start, unknown_job_submit]),
+        Err(KernelError::UnknownJob(JobId::const_new::<77>()))
+    );
+    Ok(())
+}
+
+#[test]
+fn kernel_09_replay_rejects_unknown_scope_bad_composite_and_duplicate_ids() -> TestResult {
+    let wf = single_atomic_workflow(CapabilityId::const_new::<1>(), None)?;
+    let ctx = ContextId::const_new::<1>();
+    let tag = GuardTag::const_new::<1>();
+    let j1 = JobId::const_new::<1>();
+    let start = forged_start_event(&wf, ctx, tag)?;
+    let tok1 = KernelToken::new(ev(1, 1)?, ctx, tag);
+
+    let unknown_scope_create = admit_forged(
+        &start,
+        Fact::JobCreated {
+            scope: ScopeInstanceId::const_new::<88>(),
+            revision: INITIAL_REVISION_ID,
+            job: j1,
+            transition: TransitionId::const_new::<1>(),
+            input_tokens: vec![(PortKind::Dependency, tok1)],
+            causes: vec![ev(1, 1)?],
+        },
+    )?;
+    assert_eq!(
+        ExecutionState::replay(&[start.clone(), unknown_scope_create]),
+        Err(KernelError::UnknownScope(ScopeInstanceId::const_new::<88>()))
+    );
+
+    let bad_comp_enter = admit_forged(
+        &start,
+        Fact::CompositeEntered {
+            parent_scope: ROOT_SCOPE_ID,
+            child_scope: ScopeInstanceId::const_new::<2>(),
+            parent_revision: INITIAL_REVISION_ID,
+            transition: TransitionId::const_new::<1>(),
+            consumed_tokens: vec![KernelToken::new(ev(1, 1)?, ContextId::const_new::<99>(), tag)],
+            entry_context_id: ctx,
+            entry_outcome: tag,
+            causes: vec![ev(1, 1)?],
+        },
+    )?;
+    assert_eq!(
+        ExecutionState::replay(&[start, bad_comp_enter]),
+        Err(KernelError::ReplayLogMismatch(ev(1, 2)?))
+    );
+
+    let mut late_d = Driver::new();
+    late_d.start(1, wf, ctx, tag)?;
+    late_d.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: j1,
+        transition: TransitionId::const_new::<1>(),
+        selected_indices: vec![0],
+    })?;
+    late_d.ok(Command::ReportFailure { job: j1, reason: FailureKind::TimedOut })?;
+    let late_acc =
+        late_d.ok(Command::RecordLateNotification { job: j1, detail: "dup".to_owned() })?;
+    let mut dup_events = late_d.state.event_log().accepted().to_vec();
+    dup_events.push(late_acc);
+    assert_eq!(ExecutionState::replay(&dup_events), Err(KernelError::ReplayLogMismatch(ev(1, 4)?)));
+    Ok(())
+}

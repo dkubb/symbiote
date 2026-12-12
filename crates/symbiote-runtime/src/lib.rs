@@ -1,0 +1,31 @@
+//! Steppable `Runtime` `Coordinator` and injectable effect traits for Symbiote.
+//!
+//! This Tier 2 crate defines Verus-verified runtime domain types, five
+//! injectable Sans-I/O effect traits (`EventLogStore`, `ArtifactStore`,
+//! `PatternCatalog`, `WorkerPort`, and `RuntimeEnv`), and a deterministic
+//! steppable `Coordinator` with zero Tokio, network, or filesystem I/O.
+
+#![forbid(unsafe_code)]
+
+mod artifact_store;
+mod coordinator;
+mod domain;
+mod env;
+mod event_store;
+mod worker;
+
+pub use symbiote_atlas::PatternCatalog;
+
+pub use crate::artifact_store::{
+    ArtifactLookup, ArtifactStore, ArtifactStoreError, DEFAULT_MAX_ARTIFACT_BYTES,
+    InMemoryArtifactStore,
+};
+pub use crate::coordinator::{
+    COORDINATOR_PRODUCER, Coordinator, RuntimeError, TickOutcome, WORKER_PRODUCER,
+};
+pub use crate::domain::{
+    ArtifactDigest, ArtifactDigestError, ArtifactStatus, TickKind, fnv1a_128_hex,
+};
+pub use crate::env::{DeterministicEnv, EnvError, RuntimeEnv};
+pub use crate::event_store::{EventLogSnapshot, EventLogStore, InMemoryEventLogStore, StoreError};
+pub use crate::worker::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};

@@ -1,0 +1,53 @@
+[package]
+name                   = "symbiote-runtime"
+version                = "0.0.0"
+description            = "Steppable Runtime Coordinator and five injectable effect traits for Symbiote."
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+authors.workspace      = true
+publish.workspace      = true
+
+[package.metadata.verus]
+verify = true
+
+[features]
+default = []
+verus   = [
+    "verin/verus",
+    "symbiote-petri/verus",
+    "symbiote-event-log/verus",
+    "symbiote-context/verus",
+    "symbiote-atlas/verus",
+    "symbiote-kernel/verus",
+    "symbiote-scheduler/verus",
+    "dep:vstd",
+]
+serde   = [
+    "verin/serde",
+    "symbiote-petri/serde",
+    "symbiote-event-log/serde",
+    "symbiote-context/serde",
+    "symbiote-atlas/serde",
+    "symbiote-kernel/serde",
+    "symbiote-scheduler/serde",
+    "dep:serde",
+]
+
+[dependencies]
+serde              = { version = "1.0", default-features = false, features = ["alloc", "derive"], optional = true }
+symbiote-atlas     = { path = "../symbiote-atlas", default-features = false }
+symbiote-context   = { path = "../symbiote-context", default-features = false }
+symbiote-event-log = { path = "../symbiote-event-log", default-features = false }
+symbiote-kernel    = { path = "../symbiote-kernel", default-features = false }
+symbiote-petri     = { path = "../symbiote-petri", default-features = false }
+symbiote-scheduler = { path = "../symbiote-scheduler", default-features = false }
+verin              = { path = "../../../symbiote-2026-dec/.tools/verin-pin", default-features = false }
+vstd               = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["alloc"], optional = true }
+
+[dev-dependencies]
+proptest   = { version = "1.6", default-features = false, features = ["std"] }
+serde_json = "1.0"
+
+[lints]
+workspace = true

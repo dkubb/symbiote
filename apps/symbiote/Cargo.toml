@@ -8,5 +8,21 @@ license.workspace      = true
 authors.workspace      = true
 publish.workspace      = true
 
+[dependencies]
+serde_json           = { version = "1.0", default-features = false, features = ["alloc"] }
+symbiote-adapter-cli = { path = "../../crates/symbiote-adapter-cli" }
+symbiote-adapter-llm = { path = "../../crates/symbiote-adapter-llm" }
+symbiote-atlas       = { path = "../../crates/symbiote-atlas" }
+symbiote-context     = { path = "../../crates/symbiote-context" }
+symbiote-kernel      = { path = "../../crates/symbiote-kernel" }
+symbiote-petri       = { path = "../../crates/symbiote-petri" }
+symbiote-runtime     = { path = "../../crates/symbiote-runtime" }
+symbiote-scheduler   = { path = "../../crates/symbiote-scheduler" }
+symbiote-sim         = { path = "../../crates/symbiote-sim" }
+verin                = { path = "../../../symbiote-2026-dec/.tools/verin-pin", default-features = false }
+
+[dev-dependencies]
+proptest = { version = "1.6", default-features = false, features = ["std"] }
+
 [lints]
 workspace = true

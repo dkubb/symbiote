@@ -1,0 +1,310 @@
+//! Port 1 (`EventLogStore`) contract, snapshot, and pure in-memory store.
+
+use core::fmt;
+use std::collections::BTreeSet;
+
+use symbiote_event_log::{Accepted, EventId};
+use symbiote_kernel::Fact;
+
+/// Durable snapshot of accepted [`Fact`]s and permanently rejected [`EventId`]s.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EventLogSnapshot {
+    /// Accepted domain [`Fact`]s in durable append order.
+    pub accepted: Vec<Accepted<Fact>>,
+    /// Permanently consumed rejected [`EventId`]s.
+    pub rejected: Vec<EventId>,
+}
+
+impl EventLogSnapshot {
+    /// Create an empty [`EventLogSnapshot`].
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { accepted: Vec::new(), rejected: Vec::new() }
+    }
+
+    /// Return `true` when both `accepted` and `rejected` lists are empty.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.accepted.is_empty() && self.rejected.is_empty()
+    }
+}
+
+/// Typed persistence error returned by an [`EventLogStore`] implementation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreError {
+    /// Attempted to persist an [`EventId`] that conflicts with an already persisted event.
+    DuplicateEvent(EventId),
+    /// Underlying persistence adapter failed with a descriptive diagnostic message.
+    Backend(String),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DuplicateEvent(id) => write!(f, "event id {id} is already persisted"),
+            Self::Backend(message) => write!(f, "event log store backend error: {message}"),
+        }
+    }
+}
+
+impl core::error::Error for StoreError {}
+
+/// Injectable persistence boundary for accepted [`Fact`]s and rejected [`EventId`]s.
+pub trait EventLogStore {
+    /// Load the full durable [`EventLogSnapshot`] for replay recovery.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the backing store cannot be read.
+    fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError>;
+
+    /// Durably append one sealed [`Accepted`] [`Fact`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when persistence fails or the [`EventId`] conflicts.
+    fn persist_accepted(&mut self, event: &Accepted<Fact>) -> Result<(), StoreError>;
+
+    /// Durably record one permanently rejected [`EventId`] and its refusal reason.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when persistence fails or the [`EventId`] is already accepted.
+    fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError>;
+}
+
+/// Pure, deterministic in-memory [`EventLogStore`] for tests and simulation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InMemoryEventLogStore {
+    accepted: Vec<Accepted<Fact>>,
+    accepted_ids: BTreeSet<EventId>,
+    rejected: Vec<(EventId, String)>,
+    rejected_ids: BTreeSet<EventId>,
+}
+
+impl InMemoryEventLogStore {
+    /// Create an empty [`InMemoryEventLogStore`].
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            accepted: Vec::new(),
+            accepted_ids: BTreeSet::new(),
+            rejected: Vec::new(),
+            rejected_ids: BTreeSet::new(),
+        }
+    }
+
+    /// Borrow all persisted [`Accepted`] [`Fact`]s in append order.
+    #[inline]
+    #[must_use]
+    pub fn accepted(&self) -> &[Accepted<Fact>] {
+        &self.accepted
+    }
+
+    /// Borrow all persisted `(EventId, reason)` refusal pairs in append order.
+    #[inline]
+    #[must_use]
+    pub fn rejected_reasons(&self) -> &[(EventId, String)] {
+        &self.rejected
+    }
+
+    /// Return `true` when zero accepted or rejected events have been persisted.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.accepted.is_empty() && self.rejected.is_empty()
+    }
+}
+
+impl EventLogStore for InMemoryEventLogStore {
+    fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+        Ok(EventLogSnapshot {
+            accepted: self.accepted.clone(),
+            rejected: self.rejected.iter().map(|(id, _)| *id).collect(),
+        })
+    }
+
+    fn persist_accepted(&mut self, event: &Accepted<Fact>) -> Result<(), StoreError> {
+        let id = event.id();
+        if self.accepted_ids.contains(&id) || self.rejected_ids.contains(&id) {
+            return Err(StoreError::DuplicateEvent(id));
+        }
+        let _ = self.accepted_ids.insert(id);
+        self.accepted.push(event.clone());
+        Ok(())
+    }
+
+    fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
+        if self.accepted_ids.contains(&id) {
+            return Err(StoreError::DuplicateEvent(id));
+        }
+        if self.rejected_ids.insert(id) {
+            self.rejected.push((id, reason.to_owned()));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use symbiote_context::ContextId;
+    use symbiote_event_log::{Accepted, EventId, Proposal};
+    use symbiote_kernel::{CapabilityId, Command, ExecutionState, Fact, SessionId};
+    use symbiote_petri::{
+        GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
+    };
+
+    use super::{EventLogSnapshot, EventLogStore, InMemoryEventLogStore, StoreError};
+
+    fn sample_accepted(seq: u64) -> Option<Accepted<Fact>> {
+        let p1 = PlaceId::const_new::<1>();
+        let p2 = PlaceId::const_new::<2>();
+        let t1 = TransitionId::const_new::<1>();
+        Transition::try_atomic(
+            t1,
+            vec![InputPort::dependency(p1, None)],
+            vec![p2],
+            CapabilityId::const_new::<1>(),
+        )
+        .ok()
+        .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+        .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok())
+        .zip(EventId::try_new(1, seq).ok())
+        .and_then(|(workflow, id)| {
+            let mut state = ExecutionState::new();
+            state
+                .apply(Proposal::new(
+                    id,
+                    Command::StartSession {
+                        session: SessionId::const_new::<1>(),
+                        workflow,
+                        initial_context_id: ContextId::const_new::<1>(),
+                        entry_outcome: GuardTag::const_new::<1>(),
+                    },
+                ))
+                .ok()
+        })
+    }
+
+    mod event_log_snapshot {
+        use super::*;
+
+        #[test]
+        fn starts_empty_and_reports_non_empty_after_insert() {
+            let mut snap = EventLogSnapshot::new();
+            assert!(snap.is_empty());
+            assert_eq!(snap, EventLogSnapshot::default());
+            let checked = EventId::try_new(1, 1).ok().zip(sample_accepted(2)).map(|(eid, ev)| {
+                snap.rejected.push(eid);
+                assert!(!snap.is_empty());
+                let with_acc = EventLogSnapshot { accepted: vec![ev], rejected: Vec::new() };
+                assert!(!with_acc.is_empty());
+            });
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod store_error {
+        use super::*;
+
+        #[test]
+        fn displays_all_variants() {
+            let checked = EventId::try_new(1, 7).ok().map(|id| {
+                let dup = StoreError::DuplicateEvent(id);
+                assert!(dup.to_string().contains("1:7"));
+                let backend = StoreError::Backend("disk full".to_owned());
+                assert!(backend.to_string().contains("disk full"));
+            });
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod in_memory_event_log_store {
+        use super::*;
+
+        #[test]
+        fn persists_accepted_and_rejected_and_detects_conflicts() {
+            let mut store = InMemoryEventLogStore::new();
+            assert!(store.is_empty());
+            assert_eq!(store, InMemoryEventLogStore::default());
+            assert_eq!(store.accepted(), &[]);
+            assert_eq!(store.rejected_reasons(), &[]);
+            assert_eq!(store.load_snapshot(), Ok(EventLogSnapshot::new()));
+
+            let checked = sample_accepted(1)
+                .zip(EventId::try_new(2, 1).ok())
+                .zip(sample_accepted(2))
+                .map(|((ev1, rej_id), ev2)| {
+                    assert_eq!(store.persist_accepted(&ev1), Ok(()));
+                    assert!(!store.is_empty());
+                    assert_eq!(store.accepted(), core::slice::from_ref(&ev1));
+                    assert_eq!(
+                        store.persist_accepted(&ev1),
+                        Err(StoreError::DuplicateEvent(ev1.id()))
+                    );
+                    assert_eq!(
+                        store.persist_rejected(ev1.id(), "conflict"),
+                        Err(StoreError::DuplicateEvent(ev1.id()))
+                    );
+
+                    assert_eq!(store.persist_rejected(rej_id, "stale report"), Ok(()));
+                    assert_eq!(store.persist_rejected(rej_id, "duplicate ignore"), Ok(()));
+                    assert_eq!(store.rejected_reasons(), &[(rej_id, "stale report".to_owned())]);
+
+                    let mut conflict_store = InMemoryEventLogStore::new();
+                    assert_eq!(conflict_store.persist_rejected(ev2.id(), "rejected first"), Ok(()));
+                    assert!(!conflict_store.is_empty());
+                    assert_eq!(
+                        conflict_store.persist_accepted(&ev2),
+                        Err(StoreError::DuplicateEvent(ev2.id()))
+                    );
+
+                    let snap = store.load_snapshot();
+                    assert_eq!(
+                        snap,
+                        Ok(EventLogSnapshot { accepted: vec![ev1], rejected: vec![rej_id] })
+                    );
+                });
+            assert_eq!(checked, Some(()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use proptest::prelude::*;
+    use symbiote_event_log::EventId;
+
+    use super::{EventLogStore, InMemoryEventLogStore};
+
+    mod in_memory_event_log_store {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn persists_distinct_rejected_ids_idempotently_in_first_seen_order(
+                seqs in prop::collection::vec(1u64..=32, 0..=24)
+            ) {
+                let mut store = InMemoryEventLogStore::new();
+                let mut expected = Vec::new();
+                for seq in seqs {
+                    if let Ok(id) = EventId::try_new(1, seq) {
+                        prop_assert_eq!(store.persist_rejected(id, "refused"), Ok(()));
+                        if !expected.contains(&id) {
+                            expected.push(id);
+                        }
+                    }
+                }
+                let snap = store.load_snapshot();
+                prop_assert!(snap.is_ok());
+                if let Ok(snapshot) = snap {
+                    prop_assert_eq!(snapshot.rejected, expected);
+                    prop_assert!(snapshot.accepted.is_empty());
+                }
+            }
+        }
+    }
+}

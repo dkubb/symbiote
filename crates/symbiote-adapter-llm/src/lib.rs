@@ -1,0 +1,26 @@
+//! `OpenResponses` HTTP provider adapter for Symbiote.
+//!
+//! This Tier 3 crate implements an `OpenResponses` `/responses` `WorkerPort`
+//! using validated `verin` configuration, 1:1 Gateway DTOs, an injectable
+//! `HttpTransport` seam, and fail-closed Anti-Corruption Layer validation.
+
+#![forbid(unsafe_code)]
+
+mod config;
+mod gateway;
+mod transport;
+mod worker;
+
+pub use crate::config::{
+    DEFAULT_TIMEOUT_SECS, EndpointUrl, HttpScheme, HttpSchemeError, ModelName, OpenResponsesConfig,
+    TimeoutSecs,
+};
+pub use crate::gateway::{
+    ApiErrorDto, ContentPartDto, GatewayError, OutputItemDto, PROVIDER_RESPONSE_SCHEMA_NAME,
+    ResponsesRequestDto, ResponsesResponseDto, TextConfigDto, TextFormatDto,
+    build_responses_request, extract_output_text,
+};
+pub use crate::transport::{
+    CurlHttpTransport, FakeHttpTransport, HttpRequest, HttpResponse, HttpTransport, TransportError,
+};
+pub use crate::worker::OpenResponsesWorkerPort;
