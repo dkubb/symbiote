@@ -1023,15 +1023,18 @@ fn parse_block_scalar(
             cursor.advance();
             continue;
         }
+        let leading_sp = line_text.bytes().take_while(|&b| b == b' ').count();
+        if leading_sp < content_indent.unwrap_or(field_indent + 1)
+            && trim_yaml_ws_start(&line_text[leading_sp..]).starts_with('#')
+        {
+            break;
+        }
         let indent = block_line_indent(line_text, line_no, content_indent)?;
         if indent <= field_indent {
             break;
         }
         let base_indent = if let Some(ci) = content_indent {
             if indent < ci {
-                if line_text[indent..].starts_with('#') {
-                    break;
-                }
                 return Err(PlanParseError::YamlSyntax {
                     line: line_no,
                     detail: "inconsistent indentation inside block scalar".to_owned(),
@@ -2073,6 +2076,13 @@ tasks:
       Explicit content
     # Dedented comment terminates explicit block scalar
   status: pending
+- id: T-TAB
+  title: Tab-prefixed trail comment
+  description: |
+    hello
+    \t# literal tab-prefixed hash inside content
+\t# tab-prefixed comment terminates scalar
+  status: pending
 ";
             let graph = TaskGraph::from_str(doc)?;
             assert_eq!(
@@ -2086,6 +2096,12 @@ tasks:
                     .get(&TaskId::from_str("T-B")?)
                     .and_then(|t| t.description().map(TaskDescription::as_str)),
                 Some("Explicit content")
+            );
+            assert_eq!(
+                graph
+                    .get(&TaskId::from_str("T-TAB")?)
+                    .and_then(|t| t.description().map(TaskDescription::as_str)),
+                Some("hello\n\t# literal tab-prefixed hash inside content")
             );
             // Content cannot resume after a terminating dedented comment.
             assert!(matches!(
