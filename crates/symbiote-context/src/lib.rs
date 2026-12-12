@@ -194,6 +194,42 @@ impl<Item: Clone> Context<Item> {
     }
 }
 
+impl<Item: Clone + PartialEq + Eq> Context<Item> {
+    /// Joins contexts in declared input-port order.
+    ///
+    /// This method emits the longest common prefix once and then appends each
+    /// input suffix in the exact order of `inputs_in_port_order`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContextError::EmptyJoin`] when `inputs_in_port_order` is empty.
+    /// Returns [`ContextError::LimitExceeded`] when the combined item count
+    /// exceeds [`MAX_CONTEXT_ITEMS`], without allocating an oversized vector.
+    pub fn join(inputs_in_port_order: &[&Self]) -> Result<Self, ContextError> {
+        let Some((first, _)) = inputs_in_port_order.split_first() else {
+            return Err(ContextError::EmptyJoin);
+        };
+        let slices: Vec<&[Item]> = inputs_in_port_order.iter().map(|ctx| ctx.items()).collect();
+        let prefix_len = common_prefix_len(&slices);
+
+        let mut total_len = prefix_len;
+        for slice in &slices {
+            let suffix_len = slice.len() - prefix_len;
+            if suffix_len > MAX_CONTEXT_ITEMS - total_len {
+                return Err(ContextError::LimitExceeded);
+            }
+            total_len += suffix_len;
+        }
+
+        let mut joined = Vec::with_capacity(total_len);
+        joined.extend_from_slice(&first.items()[..prefix_len]);
+        for slice in &slices {
+            joined.extend_from_slice(&slice[prefix_len..]);
+        }
+        Ok(Self { items: joined })
+    }
+}
+
 /// Computes the length of the longest common prefix across all `inputs`.
 ///
 /// Returns `0` when `inputs` is empty.
@@ -392,6 +428,60 @@ mod tests {
         assert_eq!(common_prefix_len(&[&[1_u64, 2][..], &[3, 4][..]]), 0);
     }
 
+    /// Bound to `spec/features/context.feature` (`@CTX-009`).
+    #[test]
+    fn ctx_009_join_rejects_empty_input_slice() {
+        let empty: &[&Context<u64>] = &[];
+        assert_eq!(Context::join(empty), Err(ContextError::EmptyJoin));
+    }
+
+    /// Bound to `spec/features/context.feature` (`@CTX-010`).
+    #[test]
+    fn ctx_010_join_singleton_is_identity() {
+        let single = Context::try_new(vec![1_u64, 2, 3]);
+        assert_eq!(single.as_ref().map(|ctx| Context::join(&[ctx])), Ok(single.clone()));
+    }
+
+    /// Bound to `spec/features/context.feature` (`@CTX-011`).
+    #[test]
+    fn ctx_011_join_deduplicates_longest_common_prefix() {
+        let left = Context::try_new(vec![1_u64, 2, 3]);
+        let right = Context::try_new(vec![1_u64, 2, 4]);
+        let expected = Context::try_new(vec![1_u64, 2, 3, 4]);
+        assert_eq!(
+            left.as_ref().ok().zip(right.as_ref().ok()).map(|(l, r)| Context::join(&[l, r])),
+            Some(expected)
+        );
+    }
+
+    /// Bound to `spec/features/context.feature` (`@CTX-012`).
+    #[test]
+    fn ctx_012_join_preserves_declared_port_order() {
+        let a = Context::try_new(vec![1_u64, 2]);
+        let b = Context::try_new(vec![1_u64, 3]);
+        let ab = Context::try_new(vec![1_u64, 2, 3]);
+        let ba = Context::try_new(vec![1_u64, 3, 2]);
+        assert_eq!(
+            a.as_ref().ok().zip(b.as_ref().ok()).map(|(lhs, rhs)| Context::join(&[lhs, rhs])),
+            Some(ab)
+        );
+        assert_eq!(
+            b.as_ref().ok().zip(a.as_ref().ok()).map(|(lhs, rhs)| Context::join(&[lhs, rhs])),
+            Some(ba)
+        );
+    }
+
+    /// Bound to `spec/features/context.feature` (`@CTX-013`).
+    #[test]
+    fn ctx_013_join_rejects_combined_length_above_max() {
+        let a = Context::try_new(vec![1_u64; 200]);
+        let b = Context::try_new(vec![2_u64; 100]);
+        assert_eq!(
+            a.as_ref().ok().zip(b.as_ref().ok()).map(|(lhs, rhs)| Context::join(&[lhs, rhs])),
+            Some(Err(ContextError::LimitExceeded))
+        );
+    }
+
     #[cfg(feature = "serde")]
     #[test]
     fn context_and_id_serde_round_trip_and_dos_cap() {
@@ -471,6 +561,34 @@ mod tests {
                 .iter()
                 .any(|slice| slice.len() > prefix && slices[0].len() > prefix && slice[prefix] != slices[0][prefix]);
             prop_assert!(at_shortest || differs_at_prefix);
+        }
+
+        #[test]
+        fn prop_join_matches_lcp_and_port_order_and_bound(
+            raw_inputs in prop::collection::vec(prop::collection::vec(0_u8..4, 0..=80), 1..=6),
+        ) {
+            let contexts: Vec<Context<u8>> = raw_inputs
+                .iter()
+                .filter_map(|items| Context::try_new(items.clone()).ok())
+                .collect();
+            prop_assert_eq!(contexts.len(), raw_inputs.len());
+            let refs: Vec<&Context<u8>> = contexts.iter().collect();
+            let slices: Vec<&[u8]> = contexts.iter().map(Context::items).collect();
+            let prefix = common_prefix_len(&slices);
+
+            let mut expected = Vec::new();
+            expected.extend_from_slice(&slices[0][..prefix]);
+            for slice in &slices {
+                expected.extend_from_slice(&slice[prefix..]);
+            }
+
+            let joined = Context::join(&refs);
+            if expected.len() <= MAX_CONTEXT_ITEMS {
+                prop_assert_eq!(joined.as_ref().map(Context::items), Ok(expected.as_slice()));
+                prop_assert!(joined.as_ref().is_ok_and(|ctx| ctx.len() <= MAX_CONTEXT_ITEMS));
+            } else {
+                prop_assert_eq!(joined, Err(ContextError::LimitExceeded));
+            }
         }
     }
 }

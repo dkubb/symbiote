@@ -49,3 +49,35 @@ Feature: Bounded Context values, join, and EffectiveInput keys
     When the caller computes common_prefix_len
     Then common_prefix_len returns 2
     And an empty slice list returns 0
+
+  @CTX-009
+  Scenario: Context join rejects an empty input slice
+    Given an empty list of Context inputs
+    When the caller invokes Context::join
+    Then join returns ContextError::EmptyJoin
+
+  @CTX-010
+  Scenario: Context join on one Context returns an equal Context
+    Given one Context containing items 1, 2, and 3
+    When the caller invokes Context::join on that single Context
+    Then join returns a Context equal to [1, 2, 3]
+
+  @CTX-011
+  Scenario: Context join deduplicates the longest common prefix once
+    Given Context [1, 2, 3] on port 0 and Context [1, 2, 4] on port 1
+    When the caller invokes Context::join in port order
+    Then join returns [1, 2, 3, 4]
+
+  @CTX-012
+  Scenario: Context join preserves declared input-port order
+    Given Context [1, 2] and Context [1, 3]
+    When the caller joins [1, 2] before [1, 3]
+    Then join returns [1, 2, 3]
+    And when the caller joins [1, 3] before [1, 2]
+    Then join returns [1, 3, 2]
+
+  @CTX-013
+  Scenario: Context join rejects combined length above MAX_CONTEXT_ITEMS
+    Given Context A with 200 distinct items and Context B with 100 distinct items sharing no prefix
+    When the caller invokes Context::join
+    Then join returns ContextError::LimitExceeded

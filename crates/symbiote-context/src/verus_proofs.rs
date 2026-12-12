@@ -405,4 +405,299 @@ verin::verus! {
         }
         prefix_len
     }
+
+    /// Lifts a slice of [`Context`] references into a sequence of item sequences.
+    pub open spec fn spec_context_views<T>(inputs: Seq<&Context<T>>) -> Seq<Seq<T>> {
+        Seq::new(inputs.len(), |k: int| inputs[k]@)
+    }
+
+    /// Concatenates the suffixes `inputs[k][p..]` for `0 <= k < count` in declared port order.
+    pub open spec fn spec_suffix_concat_upto<T>(inputs: Seq<Seq<T>>, p: int, count: int) -> Seq<T>
+        decreases count,
+    {
+        if count <= 0 || inputs.len() == 0 {
+            Seq::empty()
+        } else {
+            let prev = spec_suffix_concat_upto(inputs, p, count - 1);
+            let cur = inputs[count - 1];
+            prev + cur.subrange(p, cur.len() as int)
+        }
+    }
+
+    /// Concatenates all suffixes `inputs[k][p..]` in declared port order.
+    pub open spec fn spec_suffix_concat<T>(inputs: Seq<Seq<T>>, p: int) -> Seq<T> {
+        spec_suffix_concat_upto(inputs, p, inputs.len() as int)
+    }
+
+    /// Specification of longest-common-prefix join in declared port order.
+    pub open spec fn spec_join<T>(inputs: Seq<Seq<T>>) -> Seq<T> {
+        if inputs.len() == 0 {
+            Seq::empty()
+        } else {
+            let p = spec_common_prefix_len(inputs);
+            inputs[0].subrange(0, p) + spec_suffix_concat(inputs, p)
+        }
+    }
+
+    /// Law 3: Joining a single context returns an equal context.
+    pub proof fn join_singleton_is_identity<T>(single: Seq<T>)
+        ensures
+            spec_join(seq![single]) =~= single,
+    {
+        let inputs = seq![single];
+        let p = spec_common_prefix_len(inputs);
+        assert(p == single.len() as int);
+        assert(spec_suffix_concat_upto(inputs, p, 0) =~= Seq::<T>::empty());
+        assert(inputs[0].subrange(p, inputs[0].len() as int) =~= Seq::<T>::empty());
+        assert(spec_suffix_concat(inputs, p) =~= Seq::<T>::empty());
+        assert(inputs[0].subrange(0, p) =~= single);
+        assert(spec_join(inputs) =~= single);
+    }
+
+    /// Law 4: Join emits the common prefix once followed by suffixes in declared port order.
+    pub proof fn join_preserves_common_prefix_and_port_order<T>(inputs: Seq<Seq<T>>)
+        requires
+            inputs.len() > 0,
+        ensures
+            ({
+                let p = spec_common_prefix_len(inputs);
+                let out = spec_join(inputs);
+                p <= out.len()
+                    && out.subrange(0, p) =~= inputs[0].subrange(0, p)
+                    && out.subrange(p, out.len() as int) =~= spec_suffix_concat(inputs, p)
+            }),
+    {
+        common_prefix_is_prefix_of_all(inputs);
+        let p = spec_common_prefix_len(inputs);
+        assert(0 <= p && p <= inputs[0].len());
+        let pref = inputs[0].subrange(0, p);
+        let sufs = spec_suffix_concat(inputs, p);
+        let out = pref + sufs;
+        assert(out == spec_join(inputs));
+        assert(pref.len() == p);
+        assert(out.subrange(0, p) =~= pref);
+        assert(out.subrange(p, out.len() as int) =~= sufs);
+    }
+
+    /// Law 5: Every admitted join respects `MAX_CONTEXT_ITEMS`.
+    pub proof fn join_respects_bound<T>(inputs: Seq<Seq<T>>)
+        requires
+            inputs.len() > 0,
+            spec_join(inputs).len() <= MAX_CONTEXT_ITEMS,
+        ensures
+            spec_join(inputs).len() <= MAX_CONTEXT_ITEMS,
+    {
+    }
+
+    /// Length decomposition of [`spec_suffix_concat_upto`] at step `count`.
+    proof fn lemma_suffix_concat_upto_step<T>(inputs: Seq<Seq<T>>, p: int, count: int)
+        requires
+            1 <= count && count <= inputs.len(),
+            spec_is_common_prefix(inputs, p),
+        ensures
+            spec_suffix_concat_upto(inputs, p, count)
+                =~= spec_suffix_concat_upto(inputs, p, count - 1)
+                    + inputs[count - 1].subrange(p, inputs[count - 1].len() as int),
+            spec_suffix_concat_upto(inputs, p, count).len()
+                == spec_suffix_concat_upto(inputs, p, count - 1).len()
+                    + (inputs[count - 1].len() - p),
+    {
+        assert(p <= inputs[count - 1].len());
+    }
+
+    /// Monotonicity of [`spec_suffix_concat_upto`] length as `count` increases.
+    proof fn lemma_suffix_concat_upto_mono<T>(inputs: Seq<Seq<T>>, p: int, lo: int, hi: int)
+        requires
+            0 <= lo && lo <= hi && hi <= inputs.len(),
+            spec_is_common_prefix(inputs, p),
+        ensures
+            spec_suffix_concat_upto(inputs, p, lo).len()
+                <= spec_suffix_concat_upto(inputs, p, hi).len(),
+        decreases hi - lo,
+    {
+        if lo < hi {
+            lemma_suffix_concat_upto_mono(inputs, p, lo, hi - 1);
+            lemma_suffix_concat_upto_step(inputs, p, hi);
+        }
+    }
+
+    /// Verified executable longest-common-prefix join over `&[&Context<u64>]`.
+    ///
+    /// Proves empty-input rejection, maximal common prefix extraction, exact
+    /// declared port-order suffix concatenation, singleton identity, and
+    /// `MAX_CONTEXT_ITEMS` bound enforcement with zero `requires`.
+    pub fn exec_join_u64(
+        inputs_in_port_order: &[&Context<u64>],
+    ) -> (out: Result<Context<u64>, ContextError>)
+        ensures
+            inputs_in_port_order@.len() == 0 ==> out == Err(ContextError::EmptyJoin),
+            out matches Err(ContextError::EmptyJoin) ==> inputs_in_port_order@.len() == 0,
+            out matches Err(ContextError::LimitExceeded) ==> (
+                inputs_in_port_order@.len() > 0
+                && spec_join(spec_context_views(inputs_in_port_order@)).len() > MAX_CONTEXT_ITEMS
+            ),
+            out matches Ok(ctx) ==> (
+                inputs_in_port_order@.len() > 0
+                && ctx@.len() <= MAX_CONTEXT_ITEMS
+                && ctx@ =~= spec_join(spec_context_views(inputs_in_port_order@))
+                && ({
+                    let views = spec_context_views(inputs_in_port_order@);
+                    let p = spec_common_prefix_len(views);
+                    p <= ctx@.len()
+                        && ctx@.subrange(0, p) =~= views[0].subrange(0, p)
+                        && ctx@.subrange(p, ctx@.len() as int) =~= spec_suffix_concat(views, p)
+                })
+                && (inputs_in_port_order@.len() == 1 ==> ctx@ =~= inputs_in_port_order@[0]@)
+            ),
+    {
+        if inputs_in_port_order.len() == 0 {
+            return Err(ContextError::EmptyJoin);
+        }
+        let ghost views = spec_context_views(inputs_in_port_order@);
+        let mut slices: Vec<&[u64]> = Vec::new();
+        let mut s_idx: usize = 0;
+        while s_idx < inputs_in_port_order.len()
+            invariant
+                s_idx <= inputs_in_port_order@.len(),
+                slices@.len() == s_idx,
+                views == spec_context_views(inputs_in_port_order@),
+                forall|k: int|
+                    0 <= k && k < s_idx ==> (
+                        (#[trigger] slices@[k])@ == views[k]
+                        && slices@[k]@.len() <= MAX_CONTEXT_ITEMS
+                    ),
+            decreases inputs_in_port_order@.len() - s_idx,
+        {
+            slices.push(inputs_in_port_order[s_idx].items());
+            s_idx = s_idx + 1;
+        }
+        proof {
+            assert(spec_slice_views(slices@) =~= views);
+        }
+        let prefix_len = exec_common_prefix_len_u64(slices.as_slice());
+
+        let mut total_len: usize = prefix_len;
+        let mut c_idx: usize = 0;
+        proof {
+            assert(spec_is_common_prefix(views, prefix_len as int));
+            assert(slices@[0]@.len() <= MAX_CONTEXT_ITEMS);
+            assert(views[0] == slices@[0]@);
+            assert(prefix_len <= MAX_CONTEXT_ITEMS);
+        }
+        while c_idx < slices.len()
+            invariant
+                c_idx <= slices@.len(),
+                slices@.len() == inputs_in_port_order@.len(),
+                inputs_in_port_order@.len() > 0,
+                views == spec_context_views(inputs_in_port_order@),
+                spec_slice_views(slices@) =~= views,
+                prefix_len as int == spec_common_prefix_len(views),
+                spec_is_common_prefix(views, prefix_len as int),
+                total_len <= MAX_CONTEXT_ITEMS,
+                total_len as int
+                    == prefix_len as int
+                        + spec_suffix_concat_upto(views, prefix_len as int, c_idx as int).len(),
+            decreases slices@.len() - c_idx,
+        {
+            let slice = slices[c_idx];
+            proof {
+                assert(views[c_idx as int] == slice@);
+                assert(prefix_len as int <= views[c_idx as int].len());
+            }
+            let suffix_len = slice.len() - prefix_len;
+            if suffix_len > MAX_CONTEXT_ITEMS - total_len {
+                proof {
+                    lemma_suffix_concat_upto_step(views, prefix_len as int, (c_idx + 1) as int);
+                    lemma_suffix_concat_upto_mono(
+                        views,
+                        prefix_len as int,
+                        (c_idx + 1) as int,
+                        views.len() as int,
+                    );
+                    assert(views[0].subrange(0, prefix_len as int).len() == prefix_len as int);
+                    assert(spec_join(views).len() > MAX_CONTEXT_ITEMS);
+                }
+                return Err(ContextError::LimitExceeded);
+            }
+            total_len = total_len + suffix_len;
+            c_idx = c_idx + 1;
+            proof {
+                lemma_suffix_concat_upto_step(views, prefix_len as int, c_idx as int);
+            }
+        }
+
+        let first_slice = slices[0];
+        let mut joined: Vec<u64> = Vec::new();
+        let mut p_idx: usize = 0;
+        while p_idx < prefix_len
+            invariant
+                p_idx <= prefix_len,
+                prefix_len <= first_slice@.len(),
+                first_slice@ == views[0],
+                joined@ =~= views[0].subrange(0, p_idx as int),
+            decreases prefix_len - p_idx,
+        {
+            joined.push(first_slice[p_idx]);
+            p_idx = p_idx + 1;
+            proof {
+                assert(joined@ =~= views[0].subrange(0, p_idx as int));
+            }
+        }
+
+        let mut port_idx: usize = 0;
+        while port_idx < slices.len()
+            invariant
+                port_idx <= slices@.len(),
+                slices@.len() == inputs_in_port_order@.len(),
+                inputs_in_port_order@.len() > 0,
+                views == spec_context_views(inputs_in_port_order@),
+                spec_slice_views(slices@) =~= views,
+                prefix_len as int == spec_common_prefix_len(views),
+                spec_is_common_prefix(views, prefix_len as int),
+                total_len <= MAX_CONTEXT_ITEMS,
+                total_len as int == spec_join(views).len(),
+                joined@
+                    =~= views[0].subrange(0, prefix_len as int)
+                        + spec_suffix_concat_upto(views, prefix_len as int, port_idx as int),
+            decreases slices@.len() - port_idx,
+        {
+            let slice = slices[port_idx];
+            proof {
+                assert(views[port_idx as int] == slice@);
+                assert(prefix_len as int <= slice@.len());
+            }
+            let ghost before_port = joined@;
+            let mut item_idx: usize = prefix_len;
+            while item_idx < slice.len()
+                invariant
+                    prefix_len <= item_idx && item_idx <= slice@.len(),
+                    joined@ =~= before_port + slice@.subrange(prefix_len as int, item_idx as int),
+                decreases slice@.len() - item_idx,
+            {
+                joined.push(slice[item_idx]);
+                item_idx = item_idx + 1;
+                proof {
+                    assert(joined@ =~= before_port + slice@.subrange(prefix_len as int, item_idx as int));
+                }
+            }
+            port_idx = port_idx + 1;
+            proof {
+                lemma_suffix_concat_upto_step(views, prefix_len as int, port_idx as int);
+                assert(joined@ =~= views[0].subrange(0, prefix_len as int)
+                    + spec_suffix_concat_upto(views, prefix_len as int, port_idx as int));
+            }
+        }
+
+        proof {
+            assert(joined@ =~= spec_join(views));
+            assert(joined@.len() <= MAX_CONTEXT_ITEMS);
+            join_preserves_common_prefix_and_port_order(views);
+            join_respects_bound(views);
+            if inputs_in_port_order@.len() == 1 {
+                assert(views =~= seq![inputs_in_port_order@[0]@]);
+                join_singleton_is_identity(inputs_in_port_order@[0]@);
+            }
+        }
+        Context::try_new(joined)
+    }
 }
