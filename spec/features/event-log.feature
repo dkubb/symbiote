@@ -35,6 +35,7 @@ Feature: Causal EventLog admission
     When producer 1 resubmits a Proposal with EventId 1:1
     Then EventLog::admit returns Refusal::RepeatedAcceptedId for EventId 1:1
     And EventLog keeps EventId 1:1 absent from the rejected set
+    And EventLog::admit_with_persist skips persistence for RepeatedAcceptedId and RepeatedRejectedId
 
   @EL-05
   Scenario: Refuse a Proposal when the domain check fails and consume its EventId

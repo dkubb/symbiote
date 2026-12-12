@@ -307,6 +307,15 @@ fn el10_restore_accepted_enforces_causal_invariants() -> Result<(), Box<dyn std:
     assert_eq!(err, Err(Refusal::MissingCause(missing_id)));
     assert!(log.contains_rejected(bad_id));
     assert!(!log.contains_accepted(bad_id));
+
+    let dup_acc = log.restore_accepted(root_id, TestFact::root("dup"));
+    assert_eq!(dup_acc, Err(Refusal::RepeatedAcceptedId(root_id)));
+    assert!(log.contains_accepted(root_id));
+    assert!(!log.contains_rejected(root_id));
+
+    let dup_rej = log.restore_accepted(bad_id, TestFact::root("dup-rej"));
+    assert_eq!(dup_rej, Err(Refusal::RepeatedRejectedId(bad_id)));
+    assert!(log.contains_rejected(bad_id));
     Ok(())
 }
 
@@ -455,28 +464,31 @@ fn admit_with_persist_leaves_log_unchanged_when_persistence_fails()
     assert_eq!(log, before_causal_reject);
     assert!(!log.contains_rejected(e3));
 
-    // RepeatedAcceptedId and RepeatedRejectedId invoke persist and preserve disjointness.
+    // RepeatedAcceptedId and RepeatedRejectedId do not mutate the log and must not invoke persist.
+    let mut repeat_persist_calls = 0usize;
     let dup_acc = log.admit_with_persist(
         Proposal::new(e1, TestFact::root("dup")),
         accept_all(),
-        |decision| {
-            assert_eq!(decision, Err((e1, &Refusal::RepeatedAcceptedId(e1))));
-            Ok::<(), &str>(())
+        |_decision| {
+            repeat_persist_calls += 1;
+            Err::<(), &str>("repeat accepted refusal must not invoke persist")
         },
     )?;
     assert_eq!(dup_acc, Err(Refusal::RepeatedAcceptedId(e1)));
+    assert_eq!(repeat_persist_calls, 0);
     assert!(log.contains_accepted(e1));
     assert!(!log.contains_rejected(e1));
 
     let dup_rej = log.admit_with_persist(
         Proposal::new(e2, TestFact::root("dup-rej")),
         accept_all(),
-        |decision| {
-            assert_eq!(decision, Err((e2, &Refusal::RepeatedRejectedId(e2))));
-            Ok::<(), &str>(())
+        |_decision| {
+            repeat_persist_calls += 1;
+            Err::<(), &str>("repeat rejected refusal must not invoke persist")
         },
     )?;
     assert_eq!(dup_rej, Err(Refusal::RepeatedRejectedId(e2)));
+    assert_eq!(repeat_persist_calls, 0);
     assert!(log.contains_rejected(e2));
 
     Ok(())

@@ -302,18 +302,21 @@ impl<E> EventLog<E> {
     }
 
     /// Validate a [`Proposal`], invoke `persist` with the sealed [`Accepted`]
-    /// fact or `(EventId, &Refusal)` before mutating this [`EventLog`], and
-    /// finalize the admission or refusal only when `persist` returns `Ok(())`.
+    /// fact or fresh `(EventId, &Refusal)` before mutating this [`EventLog`],
+    /// and finalize the admission or refusal only when `persist` returns
+    /// `Ok(())`.
     ///
-    /// Diagnostic metadata on `proposal` is stripped before minting an
-    /// [`Accepted`] fact. If `persist` returns `Err(err)`, this [`EventLog`]
-    /// remains unchanged.
+    /// Non-mutating repeat refusals ([`Refusal::RepeatedAcceptedId`] and
+    /// [`Refusal::RepeatedRejectedId`]) return `Ok(Err(refusal))` without
+    /// invoking `persist`. Diagnostic metadata on `proposal` is stripped before
+    /// minting an [`Accepted`] fact. If `persist` returns `Err(err)`, this
+    /// [`EventLog`] remains unchanged.
     ///
     /// # Errors
     ///
     /// Returns `Err(err)` when `persist` fails.
     /// Returns `Ok(Err(refusal))` when causal or domain checks reject the
-    /// proposal and `persist` succeeds.
+    /// proposal and `persist` succeeds (or is skipped for a repeat refusal).
     pub fn admit_with_persist<Diag, D, PErr>(
         &mut self,
         proposal: Proposal<E, Diag>,
@@ -339,8 +342,10 @@ impl<E> EventLog<E> {
                 Ok(Ok(accepted))
             }
             Err(refusal) => {
-                persist(Err((id, &refusal)))?;
-                self.record_fresh_refusal(id, &refusal);
+                if is_fresh_refusal(&refusal) {
+                    persist(Err((id, &refusal)))?;
+                    self.rejected.insert(id);
+                }
                 Ok(Err(refusal))
             }
         }
@@ -448,7 +453,7 @@ impl<E> EventLog<E> {
     }
 
     fn record_fresh_refusal<D>(&mut self, id: EventId, refusal: &Refusal<D>) {
-        if !matches!(refusal, Refusal::RepeatedAcceptedId(_) | Refusal::RepeatedRejectedId(_)) {
+        if is_fresh_refusal(refusal) {
             self.rejected.insert(id);
         }
     }
@@ -461,6 +466,10 @@ impl<E> EventLog<E> {
         self.accepted_index.insert(id, next_idx);
         self.causal_clocks.push(clock);
     }
+}
+
+fn is_fresh_refusal<D>(refusal: &Refusal<D>) -> bool {
+    !matches!(refusal, Refusal::RepeatedAcceptedId(_) | Refusal::RepeatedRejectedId(_))
 }
 
 fn merge_causal_clock(
