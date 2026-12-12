@@ -1,6 +1,7 @@
 //! Steppable `Runtime` `Coordinator` wiring kernel, scheduler, and five effect ports.
 
 use core::fmt;
+use std::collections::BTreeSet;
 
 use symbiote_atlas::PatternCatalog;
 use symbiote_context::{Context, ContextError, ContextId, ContextStore};
@@ -257,6 +258,7 @@ pub struct Coordinator<Item, S, P, W, E, R = CausalFifoRanker, C = NoopContextSi
     context_sink: C,
     pending_report: Option<WorkerReport<Item>>,
     pending_dispatch_failure: Option<JobId>,
+    recovered_jobs: BTreeSet<JobId>,
 }
 
 impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R, NoopContextSink> {
@@ -299,6 +301,7 @@ impl<Item, S, P, W, E, R, C> Coordinator<Item, S, P, W, E, R, C> {
             context_sink,
             pending_report: None,
             pending_dispatch_failure: None,
+            recovered_jobs: BTreeSet::new(),
         }
     }
 
@@ -420,6 +423,7 @@ where
     ) -> Result<Self, RuntimeError> {
         let persisted = PersistedState::recover(store, &contexts)?;
         env.advance_past_state(&persisted.view());
+        let recovered_jobs = collect_recovered_active_jobs(persisted.view());
         Ok(Self {
             persisted,
             catalog,
@@ -430,6 +434,7 @@ where
             context_sink,
             pending_report: None,
             pending_dispatch_failure: None,
+            recovered_jobs,
         })
     }
 
@@ -494,8 +499,8 @@ where
 
     /// Mark a `Submitted` or `Running` `Job` as `InDoubt`, persisting [`Fact::JobInDoubt`].
     ///
-    /// Enables a recovered [`Coordinator`] whose process crashed between `JobSubmitted`
-    /// and worker dispatch to move any unowned `Submitted` `Job` into `InDoubt` for
+    /// Enables a recovered [`Coordinator`] whose process crashed while a `Job` was
+    /// `Submitted` or `Running` to move any unowned `Job` into `InDoubt` for
     /// standard reconciliation or [`Self::retry_job`].
     ///
     /// # Errors
@@ -504,7 +509,9 @@ where
     /// kernel admission, or persistence fails.
     pub fn mark_in_doubt(&mut self, job: JobId) -> Result<Accepted<Fact>, RuntimeError> {
         self.ensure_no_pending_dispatch_failure()?;
-        self.apply_coordinator_command(Command::MarkInDoubt { job })
+        let accepted = self.apply_coordinator_command(Command::MarkInDoubt { job })?;
+        let _ = self.recovered_jobs.remove(&job);
+        Ok(accepted)
     }
 
     /// Supersede an `InDoubt` `Job` into `Retried` using an accepted [`Fact::RetryEvidenceRecorded`]
@@ -582,15 +589,18 @@ where
     /// Follows strict step priority (emitting at most one accepted `Fact` per tick):
     /// 0. Flush any pending dispatch failure recorded after a rejected [`WorkerPort::dispatch`]
     ///    via [`Command::ReportFailure`] with [`FailureKind::CapabilityError`].
-    /// 1. Poll one [`WorkerReport`] from [`WorkerPort`] and admit or refuse cleanly.
-    /// 2. Admit an admissible pending `Splice` under the next strictly greater `RevisionId`,
+    /// 1. Poll one [`WorkerReport`] via [`WorkerPort::poll_durable_report`], admit or refuse
+    ///    cleanly, and acknowledge via [`WorkerPort::acknowledge_report`] only after persistence.
+    /// 2. Reconcile any recovered `Submitted` or `Running` `Job` whose [`WorkerPort::job_ownership`]
+    ///    reports [`crate::WorkerJobOwnership::Unknown`] via [`Command::MarkInDoubt`].
+    /// 3. Admit an admissible pending `Splice` under the next strictly greater `RevisionId`,
     ///    or reject an inadmissible pending `Splice` once via [`Command::RejectSplice`].
-    /// 3. Exit one ready child composite `ScopeInstance`.
-    /// 4. Enter one ready composite `Transition` with joined `Dependency` `Context`,
+    /// 4. Exit one ready child composite `ScopeInstance`.
+    /// 5. Enter one ready composite `Transition` with joined `Dependency` `Context`,
     ///    or reject composite entry once via [`Command::RejectCompositeEntry`] when
     ///    the joined `Dependency` `Context` exceeds `MAX_CONTEXT_ITEMS`.
-    /// 5. Materialize one ready atomic `Transition` as a `Created` `Job`.
-    /// 6. Run [`plan_submissions`] to submit and dispatch the highest-ranked `Created` `Job`,
+    /// 6. Materialize one ready atomic `Transition` as a `Created` `Job`.
+    /// 7. Run [`plan_submissions`] to submit and dispatch the highest-ranked `Created` `Job`,
     ///    or report `Blocked`, `Stuck`, `Completed`, or `Idle`.
     ///
     /// # Errors
@@ -608,10 +618,11 @@ where
         }
 
         if self.pending_report.is_none() {
-            self.pending_report = self.worker.poll_report().map(normalize_worker_report);
+            self.pending_report = self.worker.poll_durable_report().map(normalize_worker_report);
         }
         if let Some(report) = self.pending_report.as_ref() {
             self.ensure_event_log_capacity()?;
+            let report_job = report.job_id();
             let command = translate_worker_report(
                 &self.persisted,
                 &self.catalog,
@@ -619,7 +630,13 @@ where
                 &mut self.context_sink,
                 report,
             )?;
-            return self.admit_pending_worker_command(command);
+            return self.admit_pending_worker_command(report_job, command);
+        }
+
+        if let Some(job) = self.next_unowned_recovered_job() {
+            let accepted = self.apply_coordinator_command(Command::MarkInDoubt { job })?;
+            let _ = self.recovered_jobs.remove(&job);
+            return Ok(TickOutcome::Progressed(accepted));
         }
 
         if let Some((scope, source_result_event)) =
@@ -672,8 +689,20 @@ where
         self.schedule_or_diagnose()
     }
 
+    fn next_unowned_recovered_job(&mut self) -> Option<JobId> {
+        let view = self.persisted.view();
+        self.recovered_jobs.retain(|job| {
+            matches!(
+                view.job(*job).map(|rec| rec.phase),
+                Some(JobPhase::Submitted | JobPhase::Running)
+            )
+        });
+        self.recovered_jobs.iter().copied().find(|&job| !self.worker.job_ownership(job).is_owned())
+    }
+
     fn admit_pending_worker_command(
         &mut self,
+        report_job: JobId,
         command: Command,
     ) -> Result<TickOutcome, RuntimeError> {
         self.env.next_event_id(WORKER_PRODUCER).map_err(RuntimeError::Env).and_then(|event_id| {
@@ -683,10 +712,12 @@ where
                 |outcome| match outcome {
                     PersistedOutcome::Accepted(accepted) => {
                         self.pending_report = None;
+                        self.worker.acknowledge_report(report_job);
                         TickOutcome::Progressed(accepted)
                     }
                     PersistedOutcome::Refused { id, refusal } => {
                         self.pending_report = None;
+                        self.worker.acknowledge_report(report_job);
                         TickOutcome::ReportRefused { id, reason: refusal.to_string() }
                     }
                 },
@@ -778,6 +809,21 @@ where
             }
         }
     }
+}
+
+fn collect_recovered_active_jobs(view: ExecutionView<'_>) -> BTreeSet<JobId> {
+    let mut active = BTreeSet::new();
+    for accepted in view.event_log().accepted() {
+        if let Fact::JobSubmitted { job, .. } = accepted.payload()
+            && matches!(
+                view.job(*job).map(|rec| rec.phase),
+                Some(JobPhase::Submitted | JobPhase::Running)
+            )
+        {
+            let _ = active.insert(*job);
+        }
+    }
+    active
 }
 
 fn verify_recovered_contexts<Item>(
@@ -915,7 +961,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
+    use std::collections::{BTreeSet, VecDeque};
 
     use symbiote_atlas::{
         InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, composite_step,
@@ -936,7 +982,7 @@ mod tests {
     };
 
     use super::{COORDINATOR_PRODUCER, Coordinator, RuntimeError, TickOutcome, WORKER_PRODUCER};
-    use crate::domain::TickKind;
+    use crate::domain::{TickKind, WorkerJobOwnership};
     use crate::env::{DeterministicEnv, EnvError};
     use crate::event_store::{EventLogSnapshot, EventLogStore, InMemoryEventLogStore, StoreError};
     use crate::worker::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};
@@ -2995,6 +3041,7 @@ mod tests {
                     context_sink: super::super::NoopContextSink,
                     pending_report: None,
                     pending_dispatch_failure: None,
+                    recovered_jobs: BTreeSet::new(),
                 };
                 let tag = GuardTag::const_new::<1>();
                 let j1 = JobId::const_new::<1>();
@@ -3265,6 +3312,7 @@ mod tests {
                     context_sink: super::super::NoopContextSink,
                     pending_report: None,
                     pending_dispatch_failure: None,
+                    recovered_jobs: BTreeSet::new(),
                 };
                 let init_ctx = Context::try_new(vec!["goal".to_owned()]).ok()?;
                 assert_eq!(
@@ -3292,6 +3340,7 @@ mod tests {
                     context_sink: super::super::NoopContextSink,
                     pending_report: None,
                     pending_dispatch_failure: None,
+                    recovered_jobs: BTreeSet::new(),
                 };
                 atomic_coord
                     .start_session(SessionId::const_new::<2>(), wf.clone(), init_ctx.clone(), tag)
@@ -3318,6 +3367,7 @@ mod tests {
                     context_sink: super::super::NoopContextSink,
                     pending_report: None,
                     pending_dispatch_failure: None,
+                    recovered_jobs: BTreeSet::new(),
                 };
                 comp_coord
                     .start_session(SessionId::const_new::<3>(), comp_wf, init_ctx, tag)
@@ -3355,6 +3405,7 @@ mod tests {
                     context_sink: super::super::NoopContextSink,
                     pending_report: None,
                     pending_dispatch_failure: None,
+                    recovered_jobs: BTreeSet::new(),
                 };
                 coord.start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag).ok()?;
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
@@ -3710,6 +3761,195 @@ mod tests {
             });
             assert_eq!(checked, Some(()));
         }
+
+        #[derive(Debug, Default, Clone)]
+        struct DurableMockWorker {
+            in_flight: BTreeSet<JobId>,
+            reports: VecDeque<WorkerReport<String>>,
+            unacked: Option<WorkerReport<String>>,
+            acked: Vec<JobId>,
+        }
+
+        impl WorkerPort<String> for DurableMockWorker {
+            fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+                let _ = self.in_flight.insert(job.job_id);
+                Ok(())
+            }
+
+            fn send_cancel(&mut self, _job: JobId) {}
+
+            fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+                if let Some(report) = self.unacked.take() {
+                    return Some(report);
+                }
+                self.reports.pop_front()
+            }
+
+            fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+                if let Some(report) = self.unacked.as_ref() {
+                    return Some(report.clone());
+                }
+                let next = self.reports.pop_front()?;
+                if matches!(next, WorkerReport::Succeeded { .. } | WorkerReport::Failed { .. }) {
+                    let _ = self.in_flight.remove(&next.job_id());
+                }
+                self.unacked = Some(next.clone());
+                Some(next)
+            }
+
+            fn acknowledge_report(&mut self, job: JobId) {
+                if self.unacked.as_ref().is_some_and(|r| r.job_id() == job) {
+                    self.unacked = None;
+                    self.acked.push(job);
+                }
+            }
+
+            fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+                if self.unacked.as_ref().is_some_and(|r| r.job_id() == job)
+                    || self.in_flight.contains(&job)
+                    || self.reports.iter().any(|r| r.job_id() == job)
+                {
+                    WorkerJobOwnership::Owned
+                } else {
+                    WorkerJobOwnership::Unknown
+                }
+            }
+        }
+
+        #[test]
+        fn crash_after_failed_terminal_report_persist_redelivers_from_durable_worker() {
+            let checked = (|| -> Option<()> {
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+
+                let mut before = Coordinator::new(
+                    FailingStore::new(false, false, false),
+                    InMemoryPatternCatalog::new(),
+                    DurableMockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::new(),
+                );
+                before
+                    .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                    .ok()?;
+                // CreateJob(1), SubmitJob(1).
+                assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                // Deliver Started, then a refused premature report, then fail persist on Succeeded.
+                before.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                before.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                before.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: vec!["ok".to_owned()],
+                    expansion: None,
+                });
+                assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                assert_eq!(before.worker().acked, vec![j1, j1]);
+
+                // Fail persist_accepted on JobSucceeded: worker MUST NOT be acknowledged.
+                before.store_mut().fail_accept = true;
+                assert!(matches!(before.tick(), Err(RuntimeError::Store(_))));
+                assert_eq!(before.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                assert!(before.worker().unacked.is_some());
+                assert_eq!(before.worker().acked.len(), 2);
+
+                // Crash and recover with the same worker while store is healthy again.
+                let mut durable_store = before.store().inner.clone();
+                let _ = &mut durable_store;
+                let durable_worker = before.worker().clone();
+                let durable_contexts = before.contexts().clone();
+                drop(before);
+
+                let mut after = Coordinator::recover(
+                    durable_store,
+                    InMemoryPatternCatalog::new(),
+                    durable_worker,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    durable_contexts,
+                )
+                .ok()?;
+                assert_eq!(after.worker().job_ownership(j1), WorkerJobOwnership::Owned);
+                assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(after.worker().unacked, None);
+                assert_eq!(after.worker().acked.len(), 3);
+                assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+                assert!(after.view().is_root_exited());
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn recovered_coordinator_preserves_owned_running_job_and_marks_unowned_job_in_doubt() {
+            let checked = (|| -> Option<()> {
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+
+                let mut before = Coordinator::new(
+                    FailingStore::new(false, false, false),
+                    InMemoryPatternCatalog::new(),
+                    DurableMockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::new(),
+                );
+                before
+                    .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                    .ok()?;
+                assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                before.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                // 1. Recover with worker still owning j1 in flight -> stays Blocked, not InDoubt.
+                let mut owned_after = Coordinator::recover(
+                    before.store().inner.clone(),
+                    InMemoryPatternCatalog::new(),
+                    before.worker().clone(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    before.contexts().clone(),
+                )
+                .ok()?;
+                assert_eq!(owned_after.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
+                assert_eq!(owned_after.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+
+                // 2. Recover with fresh empty worker (WorkerJobOwnership::Unknown) and transient
+                //    store fault during MarkInDoubt -> retries and transitions Running -> InDoubt.
+                let mut flaky_store = FailingStore::new(false, true, false);
+                flaky_store.inner = before.store().inner.clone();
+                let mut orphan_after = Coordinator::recover(
+                    flaky_store,
+                    InMemoryPatternCatalog::new(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    before.contexts().clone(),
+                )
+                .ok()?;
+                assert!(matches!(orphan_after.tick(), Err(RuntimeError::Store(_))));
+                assert_eq!(orphan_after.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+
+                orphan_after.store_mut().fail_accept = false;
+                let marked = orphan_after.tick().ok()?;
+                assert!(matches!(
+                    marked,
+                    TickOutcome::Progressed(ref acc)
+                        if matches!(acc.payload(), Fact::JobInDoubt { job, .. } if *job == j1)
+                ));
+                assert_eq!(orphan_after.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+                assert_eq!(orphan_after.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
     }
 }
 
@@ -3721,14 +3961,74 @@ mod proptests {
     use symbiote_atlas::{InMemoryPatternCatalog, sequence};
     use symbiote_context::{Context, ContextStore};
     use symbiote_event_log::EventId;
-    use symbiote_kernel::{CapabilityId, ExecutionState, Fact, SessionId};
+    use symbiote_kernel::{
+        CapabilityId, ExecutionState, Fact, JobId, JobPhase, RetrySafetyEvidence, RetryWitnessId,
+        SessionId,
+    };
     use symbiote_petri::GuardTag;
     use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
     use super::{Coordinator, RuntimeError, TickOutcome};
+    use crate::domain::{TickKind, WorkerJobOwnership};
     use crate::env::DeterministicEnv;
     use crate::event_store::{EventLogSnapshot, EventLogStore, InMemoryEventLogStore, StoreError};
     use crate::worker::{DispatchedJob, WorkerError, WorkerPort, WorkerReport};
+
+    #[derive(Default, Clone)]
+    struct PropDurableWorker {
+        reports: VecDeque<WorkerReport<u16>>,
+        unacked: Option<WorkerReport<u16>>,
+        owned: bool,
+    }
+
+    impl WorkerPort<u16> for PropDurableWorker {
+        fn dispatch(&mut self, job: DispatchedJob<u16>) -> Result<(), WorkerError> {
+            self.owned = true;
+            self.reports.push_back(WorkerReport::Started { job: job.job_id });
+            self.reports.push_back(WorkerReport::Succeeded {
+                job: job.job_id,
+                outcome: GuardTag::const_new::<1>(),
+                context_delta: vec![job.input.capability().as_u16()],
+                expansion: None,
+            });
+            Ok(())
+        }
+
+        fn send_cancel(&mut self, _job: JobId) {}
+
+        fn poll_report(&mut self) -> Option<WorkerReport<u16>> {
+            if let Some(rep) = self.unacked.take() {
+                return Some(rep);
+            }
+            self.reports.pop_front()
+        }
+
+        fn poll_durable_report(&mut self) -> Option<WorkerReport<u16>> {
+            if let Some(rep) = self.unacked.as_ref() {
+                return Some(rep.clone());
+            }
+            let next = self.reports.pop_front()?;
+            self.unacked = Some(next.clone());
+            Some(next)
+        }
+
+        fn acknowledge_report(&mut self, job: JobId) {
+            if self.unacked.as_ref().is_some_and(|r| r.job_id() == job) {
+                self.unacked = None;
+            }
+        }
+
+        fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+            if self.owned
+                && (self.unacked.as_ref().is_some_and(|r| r.job_id() == job)
+                    || self.reports.iter().any(|r| r.job_id() == job))
+            {
+                WorkerJobOwnership::Owned
+            } else {
+                WorkerJobOwnership::Unknown
+            }
+        }
+    }
 
     #[derive(Default)]
     struct TransientFaultStore {
@@ -3922,6 +4222,103 @@ mod proptests {
                         replayed.map(|st| st.view().event_log().accepted().to_vec()),
                         Ok(coord.view().event_log().accepted().to_vec())
                     );
+                }
+            }
+
+            #[test]
+            fn crash_after_failed_report_persist_always_recovers_without_stranding(
+                cap_raw in 1u16..=64,
+                retain_worker in any::<bool>(),
+                fail_on_running in any::<bool>(),
+            ) {
+                if let Ok(cap) = CapabilityId::try_new(cap_raw)
+                    && let Ok(wf) = sequence(vec![cap])
+                {
+                    let mut before = Coordinator::new(
+                        TransientFaultStore { inner: InMemoryEventLogStore::new(), fail_next: false },
+                        InMemoryPatternCatalog::new(),
+                        PropDurableWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::<u16>::new(),
+                    );
+                    prop_assert!(
+                        before
+                            .start_session(
+                                SessionId::const_new::<1>(),
+                                wf,
+                                Context::empty(),
+                                GuardTag::const_new::<1>(),
+                            )
+                            .is_ok()
+                    );
+                    // CreateJob(1), SubmitJob(1).
+                    prop_assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    prop_assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    if fail_on_running {
+                        // Started(1) succeeds, then Succeeded(1) fails store persist.
+                        prop_assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    }
+                    before.store_mut().fail_next = true;
+                    prop_assert!(matches!(before.tick(), Err(RuntimeError::Store(_))));
+
+                    let recovered_worker = if retain_worker {
+                        before.worker().clone()
+                    } else {
+                        PropDurableWorker::default()
+                    };
+                    let recovered = Coordinator::recover(
+                        before.store().inner.clone(),
+                        InMemoryPatternCatalog::new(),
+                        recovered_worker,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        before.contexts().clone(),
+                    );
+                    prop_assert!(recovered.is_ok());
+                    if let Ok(mut after) = recovered {
+                        let j1 = JobId::const_new::<1>();
+                        if retain_worker {
+                            let mut completed = false;
+                            for _ in 0..6 {
+                                if let Ok(TickOutcome::Completed(_)) = after.tick() {
+                                    completed = true;
+                                    break;
+                                }
+                            }
+                            prop_assert!(completed);
+                        } else {
+                            let first = after.tick();
+                            prop_assert_eq!(first.map(|o| o.kind()), Ok(TickKind::Progressed));
+                            prop_assert_eq!(
+                                after.view().job(j1).map(|r| r.phase),
+                                Some(JobPhase::InDoubt)
+                            );
+                            let evidence = RetrySafetyEvidence::typed_semantics(
+                                RetryWitnessId::const_new::<1>(),
+                            );
+                            after.worker_mut().reports.push_back(WorkerReport::RetryEvidence {
+                                job: j1,
+                                evidence,
+                            });
+                            if let Ok(TickOutcome::Progressed(ev)) = after.tick() {
+                                prop_assert!(after.retry_job(j1, ev.id()).is_ok());
+                                let mut completed = false;
+                                for _ in 0..8 {
+                                    if let Ok(TickOutcome::Completed(_)) = after.tick() {
+                                        completed = true;
+                                        break;
+                                    }
+                                }
+                                prop_assert!(completed);
+                            }
+                        }
+                        prop_assert_eq!(
+                            ExecutionState::replay(after.store().accepted())
+                                .map(|st| st.view().event_log().accepted().to_vec()),
+                            Ok(after.view().event_log().accepted().to_vec())
+                        );
+                    }
                 }
             }
         }

@@ -175,3 +175,14 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       Then ticking the recovered Coordinator to Completed produces the exact same canonical Context and replayable EventLog as an uninterrupted Session
       And deleting contexts.json or supplying a stale snapshot causes Coordinator::recover to fail closed with RuntimeError::IncompleteContextRecovery
       And truncating contexts.json causes load_context_store to fail closed with StoreError::Backend
+
+  Rule: Coordinator acknowledges worker reports only after durable persistence and reconciles unowned recovered Jobs
+
+    @RT-18
+    Scenario: Failed terminal report persistence recovers by durable redelivery or marks unowned Running Jobs InDoubt
+      Given a Session whose Running Job emits WorkerReport::Succeeded and encounters StoreError on EventLogStore::persist_accepted
+      When Coordinator crashes and resumes via Coordinator::recover with a retained durable-acknowledgement WorkerPort
+      Then Coordinator::tick polls the retained WorkerReport::Succeeded via poll_durable_report, acknowledges it only after persistence succeeds, and completes the Session
+      When Coordinator crashes and resumes via Coordinator::recover with a non-retaining WorkerPort or a fresh empty WorkerPort on on-disk SessionPersistence
+      Then Coordinator::tick detects WorkerJobOwnership::Unknown and emits Fact::JobInDoubt for the orphaned Running Job instead of stranding in Blocked
+      And supplying RetrySafetyEvidence and invoking retry_job completes the Session with replay parity
