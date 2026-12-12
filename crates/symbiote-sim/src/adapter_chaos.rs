@@ -218,7 +218,12 @@ impl<W: WorkerPort<String>> WorkerPort<String> for DelayedSharedWorker<W> {
     fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
         let gate = self.delay.borrow().gate;
         match gate {
-            DelayGate::Exposed(_) => self.inner.poll_durable_report(),
+            DelayGate::Exposed(_) => {
+                let report = self.inner.poll_durable_report();
+                self.delay.borrow_mut().gate =
+                    report.as_ref().map_or(DelayGate::Idle, |rep| DelayGate::Exposed(rep.job_id()));
+                report
+            }
             DelayGate::Delaying { remaining } if remaining > 0 => {
                 self.delay.borrow_mut().gate = DelayGate::Delaying { remaining: remaining - 1 };
                 None
@@ -1524,14 +1529,19 @@ mod tests {
             assert!(shared.0.borrow().poll_durable_calls >= 4);
             assert!(shared.0.borrow().ack_calls >= 3);
 
-            // 2. Non-retaining inner adapter: DelayedSharedWorker must NOT mask lost retention.
+            // 2. Non-retaining inner adapter: DelayedSharedWorker must NOT mask lost retention
+            //    and must resynchronize DelayGate::Exposed when inner advances or drains.
             let mut non_retaining = NonRetainingWorker::default();
             non_retaining.reports.push_back(WorkerReport::Started { job: j1 });
+            non_retaining.reports.push_back(WorkerReport::Started { job: j2 });
             let mut nr_delayed =
                 DelayedSharedWorker::new(SharedWorker::new(non_retaining), 1, false);
             assert_eq!(nr_delayed.job_ownership(j1), WorkerJobOwnership::Unknown);
             assert_eq!(nr_delayed.poll_durable_report(), Some(WorkerReport::Started { job: j1 }));
+            // Without inner retention, polling again advances to j2 (Exposed(j2)) then None (Idle).
+            assert_eq!(nr_delayed.poll_durable_report(), Some(WorkerReport::Started { job: j2 }));
             assert_eq!(nr_delayed.poll_durable_report(), None);
+            assert_eq!(nr_delayed.delay.borrow().gate, super::super::DelayGate::Idle);
             assert_eq!(nr_delayed.job_ownership(j1), WorkerJobOwnership::Unknown);
         }
     }
