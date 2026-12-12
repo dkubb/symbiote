@@ -44,7 +44,7 @@ an optional `verus` feature wired to `verin/verus` and `vstd`.
 
 ## 3. TCB Boundaries
 
-- **`verin` kernel (`.tools/verin-pin`, pinned at `vs-next` `81be491`):**
+- **`verin` kernel (`.tools/verin-pin`, pinned at `vs-next` `e65f92d`):**
     Refinement constructors and Verus `#[verifier::type_invariant]` bindings
     come from `verin`, audited in `vs-next/docs/verification.md`.
 - **Rust standard library and `vstd`:** Standard Verus runtime and `alloc`
