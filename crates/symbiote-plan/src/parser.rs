@@ -312,6 +312,28 @@ fn leading_spaces(line: &str, line_no: usize) -> Result<usize, PlanParseError> {
     Ok(count)
 }
 
+fn strip_seq_dash(content: &str) -> Option<&str> {
+    let rest = content.strip_prefix('-')?;
+    if rest.is_empty() || rest.as_bytes().first().is_some_and(|&b| is_yaml_ws_byte(b)) {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+fn inline_mapping_after_dash(
+    after_dash: &str,
+    seq_indent: usize,
+    line_no: usize,
+) -> Result<Option<(usize, &str)>, PlanParseError> {
+    let first_inline = trim_yaml_ws_start(after_dash);
+    if first_inline.is_empty() || first_inline.starts_with('#') {
+        return Ok(None);
+    }
+    let spaces_after_dash = leading_spaces(after_dash, line_no)?;
+    Ok(Some((seq_indent + 1 + spaces_after_dash, &after_dash[spaces_after_dash..])))
+}
+
 fn split_key_value(content: &str, line_no: usize) -> Result<(&str, &str), PlanParseError> {
     let Some(colon_idx) = content.find(':') else {
         return Err(PlanParseError::YamlSyntax {
@@ -362,7 +384,7 @@ fn parse_tasks_body(
 
     let list_indent = leading_spaces(first_item_text, first_item_line)?;
     let trimmed = &first_item_text[list_indent..];
-    if !(trimmed == "-" || trimmed.starts_with("- ")) {
+    if strip_seq_dash(trimmed).is_none() {
         if list_indent == 0 && trimmed.contains(':') {
             let (key, _) = split_key_value(trimmed, first_item_line)?;
             return Err(PlanParseError::UnknownTopLevelKey {
@@ -383,12 +405,12 @@ fn parse_tasks_body(
         }
         let indent = leading_spaces(line_text, line_no)?;
         let content = &line_text[indent..];
-        if indent < list_indent {
+        if indent != list_indent {
             break;
         }
-        if !(content == "-" || content.starts_with("- ")) {
+        let Some(after_dash) = strip_seq_dash(content) else {
             break;
-        }
+        };
 
         if tasks.len() >= MAX_PLAN_TASKS {
             return Err(PlanParseError::InvalidGraph(TaskGraphError::TooManyTasks {
@@ -397,7 +419,8 @@ fn parse_tasks_body(
             }));
         }
 
-        tasks.push(parse_single_task(cursor, list_indent)?);
+        cursor.advance();
+        tasks.push(parse_single_task(cursor, line_no, after_dash, list_indent)?);
         cursor.skip_ignorable();
     }
 
@@ -418,21 +441,17 @@ struct RawTaskBuilder {
 
 fn parse_single_task(
     cursor: &mut LineCursor<'_>,
+    start_line: usize,
+    after_dash: &str,
     list_indent: usize,
 ) -> Result<PlanTask, PlanParseError> {
-    let (start_line, first_line) = cursor
-        .peek()
-        .ok_or(PlanParseError::YamlSyntax { line: 1, detail: "unexpected EOF".to_owned() })?;
-    let after_dash = first_line[list_indent..].strip_prefix('-').unwrap_or("");
-    cursor.advance();
-
     let mut builder = RawTaskBuilder::default();
     let mut seen_fields: BTreeSet<&'static str> = BTreeSet::new();
     let mut field_indent: Option<usize> = None;
 
-    let first_inline = trim_yaml_ws_start(after_dash);
-    if !first_inline.is_empty() && !first_inline.starts_with('#') {
-        let inline_field_indent = list_indent + 2;
+    if let Some((inline_field_indent, first_inline)) =
+        inline_mapping_after_dash(after_dash, list_indent, start_line)?
+    {
         field_indent = Some(inline_field_indent);
         parse_task_field(
             cursor,
@@ -687,13 +706,13 @@ fn parse_depends_on_field(
         if indent < field_indent {
             break;
         }
-        if indent == field_indent && !content.starts_with("- ") {
+        if indent == field_indent && strip_seq_dash(content).is_none() {
             break;
         }
         let expected_indent = if let Some(si) = seq_indent {
             si
         } else {
-            if !content.starts_with("- ") {
+            if strip_seq_dash(content).is_none() {
                 return Err(PlanParseError::YamlSyntax {
                     line: item_line,
                     detail: "expected `- <item>` sequence entry".to_owned(),
@@ -708,7 +727,7 @@ fn parse_depends_on_field(
                 detail: "inconsistent indentation in `depends_on` sequence".to_owned(),
             });
         }
-        let Some(raw_item) = content.strip_prefix("- ") else {
+        let Some(raw_item) = strip_seq_dash(content) else {
             return Err(PlanParseError::YamlSyntax {
                 line: item_line,
                 detail: "expected `- <item>` sequence entry".to_owned(),
@@ -1377,13 +1396,13 @@ fn parse_git_prerequisites(
         if indent < field_indent {
             break;
         }
-        if indent == field_indent && !(content == "-" || content.starts_with("- ")) {
+        if indent == field_indent && strip_seq_dash(content).is_none() {
             break;
         }
         let expected_indent = if let Some(si) = seq_indent {
             si
         } else {
-            if !(content == "-" || content.starts_with("- ")) {
+            if strip_seq_dash(content).is_none() {
                 return Err(PlanParseError::YamlSyntax {
                     line: item_line,
                     detail: "expected `- ` sequence entry under `git_prerequisites`".to_owned(),
@@ -1398,12 +1417,12 @@ fn parse_git_prerequisites(
                 detail: "inconsistent indentation in `git_prerequisites` sequence".to_owned(),
             });
         }
-        if !(content == "-" || content.starts_with("- ")) {
+        let Some(after_dash) = strip_seq_dash(content) else {
             return Err(PlanParseError::YamlSyntax {
                 line: item_line,
                 detail: "expected `- ` sequence entry under `git_prerequisites`".to_owned(),
             });
-        }
+        };
         if count >= MAX_DEPENDS_PER_TASK {
             return Err(PlanParseError::InvalidFieldValue {
                 line: item_line,
@@ -1415,7 +1434,7 @@ fn parse_git_prerequisites(
         }
         count += 1;
         cursor.advance();
-        parse_git_prerequisite_entry(cursor, item_line, line_text, expected_indent)?;
+        parse_git_prerequisite_entry(cursor, item_line, after_dash, expected_indent)?;
     }
 
     Ok(())
@@ -1424,16 +1443,15 @@ fn parse_git_prerequisites(
 fn parse_git_prerequisite_entry(
     cursor: &mut LineCursor<'_>,
     start_line: usize,
-    first_line: &str,
+    after_dash: &str,
     seq_indent: usize,
 ) -> Result<(), PlanParseError> {
-    let after_dash = first_line[seq_indent..].strip_prefix('-').unwrap_or("");
     let mut seen_keys: BTreeSet<&'static str> = BTreeSet::new();
     let mut entry_indent: Option<usize> = None;
 
-    let first_inline = trim_yaml_ws_start(after_dash);
-    if !first_inline.is_empty() && !first_inline.starts_with('#') {
-        let inline_indent = seq_indent + 2;
+    if let Some((inline_indent, first_inline)) =
+        inline_mapping_after_dash(after_dash, seq_indent, start_line)?
+    {
         entry_indent = Some(inline_indent);
         parse_git_prerequisite_field(
             cursor,
@@ -1994,6 +2012,55 @@ tasks:
                     "tasks:\n- id: T-C\n  title: Bad resume\n  description: |\n      Six-space content\n    # Terminates\n      Resumed content\n  status: pending\n"
                 ),
                 Err(PlanParseError::YamlSyntax { line: 7, .. })
+            ));
+            Ok(())
+        }
+
+        #[test]
+        fn parses_flexible_yaml_whitespace_after_sequence_dashes() -> TestResult {
+            let doc = "\
+tasks:
+  -   id: T-A
+      title: Three spaces after dash
+      status: completed
+  -  # comment after bare dash
+    id: T-B
+    title: Dependent with flexible dash spacing
+    status: pending
+    depends_on:
+      -   T-A
+    git_prerequisites:
+      -   id: T-A
+          revision: 1111
+          first_consumer: 2222
+  - id: T-C
+    title: Tab after dash in depends_on scalar
+    status: pending
+    depends_on:
+      -\tT-A
+      -   T-B
+";
+            let graph = TaskGraph::from_str(doc)?;
+            assert_eq!(graph.len(), 3);
+            let tc = graph.get(&TaskId::from_str("T-C")?).ok_or("missing T-C")?;
+            assert_eq!(tc.depends_on(), &[TaskId::from_str("T-A")?, TaskId::from_str("T-B")?]);
+
+            // Misaligned sibling key after multi-space dash is rejected.
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n  -   id: T-A\n    title: Wrong column\n    status: pending\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 3, .. })
+            ));
+            // Tab indentation before compact mapping key after `-` is rejected.
+            assert!(matches!(
+                TaskGraph::from_str("tasks:\n-\tid: T-A\n  title: Bad tab\n  status: pending\n"),
+                Err(PlanParseError::YamlSyntax { line: 2, .. })
+            ));
+            // Dash immediately followed by non-whitespace is not a sequence entry.
+            assert!(matches!(
+                TaskGraph::from_str("tasks:\n-id: T-A\n"),
+                Err(PlanParseError::UnknownTopLevelKey { line: 2, .. })
             ));
             Ok(())
         }
