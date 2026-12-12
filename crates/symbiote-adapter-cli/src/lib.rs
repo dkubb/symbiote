@@ -9,6 +9,7 @@
 mod envelope;
 mod provider;
 mod runner;
+mod worker;
 
 pub use crate::envelope::{
     ExpansionDto, ParseError, ParsedProviderOutput, ProviderResponseDto, parse_provider_response,
@@ -21,3 +22,4 @@ pub use crate::provider::{
 pub use crate::runner::{
     CommandSpec, FakeProcessRunner, ProcessError, ProcessOutput, ProcessRunner, StdProcessRunner,
 };
+pub use crate::worker::CliWorkerPort;
