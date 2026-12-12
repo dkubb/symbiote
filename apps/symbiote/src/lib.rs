@@ -591,18 +591,67 @@ mod tests {
 
     mod execute_run_plan_command {
         use std::fs;
+        use std::io;
+        use std::path::{Path, PathBuf};
         use std::sync::atomic::{AtomicU64, Ordering};
 
         use super::*;
 
         static CMD_PLAN_COUNTER: AtomicU64 = AtomicU64::new(0);
+        const MAX_CMD_PLAN_DIR_ATTEMPTS: usize = 64;
+
+        struct TempCmdDir {
+            path: PathBuf,
+        }
+
+        impl TempCmdDir {
+            fn new() -> io::Result<Self> {
+                Self::create_in(&std::env::temp_dir(), &CMD_PLAN_COUNTER, MAX_CMD_PLAN_DIR_ATTEMPTS)
+            }
+
+            fn create_in(
+                base: &Path,
+                counter: &AtomicU64,
+                max_attempts: usize,
+            ) -> io::Result<Self> {
+                let pid = std::process::id();
+                for _ in 0..max_attempts {
+                    let seq = counter.fetch_add(1, Ordering::Relaxed);
+                    let path = base.join(format!("symbiote-lib-run-plan-{pid}-{seq}"));
+                    match fs::create_dir(&path) {
+                        Ok(()) => return Ok(Self { path }),
+                        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "failed to create exclusive command temp dir under `{}` after {max_attempts} attempts",
+                        base.display()
+                    ),
+                ))
+            }
+
+            fn path(&self) -> &Path {
+                &self.path
+            }
+        }
+
+        impl Drop for TempCmdDir {
+            fn drop(&mut self) {
+                drop(fs::remove_dir_all(&self.path));
+            }
+        }
 
         #[test]
         fn dispatches_run_plan_dry_run_and_execute_via_execute_command_with() {
-            let seq = CMD_PLAN_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir()
-                .join(format!("symbiote-lib-run-plan-{}-{seq}", std::process::id()));
-            assert!(fs::create_dir_all(&dir).is_ok());
+            let tmp = TempCmdDir::new();
+            assert!(tmp.is_ok());
+            let Ok(tmp) = tmp else {
+                return;
+            };
+            let dir = tmp.path();
             let plan_file = dir.join("plan.yaml");
             assert!(
                 fs::write(&plan_file, "tasks:\n- id: T-1\n  title: First\n  status: pending\n",)
@@ -662,7 +711,42 @@ mod tests {
                     }
                 }
             }
-            drop(fs::remove_dir_all(&dir));
+        }
+
+        #[test]
+        fn temp_cmd_dir_preserves_preexisting_marker_on_collision_and_early_error() {
+            let sandbox = TempCmdDir::new();
+            assert!(sandbox.is_ok());
+            let Ok(sandbox) = sandbox else {
+                return;
+            };
+            let pid = std::process::id();
+            let colliding = sandbox.path().join(format!("symbiote-lib-run-plan-{pid}-0"));
+            let marker = colliding.join("owner");
+            assert!(fs::create_dir(&colliding).is_ok());
+            assert!(fs::write(&marker, b"previous owner").is_ok());
+
+            assert!(TempCmdDir::create_in(sandbox.path(), &AtomicU64::new(0), 1).is_err());
+            assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
+
+            let owned = TempCmdDir::create_in(sandbox.path(), &AtomicU64::new(0), 4);
+            assert!(owned.is_ok());
+            if let Ok(dir) = owned {
+                let owned_path = dir.path().to_path_buf();
+                assert_ne!(owned_path, colliding);
+                let bad_plan = owned_path.join("bad.yaml");
+                assert!(fs::write(&bad_plan, "not: [valid").is_ok());
+                if let Some(raw) = bad_plan.to_str()
+                    && let Ok(cmd) = parse_cli_args(["run-plan", raw, "--dry-run"])
+                {
+                    assert!(
+                        execute_command_with(&cmd, FakeProcessRunner::new(), |_| None).is_err()
+                    );
+                }
+                drop(dir);
+                assert!(!owned_path.exists());
+            }
+            assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
         }
     }
 }
