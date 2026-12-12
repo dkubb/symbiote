@@ -16,6 +16,7 @@ mod generator;
 mod guarded_branching;
 mod nested_terminal_chaos;
 mod oracle;
+mod plan_chaos;
 mod rng;
 mod scenario;
 mod scheduler_stress;
@@ -87,6 +88,9 @@ pub use crate::oracle::{
     check_fingerprint_match, check_last_submission_ranked_prefix, check_ranked_prefix,
     check_step_invariants, check_step_invariants_with_contexts, check_store_parity,
     verify_replay_confluence, verify_replay_confluence_with_contexts,
+};
+pub use crate::plan_chaos::{
+    PlanChaosReport, generate_random_task_graph, render_task_graph_yaml, run_plan_to_petri_chaos,
 };
 pub use crate::rng::{SimRng, SimSeed};
 pub use crate::scenario::{

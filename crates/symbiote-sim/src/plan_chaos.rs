@@ -1,0 +1,715 @@
+//! Plan-to-Petri deterministic simulation chaos scenario: randomized acyclic
+//! `TaskGraph` generation, YAML serialization/parsing round-trips, hostile YAML
+//! fuzzing, `WorkflowNet` compilation, bimodal runtime chaos, differential
+//! capacity verification, and context-verified replay confluence.
+
+use core::fmt::Write as _;
+use core::str::FromStr;
+
+use symbiote_atlas::InMemoryPatternCatalog;
+use symbiote_context::{Context, ContextStore};
+use symbiote_kernel::{CapabilityId, Fact, SessionId};
+use symbiote_petri::GuardTag;
+use symbiote_plan::{
+    CompileError, CompiledPlan, PlanFilter, PlanStepKind, PlanTask, PlanYaml, TaskAssignee,
+    TaskBranch, TaskDescription, TaskGraph, TaskId, TaskStatus, TaskTitle, TaskWorktreePath,
+    parse_plan_yaml,
+};
+use symbiote_runtime::{
+    Coordinator, DeterministicEnv, EventLogStore, RuntimeError, TickKind, TickOutcome,
+};
+use symbiote_scheduler::{
+    CapabilityPriorityRanker, Capacity, CausalFifoRanker, Ranker, SchedulerPolicy,
+};
+
+use crate::fault::{FaultProfile, Percent};
+use crate::oracle::{
+    OracleError, check_step_invariants_with_contexts, check_store_parity,
+    verify_replay_confluence_with_contexts,
+};
+use crate::rng::{SimRng, SimSeed};
+use crate::scenario::SimError;
+use crate::store::{
+    FaultyEventLogStore, retry_store_write, start_session_with_retries, step_tick_with_store_parity,
+};
+use crate::worker::{CapabilityBehavior, SimWorker};
+
+const MAX_PLAN_TICKS: usize = 4096;
+const MAX_PLAN_CRASHES: usize = 10;
+
+/// Verification summary returned by [`run_plan_to_petri_chaos`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanChaosReport {
+    /// Seed driving `TaskGraph` synthesis, YAML formatting, and fault injection.
+    pub seed: SimSeed,
+    /// [`PlanFilter`] compiled and executed through `Coordinator`.
+    pub filter: PlanFilter,
+    /// Total tasks in the generated root `TaskGraph`.
+    pub total_tasks: usize,
+    /// Number of filtered tasks compiled into the active `WorkflowNet`.
+    pub compiled_tasks: usize,
+    /// Whether the compiled `WorkflowNet` inserted synthetic `PlanFork`.
+    pub has_plan_fork: bool,
+    /// Whether the compiled `WorkflowNet` inserted synthetic `PlanJoin`.
+    pub has_plan_join: bool,
+    /// Total `Coordinator::tick` calls executed during the bimodal chaos run.
+    pub ticks: usize,
+    /// Mid-flight `Coordinator::recover` crashes survived.
+    pub crashes_recovered: usize,
+    /// Transient `EventLogStore` persistence faults recovered.
+    pub store_faults_recovered: usize,
+    /// Protocol-hostile or stale worker reports cleanly refused via `ReportRefused`.
+    pub reports_refused: usize,
+    /// Total context-verified causal linearizations checked via `verify_replay_confluence_with_contexts`.
+    pub confluence_trials_passed: usize,
+    /// Count of hostile YAML documents rejected fail-closed by `parse_plan_yaml` / `TaskGraph::from_str`.
+    pub yaml_faults_rejected: usize,
+    /// Count of invalid DAG structures rejected fail-closed by `TaskGraph::try_new` / `compile`.
+    pub graph_faults_rejected: usize,
+    /// Whether differential `Capacity(1)` vs `Capacity(4)` produced identical root exit `Context`.
+    pub differential_capacity_verified: bool,
+    /// Final `Context` items carried by the root `exit` `Token`.
+    pub final_context_items: Vec<String>,
+}
+
+/// Generate a seeded random acyclic [`TaskGraph`] (covering chains, diamonds,
+/// wide multi-root forks, multi-leaf joins, mixed statuses, and optional metadata).
+#[must_use]
+pub fn generate_random_task_graph(seed: u64) -> Option<TaskGraph> {
+    let mut rng = SimRng::from_u64(seed ^ 0x9e37_79b9_7f4a_7c15);
+    let task_count = 1 + rng.next_usize_below(10);
+    let status_pool = [
+        TaskStatus::Pending,
+        TaskStatus::Pending,
+        TaskStatus::Active,
+        TaskStatus::Completed,
+        TaskStatus::Error,
+    ];
+    let density_pct = match rng.next_usize_below(4) {
+        0 => 0u8,  // Wide disconnected multi-root + multi-leaf (forces PlanFork + PlanJoin)
+        1 => 25u8, // Sparse DAG / diamond
+        2 => 40u8, // Medium DAG
+        _ => 55u8, // Layered DAG
+    };
+
+    let mut tasks = Vec::with_capacity(task_count);
+    for i in 0..task_count {
+        let mut deps = Vec::new();
+        for j in 0..i {
+            if deps.len() < 3 && rng.chance_percent(density_pct) {
+                deps.push(TaskId::from_str(&format!("T-{j:02}")).ok()?);
+            }
+        }
+        let id = TaskId::from_str(&format!("T-{i:02}")).ok()?;
+        let title = TaskTitle::from_str(&format!("Plan task {i}")).ok()?;
+        // Guarantee at least one Pending root so PendingOnly and Runnable filters frequently hit.
+        let status = if i == 0 && rng.chance_percent(70) {
+            TaskStatus::Pending
+        } else {
+            status_pool[rng.next_usize_below(status_pool.len())]
+        };
+        let mut task = PlanTask::new(id, title, status).with_depends_on(deps);
+        if rng.chance_percent(50)
+            && let Ok(desc) = TaskDescription::from_str(&format!("Execute step {i}\nverify output"))
+        {
+            task = task.with_description(desc);
+        }
+        if rng.chance_percent(45)
+            && let Ok(branch) = TaskBranch::from_str(&format!("dkubb/add/plan-t-{i:02}"))
+        {
+            task = task.with_git_branch(branch);
+        }
+        if rng.chance_percent(40)
+            && let Ok(wt) = TaskWorktreePath::from_str(&format!("worktrees/plan-{i:02}"))
+        {
+            task = task.with_git_worktree_path(wt);
+        }
+        if rng.chance_percent(40)
+            && let Ok(assignee) = TaskAssignee::from_str(&format!("worker-{i}"))
+        {
+            task = task.with_assignee(assignee);
+        }
+        tasks.push(task);
+    }
+
+    if rng.chance_percent(50) {
+        rng.shuffle(&mut tasks);
+    }
+    TaskGraph::try_new(tasks).ok()
+}
+
+/// Render `task_graph` into valid `dag-chart` YAML exercising plain, single-quoted,
+/// double-quoted, block (`|` / `>`) scalars, inline and block `depends_on` lists,
+/// and auxiliary `dag-chart` audit metadata (`evidence`, `git_base_revision`,
+/// `git_head_revision`, `git_prerequisites`).
+#[must_use]
+pub fn render_task_graph_yaml(task_graph: &TaskGraph, seed: u64) -> String {
+    let mut rng = SimRng::from_u64(seed ^ 0xbf58_476d_1ce4_e5b9);
+    let mut out = String::from("# generated dag-chart plan\ntasks:\n");
+    for (idx, task) in task_graph.tasks().iter().enumerate() {
+        let _ = writeln!(out, "  - id: {}", task.id().as_str());
+        match (idx + rng.next_usize_below(3)) % 3 {
+            0 => {
+                let _ = writeln!(out, "    title: {}", task.title().as_str());
+            }
+            1 => {
+                let _ = writeln!(out, "    title: '{}'", task.title().as_str());
+            }
+            _ => {
+                let _ = writeln!(out, "    title: \"{}\"", task.title().as_str());
+            }
+        }
+        let _ = writeln!(out, "    status: {}", task.status().as_str());
+        if let Some(desc) = task.description() {
+            if rng.chance_percent(50) {
+                let _ = writeln!(out, "    description: |");
+                for line in desc.as_str().lines() {
+                    let _ = writeln!(out, "      {line}");
+                }
+            } else {
+                let _ = writeln!(out, "    description: >");
+                for line in desc.as_str().lines() {
+                    let _ = writeln!(out, "      {line}");
+                }
+            }
+        }
+        render_depends_on(&mut out, task.depends_on(), rng.chance_percent(50));
+        if let Some(branch) = task.git_branch() {
+            let _ = writeln!(out, "    git_branch: {}", branch.as_str());
+        }
+        if let Some(wt) = task.git_worktree_path() {
+            let _ = writeln!(out, "    git_worktree_path: {}", wt.as_str());
+        }
+        if let Some(assignee) = task.assignee() {
+            let _ = writeln!(out, "    assignee: {}", assignee.as_str());
+        }
+        if rng.chance_percent(30) {
+            let _ = writeln!(out, "    evidence: \"verified by sim\"");
+            let _ =
+                writeln!(out, "    git_base_revision: 0123456789abcdef0123456789abcdef01234567");
+            let _ = writeln!(
+                out,
+                "    git_head_revision: fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+            );
+            let _ = writeln!(out, "    git_prerequisites: []");
+        }
+    }
+    out
+}
+
+fn render_depends_on(out: &mut String, deps: &[TaskId], use_inline: bool) {
+    if deps.is_empty() {
+        if use_inline {
+            let _ = writeln!(out, "    depends_on: []");
+        }
+        return;
+    }
+    if use_inline {
+        let joined: Vec<&str> = deps.iter().map(TaskId::as_str).collect();
+        let _ = writeln!(out, "    depends_on: [{}]", joined.join(", "));
+    } else {
+        let _ = writeln!(out, "    depends_on:");
+        for dep in deps {
+            let _ = writeln!(out, "      - {}", dep.as_str());
+        }
+    }
+}
+
+fn fuzz_hostile_yaml_and_graphs(seed: u64, valid_yaml: &str) -> (usize, usize) {
+    let mut rng = SimRng::from_u64(seed ^ 0x517c_c1b7_2722_0a95);
+    let hostile_yamls = [
+        "",
+        "other_key: 1\n",
+        "tasks:\n  - id: T-1\n    status: pending\n",
+        "tasks:\n  - id: T-1\n    title: A\n    status: invalid_status\n",
+        "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    unknown_field: 42\n",
+        "tasks:\n  - id: T-1\n    title: A\n    title: B\n    status: pending\n",
+        "tasks:\n  - id: T-1\n    title: \"unclosed\n    status: pending\n",
+        "tasks:\n  - id: T-1\n    title: \"\\uZZZZ\"\n    status: pending\n",
+        "tasks:\n\t- id: T-1\n",
+        "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    depends_on: [T-1]\n",
+        "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    depends_on: [T-MISSING]\n",
+        "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    depends_on: [T-2]\n  - id: T-2\n    title: B\n    status: pending\n    depends_on: [T-1]\n",
+        "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    git_base_revision: abc1234\n",
+    ];
+    let mut yaml_rejected = 0usize;
+    for raw in hostile_yamls {
+        if TaskGraph::from_str(raw).is_err() {
+            yaml_rejected += 1;
+        }
+    }
+    // Seeded random truncation/mutation of valid YAML must never panic.
+    let bytes = valid_yaml.as_bytes();
+    if bytes.len() > 8 {
+        let cut = 1 + rng.next_usize_below(bytes.len() - 1);
+        let mut mutated = String::from_utf8_lossy(&bytes[..cut]).into_owned();
+        mutated.push_str("\n  - id: bad id!\n    bogus: [");
+        if TaskGraph::from_str(&mutated).is_err() {
+            yaml_rejected += 1;
+        }
+    }
+
+    let mut graph_rejected = 0usize;
+    if let (Ok(t1), Ok(t2), Ok(title)) =
+        (TaskId::from_str("T-A"), TaskId::from_str("T-B"), TaskTitle::from_str("Node"))
+    {
+        if TaskGraph::try_new(vec![
+            PlanTask::new(t1.clone(), title.clone(), TaskStatus::Pending),
+            PlanTask::new(t1.clone(), title.clone(), TaskStatus::Pending),
+        ])
+        .is_err()
+        {
+            graph_rejected += 1;
+        }
+        if TaskGraph::try_new(vec![
+            PlanTask::new(t1.clone(), title.clone(), TaskStatus::Pending)
+                .with_depends_on(vec![t2.clone(), t2.clone()]),
+            PlanTask::new(t2.clone(), title.clone(), TaskStatus::Pending),
+        ])
+        .is_err()
+        {
+            graph_rejected += 1;
+        }
+        if let Ok(done_only) =
+            TaskGraph::try_new(vec![PlanTask::new(t1, title, TaskStatus::Completed)])
+            && matches!(
+                done_only.compile(PlanFilter::PendingOnly),
+                Err(CompileError::EmptySubgraph { .. })
+            )
+        {
+            graph_rejected += 1;
+        }
+    }
+
+    (yaml_rejected, graph_rejected)
+}
+
+fn verify_compiled_plan_metadata(graph: &TaskGraph, compiled: &CompiledPlan) -> bool {
+    let filtered = graph.filter(compiled.filter());
+    if filtered.len() != compiled.task_order().len() {
+        return false;
+    }
+    if filtered.compiled_budget().is_none() {
+        return false;
+    }
+    for task_id in compiled.task_order() {
+        let Some(binding) = compiled.binding_for_task(task_id) else {
+            return false;
+        };
+        if compiled.binding(binding.capability_id()) != Some(binding) {
+            return false;
+        }
+        if compiled.binding_for_transition(binding.transition_id()) != Some(binding) {
+            return false;
+        }
+        if binding.kind() != PlanStepKind::Task {
+            return false;
+        }
+    }
+    true
+}
+
+struct PlanRunMetrics {
+    ticks: usize,
+    crashes_recovered: usize,
+    store_faults_recovered: usize,
+    reports_refused: usize,
+    confluence_trials_passed: usize,
+    final_context_items: Vec<String>,
+}
+
+fn build_plan_worker(
+    compiled: &CompiledPlan,
+    seed: u64,
+    profile: FaultProfile,
+    hostile_pct: Percent,
+    clean: bool,
+) -> SimWorker {
+    let mut worker = SimWorker::new(SimSeed(seed), profile);
+    if !clean {
+        worker = worker.with_variable_latency(true).with_hostile_report_pct(hostile_pct);
+    }
+    for (&cap, binding) in compiled.bindings() {
+        let label = match binding.task_id() {
+            Some(tid) => format!("task:{}", tid.as_str()),
+            None => format!("synth:{}", binding.kind().as_str()),
+        };
+        let _ = worker.register_capability(cap, CapabilityBehavior::ok(label));
+    }
+    worker
+}
+
+type PlanCoordinator<R> = Coordinator<
+    String,
+    FaultyEventLogStore,
+    InMemoryPatternCatalog<CapabilityId, GuardTag>,
+    SimWorker,
+    DeterministicEnv,
+    R,
+>;
+
+fn finalize_plan_run<R: Ranker>(
+    coord: &PlanCoordinator<R>,
+    exit_tokens: &[symbiote_kernel::KernelToken],
+    seed: u64,
+    clean: bool,
+    metrics: &PlanRunMetrics,
+) -> Result<PlanRunMetrics, SimError> {
+    let snapshot =
+        coord.store().load_snapshot().map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
+    let trials = if clean { 4 } else { 10 };
+    let conf = verify_replay_confluence_with_contexts(
+        &snapshot,
+        coord.contexts(),
+        seed ^ 0x2545_f491_4f6c_dd1d,
+        trials,
+    )
+    .map_err(SimError::Oracle)?;
+    let final_context_items = exit_tokens
+        .first()
+        .and_then(|tok| coord.contexts().get(*tok.data()))
+        .map_or_default(|c| c.items().to_vec());
+    Ok(PlanRunMetrics {
+        ticks: metrics.ticks,
+        crashes_recovered: metrics.crashes_recovered,
+        store_faults_recovered: metrics.store_faults_recovered,
+        reports_refused: metrics.reports_refused,
+        confluence_trials_passed: conf.trials_passed,
+        final_context_items,
+    })
+}
+
+fn recover_plan_coord<R: Ranker + Clone>(
+    coord: PlanCoordinator<R>,
+    capacity: Capacity,
+    ranker: &R,
+) -> Result<PlanCoordinator<R>, SimError> {
+    let durable_store = coord.store().clone();
+    let durable_worker = coord.worker().clone();
+    let durable_contexts = coord.contexts().clone();
+    drop(coord);
+    let recovered = Coordinator::recover(
+        durable_store,
+        InMemoryPatternCatalog::new(),
+        durable_worker,
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(capacity, ranker.clone()),
+        durable_contexts,
+    )
+    .map_err(SimError::Runtime)?;
+    check_step_invariants_with_contexts(&recovered.view(), recovered.contexts(), capacity)
+        .map_err(SimError::Oracle)?;
+    check_store_parity(&recovered.view(), recovered.store()).map_err(SimError::Oracle)?;
+    Ok(recovered)
+}
+
+fn execute_compiled_plan<R: Ranker + Clone>(
+    compiled: &CompiledPlan,
+    seed: u64,
+    capacity: Capacity,
+    ranker: &R,
+    profile: FaultProfile,
+    hostile_pct: Percent,
+    clean: bool,
+) -> Result<PlanRunMetrics, SimError> {
+    let fault_pct = if clean { Percent::ZERO } else { profile.store_fault_pct };
+    let store = FaultyEventLogStore::new(SimSeed(seed ^ 0xa54f_f53a_5f1d_36f1), fault_pct);
+    let worker =
+        build_plan_worker(compiled, seed ^ 0x94d0_49bb_1331_11eb, profile, hostile_pct, clean);
+    let mut coord = Coordinator::new(
+        store,
+        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+        worker,
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(capacity, ranker.clone()),
+        ContextStore::new(),
+    );
+    let init = Context::try_new(vec!["plan-root".to_owned()]).unwrap_or_default();
+    let mut metrics = PlanRunMetrics {
+        ticks: 0,
+        crashes_recovered: 0,
+        store_faults_recovered: 0,
+        reports_refused: 0,
+        confluence_trials_passed: 0,
+        final_context_items: Vec::new(),
+    };
+    start_session_with_retries(
+        &mut coord,
+        SessionId::const_new::<1>(),
+        compiled.workflow().clone(),
+        init,
+        GuardTag::const_new::<1>(),
+        capacity,
+        &mut metrics.store_faults_recovered,
+    )?;
+
+    let mut rng = SimRng::from_u64(seed ^ 0x369d_ea0f_31a5_3f85);
+    while metrics.ticks < MAX_PLAN_TICKS {
+        let Some(outcome) = step_tick_with_store_parity(
+            &mut coord,
+            capacity,
+            &mut metrics.ticks,
+            &mut metrics.store_faults_recovered,
+        )?
+        else {
+            continue;
+        };
+
+        match outcome {
+            TickOutcome::Completed(exit_tokens) => {
+                return finalize_plan_run(&coord, &exit_tokens, seed, clean, &metrics);
+            }
+            TickOutcome::Progressed(accepted) => {
+                if let Fact::RetryEvidenceRecorded { job, .. } = accepted.payload().clone() {
+                    let retried = retry_store_write(
+                        &mut coord,
+                        |c| c.retry_job(job, accepted.id()),
+                        |c| {
+                            check_step_invariants_with_contexts(&c.view(), c.contexts(), capacity)?;
+                            check_store_parity(&c.view(), c.store())
+                        },
+                        &mut metrics.store_faults_recovered,
+                    )?;
+                    if let Fact::JobRetried { superseded, .. } = retried.payload() {
+                        coord.worker_mut().notify_job_retried(*superseded);
+                    }
+                    check_step_invariants_with_contexts(&coord.view(), coord.contexts(), capacity)
+                        .map_err(SimError::Oracle)?;
+                    check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
+                }
+            }
+            TickOutcome::ReportRefused { .. } => {
+                metrics.reports_refused += 1;
+            }
+            TickOutcome::Blocked { .. } => {
+                let _ = coord.worker_mut().step_delivery();
+            }
+            TickOutcome::Stuck(_) | TickOutcome::Idle => {
+                return Err(SimError::SessionDidNotComplete(outcome.kind()));
+            }
+        }
+
+        if !clean
+            && metrics.crashes_recovered < MAX_PLAN_CRASHES
+            && rng.chance_percent(profile.crash_recover_pct.as_u8())
+        {
+            coord = recover_plan_coord(coord, capacity, ranker)?;
+            metrics.crashes_recovered += 1;
+        }
+    }
+
+    Err(SimError::TickBudgetExceeded { limit: MAX_PLAN_TICKS })
+}
+
+/// Generate a random acyclic `TaskGraph`, round-trip it through `dag-chart` YAML
+/// parsing, fuzz hostile YAML/DAG inputs fail-closed, compile a filtered subgraph
+/// into a `WorkflowNet`, execute it under bimodal chaos + differential capacities
+/// (`Capacity(1)` vs `Capacity(4)`), and verify `replay_with_contexts` confluence.
+///
+/// # Errors
+///
+/// Returns [`SimError`] if generation, YAML round-trip, compilation, runtime
+/// invariants, differential capacity parity, or replay confluence fail.
+pub fn run_plan_to_petri_chaos(seed: u64) -> Result<PlanChaosReport, SimError> {
+    let graph =
+        generate_random_task_graph(seed).ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
+    let yaml_text = render_task_graph_yaml(&graph, seed);
+    let plan_yaml = PlanYaml::try_new(yaml_text.clone())
+        .map_err(|_| SimError::SessionDidNotComplete(TickKind::Idle))?;
+    let parsed = parse_plan_yaml(&plan_yaml)
+        .map_err(|_| SimError::Oracle(OracleError::StateMismatch { field: "plan_yaml_parse" }))?;
+    if parsed.len() != graph.len() {
+        return Err(SimError::Oracle(OracleError::StateMismatch { field: "plan_yaml_task_count" }));
+    }
+
+    let (yaml_faults_rejected, graph_faults_rejected) =
+        fuzz_hostile_yaml_and_graphs(seed, &yaml_text);
+
+    let mut rng = SimRng::from_u64(seed ^ 0x6a09_e667_f3bc_c908);
+    let preferred_filter = match rng.next_usize_below(3) {
+        0 => PlanFilter::All,
+        1 => PlanFilter::Runnable,
+        _ => PlanFilter::PendingOnly,
+    };
+    let (filter, compiled) = match parsed.compile(preferred_filter) {
+        Ok(plan) => (preferred_filter, plan),
+        Err(CompileError::EmptySubgraph { .. }) => (
+            PlanFilter::All,
+            parsed.compile(PlanFilter::All).map_err(|_| {
+                SimError::Oracle(OracleError::StateMismatch { field: "plan_compile_all" })
+            })?,
+        ),
+        Err(_) => {
+            return Err(SimError::Oracle(OracleError::StateMismatch { field: "plan_compile" }));
+        }
+    };
+    if !verify_compiled_plan_metadata(&parsed, &compiled) {
+        return Err(SimError::Oracle(OracleError::StateMismatch { field: "plan_metadata" }));
+    }
+
+    let profile = FaultProfile::sample_bimodal(&mut rng);
+    let hostile_pct = Percent::sample_bimodal(&mut rng);
+    let chaos_cap = if rng.chance_percent(50) {
+        Capacity::const_new::<1>()
+    } else {
+        Capacity::const_new::<4>()
+    };
+    let ref_cap = if chaos_cap == Capacity::const_new::<1>() {
+        Capacity::const_new::<4>()
+    } else {
+        Capacity::const_new::<1>()
+    };
+
+    let chaos_run = execute_compiled_plan(
+        &compiled,
+        seed,
+        chaos_cap,
+        &CausalFifoRanker,
+        profile,
+        hostile_pct,
+        false,
+    )?;
+    let ref_run = execute_compiled_plan(
+        &compiled,
+        seed,
+        ref_cap,
+        &CapabilityPriorityRanker,
+        FaultProfile::clean(),
+        Percent::ZERO,
+        true,
+    )?;
+
+    if chaos_run.final_context_items != ref_run.final_context_items {
+        return Err(SimError::Oracle(OracleError::StateMismatch {
+            field: "plan_differential_capacity_context",
+        }));
+    }
+
+    Ok(PlanChaosReport {
+        seed: SimSeed(seed),
+        filter,
+        total_tasks: parsed.len(),
+        compiled_tasks: compiled.task_order().len(),
+        has_plan_fork: compiled.has_plan_fork(),
+        has_plan_join: compiled.has_plan_join(),
+        ticks: chaos_run.ticks,
+        crashes_recovered: chaos_run.crashes_recovered,
+        store_faults_recovered: chaos_run.store_faults_recovered,
+        reports_refused: chaos_run.reports_refused,
+        confluence_trials_passed: chaos_run.confluence_trials_passed
+            + ref_run.confluence_trials_passed,
+        yaml_faults_rejected,
+        graph_faults_rejected,
+        differential_capacity_verified: true,
+        final_context_items: chaos_run.final_context_items,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use symbiote_plan::PlanFilter;
+
+    use super::run_plan_to_petri_chaos;
+
+    mod run_plan_to_petri_chaos {
+        use super::*;
+
+        #[test]
+        fn forty_random_plans_compile_and_converge_across_filters_and_capacities() {
+            let mut saw_all = false;
+            let mut saw_runnable = false;
+            let mut saw_pending = false;
+            let mut saw_fork = false;
+            let mut saw_join = false;
+            let mut total_crashes = 0usize;
+            let mut total_store_faults = 0usize;
+            let mut total_refused = 0usize;
+
+            for seed in 1u64..=40 {
+                let res = run_plan_to_petri_chaos(seed);
+                assert!(res.is_ok(), "plan chaos seed {seed} failed: {res:?}");
+                if let Ok(rep) = res {
+                    assert!(rep.differential_capacity_verified);
+                    assert!(rep.compiled_tasks >= 1);
+                    assert!(rep.yaml_faults_rejected >= 12);
+                    assert_eq!(rep.graph_faults_rejected, 3);
+                    assert!(rep.confluence_trials_passed >= 14);
+                    match rep.filter {
+                        PlanFilter::All => saw_all = true,
+                        PlanFilter::Runnable => saw_runnable = true,
+                        PlanFilter::PendingOnly => saw_pending = true,
+                    }
+                    if rep.has_plan_fork {
+                        saw_fork = true;
+                    }
+                    if rep.has_plan_join {
+                        saw_join = true;
+                    }
+                    total_crashes += rep.crashes_recovered;
+                    total_store_faults += rep.store_faults_recovered;
+                    total_refused += rep.reports_refused;
+                }
+            }
+
+            assert!(saw_all);
+            assert!(saw_runnable);
+            assert!(saw_pending);
+            assert!(saw_fork);
+            assert!(saw_join);
+            assert!(total_crashes > 0);
+            assert!(total_store_faults > 0);
+            assert!(total_refused > 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use proptest::prelude::*;
+    use symbiote_plan::PlanFilter;
+
+    use super::{generate_random_task_graph, render_task_graph_yaml, run_plan_to_petri_chaos};
+
+    mod run_plan_to_petri_chaos {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(16))]
+
+            #[test]
+            fn is_seed_deterministic_and_capacity_equivalent(seed in any::<u64>()) {
+                let first = run_plan_to_petri_chaos(seed);
+                let second = run_plan_to_petri_chaos(seed);
+                prop_assert_eq!(&first, &second);
+                prop_assert!(first.is_ok(), "seed {seed} failed: {first:?}");
+            }
+
+            #[test]
+            fn generated_task_graph_round_trips_yaml_and_compiles_cleanly(
+                graph_seed in any::<u64>(),
+                filter_idx in 0usize..3,
+                render_seed in any::<u64>(),
+            ) {
+                let filter = match filter_idx {
+                    0 => PlanFilter::All,
+                    1 => PlanFilter::Runnable,
+                    _ => PlanFilter::PendingOnly,
+                };
+                if let Some(graph) = generate_random_task_graph(graph_seed) {
+                    let yaml = render_task_graph_yaml(&graph, render_seed);
+                    let parsed: Result<symbiote_plan::TaskGraph, _> = yaml.parse();
+                    prop_assert!(parsed.is_ok(), "generated yaml failed parse: {parsed:?}");
+                    if let Ok(parsed_graph) = parsed {
+                        prop_assert_eq!(parsed_graph.len(), graph.len());
+                        let filtered = parsed_graph.filter(filter);
+                        let compiled = parsed_graph.compile(filter);
+                        prop_assert_eq!(compiled.is_ok(), !filtered.is_empty());
+                        if filter == PlanFilter::All {
+                            prop_assert!(compiled.is_ok());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

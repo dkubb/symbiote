@@ -462,6 +462,7 @@ dependencies = [
  "symbiote-event-log",
  "symbiote-kernel",
  "symbiote-petri",
+ "symbiote-plan",
  "symbiote-runtime",
  "symbiote-scheduler",
  "verin",

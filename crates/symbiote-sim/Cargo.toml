@@ -22,6 +22,7 @@ verus    = [
     "symbiote-context/verus",
     "symbiote-atlas/verus",
     "symbiote-kernel/verus",
+    "symbiote-plan/verus",
     "symbiote-scheduler/verus",
     "symbiote-runtime/verus",
     "dep:vstd",
@@ -37,6 +38,7 @@ symbiote-context   = { path = "../symbiote-context", default-features = false }
 symbiote-event-log = { path = "../symbiote-event-log", default-features = false }
 symbiote-kernel    = { path = "../symbiote-kernel", default-features = false }
 symbiote-petri     = { path = "../symbiote-petri", default-features = false }
+symbiote-plan      = { path = "../symbiote-plan", default-features = false }
 symbiote-runtime   = { path = "../symbiote-runtime", default-features = false }
 symbiote-scheduler = { path = "../symbiote-scheduler", default-features = false }
 verin              = { path = "../../../symbiote-2026-dec/.tools/verin-pin", default-features = false }
