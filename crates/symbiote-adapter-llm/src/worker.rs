@@ -203,9 +203,15 @@ impl<T: HttpTransport> WorkerPort<String> for OpenResponsesWorkerPort<T> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelState {
+    Active,
+    CancelPending,
+}
+
 #[derive(Debug)]
 enum InFlightHttpJob<H> {
-    Exchange(H),
+    Exchange { handle: H, cancel_state: CancelState },
     ImmediateFailure(FailureKind),
 }
 
@@ -222,7 +228,9 @@ enum InFlightHttpJob<H> {
 /// active handle via [`SpawnedHttpRequest::cancel`]; when cancellation
 /// succeeds it removes the job and emits `CancelAcknowledged` followed by
 /// `Failed(Cancelled)`, and when cancellation fails it keeps the job tracked
-/// in flight without fabricating cancellation reports.
+/// in flight without fabricating cancellation reports and retries
+/// [`SpawnedHttpRequest::cancel`] on subsequent [`WorkerPort::poll_report`]
+/// calls until cancellation succeeds or the exchange finishes naturally.
 #[derive(Debug)]
 pub struct ConcurrentOpenResponsesWorkerPort<S: HttpTransportSpawner> {
     config: OpenResponsesConfig,
@@ -307,7 +315,9 @@ impl<S: HttpTransportSpawner> WorkerPort<String> for ConcurrentOpenResponsesWork
         let in_flight_job =
             match build_open_responses_http_request(&self.config, &self.catalog_ids, &job) {
                 Ok(request) => match self.spawner.spawn_post_json(&request) {
-                    Ok(handle) => InFlightHttpJob::Exchange(handle),
+                    Ok(handle) => {
+                        InFlightHttpJob::Exchange { handle, cancel_state: CancelState::Active }
+                    }
                     Err(err) => InFlightHttpJob::ImmediateFailure(map_transport_error(&err)),
                 },
                 Err(reason) => InFlightHttpJob::ImmediateFailure(reason),
@@ -322,9 +332,10 @@ impl<S: HttpTransportSpawner> WorkerPort<String> for ConcurrentOpenResponsesWork
         let Some(in_flight_job) = self.in_flight.get_mut(&job) else {
             return;
         };
-        if let InFlightHttpJob::Exchange(handle) = in_flight_job
+        if let InFlightHttpJob::Exchange { handle, cancel_state } = in_flight_job
             && handle.cancel().is_err()
         {
+            *cancel_state = CancelState::CancelPending;
             return;
         }
         drop(self.in_flight.remove(&job));
@@ -337,33 +348,55 @@ impl<S: HttpTransportSpawner> WorkerPort<String> for ConcurrentOpenResponsesWork
             return Some(report);
         }
 
-        let mut completed: Option<(JobId, WorkerReport<String>)> = None;
+        let mut completed: Option<(JobId, WorkerReport<String>, Option<WorkerReport<String>>)> =
+            None;
         for (&job_id, in_flight_job) in &mut self.in_flight {
             match in_flight_job {
                 InFlightHttpJob::ImmediateFailure(reason) => {
                     completed =
-                        Some((job_id, WorkerReport::Failed { job: job_id, reason: *reason }));
+                        Some((job_id, WorkerReport::Failed { job: job_id, reason: *reason }, None));
                     break;
                 }
-                InFlightHttpJob::Exchange(handle) => match handle.try_poll() {
-                    Ok(Some(response)) => {
-                        completed = Some((job_id, translate_http_response(job_id, &response)));
-                        break;
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
+                InFlightHttpJob::Exchange { handle, cancel_state } => {
+                    if *cancel_state == CancelState::CancelPending && handle.cancel().is_ok() {
                         completed = Some((
                             job_id,
-                            WorkerReport::Failed { job: job_id, reason: map_transport_error(&err) },
+                            WorkerReport::CancelAcknowledged { job: job_id },
+                            Some(WorkerReport::Failed {
+                                job: job_id,
+                                reason: FailureKind::Cancelled,
+                            }),
                         ));
                         break;
                     }
-                },
+                    match handle.try_poll() {
+                        Ok(Some(response)) => {
+                            completed =
+                                Some((job_id, translate_http_response(job_id, &response), None));
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            completed = Some((
+                                job_id,
+                                WorkerReport::Failed {
+                                    job: job_id,
+                                    reason: map_transport_error(&err),
+                                },
+                                None,
+                            ));
+                            break;
+                        }
+                    }
+                }
             }
         }
 
-        if let Some((job_id, report)) = completed {
+        if let Some((job_id, report, follow_up)) = completed {
             drop(self.in_flight.remove(&job_id));
+            if let Some(next_report) = follow_up {
+                self.reports.push_back(next_report);
+            }
             return Some(report);
         }
         None
@@ -922,7 +955,7 @@ mod tests {
         }
 
         #[test]
-        fn failed_cancel_keeps_job_in_flight_without_fabricating_cancellation() {
+        fn failed_cancel_keeps_job_in_flight_and_retries_during_poll_report() {
             let checked = sample_config(false).map(|cfg| {
                 let cancelled = Arc::new(AtomicBool::new(false));
                 let mut spawner = ScriptedHttpSpawner::default();
@@ -931,6 +964,7 @@ mod tests {
                     cancelled: Arc::clone(&cancelled),
                     cancel_results: VecDeque::from([
                         Err(TransportError::IoFailed("kill failed".to_owned())),
+                        Err(TransportError::IoFailed("still busy".to_owned())),
                         Ok(()),
                     ]),
                 }));
@@ -947,20 +981,68 @@ mod tests {
                 port.send_cancel(job_id);
                 assert!(!cancelled.load(AtomicOrdering::Acquire));
                 assert_eq!(port.in_flight_count(), 1);
-                assert_eq!(port.poll_report(), None);
 
-                // Second cancel succeeds: job is removed and CancelAcknowledged + Failed emit.
-                port.send_cancel(job_id);
-                assert!(cancelled.load(AtomicOrdering::Acquire));
-                assert_eq!(port.in_flight_count(), 0);
+                // First poll retries cancel(), still fails transiently, and keeps job in flight.
+                assert_eq!(port.poll_report(), None);
+                assert!(!cancelled.load(AtomicOrdering::Acquire));
+                assert_eq!(port.in_flight_count(), 1);
+
+                // Next poll retries cancel() automatically, succeeds, and emits cancellation.
                 assert_eq!(
                     port.poll_report(),
                     Some(WorkerReport::CancelAcknowledged { job: job_id })
                 );
+                assert!(cancelled.load(AtomicOrdering::Acquire));
+                assert_eq!(port.in_flight_count(), 0);
                 assert_eq!(
                     port.poll_report(),
                     Some(WorkerReport::Failed { job: job_id, reason: FailureKind::Cancelled })
                 );
+                assert_eq!(port.poll_report(), None);
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn failed_cancel_emits_natural_outcome_when_exchange_finishes_before_retry_succeeds() {
+            let checked = sample_config(false).map(|cfg| {
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let mut spawner = ScriptedHttpSpawner::default();
+                spawner.next.push_back(Ok(ScriptedHttpHandle {
+                    ready: Some(Ok(HttpResponse {
+                        status_code: HttpStatusCode::OK,
+                        body: completed_envelope(r#"{"outcome":1,"context_delta":["natural"]}"#),
+                    })),
+                    cancelled: Arc::clone(&cancelled),
+                    cancel_results: VecDeque::from([
+                        Err(TransportError::IoFailed("EPERM".to_owned())),
+                        Err(TransportError::IoFailed("EPERM".to_owned())),
+                    ]),
+                }));
+
+                let mut port = ConcurrentOpenResponsesWorkerPort::new(cfg, spawner, Vec::new());
+                let job_id = JobId::const_new::<9>();
+                assert_eq!(
+                    port.dispatch(make_job(job_id, CapabilityId::const_new::<1>(), vec![])),
+                    Ok(())
+                );
+                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+
+                port.send_cancel(job_id);
+                assert_eq!(port.in_flight_count(), 1);
+
+                // Retry cancel() still fails, so poll_report() emits natural completion.
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Succeeded {
+                        job: job_id,
+                        outcome: GuardTag::const_new::<1>(),
+                        context_delta: vec!["natural".to_owned()],
+                        expansion: None,
+                    })
+                );
+                assert!(!cancelled.load(AtomicOrdering::Acquire));
+                assert_eq!(port.in_flight_count(), 0);
                 assert_eq!(port.poll_report(), None);
             });
             assert_eq!(checked, Some(()));
