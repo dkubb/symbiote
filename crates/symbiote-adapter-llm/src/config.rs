@@ -10,6 +10,12 @@ pub const DEFAULT_TIMEOUT_SECS: u16 = 60;
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct ValidBearerToken(String);
 
+impl fmt::Debug for ValidBearerToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ValidBearerToken(<redacted>)")
+    }
+}
+
 /// Typed error returned when constructing a [`BearerToken`] fails validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BearerTokenError(String);
@@ -292,6 +298,9 @@ mod tests {
                 let debug = format!("{tok:?}");
                 assert_eq!(debug, "BearerToken(<redacted>)");
                 assert!(!debug.contains("sk-secret-token-123"));
+                let inner_debug = format!("{:?}", tok.0);
+                assert_eq!(inner_debug, "ValidBearerToken(<redacted>)");
+                assert!(!inner_debug.contains("sk-secret-token-123"));
             }
 
             for bad in [
@@ -634,6 +643,29 @@ mod proptests {
     use super::{
         BearerToken, EndpointUrl, HttpScheme, ModelName, OpenResponsesConfig, TimeoutSecs,
     };
+
+    mod bearer_token {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn debug_redacts_bearer_token_and_inner_domain_value(
+                secret in "tok-[a-zA-Z0-9]{8,24}",
+            ) {
+                let token = BearerToken::try_new(secret.clone());
+                prop_assert!(token.is_ok());
+                if let Ok(tok) = token {
+                    let outer_debug = format!("{tok:?}");
+                    prop_assert_eq!(outer_debug.as_str(), "BearerToken(<redacted>)");
+                    prop_assert!(!outer_debug.contains(&secret));
+
+                    let inner_debug = format!("{:?}", tok.0);
+                    prop_assert_eq!(inner_debug.as_str(), "ValidBearerToken(<redacted>)");
+                    prop_assert!(!inner_debug.contains(&secret));
+                }
+            }
+        }
+    }
 
     mod http_scheme {
         use super::*;
