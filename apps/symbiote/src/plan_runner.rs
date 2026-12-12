@@ -33,9 +33,8 @@ use crate::cli::{
     PollIntervalMs, ResumeMode, RunPlanOptions, StateDirPath,
 };
 use crate::session::{
-    AppError, EventCount, HaltKind, ScopeRollupList, build_cli_provider_config,
-    build_starter_catalog, checked_context, checked_event_count, derive_final_context,
-    starter_catalog_ids,
+    AppError, EventCount, HaltKind, ScopeRollupList, build_cli_provider_config, checked_context,
+    checked_event_count, derive_final_context,
 };
 
 /// Maximum number of compiled transitions permitted in a [`CompiledStepList`]
@@ -781,7 +780,7 @@ fn execute_fresh_in_memory<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str)
     let initial_context = initial_plan_context(params.options)?;
     let mut coord = Coordinator::with_context_sink(
         InMemoryEventLogStore::new(),
-        build_starter_catalog(),
+        symbiote_atlas::InMemoryPatternCatalog::new(),
         worker,
         DeterministicEnv::new(),
         SchedulerPolicy::new(params.options.capacity, CausalFifoRanker),
@@ -821,7 +820,7 @@ fn execute_fresh_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str
     let initial_context = initial_plan_context(params.options)?;
     let mut coord = Coordinator::with_context_sink(
         store,
-        build_starter_catalog(),
+        symbiote_atlas::InMemoryPatternCatalog::new(),
         worker,
         DeterministicEnv::new(),
         SchedulerPolicy::new(params.options.capacity, CausalFifoRanker),
@@ -866,7 +865,7 @@ fn execute_resumed_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&s
         persistence.open_context_log::<String>().map_err(RuntimeError::Store)?;
     let mut coord = Coordinator::recover_with_context_sink(
         store,
-        build_starter_catalog(),
+        symbiote_atlas::InMemoryPatternCatalog::new(),
         worker,
         DeterministicEnv::new(),
         SchedulerPolicy::new(params.options.capacity, CausalFifoRanker),
@@ -925,8 +924,8 @@ where
 
     let provider_config =
         build_cli_provider_config(options.provider.to_cli_provider_kind(), options.model.clone());
-    let worker = ConcurrentCliWorkerPort::new(provider_config, spawner, starter_catalog_ids())
-        .with_task_router(router);
+    let worker =
+        ConcurrentCliWorkerPort::new(provider_config, spawner, Vec::new()).with_task_router(router);
     let params = PlanLoopParams {
         options,
         compiled: &compiled,
@@ -1273,7 +1272,15 @@ tasks:
                 assert!(summary.final_context.items().iter().any(|s| s == "join-done"));
 
                 // Synthetic PlanFork never spawns a subprocess: only 3 CLI commands ran.
-                assert_eq!(recorded.lock().ok()?.len(), 3);
+                let specs = recorded.lock().ok()?;
+                assert_eq!(specs.len(), 3);
+                for spec in specs.iter() {
+                    let payload =
+                        format!("{}\n{}", spec.args.as_slice().join(" "), spec.stdin.as_str());
+                    assert!(!payload.contains("remediation"));
+                    assert!(!payload.contains("fan-out-implement"));
+                }
+                drop(specs);
                 assert!(progress_lines.iter().all(|l| serde_json::from_str::<Value>(l).is_ok()));
                 assert!(progress_lines.iter().any(|l| l.contains("\"event\":\"session_started\"")));
                 assert!(progress_lines.iter().any(|l| l.contains("\"event\":\"job_created\"")));
