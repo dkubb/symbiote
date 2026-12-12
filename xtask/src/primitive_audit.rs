@@ -317,12 +317,57 @@ fn evaluate_gate(summary: &AuditSummary, mode: AuditMode) -> Result<(), String> 
 mod tests {
     use std::ffi::OsString;
     use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
         AuditMode, DiagnosticSeverity, crate_name_from_path, evaluate_gate, format_report,
         parse_mode, parse_short_report, resolve_ast_grep_bin, summarize,
     };
+
+    static AUDIT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    const MAX_AUDIT_TEMP_ATTEMPTS: usize = 64;
+
+    struct TempAuditDir {
+        path: PathBuf,
+    }
+
+    impl TempAuditDir {
+        fn new() -> io::Result<Self> {
+            Self::create_in(&std::env::temp_dir(), &AUDIT_TEMP_COUNTER, MAX_AUDIT_TEMP_ATTEMPTS)
+        }
+
+        fn create_in(base: &Path, counter: &AtomicU64, max_attempts: usize) -> io::Result<Self> {
+            let pid = std::process::id();
+            for _ in 0..max_attempts {
+                let seq = counter.fetch_add(1, Ordering::Relaxed);
+                let path = base.join(format!("symbiote-primitive-audit-{pid}-{seq}"));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Ok(Self { path }),
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "failed to create exclusive primitive-audit temp dir under `{}` after {max_attempts} attempts",
+                    base.display()
+                ),
+            ))
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempAuditDir {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.path));
+        }
+    }
 
     #[test]
     fn parses_report_and_strict_modes_and_rejects_unknown_flags() {
@@ -335,16 +380,19 @@ mod tests {
     #[test]
     fn resolves_binary_from_env_override_or_path_preferring_ast_grep() {
         let override_bin = resolve_ast_grep_bin(Some("/custom/bin/ast-grep"), None);
-        assert_eq!(override_bin, Ok(std::path::PathBuf::from("/custom/bin/ast-grep")));
+        assert_eq!(override_bin, Ok(PathBuf::from("/custom/bin/ast-grep")));
 
-        let unique = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let tmp_dir = std::env::temp_dir().join(format!("symbiote-primitive-audit-{unique}"));
-        assert!(fs::create_dir_all(&tmp_dir).is_ok());
+        let tmp = TempAuditDir::new();
+        assert!(tmp.is_ok());
+        let Ok(tmp) = tmp else {
+            return;
+        };
+        let tmp_dir = tmp.path();
 
         let sg_path = tmp_dir.join("sg");
         assert!(fs::write(&sg_path, b"").is_ok());
         let path_val = OsString::from(tmp_dir.as_os_str());
-        assert_eq!(resolve_ast_grep_bin(Some("   "), Some(&path_val)), Ok(sg_path.clone()));
+        assert_eq!(resolve_ast_grep_bin(Some("   "), Some(&path_val)), Ok(sg_path));
 
         let ast_grep_path = tmp_dir.join("ast-grep");
         assert!(fs::write(&ast_grep_path, b"").is_ok());
@@ -352,8 +400,51 @@ mod tests {
 
         let empty_path = OsString::from("");
         assert!(resolve_ast_grep_bin(None, Some(&empty_path)).is_err());
+    }
 
-        drop(fs::remove_dir_all(&tmp_dir));
+    #[test]
+    fn temp_audit_dir_preserves_preexisting_marker_on_collision_and_early_error() {
+        let sandbox = TempAuditDir::new();
+        assert!(sandbox.is_ok());
+        let Ok(sandbox) = sandbox else {
+            return;
+        };
+        let pid = std::process::id();
+        let colliding = sandbox.path().join(format!("symbiote-primitive-audit-{pid}-0"));
+        let marker = colliding.join("preexisting");
+        assert!(fs::create_dir(&colliding).is_ok());
+        assert!(fs::write(&marker, b"earlier run").is_ok());
+
+        // 1. Early-error startup (exhausted retry budget): Drop is never armed.
+        assert!(TempAuditDir::create_in(sandbox.path(), &AtomicU64::new(0), 1).is_err());
+        assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("earlier run"));
+
+        // 2. Normal completion: skips colliding candidate, removes owned dir only.
+        let owned = TempAuditDir::create_in(sandbox.path(), &AtomicU64::new(0), 4);
+        assert!(owned.is_ok());
+        if let Ok(dir) = owned {
+            let owned_path = dir.path().to_path_buf();
+            assert_ne!(owned_path, colliding);
+            let sg = owned_path.join("sg");
+            assert!(fs::write(&sg, b"").is_ok());
+            let path_val = OsString::from(owned_path.as_os_str());
+            assert_eq!(resolve_ast_grep_bin(None, Some(&path_val)), Ok(sg));
+            drop(dir);
+            assert!(!owned_path.exists());
+        }
+        assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("earlier run"));
+
+        // 3. Early-error exit after exclusive creation (empty dir fails resolution):
+        let owned_err = TempAuditDir::create_in(sandbox.path(), &AtomicU64::new(0), 4);
+        assert!(owned_err.is_ok());
+        if let Ok(dir) = owned_err {
+            let err_path = dir.path().to_path_buf();
+            let path_val = OsString::from(err_path.as_os_str());
+            assert!(resolve_ast_grep_bin(None, Some(&path_val)).is_err());
+            drop(dir);
+            assert!(!err_path.exists());
+        }
+        assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("earlier run"));
     }
 
     #[test]
