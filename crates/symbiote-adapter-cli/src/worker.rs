@@ -28,8 +28,7 @@ fn prepare_cli_job(
     task_router: &CapabilityTaskRouter,
     job: &DispatchedJob<String>,
 ) -> Result<PreparedCliJob, FailureKind> {
-    let capability = *job.input.capability();
-    let (instructions, working_dir_override) = match task_router.get(capability) {
+    let (instructions, working_dir_override) = match task_router.get_for_job(job) {
         Some(TaskRoute::Synthetic(outcome)) => {
             return Ok(PreparedCliJob::Synthetic(outcome.clone()));
         }
@@ -541,7 +540,7 @@ mod tests {
 
     use symbiote_atlas::{PatternId, sequence};
     use symbiote_context::{Context, EffectiveInput};
-    use symbiote_kernel::{CapabilityId, FailureKind, JobId, ROOT_SCOPE_ID};
+    use symbiote_kernel::{CapabilityId, FailureKind, JobId, ROOT_SCOPE_ID, ScopeInstanceId};
     use symbiote_petri::{GuardTag, TransitionId};
     use symbiote_runtime::{
         DispatchedJob, ExpansionProposal, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
@@ -549,7 +548,9 @@ mod tests {
 
     use super::{CliWorkerPort, ConcurrentCliWorkerPort};
     use crate::provider::{CliProviderConfig, CliProviderKind, PromptText};
-    use crate::routing::{CapabilityTaskRouter, CliTaskRoute, SyntheticOutcome, TaskRoute};
+    use crate::routing::{
+        CapabilityTaskRouter, CliTaskRoute, SyntheticOutcome, TaskRoute, TaskRouteKey,
+    };
     use crate::runner::{
         CommandSpec, ExitCode, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput,
         ProcessRunner, ProcessSpawner, SpawnedProcess, WorkingDir,
@@ -765,7 +766,10 @@ mod tests {
                     let mut router = CapabilityTaskRouter::new();
                     assert_eq!(
                         router.insert(
-                            CapabilityId::const_new::<10>(),
+                            TaskRouteKey::root(
+                                TransitionId::const_new::<1>(),
+                                CapabilityId::const_new::<10>(),
+                            ),
                             TaskRoute::Cli(
                                 CliTaskRoute::with_instructions(instr)
                                     .with_working_dir_override(dir.clone()),
@@ -775,7 +779,10 @@ mod tests {
                     );
                     assert_eq!(
                         router.insert(
-                            CapabilityId::const_new::<20>(),
+                            TaskRouteKey::root(
+                                TransitionId::const_new::<1>(),
+                                CapabilityId::const_new::<20>(),
+                            ),
                             TaskRoute::Synthetic(SyntheticOutcome::new(
                                 GuardTag::const_new::<3>(),
                                 delta,
@@ -841,6 +848,113 @@ mod tests {
                     assert_eq!(recorded[0].working_dir, Some(dir));
                     assert!(recorded[0].stdin.contains("Work in task worktree A."));
                     assert!(recorded[0].stdin.contains("seed"));
+                });
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn isolates_root_routes_from_child_scopes_and_spliced_transitions() {
+                let setup = PromptText::from_str("Work in task worktree A.")
+                    .ok()
+                    .zip(WorkingDir::from_str("/workspace/wt-task-a").ok())
+                    .zip(Context::try_new(vec!["joined-ok".to_owned()]).ok());
+
+                let checked = setup.map(|((instr, dir), delta)| {
+                    let mut router = CapabilityTaskRouter::new();
+                    assert_eq!(
+                        router.insert(
+                            TaskRouteKey::root(
+                                TransitionId::const_new::<1>(),
+                                CapabilityId::const_new::<10>(),
+                            ),
+                            TaskRoute::Cli(
+                                CliTaskRoute::with_instructions(instr)
+                                    .with_working_dir_override(dir),
+                            ),
+                        ),
+                        Ok(None)
+                    );
+                    assert_eq!(
+                        router.insert(
+                            TaskRouteKey::root(
+                                TransitionId::const_new::<1>(),
+                                CapabilityId::const_new::<20>(),
+                            ),
+                            TaskRoute::Synthetic(SyntheticOutcome::new(
+                                GuardTag::const_new::<3>(),
+                                delta,
+                            )),
+                        ),
+                        Ok(None)
+                    );
+
+                    let mut runner = FakeProcessRunner::new();
+                    runner.push_stdout(
+                        r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"outcome\":1,\"context_delta\":[\"child-cli\"]}"}}"#,
+                    );
+                    runner.push_stdout(
+                        r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"outcome\":1,\"context_delta\":[\"spliced-cli\"]}"}}"#,
+                    );
+                    let mut port = CliWorkerPort::new(CliProviderConfig::codex(), runner, Vec::new())
+                        .with_task_router(router);
+
+                    // Child-scope job with colliding synthetic capability must NOT forge synthetic outcome.
+                    let child_syn_collide = DispatchedJob {
+                        job_id: JobId::const_new::<3>(),
+                        scope: ScopeInstanceId::const_new::<2>(),
+                        transition: TransitionId::const_new::<1>(),
+                        input: EffectiveInput::new(
+                            CapabilityId::const_new::<20>(),
+                            Context::empty(),
+                        ),
+                    };
+                    assert_eq!(port.dispatch(child_syn_collide), Ok(()));
+                    assert_eq!(
+                        port.poll_report(),
+                        Some(WorkerReport::Started { job: JobId::const_new::<3>() })
+                    );
+                    assert_eq!(
+                        port.poll_report(),
+                        Some(WorkerReport::Succeeded {
+                            job: JobId::const_new::<3>(),
+                            outcome: GuardTag::const_new::<1>(),
+                            context_delta: vec!["child-cli".to_owned()],
+                            expansion: None,
+                        })
+                    );
+
+                    // Root-spliced transition with colliding CLI capability must NOT hijack worktree/instructions.
+                    let spliced_cli_collide = DispatchedJob {
+                        job_id: JobId::const_new::<4>(),
+                        scope: ROOT_SCOPE_ID,
+                        transition: TransitionId::const_new::<9>(),
+                        input: EffectiveInput::new(
+                            CapabilityId::const_new::<10>(),
+                            Context::empty(),
+                        ),
+                    };
+                    assert_eq!(port.dispatch(spliced_cli_collide), Ok(()));
+                    assert_eq!(
+                        port.poll_report(),
+                        Some(WorkerReport::Started { job: JobId::const_new::<4>() })
+                    );
+                    assert_eq!(
+                        port.poll_report(),
+                        Some(WorkerReport::Succeeded {
+                            job: JobId::const_new::<4>(),
+                            outcome: GuardTag::const_new::<1>(),
+                            context_delta: vec!["spliced-cli".to_owned()],
+                            expansion: None,
+                        })
+                    );
+                    assert_eq!(port.poll_report(), None);
+
+                    let recorded = port.runner().recorded();
+                    assert_eq!(recorded.len(), 2);
+                    for spec in recorded {
+                        assert_eq!(spec.working_dir, None);
+                        assert!(!spec.stdin.contains("Work in task worktree A."));
+                    }
                 });
                 assert_eq!(checked, Some(()));
             }
@@ -1123,7 +1237,10 @@ mod tests {
             let mut router = CapabilityTaskRouter::new();
             assert_eq!(
                 router.insert(
-                    CapabilityId::const_new::<50>(),
+                    TaskRouteKey::root(
+                        TransitionId::const_new::<1>(),
+                        CapabilityId::const_new::<50>(),
+                    ),
                     TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<2>())),
                 ),
                 Ok(None)
@@ -1417,13 +1534,16 @@ mod tests {
 mod proptests {
     use proptest::prelude::*;
     use symbiote_context::{Context, EffectiveInput};
-    use symbiote_kernel::{CapabilityId, FailureKind, JobId, ROOT_SCOPE_ID};
-    use symbiote_petri::TransitionId;
+    use symbiote_kernel::{CapabilityId, FailureKind, JobId, ROOT_SCOPE_ID, ScopeInstanceId};
+    use symbiote_petri::{GuardTag, TransitionId};
     use symbiote_runtime::{DispatchedJob, WorkerJobOwnership, WorkerPort, WorkerReport};
 
     use super::{CliWorkerPort, ConcurrentCliWorkerPort};
     use crate::provider::CliProviderConfig;
-    use crate::runner::{ExitCode, FakeProcessRunner, ProcessExit, ProcessOutput};
+    use crate::routing::{
+        CapabilityTaskRouter, CliTaskRoute, SyntheticOutcome, TaskRoute, TaskRouteKey,
+    };
+    use crate::runner::{ExitCode, FakeProcessRunner, ProcessExit, ProcessOutput, WorkingDir};
 
     mod cli_worker_port {
         use super::*;
@@ -1568,6 +1688,120 @@ mod proptests {
                         prop_assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Owned);
                         port.acknowledge_report(job_id);
                         prop_assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Unknown);
+                    }
+                }
+            }
+
+            #[test]
+            fn root_routes_never_hijack_non_root_scopes_or_mismatched_transitions(
+                scope_raw in 1u64..=6,
+                tr_raw in 1u16..=6,
+                use_concurrent in any::<bool>(),
+            ) {
+                if let (Ok(scope), Ok(transition), Ok(worktree_dir)) = (
+                    ScopeInstanceId::try_new(scope_raw),
+                    TransitionId::try_new(tr_raw),
+                    WorkingDir::try_new("/workspace/root-wt".to_owned()),
+                ) {
+                    let cap_syn = CapabilityId::const_new::<1>();
+                    let cap_cli = CapabilityId::const_new::<2>();
+                    let mut router = CapabilityTaskRouter::new();
+                    drop(router.insert(
+                        TaskRouteKey::root(TransitionId::const_new::<1>(), cap_syn),
+                        TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<9>())),
+                    ));
+                    drop(router.insert(
+                        TaskRouteKey::root(TransitionId::const_new::<2>(), cap_cli),
+                        TaskRoute::Cli(CliTaskRoute::with_working_dir(worktree_dir.clone())),
+                    ));
+
+                    let mut runner = FakeProcessRunner::new();
+                    runner.push_stdout(
+                        r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"cli\"]}"}"#,
+                    );
+                    runner.push_stdout(
+                        r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"cli\"]}"}"#,
+                    );
+
+                    let syn_job = DispatchedJob {
+                        job_id: JobId::const_new::<1>(),
+                        scope,
+                        transition,
+                        input: EffectiveInput::new(cap_syn, Context::empty()),
+                    };
+                    let cli_job = DispatchedJob {
+                        job_id: JobId::const_new::<2>(),
+                        scope,
+                        transition,
+                        input: EffectiveInput::new(cap_cli, Context::empty()),
+                    };
+                    let matches_syn = scope == ROOT_SCOPE_ID && transition == TransitionId::const_new::<1>();
+                    let matches_cli = scope == ROOT_SCOPE_ID && transition == TransitionId::const_new::<2>();
+
+                    if use_concurrent {
+                        let mut port = ConcurrentCliWorkerPort::from_runner(
+                            CliProviderConfig::agy(),
+                            runner,
+                            Vec::new(),
+                        )
+                        .with_task_router(router);
+                        prop_assert_eq!(port.dispatch(syn_job), Ok(()));
+                        drop(port.poll_report());
+                        let syn_rep = loop {
+                            if let Some(rep) = port.poll_report() {
+                                break rep;
+                            }
+                            std::thread::yield_now();
+                        };
+                        let expected_syn_outcome = if matches_syn {
+                            GuardTag::const_new::<9>()
+                        } else {
+                            GuardTag::const_new::<1>()
+                        };
+                        let matched = matches!(
+                            syn_rep,
+                            WorkerReport::Succeeded { outcome, .. } if outcome == expected_syn_outcome
+                        );
+                        prop_assert!(matched);
+
+                        prop_assert_eq!(port.dispatch(cli_job), Ok(()));
+                        drop(port.poll_report());
+                        let _cli_rep = loop {
+                            if let Some(rep) = port.poll_report() {
+                                break rep;
+                            }
+                            std::thread::yield_now();
+                        };
+                        let recorded = port.spawner().runner().recorded();
+                        let expected_calls = if matches_syn { 1 } else { 2 };
+                        prop_assert_eq!(recorded.len(), expected_calls);
+                        let last_dir = recorded.last().and_then(|s| s.working_dir.clone());
+                        prop_assert_eq!(last_dir, matches_cli.then_some(worktree_dir));
+                    } else {
+                        let mut port = CliWorkerPort::new(CliProviderConfig::agy(), runner, Vec::new())
+                            .with_task_router(router);
+                        prop_assert_eq!(port.dispatch(syn_job), Ok(()));
+                        drop(port.poll_report());
+                        let syn_rep = port.poll_report();
+                        let expected_syn_outcome = if matches_syn {
+                            GuardTag::const_new::<9>()
+                        } else {
+                            GuardTag::const_new::<1>()
+                        };
+                        let matched = matches!(
+                            syn_rep,
+                            Some(WorkerReport::Succeeded { outcome, .. }) if outcome == expected_syn_outcome
+                        );
+                        prop_assert!(matched);
+
+                        prop_assert_eq!(port.dispatch(cli_job), Ok(()));
+                        drop(port.poll_report());
+                        drop(port.poll_report());
+                        let recorded = port.runner().recorded();
+                        let expected_calls = if matches_syn { 1 } else { 2 };
+                        prop_assert_eq!(recorded.len(), expected_calls);
+                        let last_dir = recorded.last().and_then(|s| s.working_dir.clone());
+                        prop_assert_eq!(last_dir, matches_cli.then_some(worktree_dir));
                     }
                 }
             }

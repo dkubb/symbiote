@@ -1,10 +1,10 @@
-//! Per-`CapabilityId` execution routing for local CLI workers.
+//! Scoped `(ScopeInstanceId, TransitionId, CapabilityId)` execution routing for local CLI workers.
 //!
-//! Enables `symbiote` sessions to route each atomic `Transition`'s
-//! `CapabilityId` to custom task instructions and an isolated per-task
-//! [`WorkingDir`] (such as a 1:1 Git worktree), or to resolve structural
-//! fork/join `Transition`s directly via a deterministic [`SyntheticOutcome`]
-//! without spawning a subprocess.
+//! Enables `symbiote` sessions to route each compiled atomic `Transition` at a
+//! specific `(ScopeInstanceId, TransitionId, CapabilityId)` to custom task
+//! instructions and an isolated per-task [`WorkingDir`] (such as a 1:1 Git
+//! worktree), or to resolve structural fork/join `Transition`s directly via a
+//! deterministic [`SyntheticOutcome`] without spawning a subprocess.
 
 use core::fmt;
 use core::fmt::Write as _;
@@ -12,16 +12,77 @@ use std::collections::BTreeMap;
 
 use symbiote_atlas::PatternId;
 use symbiote_context::Context;
-use symbiote_kernel::CapabilityId;
-use symbiote_petri::GuardTag;
+use symbiote_kernel::{CapabilityId, ROOT_SCOPE_ID, ScopeInstanceId};
+use symbiote_petri::{GuardTag, TransitionId};
 use symbiote_runtime::DispatchedJob;
 
 use crate::envelope::render_job_prompt;
 use crate::provider::PromptText;
 use crate::runner::WorkingDir;
 
-/// Maximum number of per-capability routes permitted in [`CapabilityTaskRouter`].
+/// Maximum number of scoped task routes permitted in [`CapabilityTaskRouter`].
 pub const MAX_TASK_ROUTES: usize = 1024;
+
+/// Scoped `(ScopeInstanceId, TransitionId, CapabilityId)` key for [`CapabilityTaskRouter`].
+///
+/// Requires exact scope, transition, and capability matches so spliced child
+/// `ScopeInstance` `Job`s or fresh root-spliced `Transition`s cannot hijack
+/// compiled root `PlanFork`/`PlanJoin` synthetic outcomes or another task's
+/// isolated [`WorkingDir`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TaskRouteKey {
+    scope: ScopeInstanceId,
+    transition: TransitionId,
+    capability: CapabilityId,
+}
+
+impl TaskRouteKey {
+    /// Construct a [`TaskRouteKey`] matching one exact `(scope, transition, capability)` triple.
+    #[inline]
+    #[must_use]
+    pub const fn new(
+        scope: ScopeInstanceId,
+        transition: TransitionId,
+        capability: CapabilityId,
+    ) -> Self {
+        Self { scope, transition, capability }
+    }
+
+    /// Construct a root-scoped [`TaskRouteKey`] (`ROOT_SCOPE_ID`, `transition`, `capability`).
+    #[inline]
+    #[must_use]
+    pub const fn root(transition: TransitionId, capability: CapabilityId) -> Self {
+        Self::new(ROOT_SCOPE_ID, transition, capability)
+    }
+
+    /// Derive the exact [`TaskRouteKey`] for a dispatched [`DispatchedJob`].
+    #[inline]
+    #[must_use]
+    pub const fn for_job<Item>(job: &DispatchedJob<Item>) -> Self {
+        Self::new(job.scope, job.transition, *job.input.capability())
+    }
+
+    /// Return the bound [`ScopeInstanceId`].
+    #[inline]
+    #[must_use]
+    pub const fn scope(&self) -> ScopeInstanceId {
+        self.scope
+    }
+
+    /// Return the bound [`TransitionId`].
+    #[inline]
+    #[must_use]
+    pub const fn transition(&self) -> TransitionId {
+        self.transition
+    }
+
+    /// Return the bound [`CapabilityId`].
+    #[inline]
+    #[must_use]
+    pub const fn capability(&self) -> CapabilityId {
+        self.capability
+    }
+}
 
 /// Typed error returned when constructing or updating [`CapabilityTaskRouter`]
 /// exceeds [`MAX_TASK_ROUTES`].
@@ -39,10 +100,10 @@ impl fmt::Display for TaskRouteError {
 
 impl core::error::Error for TaskRouteError {}
 
-/// Validated per-capability CLI invocation route.
+/// Validated scoped CLI invocation route.
 ///
 /// Overrides the default rendered instructions and/or [`WorkingDir`] from
-/// [`crate::CliProviderConfig`] for one `CapabilityId`.
+/// [`crate::CliProviderConfig`] for one [`TaskRouteKey`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliTaskRoute {
     instructions: Option<PromptText>,
@@ -132,7 +193,7 @@ impl SyntheticOutcome {
     }
 }
 
-/// Closed per-`CapabilityId` execution route separating CLI subprocess
+/// Closed scoped execution route separating CLI subprocess
 /// invocations from instant synthetic completions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskRoute {
@@ -142,10 +203,10 @@ pub enum TaskRoute {
     Synthetic(SyntheticOutcome),
 }
 
-/// Bounded deterministic map from [`CapabilityId`] to [`TaskRoute`] (`0..=1024`).
+/// Bounded deterministic map from [`TaskRouteKey`] to [`TaskRoute`] (`0..=1024`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CapabilityTaskRouter {
-    routes: BTreeMap<CapabilityId, TaskRoute>,
+    routes: BTreeMap<TaskRouteKey, TaskRoute>,
 }
 
 impl CapabilityTaskRouter {
@@ -161,16 +222,16 @@ impl CapabilityTaskRouter {
     /// # Errors
     ///
     /// Returns [`TaskRouteError`] if `routes.len() > MAX_TASK_ROUTES`.
-    pub fn try_from_map(routes: BTreeMap<CapabilityId, TaskRoute>) -> Result<Self, TaskRouteError> {
+    pub fn try_from_map(routes: BTreeMap<TaskRouteKey, TaskRoute>) -> Result<Self, TaskRouteError> {
         if routes.len() > MAX_TASK_ROUTES {
             return Err(TaskRouteError { actual: routes.len(), max: MAX_TASK_ROUTES });
         }
         Ok(Self { routes })
     }
 
-    /// Insert or replace the [`TaskRoute`] for `capability`.
+    /// Insert or replace the [`TaskRoute`] for `key`.
     ///
-    /// Replacing an existing `capability` route succeeds even when the router
+    /// Replacing an existing `key` route succeeds even when the router
     /// already holds [`MAX_TASK_ROUTES`] entries.
     ///
     /// # Errors
@@ -178,30 +239,38 @@ impl CapabilityTaskRouter {
     /// Returns [`TaskRouteError`] if inserting a new key would exceed [`MAX_TASK_ROUTES`].
     pub fn insert(
         &mut self,
-        capability: CapabilityId,
+        key: TaskRouteKey,
         route: TaskRoute,
     ) -> Result<Option<TaskRoute>, TaskRouteError> {
-        if !self.routes.contains_key(&capability) && self.routes.len() >= MAX_TASK_ROUTES {
+        if !self.routes.contains_key(&key) && self.routes.len() >= MAX_TASK_ROUTES {
             return Err(TaskRouteError { actual: self.routes.len() + 1, max: MAX_TASK_ROUTES });
         }
-        Ok(self.routes.insert(capability, route))
+        Ok(self.routes.insert(key, route))
     }
 
-    /// Look up the configured [`TaskRoute`] for `capability`, if any.
+    /// Look up the configured [`TaskRoute`] for `key`, if any.
     #[inline]
     #[must_use]
-    pub fn get(&self, capability: CapabilityId) -> Option<&TaskRoute> {
-        self.routes.get(&capability)
+    pub fn get(&self, key: TaskRouteKey) -> Option<&TaskRoute> {
+        self.routes.get(&key)
     }
 
-    /// Return the number of configured per-capability routes.
+    /// Look up the configured [`TaskRoute`] matching `job`'s exact
+    /// `(scope, transition, capability)` key, if any.
+    #[inline]
+    #[must_use]
+    pub fn get_for_job<Item>(&self, job: &DispatchedJob<Item>) -> Option<&TaskRoute> {
+        self.get(TaskRouteKey::for_job(job))
+    }
+
+    /// Return the number of configured scoped routes.
     #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
         self.routes.len()
     }
 
-    /// Return `true` when zero per-capability routes are configured.
+    /// Return `true` when zero scoped routes are configured.
     #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -235,17 +304,51 @@ mod tests {
 
     use symbiote_atlas::PatternId;
     use symbiote_context::{Context, EffectiveInput};
-    use symbiote_kernel::{CapabilityId, JobId, ROOT_SCOPE_ID};
+    use symbiote_kernel::{CapabilityId, JobId, ROOT_SCOPE_ID, ScopeInstanceId};
     use symbiote_petri::{GuardTag, TransitionId};
     use symbiote_runtime::DispatchedJob;
 
     use super::{
         CapabilityTaskRouter, CliTaskRoute, MAX_TASK_ROUTES, SyntheticOutcome, TaskRoute,
-        TaskRouteError, render_routed_job_prompt,
+        TaskRouteError, TaskRouteKey, render_routed_job_prompt,
     };
     use crate::envelope::render_job_prompt;
     use crate::provider::PromptText;
     use crate::runner::WorkingDir;
+
+    mod task_route_key {
+        use super::*;
+
+        #[test]
+        fn constructs_root_explicit_and_job_derived_keys() {
+            let root =
+                TaskRouteKey::root(TransitionId::const_new::<2>(), CapabilityId::const_new::<7>());
+            assert_eq!(root.scope(), ROOT_SCOPE_ID);
+            assert_eq!(root.transition(), TransitionId::const_new::<2>());
+            assert_eq!(root.capability(), CapabilityId::const_new::<7>());
+
+            let child = TaskRouteKey::new(
+                ScopeInstanceId::const_new::<3>(),
+                TransitionId::const_new::<2>(),
+                CapabilityId::const_new::<7>(),
+            );
+            assert_eq!(child.scope(), ScopeInstanceId::const_new::<3>());
+            assert_eq!(child.transition(), TransitionId::const_new::<2>());
+            assert_eq!(child.capability(), CapabilityId::const_new::<7>());
+            assert_ne!(root, child);
+
+            let job = DispatchedJob {
+                job_id: JobId::const_new::<1>(),
+                scope: ScopeInstanceId::const_new::<3>(),
+                transition: TransitionId::const_new::<2>(),
+                input: EffectiveInput::new(
+                    CapabilityId::const_new::<7>(),
+                    Context::<String>::empty(),
+                ),
+            };
+            assert_eq!(TaskRouteKey::for_job(&job), child);
+        }
+    }
 
     mod task_route_error {
         use super::*;
@@ -323,26 +426,59 @@ mod tests {
 
             let mut oversized = BTreeMap::new();
             for raw in 1u16..=1025 {
-                if let Ok(cap) = CapabilityId::try_new(raw) {
+                if let (Ok(tr), Ok(cap)) = (TransitionId::try_new(raw), CapabilityId::try_new(raw))
+                {
+                    let key = TaskRouteKey::root(tr, cap);
                     if usize::from(raw) <= MAX_TASK_ROUTES {
-                        assert_eq!(router.insert(cap, syn_one.clone()), Ok(None));
+                        assert_eq!(router.insert(key, syn_one.clone()), Ok(None));
                     }
-                    drop(oversized.insert(cap, syn_one.clone()));
+                    drop(oversized.insert(key, syn_one.clone()));
                 }
             }
             assert_eq!(router.len(), MAX_TASK_ROUTES);
             assert!(!router.is_empty());
 
-            // Updating an existing capability succeeds even at MAX_TASK_ROUTES.
-            assert_eq!(
-                router.insert(CapabilityId::const_new::<1>(), syn_two.clone()),
-                Ok(Some(syn_one.clone()))
-            );
-            assert_eq!(router.get(CapabilityId::const_new::<1>()), Some(&syn_two));
+            let key_one =
+                TaskRouteKey::root(TransitionId::const_new::<1>(), CapabilityId::const_new::<1>());
+            // Updating an existing scoped route succeeds even at MAX_TASK_ROUTES.
+            assert_eq!(router.insert(key_one, syn_two.clone()), Ok(Some(syn_one.clone())));
+            assert_eq!(router.get(key_one), Some(&syn_two));
 
-            // Inserting a 1025th distinct capability fails closed.
+            // Non-root scope or mismatched transition/capability never matches a root route.
+            let matching_job = DispatchedJob {
+                job_id: JobId::const_new::<1>(),
+                scope: ROOT_SCOPE_ID,
+                transition: TransitionId::const_new::<1>(),
+                input: EffectiveInput::new(
+                    CapabilityId::const_new::<1>(),
+                    Context::<String>::empty(),
+                ),
+            };
+            let child_scope_job =
+                DispatchedJob { scope: ScopeInstanceId::const_new::<2>(), ..matching_job.clone() };
+            let spliced_transition_job = DispatchedJob {
+                transition: TransitionId::const_new::<2>(),
+                ..matching_job.clone()
+            };
+            let mismatched_cap_job = DispatchedJob {
+                input: EffectiveInput::new(
+                    CapabilityId::const_new::<2>(),
+                    Context::<String>::empty(),
+                ),
+                ..matching_job.clone()
+            };
+            assert_eq!(router.get_for_job(&matching_job), Some(&syn_two));
+            assert_eq!(router.get_for_job(&child_scope_job), None);
+            assert_eq!(router.get_for_job(&spliced_transition_job), None);
+            assert_eq!(router.get_for_job(&mismatched_cap_job), None);
+
+            // Inserting a 1025th distinct route fails closed.
+            let overflow_key = TaskRouteKey::root(
+                TransitionId::const_new::<1025>(),
+                CapabilityId::const_new::<1025>(),
+            );
             assert_eq!(
-                router.insert(CapabilityId::const_new::<1025>(), syn_one),
+                router.insert(overflow_key, syn_one),
                 Err(TaskRouteError { actual: MAX_TASK_ROUTES + 1, max: MAX_TASK_ROUTES })
             );
             assert_eq!(
@@ -350,12 +486,16 @@ mod tests {
                 Err(TaskRouteError { actual: MAX_TASK_ROUTES + 1, max: MAX_TASK_ROUTES })
             );
 
+            let key_seven =
+                TaskRouteKey::root(TransitionId::const_new::<7>(), CapabilityId::const_new::<7>());
             let mut small = BTreeMap::new();
-            drop(small.insert(CapabilityId::const_new::<7>(), syn_two.clone()));
+            drop(small.insert(key_seven, syn_two.clone()));
             let built = CapabilityTaskRouter::try_from_map(small);
-            assert!(built.as_ref().is_ok_and(|r| {
-                r.len() == 1 && r.get(CapabilityId::const_new::<7>()) == Some(&syn_two)
-            }));
+            assert!(
+                built
+                    .as_ref()
+                    .is_ok_and(|r| { r.len() == 1 && r.get(key_seven) == Some(&syn_two) })
+            );
         }
     }
 
@@ -420,13 +560,87 @@ mod tests {
 mod proptests {
     use proptest::prelude::*;
     use symbiote_context::{Context, EffectiveInput};
-    use symbiote_kernel::{CapabilityId, JobId, ROOT_SCOPE_ID};
-    use symbiote_petri::TransitionId;
+    use symbiote_kernel::{CapabilityId, JobId, ROOT_SCOPE_ID, ScopeInstanceId};
+    use symbiote_petri::{GuardTag, TransitionId};
     use symbiote_runtime::DispatchedJob;
 
-    use super::render_routed_job_prompt;
+    use super::{
+        CapabilityTaskRouter, SyntheticOutcome, TaskRoute, TaskRouteKey, render_routed_job_prompt,
+    };
     use crate::envelope::render_job_prompt;
     use crate::provider::PromptText;
+
+    mod task_route_key {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn round_trips_scope_transition_and_capability_from_job(
+                scope_raw in 1u64..=100,
+                tr_raw in 1u16..=100,
+                cap_raw in 1u16..=100,
+            ) {
+                if let (Ok(scope), Ok(transition), Ok(capability)) = (
+                    ScopeInstanceId::try_new(scope_raw),
+                    TransitionId::try_new(tr_raw),
+                    CapabilityId::try_new(cap_raw),
+                ) {
+                    let key = TaskRouteKey::new(scope, transition, capability);
+                    prop_assert_eq!(key.scope(), scope);
+                    prop_assert_eq!(key.transition(), transition);
+                    prop_assert_eq!(key.capability(), capability);
+
+                    let job = DispatchedJob {
+                        job_id: JobId::const_new::<1>(),
+                        scope,
+                        transition,
+                        input: EffectiveInput::new(capability, Context::<String>::empty()),
+                    };
+                    prop_assert_eq!(TaskRouteKey::for_job(&job), key);
+                    if scope == ROOT_SCOPE_ID {
+                        prop_assert_eq!(TaskRouteKey::root(transition, capability), key);
+                    }
+                }
+            }
+        }
+    }
+
+    mod capability_task_router {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn get_for_job_matches_if_and_only_if_scope_transition_and_capability_match(
+                route_tr in 1u16..=8,
+                route_cap in 1u16..=8,
+                job_scope in 1u64..=4,
+                job_tr in 1u16..=8,
+                job_cap in 1u16..=8,
+            ) {
+                if let (Ok(r_tr), Ok(r_cap), Ok(j_scope), Ok(j_tr), Ok(j_cap)) = (
+                    TransitionId::try_new(route_tr),
+                    CapabilityId::try_new(route_cap),
+                    ScopeInstanceId::try_new(job_scope),
+                    TransitionId::try_new(job_tr),
+                    CapabilityId::try_new(job_cap),
+                ) {
+                    let mut router = CapabilityTaskRouter::new();
+                    let route = TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>()));
+                    prop_assert_eq!(router.insert(TaskRouteKey::root(r_tr, r_cap), route.clone()), Ok(None));
+
+                    let job = DispatchedJob {
+                        job_id: JobId::const_new::<1>(),
+                        scope: j_scope,
+                        transition: j_tr,
+                        input: EffectiveInput::new(j_cap, Context::<String>::empty()),
+                    };
+                    let should_match =
+                        j_scope == ROOT_SCOPE_ID && j_tr == r_tr && j_cap == r_cap;
+                    prop_assert_eq!(router.get_for_job(&job), should_match.then_some(&route));
+                }
+            }
+        }
+    }
 
     mod render_routed_job_prompt {
         use super::*;

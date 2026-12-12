@@ -13,7 +13,7 @@ use symbiote_adapter_cli::{
     CommandArgs, CommandSpec, CommandStdin, ConcurrentCliWorkerPort, ExitCode, FakeProcessRunner,
     ProcessError, ProcessExit, ProcessOutput, ProcessRunner, ProcessSpawner, ProgramName,
     PromptText, SpawnedProcess, StdProcessRunner, StdSpawnedProcess, SyntheticOutcome, TaskRoute,
-    WorkingDir, build_command_spec, provider_response_json_schema, render_job_prompt,
+    TaskRouteKey, WorkingDir, build_command_spec, provider_response_json_schema, render_job_prompt,
 };
 use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, fan_out_join,
@@ -23,7 +23,9 @@ use symbiote_context::{Context, ContextStore, EffectiveInput};
 use symbiote_kernel::{
     CapabilityId, Fact, FailureKind, JobId, JobPhase, ROOT_SCOPE_ID, RevisionId, SessionId,
 };
-use symbiote_petri::{GuardTag, TransitionId, WorkflowNet};
+use symbiote_petri::{
+    GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
+};
 use symbiote_runtime::{
     Coordinator, DeterministicEnv, DispatchedJob, InMemoryEventLogStore, TickOutcome,
 };
@@ -621,13 +623,13 @@ fn acli_09_concurrent_cli_worker_executes_parallel_jobs_without_blocking_poll() 
         let mut router = CapabilityTaskRouter::new();
         router
             .insert(
-                CapabilityId::const_new::<1>(),
+                TaskRouteKey::root(TransitionId::const_new::<1>(), CapabilityId::const_new::<1>()),
                 TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>())),
             )
             .ok()?;
         router
             .insert(
-                CapabilityId::const_new::<4>(),
+                TaskRouteKey::root(TransitionId::const_new::<4>(), CapabilityId::const_new::<4>()),
                 TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>())),
             )
             .ok()?;
@@ -738,7 +740,7 @@ fn acli_10_concurrent_cli_worker_cancels_active_child_while_sibling_succeeds() {
         let mut router = CapabilityTaskRouter::new();
         router
             .insert(
-                CapabilityId::const_new::<1>(),
+                TaskRouteKey::root(TransitionId::const_new::<1>(), CapabilityId::const_new::<1>()),
                 TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>())),
             )
             .ok()?;
@@ -844,39 +846,40 @@ fn acli_11_concurrent_cli_worker_routes_task_instructions_working_dirs_and_synth
     let checked =
         setup.and_then(|(((((workflow, instr_a), instr_b), dir_a), dir_b), join_delta)| {
             let mut router = CapabilityTaskRouter::new();
-            router
-                .insert(
-                    CapabilityId::const_new::<1>(),
+            let t1 = TransitionId::const_new::<1>();
+            let t2 = TransitionId::const_new::<2>();
+            let t3 = TransitionId::const_new::<3>();
+            let t4 = TransitionId::const_new::<4>();
+            let entries = [
+                (
+                    TaskRouteKey::root(t1, CapabilityId::const_new::<1>()),
                     TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>())),
-                )
-                .ok()?;
-            router
-                .insert(
-                    CapabilityId::const_new::<2>(),
+                ),
+                (
+                    TaskRouteKey::root(t4, CapabilityId::const_new::<2>()),
                     TaskRoute::Synthetic(SyntheticOutcome::new(
                         GuardTag::const_new::<1>(),
                         join_delta,
                     )),
-                )
-                .ok()?;
-            router
-                .insert(
-                    CapabilityId::const_new::<10>(),
+                ),
+                (
+                    TaskRouteKey::root(t2, CapabilityId::const_new::<10>()),
                     TaskRoute::Cli(
                         CliTaskRoute::with_instructions(instr_a)
                             .with_working_dir_override(dir_a.clone()),
                     ),
-                )
-                .ok()?;
-            router
-                .insert(
-                    CapabilityId::const_new::<20>(),
+                ),
+                (
+                    TaskRouteKey::root(t3, CapabilityId::const_new::<20>()),
                     TaskRoute::Cli(
                         CliTaskRoute::with_instructions(instr_b)
                             .with_working_dir_override(dir_b.clone()),
                     ),
-                )
-                .ok()?;
+                ),
+            ];
+            for (key, route) in entries {
+                router.insert(key, route).ok()?;
+            }
 
             let recorded = Arc::new(Mutex::new(Vec::new()));
             let worker = ConcurrentCliWorkerPort::from_runner(
@@ -1012,6 +1015,217 @@ fn failed_kill_keeps_scheduler_admission_count_occupied_until_termination() {
         assert_eq!(terminal, TickOutcome::Idle);
         assert_eq!(coord.view().admission_count(), 0);
         assert_eq!(coord.view().job(job_id).map(|r| r.phase), Some(JobPhase::Cancelled));
+        Some(())
+    });
+    assert_eq!(checked, Some(()));
+}
+
+#[derive(Clone)]
+struct SpliceRoutingRunner {
+    comp_val: serde_json::Value,
+    flat_val: serde_json::Value,
+    recorded: Arc<Mutex<Vec<CommandSpec>>>,
+}
+
+impl ProcessRunner for SpliceRoutingRunner {
+    fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+        if let Ok(mut guard) = self.recorded.lock() {
+            guard.push(spec.clone());
+        }
+        let payload = if spec.stdin.contains("Root task A only") {
+            serde_json::json!({
+                "outcome": 1,
+                "context_delta": ["root-a"],
+                "expansion": { "InlineWorkflow": self.comp_val }
+            })
+        } else if spec.stdin.contains("Root task B only") {
+            serde_json::json!({
+                "outcome": 1,
+                "context_delta": ["root-b"],
+                "expansion": { "InlineWorkflow": self.flat_val }
+            })
+        } else {
+            serde_json::json!({ "outcome": 1, "context_delta": ["spliced-cli-ok"] })
+        };
+        let stream = serde_json::json!({
+            "type": "item.completed",
+            "item": { "type": "agent_message", "text": payload.to_string() }
+        });
+        Ok(ProcessOutput {
+            exit: ProcessExit::SUCCESS,
+            stdout: stream.to_string(),
+            stderr: String::new(),
+        })
+    }
+}
+
+struct Acli12Fixture {
+    root_wf: WorkflowNet<CapabilityId, GuardTag>,
+    router: CapabilityTaskRouter,
+    comp_val: serde_json::Value,
+    flat_val: serde_json::Value,
+    dir_a: WorkingDir,
+    dir_b: WorkingDir,
+}
+
+fn build_acli_12_fixture() -> Option<Acli12Fixture> {
+    let cap_fork = CapabilityId::const_new::<1>();
+    let cap_task_a = CapabilityId::const_new::<10>();
+    let cap_task_b = CapabilityId::const_new::<20>();
+    let cap_join = CapabilityId::const_new::<2>();
+    let root_wf = fan_out_join(cap_fork, vec![cap_task_a, cap_task_b], cap_join).ok()?;
+    let instr_a = PromptText::from_str("Root task A only").ok()?;
+    let instr_b = PromptText::from_str("Root task B only").ok()?;
+    let dir_a = WorkingDir::from_str("/workspace/root-wt-a").ok()?;
+    let dir_b = WorkingDir::from_str("/workspace/root-wt-b").ok()?;
+
+    let inner_child = sequence(vec![cap_fork, cap_task_b]).ok()?;
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let t_comp = Transition::try_composite(
+        TransitionId::const_new::<1>(),
+        vec![InputPort::dependency(p1, None)],
+        vec![p2],
+        inner_child,
+    )
+    .ok()?;
+    let composite_splice =
+        WorkflowNet::try_new(PetriNet::try_new(vec![p1, p2], vec![t_comp]).ok()?, p1, p2, vec![])
+            .ok()?;
+    let flat_splice = sequence(vec![cap_fork, cap_task_a]).ok()?;
+
+    let mut router = CapabilityTaskRouter::new();
+    let entries = [
+        (
+            TaskRouteKey::root(TransitionId::const_new::<1>(), cap_fork),
+            TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>())),
+        ),
+        (
+            TaskRouteKey::root(TransitionId::const_new::<4>(), cap_join),
+            TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>())),
+        ),
+        (
+            TaskRouteKey::root(TransitionId::const_new::<2>(), cap_task_a),
+            TaskRoute::Cli(
+                CliTaskRoute::with_instructions(instr_a).with_working_dir_override(dir_a.clone()),
+            ),
+        ),
+        (
+            TaskRouteKey::root(TransitionId::const_new::<3>(), cap_task_b),
+            TaskRoute::Cli(
+                CliTaskRoute::with_instructions(instr_b).with_working_dir_override(dir_b.clone()),
+            ),
+        ),
+    ];
+    for (key, route) in entries {
+        router.insert(key, route).ok()?;
+    }
+    Some(Acli12Fixture {
+        root_wf,
+        router,
+        comp_val: serde_json::to_value(&composite_splice).ok()?,
+        flat_val: serde_json::to_value(&flat_splice).ok()?,
+        dir_a,
+        dir_b,
+    })
+}
+
+/// Bound to `spec/features/adapter-cli.feature` (`@ACLI-12`).
+#[test]
+fn acli_12_scoped_router_isolates_child_scope_and_spliced_transitions() {
+    let checked = build_acli_12_fixture().and_then(|fixture| {
+        let Acli12Fixture { root_wf, router, comp_val, flat_val, dir_a, dir_b } = fixture;
+        let recorded_concurrent = Arc::new(Mutex::new(Vec::new()));
+        let concurrent_worker = ConcurrentCliWorkerPort::from_runner(
+            CliProviderConfig::codex(),
+            SpliceRoutingRunner {
+                comp_val: comp_val.clone(),
+                flat_val: flat_val.clone(),
+                recorded: Arc::clone(&recorded_concurrent),
+            },
+            Vec::new(),
+        )
+        .with_task_router(router.clone());
+        let mut conc_coord = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            concurrent_worker,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        drop(
+            conc_coord
+                .start_session(
+                    SessionId::const_new::<120>(),
+                    root_wf.clone(),
+                    Context::empty(),
+                    GuardTag::const_new::<1>(),
+                )
+                .ok()?,
+        );
+        assert!(matches!(
+            drive_concurrent_until_terminal(&mut conc_coord, Duration::from_secs(5))?,
+            TickOutcome::Completed(_)
+        ));
+
+        let recorded_sync = Arc::new(Mutex::new(Vec::new()));
+        let sync_worker = CliWorkerPort::new(
+            CliProviderConfig::codex(),
+            SpliceRoutingRunner { comp_val, flat_val, recorded: Arc::clone(&recorded_sync) },
+            Vec::new(),
+        )
+        .with_task_router(router);
+        let mut sync_coord = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            sync_worker,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        drop(
+            sync_coord
+                .start_session(
+                    SessionId::const_new::<121>(),
+                    root_wf,
+                    Context::empty(),
+                    GuardTag::const_new::<1>(),
+                )
+                .ok()?,
+        );
+        assert!(matches!(
+            drive_concurrent_until_terminal(&mut sync_coord, Duration::from_secs(5))?,
+            TickOutcome::Completed(_)
+        ));
+
+        for specs_arc in [recorded_concurrent, recorded_sync] {
+            let specs = specs_arc.lock().ok()?;
+            assert_eq!(specs.len(), 6);
+            let left_routed = specs
+                .iter()
+                .filter(|s| {
+                    s.working_dir == Some(dir_a.clone()) && s.stdin.contains("Root task A only")
+                })
+                .count();
+            let right_routed = specs
+                .iter()
+                .filter(|s| {
+                    s.working_dir == Some(dir_b.clone()) && s.stdin.contains("Root task B only")
+                })
+                .count();
+            let unrouted_spliced = specs
+                .iter()
+                .filter(|s| {
+                    s.working_dir.is_none()
+                        && !s.stdin.contains("Root task A only")
+                        && !s.stdin.contains("Root task B only")
+                })
+                .count();
+            assert_eq!(left_routed, 1);
+            assert_eq!(right_routed, 1);
+            assert_eq!(unrouted_spliced, 4);
+        }
         Some(())
     });
     assert_eq!(checked, Some(()));

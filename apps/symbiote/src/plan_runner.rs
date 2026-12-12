@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::{Value, json};
 use symbiote_adapter_cli::{
     CapabilityTaskRouter, CliExecutionMode, CliTaskRoute, ConcurrentCliWorkerPort, ProcessSpawner,
-    PromptText, SyntheticOutcome, TaskRoute, WorkingDir,
+    PromptText, SyntheticOutcome, TaskRoute, TaskRouteKey, WorkingDir,
 };
 use symbiote_context::{Context, ContextStore};
 use symbiote_event_log::{Accepted, DEFAULT_MAX_EVENTS, EventId};
@@ -509,26 +509,28 @@ pub fn build_plan_router(
     let mut steps = Vec::with_capacity(compiled.bindings().len());
 
     for binding in compiled.bindings().values() {
-        let working_dir = match binding.kind() {
-            PlanStepKind::PlanFork | PlanStepKind::PlanJoin => {
-                let route =
-                    TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>()));
-                drop(router.insert(binding.capability_id(), route).map_err(|err| {
-                    AppError::InvalidConfig { field: "task_router", detail: err.to_string() }
-                })?);
-                None
-            }
-            PlanStepKind::Task => {
-                let instructions = render_task_instructions(binding)?;
-                let dir = resolve_task_working_dir(binding, &fallback_dir, mode)?;
-                let route =
-                    TaskRoute::Cli(CliTaskRoute::new(Some(instructions), Some(dir.clone())));
-                drop(router.insert(binding.capability_id(), route).map_err(|err| {
-                    AppError::InvalidConfig { field: "task_router", detail: err.to_string() }
-                })?);
-                Some(dir)
-            }
-        };
+        let route_key = TaskRouteKey::root(binding.transition_id(), binding.capability_id());
+        let working_dir =
+            match binding.kind() {
+                PlanStepKind::PlanFork | PlanStepKind::PlanJoin => {
+                    let route =
+                        TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>()));
+                    drop(router.insert(route_key, route).map_err(|err| {
+                        AppError::InvalidConfig { field: "task_router", detail: err.to_string() }
+                    })?);
+                    None
+                }
+                PlanStepKind::Task => {
+                    let instructions = render_task_instructions(binding)?;
+                    let dir = resolve_task_working_dir(binding, &fallback_dir, mode)?;
+                    let route =
+                        TaskRoute::Cli(CliTaskRoute::new(Some(instructions), Some(dir.clone())));
+                    drop(router.insert(route_key, route).map_err(|err| {
+                        AppError::InvalidConfig { field: "task_router", detail: err.to_string() }
+                    })?);
+                    Some(dir)
+                }
+            };
 
         let depends_on =
             TaskDependencyList::try_new(binding.depends_on().to_vec()).map_err(|err| {
@@ -1925,12 +1927,28 @@ tasks:
                 let plan_path = PlanPath::try_new(plan_file.to_str()?.to_owned()).ok()?;
                 let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
 
-                let (_, dry_steps) =
+                let (router, dry_steps) =
                     build_plan_router(&plan_path, &compiled, ExecutionMode::DryRun).ok()?;
                 assert_eq!(
                     dry_steps[0].working_dir.as_ref().map(symbiote_adapter_cli::WorkingDir::as_str),
                     rel_wt.to_str()
                 );
+                let root_key = symbiote_adapter_cli::TaskRouteKey::root(
+                    dry_steps[0].transition_id,
+                    dry_steps[0].capability_id,
+                );
+                let child_key = symbiote_adapter_cli::TaskRouteKey::new(
+                    symbiote_kernel::ScopeInstanceId::const_new::<2>(),
+                    dry_steps[0].transition_id,
+                    dry_steps[0].capability_id,
+                );
+                let spliced_key = symbiote_adapter_cli::TaskRouteKey::root(
+                    symbiote_petri::TransitionId::const_new::<99>(),
+                    dry_steps[0].capability_id,
+                );
+                assert!(router.get(root_key).is_some());
+                assert_eq!(router.get(child_key), None);
+                assert_eq!(router.get(spliced_key), None);
 
                 let (_, exec_steps) =
                     build_plan_router(&plan_path, &compiled, ExecutionMode::Execute).ok()?;
@@ -3115,7 +3133,7 @@ tasks:
                     {
                         let res = build_plan_router(&plan_path, &compiled, ExecutionMode::DryRun);
                         prop_assert!(res.is_ok());
-                        if let Ok((_, steps)) = res {
+                        if let Ok((router, steps)) = res {
                             let expected = plan_dir.join(&wt_name);
                             prop_assert_eq!(
                                 steps[0]
@@ -3124,6 +3142,17 @@ tasks:
                                     .map(symbiote_adapter_cli::WorkingDir::as_str),
                                 expected.to_str()
                             );
+                            let root_key = symbiote_adapter_cli::TaskRouteKey::root(
+                                steps[0].transition_id,
+                                steps[0].capability_id,
+                            );
+                            let child_key = symbiote_adapter_cli::TaskRouteKey::new(
+                                symbiote_kernel::ScopeInstanceId::const_new::<2>(),
+                                steps[0].transition_id,
+                                steps[0].capability_id,
+                            );
+                            prop_assert!(router.get(root_key).is_some());
+                            prop_assert_eq!(router.get(child_key), None);
                         }
                     }
                 }

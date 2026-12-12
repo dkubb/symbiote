@@ -15,7 +15,7 @@ use symbiote_adapter_cli::{
     CapabilityTaskRouter, CliExecutionMode, CliProviderConfig, CliProviderKind, CliTaskRoute,
     CommandArgs, CommandSpec, CommandStdin, ConcurrentCliWorkerPort, ExitCode, FakeProcessRunner,
     ProcessError, ProcessExit, ProcessOutput, ProcessRunner, ProcessSpawner, ProgramName,
-    PromptText, SpawnedProcess, StdProcessRunner, SyntheticOutcome, TaskRoute,
+    PromptText, SpawnedProcess, StdProcessRunner, SyntheticOutcome, TaskRoute, TaskRouteKey,
     ThreadedProcessSpawner, WorkingDir,
 };
 use symbiote_adapter_llm::{
@@ -359,26 +359,27 @@ fn build_cli_task_router() -> CapabilityTaskRouter {
     let fork_ctx = Context::try_new(vec!["fork".to_owned()]).unwrap_or_default();
     let join_ctx = Context::try_new(vec!["join".to_owned()]).unwrap_or_default();
     drop(router.insert(
-        CAP_CONC_FORK,
+        TaskRouteKey::root(TransitionId::const_new::<1>(), CAP_CONC_FORK),
         TaskRoute::Synthetic(SyntheticOutcome::new(GuardTag::const_new::<1>(), fork_ctx)),
     ));
     drop(router.insert(
-        CAP_CONC_JOIN,
+        TaskRouteKey::root(TransitionId::const_new::<5>(), CAP_CONC_JOIN),
         TaskRoute::Synthetic(SyntheticOutcome::new(GuardTag::const_new::<1>(), join_ctx)),
     ));
     if let (Ok(instr), Ok(dir_a)) = (
         PromptText::try_new("Execute parallel task A in isolated worktree.".to_owned()),
         WorkingDir::try_new("worktrees/task-a".to_owned()),
     ) {
-        drop(
-            router.insert(
-                CAP_CONC_WORK_A,
-                TaskRoute::Cli(CliTaskRoute::new(Some(instr), Some(dir_a))),
-            ),
-        );
+        drop(router.insert(
+            TaskRouteKey::root(TransitionId::const_new::<2>(), CAP_CONC_WORK_A),
+            TaskRoute::Cli(CliTaskRoute::new(Some(instr), Some(dir_a))),
+        ));
     }
     if let Ok(dir_b) = WorkingDir::try_new("worktrees/task-b".to_owned()) {
-        drop(router.insert(CAP_CONC_WORK_B, TaskRoute::Cli(CliTaskRoute::with_working_dir(dir_b))));
+        drop(router.insert(
+            TaskRouteKey::root(TransitionId::const_new::<3>(), CAP_CONC_WORK_B),
+            TaskRoute::Cli(CliTaskRoute::with_working_dir(dir_b)),
+        ));
     }
     router
 }

@@ -100,12 +100,21 @@ Feature: Local CLI provider adapter for agy and codex
       Then ConcurrentCliWorkerPort terminates the cancelled child process and emits CancelAcknowledged and Failed with FailureKind::Cancelled
       And Coordinator transitions the cancelled Job to JobPhase::Cancelled while the concurrent sibling Job finishes as Succeeded
 
-  Rule: ConcurrentCliWorkerPort routes capabilities to per-task instructions, WorkingDir overrides, and synthetic outcomes
+  Rule: ConcurrentCliWorkerPort routes scoped transitions to per-task instructions, WorkingDir overrides, and synthetic outcomes
 
     @ACLI-11
     Scenario: Coordinator routes parallel tasks to isolated WorkingDir paths and resolves structural fork and join Transitions synthetically
       Given a fork-join WorkflowNet with structural fork and join Capabilities plus two parallel task Capabilities
-      And a ConcurrentCliWorkerPort configured with a CapabilityTaskRouter mapping fork and join to SyntheticOutcome and each task to distinct instructions and WorkingDir paths
+      And a ConcurrentCliWorkerPort configured with a CapabilityTaskRouter mapping root TaskRouteKey triples for fork and join to SyntheticOutcome and each task to distinct instructions and WorkingDir paths
       When Coordinator drives the Session to Completed
       Then the structural fork and join Transitions finish without spawning any subprocess
       And each task subprocess receives its routed instructions and isolated WorkingDir
+
+  Rule: CapabilityTaskRouter isolates root routes from child ScopeInstances and spliced Transitions
+
+    @ACLI-12
+    Scenario: Child ScopeInstance and spliced root Transitions cannot hijack root synthetic or WorkingDir routes
+      Given a Coordinator with a CapabilityTaskRouter mapping a root fork TaskRouteKey to SyntheticOutcome and a root task TaskRouteKey to custom instructions and WorkingDir
+      When a root task admits a composite child ScopeInstance Splice and a flat root Splice whose atomic Transitions reuse the root fork and task CapabilityIds
+      Then CliWorkerPort and ConcurrentCliWorkerPort ignore the root synthetic and WorkingDir routes for both spliced Jobs
+      And each spliced Job executes through the default CLI invocation without hijacking root routes
