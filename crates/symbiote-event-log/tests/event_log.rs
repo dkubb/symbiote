@@ -2,8 +2,8 @@
 
 use proptest::prelude::*;
 use symbiote_event_log::{
-    CausalDepth, CausalRecord, DEFAULT_MAX_EVENTS, DiagnosticTimestamp, EventId, EventLog,
-    Proposal, Refusal,
+    Accepted, CausalDepth, CausalRecord, DEFAULT_MAX_EVENTS, DiagnosticTimestamp, EventId,
+    EventLog, Proposal, Refusal,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,6 +245,49 @@ fn el08_preserve_earlier_depths_and_merge_diamond_clocks() -> Result<(), Box<dyn
     Ok(())
 }
 
+#[test]
+fn el09_validate_causal_linearizations_and_view_independent_depth()
+-> Result<(), Box<dyn std::error::Error>> {
+    let empty = EventLog::<TestFact>::new();
+    assert!(empty.is_valid_causal_order(&[]));
+
+    let mut log = EventLog::<TestFact>::new();
+    let root = EventId::try_new(1, 1)?;
+    let left = EventId::try_new(2, 1)?;
+    let right = EventId::try_new(3, 1)?;
+    let join = EventId::try_new(4, 1)?;
+    let unknown = EventId::try_new(9, 1)?;
+
+    log.admit(Proposal::new(root, TestFact::root("root")), accept_all())?;
+    log.admit(Proposal::new(left, TestFact::with_causes("left", vec![root])), accept_all())?;
+    log.admit(Proposal::new(right, TestFact::with_causes("right", vec![root])), accept_all())?;
+    log.admit(Proposal::new(join, TestFact::with_causes("join", vec![left, right])), accept_all())?;
+
+    // Both concurrent linearizations are valid.
+    assert!(log.is_valid_causal_order(&[root, left, right, join]));
+    assert!(log.is_valid_causal_order(&[root, right, left, join]));
+
+    // Wrong length, unknown ID, duplicate ID, and inverted cause order are rejected.
+    assert!(!log.is_valid_causal_order(&[root, left, right]));
+    assert!(!log.is_valid_causal_order(&[root, left, right, unknown]));
+    assert!(!log.is_valid_causal_order(&[root, left, left, join]));
+    assert!(!log.is_valid_causal_order(&[left, root, right, join]));
+    assert!(!log.is_valid_causal_order(&[root, left, join, right]));
+
+    // Replaying in the alternative valid causal order yields identical causal depths.
+    let mut replayed = EventLog::<TestFact>::new();
+    for id in [root, right, left, join] {
+        let Some(fact) = log.get(id) else {
+            return Err("expected accepted event".into());
+        };
+        replayed.admit(Proposal::new(id, fact.payload().clone()), accept_all())?;
+    }
+    for id in [root, left, right, join] {
+        assert_eq!(replayed.causal_depth(id), log.causal_depth(id));
+    }
+    Ok(())
+}
+
 #[cfg(feature = "serde")]
 #[test]
 fn accepted_serializes_without_diagnostic_metadata() -> Result<(), Box<dyn std::error::Error>> {
@@ -320,6 +363,60 @@ proptest! {
             {
                 prop_assert!(log.contains_rejected(id));
             }
+        }
+    }
+
+    #[test]
+    fn prop_causal_depth_is_invariant_across_valid_linearizations(
+        ops in prop::collection::vec((1u16..=4, 1u64..=10, prop::collection::vec(0usize..10, 0..=3)), 1..20)
+    ) {
+        let mut log = EventLog::<TestFact>::new();
+        for (producer, seq, cause_picks) in ops {
+            let Ok(id) = EventId::try_new(producer, seq) else {
+                continue;
+            };
+            let existing: Vec<EventId> = log.accepted().iter().map(Accepted::id).collect();
+            let mut causes = Vec::new();
+            for pick in cause_picks {
+                if !existing.is_empty() {
+                    causes.push(existing[pick % existing.len()]);
+                }
+            }
+            drop(log.admit(Proposal::new(id, TestFact::with_causes("p", causes)), accept_all()));
+        }
+
+        let original_ids: Vec<EventId> = log.accepted().iter().map(Accepted::id).collect();
+        prop_assert!(log.is_valid_causal_order(&original_ids));
+
+        // Build a reverse-preference valid causal linearization via Kahn's algorithm.
+        let mut remaining: Vec<EventId> = original_ids.clone();
+        remaining.reverse();
+        let mut alt_order = Vec::with_capacity(original_ids.len());
+        while !remaining.is_empty() {
+            let next_pos = remaining.iter().position(|&cand| {
+                log.get(cand).is_some_and(|acc| {
+                    acc.payload().causes().iter().all(|c| alt_order.contains(c))
+                })
+            });
+            prop_assert!(next_pos.is_some());
+            if let Some(pos) = next_pos {
+                alt_order.push(remaining.remove(pos));
+            }
+        }
+
+        prop_assert!(log.is_valid_causal_order(&alt_order));
+
+        let mut replayed = EventLog::<TestFact>::new();
+        for &id in &alt_order {
+            if let Some(acc) = log.get(id) {
+                let admitted =
+                    replayed.admit(Proposal::new(id, acc.payload().clone()), accept_all());
+                prop_assert!(admitted.is_ok());
+            }
+        }
+
+        for &id in &original_ids {
+            prop_assert_eq!(replayed.causal_depth(id), log.causal_depth(id));
         }
     }
 }

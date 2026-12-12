@@ -64,3 +64,10 @@ Feature: Causal EventLog admission
     Then EventId 1:1 keeps CausalDepth 0
     And EventId 2:1 keeps CausalDepth 1
     And EventId 1:2 receives CausalDepth 2
+
+  @EL-09
+  Scenario: Validate causal linearizations and verify view-independent CausalDepth
+    Given an EventLog containing root 1:1, concurrent branches 2:1 and 3:1 caused by 1:1, and join 4:1 caused by 2:1 and 3:1
+    Then EventLog::is_valid_causal_order accepts [1:1, 2:1, 3:1, 4:1] and [1:1, 3:1, 2:1, 4:1]
+    And EventLog::is_valid_causal_order rejects missing, unknown, duplicate, or out-of-order sequences
+    And replaying the same events in [1:1, 3:1, 2:1, 4:1] yields identical CausalDepth for every EventId

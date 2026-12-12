@@ -225,6 +225,33 @@ impl<E> EventLog<E> {
         self.get(id).map(Accepted::depth)
     }
 
+    /// Return `true` when `ids` is a permutation of all accepted [`EventId`]s
+    /// in which every declared cause precedes its effect.
+    #[must_use]
+    pub fn is_valid_causal_order(&self, ids: &[EventId]) -> bool
+    where
+        E: CausalRecord,
+    {
+        if ids.len() != self.accepted.len() {
+            return false;
+        }
+        let mut seen = BTreeSet::new();
+        for &id in ids {
+            let Some(&idx) = self.accepted_index.get(&id) else {
+                return false;
+            };
+            if !seen.insert(id) {
+                return false;
+            }
+            for &cause in self.accepted[idx].payload().causes() {
+                if !seen.contains(&cause) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Validate a [`Proposal`] and append a sealed [`Accepted`] fact.
     ///
     /// Diagnostic metadata on `proposal` is stripped before admission.

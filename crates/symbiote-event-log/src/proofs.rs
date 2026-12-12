@@ -508,4 +508,108 @@ verin::verus! {
         lemma_accept_preserves_wf(log, item);
         assert(spec_accept(log, item).accepted[i] == log.accepted[i]);
     }
+
+    /// Return `true` when two accepted histories contain the same `(id, causes)`
+    /// causal DAG (possibly in different valid causal linearizations).
+    pub open spec fn spec_same_causal_dag(
+        a: Seq<SpecAccepted>,
+        b: Seq<SpecAccepted>,
+    ) -> bool {
+        (forall|i: int| 0 <= i < a.len() ==>
+            exists|j: int| 0 <= j < b.len()
+                && (#[trigger] b[j]).id == (#[trigger] a[i]).id
+                && b[j].causes == a[i].causes)
+        && (forall|j: int| 0 <= j < b.len() ==>
+            exists|i: int| 0 <= i < a.len()
+                && (#[trigger] a[i]).id == (#[trigger] b[j]).id
+                && a[i].causes == b[j].causes)
+    }
+
+    /// Helper lemma proving view-independent `causal_depth` directly from
+    /// uniqueness, causal closure, exact depths, and DAG equivalence.
+    proof fn lemma_depth_view_independent_seq(
+        a: Seq<SpecAccepted>,
+        b: Seq<SpecAccepted>,
+        i: int,
+        j: int,
+    )
+        requires
+            spec_unique_accepted_ids(a),
+            spec_unique_accepted_ids(b),
+            spec_causally_closed(a),
+            spec_causally_closed(b),
+            spec_depths_exact(a),
+            spec_depths_exact(b),
+            spec_same_causal_dag(a, b),
+            0 <= i < a.len(),
+            0 <= j < b.len(),
+            a[i].id == b[j].id,
+        ensures
+            a[i].depth == b[j].depth,
+        decreases i,
+    {
+        let j_match = choose|jm: int|
+            0 <= jm < b.len()
+            && (#[trigger] b[jm]).id == a[i].id
+            && b[jm].causes == a[i].causes;
+        if j_match != j {
+            assert(b[j_match].id != b[j].id);
+        }
+        assert(j_match == j);
+        assert(a[i].causes == b[j].causes);
+        assert(spec_valid_depth_at(a, i));
+        assert(spec_valid_depth_at(b, j));
+
+        if a[i].causes.len() == 0 {
+            assert(a[i].depth == 0);
+            assert(b[j].depth == 0);
+        } else {
+            let (k_a, i_a) = choose|k: int, ia: int|
+                0 <= k < a[i].causes.len()
+                && 0 <= ia < i
+                && (#[trigger] a[ia]).id == (#[trigger] a[i].causes[k])
+                && a[i].depth == a[ia].depth + 1;
+            assert(b[j].causes[k_a] == a[i].causes[k_a]);
+            assert(spec_appears_before(b, j, b[j].causes[k_a]));
+            let j_a = choose|ja: int|
+                0 <= ja < j && (#[trigger] b[ja]).id == b[j].causes[k_a];
+            lemma_depth_view_independent_seq(a, b, i_a, j_a);
+            assert(b[j_a].depth < b[j].depth);
+            assert(a[i].depth <= b[j].depth);
+
+            let (k_b, j_b) = choose|k: int, jb: int|
+                0 <= k < b[j].causes.len()
+                && 0 <= jb < j
+                && (#[trigger] b[jb]).id == (#[trigger] b[j].causes[k])
+                && b[j].depth == b[jb].depth + 1;
+            assert(a[i].causes[k_b] == b[j].causes[k_b]);
+            assert(spec_appears_before(a, i, a[i].causes[k_b]));
+            let i_b = choose|ib: int|
+                0 <= ib < i && (#[trigger] a[ib]).id == a[i].causes[k_b];
+            lemma_depth_view_independent_seq(a, b, i_b, j_b);
+            assert(a[i_b].depth < a[i].depth);
+            assert(b[j].depth <= a[i].depth);
+        }
+    }
+
+    /// Law: `causal_depth` is view-independent across all valid causal
+    /// linearizations of the same causal DAG.
+    pub proof fn depth_view_independent(
+        log_a: SpecEventLog,
+        log_b: SpecEventLog,
+        i: int,
+        j: int,
+    )
+        requires
+            spec_log_wf(log_a),
+            spec_log_wf(log_b),
+            spec_same_causal_dag(log_a.accepted, log_b.accepted),
+            0 <= i < log_a.accepted.len(),
+            0 <= j < log_b.accepted.len(),
+            log_a.accepted[i].id == log_b.accepted[j].id,
+        ensures
+            log_a.accepted[i].depth == log_b.accepted[j].depth,
+    {
+        lemma_depth_view_independent_seq(log_a.accepted, log_b.accepted, i, j);
+    }
 }
