@@ -305,6 +305,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "symbiote-event-log"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "verin",
+ "vstd",
+]
+
+[[package]]
 name = "symbiote-petri"
 version = "0.0.0"
 dependencies = [
