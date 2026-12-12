@@ -66,7 +66,7 @@ Feature: Constrained Colored PetriNet and Hierarchical WorkflowNet
       And a Marking containing multiple tokens at each input Place
       When the Transition fires with non-FIFO selected indices
       Then the returned consumed tokens match the declared input-port order
-      And the post-firing Marking removes only the selected tokens and appends one output Token per output Place
+      And the post-firing Marking removes only the selected tokens and inserts one output Token per output Place in canonical ascending order
 
     @PETRI-09
     Scenario: Enablement and firing reject unknown transitions, wrong arity, invalid indices, duplicates, and guard mismatch
@@ -75,10 +75,10 @@ Feature: Constrained Colored PetriNet and Hierarchical WorkflowNet
       Then enablement returns false and firing returns the matching FireError
 
     @PETRI-10
-    Scenario: Input-disjoint transitions commute on multiset token counts
+    Scenario: Input-disjoint transitions commute on canonical Markings and multiset token counts
       Given a valid PetriNet with two enabled transitions reading disjoint input places
       When both transitions fire in either order
-      Then both orders produce identical token counts at every Place
+      Then both orders produce identical canonical Markings and token counts at every Place
 
   Rule: Splice immutably installs a validated child WorkflowNet with fresh identifiers
 

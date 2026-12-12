@@ -650,6 +650,7 @@ fn petri_10_input_disjoint_transitions_commute() -> TestResult {
     let ab = net.fire(net.fire(&m0, t(1), &[0], &out_a)?.marking(), t(2), &[0], &out_b)?;
     let ba = net.fire(net.fire(&m0, t(2), &[0], &out_b)?.marking(), t(1), &[0], &out_a)?;
 
+    assert_eq!(ab.marking(), ba.marking());
     for place in [p(1), p(2), p(3), p(4)] {
         assert_eq!(ab.marking().count_at(place), ba.marking().count_at(place));
     }
@@ -697,6 +698,7 @@ proptest! {
                 let fba = net.fire(fb.marking(), t(1), &[i1], &prod_a);
                 prop_assert!(fab.is_ok() && fba.is_ok());
                 if let (Ok(ab), Ok(ba)) = (fab, fba) {
+                    prop_assert_eq!(ab.marking(), ba.marking());
                     for place in [p(1), p(2), p(3), p(4)] {
                         prop_assert_eq!(ab.marking().count_at(place), ba.marking().count_at(place));
                     }

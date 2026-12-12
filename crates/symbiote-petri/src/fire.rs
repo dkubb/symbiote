@@ -161,14 +161,14 @@ impl<A, G> PetriNet<A, G> {
     /// Fire `transition_id`, consuming selected tokens non-FIFO and emitting `produced_token`.
     ///
     /// Consumed tokens are returned in declared input-port order. `produced_token`
-    /// is appended to every declared output `Place`.
+    /// is inserted into every declared output `Place` in canonical ascending order.
     ///
     /// # Errors
     ///
     /// Returns [`FireError`] when the transition is unknown, selection arity
     /// mismatches, an index is out of bounds, a token slot is selected twice,
     /// or an input-arc guard fails.
-    pub fn fire<T: GuardedToken<G> + Clone>(
+    pub fn fire<T: GuardedToken<G> + Clone + Ord>(
         &self,
         marking: &Marking<T>,
         transition_id: TransitionId,
@@ -220,7 +220,7 @@ impl<A, G> WorkflowNet<A, G> {
     /// # Errors
     ///
     /// Returns [`FireError`] when firing preconditions are not met.
-    pub fn fire<T: GuardedToken<G> + Clone>(
+    pub fn fire<T: GuardedToken<G> + Clone + Ord>(
         &self,
         marking: &Marking<T>,
         transition_id: TransitionId,
