@@ -172,6 +172,53 @@ impl<E, Diag> Proposal<E, Diag> {
     }
 }
 
+/// Typed rejection returned when event admission fails.
+///
+/// Any failure after the fresh-identifier check permanently consumes the
+/// proposed [`EventId`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Refusal<D> {
+    /// Proposed [`EventId`] already exists in the accepted history.
+    RepeatedAcceptedId(EventId),
+    /// Proposed [`EventId`] was permanently consumed by an earlier refusal.
+    RepeatedRejectedId(EventId),
+    /// Declared causal ancestor does not exist in the accepted history.
+    MissingCause(EventId),
+    /// Direct or transitive ancestor from the same producer has a sequence
+    /// greater than or equal to the proposed [`EventId`].
+    NonMonotonicProducerCause {
+        /// Proposed event identifier that violated producer monotonicity.
+        proposed: EventId,
+        /// Existing ancestor identifier from the same producer.
+        cause: EventId,
+    },
+    /// Domain check rejected the proposed payload.
+    DomainRejected(D),
+    /// Event log reached its event limit or maximum [`CausalDepth`].
+    CapacityExceeded,
+}
+
+impl<D: fmt::Display> fmt::Display for Refusal<D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RepeatedAcceptedId(id) => write!(f, "event id {id} is already accepted"),
+            Self::RepeatedRejectedId(id) => write!(f, "event id {id} is permanently rejected"),
+            Self::MissingCause(cause) => write!(f, "causal ancestor {cause} is missing"),
+            Self::NonMonotonicProducerCause { proposed, cause } => {
+                write!(
+                    f,
+                    "proposed event {proposed} does not strictly follow same-producer cause {cause}"
+                )
+            }
+            Self::DomainRejected(err) => write!(f, "domain check rejected proposal: {err}"),
+            Self::CapacityExceeded => write!(f, "event log capacity exceeded"),
+        }
+    }
+}
+
+impl<D: fmt::Debug + fmt::Display> core::error::Error for Refusal<D> {}
+
 verin::verus! {
     impl ProducerId {
         /// Return the underlying raw `u16` value in `1..=65535`.
