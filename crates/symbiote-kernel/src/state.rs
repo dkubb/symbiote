@@ -293,19 +293,22 @@ impl ExecutionState {
     }
 
     /// Validate an untrusted [`Command`] into a sealed [`WitnessedTransition`],
-    /// invoke `persist` with the sealed [`Accepted`] [`Fact`] or
+    /// invoke `persist` with the sealed [`Accepted`] [`Fact`] or fresh
     /// `(EventId, &Refusal)` before mutating state, and apply the effect or
     /// refusal only when `persist` returns `Ok(())`.
     ///
-    /// Diagnostic metadata on `proposal` is stripped before minting an
-    /// [`Accepted`] [`Fact`]. If `persist` returns `Err(err)`, this
+    /// Non-mutating repeat refusals ([`Refusal::RepeatedAcceptedId`] and
+    /// [`Refusal::RepeatedRejectedId`]) return `Ok(Err(refusal))` without
+    /// invoking `persist`. Diagnostic metadata on `proposal` is stripped before
+    /// minting an [`Accepted`] [`Fact`]. If `persist` returns `Err(err)`, this
     /// [`ExecutionState`] remains unchanged.
     ///
     /// # Errors
     ///
     /// Returns `Err(err)` when `persist` fails.
     /// Returns `Ok(Err(refusal))` when causal admission or kernel validation
-    /// rejects the proposal and `persist` succeeds.
+    /// rejects the proposal and `persist` succeeds (or is skipped for a repeat
+    /// refusal).
     pub fn apply_with_persist<Diag, PErr>(
         &mut self,
         proposal: Proposal<Command, Diag>,
@@ -326,14 +329,10 @@ impl ExecutionState {
         ) -> Result<(), PErr>,
     ) -> Result<Result<Accepted<Fact>, Refusal<KernelError>>, PErr> {
         if self.log.contains_accepted(event_id) {
-            let refusal = Refusal::RepeatedAcceptedId(event_id);
-            persist(Err((event_id, &refusal)))?;
-            return Ok(Err(refusal));
+            return Ok(Err(Refusal::RepeatedAcceptedId(event_id)));
         }
         if self.log.contains_rejected(event_id) {
-            let refusal = Refusal::RepeatedRejectedId(event_id);
-            persist(Err((event_id, &refusal)))?;
-            return Ok(Err(refusal));
+            return Ok(Err(Refusal::RepeatedRejectedId(event_id)));
         }
 
         let witnessed = match self.validate_command(event_id, command) {
@@ -2162,7 +2161,7 @@ mod tests {
                             .is_ok()
                     );
 
-                    // RepeatedAcceptedId hook error leaves state unchanged.
+                    // RepeatedAcceptedId must not invoke persist even when persist would fail.
                     let before_dup = state.clone();
                     assert_eq!(
                         persist.apply_cmd(
@@ -2170,11 +2169,12 @@ mod tests {
                             e1,
                             Command::SubmitJob { job: JobId::const_new::<1>() },
                         ),
-                        Err("reject down")
+                        Ok(Err(Refusal::RepeatedAcceptedId(e1)))
                     );
                     assert_eq!(state, before_dup);
+                    assert_eq!(persist.rejected.len(), 0);
 
-                    // Domain refusal with Ok hook records e2; RepeatedRejectedId hook error leaves state unchanged.
+                    // Domain refusal with Ok hook records e2; RepeatedRejectedId must not invoke persist.
                     persist.reject_err = None;
                     assert_eq!(
                         persist.apply_cmd(
@@ -2195,9 +2195,10 @@ mod tests {
                             e2,
                             Command::SubmitJob { job: JobId::const_new::<99>() },
                         ),
-                        Err("dup rej down")
+                        Ok(Err(Refusal::RepeatedRejectedId(e2)))
                     );
                     assert_eq!(state, before_dup_rej);
+                    assert_eq!(persist.rejected.len(), 1);
                 });
                 assert_eq!(checked, Some(()));
             }
@@ -2821,12 +2822,22 @@ mod proptests {
                         } else if valid_command {
                             prop_assert!(matches!(res, Ok(Ok(_))));
                             prop_assert_eq!(state.view().session_id(), Some(session));
+                            let repeat = state.apply_with_persist(
+                                Proposal::new(eid, Command::SubmitJob { job: JobId::const_new::<1>() }),
+                                |_| Err(()),
+                            );
+                            prop_assert_eq!(repeat, Ok(Err(Refusal::RepeatedAcceptedId(eid))));
                         } else {
                             prop_assert_eq!(
                                 res,
                                 Ok(Err(Refusal::DomainRejected(KernelError::SessionNotStarted)))
                             );
                             prop_assert!(state.event_log().contains_rejected(eid));
+                            let repeat = state.apply_with_persist(
+                                Proposal::new(eid, Command::SubmitJob { job: JobId::const_new::<1>() }),
+                                |_| Err(()),
+                            );
+                            prop_assert_eq!(repeat, Ok(Err(Refusal::RepeatedRejectedId(eid))));
                         }
                     }
                 }

@@ -1710,6 +1710,128 @@ mod tests {
             });
             assert_eq!(checked, Some(()));
         }
+
+        #[test]
+        fn colliding_runtime_env_skips_persist_rejected_on_repeat_event_ids() {
+            struct CollidingEnv {
+                inner: DeterministicEnv,
+                scripted: VecDeque<EventId>,
+            }
+
+            impl crate::env::RuntimeEnv for CollidingEnv {
+                fn next_event_id(
+                    &mut self,
+                    producer: symbiote_event_log::ProducerId,
+                ) -> Result<EventId, EnvError> {
+                    if let Some(id) = self.scripted.pop_front() {
+                        return Ok(id);
+                    }
+                    self.inner.next_event_id(producer)
+                }
+
+                fn next_job_id(&mut self) -> Result<JobId, EnvError> {
+                    self.inner.next_job_id()
+                }
+
+                fn next_scope_id(&mut self) -> Result<ScopeInstanceId, EnvError> {
+                    self.inner.next_scope_id()
+                }
+
+                fn next_revision_id(&mut self) -> Result<symbiote_kernel::RevisionId, EnvError> {
+                    self.inner.next_revision_id()
+                }
+
+                fn diagnostic_timestamp(&self) -> symbiote_event_log::DiagnosticTimestamp {
+                    self.inner.diagnostic_timestamp()
+                }
+
+                fn advance_past_state(&mut self, view: &symbiote_kernel::ExecutionView<'_>) {
+                    self.inner.advance_past_state(view);
+                }
+            }
+
+            let checked = sequence(vec![CapabilityId::const_new::<1>()])
+                .ok()
+                .zip(EventId::try_new(1, 1).ok().zip(EventId::try_new(2, 1).ok()))
+                .map(|(wf, (e_acc, e_rej))| {
+                    let mut inner = DeterministicEnv::new();
+                    inner.set_producer_next_seq(
+                        COORDINATOR_PRODUCER,
+                        symbiote_event_log::LocalSeq::const_new::<2>(),
+                    );
+                    let mut env = CollidingEnv {
+                        inner,
+                        // 1:1 accepted by start_session, then reused for coordinator command,
+                        // then 2:1 rejected once, then 2:1 reused and 1:1 reused for worker reports.
+                        scripted: VecDeque::from([e_acc, e_acc, e_rej, e_rej, e_acc]),
+                    };
+                    // Exercise forwarding methods on the test wrapper for full coverage.
+                    assert!(crate::env::RuntimeEnv::next_job_id(&mut env).is_ok());
+                    assert!(crate::env::RuntimeEnv::next_scope_id(&mut env).is_ok());
+                    assert!(crate::env::RuntimeEnv::next_revision_id(&mut env).is_ok());
+                    let mut coord = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::new(),
+                        MockWorker::default(),
+                        env,
+                        SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                        ContextStore::<String>::new(),
+                    );
+                    let tag = GuardTag::const_new::<1>();
+                    assert!(
+                        coord
+                            .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                            .is_ok()
+                    );
+
+                    // Reusing accepted EventId 1:1 returns RuntimeError::Refused (not StoreError::DuplicateEvent).
+                    assert_eq!(
+                        coord.request_cancel(JobId::const_new::<99>()),
+                        Err(RuntimeError::Refused {
+                            id: e_acc,
+                            refusal: Refusal::RepeatedAcceptedId(e_acc),
+                        })
+                    );
+                    assert_eq!(coord.store().rejected_reasons().len(), 0);
+
+                    // Fresh worker refusal persists 2:1 once; repeating 2:1 and 1:1 returns ReportRefused without persisting.
+                    coord
+                        .worker_mut()
+                        .reports
+                        .push_back(WorkerReport::Started { job: JobId::const_new::<99>() });
+                    coord
+                        .worker_mut()
+                        .reports
+                        .push_back(WorkerReport::Started { job: JobId::const_new::<99>() });
+                    coord
+                        .worker_mut()
+                        .reports
+                        .push_back(WorkerReport::Started { job: JobId::const_new::<99>() });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                    assert_eq!(coord.store().rejected_reasons().len(), 1);
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                    assert_eq!(coord.store().rejected_reasons().len(), 1);
+                    assert!(coord.view().event_log().contains_accepted(e_acc));
+                    assert!(!coord.view().event_log().contains_rejected(e_acc));
+                    assert!(coord.view().event_log().contains_rejected(e_rej));
+
+                    // Next tick falls through to DeterministicEnv once scripted IDs drain.
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                    // Exercise CollidingEnv::advance_past_state via Coordinator::recover.
+                    let recovered = Coordinator::recover(
+                        coord.store().clone(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        MockWorker::default(),
+                        CollidingEnv { inner: DeterministicEnv::new(), scripted: VecDeque::new() },
+                        SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                        coord.contexts().clone(),
+                    );
+                    assert!(recovered.is_ok());
+                });
+            assert_eq!(checked, Some(()));
+        }
     }
 }
 

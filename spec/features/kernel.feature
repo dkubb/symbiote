@@ -30,6 +30,7 @@ Feature: Lowered Petri execution authority and replayable kernel state
       Then apply returns Refusal::DomainRejected with SessionAlreadyStarted
       And resubmitting accepted EventId 1:2 returns Refusal::RepeatedAcceptedId
       And resubmitting rejected EventId 1:3 returns Refusal::RepeatedRejectedId
+      And apply_with_persist skips persistence for RepeatedAcceptedId and RepeatedRejectedId
 
   Rule: EffectiveInput joins Dependency ports in declared order and ignores Control ports
 
