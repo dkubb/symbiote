@@ -1774,9 +1774,10 @@ impl<'a> ExecutionView<'a> {
 }
 
 fn dedup_causes(ids: &[EventId]) -> Vec<EventId> {
+    let mut seen = BTreeSet::new();
     let mut out = Vec::with_capacity(ids.len());
     for &id in ids {
-        if !out.contains(&id) {
+        if seen.insert(id) {
             out.push(id);
         }
     }
