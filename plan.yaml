@@ -547,6 +547,17 @@ tasks:
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-store-durable
   git_base_revision: e5571ccd3041c05bd01fa6b757d81715de1fbef1
   git_head_revision: 0ff7b1d452f00000000000000000000000000000
+- id: T-BUG-STORE-DURABLE-CODEX
+  title: Harden durable store atomicity, deny_unknown_fields, locks, and coordinator pre-checks
+  description: 'Trailing Codex Pass #6 findings on T-STORE-DURABLE (surface-hardening): (1) rollback/truncate torn or unsynced appends in FileEventLogStore and poison store on rollback failure; (2) append-only or write-before-fact ContextStore durability (solving both independent-commit crash hole AND O(N^2) 16 MiB snapshot cap for long sessions) + preserve empty ContextStore next_id watermark; (3) sync containing directory after file creation and atomic rename; (4) acquire exclusive file lock on session directory before replay; (5) add #[serde(deny_unknown_fields)] to PersistedLogRecord, Fact, Command, and persisted snapshots so corrupt/misspelled fields fail closed; (6) bound persisted WorkflowNet nesting depth so serialized workflows always fit serde_json''s 128-level limit, and cap rejected-record count/bytes on replay; (7) check EventLog capacity before Coordinator context interning or ID allocation, prevent request_cancel from preempting pending_dispatch_failure, and bound worker detail/reason lengths so no valid report can exceed MAX_LINE_BYTES.'
+  status: active
+  assignee: antigravity:worker-bug-store-durable-codex
+  depends_on:
+  - T-STORE-DURABLE
+  git_branch: dkubb/fix/store-durable-codex
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-store-durable-codex
+  git_base_revision: 30dd786718d1acc2a9309fb084ce7853f7e42fb5
+  git_head_revision: 30dd786718d1acc2a9309fb084ce7853f7e42fb5
 - id: T-BUG-REPORT-ACK-RECOVERY
   title: Fix stranded completed jobs after failed terminal write and restart
   description: 'Astra High-priority audit finding #1 (surface-hardening): (1) allow Verus-verified Running -> InDoubt transition in symbiote-kernel check_phase_transition (admission_delta=0, no token emission, still requires RetrySafetyEvidence before retry); (2) add WorkerPort::acknowledge(job) and WorkerPort::job_ownership(job) -> WorkerJobOwnership (verin closed_set, no bare bool) so Coordinator acknowledges reports only AFTER EventLogStore::persist_accepted succeeds and real/sim workers retain unacknowledged terminal reports across Coordinator::recover; (3) track pre-existing Submitted/Running jobs on Coordinator::recover so when poll_report returns None and worker.job_ownership(job) is Unknown, Coordinator emits MarkInDoubt instead of stranding the slot in permanent Blocked; (4) add in-memory and SessionPersistence disk-store crash-recovery regressions (@RT-18) plus failed-terminal-append-then-crash DST coverage in symbiote-sim.'
@@ -555,6 +566,7 @@ tasks:
   depends_on:
   - T-STORE-DURABLE
   - T-BUG-ADAPTER-ASYNC-HARDEN
+  - T-BUG-STORE-DURABLE-CODEX
 - id: T-RUN-PLAN-CLI
   title: Add symbiote run-plan and status CLI commands for self-hosted agy DAG execution
   description: 'Maturity: publishable. Wire symbiote-plan, durable FileEventLogStore/FileContextStore, and non-blocking CliWorkerPort into apps/symbiote (symbiote run-plan <plan.yaml> [--provider agy|codex] [--capacity N] [--state-dir DIR] [--dry-run] [--json], plus symbiote status <state-dir>) with live structured NDJSON tick/event monitoring so a coordinator can observe, steer, and dogfood Symbiote driving agy CLI workers on real plan.yaml tasks.'
