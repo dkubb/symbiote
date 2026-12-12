@@ -168,12 +168,20 @@ impl FileEventLogStore {
     }
 
     /// Read and validate `<dir>/event_log.jsonl` without acquiring the exclusive
-    /// writer lock, enabling live read-only inspection while a `Session` runs.
+    /// writer lock, enabling live read-only observability while a `Session` runs.
     ///
     /// Complete newline-terminated lines undergo the exact same causal, depth,
-    /// duplicate, and size checks as [`Self::open`]. An incomplete trailing line
-    /// without a terminating newline (as observed if an active writer is mid-flush)
-    /// is ignored rather than treated as corruption.
+    /// duplicate, and size checks as [`Self::open`].
+    ///
+    /// # Eventual Consistency
+    ///
+    /// This lock-free reader is strictly for live observability and status
+    /// inspection, never for durable recovery or write authority. Because an
+    /// active writer appends via `write_all` followed by `sync_data` (rolling
+    /// back on I/O failure), a concurrent reader may observe a freshly appended
+    /// newline-terminated line before `sync_data` finishes. An incomplete
+    /// trailing line without a terminating newline (observed mid-flush) is
+    /// ignored rather than treated as corruption.
     ///
     /// # Errors
     ///
@@ -851,11 +859,19 @@ impl FileContextLog {
     }
 
     /// Read and replay `<dir>/contexts.jsonl` without acquiring the exclusive
-    /// writer lock, enabling live read-only inspection while a `Session` runs.
+    /// writer lock, enabling live read-only observability while a `Session` runs.
     ///
     /// Returns an empty [`ContextStore`] when `contexts.jsonl` does not yet exist.
-    /// Ignores an incomplete trailing line without `\n` if caught mid-flush while
-    /// failing closed on corrupt complete lines or bound violations.
+    ///
+    /// # Eventual Consistency
+    ///
+    /// This lock-free reader is strictly for live observability and status
+    /// inspection, never for durable recovery or write authority. Because an
+    /// active writer appends via `write_all` followed by `sync_data` (rolling
+    /// back on I/O failure), a concurrent reader may observe a freshly appended
+    /// newline-terminated line before `sync_data` finishes. An incomplete
+    /// trailing line without `\n` observed mid-flush is ignored while corrupt
+    /// complete lines and bound violations fail closed.
     ///
     /// # Errors
     ///
@@ -1208,7 +1224,12 @@ impl SessionPersistence {
     }
 
     /// Read and validate `<dir>/event_log.jsonl` without acquiring the exclusive
-    /// writer lock, allowing live inspection while a `Session` runs.
+    /// writer lock, allowing live observability while a `Session` runs.
+    ///
+    /// Delegates to [`FileEventLogStore::load_snapshot_readonly`]; because no
+    /// writer lock is held, a concurrent reader may observe an appended line
+    /// before `sync_data` completes and ignores an incomplete trailing line
+    /// caught mid-flush.
     ///
     /// # Errors
     ///
@@ -1219,6 +1240,11 @@ impl SessionPersistence {
 
     /// Read and replay `<dir>/contexts.jsonl` (falling back to `<dir>/contexts.json`
     /// when no append-only context log exists) without acquiring writer locks.
+    ///
+    /// Delegates to [`FileContextLog::load_readonly`] when `contexts.jsonl`
+    /// exists; because no writer lock is held, a concurrent reader may observe
+    /// an appended line before `sync_data` completes and ignores an incomplete
+    /// trailing line caught mid-flush.
     ///
     /// # Errors
     ///
