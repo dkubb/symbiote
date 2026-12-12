@@ -1,0 +1,456 @@
+//! Behavioral scenario tests bound 1:1 to `spec/features/plan.feature`.
+
+#![forbid(unsafe_code)]
+
+use core::str::FromStr;
+use std::collections::BTreeSet;
+use std::error::Error;
+use std::fs;
+use std::path::PathBuf;
+
+use symbiote_petri::{
+    ColoredToken, GuardTag, MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS, PortKind,
+    TransitionBody,
+};
+use symbiote_plan::{
+    CAP_PLAN_FORK, CAP_PLAN_JOIN, CompileError, CompiledPlan, FIRST_TASK_CAPABILITY_ID, PlanFilter,
+    PlanParseError, PlanStepKind, PlanTask, PlanYaml, TaskAssignee, TaskBranch, TaskDescription,
+    TaskGraph, TaskGraphError, TaskId, TaskStatus, TaskTitle, TaskWorktreePath, parse_plan_yaml,
+};
+type TestResult = Result<(), Box<dyn Error>>;
+
+fn fire_topologically(compiled: &CompiledPlan) -> Result<(), Box<dyn Error>> {
+    let wf = compiled.workflow();
+    let guard = GuardTag::const_new::<1>();
+    let mut marking = wf.initial_marking(ColoredToken::new(1u64, 1u64, guard));
+    for (next_event, tr) in (2u64..).zip(wf.net().transitions().iter()) {
+        let picks = vec![0usize; tr.inputs().len()];
+        let out_tok = ColoredToken::new(next_event, next_event * 10, guard);
+        let outcome = wf.fire(&marking, tr.id(), &picks, &out_tok)?;
+        marking = outcome.marking().clone();
+    }
+
+    assert_eq!(marking.count_at(wf.exit()), 1);
+    let total_tokens: usize = wf.net().places().iter().map(|&p| marking.count_at(p)).sum();
+    assert_eq!(total_tokens, 1);
+    Ok(())
+}
+
+/// Scenario `@PLAN-01`: Plan domain wrappers and closed sets enforce bounds and wire values.
+#[test]
+fn plan_01_domain_wrappers_and_closed_sets_enforce_bounds() -> TestResult {
+    assert_eq!(PlanYaml::try_new("tasks: []".to_owned())?.as_str(), "tasks: []");
+    assert!(PlanYaml::try_new(String::new()).is_err());
+
+    assert_eq!(TaskId::try_new("  T-PLAN_1.0/a  ".to_owned())?.as_str(), "T-PLAN_1.0/a");
+    assert!(TaskId::try_new("bad space".to_owned()).is_err());
+    assert!(TaskId::try_new("x".repeat(129)).is_err());
+
+    assert_eq!(TaskTitle::try_new("  Compile plan  ".to_owned())?.as_str(), "Compile plan");
+    assert!(TaskTitle::try_new("a\nb".to_owned()).is_err());
+    assert_eq!(
+        TaskDescription::try_new("  Line 1\nLine 2  ".to_owned())?.as_str(),
+        "Line 1\nLine 2"
+    );
+    assert_eq!(TaskBranch::try_new("  dkubb/add/plan  ".to_owned())?.as_str(), "dkubb/add/plan");
+    assert_eq!(
+        TaskWorktreePath::try_new("  worktrees/plan  ".to_owned())?.as_str(),
+        "worktrees/plan"
+    );
+    assert_eq!(TaskAssignee::try_new("  worker-plan  ".to_owned())?.as_str(), "worker-plan");
+
+    for (idx, &status) in TaskStatus::members().iter().enumerate() {
+        assert_eq!(TaskStatus::verus_from_index(idx), Some(status));
+        assert_eq!(TaskStatus::parse(status.as_str()), Ok(status));
+    }
+    for (idx, &filter) in PlanFilter::members().iter().enumerate() {
+        assert_eq!(PlanFilter::verus_from_index(idx), Some(filter));
+        assert_eq!(PlanFilter::parse(filter.as_str()), Ok(filter));
+    }
+    for (idx, &kind) in PlanStepKind::members().iter().enumerate() {
+        assert_eq!(PlanStepKind::verus_from_index(idx), Some(kind));
+        assert_eq!(PlanStepKind::parse(kind.as_str()), Ok(kind));
+    }
+    Ok(())
+}
+
+/// Scenario `@PLAN-02`: `TaskGraph` rejects duplicate IDs, self-dependencies, unknown dependencies, and cycles.
+#[test]
+fn plan_02_task_graph_rejects_invalid_dag_structures() -> TestResult {
+    let mk = |id: &str, deps: &[&str]| -> Result<PlanTask, Box<dyn Error>> {
+        let mut dep_ids = Vec::with_capacity(deps.len());
+        for d in deps {
+            dep_ids.push(TaskId::from_str(d)?);
+        }
+        Ok(PlanTask::new(TaskId::from_str(id)?, TaskTitle::from_str(id)?, TaskStatus::Pending)
+            .with_depends_on(dep_ids))
+    };
+
+    assert_eq!(
+        TaskGraph::try_new(vec![mk("T-1", &[])?, mk("T-1", &[])?]),
+        Err(TaskGraphError::DuplicateTaskId(TaskId::from_str("T-1")?))
+    );
+    assert_eq!(
+        TaskGraph::try_new(vec![mk("T-1", &["T-1"])?]),
+        Err(TaskGraphError::SelfDependency(TaskId::from_str("T-1")?))
+    );
+    assert_eq!(
+        TaskGraph::try_new(vec![mk("T-1", &[])?, mk("T-2", &["T-1", "T-1"])?]),
+        Err(TaskGraphError::DuplicateDependency {
+            task_id: TaskId::from_str("T-2")?,
+            dependency: TaskId::from_str("T-1")?,
+        })
+    );
+    assert_eq!(
+        TaskGraph::try_new(vec![mk("T-2", &["T-MISSING"])?]),
+        Err(TaskGraphError::UnknownDependency {
+            task_id: TaskId::from_str("T-2")?,
+            dependency: TaskId::from_str("T-MISSING")?,
+        })
+    );
+    assert_eq!(
+        TaskGraph::try_new(vec![mk("T-B", &["T-A"])?, mk("T-A", &["T-B"])?]),
+        Err(TaskGraphError::CycleDetected {
+            cycle_members: vec![TaskId::from_str("T-A")?, TaskId::from_str("T-B")?],
+        })
+    );
+    Ok(())
+}
+
+/// Scenario `@PLAN-03`: `TaskGraph::filter` extracts deterministic `All`, `Runnable`, and `PendingOnly` subgraphs.
+#[test]
+fn plan_03_task_graph_filter_extracts_all_runnable_and_pending_only() -> TestResult {
+    let yaml = PlanYaml::try_new(
+        "\
+tasks:
+- id: T-DONE
+  title: Done root
+  status: completed
+- id: T-ACT
+  title: Active work
+  status: active
+  depends_on:
+  - T-DONE
+- id: T-PEND-READY
+  title: Pending ready
+  status: pending
+  depends_on:
+  - T-DONE
+- id: T-PEND-AFTER-ACT
+  title: Pending after active
+  status: pending
+  depends_on:
+  - T-ACT
+- id: T-ERR
+  title: Failed work
+  status: error
+  depends_on:
+  - T-DONE
+- id: T-PEND-AFTER-ERR
+  title: Blocked by error
+  status: pending
+  depends_on:
+  - T-ERR
+"
+        .to_owned(),
+    )?;
+    let graph = parse_plan_yaml(&yaml)?;
+
+    let all = graph.filter(PlanFilter::All);
+    assert_eq!(all.len(), 6);
+
+    let runnable = graph.filter(PlanFilter::Runnable);
+    let run_ids: Vec<&str> = runnable.tasks().iter().map(|t| t.id().as_str()).collect();
+    assert_eq!(run_ids, vec!["T-ACT", "T-PEND-AFTER-ACT", "T-PEND-READY"]);
+    assert_eq!(runnable.get(&TaskId::from_str("T-ACT")?).map(PlanTask::depends_on), Some(&[][..]));
+
+    let pending = graph.filter(PlanFilter::PendingOnly);
+    let pend_ids: Vec<&str> = pending.tasks().iter().map(|t| t.id().as_str()).collect();
+    assert_eq!(pend_ids, vec!["T-PEND-READY"]);
+    Ok(())
+}
+
+/// Scenario `@PLAN-04`: `parse_plan_yaml` parses valid `dag-chart` YAML and fails closed on invalid input.
+#[test]
+fn plan_04_parse_plan_yaml_handles_dag_chart_syntax_and_rejects_invalid() -> TestResult {
+    let valid = PlanYaml::try_new(
+        "\
+---
+tasks:
+- id: T-ROOT
+  title: 'Root with ''single quotes'''
+  description: |
+    Multi-line
+    description
+  status: completed
+  git_branch: dkubb/add/root
+  git_worktree_path: worktrees/root
+  assignee: worker-root
+- id: T-CHILD
+  title: \"Double-quoted child\"
+  description: >-
+    Folded
+    text
+  status: pending
+  depends_on: [T-ROOT]
+  git_prerequisites:
+  - id: T-ROOT
+    revision: 1234567
+    first_consumer: 1234567
+...
+"
+        .to_owned(),
+    )?;
+    let graph = parse_plan_yaml(&valid)?;
+    assert_eq!(graph.len(), 2);
+    assert_eq!(
+        graph.get(&TaskId::from_str("T-ROOT")?).map(|t| t.title().as_str()),
+        Some("Root with 'single quotes'")
+    );
+    assert_eq!(
+        graph
+            .get(&TaskId::from_str("T-CHILD")?)
+            .and_then(|t| t.description().map(TaskDescription::as_str)),
+        Some("Folded text")
+    );
+
+    assert!(matches!(
+        parse_plan_yaml(&PlanYaml::try_new("# empty".to_owned())?),
+        Err(PlanParseError::MissingTasksSection)
+    ));
+    assert!(matches!(
+        parse_plan_yaml(&PlanYaml::try_new(
+            "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  depend_on: []\n".to_owned()
+        )?),
+        Err(PlanParseError::UnknownTaskField { .. })
+    ));
+    assert!(matches!(
+        parse_plan_yaml(&PlanYaml::try_new(
+            "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  status: active\n".to_owned()
+        )?),
+        Err(PlanParseError::DuplicateField { .. })
+    ));
+    assert!(matches!(
+        parse_plan_yaml(&PlanYaml::try_new(
+            "tasks:\n- id: T-1\n  title: 'unterminated\n  status: pending\n".to_owned()
+        )?),
+        Err(PlanParseError::YamlSyntax { .. })
+    ));
+    Ok(())
+}
+
+/// Scenario `@PLAN-05`: Single-root single-leaf diamond `TaskGraph` compiles with zero synthetic transitions.
+#[test]
+fn plan_05_diamond_compiles_without_synthetic_steps_preserving_port_order() -> TestResult {
+    let yaml = PlanYaml::try_new(
+        "\
+tasks:
+- id: T-D
+  title: Join
+  status: pending
+  depends_on:
+  - T-C
+  - T-B
+- id: T-B
+  title: Left
+  status: pending
+  depends_on: [T-A]
+- id: T-C
+  title: Right
+  status: pending
+  depends_on: [T-A]
+- id: T-A
+  title: Start
+  status: pending
+"
+        .to_owned(),
+    )?;
+    let graph = parse_plan_yaml(&yaml)?;
+    let compiled = graph.compile(PlanFilter::All)?;
+
+    assert!(!compiled.has_plan_fork());
+    assert!(!compiled.has_plan_join());
+    assert_eq!(compiled.workflow().net().places().len(), 6);
+    assert_eq!(compiled.workflow().net().transitions().len(), 4);
+
+    let td = compiled.binding_for_task(&TaskId::from_str("T-D")?).ok_or("missing T-D")?;
+    assert_eq!(td.depends_on(), &[TaskId::from_str("T-C")?, TaskId::from_str("T-B")?]);
+
+    let td_tr = compiled.workflow().net().transition(td.transition_id()).ok_or("missing tr")?;
+    assert!(td_tr.inputs().iter().all(|p| p.kind() == PortKind::Dependency));
+    fire_topologically(&compiled)?;
+    Ok(())
+}
+
+/// Scenario `@PLAN-06`: Multi-root multi-leaf `TaskGraph` inserts `PlanFork` and `PlanJoin` with deterministic bindings.
+#[test]
+fn plan_06_multi_root_multi_leaf_inserts_fork_and_join_with_bijection() -> TestResult {
+    let yaml = PlanYaml::try_new(
+        "\
+tasks:
+- id: T-ROOT-2
+  title: Second root
+  status: pending
+- id: T-ROOT-1
+  title: First root
+  status: pending
+- id: T-LEAF-1
+  title: Leaf one
+  status: pending
+  depends_on: [T-ROOT-1]
+- id: T-LEAF-2
+  title: Leaf two
+  status: pending
+  depends_on: [T-ROOT-1, T-ROOT-2]
+"
+        .to_owned(),
+    )?;
+    let compiled = parse_plan_yaml(&yaml)?.compile(PlanFilter::All)?;
+    assert!(compiled.has_plan_fork());
+    assert!(compiled.has_plan_join());
+
+    let fork = compiled.binding(CAP_PLAN_FORK).ok_or("missing CAP_PLAN_FORK")?;
+    assert_eq!(fork.kind(), PlanStepKind::PlanFork);
+    assert!(fork.kind().is_synthetic());
+
+    let join = compiled.binding(CAP_PLAN_JOIN).ok_or("missing CAP_PLAN_JOIN")?;
+    assert_eq!(join.kind(), PlanStepKind::PlanJoin);
+    assert!(join.kind().is_synthetic());
+
+    let mut wf_caps = BTreeSet::new();
+    for tr in compiled.workflow().net().transitions() {
+        if let TransitionBody::Atomic(cap) = tr.body() {
+            assert!(wf_caps.insert(*cap));
+            let binding = compiled.binding(*cap).ok_or("missing binding")?;
+            assert_eq!(binding.transition_id(), tr.id());
+        }
+    }
+    let catalog_caps: BTreeSet<_> = compiled.bindings().keys().copied().collect();
+    assert_eq!(wf_caps, catalog_caps);
+    assert_eq!(
+        compiled
+            .binding_for_task(&TaskId::from_str("T-ROOT-1")?)
+            .map(|b| b.capability_id().as_u16()),
+        Some(FIRST_TASK_CAPABILITY_ID)
+    );
+    fire_topologically(&compiled)?;
+    Ok(())
+}
+
+/// Scenario `@PLAN-07`: Compilation rejects empty subgraphs and Petri capacity overflows fail-closed.
+#[test]
+fn plan_07_compilation_rejects_empty_and_oversized_subgraphs() -> TestResult {
+    let completed = parse_plan_yaml(&PlanYaml::try_new(
+        "tasks:\n- id: T-DONE\n  title: Done\n  status: completed\n".to_owned(),
+    )?)?;
+    assert_eq!(
+        completed.compile(PlanFilter::Runnable),
+        Err(CompileError::EmptySubgraph { filter: PlanFilter::Runnable })
+    );
+
+    let mut chain_tasks = vec![PlanTask::new(
+        TaskId::from_str("N-000")?,
+        TaskTitle::from_str("Node 0")?,
+        TaskStatus::Pending,
+    )];
+    for i in 1..=MAX_TRANSITIONS {
+        let prev = TaskId::from_str(&format!("N-{:03}", i - 1))?;
+        chain_tasks.push(
+            PlanTask::new(
+                TaskId::from_str(&format!("N-{i:03}"))?,
+                TaskTitle::from_str(&format!("Node {i}"))?,
+                TaskStatus::Pending,
+            )
+            .with_depends_on(vec![prev]),
+        );
+    }
+    assert_eq!(
+        TaskGraph::try_new(chain_tasks)?.compile(PlanFilter::All),
+        Err(CompileError::TransitionLimitExceeded {
+            required: MAX_TRANSITIONS + 1,
+            max: MAX_TRANSITIONS,
+        })
+    );
+
+    let mut fanout = vec![PlanTask::new(
+        TaskId::from_str("A-ROOT")?,
+        TaskTitle::from_str("Root")?,
+        TaskStatus::Pending,
+    )];
+    for i in 0..=MAX_OUTPUT_PLACES {
+        fanout.push(
+            PlanTask::new(
+                TaskId::from_str(&format!("L-{i:03}"))?,
+                TaskTitle::from_str(&format!("Leaf {i}"))?,
+                TaskStatus::Pending,
+            )
+            .with_depends_on(vec![TaskId::from_str("A-ROOT")?]),
+        );
+    }
+    assert_eq!(
+        TaskGraph::try_new(fanout)?.compile(PlanFilter::All),
+        Err(CompileError::OutputPortLimitExceeded {
+            task_id: Some(TaskId::from_str("A-ROOT")?),
+            count: MAX_OUTPUT_PLACES + 1,
+            max: MAX_OUTPUT_PLACES,
+        })
+    );
+
+    let mut chain_places = vec![PlanTask::new(
+        TaskId::from_str("P-000")?,
+        TaskTitle::from_str("Node 0")?,
+        TaskStatus::Pending,
+    )];
+    for i in 1..MAX_PLACES {
+        let prev = TaskId::from_str(&format!("P-{:03}", i - 1))?;
+        chain_places.push(
+            PlanTask::new(
+                TaskId::from_str(&format!("P-{i:03}"))?,
+                TaskTitle::from_str(&format!("Node {i}"))?,
+                TaskStatus::Pending,
+            )
+            .with_depends_on(vec![prev]),
+        );
+    }
+    assert_eq!(
+        TaskGraph::try_new(chain_places)?.compile(PlanFilter::All),
+        Err(CompileError::PlaceLimitExceeded { required: MAX_PLACES + 1, max: MAX_PLACES })
+    );
+    Ok(())
+}
+
+/// Scenario `@PLAN-08`: Repository live `plan.yaml` parses, compiles, and fires from `entry` to `exit`.
+#[test]
+fn plan_08_live_repository_plan_yaml_parses_compiles_and_fires_end_to_end() -> TestResult {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let plan_path = manifest_dir.join("../../plan.yaml");
+    let raw_yaml = fs::read_to_string(&plan_path)?;
+    let plan_yaml = PlanYaml::try_new(raw_yaml)?;
+
+    let graph = parse_plan_yaml(&plan_yaml)?;
+    assert!(!graph.is_empty());
+
+    // Compile the full historical plan under PlanFilter::All and execute it end-to-end.
+    let compiled_all = graph.compile(PlanFilter::All)?;
+    assert_eq!(compiled_all.task_order().len(), graph.len());
+    assert_eq!(compiled_all.workflow().net().transitions().len(), compiled_all.bindings().len());
+    fire_topologically(&compiled_all)?;
+
+    // Compile PlanFilter::Runnable when active or pending tasks exist in the live plan.
+    if !graph.filter(PlanFilter::Runnable).is_empty() {
+        let compiled_runnable = graph.compile(PlanFilter::Runnable)?;
+        assert_eq!(
+            compiled_runnable.workflow().net().transitions().len(),
+            compiled_runnable.bindings().len()
+        );
+        for binding in compiled_runnable.bindings().values() {
+            if binding.kind().is_task() {
+                assert!(binding.task_id().is_some());
+                assert!(binding.status().is_some_and(|st| st.is_pending() || st.is_active()));
+            }
+        }
+        fire_topologically(&compiled_runnable)?;
+    }
+
+    Ok(())
+}

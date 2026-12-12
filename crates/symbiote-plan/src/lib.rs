@@ -11,11 +11,13 @@
 
 extern crate alloc;
 
+mod compile;
 mod domain;
 mod graph;
 mod parser;
 mod proofs;
 
+pub use crate::compile::{CompileError, CompiledPlan, TaskBinding};
 pub use crate::domain::{
     CAP_PLAN_FORK, CAP_PLAN_JOIN, FIRST_TASK_CAPABILITY_ID, MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS,
     MAX_PLAN_YAML_BYTES, PlanFilter, PlanStepKind, PlanTask, PlanYaml, TaskAssignee, TaskBranch,
