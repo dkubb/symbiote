@@ -111,6 +111,67 @@ pub trait CausalRecord {
     fn causes(&self) -> &[EventId];
 }
 
+/// Untrusted input claim submitted for admission with a fresh [`EventId`] and
+/// optional diagnostic metadata.
+///
+/// Admission drops `diagnostic` before minting an `Accepted` fact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Proposal<E, Diag = ()> {
+    /// Proposed unique event identifier.
+    pub id: EventId,
+    /// Untrusted event payload.
+    pub payload: E,
+    /// Optional non-semantic diagnostic metadata.
+    pub diagnostic: Diag,
+}
+
+impl<E> Proposal<E, ()> {
+    /// Create a proposal with unit diagnostic metadata.
+    #[inline]
+    #[must_use]
+    pub const fn new(id: EventId, payload: E) -> Self {
+        Self { id, payload, diagnostic: () }
+    }
+}
+
+impl<E, Diag> Proposal<E, Diag> {
+    /// Create a proposal carrying explicit diagnostic metadata.
+    #[inline]
+    #[must_use]
+    pub const fn with_diagnostic(id: EventId, payload: E, diagnostic: Diag) -> Self {
+        Self { id, payload, diagnostic }
+    }
+
+    /// Return the proposed [`EventId`].
+    #[inline]
+    #[must_use]
+    pub const fn id(&self) -> EventId {
+        self.id
+    }
+
+    /// Borrow the untrusted payload.
+    #[inline]
+    #[must_use]
+    pub const fn payload(&self) -> &E {
+        &self.payload
+    }
+
+    /// Borrow the non-semantic diagnostic metadata.
+    #[inline]
+    #[must_use]
+    pub const fn diagnostic(&self) -> &Diag {
+        &self.diagnostic
+    }
+
+    /// Split the proposal into its `(id, payload, diagnostic)` parts.
+    #[inline]
+    #[must_use]
+    pub fn into_parts(self) -> (EventId, E, Diag) {
+        (self.id, self.payload, self.diagnostic)
+    }
+}
+
 verin::verus! {
     impl ProducerId {
         /// Return the underlying raw `u16` value in `1..=65535`.
