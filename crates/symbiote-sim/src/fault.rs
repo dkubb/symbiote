@@ -1,7 +1,11 @@
-//! Verus-verified `Percent` domain and five-class `FaultProfile` presets.
+//! Verus-verified `Percent` domain, bimodal samplers, and `FaultProfile` presets.
 
+#[cfg(any(test, feature = "proptest"))]
+use proptest::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::View;
+
+use crate::rng::SimRng;
 
 /// Bounded percentage probability in `0..=100`.
 #[verin::domain(0..=100)]
@@ -14,6 +18,24 @@ impl Percent {
 
     /// Certain probability (`100`).
     pub const HUNDRED: Self = Self::const_new::<100>();
+
+    /// Sample a corner-biased bimodal percentage across `{0%, 1..=15%, 16..=84%, 85..=99%, 100%}`.
+    ///
+    /// Giving equal weight to exact off (`0%`), low-tail (`1..=15%`), interior
+    /// (`16..=84%`), high-tail (`85..=99%`), and exact saturation (`100%`)
+    /// explores extreme fault-injection corners far more effectively than
+    /// uniform sampling or a single fixed preset.
+    #[must_use]
+    pub fn sample_bimodal(rng: &mut SimRng) -> Self {
+        let raw = match rng.next_usize_below(5) {
+            0 => 0u8,
+            1 => 1u8 + u8::try_from(rng.next_usize_below(15)).unwrap_or(0),
+            2 => 16u8 + u8::try_from(rng.next_usize_below(69)).unwrap_or(0),
+            3 => 85u8 + u8::try_from(rng.next_usize_below(15)).unwrap_or(0),
+            _ => 100u8,
+        };
+        Self::try_new(raw).unwrap_or(Self::HUNDRED)
+    }
 }
 
 verin::verus! {
@@ -108,6 +130,81 @@ impl FaultProfile {
         }
     }
 
+    /// Construct a corner [`FaultProfile`] saturating transient store persistence faults
+    /// and delivery reordering while cycling mid-flight crash recovery.
+    #[inline]
+    #[must_use]
+    pub const fn extreme_store_faults() -> Self {
+        Self {
+            reorder_pct: Percent::HUNDRED,
+            in_doubt_pct: Percent::const_new::<25>(),
+            cancel_race_pct: Percent::const_new::<25>(),
+            malformed_splice_pct: Percent::const_new::<15>(),
+            crash_recover_pct: Percent::const_new::<50>(),
+            store_fault_pct: Percent::HUNDRED,
+            oversized_splice_pct: Percent::const_new::<15>(),
+        }
+    }
+
+    /// Construct a corner [`FaultProfile`] saturating delivery reordering, `InDoubt`
+    /// acknowledgment loss, and cooperative cancel races.
+    #[inline]
+    #[must_use]
+    pub const fn extreme_reorder_cancel() -> Self {
+        Self {
+            reorder_pct: Percent::HUNDRED,
+            in_doubt_pct: Percent::HUNDRED,
+            cancel_race_pct: Percent::HUNDRED,
+            malformed_splice_pct: Percent::ZERO,
+            crash_recover_pct: Percent::const_new::<35>(),
+            store_fault_pct: Percent::const_new::<25>(),
+            oversized_splice_pct: Percent::ZERO,
+        }
+    }
+
+    /// Construct a corner [`FaultProfile`] saturating malformed and oversized splice
+    /// rejection paths alongside reordering and store faults.
+    #[inline]
+    #[must_use]
+    pub const fn extreme_splice_pressure() -> Self {
+        Self {
+            reorder_pct: Percent::HUNDRED,
+            in_doubt_pct: Percent::ZERO,
+            cancel_race_pct: Percent::ZERO,
+            malformed_splice_pct: Percent::HUNDRED,
+            crash_recover_pct: Percent::const_new::<25>(),
+            store_fault_pct: Percent::const_new::<50>(),
+            oversized_splice_pct: Percent::HUNDRED,
+        }
+    }
+
+    /// Sample a corner-biased bimodal [`FaultProfile`] using `rng`.
+    ///
+    /// With 1-in-8 probability this picks one of the explicit corner presets
+    /// (`clean`, `extreme_store_faults`, `extreme_reorder_cancel`, or
+    /// `extreme_splice_pressure`); otherwise each of the seven fault axes is
+    /// drawn independently via [`Percent::sample_bimodal`].
+    #[must_use]
+    pub fn sample_bimodal(rng: &mut SimRng) -> Self {
+        if rng.next_usize_below(8) == 0 {
+            return match rng.next_usize_below(4) {
+                0 => Self::clean(),
+                1 => Self::extreme_store_faults(),
+                2 => Self::extreme_reorder_cancel(),
+                _ => Self::extreme_splice_pressure(),
+            };
+        }
+        Self {
+            reorder_pct: Percent::sample_bimodal(rng),
+            in_doubt_pct: Percent::sample_bimodal(rng),
+            cancel_race_pct: Percent::sample_bimodal(rng),
+            malformed_splice_pct: Percent::sample_bimodal(rng),
+            crash_recover_pct: Percent::sample_bimodal(rng),
+            store_fault_pct: Percent::sample_bimodal(rng),
+            oversized_splice_pct: Percent::sample_bimodal(rng),
+        }
+    }
+
     /// Override `store_fault_pct` on this [`FaultProfile`].
     #[inline]
     #[must_use]
@@ -168,6 +265,54 @@ impl FaultProfile {
     }
 }
 
+/// Reusable `proptest` strategy matching [`Percent::sample_bimodal`]'s five corner-biased buckets.
+#[cfg(any(test, feature = "proptest"))]
+pub fn arb_percent_bimodal() -> impl Strategy<Value = Percent> {
+    prop_oneof![Just(0u8), 1u8..=15u8, 16u8..=84u8, 85u8..=99u8, Just(100u8),]
+        .prop_map(|raw| Percent::try_new(raw).unwrap_or(Percent::HUNDRED))
+}
+
+/// Reusable `proptest` strategy matching [`FaultProfile::sample_bimodal`], mixing
+/// explicit extreme corner presets with independent bimodal fault axes.
+#[cfg(any(test, feature = "proptest"))]
+pub fn arb_fault_profile_bimodal() -> impl Strategy<Value = FaultProfile> {
+    let independent = (
+        arb_percent_bimodal(),
+        arb_percent_bimodal(),
+        arb_percent_bimodal(),
+        arb_percent_bimodal(),
+        arb_percent_bimodal(),
+        arb_percent_bimodal(),
+        arb_percent_bimodal(),
+    )
+        .prop_map(
+            |(
+                reorder_pct,
+                in_doubt_pct,
+                cancel_race_pct,
+                malformed_splice_pct,
+                crash_recover_pct,
+                store_fault_pct,
+                oversized_splice_pct,
+            )| FaultProfile {
+                reorder_pct,
+                in_doubt_pct,
+                cancel_race_pct,
+                malformed_splice_pct,
+                crash_recover_pct,
+                store_fault_pct,
+                oversized_splice_pct,
+            },
+        );
+    prop_oneof![
+        1 => Just(FaultProfile::clean()),
+        1 => Just(FaultProfile::extreme_store_faults()),
+        1 => Just(FaultProfile::extreme_reorder_cancel()),
+        1 => Just(FaultProfile::extreme_splice_pressure()),
+        28 => independent,
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use core::str::FromStr;
@@ -175,6 +320,7 @@ mod tests {
     use verin::DomainType;
 
     use super::{FaultProfile, Percent};
+    use crate::rng::SimRng;
 
     mod percent {
         use super::*;
@@ -197,6 +343,26 @@ mod tests {
             assert!(Percent::from_str("101").is_err());
             assert!(Percent::from_str("bad").is_err());
             let _schema = Percent::schema();
+        }
+
+        #[test]
+        fn sample_bimodal_covers_all_five_corner_biased_buckets() {
+            let mut rng = SimRng::from_u64(42);
+            let mut buckets = [0usize; 5];
+            for _ in 0..250 {
+                let pct = Percent::sample_bimodal(&mut rng).as_u8();
+                match pct {
+                    0 => buckets[0] += 1,
+                    1..=15 => buckets[1] += 1,
+                    16..=84 => buckets[2] += 1,
+                    85..=99 => buckets[3] += 1,
+                    100 => buckets[4] += 1,
+                    101..=u8::MAX => assert!(pct <= 100),
+                }
+            }
+            for count in buckets {
+                assert!(count > 0, "expected every bimodal bucket to be hit: {buckets:?}");
+            }
         }
     }
 
@@ -231,6 +397,60 @@ mod tests {
             assert!(!oversized_only.is_clean());
             assert!(oversized_only.has_any_fault());
             assert_eq!(oversized_only.oversized_splice_pct, Percent::const_new::<30>());
+
+            let store_corner = FaultProfile::extreme_store_faults();
+            assert_eq!(store_corner.store_fault_pct, Percent::HUNDRED);
+            assert_eq!(store_corner.reorder_pct, Percent::HUNDRED);
+
+            let cancel_corner = FaultProfile::extreme_reorder_cancel();
+            assert_eq!(cancel_corner.reorder_pct, Percent::HUNDRED);
+            assert_eq!(cancel_corner.in_doubt_pct, Percent::HUNDRED);
+            assert_eq!(cancel_corner.cancel_race_pct, Percent::HUNDRED);
+
+            let splice_corner = FaultProfile::extreme_splice_pressure();
+            assert_eq!(splice_corner.malformed_splice_pct, Percent::HUNDRED);
+            assert_eq!(splice_corner.oversized_splice_pct, Percent::HUNDRED);
+        }
+
+        #[test]
+        fn sample_bimodal_is_deterministic_and_hits_corners_and_interior() {
+            let mut rng_a = SimRng::from_u64(777);
+            let mut rng_b = SimRng::from_u64(777);
+            let mut saw_clean = false;
+            let mut saw_store_corner = false;
+            let mut saw_cancel_corner = false;
+            let mut saw_splice_corner = false;
+            let mut saw_zero_axis = false;
+            let mut saw_hundred_axis = false;
+            for _ in 0..512 {
+                let a = FaultProfile::sample_bimodal(&mut rng_a);
+                let b = FaultProfile::sample_bimodal(&mut rng_b);
+                assert_eq!(a, b);
+                if a == FaultProfile::clean() {
+                    saw_clean = true;
+                }
+                if a == FaultProfile::extreme_store_faults() {
+                    saw_store_corner = true;
+                }
+                if a == FaultProfile::extreme_reorder_cancel() {
+                    saw_cancel_corner = true;
+                }
+                if a == FaultProfile::extreme_splice_pressure() {
+                    saw_splice_corner = true;
+                }
+                if a.store_fault_pct.is_zero() {
+                    saw_zero_axis = true;
+                }
+                if a.store_fault_pct == Percent::HUNDRED {
+                    saw_hundred_axis = true;
+                }
+            }
+            assert!(saw_clean);
+            assert!(saw_store_corner);
+            assert!(saw_cancel_corner);
+            assert!(saw_splice_corner);
+            assert!(saw_zero_axis);
+            assert!(saw_hundred_axis);
         }
 
         mod try_from_raw {
@@ -266,7 +486,8 @@ mod tests {
 mod proptests {
     use proptest::prelude::*;
 
-    use super::{FaultProfile, Percent};
+    use super::{FaultProfile, Percent, arb_fault_profile_bimodal, arb_percent_bimodal};
+    use crate::rng::SimRng;
 
     mod percent {
         use super::*;
@@ -282,6 +503,12 @@ mod proptests {
                     prop_assert_eq!(pct.is_nonzero(), raw > 0);
                 }
             }
+            #[test]
+            fn arb_percent_bimodal_always_produces_valid_percent(pct in arb_percent_bimodal()) {
+                prop_assert!(pct.as_u8() <= 100);
+                prop_assert_eq!(pct.is_zero(), pct.as_u8() == 0);
+                prop_assert_eq!(pct.is_nonzero(), pct.as_u8() > 0);
+            }
         }
     }
 
@@ -289,6 +516,23 @@ mod proptests {
         use super::*;
 
         proptest! {
+            #[test]
+            fn arb_fault_profile_bimodal_preserves_clean_predicate(
+                profile in arb_fault_profile_bimodal(),
+            ) {
+                prop_assert_eq!(profile.has_any_fault(), !profile.is_clean());
+            }
+
+            #[test]
+            fn sample_bimodal_is_seed_deterministic(seed in any::<u64>()) {
+                let mut a = SimRng::from_u64(seed);
+                let mut b = SimRng::from_u64(seed);
+                prop_assert_eq!(
+                    FaultProfile::sample_bimodal(&mut a),
+                    FaultProfile::sample_bimodal(&mut b),
+                );
+            }
+
             #[test]
             fn try_from_raw_matches_all_five_bounds_and_clean_flag(
                 r in any::<u8>(),

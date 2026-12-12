@@ -14,6 +14,7 @@ verify = true
 [features]
 default  = ["adapters"]
 adapters = ["dep:serde_json", "dep:symbiote-adapter-cli", "dep:symbiote-adapter-llm"]
+proptest = ["dep:proptest"]
 verus    = [
     "verin/verus",
     "symbiote-petri/verus",
@@ -27,6 +28,7 @@ verus    = [
 ]
 
 [dependencies]
+proptest             = { version = "1.6", default-features = false, features = ["std"], optional = true }
 serde_json           = { version = "1.0", default-features = false, features = ["alloc"], optional = true }
 symbiote-adapter-cli = { path = "../symbiote-adapter-cli", optional = true }
 symbiote-adapter-llm = { path = "../symbiote-adapter-llm", optional = true }

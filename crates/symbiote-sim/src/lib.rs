@@ -56,6 +56,8 @@ pub use crate::deep_hierarchy::{
     run_deep_hierarchy_scenario,
 };
 pub use crate::fault::{FaultProfile, Percent, PercentError};
+#[cfg(any(test, feature = "proptest"))]
+pub use crate::fault::{arb_fault_profile_bimodal, arb_percent_bimodal};
 pub use crate::guarded_branching::{
     BranchSelection, CAP_GUARD_DEP_WORK, CAP_GUARD_ENTRY, CAP_GUARD_MERGE, CAP_GUARD_PATH_ALPHA,
     CAP_GUARD_PATH_BETA, CAP_GUARD_PATH_GAMMA, CAP_GUARD_ROUTER, CAP_GUARD_SINK,
