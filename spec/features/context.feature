@@ -93,3 +93,20 @@ Feature: Bounded Context values, join, and EffectiveInput keys
     Given an EffectiveInput with capability "summarize" and Context [1, 2]
     When the caller compares it against capability "translate" or Context [1, 3]
     Then both comparisons report inequality
+
+  @CTX-016
+  Scenario: ContextStore allocates deterministic ContextIds and deduplicates content
+    Given an empty ContextStore
+    When the caller interns Context [1, 2], Context [1, 3], and Context [1, 2] again
+    Then the first Context receives ContextId 1
+    And the second Context receives ContextId 2
+    And the repeated Context returns ContextId 1
+    And ContextStore lookup by ContextId returns each stored Context
+
+  @CTX-017
+  Scenario: ContextStore rejects new Context values after ContextId exhaustion
+    Given a ContextStore started at ContextId 9223372036854775807
+    When the caller interns Context [1] and then interns Context [2]
+    Then the first intern returns ContextId 9223372036854775807
+    And interning Context [1] again returns ContextId 9223372036854775807
+    And interning Context [2] returns ContextError::LimitExceeded

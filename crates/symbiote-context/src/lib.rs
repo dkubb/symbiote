@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::error::Error;
 
@@ -312,6 +313,92 @@ verin::verus! {
     }
 }
 
+/// Pure in-memory registry mapping [`ContextId`] handles to [`Context`] values.
+///
+/// Identifiers allocate deterministically in ascending order, and identical
+/// [`Context`] values reuse their first assigned [`ContextId`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextStore<Item> {
+    entries: BTreeMap<ContextId, Context<Item>>,
+    next_id: Option<ContextId>,
+}
+
+impl<Item> ContextStore<Item> {
+    /// Creates an empty [`ContextStore`] that starts allocating at `ContextId(1)`.
+    #[inline]
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_start_id(ContextId::const_new::<1>())
+    }
+
+    /// Creates an empty [`ContextStore`] that starts allocating at `start_id`.
+    #[inline]
+    #[must_use]
+    pub fn with_start_id(start_id: ContextId) -> Self {
+        Self { entries: BTreeMap::new(), next_id: Some(start_id) }
+    }
+
+    /// Returns the number of stored [`Context`] values.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when the store contains zero [`Context`] values.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns the [`Context`] associated with `id`, if present.
+    #[inline]
+    #[must_use]
+    pub fn get(&self, id: ContextId) -> Option<&Context<Item>> {
+        self.entries.get(&id)
+    }
+
+    /// Finds the deterministic [`ContextId`] assigned to a stored [`Context`]
+    /// equal to `context`.
+    #[must_use]
+    pub fn find_id(&self, context: &Context<Item>) -> Option<ContextId>
+    where
+        Item: PartialEq,
+    {
+        self.entries.iter().find_map(|(&id, stored)| (stored == context).then_some(id))
+    }
+
+    /// Returns the existing [`ContextId`] for `context` or stores `context`
+    /// under the next deterministic [`ContextId`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContextError::LimitExceeded`] when `context` is not present
+    /// and the [`ContextId`] range is exhausted.
+    pub fn intern(&mut self, context: Context<Item>) -> Result<ContextId, ContextError>
+    where
+        Item: PartialEq,
+    {
+        if let Some(existing) = self.find_id(&context) {
+            return Ok(existing);
+        }
+        let Some(id) = self.next_id else {
+            return Err(ContextError::LimitExceeded);
+        };
+        self.next_id = ContextId::try_new(id.into_inner() + 1).ok();
+        drop(self.entries.insert(id, context));
+        Ok(id)
+    }
+}
+
+impl<Item> Default for ContextStore<Item> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Computes the length of the longest common prefix across all `inputs`.
 ///
 /// Returns `0` when `inputs` is empty.
@@ -426,7 +513,8 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{
-        Context, ContextError, ContextId, EffectiveInput, MAX_CONTEXT_ITEMS, common_prefix_len,
+        Context, ContextError, ContextId, ContextStore, EffectiveInput, MAX_CONTEXT_ITEMS,
+        common_prefix_len,
     };
 
     /// Bound to `spec/features/context.feature` (`@CTX-001`).
@@ -644,6 +732,50 @@ mod tests {
         assert_eq!(checked, Some(()));
     }
 
+    /// Bound to `spec/features/context.feature` (`@CTX-016`).
+    #[test]
+    fn ctx_016_context_store_allocates_and_deduplicates_deterministically() {
+        let mut store: ContextStore<u64> = ContextStore::default();
+        assert!(store.is_empty());
+        assert_eq!(store.len(), 0);
+        assert_eq!(store.get(ContextId::const_new::<1>()), None);
+
+        let a = Context::try_new(vec![1_u64, 2]);
+        let b = Context::try_new(vec![1_u64, 3]);
+        let checked = a.ok().zip(b.ok()).map(|(ctx_a, ctx_b)| {
+            assert_eq!(store.find_id(&ctx_a), None);
+            let id1 = store.intern(ctx_a.clone());
+            let id2 = store.intern(ctx_b.clone());
+            let id1_again = store.intern(ctx_a.clone());
+
+            assert_eq!(id1, Ok(ContextId::const_new::<1>()));
+            assert_eq!(id2, Ok(ContextId::const_new::<2>()));
+            assert_eq!(id1_again, id1);
+            assert_eq!(store.len(), 2);
+            assert!(!store.is_empty());
+            assert_eq!(store.get(ContextId::const_new::<1>()), Some(&ctx_a));
+            assert_eq!(store.get(ContextId::const_new::<2>()), Some(&ctx_b));
+            assert_eq!(store.find_id(&ctx_b), Some(ContextId::const_new::<2>()));
+        });
+        assert_eq!(checked, Some(()));
+    }
+
+    /// Bound to `spec/features/context.feature` (`@CTX-017`).
+    #[test]
+    fn ctx_017_context_store_rejects_new_entries_when_id_range_exhausted() {
+        let max_id = ContextId::const_new::<9_223_372_036_854_775_807>();
+        let mut store: ContextStore<u64> = ContextStore::with_start_id(max_id);
+        let a = Context::try_new(vec![1_u64]);
+        let b = Context::try_new(vec![2_u64]);
+        let checked = a.ok().zip(b.ok()).map(|(ctx_a, ctx_b)| {
+            assert_eq!(store.intern(ctx_a.clone()), Ok(max_id));
+            assert_eq!(store.intern(ctx_a), Ok(max_id));
+            assert_eq!(store.intern(ctx_b), Err(ContextError::LimitExceeded));
+            assert_eq!(store.len(), 1);
+        });
+        assert_eq!(checked, Some(()));
+    }
+
     #[cfg(feature = "serde")]
     #[test]
     fn context_and_id_serde_round_trip_and_dos_cap() {
@@ -771,6 +903,24 @@ mod tests {
                 prop_assert!(joined.as_ref().is_ok_and(|ctx| ctx.len() <= MAX_CONTEXT_ITEMS));
             } else {
                 prop_assert_eq!(joined, Err(ContextError::LimitExceeded));
+            }
+        }
+
+        #[test]
+        fn prop_context_store_intern_is_idempotent_and_retrievable(
+            raw_inputs in prop::collection::vec(prop::collection::vec(0_u8..4, 0..=16), 0..=12),
+        ) {
+            let mut store = ContextStore::new();
+            for raw in raw_inputs {
+                let ctx = Context::try_new(raw);
+                prop_assert!(ctx.is_ok());
+                if let Ok(ctx) = ctx {
+                    let first = store.intern(ctx.clone());
+                    let second = store.intern(ctx.clone());
+                    prop_assert_eq!(first, second);
+                    prop_assert_eq!(first.ok().and_then(|id| store.get(id)), Some(&ctx));
+                    prop_assert_eq!(store.find_id(&ctx), first.ok());
+                }
             }
         }
     }
