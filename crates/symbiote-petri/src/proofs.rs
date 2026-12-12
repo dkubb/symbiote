@@ -104,6 +104,7 @@ verin::verus! {
             out matches Some((i, j)) ==> (
                 lo <= i < hi
                 && lo <= j < hi
+                && i < j
                 && spec_pair_has_conflict(arcs@[i as int], arcs@[j as int])
             ),
         decreases hi - lo,
@@ -144,6 +145,7 @@ verin::verus! {
             out matches Some((i, j)) ==> (
                 i < arcs@.len()
                 && j < arcs@.len()
+                && i < j
                 && spec_pair_has_conflict(arcs@[i as int], arcs@[j as int])
             ),
     {
