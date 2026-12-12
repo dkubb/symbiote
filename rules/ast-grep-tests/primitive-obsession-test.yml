@@ -29,6 +29,23 @@ invalid:
     pub struct Options {
         pub model: Option<String>,
     }
+  - |
+    pub struct LeakedDomainDto {
+        pub raw: String,
+    }
+---
+id: pub-struct-bare-string-field-gateway
+valid:
+  - |
+    pub struct ResponsesRequestDto {
+        pub model: String,
+        pub instructions: Option<String>,
+    }
+invalid:
+  - |
+    pub struct ParsedProviderOutput {
+        pub model: String,
+    }
 ---
 id: pub-struct-bare-bool-field
 valid:
@@ -51,6 +68,22 @@ invalid:
   - |
     pub struct Flags {
         pub strict: Option<bool>,
+    }
+  - |
+    pub struct LeakedDomainDto {
+        pub enabled: bool,
+    }
+---
+id: pub-struct-bare-bool-field-gateway
+valid:
+  - |
+    pub struct WireFlagDto {
+        pub strict: bool,
+    }
+invalid:
+  - |
+    pub struct ParsedFlags {
+        pub strict: bool,
     }
 ---
 id: pub-struct-bare-int-field
@@ -87,6 +120,26 @@ invalid:
     pub struct OptionalVersion {
         pub version: Option<u16>,
     }
+  - |
+    pub struct LeakedDomainDto {
+        pub outcome: u16,
+    }
+---
+id: pub-struct-bare-int-field-gateway
+valid:
+  - |
+    pub struct ProviderResponseDto {
+        pub outcome: u16,
+    }
+  - |
+    pub struct GatewayBoundsError {
+        pub actual: usize,
+    }
+invalid:
+  - |
+    pub struct ParsedProviderOutput {
+        pub outcome: u16,
+    }
 ---
 id: pub-struct-unbounded-collection-field
 valid:
@@ -109,6 +162,22 @@ invalid:
   - |
     pub struct Registry {
         pub entries: BTreeMap<String, u64>,
+    }
+  - |
+    pub struct LeakedDomainDto {
+        pub items: Vec<String>,
+    }
+---
+id: pub-struct-unbounded-collection-field-gateway
+valid:
+  - |
+    pub struct ProviderResponseDto {
+        pub context_delta: Vec<String>,
+    }
+invalid:
+  - |
+    pub struct ParsedProviderOutput {
+        pub context_delta: Vec<String>,
     }
 ---
 id: pub-tuple-struct-bare-primitive
@@ -154,6 +223,26 @@ invalid:
   - |
     pub enum SessionDisposition {
         Blocked { admitted_count: usize },
+    }
+  - |
+    pub enum LeakedDomainDto {
+        PatternRef { id: String },
+    }
+---
+id: pub-enum-domain-primitive-field-gateway
+valid:
+  - |
+    pub enum ExpansionDto {
+        PatternRef { id: String, version: Option<u16> },
+    }
+  - |
+    pub enum GatewayError {
+        ApiError { message: String },
+    }
+invalid:
+  - |
+    pub enum ParsedExpansion {
+        PatternRef { id: String },
     }
 ---
 id: pub-fn-bool-param
