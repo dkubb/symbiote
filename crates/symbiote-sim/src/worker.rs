@@ -8,7 +8,8 @@ use symbiote_kernel::{
 };
 use symbiote_petri::{GuardTag, MAX_PLACES, TransitionId};
 use symbiote_runtime::{
-    DispatchedJob, ExpansionProposal, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
+    DispatchedJob, ExpansionProposal, SessionBinding, WorkerError, WorkerJobOwnership, WorkerPort,
+    WorkerReport, WorkerSessionSlot,
 };
 
 use crate::fault::{FaultProfile, Percent};
@@ -117,6 +118,7 @@ pub struct SimWorker {
     in_flight: Vec<InFlightJob>,
     ready_reports: VecDeque<WorkerReport<String>>,
     unacked_report: Option<WorkerReport<String>>,
+    session: WorkerSessionSlot,
     expanded_capabilities: BTreeSet<CapabilityId>,
     expanded_scopes: BTreeSet<(ScopeInstanceId, CapabilityId)>,
     cancel_requested_jobs: BTreeSet<JobId>,
@@ -147,6 +149,7 @@ impl SimWorker {
             in_flight: Vec::new(),
             ready_reports: VecDeque::new(),
             unacked_report: None,
+            session: WorkerSessionSlot::new(),
             expanded_capabilities: BTreeSet::new(),
             expanded_scopes: BTreeSet::new(),
             cancel_requested_jobs: BTreeSet::new(),
@@ -704,6 +707,14 @@ impl WorkerPort<String> for SimWorker {
         } else {
             WorkerJobOwnership::Unknown
         }
+    }
+
+    fn session_binding(&self) -> Option<SessionBinding> {
+        self.session.binding()
+    }
+
+    fn bind_session(&mut self, binding: SessionBinding) -> Result<(), SessionBinding> {
+        self.session.bind_or_verify(binding)
     }
 }
 
@@ -1330,6 +1341,25 @@ mod tests {
                 assert_eq!(worker.job_ownership(j1), WorkerJobOwnership::Unknown);
                 assert_eq!(worker.poll_durable_report(), None);
             }
+
+            #[test]
+            fn binds_session_once_and_rejects_mismatches() {
+                let b_a = symbiote_runtime::SessionBinding::new(
+                    symbiote_kernel::SessionId::const_new::<41>(),
+                    symbiote_runtime::SessionOriginDigest::from_bytes(b"sim-a"),
+                );
+                let b_b = symbiote_runtime::SessionBinding::new(
+                    symbiote_kernel::SessionId::const_new::<42>(),
+                    symbiote_runtime::SessionOriginDigest::from_bytes(b"sim-b"),
+                );
+                let mut worker = SimWorker::new(SimSeed(7), FaultProfile::clean());
+                assert_eq!(worker.session_binding(), None);
+                assert_eq!(worker.bind_session(b_a), Ok(()));
+                assert_eq!(worker.session_binding(), Some(b_a));
+                assert_eq!(worker.bind_session(b_a), Ok(()));
+                assert_eq!(worker.bind_session(b_b), Err(b_a));
+                assert_eq!(worker.session_binding(), Some(b_a));
+            }
         }
     }
 }
@@ -1535,6 +1565,39 @@ mod proptests {
                     worker.acknowledge_report(job_id);
                     prop_assert!(!worker.has_pending_work());
                     prop_assert_eq!(worker.job_ownership(job_id), WorkerJobOwnership::Unknown);
+                }
+            }
+
+            #[test]
+            fn enforces_write_once_session_binding(
+                seed in any::<u64>(),
+                sid_a_raw in 1u64..=10_000,
+                sid_b_raw in 1u64..=10_000,
+                digest_a in any::<u128>(),
+                digest_b in any::<u128>(),
+            ) {
+                if let (Ok(sid_a), Ok(sid_b)) = (
+                    symbiote_kernel::SessionId::try_new(sid_a_raw),
+                    symbiote_kernel::SessionId::try_new(sid_b_raw),
+                ) {
+                    let b_a = symbiote_runtime::SessionBinding::new(
+                        sid_a,
+                        symbiote_runtime::SessionOriginDigest::from_u128(digest_a),
+                    );
+                    let b_b = symbiote_runtime::SessionBinding::new(
+                        sid_b,
+                        symbiote_runtime::SessionOriginDigest::from_u128(digest_b),
+                    );
+                    let mut worker = SimWorker::new(SimSeed(seed), FaultProfile::clean());
+                    prop_assert_eq!(worker.session_binding(), None);
+                    prop_assert_eq!(worker.bind_session(b_a), Ok(()));
+                    prop_assert_eq!(worker.session_binding(), Some(b_a));
+                    prop_assert_eq!(worker.bind_session(b_a), Ok(()));
+                    prop_assert_eq!(
+                        worker.bind_session(b_b),
+                        if b_a == b_b { Ok(()) } else { Err(b_a) }
+                    );
+                    prop_assert_eq!(worker.session_binding(), Some(b_a));
                 }
             }
         }

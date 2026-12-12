@@ -2085,6 +2085,7 @@ struct LoopInFlight {
 struct AdversarialLoopWorker {
     rng: SimRng,
     profile: FaultProfile,
+    session: symbiote_runtime::WorkerSessionSlot,
     in_flight: Vec<LoopInFlight>,
     ready_reports: VecDeque<WorkerReport<String>>,
     unacked_report: Option<WorkerReport<String>>,
@@ -2098,6 +2099,7 @@ impl AdversarialLoopWorker {
         Self {
             rng: SimRng::new(seed),
             profile,
+            session: symbiote_runtime::WorkerSessionSlot::new(),
             in_flight: Vec::new(),
             ready_reports: VecDeque::new(),
             unacked_report: None,
@@ -2294,6 +2296,17 @@ impl WorkerPort<String> for AdversarialLoopWorker {
         } else {
             WorkerJobOwnership::Unknown
         }
+    }
+
+    fn session_binding(&self) -> Option<symbiote_runtime::SessionBinding> {
+        self.session.binding()
+    }
+
+    fn bind_session(
+        &mut self,
+        binding: symbiote_runtime::SessionBinding,
+    ) -> Result<(), symbiote_runtime::SessionBinding> {
+        self.session.bind_or_verify(binding)
     }
 }
 

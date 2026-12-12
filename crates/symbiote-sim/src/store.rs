@@ -476,6 +476,17 @@ mod tests {
                     self.inner.job_ownership(job)
                 }
             }
+
+            fn session_binding(&self) -> Option<symbiote_runtime::SessionBinding> {
+                self.inner.session_binding()
+            }
+
+            fn bind_session(
+                &mut self,
+                binding: symbiote_runtime::SessionBinding,
+            ) -> Result<(), symbiote_runtime::SessionBinding> {
+                self.inner.bind_session(binding)
+            }
         }
 
         fn crash_on_failed_job_succeeded_append()

@@ -230,6 +230,17 @@ impl<W: WorkerPort<String>> WorkerPort<String> for SharedPort<W> {
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
         self.0.borrow().job_ownership(job)
     }
+
+    fn session_binding(&self) -> Option<symbiote_runtime::SessionBinding> {
+        self.0.borrow().session_binding()
+    }
+
+    fn bind_session(
+        &mut self,
+        binding: symbiote_runtime::SessionBinding,
+    ) -> Result<(), symbiote_runtime::SessionBinding> {
+        self.0.borrow_mut().bind_session(binding)
+    }
 }
 
 #[derive(Debug)]
@@ -1377,6 +1388,29 @@ mod tests {
             assert!(total_failed > 0);
             assert!(total_crashes > 0);
             assert!(total_blocked > 0);
+        }
+
+        #[test]
+        fn shared_port_wrapper_forwards_session_binding() {
+            use symbiote_adapter_cli::{CliProviderConfig, CliWorkerPort, FakeProcessRunner};
+            use symbiote_runtime::{SessionBinding, SessionOriginDigest, WorkerPort};
+
+            let b_a = SessionBinding::new(
+                symbiote_kernel::SessionId::const_new::<41>(),
+                SessionOriginDigest::from_bytes(b"shared-port-a"),
+            );
+            let b_b = SessionBinding::new(
+                symbiote_kernel::SessionId::const_new::<42>(),
+                SessionOriginDigest::from_bytes(b"shared-port-b"),
+            );
+            let inner =
+                CliWorkerPort::new(CliProviderConfig::agy(), FakeProcessRunner::new(), Vec::new());
+            let mut port = super::super::SharedPort::new(inner);
+            assert_eq!(port.session_binding(), None);
+            assert_eq!(port.bind_session(b_a), Ok(()));
+            assert_eq!(port.session_binding(), Some(b_a));
+            assert_eq!(port.bind_session(b_b), Err(b_a));
+            assert_eq!(port.session_binding(), Some(b_a));
         }
     }
 }

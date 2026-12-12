@@ -153,6 +153,17 @@ impl<W: WorkerPort<String>> WorkerPort<String> for SharedWorker<W> {
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
         self.0.borrow().job_ownership(job)
     }
+
+    fn session_binding(&self) -> Option<symbiote_runtime::SessionBinding> {
+        self.0.borrow().session_binding()
+    }
+
+    fn bind_session(
+        &mut self,
+        binding: symbiote_runtime::SessionBinding,
+    ) -> Result<(), symbiote_runtime::SessionBinding> {
+        self.0.borrow_mut().bind_session(binding)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,6 +271,17 @@ impl<W: WorkerPort<String>> WorkerPort<String> for DelayedSharedWorker<W> {
 
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
         self.inner.job_ownership(job)
+    }
+
+    fn session_binding(&self) -> Option<symbiote_runtime::SessionBinding> {
+        self.inner.session_binding()
+    }
+
+    fn bind_session(
+        &mut self,
+        binding: symbiote_runtime::SessionBinding,
+    ) -> Result<(), symbiote_runtime::SessionBinding> {
+        self.inner.bind_session(binding)
     }
 }
 
@@ -1408,6 +1430,7 @@ mod tests {
 
         #[derive(Default)]
         struct SpyDurableWorker {
+            session: symbiote_runtime::WorkerSessionSlot,
             reports: std::collections::VecDeque<symbiote_runtime::WorkerReport<String>>,
             unacked: Option<symbiote_runtime::WorkerReport<String>>,
             poll_report_calls: usize,
@@ -1458,6 +1481,17 @@ mod tests {
                 } else {
                     symbiote_runtime::WorkerJobOwnership::Unknown
                 }
+            }
+
+            fn session_binding(&self) -> Option<symbiote_runtime::SessionBinding> {
+                self.session.binding()
+            }
+
+            fn bind_session(
+                &mut self,
+                binding: symbiote_runtime::SessionBinding,
+            ) -> Result<(), symbiote_runtime::SessionBinding> {
+                self.session.bind_or_verify(binding)
             }
         }
 
@@ -1543,6 +1577,32 @@ mod tests {
             assert_eq!(nr_delayed.poll_durable_report(), None);
             assert_eq!(nr_delayed.delay.borrow().gate, super::super::DelayGate::Idle);
             assert_eq!(nr_delayed.job_ownership(j1), WorkerJobOwnership::Unknown);
+        }
+
+        #[test]
+        fn shared_and_delayed_wrappers_forward_session_binding_without_dropping_guard() {
+            use symbiote_runtime::{SessionBinding, SessionOriginDigest, WorkerPort};
+
+            let b_a = SessionBinding::new(
+                symbiote_kernel::SessionId::const_new::<41>(),
+                SessionOriginDigest::from_bytes(b"wrap-a"),
+            );
+            let b_b = SessionBinding::new(
+                symbiote_kernel::SessionId::const_new::<42>(),
+                SessionOriginDigest::from_bytes(b"wrap-b"),
+            );
+
+            let shared = super::super::SharedWorker::new(SpyDurableWorker::default());
+            let mut delayed = super::super::DelayedSharedWorker::new(shared.clone(), 9, true);
+            assert_eq!(shared.session_binding(), None);
+            assert_eq!(delayed.session_binding(), None);
+            assert_eq!(delayed.bind_session(b_a), Ok(()));
+            assert_eq!(shared.session_binding(), Some(b_a));
+            assert_eq!(delayed.session_binding(), Some(b_a));
+            assert_eq!(delayed.bind_session(b_b), Err(b_a));
+            let mut shared_mut = shared;
+            assert_eq!(shared_mut.bind_session(b_b), Err(b_a));
+            assert_eq!(shared_mut.session_binding(), Some(b_a));
         }
     }
 }
