@@ -9,4 +9,4 @@
 
 mod id;
 
-pub use crate::id::{PlaceId, TransitionId};
+pub use crate::id::{GuardTag, PlaceId, TransitionId};

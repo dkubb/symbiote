@@ -14,13 +14,20 @@ pub struct PlaceId(u16);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TransitionId(u16);
 
+/// Bounded identifier for a finite input-arc guard tag.
+///
+/// Valid values lie in `1..=1024`.
+#[verin::domain(1..=1024)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GuardTag(u16);
+
 #[cfg(test)]
 mod tests {
     use core::str::FromStr;
 
     use proptest::prelude::*;
 
-    use super::{PlaceId, TransitionId};
+    use super::{GuardTag, PlaceId, TransitionId};
 
     #[test]
     fn place_id_accepts_bounds_and_rejects_outside() {
@@ -54,6 +61,22 @@ mod tests {
         assert!(TransitionId::try_new(4097).is_err());
     }
 
+    #[test]
+    fn guard_tag_accepts_bounds_and_rejects_outside() {
+        let min = GuardTag::const_new::<1>();
+        let max = GuardTag::const_new::<1024>();
+        assert_eq!(*min.as_inner(), 1);
+        assert_eq!(GuardTag::try_new(1), Ok(min));
+        assert_eq!(GuardTag::try_new(1024), Ok(max));
+        assert_eq!(GuardTag::try_from(1u16), Ok(min));
+        assert_eq!(GuardTag::from_str("1"), Ok(min));
+        assert!(GuardTag::from_str("0").is_err());
+        assert!(GuardTag::from_str("bad").is_err());
+        assert_eq!(max.into_inner(), 1024);
+        assert!(GuardTag::try_new(0).is_err());
+        assert!(GuardTag::try_new(1025).is_err());
+    }
+
     proptest! {
         #[test]
         fn place_id_matches_range(raw in any::<u16>()) {
@@ -65,6 +88,12 @@ mod tests {
         fn transition_id_matches_range(raw in any::<u16>()) {
             let expected_ok = (1..=4096).contains(&raw);
             assert_eq!(TransitionId::try_new(raw).is_ok(), expected_ok);
+        }
+
+        #[test]
+        fn guard_tag_matches_range(raw in any::<u16>()) {
+            let expected_ok = (1..=1024).contains(&raw);
+            assert_eq!(GuardTag::try_new(raw).is_ok(), expected_ok);
         }
     }
 }
