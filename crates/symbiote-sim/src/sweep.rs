@@ -249,6 +249,7 @@ const fn record_adapter_metrics(
 ) {
     metrics.total_sessions += 1;
     metrics.total_ticks += rep.ticks;
+    metrics.total_blocked_ticks += rep.blocked_ticks;
     metrics.total_crashes_recovered += rep.crashes_recovered;
     metrics.total_splices_admitted += rep.splices_admitted;
     metrics.total_adapter_validation_failures += rep.validation_failures;

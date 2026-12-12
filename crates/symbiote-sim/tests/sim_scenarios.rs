@@ -494,6 +494,7 @@ fn sim_12_cli_and_openresponses_adapters_survive_seeded_chaos_and_coordinator_re
         let mut val = 0usize;
         let mut cap = 0usize;
         let mut cancels = 0usize;
+        let mut blocked = 0usize;
         for seed in 1u64..=16 {
             let report = run_cli_adapter_chaos(seed, provider, FaultProfile::chaos());
             assert_eq!(
@@ -504,6 +505,7 @@ fn sim_12_cli_and_openresponses_adapters_survive_seeded_chaos_and_coordinator_re
                     val += rep.validation_failures;
                     cap += rep.capability_failures;
                     cancels += rep.cancelled_jobs;
+                    blocked += rep.blocked_ticks;
                 }),
                 Ok(())
             );
@@ -511,12 +513,14 @@ fn sim_12_cli_and_openresponses_adapters_survive_seeded_chaos_and_coordinator_re
         assert!(val > 0);
         assert!(cap > 0);
         assert!(cancels > 0);
+        assert!(blocked > 0);
     }
 
     let mut llm_val = 0usize;
     let mut llm_cap = 0usize;
     let mut llm_timeout = 0usize;
     let mut llm_cancel = 0usize;
+    let mut llm_blocked = 0usize;
     for seed in 1u64..=20 {
         let report = run_llm_adapter_chaos(seed, FaultProfile::chaos());
         assert_eq!(
@@ -528,6 +532,7 @@ fn sim_12_cli_and_openresponses_adapters_survive_seeded_chaos_and_coordinator_re
                 llm_cap += rep.capability_failures;
                 llm_timeout += rep.timeout_failures;
                 llm_cancel += rep.cancelled_jobs;
+                llm_blocked += rep.blocked_ticks;
             }),
             Ok(())
         );
@@ -536,6 +541,7 @@ fn sim_12_cli_and_openresponses_adapters_survive_seeded_chaos_and_coordinator_re
     assert!(llm_cap > 0);
     assert!(llm_timeout > 0);
     assert!(llm_cancel > 0);
+    assert!(llm_blocked > 0);
 }
 
 /// Bound to `spec/features/sim.feature` (`@SIM-13`).

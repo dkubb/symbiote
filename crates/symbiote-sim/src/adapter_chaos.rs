@@ -85,6 +85,8 @@ pub struct AdapterChaosReport {
     pub seed: SimSeed,
     /// Total [`Coordinator::tick`] calls executed.
     pub ticks: usize,
+    /// Count of `TickOutcome::Blocked` polling ticks observed while waiting on delayed adapter reports.
+    pub blocked_ticks: usize,
     /// Count of mid-flight `Coordinator` crashes recovered via [`Coordinator::recover`].
     pub crashes_recovered: usize,
     /// Count of dynamic `SpliceAdmitted` facts committed during the `Session`.
@@ -133,6 +135,74 @@ impl<W: WorkerPort<String>> WorkerPort<String> for SharedWorker<W> {
 
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
         self.0.borrow_mut().poll_report()
+    }
+}
+
+#[derive(Debug)]
+struct DelayState {
+    rng: SimRng,
+    inject_delays: bool,
+    empty_polls_remaining: usize,
+    buffered: Option<WorkerReport<String>>,
+}
+
+/// Async empty-poll delay wrapper over [`SharedWorker`] injecting `0..=2`
+/// `None` polls before delivering each [`WorkerReport`] while preserving
+/// buffered state across simulated `Coordinator::recover` restarts.
+#[derive(Debug)]
+struct DelayedSharedWorker<W> {
+    inner: SharedWorker<W>,
+    delay: Rc<RefCell<DelayState>>,
+}
+
+impl<W> Clone for DelayedSharedWorker<W> {
+    fn clone(&self) -> Self {
+        Self { inner: self.inner.clone(), delay: Rc::clone(&self.delay) }
+    }
+}
+
+impl<W> DelayedSharedWorker<W> {
+    fn new(inner: SharedWorker<W>, seed: u64, inject_delays: bool) -> Self {
+        Self {
+            inner,
+            delay: Rc::new(RefCell::new(DelayState {
+                rng: SimRng::from_u64(seed),
+                inject_delays,
+                empty_polls_remaining: 0,
+                buffered: None,
+            })),
+        }
+    }
+}
+
+impl<W: WorkerPort<String>> WorkerPort<String> for DelayedSharedWorker<W> {
+    fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+        self.inner.dispatch(job)
+    }
+
+    fn send_cancel(&mut self, job: JobId) {
+        self.inner.send_cancel(job);
+    }
+
+    fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+        let mut state = self.delay.borrow_mut();
+        if state.buffered.is_some() {
+            if state.empty_polls_remaining > 0 {
+                state.empty_polls_remaining -= 1;
+                return None;
+            }
+            return state.buffered.take();
+        }
+        let report = self.inner.poll_report()?;
+        if state.inject_delays {
+            let delay = state.rng.next_usize_below(3);
+            if delay > 0 {
+                state.empty_polls_remaining = delay - 1;
+                state.buffered = Some(report);
+                return None;
+            }
+        }
+        Some(report)
     }
 }
 
@@ -427,10 +497,15 @@ where
     let catalog = build_adapter_chaos_catalog();
     let capacity = Capacity::const_new::<4>();
     let initial_context = Context::try_new(vec!["goal".to_owned()]).unwrap_or_default();
+    let delayed_worker = DelayedSharedWorker::new(
+        shared.clone(),
+        rng_seed ^ 0x2545_f491_4f6c_dd1d,
+        profile.has_any_fault(),
+    );
     let mut coord = Coordinator::new(
         InMemoryEventLogStore::new(),
         catalog.clone(),
-        shared.clone(),
+        delayed_worker.clone(),
         DeterministicEnv::new(),
         SchedulerPolicy::new(capacity, CausalFifoRanker),
         ContextStore::new(),
@@ -450,9 +525,10 @@ where
     let mut rng = SimRng::from_u64(rng_seed);
     let mut pre_cancel_on_running: BTreeSet<JobId> = BTreeSet::new();
     let mut ticks = 0usize;
+    let mut blocked_ticks = 0usize;
     let mut crashes_recovered = 0usize;
 
-    while ticks < 512 {
+    while ticks < 1024 {
         let outcome = coord.tick().map_err(SimError::Runtime)?;
         ticks += 1;
         check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
@@ -462,6 +538,7 @@ where
                 return finalize_adapter_report(
                     seed,
                     ticks,
+                    blocked_ticks,
                     crashes_recovered,
                     count_invocations(),
                     &coord,
@@ -481,7 +558,10 @@ where
                 _ => {}
             },
             TickOutcome::ReportRefused { .. } => {}
-            TickOutcome::Blocked { .. } | TickOutcome::Stuck(_) | TickOutcome::Idle => {
+            TickOutcome::Blocked { .. } => {
+                blocked_ticks += 1;
+            }
+            TickOutcome::Stuck(_) | TickOutcome::Idle => {
                 return Err(SimError::SessionDidNotComplete(outcome.kind()));
             }
         }
@@ -489,19 +569,20 @@ where
         if crashes_recovered < MAX_CRASHES_PER_RUN
             && rng.chance_percent(profile.crash_recover_pct.as_u8())
         {
-            coord = recover_adapter_coord(coord, catalog.clone(), shared.clone(), capacity)?;
+            coord =
+                recover_adapter_coord(coord, catalog.clone(), delayed_worker.clone(), capacity)?;
             crashes_recovered += 1;
         }
     }
 
-    Err(SimError::TickBudgetExceeded { limit: 512 })
+    Err(SimError::TickBudgetExceeded { limit: 1024 })
 }
 
 type AdapterCoordinator<W> = Coordinator<
     String,
     InMemoryEventLogStore,
     InMemoryPatternCatalog<CapabilityId, GuardTag>,
-    SharedWorker<W>,
+    DelayedSharedWorker<W>,
     DeterministicEnv,
     CausalFifoRanker,
 >;
@@ -509,7 +590,7 @@ type AdapterCoordinator<W> = Coordinator<
 fn recover_adapter_coord<W: WorkerPort<String>>(
     coord: AdapterCoordinator<W>,
     catalog: InMemoryPatternCatalog<CapabilityId, GuardTag>,
-    shared: SharedWorker<W>,
+    worker: DelayedSharedWorker<W>,
     capacity: Capacity,
 ) -> Result<AdapterCoordinator<W>, SimError> {
     let durable_store = coord.store().clone();
@@ -518,7 +599,7 @@ fn recover_adapter_coord<W: WorkerPort<String>>(
     let recovered = Coordinator::recover(
         durable_store,
         catalog,
-        shared,
+        worker,
         DeterministicEnv::new(),
         SchedulerPolicy::new(capacity, CausalFifoRanker),
         durable_contexts,
@@ -531,13 +612,14 @@ fn recover_adapter_coord<W: WorkerPort<String>>(
 fn finalize_adapter_report<S: EventLogStore, W: WorkerPort<String>>(
     seed: SimSeed,
     ticks: usize,
+    blocked_ticks: usize,
     crashes_recovered: usize,
     transport_invocations: usize,
     coord: &Coordinator<
         String,
         S,
         InMemoryPatternCatalog<CapabilityId, GuardTag>,
-        SharedWorker<W>,
+        W,
         DeterministicEnv,
         CausalFifoRanker,
     >,
@@ -577,6 +659,7 @@ fn finalize_adapter_report<S: EventLogStore, W: WorkerPort<String>>(
             AdapterChaosReport {
                 seed,
                 ticks,
+                blocked_ticks,
                 crashes_recovered,
                 splices_admitted,
                 validation_failures,
@@ -879,6 +962,7 @@ mod tests {
                 let mut total_cap = 0usize;
                 let mut total_cancel = 0usize;
                 let mut total_crashes = 0usize;
+                let mut total_blocked = 0usize;
                 for seed in 1u64..=24 {
                     let rep = run_cli_adapter_chaos(seed, provider, FaultProfile::chaos());
                     assert_eq!(
@@ -890,6 +974,7 @@ mod tests {
                             total_cap += r.capability_failures;
                             total_cancel += r.cancelled_jobs;
                             total_crashes += r.crashes_recovered;
+                            total_blocked += r.blocked_ticks;
                         }),
                         Ok(())
                     );
@@ -898,6 +983,14 @@ mod tests {
                 assert!(total_cap > 0);
                 assert!(total_cancel > 0);
                 assert!(total_crashes > 0);
+                assert!(total_blocked > 0);
+
+                // Clean profile disables empty-poll delays and completes with zero Blocked ticks.
+                assert_eq!(
+                    run_cli_adapter_chaos(1, provider, FaultProfile::clean())
+                        .map(|r| (r.blocked_ticks, r.final_context_items)),
+                    Ok((0, expected_context()))
+                );
             }
         }
     }
@@ -912,6 +1005,7 @@ mod tests {
             let mut total_timeout = 0usize;
             let mut total_cancel = 0usize;
             let mut total_crashes = 0usize;
+            let mut total_blocked = 0usize;
             for seed in 1u64..=30 {
                 let rep = run_llm_adapter_chaos(seed, FaultProfile::chaos());
                 assert_eq!(
@@ -924,6 +1018,7 @@ mod tests {
                         total_timeout += r.timeout_failures;
                         total_cancel += r.cancelled_jobs;
                         total_crashes += r.crashes_recovered;
+                        total_blocked += r.blocked_ticks;
                     }),
                     Ok(())
                 );
@@ -933,6 +1028,7 @@ mod tests {
             assert!(total_timeout > 0);
             assert!(total_cancel > 0);
             assert!(total_crashes > 0);
+            assert!(total_blocked > 0);
         }
 
         /// Deterministic regression test for `T-BUG-CANCEL-CONFLUENCE`:
@@ -1049,7 +1145,7 @@ mod tests {
                 SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
                 ContextStore::new(),
             );
-            let res = finalize_adapter_report(SimSeed(1), 1, 0, 0, &coord, &[]);
+            let res = finalize_adapter_report(SimSeed(1), 1, 0, 0, 0, &coord, &[]);
             assert_eq!(
                 res,
                 Err(SimError::Runtime(RuntimeError::Store(StoreError::Backend(
