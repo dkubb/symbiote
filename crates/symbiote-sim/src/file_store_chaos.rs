@@ -378,18 +378,162 @@ fn append_raw_bytes(path: &Path, bytes: &[u8]) -> bool {
         .is_ok()
 }
 
+fn err_contains<T, E: core::fmt::Display>(result: &Result<T, E>, needle: &str) -> bool {
+    result.as_ref().is_err_and(|err| err.to_string().contains(needle))
+}
+
+fn probe_event_log_corruptions(base_dir: &Path, good_event_log: &Path) -> usize {
+    let mut rejected = 0usize;
+
+    // Valid wire control must open cleanly before any single-field mutation is tested.
+    let valid_rejected =
+        "{\"kind\":\"rejected\",\"id\":{\"producer\":2,\"seq\":99999},\"reason\":\"x\"}\n";
+    let control_dir = base_dir.join("ev-control");
+    if fs::create_dir_all(&control_dir).is_ok() {
+        let target = control_dir.join(symbiote_runtime::EVENT_LOG_FILE_NAME);
+        drop(fs::copy(good_event_log, &target));
+        if !append_raw_bytes(&target, valid_rejected.as_bytes())
+            || FileEventLogStore::open(&control_dir).is_err()
+        {
+            return 0;
+        }
+    }
+
+    let event_corruptions: [(&str, String, &str); 4] = [
+        (
+            "ev-torn",
+            "{\"kind\":\"rejected\",\"id\":{\"producer\":2,\"seq\":99999}".to_owned(),
+            "truncated without trailing newline",
+        ),
+        (
+            "ev-unknown",
+            valid_rejected.replace("\"reason\":\"x\"", "\"reason\":\"x\",\"extra\":1"),
+            "unknown field `extra`",
+        ),
+        (
+            "ev-dup",
+            format!(
+                "{valid_rejected}{}",
+                valid_rejected.replace("\"reason\":\"x\"", "\"reason\":\"b\"")
+            ),
+            "duplicate rejected event id 2:99999",
+        ),
+        ("ev-bad-json", "not-json-at-all\n".to_owned(), "corrupt event log"),
+    ];
+    for (name, suffix, expected_err) in &event_corruptions {
+        let dir = base_dir.join(name);
+        if fs::create_dir_all(&dir).is_ok() {
+            let target = dir.join(symbiote_runtime::EVENT_LOG_FILE_NAME);
+            drop(fs::copy(good_event_log, &target));
+            if append_raw_bytes(&target, suffix.as_bytes())
+                && err_contains(&FileEventLogStore::open(&dir), expected_err)
+            {
+                rejected += 1;
+            }
+        }
+    }
+    rejected
+}
+
+fn probe_context_and_snapshot_corruptions(base_dir: &Path, good_ctx_log: &Path) -> usize {
+    let mut rejected = 0usize;
+
+    // Valid context log wire control must open cleanly before single-field mutations.
+    let valid_entry = "{\"kind\":\"entry\",\"id\":9050,\"context\":[\"ctrl\"]}\n";
+    let valid_wm = "{\"kind\":\"watermark\",\"next_id\":9051}\n";
+    let ctrl_dir = base_dir.join("ctx-control");
+    if fs::create_dir_all(&ctrl_dir).is_ok() {
+        let target = ctrl_dir.join(symbiote_runtime::CONTEXT_LOG_FILE_NAME);
+        drop(fs::copy(good_ctx_log, &target));
+        if !append_raw_bytes(&target, format!("{valid_entry}{valid_wm}").as_bytes())
+            || FileContextLog::open::<String>(&ctrl_dir).is_err()
+        {
+            return 0;
+        }
+    }
+
+    let oversized_items = vec!["\"x\""; 257].join(",");
+    let ctx_corruptions: [(&str, String, &str); 5] = [
+        (
+            "ctx-torn",
+            "{\"kind\":\"entry\",\"id\":9000".to_owned(),
+            "truncated without trailing newline",
+        ),
+        ("ctx-unknown", valid_wm.replace("9051}", "9051,\"bogus\":true}"), "unknown field `bogus`"),
+        ("ctx-dup-id", valid_entry.replace("9050", "1"), "duplicate context id 1"),
+        (
+            "ctx-dup-val",
+            format!("{valid_entry}{}", valid_entry.replace("9050", "9051")),
+            "duplicate context value across ids 9050 and 9051",
+        ),
+        (
+            "ctx-oversized",
+            format!("{{\"kind\":\"entry\",\"id\":9200,\"context\":[{oversized_items}]}}\n"),
+            "exceeds MAX_CONTEXT_ITEMS",
+        ),
+    ];
+    for (name, suffix, expected_err) in &ctx_corruptions {
+        let dir = base_dir.join(name);
+        if fs::create_dir_all(&dir).is_ok() {
+            let target = dir.join(symbiote_runtime::CONTEXT_LOG_FILE_NAME);
+            drop(fs::copy(good_ctx_log, &target));
+            if append_raw_bytes(&target, suffix.as_bytes())
+                && err_contains(&FileContextLog::open::<String>(&dir), expected_err)
+            {
+                rejected += 1;
+            }
+        }
+    }
+
+    // Valid contexts.json wire control must load cleanly before single-field mutations.
+    let valid_snap = "{\"next_id\":3,\"entries\":[{\"id\":1,\"context\":[\"a\"]},{\"id\":2,\"context\":[\"b\"]}]}";
+    let ctrl_snap = base_dir.join("snap-control.json");
+    if fs::write(&ctrl_snap, valid_snap.as_bytes()).is_err()
+        || load_context_store::<String>(&ctrl_snap).is_err()
+    {
+        return 0;
+    }
+
+    let snap_corruptions: [(&str, String, &str); 3] = [
+        (
+            "snap-unknown.json",
+            valid_snap.replace("\"next_id\":3,", "\"next_id\":3,\"unexpected\":true,"),
+            "unknown field `unexpected`",
+        ),
+        (
+            "snap-dup-val.json",
+            valid_snap.replace("[\"b\"]", "[\"a\"]"),
+            "duplicate context value across ids 1 and 2",
+        ),
+        (
+            "snap-bad-next.json",
+            valid_snap.replace("\"next_id\":3", "\"next_id\":1"),
+            "must exceed maximum stored id",
+        ),
+    ];
+    for (file_name, body, expected_err) in &snap_corruptions {
+        let path = base_dir.join(file_name);
+        if fs::write(&path, body.as_bytes()).is_ok()
+            && err_contains(&load_context_store::<String>(&path), expected_err)
+        {
+            rejected += 1;
+        }
+    }
+    rejected
+}
+
 fn probe_disk_corruptions(base_dir: &Path, good_event_log: &Path, good_ctx_log: &Path) -> usize {
     let mut rejected = 0usize;
 
     // 1. Exclusive OS lock contention on both FileEventLogStore and FileContextLog.
     if let Ok(held_ev) = FileEventLogStore::open(base_dir) {
-        if FileEventLogStore::open(base_dir).is_err() {
+        if err_contains(&FileEventLogStore::open(base_dir), "exclusive lock") {
             rejected += 1;
         }
         drop(held_ev);
     }
     if let Ok((mut held_ctx, _)) = FileContextLog::open::<String>(base_dir) {
-        if FileContextLog::open::<String>(base_dir).is_err() {
+        if err_contains(&FileContextLog::open::<String>(base_dir), "exclusive lock") {
             rejected += 1;
         }
         // Valid watermark persistence round-trip on live FileContextLog.
@@ -399,73 +543,8 @@ fn probe_disk_corruptions(base_dir: &Path, good_event_log: &Path, good_ctx_log: 
         drop(held_ctx);
     }
 
-    // 2. Event log corruption probes: torn line, unknown field, duplicate EventId.
-    let event_corruptions: [(&str, &[u8]); 4] = [
-        ("ev-torn", b"{\"kind\":\"rejected\",\"id\":{\"producer\":2"),
-        (
-            "ev-unknown",
-            b"{\"kind\":\"rejected\",\"id\":{\"producer\":2,\"sequence\":99999},\"reason\":\"x\",\"extra\":1}\n",
-        ),
-        (
-            "ev-dup",
-            b"{\"kind\":\"rejected\",\"id\":{\"producer\":2,\"sequence\":88888},\"reason\":\"a\"}\n{\"kind\":\"rejected\",\"id\":{\"producer\":2,\"sequence\":88888},\"reason\":\"b\"}\n",
-        ),
-        ("ev-bad-json", b"not-json-at-all\n"),
-    ];
-    for (name, suffix) in event_corruptions {
-        let dir = base_dir.join(name);
-        if fs::create_dir_all(&dir).is_ok() {
-            let target = dir.join(symbiote_runtime::EVENT_LOG_FILE_NAME);
-            drop(fs::copy(good_event_log, &target));
-            if append_raw_bytes(&target, suffix) && FileEventLogStore::open(&dir).is_err() {
-                rejected += 1;
-            }
-        }
-    }
-
-    // 3. Context log corruption probes: torn line, unknown field, duplicate ID, duplicate value, oversized items.
-    let oversized_items = vec!["\"x\""; 257].join(",");
-    let ctx_corruptions: [(&str, String); 5] = [
-        ("ctx-torn", "{\"kind\":\"entry\",\"id\":9000".to_owned()),
-        ("ctx-unknown", "{\"kind\":\"watermark\",\"next_id\":9001,\"bogus\":true}\n".to_owned()),
-        ("ctx-dup-id", "{\"kind\":\"entry\",\"id\":1,\"context\":[\"dup\"]}\n".to_owned()),
-        (
-            "ctx-dup-val",
-            "{\"kind\":\"entry\",\"id\":9100,\"context\":[\"unique-x\"]}\n{\"kind\":\"entry\",\"id\":9101,\"context\":[\"unique-x\"]}\n"
-                .to_owned(),
-        ),
-        (
-            "ctx-oversized",
-            format!("{{\"kind\":\"entry\",\"id\":9200,\"context\":[{oversized_items}]}}\n"),
-        ),
-    ];
-    for (name, suffix) in &ctx_corruptions {
-        let dir = base_dir.join(name);
-        if fs::create_dir_all(&dir).is_ok() {
-            let target = dir.join(symbiote_runtime::CONTEXT_LOG_FILE_NAME);
-            drop(fs::copy(good_ctx_log, &target));
-            if append_raw_bytes(&target, suffix.as_bytes())
-                && FileContextLog::open::<String>(&dir).is_err()
-            {
-                rejected += 1;
-            }
-        }
-    }
-
-    // 4. contexts.json snapshot corruption probes: unknown field, duplicate context, excessive nesting.
-    let snap_corruptions: [(&str, String); 3] = [
-        ("snap-unknown.json", "{\"entries\":[],\"next_id\":1,\"unexpected\":true}".to_owned()),
-        ("snap-dup-val.json", "{\"entries\":[[1,[\"a\"]],[2,[\"a\"]]],\"next_id\":3}".to_owned()),
-        ("snap-deep.json", format!("{}{}", "[".repeat(120), "]".repeat(120))),
-    ];
-    for (file_name, body) in snap_corruptions {
-        let path = base_dir.join(file_name);
-        if fs::write(&path, body.as_bytes()).is_ok() && load_context_store::<String>(&path).is_err()
-        {
-            rejected += 1;
-        }
-    }
-
+    rejected += probe_event_log_corruptions(base_dir, good_event_log);
+    rejected += probe_context_and_snapshot_corruptions(base_dir, good_ctx_log);
     rejected += probe_event_log_tamper_and_duplicates(base_dir, good_event_log);
     rejected += probe_readonly_and_context_bijection(base_dir, good_ctx_log);
     rejected
@@ -515,10 +594,13 @@ fn probe_readonly_and_context_bijection(base_dir: &Path, good_ctx_log: &Path) ->
             && let Some((existing_id, existing_ctx)) = store.entries().first().cloned()
             && let Ok(fresh_ctx) = Context::try_new(vec!["fresh-unique-val".to_owned()])
         {
-            if log.persist_context(existing_id, &fresh_ctx).is_err() {
+            if err_contains(&log.persist_context(existing_id, &fresh_ctx), "already persisted") {
                 verified += 1;
             }
-            if log.persist_context(ContextId::const_new::<9500>(), &existing_ctx).is_err() {
+            if err_contains(
+                &log.persist_context(ContextId::const_new::<9500>(), &existing_ctx),
+                "duplicate context value",
+            ) {
                 verified += 1;
             }
         }
@@ -532,13 +614,13 @@ fn probe_event_log_tamper_and_duplicates(base_dir: &Path, good_event_log: &Path)
 
     // 5. Empty-path rejection probes.
     let empty_path = Path::new("");
-    if FileEventLogStore::open(empty_path).is_err() {
+    if err_contains(&FileEventLogStore::open(empty_path), "must not be empty") {
         rejected += 1;
     }
-    if FileContextLog::open::<String>(empty_path).is_err() {
+    if err_contains(&FileContextLog::open::<String>(empty_path), "must not be empty") {
         rejected += 1;
     }
-    if SessionPersistence::open(empty_path).is_err() {
+    if err_contains(&SessionPersistence::open(empty_path), "must not be empty") {
         rejected += 1;
     }
 
@@ -551,7 +633,7 @@ fn probe_event_log_tamper_and_duplicates(base_dir: &Path, good_event_log: &Path)
             let target = dup_dir.join(symbiote_runtime::EVENT_LOG_FILE_NAME);
             let body = format!("{first_line}\n{first_line}\n");
             if fs::write(&target, body.as_bytes()).is_ok()
-                && FileEventLogStore::open(&dup_dir).is_err()
+                && err_contains(&FileEventLogStore::open(&dup_dir), "duplicate event id")
             {
                 rejected += 1;
             }
@@ -563,7 +645,7 @@ fn probe_event_log_tamper_and_duplicates(base_dir: &Path, good_event_log: &Path)
             let body = format!("{tampered}\n");
             if tampered != first_line
                 && fs::write(&target, body.as_bytes()).is_ok()
-                && FileEventLogStore::open(&depth_dir).is_err()
+                && err_contains(&FileEventLogStore::open(&depth_dir), "causal depth mismatch")
             {
                 rejected += 1;
             }
