@@ -157,6 +157,8 @@ pub enum RuntimeError {
     SnapshotConflict(EventId),
     /// Recovered [`ContextStore`] is missing a [`ContextId`] referenced by the replayed `EventLog`.
     IncompleteContextRecovery(ContextId),
+    /// `EventLog` reached its maximum event capacity before admitting a new proposal.
+    EventLogCapacityExceeded,
 }
 
 impl fmt::Display for RuntimeError {
@@ -176,6 +178,7 @@ impl fmt::Display for RuntimeError {
             Self::IncompleteContextRecovery(id) => {
                 write!(f, "recovered context store is missing referenced context {id}")
             }
+            Self::EventLogCapacityExceeded => write!(f, "event log capacity exceeded"),
         }
     }
 }
@@ -411,10 +414,19 @@ where
         })
     }
 
+    fn ensure_event_log_capacity(&self) -> Result<(), RuntimeError> {
+        let log = self.persisted.view().event_log();
+        if log.len() >= log.max_events() {
+            return Err(RuntimeError::EventLogCapacityExceeded);
+        }
+        Ok(())
+    }
+
     fn apply_coordinator_command(
         &mut self,
         command: Command,
     ) -> Result<Accepted<Fact>, RuntimeError> {
+        self.ensure_event_log_capacity()?;
         self.env.next_event_id(COORDINATOR_PRODUCER).map_err(RuntimeError::Env).and_then(
             |event_id| {
                 let proposal =
@@ -471,6 +483,7 @@ where
             self.pending_report = self.worker.poll_report();
         }
         if let Some(report) = self.pending_report.as_ref() {
+            self.ensure_event_log_capacity()?;
             let command = translate_worker_report(
                 &self.persisted,
                 &self.catalog,
@@ -536,17 +549,14 @@ where
         self.env.next_event_id(WORKER_PRODUCER).map_err(RuntimeError::Env).and_then(|event_id| {
             let proposal =
                 Proposal::with_diagnostic(event_id, command, self.env.diagnostic_timestamp());
-            self.persisted.apply_and_persist(proposal).and_then(|outcome| match outcome {
+            self.persisted.apply_and_persist(proposal).map(|outcome| match outcome {
                 PersistedOutcome::Accepted(accepted) => {
                     self.pending_report = None;
-                    Ok(TickOutcome::Progressed(accepted))
-                }
-                PersistedOutcome::Refused { id, refusal: Refusal::CapacityExceeded } => {
-                    Err(RuntimeError::Refused { id, refusal: Refusal::CapacityExceeded })
+                    TickOutcome::Progressed(accepted)
                 }
                 PersistedOutcome::Refused { id, refusal } => {
                     self.pending_report = None;
-                    Ok(TickOutcome::ReportRefused { id, reason: refusal.to_string() })
+                    TickOutcome::ReportRefused { id, reason: refusal.to_string() }
                 }
             })
         })
@@ -892,6 +902,7 @@ mod tests {
                     RuntimeError::IncompleteContextRecovery(
                         symbiote_context::ContextId::const_new::<1>(),
                     ),
+                    RuntimeError::EventLogCapacityExceeded,
                 ];
                 for err in cases {
                     assert_eq!(err.clone(), err);
@@ -2777,29 +2788,29 @@ mod tests {
                 assert_eq!(coord.view().event_log().len(), 4);
                 assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
 
-                // Event #5 hits Refusal::CapacityExceeded: must surface RuntimeError::Refused
-                // and retain pending_report instead of dropping it and returning Blocked.
+                // Event #5 hits EventLog capacity before allocating EventId or persisting a rejection:
+                // must surface EventLogCapacityExceeded and retain pending_report cleanly.
+                let contexts_before = coord.contexts().len();
                 coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
                     job: j1,
                     outcome: tag,
                     context_delta: vec!["done".to_owned()],
                     expansion: None,
                 });
-                let first = coord.tick();
-                assert!(matches!(
-                    first,
-                    Err(RuntimeError::Refused { refusal: Refusal::CapacityExceeded, .. })
-                ));
+                assert_eq!(coord.tick(), Err(RuntimeError::EventLogCapacityExceeded));
                 assert!(coord.pending_report.is_some());
                 assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                assert_eq!(coord.store().rejected_reasons(), []);
+                assert!(coord.view().event_log().rejected().is_empty());
+                assert_eq!(coord.contexts().len(), contexts_before);
 
-                // Subsequent tick still surfaces CapacityExceeded rather than falling back to Blocked.
-                let second = coord.tick();
-                assert!(matches!(
-                    second,
-                    Err(RuntimeError::Refused { refusal: Refusal::CapacityExceeded, .. })
-                ));
+                // Subsequent ticks and direct coordinator commands fail closed without burning EventIds.
+                assert_eq!(coord.tick(), Err(RuntimeError::EventLogCapacityExceeded));
+                assert_eq!(coord.request_cancel(j1), Err(RuntimeError::EventLogCapacityExceeded));
                 assert!(coord.pending_report.is_some());
+                assert_eq!(coord.store().rejected_reasons(), []);
+                assert!(coord.view().event_log().rejected().is_empty());
+                assert_eq!(coord.contexts().len(), contexts_before);
             });
             assert_eq!(checked, Some(()));
         }
