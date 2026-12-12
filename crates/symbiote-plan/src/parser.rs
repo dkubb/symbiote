@@ -156,8 +156,40 @@ pub fn parse_plan_yaml(yaml: &PlanYaml) -> Result<TaskGraph, PlanParseError> {
     parse_plan_yaml_str(yaml.as_str())
 }
 
+fn split_yaml_lines(raw: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => {
+                lines.push(&raw[start..i]);
+                i += 1;
+                start = i;
+            }
+            b'\r' => {
+                lines.push(&raw[start..i]);
+                if bytes.get(i + 1) == Some(&b'\n') {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                start = i;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    if start < bytes.len() {
+        lines.push(&raw[start..]);
+    }
+    lines
+}
+
 fn parse_plan_yaml_str(raw: &str) -> Result<TaskGraph, PlanParseError> {
-    let lines: Vec<&str> = raw.lines().map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    let lines = split_yaml_lines(raw);
     let mut cursor = LineCursor { lines, pos: 0 };
 
     cursor.skip_ignorable();
@@ -1466,8 +1498,8 @@ mod tests {
     use core::str::FromStr;
 
     use crate::domain::{
-        MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, MAX_PLAN_YAML_BYTES, PlanYaml, TaskBranch,
-        TaskDescription, TaskId, TaskStatus, TaskWorktreePath,
+        MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, MAX_PLAN_YAML_BYTES, PlanFilter, PlanYaml,
+        TaskBranch, TaskDescription, TaskId, TaskStatus, TaskWorktreePath,
     };
     use crate::graph::{TaskGraph, TaskGraphError};
 
@@ -1860,6 +1892,25 @@ tasks:
                 uni.tasks()[0].description().map(TaskDescription::as_str),
                 Some("A\u{2014}ok/\u{1F680}")
             );
+            Ok(())
+        }
+
+        #[test]
+        fn splits_bare_cr_and_crlf_line_breaks_without_swallowing_keys() -> TestResult {
+            // Regression: bare `\r` after an inline comment must terminate the comment
+            // and parse `depends_on: [A]` instead of hiding it inside `# note`.
+            let bare_cr_comment = "tasks:\n- id: A\n  title: Upstream\n  status: error\n- id: B\n  title: Downstream\n  status: pending\n  evidence: build\n    report # note\r  depends_on: [A]\n";
+            let graph = TaskGraph::from_str(bare_cr_comment)?;
+            let task_b = graph.get(&TaskId::from_str("B")?).ok_or("missing B")?;
+            assert_eq!(task_b.depends_on(), &[TaskId::from_str("A")?]);
+            assert!(graph.filter(PlanFilter::Runnable).is_empty());
+
+            // Pure CRLF and pure CR documents (with and without trailing newline) parse cleanly.
+            let crlf_doc = "tasks:\r\n- id: T-1\r\n  title: CRLF task\r\n  status: pending\r\n";
+            assert_eq!(TaskGraph::from_str(crlf_doc)?.len(), 1);
+
+            let cr_doc = "tasks:\r- id: T-1\r  title: CR task\r  status: pending";
+            assert_eq!(TaskGraph::from_str(cr_doc)?.len(), 1);
             Ok(())
         }
     }
