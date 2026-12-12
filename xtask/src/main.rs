@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+mod primitive_audit;
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -47,6 +49,9 @@ enum TaskCommand {
     /// Run full-workspace RTI isolated coverage and mutation audit.
     #[verin(wire = "rti-all")]
     RtiAll,
+    /// Run `ast-grep` primitive-obsession audit across crates and apps.
+    #[verin(wire = "primitive-audit")]
+    PrimitiveAudit,
     /// Run the full PR verification gate.
     #[verin(wire = "ci")]
     Ci,
@@ -113,6 +118,7 @@ fn dispatch(cmd: TaskCommand, repo_root: &Path, extra_args: &[String]) -> Result
         TaskCommand::Deny => run_deny(repo_root),
         TaskCommand::Rti => run_rti(repo_root, false, extra_args),
         TaskCommand::RtiAll => run_rti(repo_root, true, extra_args),
+        TaskCommand::PrimitiveAudit => primitive_audit::run(repo_root, extra_args),
         TaskCommand::Ci => {
             run_fmt_check(repo_root)?;
             run_check(repo_root)?;
