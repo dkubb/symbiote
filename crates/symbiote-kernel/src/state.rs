@@ -1,0 +1,1855 @@
+//! Witnessed transition authority, replay-derived `ExecutionState`, and read-only `ExecutionView`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use symbiote_context::{Context, ContextId, ContextStore, EffectiveInput};
+use symbiote_event_log::{Accepted, CausalDepth, EventId, EventLog, Proposal, Refusal};
+use symbiote_petri::{
+    FireError, GuardTag, GuardedToken, InputPort, Marking, PetriNet, PlaceId, PortKind,
+    SplicedWorkflowNet, Transition, TransitionBody, TransitionId, WorkflowNet,
+};
+
+use crate::domain::{
+    CapabilityId, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase, KernelToken, ROOT_SCOPE_ID,
+    RetrySafetyEvidence, RevisionId, ScopeInstanceId, SessionId,
+};
+use crate::proofs::{LifecycleAction, check_phase_transition, check_revision_strictly_increasing};
+use crate::protocol::{
+    Command, CreatedJobSummary, Fact, JobRecord, KernelError, ReadyTransition, ScopeRollup,
+    UnmatchedDataToken,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompositeParent {
+    parent_scope: ScopeInstanceId,
+    parent_revision: RevisionId,
+    parent_transition: TransitionId,
+    enter_event: EventId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScopeState {
+    parent: Option<CompositeParent>,
+    active_revision: RevisionId,
+    active_workflow: WorkflowNet<CapabilityId, GuardTag>,
+    prior_workflows: BTreeMap<RevisionId, WorkflowNet<CapabilityId, GuardTag>>,
+    marking: Marking<KernelToken>,
+    latest_structural_event: EventId,
+    exited: bool,
+}
+
+impl ScopeState {
+    fn workflow_at(&self, revision: RevisionId) -> &WorkflowNet<CapabilityId, GuardTag> {
+        if revision == self.active_revision {
+            &self.active_workflow
+        } else {
+            self.prior_workflows.get(&revision).unwrap_or(&self.active_workflow)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct JobState {
+    record: JobRecord,
+    latest_event: EventId,
+    in_doubt_event: Option<EventId>,
+    cancel_requested_event: Option<EventId>,
+    cancel_acknowledged_event: Option<EventId>,
+    retry_evidence_events: BTreeMap<EventId, RetrySafetyEvidence>,
+    late_notifications: Vec<EventId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingExpansion {
+    scope: ScopeInstanceId,
+    transition: TransitionId,
+    outcome: GuardTag,
+    output_context_id: ContextId,
+    child_workflow: WorkflowNet<CapabilityId, GuardTag>,
+}
+
+#[derive(Debug, Clone)]
+struct EnterCompositeEffect {
+    parent_scope: ScopeInstanceId,
+    child_scope: ScopeInstanceId,
+    parent_revision: RevisionId,
+    transition: TransitionId,
+    next_parent_marking: Marking<KernelToken>,
+    child_workflow: WorkflowNet<CapabilityId, GuardTag>,
+    entry_token: KernelToken,
+}
+
+#[derive(Debug, Clone)]
+struct SucceedJobEffect {
+    job: JobId,
+    scope: ScopeInstanceId,
+    transition: TransitionId,
+    output_places: Vec<PlaceId>,
+    outcome: GuardTag,
+    output_context_id: ContextId,
+    proposed_expansion: Option<WorkflowNet<CapabilityId, GuardTag>>,
+}
+
+#[derive(Debug, Clone)]
+struct AdmitSpliceEffect {
+    scope: ScopeInstanceId,
+    source_result_event: EventId,
+    new_revision: RevisionId,
+    spliced: SplicedWorkflowNet<CapabilityId, GuardTag>,
+    forwarded_token: KernelToken,
+}
+
+#[derive(Debug, Clone)]
+enum TransitionEffect {
+    StartSession {
+        session: SessionId,
+        workflow: WorkflowNet<CapabilityId, GuardTag>,
+        entry_token: KernelToken,
+    },
+    CreateJob {
+        scope: ScopeInstanceId,
+        revision: RevisionId,
+        job: JobId,
+        transition: TransitionId,
+        capability: CapabilityId,
+        next_marking: Marking<KernelToken>,
+        input_tokens: Vec<(PortKind, KernelToken)>,
+    },
+    EnterComposite(EnterCompositeEffect),
+    ExitComposite {
+        parent_scope: ScopeInstanceId,
+        child_scope: ScopeInstanceId,
+        parent_outputs: Vec<PlaceId>,
+        exit_place: PlaceId,
+        exit_token_index: usize,
+        parent_output_token: KernelToken,
+    },
+    UpdatePhase {
+        job: JobId,
+        next_phase: JobPhase,
+        mark_in_doubt: bool,
+        mark_cancel_acknowledged: bool,
+    },
+    RecordRetryEvidence {
+        job: JobId,
+        evidence: RetrySafetyEvidence,
+    },
+    RetryJob {
+        superseded: JobId,
+        replacement_record: JobRecord,
+    },
+    RequestCancel {
+        job: JobId,
+    },
+    SucceedJob(SucceedJobEffect),
+    RecordLateNotification {
+        job: JobId,
+    },
+    AdmitSplice(AdmitSpliceEffect),
+}
+
+/// Sealed, invariant-checked transition witness minted only by kernel validation.
+///
+/// External callers cannot construct this type directly; it can only be produced
+/// by validating a [`Command`] against the current [`ExecutionState`].
+#[derive(Debug, Clone)]
+pub struct WitnessedTransition {
+    event_id: EventId,
+    fact: Fact,
+    effect: TransitionEffect,
+}
+
+impl WitnessedTransition {
+    /// Return the proposed [`EventId`] carried by this witness.
+    #[inline]
+    #[must_use]
+    pub const fn event_id(&self) -> EventId {
+        self.event_id
+    }
+
+    /// Borrow the minimal [`Fact`] that will be admitted to the `EventLog`.
+    #[inline]
+    #[must_use]
+    pub const fn fact(&self) -> &Fact {
+        &self.fact
+    }
+}
+
+/// Pure, replay-derived execution authority for one Symbiote `Session`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionState {
+    log: EventLog<Fact>,
+    session: Option<SessionId>,
+    highest_revision: RevisionId,
+    scopes: BTreeMap<ScopeInstanceId, ScopeState>,
+    jobs: BTreeMap<JobId, JobState>,
+    pending_expansions: BTreeMap<EventId, PendingExpansion>,
+}
+
+impl Default for ExecutionState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ExecutionState {
+    /// Create an empty `ExecutionState` awaiting [`Command::StartSession`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            log: EventLog::new(),
+            session: None,
+            highest_revision: INITIAL_REVISION_ID,
+            scopes: BTreeMap::new(),
+            jobs: BTreeMap::new(),
+            pending_expansions: BTreeMap::new(),
+        }
+    }
+
+    /// Create an empty `ExecutionState` with an explicit `EventLog` event limit.
+    #[must_use]
+    pub const fn with_max_events(max_events: usize) -> Self {
+        Self {
+            log: EventLog::with_max_events(max_events),
+            session: None,
+            highest_revision: INITIAL_REVISION_ID,
+            scopes: BTreeMap::new(),
+            jobs: BTreeMap::new(),
+            pending_expansions: BTreeMap::new(),
+        }
+    }
+
+    /// Return a read-only [`ExecutionView`] over this `ExecutionState`.
+    #[inline]
+    #[must_use]
+    pub const fn view(&self) -> ExecutionView<'_> {
+        ExecutionView { state: self }
+    }
+
+    /// Borrow the underlying causal [`EventLog`].
+    #[inline]
+    #[must_use]
+    pub const fn event_log(&self) -> &EventLog<Fact> {
+        &self.log
+    }
+
+    /// Validate an untrusted [`Command`] into a sealed [`WitnessedTransition`],
+    /// admit its [`Fact`] into the [`EventLog`], and apply its effect.
+    ///
+    /// Diagnostic metadata on `proposal` is stripped by `EventLog::admit`.
+    /// Any refusal leaves semantic state unchanged and permanently consumes a
+    /// fresh proposed [`EventId`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal`] when `proposal.id` is repeated, causal admission
+    /// fails, capacity is exhausted, or kernel domain validation rejects the
+    /// command.
+    pub fn apply<Diag>(
+        &mut self,
+        proposal: Proposal<Command, Diag>,
+    ) -> Result<Accepted<Fact>, Refusal<KernelError>> {
+        let (event_id, command, _diagnostic) = proposal.into_parts();
+        self.apply_command(event_id, command)
+    }
+
+    fn apply_command(
+        &mut self,
+        event_id: EventId,
+        command: Command,
+    ) -> Result<Accepted<Fact>, Refusal<KernelError>> {
+        if self.log.contains_accepted(event_id) {
+            return Err(Refusal::RepeatedAcceptedId(event_id));
+        }
+        if self.log.contains_rejected(event_id) {
+            return Err(Refusal::RepeatedRejectedId(event_id));
+        }
+
+        let witnessed = match self.validate_command(event_id, command) {
+            Ok(witnessed) => witnessed,
+            Err(err) => {
+                let _ = self.log.record_rejected(event_id);
+                return Err(Refusal::DomainRejected(err));
+            }
+        };
+
+        let fact_proposal = Proposal::new(event_id, witnessed.fact.clone());
+        let accepted = self.log.admit(fact_proposal, |_, _| Ok(()))?;
+        self.apply_witnessed(witnessed, accepted.depth());
+        Ok(accepted)
+    }
+
+    /// Reconstruct an entire [`ExecutionState`] purely from accepted [`Fact`]s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelError`] when any fact violates kernel transition laws,
+    /// causal `EventLog` admission, or recorded `CausalDepth`.
+    pub fn replay(events: &[Accepted<Fact>]) -> Result<Self, KernelError> {
+        let mut state = Self::new();
+        for event in events {
+            let event_id = event.id();
+            let fact = event.payload();
+            let command = state.command_from_fact(event_id, fact)?;
+            let witnessed = state.validate_command(event_id, command)?;
+            if witnessed.fact != *fact {
+                return Err(KernelError::ReplayLogMismatch(event_id));
+            }
+            let restored = state
+                .log
+                .restore_accepted(event_id, fact.clone())
+                .map_err(|_| KernelError::ReplayLogMismatch(event_id))?;
+            state.apply_witnessed(witnessed, restored.depth());
+        }
+        Ok(state)
+    }
+
+    /// Derive the content-addressed [`EffectiveInput`] for `job` by joining only
+    /// its `PortKind::Dependency` input tokens in declared port order.
+    ///
+    /// `PortKind::Control` tokens, runtime `JobId`, and event timing are excluded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelError::UnknownJob`], [`KernelError::MissingContext`], or
+    /// [`KernelError::Context`] when context resolution or join bounds fail.
+    pub fn derive_effective_input<Item: Clone + Eq>(
+        &self,
+        job: JobId,
+        store: &ContextStore<Item>,
+    ) -> Result<EffectiveInput<CapabilityId, Item>, KernelError> {
+        let Some(job_state) = self.jobs.get(&job) else {
+            return Err(KernelError::UnknownJob(job));
+        };
+        let mut dep_contexts = Vec::new();
+        for (kind, token) in &job_state.record.input_tokens {
+            if *kind == PortKind::Dependency {
+                let ctx_id = *token.data();
+                let Some(ctx) = store.get(ctx_id) else {
+                    return Err(KernelError::MissingContext(ctx_id));
+                };
+                dep_contexts.push(ctx);
+            }
+        }
+        let context = if dep_contexts.is_empty() {
+            Context::empty()
+        } else {
+            Context::join(&dep_contexts).map_err(KernelError::Context)?
+        };
+        Ok(EffectiveInput::new(job_state.record.capability, context))
+    }
+
+    /// Validate a [`Command`] into a sealed [`WitnessedTransition`] without mutating state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelError`] if any precondition or invariant fails.
+    pub fn validate_command(
+        &self,
+        event_id: EventId,
+        command: Command,
+    ) -> Result<WitnessedTransition, KernelError> {
+        match command {
+            Command::StartSession { session, workflow, initial_context_id, entry_outcome } => self
+                .validate_start_session(
+                    event_id,
+                    session,
+                    workflow,
+                    initial_context_id,
+                    entry_outcome,
+                ),
+            _ if self.session.is_none() => Err(KernelError::SessionNotStarted),
+            Command::CreateJob { scope, job, transition, selected_indices } => {
+                self.validate_create_job(event_id, scope, job, transition, &selected_indices)
+            }
+            Command::EnterComposite {
+                parent_scope,
+                child_scope,
+                transition,
+                selected_indices,
+                entry_context_id,
+                entry_outcome,
+            } => self.validate_enter_composite(
+                event_id,
+                parent_scope,
+                child_scope,
+                transition,
+                &selected_indices,
+                entry_context_id,
+                entry_outcome,
+            ),
+            Command::ExitComposite { child_scope, exit_token_index } => {
+                self.validate_exit_composite(event_id, child_scope, exit_token_index)
+            }
+            Command::SubmitJob { job } => {
+                self.validate_simple_phase(event_id, job, LifecycleAction::Submit)
+            }
+            Command::MarkRunning { job } => {
+                self.validate_simple_phase(event_id, job, LifecycleAction::MarkRunning)
+            }
+            Command::MarkInDoubt { job } => {
+                self.validate_simple_phase(event_id, job, LifecycleAction::MarkInDoubt)
+            }
+            Command::ReconcileRunning { job } => {
+                self.validate_simple_phase(event_id, job, LifecycleAction::ReconcileRunning)
+            }
+            Command::RecordRetryEvidence { job, evidence } => {
+                self.validate_record_retry_evidence(event_id, job, evidence)
+            }
+            Command::RetryJob { superseded, replacement, evidence_event } => {
+                self.validate_retry_job(event_id, superseded, replacement, evidence_event)
+            }
+            Command::RequestCancel { job } => self.validate_request_cancel(event_id, job),
+            Command::AcknowledgeCancel { job } => self.validate_acknowledge_cancel(event_id, job),
+            Command::ReportSuccess { job, outcome, output_context_id, proposed_expansion } => self
+                .validate_report_success(
+                    event_id,
+                    job,
+                    outcome,
+                    output_context_id,
+                    proposed_expansion,
+                ),
+            Command::ReportFailure { job, reason } => {
+                self.validate_report_failure(event_id, job, reason)
+            }
+            Command::RecordLateNotification { job, detail } => {
+                self.validate_late_notification(event_id, job, detail)
+            }
+            Command::AdmitSplice { scope, source_result_event, new_revision } => {
+                self.validate_admit_splice(event_id, scope, source_result_event, new_revision)
+            }
+        }
+    }
+
+    fn validate_start_session(
+        &self,
+        event_id: EventId,
+        session: SessionId,
+        workflow: WorkflowNet<CapabilityId, GuardTag>,
+        initial_context_id: ContextId,
+        entry_outcome: GuardTag,
+    ) -> Result<WitnessedTransition, KernelError> {
+        if self.session.is_some() {
+            return Err(KernelError::SessionAlreadyStarted);
+        }
+        let entry_token = KernelToken::new(event_id, initial_context_id, entry_outcome);
+        let fact = Fact::SessionStarted {
+            session,
+            workflow: workflow.clone(),
+            initial_context_id,
+            entry_outcome,
+            causes: Vec::new(),
+        };
+        Ok(WitnessedTransition {
+            event_id,
+            fact,
+            effect: TransitionEffect::StartSession { session, workflow, entry_token },
+        })
+    }
+
+    fn validate_create_job(
+        &self,
+        event_id: EventId,
+        scope: ScopeInstanceId,
+        job: JobId,
+        transition_id: TransitionId,
+        selected_indices: &[usize],
+    ) -> Result<WitnessedTransition, KernelError> {
+        let scope_state = self.active_scope(scope)?;
+        if self.jobs.contains_key(&job) {
+            return Err(KernelError::DuplicateJob(job));
+        }
+        let (transition, next_marking, input_tokens) = consume_enabled_inputs(
+            scope_state.active_workflow.net(),
+            &scope_state.marking,
+            transition_id,
+            selected_indices,
+        )?;
+        let TransitionBody::Atomic(capability) = *transition.body() else {
+            return Err(KernelError::ExpectedAtomicTransition(transition_id));
+        };
+        let mut raw_causes: Vec<EventId> =
+            input_tokens.iter().map(|(_, token)| *token.origin()).collect();
+        raw_causes.push(scope_state.latest_structural_event);
+        let causes = dedup_causes(&raw_causes);
+        let fact = Fact::JobCreated {
+            scope,
+            revision: scope_state.active_revision,
+            job,
+            transition: transition_id,
+            input_tokens: input_tokens.clone(),
+            causes,
+        };
+        Ok(WitnessedTransition {
+            event_id,
+            fact,
+            effect: TransitionEffect::CreateJob {
+                scope,
+                revision: scope_state.active_revision,
+                job,
+                transition: transition_id,
+                capability,
+                next_marking,
+                input_tokens,
+            },
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_enter_composite(
+        &self,
+        event_id: EventId,
+        parent_scope: ScopeInstanceId,
+        child_scope: ScopeInstanceId,
+        transition_id: TransitionId,
+        selected_indices: &[usize],
+        entry_context_id: ContextId,
+        entry_outcome: GuardTag,
+    ) -> Result<WitnessedTransition, KernelError> {
+        let parent_state = self.active_scope(parent_scope)?;
+        if self.scopes.contains_key(&child_scope) {
+            return Err(KernelError::ScopeAlreadyExists(child_scope));
+        }
+        let (transition, next_parent_marking, consumed_pairs) = consume_enabled_inputs(
+            parent_state.active_workflow.net(),
+            &parent_state.marking,
+            transition_id,
+            selected_indices,
+        )?;
+        let TransitionBody::Composite(child_wf) = transition.body() else {
+            return Err(KernelError::ExpectedCompositeTransition(transition_id));
+        };
+        let consumed_tokens: Vec<KernelToken> =
+            consumed_pairs.into_iter().map(|(_, token)| token).collect();
+        let mut raw_causes: Vec<EventId> =
+            consumed_tokens.iter().map(|token| *token.origin()).collect();
+        raw_causes.push(parent_state.latest_structural_event);
+        let causes = dedup_causes(&raw_causes);
+        let entry_token = KernelToken::new(event_id, entry_context_id, entry_outcome);
+        let fact = Fact::CompositeEntered {
+            parent_scope,
+            child_scope,
+            parent_revision: parent_state.active_revision,
+            transition: transition_id,
+            consumed_tokens,
+            entry_context_id,
+            entry_outcome,
+            causes,
+        };
+        Ok(WitnessedTransition {
+            event_id,
+            fact,
+            effect: TransitionEffect::EnterComposite(EnterCompositeEffect {
+                parent_scope,
+                child_scope,
+                parent_revision: parent_state.active_revision,
+                transition: transition_id,
+                next_parent_marking,
+                child_workflow: (**child_wf).clone(),
+                entry_token,
+            }),
+        })
+    }
+
+    fn validate_exit_composite(
+        &self,
+        event_id: EventId,
+        child_scope: ScopeInstanceId,
+        exit_token_index: usize,
+    ) -> Result<WitnessedTransition, KernelError> {
+        let Some(child_state) = self.scopes.get(&child_scope) else {
+            return Err(KernelError::UnknownScope(child_scope));
+        };
+        let Some(parent) = &child_state.parent else {
+            return Err(KernelError::CannotExitRootScope);
+        };
+        if child_state.exited {
+            return Err(KernelError::ScopeAlreadyExited(child_scope));
+        }
+        let exit_place = child_state.active_workflow.exit();
+        let exit_tokens = child_state.marking.tokens_at(exit_place);
+        let Some(&exit_token) = exit_tokens.get(exit_token_index) else {
+            return Err(KernelError::MissingExitToken {
+                scope: child_scope,
+                index: exit_token_index,
+                available: exit_tokens.len(),
+            });
+        };
+        let parent_outputs = self
+            .scopes
+            .get(&parent.parent_scope)
+            .and_then(|ps| {
+                ps.workflow_at(parent.parent_revision).net().transition(parent.parent_transition)
+            })
+            .map_or_default(|tr| tr.outputs().to_vec());
+        let parent_output_token = KernelToken::new(event_id, *exit_token.data(), *exit_token.tag());
+        let causes = dedup_causes(&[parent.enter_event, *exit_token.origin()]);
+        let fact = Fact::CompositeExited {
+            parent_scope: parent.parent_scope,
+            child_scope,
+            exit_token,
+            causes,
+        };
+        Ok(WitnessedTransition {
+            event_id,
+            fact,
+            effect: TransitionEffect::ExitComposite {
+                parent_scope: parent.parent_scope,
+                child_scope,
+                parent_outputs,
+                exit_place,
+                exit_token_index,
+                parent_output_token,
+            },
+        })
+    }
+
+    fn validate_simple_phase(
+        &self,
+        event_id: EventId,
+        job: JobId,
+        action: LifecycleAction,
+    ) -> Result<WitnessedTransition, KernelError> {
+        let Some(job_state) = self.jobs.get(&job) else {
+            return Err(KernelError::UnknownJob(job));
+        };
+        let Some(outcome) = check_phase_transition(
+            job_state.record.phase,
+            job_state.record.cancel_requested,
+            false,
+            action,
+        ) else {
+            return Err(KernelError::InvalidPhaseTransition { job, phase: job_state.record.phase });
+        };
+        let causes = vec![job_state.latest_event];
+        let fact = match action {
+            LifecycleAction::Submit => Fact::JobSubmitted { job, causes },
+            LifecycleAction::MarkInDoubt => Fact::JobInDoubt { job, causes },
+            _ => Fact::JobRunning { job, causes },
+        };
+        Ok(WitnessedTransition {
+            event_id,
+            fact,
+            effect: TransitionEffect::UpdatePhase {
+                job,
+                next_phase: outcome.next_phase,
+                mark_in_doubt: matches!(action, LifecycleAction::MarkInDoubt),
+                mark_cancel_acknowledged: false,
+            },
+        })
+    }
+
+    fn validate_record_retry_evidence(
+        &self,
+        event_id: EventId,
+        job: JobId,
+        evidence: RetrySafetyEvidence,
+    ) -> Result<WitnessedTransition, KernelError> {
+        let Some(job_state) = self.jobs.get(&job) else {
+            return Err(KernelError::UnknownJob(job));
+        };
+        if job_state.record.phase != JobPhase::InDoubt {
+            return Err(KernelError::InvalidPhaseTransition { job, phase: job_state.record.phase });
+        }
+        let mut raw_causes = Vec::with_capacity(2);
+        raw_causes.extend(job_state.in_doubt_event);
+        raw_causes.push(job_state.latest_event);
+        let causes = dedup_causes(&raw_causes);
+        let fact = Fact::RetryEvidenceRecorded { job, evidence, causes };
+        Ok(WitnessedTransition {
+            event_id,
+            fact,
+            effect: TransitionEffect::RecordRetryEvidence { job, evidence },
+        })
+    }
+
+    fn validate_retry_job(
+        &self,
+        event_id: EventId,
+        superseded: JobId,
+        replacement: JobId,
+        evidence_event: EventId,
+    ) -> Result<WitnessedTransition, KernelError> {
+        let Some(job_state) = self.jobs.get(&superseded) else {
+            return Err(KernelError::UnknownJob(superseded));
+        };
+        if self.jobs.contains_key(&replacement) {
+            return Err(KernelError::DuplicateJob(replacement));
+        }
+        let has_evidence = job_state.retry_evidence_events.contains_key(&evidence_event);
+        if check_phase_transition(
+            job_state.record.phase,
+            job_state.record.cancel_requested,
+            has_evidence,
+            LifecycleAction::Retry,
+        )
+        .is_none()
+        {
+            if job_state.record.phase != JobPhase::InDoubt {
+                return Err(KernelError::InvalidPhaseTransition {
+                    job: superseded,
+                    phase: job_state.record.phase,
+                });
+            }
+            return Err(KernelError::RetryEvidenceNotFound { job: superseded, evidence_event });
+        }
+        let mut raw_causes = vec![evidence_event];
+        raw_causes.extend(job_state.in_doubt_event);
+        raw_causes.push(job_state.latest_event);
+        let causes = dedup_causes(&raw_causes);
+        let fact = Fact::JobRetried { superseded, replacement, evidence_event, causes };
+        let replacement_record = JobRecord {
+            job_id: replacement,
+            scope: job_state.record.scope,
+            revision: job_state.record.revision,
+            transition: job_state.record.transition,
+            capability: job_state.record.capability,
+            phase: JobPhase::Created,
+            cancel_requested: false,
+            input_tokens: job_state.record.input_tokens.clone(),
+            causal_depth: CausalDepth::ZERO,
+        };
+        Ok(WitnessedTransition {
+            event_id,
+            fact,
+            effect: TransitionEffect::RetryJob { superseded, replacement_record },
+        })
+    }
+
+    fn validate_request_cancel(
+        &self,
+        event_id: EventId,
+        job: JobId,
+    ) -> Result<WitnessedTransition, KernelError> {
+        let Some(job_state) = self.jobs.get(&job) else {
+            return Err(KernelError::UnknownJob(job));
+        };
+        if !matches!(job_state.record.phase, JobPhase::Submitted | JobPhase::Running) {
+            return Err(KernelError::InvalidPhaseTransition { job, phase: job_state.record.phase });
+        }
+        if job_state.record.cancel_requested {
+            return Err(KernelError::CancelAlreadyRequested(job));
+        }
+        let fact = Fact::CancelRequested { job, causes: vec![job_state.latest_event] };
+        Ok(WitnessedTransition { event_id, fact, effect: TransitionEffect::RequestCancel { job } })
+    }
+
+    fn validate_acknowledge_cancel(
+        &self,
+        event_id: EventId,
+        job: JobId,
+    ) -> Result<WitnessedTransition, KernelError> {
+        let Some(job_state) = self.jobs.get(&job) else {
+            return Err(KernelError::UnknownJob(job));
+        };
+        let Some(outcome) = check_phase_transition(
+            job_state.record.phase,
+            job_state.record.cancel_requested,
+            false,
+            LifecycleAction::AcknowledgeCancel,
+        ) else {
+            if job_state.record.phase != JobPhase::Running {
+                return Err(KernelError::InvalidPhaseTransition {
+                    job,
+                    phase: job_state.record.phase,
+                });
+            }
+            return Err(KernelError::CancelNotRequested(job));
+        };
+        let mut raw_causes = Vec::with_capacity(2);
+        raw_causes.extend(job_state.cancel_requested_event);
+        raw_causes.push(job_state.latest_event);
+        let causes = dedup_causes(&raw_causes);
+        let fact = Fact::CancelAcknowledged { job, causes };
+        Ok(WitnessedTransition {
+            event_id,
+            fact,
+            effect: TransitionEffect::UpdatePhase {
+                job,
+                next_phase: outcome.next_phase,
+                mark_in_doubt: false,
+                mark_cancel_acknowledged: true,
+            },
+        })
+    }
+
+    fn validate_report_success(
+        &self,
+        event_id: EventId,
+        job: JobId,
+        outcome: GuardTag,
+        output_context_id: ContextId,
+        proposed_expansion: Option<WorkflowNet<CapabilityId, GuardTag>>,
+    ) -> Result<WitnessedTransition, KernelError> {
+        let Some(job_state) = self.jobs.get(&job) else {
+            return Err(KernelError::UnknownJob(job));
+        };
+        if job_state.record.phase == JobPhase::CancelObserved {
+            return Err(KernelError::ObservedCancellationForbidsSuccess(job));
+        }
+        let Some(_transition_outcome) = check_phase_transition(
+            job_state.record.phase,
+            job_state.record.cancel_requested,
+            false,
+            LifecycleAction::Succeed,
+        ) else {
+            return Err(KernelError::InvalidPhaseTransition { job, phase: job_state.record.phase });
+        };
+        let output_places = self
+            .scopes
+            .get(&job_state.record.scope)
+            .and_then(|s| {
+                s.workflow_at(job_state.record.revision)
+                    .net()
+                    .transition(job_state.record.transition)
+            })
+            .map_or_default(|tr| tr.outputs().to_vec());
+        let fact = Fact::JobSucceeded {
+            job,
+            outcome,
+            output_context_id,
+            proposed_expansion: proposed_expansion.clone(),
+            causes: vec![job_state.latest_event],
+        };
+        Ok(WitnessedTransition {
+            event_id,
+            fact,
+            effect: TransitionEffect::SucceedJob(SucceedJobEffect {
+                job,
+                scope: job_state.record.scope,
+                transition: job_state.record.transition,
+                output_places,
+                outcome,
+                output_context_id,
+                proposed_expansion,
+            }),
+        })
+    }
+
+    fn validate_report_failure(
+        &self,
+        event_id: EventId,
+        job: JobId,
+        reason: FailureKind,
+    ) -> Result<WitnessedTransition, KernelError> {
+        let Some(job_state) = self.jobs.get(&job) else {
+            return Err(KernelError::UnknownJob(job));
+        };
+        if job_state.record.phase == JobPhase::CancelObserved
+            && !matches!(reason, FailureKind::Cancelled | FailureKind::TimedOut)
+        {
+            return Err(KernelError::InvalidObservedCancelFailure { job, reason });
+        }
+        let Some(outcome) = check_phase_transition(
+            job_state.record.phase,
+            job_state.record.cancel_requested,
+            false,
+            LifecycleAction::Fail(reason),
+        ) else {
+            return Err(KernelError::InvalidPhaseTransition { job, phase: job_state.record.phase });
+        };
+        let fact = if outcome.next_phase == JobPhase::Cancelled {
+            let causes = if let Some(ack) = job_state.cancel_acknowledged_event {
+                vec![ack]
+            } else if let Some(req) = job_state.cancel_requested_event {
+                dedup_causes(&[req, job_state.latest_event])
+            } else {
+                vec![job_state.latest_event]
+            };
+            Fact::JobCancelled { job, causes }
+        } else {
+            Fact::JobFailed { job, reason, causes: vec![job_state.latest_event] }
+        };
+        Ok(WitnessedTransition {
+            event_id,
+            fact,
+            effect: TransitionEffect::UpdatePhase {
+                job,
+                next_phase: outcome.next_phase,
+                mark_in_doubt: false,
+                mark_cancel_acknowledged: false,
+            },
+        })
+    }
+
+    fn validate_late_notification(
+        &self,
+        event_id: EventId,
+        job: JobId,
+        detail: String,
+    ) -> Result<WitnessedTransition, KernelError> {
+        let Some(job_state) = self.jobs.get(&job) else {
+            return Err(KernelError::UnknownJob(job));
+        };
+        if !matches!(
+            job_state.record.phase,
+            JobPhase::Retried | JobPhase::Failed | JobPhase::Cancelled
+        ) {
+            return Err(KernelError::LateNotificationRequiresTerminalPredecessor {
+                job,
+                phase: job_state.record.phase,
+            });
+        }
+        let fact =
+            Fact::LateNotificationRecorded { job, detail, causes: vec![job_state.latest_event] };
+        Ok(WitnessedTransition {
+            event_id,
+            fact,
+            effect: TransitionEffect::RecordLateNotification { job },
+        })
+    }
+
+    fn validate_admit_splice(
+        &self,
+        event_id: EventId,
+        scope: ScopeInstanceId,
+        source_result_event: EventId,
+        new_revision: RevisionId,
+    ) -> Result<WitnessedTransition, KernelError> {
+        let scope_state = self.active_scope(scope)?;
+        let Some(pending) = self.pending_expansions.get(&source_result_event) else {
+            return Err(KernelError::PendingExpansionNotFound { scope, source_result_event });
+        };
+        if pending.scope != scope {
+            return Err(KernelError::PendingExpansionNotFound { scope, source_result_event });
+        }
+        if !check_revision_strictly_increasing(self.highest_revision, new_revision) {
+            return Err(KernelError::RevisionNotStrictlyIncreasing {
+                current: self.highest_revision,
+                proposed: new_revision,
+            });
+        }
+        let spliced = scope_state
+            .active_workflow
+            .splice(pending.transition, &pending.child_workflow)
+            .map_err(KernelError::SpliceRejected)?;
+        let forwarded_token =
+            KernelToken::new(source_result_event, pending.output_context_id, pending.outcome);
+        let causes = dedup_causes(&[source_result_event, scope_state.latest_structural_event]);
+        let fact = Fact::SpliceAdmitted { scope, source_result_event, new_revision, causes };
+        Ok(WitnessedTransition {
+            event_id,
+            fact,
+            effect: TransitionEffect::AdmitSplice(AdmitSpliceEffect {
+                scope,
+                source_result_event,
+                new_revision,
+                spliced,
+                forwarded_token,
+            }),
+        })
+    }
+
+    fn active_scope(&self, scope: ScopeInstanceId) -> Result<&ScopeState, KernelError> {
+        let Some(scope_state) = self.scopes.get(&scope) else {
+            return Err(KernelError::UnknownScope(scope));
+        };
+        if scope_state.exited {
+            return Err(KernelError::ScopeAlreadyExited(scope));
+        }
+        Ok(scope_state)
+    }
+
+    fn command_from_fact(&self, event_id: EventId, fact: &Fact) -> Result<Command, KernelError> {
+        match fact {
+            Fact::SessionStarted {
+                session, workflow, initial_context_id, entry_outcome, ..
+            } => Ok(Command::StartSession {
+                session: *session,
+                workflow: workflow.clone(),
+                initial_context_id: *initial_context_id,
+                entry_outcome: *entry_outcome,
+            }),
+            Fact::JobCreated { scope, job, transition, input_tokens, .. } => {
+                let expected: Vec<KernelToken> = input_tokens.iter().map(|(_, t)| *t).collect();
+                let selected_indices =
+                    self.find_replay_indices(event_id, *scope, *transition, &expected)?;
+                Ok(Command::CreateJob {
+                    scope: *scope,
+                    job: *job,
+                    transition: *transition,
+                    selected_indices,
+                })
+            }
+            Fact::CompositeEntered {
+                parent_scope,
+                child_scope,
+                transition,
+                consumed_tokens,
+                entry_context_id,
+                entry_outcome,
+                ..
+            } => {
+                let selected_indices = self.find_replay_indices(
+                    event_id,
+                    *parent_scope,
+                    *transition,
+                    consumed_tokens,
+                )?;
+                Ok(Command::EnterComposite {
+                    parent_scope: *parent_scope,
+                    child_scope: *child_scope,
+                    transition: *transition,
+                    selected_indices,
+                    entry_context_id: *entry_context_id,
+                    entry_outcome: *entry_outcome,
+                })
+            }
+            Fact::CompositeExited { child_scope, exit_token, .. } => {
+                let exit_token_index =
+                    self.find_replay_exit_index(event_id, *child_scope, *exit_token)?;
+                Ok(Command::ExitComposite { child_scope: *child_scope, exit_token_index })
+            }
+            Fact::JobSubmitted { job, .. } => Ok(Command::SubmitJob { job: *job }),
+            Fact::JobRunning { job, .. } => {
+                let Some(job_state) = self.jobs.get(job) else {
+                    return Err(KernelError::UnknownJob(*job));
+                };
+                if job_state.record.phase == JobPhase::InDoubt {
+                    Ok(Command::ReconcileRunning { job: *job })
+                } else {
+                    Ok(Command::MarkRunning { job: *job })
+                }
+            }
+            Fact::JobInDoubt { job, .. } => Ok(Command::MarkInDoubt { job: *job }),
+            Fact::RetryEvidenceRecorded { job, evidence, .. } => {
+                Ok(Command::RecordRetryEvidence { job: *job, evidence: *evidence })
+            }
+            Fact::JobRetried { superseded, replacement, evidence_event, .. } => {
+                Ok(Command::RetryJob {
+                    superseded: *superseded,
+                    replacement: *replacement,
+                    evidence_event: *evidence_event,
+                })
+            }
+            Fact::CancelRequested { job, .. } => Ok(Command::RequestCancel { job: *job }),
+            Fact::CancelAcknowledged { job, .. } => Ok(Command::AcknowledgeCancel { job: *job }),
+            Fact::JobSucceeded { job, outcome, output_context_id, proposed_expansion, .. } => {
+                Ok(Command::ReportSuccess {
+                    job: *job,
+                    outcome: *outcome,
+                    output_context_id: *output_context_id,
+                    proposed_expansion: proposed_expansion.clone(),
+                })
+            }
+            Fact::JobFailed { job, reason, .. } => {
+                Ok(Command::ReportFailure { job: *job, reason: *reason })
+            }
+            Fact::JobCancelled { job, .. } => {
+                Ok(Command::ReportFailure { job: *job, reason: FailureKind::Cancelled })
+            }
+            Fact::LateNotificationRecorded { job, detail, .. } => {
+                Ok(Command::RecordLateNotification { job: *job, detail: detail.clone() })
+            }
+            Fact::SpliceAdmitted { scope, source_result_event, new_revision, .. } => {
+                Ok(Command::AdmitSplice {
+                    scope: *scope,
+                    source_result_event: *source_result_event,
+                    new_revision: *new_revision,
+                })
+            }
+        }
+    }
+
+    fn find_replay_indices(
+        &self,
+        event_id: EventId,
+        scope: ScopeInstanceId,
+        transition_id: TransitionId,
+        expected_tokens: &[KernelToken],
+    ) -> Result<Vec<usize>, KernelError> {
+        let scope_state = self.active_scope(scope)?;
+        let Some(transition) = scope_state.active_workflow.net().transition(transition_id) else {
+            return Err(KernelError::Petri(FireError::UnknownTransition(transition_id)));
+        };
+        if transition.inputs().len() != expected_tokens.len() {
+            return Err(KernelError::ReplayLogMismatch(event_id));
+        }
+        let mut used = BTreeSet::new();
+        let mut indices = Vec::with_capacity(expected_tokens.len());
+        for (port, expected) in transition.inputs().iter().zip(expected_tokens.iter()) {
+            let place = port.place();
+            let found = scope_state
+                .marking
+                .tokens_at(place)
+                .iter()
+                .enumerate()
+                .find(|&(idx, tok)| !used.contains(&(place, idx)) && tok == expected)
+                .map(|(idx, _)| idx);
+            let Some(idx) = found else {
+                return Err(KernelError::ReplayLogMismatch(event_id));
+            };
+            let _ = used.insert((place, idx));
+            indices.push(idx);
+        }
+        Ok(indices)
+    }
+
+    fn find_replay_exit_index(
+        &self,
+        event_id: EventId,
+        child_scope: ScopeInstanceId,
+        exit_token: KernelToken,
+    ) -> Result<usize, KernelError> {
+        let Some(child_state) = self.scopes.get(&child_scope) else {
+            return Err(KernelError::UnknownScope(child_scope));
+        };
+        child_state
+            .marking
+            .tokens_at(child_state.active_workflow.exit())
+            .iter()
+            .position(|tok| *tok == exit_token)
+            .ok_or(KernelError::ReplayLogMismatch(event_id))
+    }
+
+    fn apply_witnessed(&mut self, witnessed: WitnessedTransition, causal_depth: CausalDepth) {
+        let event_id = witnessed.event_id;
+        match witnessed.effect {
+            TransitionEffect::StartSession { session, workflow, entry_token } => {
+                self.apply_start_session(event_id, session, workflow, entry_token);
+            }
+            TransitionEffect::CreateJob {
+                scope,
+                revision,
+                job,
+                transition,
+                capability,
+                next_marking,
+                input_tokens,
+            } => {
+                let _ = self.scopes.entry(scope).and_modify(|s| s.marking = next_marking);
+                self.insert_fresh_job(
+                    event_id,
+                    JobRecord {
+                        job_id: job,
+                        scope,
+                        revision,
+                        transition,
+                        capability,
+                        phase: JobPhase::Created,
+                        cancel_requested: false,
+                        input_tokens,
+                        causal_depth,
+                    },
+                );
+            }
+            TransitionEffect::EnterComposite(eff) => self.apply_enter_composite(event_id, eff),
+            TransitionEffect::ExitComposite {
+                parent_scope,
+                child_scope,
+                parent_outputs,
+                exit_place,
+                exit_token_index,
+                parent_output_token,
+            } => {
+                let _ = self.scopes.entry(child_scope).and_modify(|child_state| {
+                    let _ = child_state.marking.remove_at(exit_place, exit_token_index);
+                    child_state.exited = true;
+                });
+                let _ = self.scopes.entry(parent_scope).and_modify(|parent_state| {
+                    for out_place in parent_outputs {
+                        parent_state.marking.push(out_place, parent_output_token);
+                    }
+                });
+            }
+            TransitionEffect::UpdatePhase {
+                job,
+                next_phase,
+                mark_in_doubt,
+                mark_cancel_acknowledged,
+            } => {
+                let _ = self.jobs.entry(job).and_modify(|job_state| {
+                    job_state.record.phase = next_phase;
+                    job_state.latest_event = event_id;
+                    if mark_in_doubt {
+                        job_state.in_doubt_event = Some(event_id);
+                    }
+                    if mark_cancel_acknowledged {
+                        job_state.cancel_acknowledged_event = Some(event_id);
+                    }
+                });
+            }
+            TransitionEffect::RecordRetryEvidence { job, evidence } => {
+                let _ = self.jobs.entry(job).and_modify(|job_state| {
+                    let _ = job_state.retry_evidence_events.insert(event_id, evidence);
+                });
+            }
+            TransitionEffect::RetryJob { superseded, mut replacement_record } => {
+                let _ = self.jobs.entry(superseded).and_modify(|job_state| {
+                    job_state.record.phase = JobPhase::Retried;
+                    job_state.latest_event = event_id;
+                });
+                replacement_record.causal_depth = causal_depth;
+                self.insert_fresh_job(event_id, replacement_record);
+            }
+            TransitionEffect::RequestCancel { job } => {
+                let _ = self.jobs.entry(job).and_modify(|job_state| {
+                    job_state.record.cancel_requested = true;
+                    job_state.cancel_requested_event = Some(event_id);
+                });
+            }
+            TransitionEffect::SucceedJob(eff) => self.apply_succeed_job(event_id, eff),
+            TransitionEffect::RecordLateNotification { job } => {
+                let _ = self.jobs.entry(job).and_modify(|job_state| {
+                    job_state.late_notifications.push(event_id);
+                });
+            }
+            TransitionEffect::AdmitSplice(eff) => self.apply_admit_splice(event_id, eff),
+        }
+    }
+
+    fn apply_start_session(
+        &mut self,
+        event_id: EventId,
+        session: SessionId,
+        workflow: WorkflowNet<CapabilityId, GuardTag>,
+        entry_token: KernelToken,
+    ) {
+        let marking = workflow.initial_marking(entry_token);
+        self.session = Some(session);
+        self.highest_revision = INITIAL_REVISION_ID;
+        drop(self.scopes.insert(
+            ROOT_SCOPE_ID,
+            ScopeState {
+                parent: None,
+                active_revision: INITIAL_REVISION_ID,
+                active_workflow: workflow,
+                prior_workflows: BTreeMap::new(),
+                marking,
+                latest_structural_event: event_id,
+                exited: false,
+            },
+        ));
+    }
+
+    fn apply_enter_composite(&mut self, event_id: EventId, eff: EnterCompositeEffect) {
+        let _ = self.scopes.entry(eff.parent_scope).and_modify(|parent_state| {
+            parent_state.marking = eff.next_parent_marking;
+        });
+        let child_marking = eff.child_workflow.initial_marking(eff.entry_token);
+        drop(self.scopes.insert(
+            eff.child_scope,
+            ScopeState {
+                parent: Some(CompositeParent {
+                    parent_scope: eff.parent_scope,
+                    parent_revision: eff.parent_revision,
+                    parent_transition: eff.transition,
+                    enter_event: event_id,
+                }),
+                active_revision: INITIAL_REVISION_ID,
+                active_workflow: eff.child_workflow,
+                prior_workflows: BTreeMap::new(),
+                marking: child_marking,
+                latest_structural_event: event_id,
+                exited: false,
+            },
+        ));
+    }
+
+    fn insert_fresh_job(&mut self, event_id: EventId, record: JobRecord) {
+        let job = record.job_id;
+        drop(self.jobs.insert(
+            job,
+            JobState {
+                record,
+                latest_event: event_id,
+                in_doubt_event: None,
+                cancel_requested_event: None,
+                cancel_acknowledged_event: None,
+                retry_evidence_events: BTreeMap::new(),
+                late_notifications: Vec::new(),
+            },
+        ));
+    }
+
+    fn apply_succeed_job(&mut self, event_id: EventId, eff: SucceedJobEffect) {
+        let _ = self.jobs.entry(eff.job).and_modify(|job_state| {
+            job_state.record.phase = JobPhase::Succeeded;
+            job_state.latest_event = event_id;
+        });
+        if let Some(child_workflow) = eff.proposed_expansion {
+            drop(self.pending_expansions.insert(
+                event_id,
+                PendingExpansion {
+                    scope: eff.scope,
+                    transition: eff.transition,
+                    outcome: eff.outcome,
+                    output_context_id: eff.output_context_id,
+                    child_workflow,
+                },
+            ));
+        } else {
+            let token = KernelToken::new(event_id, eff.output_context_id, eff.outcome);
+            let _ = self.scopes.entry(eff.scope).and_modify(|scope_state| {
+                for out_place in eff.output_places {
+                    scope_state.marking.push(out_place, token);
+                }
+            });
+        }
+    }
+
+    fn apply_admit_splice(&mut self, event_id: EventId, eff: AdmitSpliceEffect) {
+        drop(self.pending_expansions.remove(&eff.source_result_event));
+        self.highest_revision = eff.new_revision;
+        let spliced_entry = eff.spliced.spliced_entry();
+        let next_workflow = eff.spliced.into_workflow();
+        let _ = self.scopes.entry(eff.scope).and_modify(|scope_state| {
+            let prev_rev = scope_state.active_revision;
+            let prev_wf = core::mem::replace(&mut scope_state.active_workflow, next_workflow);
+            drop(scope_state.prior_workflows.insert(prev_rev, prev_wf));
+            scope_state.active_revision = eff.new_revision;
+            scope_state.latest_structural_event = event_id;
+            scope_state.marking.push(spliced_entry, eff.forwarded_token);
+        });
+    }
+}
+
+/// Read-only view over [`ExecutionState`] for scheduling, inspection, and scope rollup.
+#[derive(Debug, Clone, Copy)]
+pub struct ExecutionView<'a> {
+    state: &'a ExecutionState,
+}
+
+impl<'a> ExecutionView<'a> {
+    /// Return the active `SessionId`, or `None` before `StartSession`.
+    #[inline]
+    #[must_use]
+    pub const fn session_id(&self) -> Option<SessionId> {
+        self.state.session
+    }
+
+    /// Return the exact, replay-order-independent count of admitted `Job`s.
+    ///
+    /// Admitted phases are `Submitted`, `Running`, `InDoubt`, and `CancelObserved`.
+    #[must_use]
+    pub fn admission_count(&self) -> usize {
+        self.state.jobs.values().filter(|j| j.record.phase.is_admitted()).count()
+    }
+
+    /// Return all `Job`s currently in `JobPhase::Created` in ascending `JobId` order.
+    #[must_use]
+    pub fn created_jobs(&self) -> Vec<CreatedJobSummary> {
+        self.state
+            .jobs
+            .values()
+            .filter(|j| j.record.phase == JobPhase::Created)
+            .map(|j| CreatedJobSummary {
+                job_id: j.record.job_id,
+                scope: j.record.scope,
+                revision: j.record.revision,
+                transition: j.record.transition,
+                capability: j.record.capability,
+                causal_depth: j.record.causal_depth,
+            })
+            .collect()
+    }
+
+    /// Return all enabled atomic `Transition`s across active scopes with concrete indices.
+    #[must_use]
+    pub fn ready_atomic_transitions(&self) -> Vec<ReadyTransition> {
+        self.ready_transitions_by_kind(true)
+    }
+
+    /// Return all enabled composite `Transition`s across active scopes ready for `EnterComposite`.
+    #[must_use]
+    pub fn ready_composite_entries(&self) -> Vec<ReadyTransition> {
+        self.ready_transitions_by_kind(false)
+    }
+
+    /// Return active child scopes holding a token on `exit` ready for `ExitComposite`.
+    #[must_use]
+    pub fn ready_composite_exits(&self) -> Vec<(ScopeInstanceId, usize)> {
+        let mut ready = Vec::new();
+        for (&scope_id, scope_state) in &self.state.scopes {
+            if scope_state.parent.is_none() || scope_state.exited {
+                continue;
+            }
+            if scope_state.marking.count_at(scope_state.active_workflow.exit()) > 0 {
+                ready.push((scope_id, 0));
+            }
+        }
+        ready
+    }
+
+    /// Return all pending `(ScopeInstanceId, EventId)` expansions awaiting `AdmitSplice`.
+    #[must_use]
+    pub fn pending_expansions(&self) -> Vec<(ScopeInstanceId, EventId)> {
+        let mut out: Vec<(ScopeInstanceId, EventId)> =
+            self.state.pending_expansions.iter().map(|(&eid, p)| (p.scope, eid)).collect();
+        out.sort();
+        out
+    }
+
+    /// Return all data tokens sitting on places where every outgoing arc is guarded
+    /// and no outgoing guard matches the token's `GuardTag`.
+    #[must_use]
+    pub fn unmatched_guarded_tokens(&self) -> Vec<UnmatchedDataToken> {
+        let mut unmatched = Vec::new();
+        for (&scope_id, scope_state) in &self.state.scopes {
+            if scope_state.exited {
+                continue;
+            }
+            let wf = &scope_state.active_workflow;
+            for (place, tokens) in scope_state.marking.places() {
+                if place == wf.exit() || wf.is_terminal(place) {
+                    continue;
+                }
+                let outgoing_ports: Vec<&InputPort<GuardTag>> = wf
+                    .net()
+                    .transitions()
+                    .iter()
+                    .flat_map(|tr| tr.inputs().iter().filter(|port| port.place() == place))
+                    .collect();
+                if outgoing_ports.is_empty()
+                    || !outgoing_ports.iter().all(|port| port.guard().is_some())
+                {
+                    continue;
+                }
+                for (token_index, &token) in tokens.iter().enumerate() {
+                    let matched = outgoing_ports
+                        .iter()
+                        .any(|port| port.guard().is_some_and(|g| token.matches_guard(g)));
+                    if !matched {
+                        unmatched.push(UnmatchedDataToken {
+                            scope: scope_id,
+                            place,
+                            token_index,
+                            token,
+                        });
+                    }
+                }
+            }
+        }
+        unmatched
+    }
+
+    /// Return hierarchical observability rollups for every `ScopeInstance` in ascending ID order.
+    #[must_use]
+    pub fn scope_rollup(&self) -> Vec<ScopeRollup> {
+        let root_exited = self.is_root_exited();
+        self.state
+            .scopes
+            .iter()
+            .map(|(&scope_id, scope_state)| {
+                let mut open_jobs = 0;
+                let mut completed_jobs = 0;
+                for job in self.state.jobs.values() {
+                    if job.record.scope == scope_id {
+                        if job.record.phase.is_open() {
+                            open_jobs += 1;
+                        } else {
+                            completed_jobs += 1;
+                        }
+                    }
+                }
+                let parent = scope_state.parent.as_ref().map(|p| p.parent_scope);
+                let exited = if parent.is_none() { root_exited } else { scope_state.exited };
+                ScopeRollup {
+                    scope_id,
+                    parent,
+                    revision: scope_state.active_revision,
+                    open_jobs,
+                    completed_jobs,
+                    exited,
+                }
+            })
+            .collect()
+    }
+
+    /// Return `true` when at least one `Token` has reached the root `WorkflowNet`'s `exit` place.
+    #[must_use]
+    pub fn is_root_exited(&self) -> bool {
+        !self.root_exit_tokens().is_empty()
+    }
+
+    /// Return all `Token`s currently residing on the root `WorkflowNet`'s `exit` place.
+    #[must_use]
+    pub fn root_exit_tokens(&self) -> Vec<KernelToken> {
+        let Some(root) = self.state.scopes.get(&ROOT_SCOPE_ID) else {
+            return Vec::new();
+        };
+        root.marking.tokens_at(root.active_workflow.exit()).to_vec()
+    }
+
+    /// Borrow the derived [`JobRecord`] for `job`, if it exists.
+    #[inline]
+    #[must_use]
+    pub fn job(&self, job: JobId) -> Option<&'a JobRecord> {
+        self.state.jobs.get(&job).map(|j| &j.record)
+    }
+
+    /// Return the current active `RevisionId` for `scope`, if it exists.
+    #[inline]
+    #[must_use]
+    pub fn scope_revision(&self, scope: ScopeInstanceId) -> Option<RevisionId> {
+        self.state.scopes.get(&scope).map(|s| s.active_revision)
+    }
+
+    /// Borrow the current `Marking` for `scope`, if it exists.
+    #[inline]
+    #[must_use]
+    pub fn scope_marking(&self, scope: ScopeInstanceId) -> Option<&'a Marking<KernelToken>> {
+        self.state.scopes.get(&scope).map(|s| &s.marking)
+    }
+
+    /// Return the `EventId`s of recorded late notifications for `job`.
+    #[inline]
+    #[must_use]
+    pub fn late_notifications(&self, job: JobId) -> &'a [EventId] {
+        self.state.jobs.get(&job).map_or(&[], |j| j.late_notifications.as_slice())
+    }
+
+    /// Borrow the underlying causal [`EventLog`].
+    #[inline]
+    #[must_use]
+    pub const fn event_log(&self) -> &'a EventLog<Fact> {
+        &self.state.log
+    }
+
+    fn ready_transitions_by_kind(self, atomic: bool) -> Vec<ReadyTransition> {
+        let mut ready = Vec::new();
+        for (&scope_id, scope_state) in &self.state.scopes {
+            if scope_state.exited {
+                continue;
+            }
+            for transition in scope_state.active_workflow.net().transitions() {
+                if transition.is_atomic() != atomic {
+                    continue;
+                }
+                if let Some(selected_indices) =
+                    find_matching_indices(transition.inputs(), &scope_state.marking)
+                {
+                    ready.push(ReadyTransition {
+                        scope: scope_id,
+                        revision: scope_state.active_revision,
+                        transition: transition.id(),
+                        selected_indices,
+                    });
+                }
+            }
+        }
+        ready
+    }
+}
+
+fn dedup_causes(ids: &[EventId]) -> Vec<EventId> {
+    let mut out = Vec::with_capacity(ids.len());
+    for &id in ids {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+type ConsumedInputs<'a> =
+    (&'a Transition<CapabilityId, GuardTag>, Marking<KernelToken>, Vec<(PortKind, KernelToken)>);
+
+fn consume_enabled_inputs<'a>(
+    net: &'a PetriNet<CapabilityId, GuardTag>,
+    marking: &Marking<KernelToken>,
+    transition_id: TransitionId,
+    selected_indices: &[usize],
+) -> Result<ConsumedInputs<'a>, KernelError> {
+    let Some(transition) = net.transition(transition_id) else {
+        return Err(KernelError::Petri(FireError::UnknownTransition(transition_id)));
+    };
+    let inputs = transition.inputs();
+    if selected_indices.len() != inputs.len() {
+        return Err(KernelError::Petri(FireError::InputArityMismatch {
+            expected: inputs.len(),
+            actual: selected_indices.len(),
+        }));
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut consumed = Vec::with_capacity(inputs.len());
+    let mut removals: BTreeMap<PlaceId, Vec<usize>> = BTreeMap::new();
+    for (port_index, (port, &token_index)) in inputs.iter().zip(selected_indices.iter()).enumerate()
+    {
+        let place = port.place();
+        let tokens = marking.tokens_at(place);
+        let Some(&token) = tokens.get(token_index) else {
+            return Err(KernelError::Petri(FireError::TokenIndexOutOfBounds {
+                place,
+                index: token_index,
+                available: tokens.len(),
+            }));
+        };
+        if !seen.insert((place, token_index)) {
+            return Err(KernelError::Petri(FireError::DuplicateTokenSelection {
+                place,
+                index: token_index,
+            }));
+        }
+        if let Some(guard) = port.guard()
+            && !token.matches_guard(guard)
+        {
+            return Err(KernelError::Petri(FireError::GuardMismatch { place, port_index }));
+        }
+        consumed.push((port.kind(), token));
+        removals.entry(place).or_default().push(token_index);
+    }
+
+    let mut next_marking = marking.clone();
+    for (place, mut indices) in removals {
+        indices.sort_unstable();
+        for idx in indices.into_iter().rev() {
+            let _ = next_marking.remove_at(place, idx);
+        }
+    }
+
+    Ok((transition, next_marking, consumed))
+}
+
+fn find_matching_indices(
+    inputs: &[InputPort<GuardTag>],
+    marking: &Marking<KernelToken>,
+) -> Option<Vec<usize>> {
+    let mut chosen = Vec::with_capacity(inputs.len());
+    let mut used = BTreeSet::new();
+    if search_matching_indices(inputs, marking, 0, &mut used, &mut chosen) {
+        Some(chosen)
+    } else {
+        None
+    }
+}
+
+fn search_matching_indices(
+    inputs: &[InputPort<GuardTag>],
+    marking: &Marking<KernelToken>,
+    port_idx: usize,
+    used: &mut BTreeSet<(PlaceId, usize)>,
+    chosen: &mut Vec<usize>,
+) -> bool {
+    let Some(port) = inputs.get(port_idx) else {
+        return true;
+    };
+    let place = port.place();
+    let tokens = marking.tokens_at(place);
+    for (token_idx, token) in tokens.iter().enumerate() {
+        if used.contains(&(place, token_idx)) {
+            continue;
+        }
+        if let Some(guard) = port.guard()
+            && !token.matches_guard(guard)
+        {
+            continue;
+        }
+        let _ = used.insert((place, token_idx));
+        chosen.push(token_idx);
+        if search_matching_indices(inputs, marking, port_idx + 1, used, chosen) {
+            return true;
+        }
+        let _ = chosen.pop();
+        let _ = used.remove(&(place, token_idx));
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use symbiote_context::ContextId;
+    use symbiote_event_log::{EventId, Proposal, Refusal};
+    use symbiote_petri::{
+        GuardTag, InputPort, Marking, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
+    };
+
+    use super::{ExecutionState, find_matching_indices};
+    use crate::domain::{
+        CapabilityId, INITIAL_REVISION_ID, JobId, KernelToken, ROOT_SCOPE_ID, SessionId,
+    };
+    use crate::protocol::Command;
+
+    #[test]
+    fn default_execution_state_is_unstarted_and_empty() {
+        let state = ExecutionState::default();
+        let view = state.view();
+        assert_eq!(view.session_id(), None);
+        assert_eq!(view.admission_count(), 0);
+        assert_eq!(view.created_jobs(), Vec::new());
+        assert_eq!(view.ready_atomic_transitions(), Vec::new());
+        assert_eq!(view.ready_composite_entries(), Vec::new());
+        assert_eq!(view.ready_composite_exits(), Vec::new());
+        assert_eq!(view.pending_expansions(), Vec::new());
+        assert_eq!(view.unmatched_guarded_tokens(), Vec::new());
+        assert_eq!(view.scope_rollup(), Vec::new());
+        assert!(!view.is_root_exited());
+        assert_eq!(view.root_exit_tokens(), Vec::new());
+        assert_eq!(view.job(JobId::const_new::<1>()), None);
+        assert_eq!(view.scope_revision(ROOT_SCOPE_ID), None);
+        assert_eq!(view.scope_marking(ROOT_SCOPE_ID), None);
+        assert_eq!(view.late_notifications(JobId::const_new::<1>()), &[]);
+        assert_eq!(view.event_log().len(), 0);
+        assert_eq!(state.event_log().len(), 0);
+    }
+
+    #[test]
+    fn find_matching_indices_backtracks_across_shared_place_ports() {
+        let checked =
+            EventId::try_new(1, 1).ok().zip(EventId::try_new(1, 2).ok()).map(|(e1, e2)| {
+                let p1 = PlaceId::const_new::<1>();
+                let g1 = GuardTag::const_new::<1>();
+                let g2 = GuardTag::const_new::<2>();
+                let ctx = ContextId::const_new::<1>();
+                let mut marking = Marking::empty();
+                // Token 0 matches both unguarded port 0 and guarded port 1 (G2).
+                // Token 1 matches only unguarded port 0.
+                // Port 0 first tries token 0, fails port 1, backtracks to token 1, then port 1 picks token 0.
+                marking.push(p1, KernelToken::new(e1, ctx, g2));
+                marking.push(p1, KernelToken::new(e2, ctx, g1));
+
+                let inputs =
+                    vec![InputPort::dependency(p1, None), InputPort::control(p1, Some(g2))];
+                assert_eq!(find_matching_indices(&inputs, &marking), Some(vec![1, 0]));
+
+                let impossible = vec![InputPort::dependency(p1, Some(GuardTag::const_new::<9>()))];
+                assert_eq!(find_matching_indices(&impossible, &marking), None);
+            });
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn witnessed_transition_accessors_and_event_capacity_enforcement() {
+        let p1 = PlaceId::const_new::<1>();
+        let p2 = PlaceId::const_new::<2>();
+        let t1 = TransitionId::const_new::<1>();
+        let cap = CapabilityId::const_new::<1>();
+        let wf = Transition::try_atomic(t1, vec![InputPort::dependency(p1, None)], vec![p2], cap)
+            .ok()
+            .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+            .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
+        let e1 = EventId::try_new(1, 1).ok();
+        let e2 = EventId::try_new(1, 2).ok();
+        let checked =
+            wf.zip(e1.zip(e2)).map(|(wf, (e1, e2))| {
+                let mut state = ExecutionState::with_max_events(1);
+                let cmd = Command::StartSession {
+                    session: SessionId::const_new::<1>(),
+                    workflow: wf,
+                    initial_context_id: ContextId::const_new::<1>(),
+                    entry_outcome: GuardTag::const_new::<1>(),
+                };
+                let witnessed = state.validate_command(e1, cmd.clone()).ok();
+                assert_eq!(witnessed.as_ref().map(super::WitnessedTransition::event_id), Some(e1));
+                assert!(witnessed.as_ref().is_some_and(|w| matches!(
+                    w.fact(),
+                    crate::protocol::Fact::SessionStarted { .. }
+                )));
+
+                assert!(state.apply(Proposal::new(e1, cmd)).is_ok());
+                // Second event exceeds max_events = 1 and is refused without mutating state.
+                let create = Command::CreateJob {
+                    scope: ROOT_SCOPE_ID,
+                    job: JobId::const_new::<1>(),
+                    transition: t1,
+                    selected_indices: vec![0],
+                };
+                assert_eq!(state.apply(Proposal::new(e2, create)), Err(Refusal::CapacityExceeded));
+                assert_eq!(state.view().job(JobId::const_new::<1>()), None);
+                assert_eq!(state.view().scope_revision(ROOT_SCOPE_ID), Some(INITIAL_REVISION_ID));
+                assert!(state.view().scope_marking(ROOT_SCOPE_ID).is_some());
+            });
+        assert_eq!(checked, Some(()));
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use proptest::prelude::*;
+    use symbiote_context::ContextId;
+    use symbiote_event_log::{EventId, Proposal};
+    use symbiote_petri::{
+        GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
+    };
+
+    use super::ExecutionState;
+    use crate::domain::{CapabilityId, JobId, ROOT_SCOPE_ID, SessionId};
+    use crate::protocol::Command;
+
+    fn check_replay_round_trip(session_raw: u64, job_raw: u64, ctx_raw: u64, tag_raw: u16) {
+        let p1 = PlaceId::const_new::<1>();
+        let p2 = PlaceId::const_new::<2>();
+        let t1 = TransitionId::const_new::<1>();
+        let cap = CapabilityId::const_new::<1>();
+        let wf = Transition::try_atomic(t1, vec![InputPort::dependency(p1, None)], vec![p2], cap)
+            .ok()
+            .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+            .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
+        let ids = SessionId::try_new(session_raw)
+            .ok()
+            .zip(JobId::try_new(job_raw).ok())
+            .zip(ContextId::try_new(ctx_raw).ok())
+            .zip(GuardTag::try_new(tag_raw).ok());
+        let events = EventId::try_new(1, 1)
+            .ok()
+            .zip(EventId::try_new(1, 2).ok())
+            .zip(EventId::try_new(1, 3).ok())
+            .zip(EventId::try_new(1, 4).ok())
+            .zip(EventId::try_new(1, 5).ok());
+        let checked = wf.zip(ids.zip(events)).map(
+            |(wf, ((((session, job), ctx), tag), ((((e1, e2), e3), e4), e5)))| {
+                let mut state = ExecutionState::new();
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            e1,
+                            Command::StartSession {
+                                session,
+                                workflow: wf,
+                                initial_context_id: ctx,
+                                entry_outcome: tag,
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            e2,
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job,
+                                transition: t1,
+                                selected_indices: vec![0],
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(state.apply(Proposal::new(e3, Command::SubmitJob { job })).is_ok());
+                assert_eq!(state.view().admission_count(), 1);
+                assert!(state.apply(Proposal::new(e4, Command::MarkRunning { job })).is_ok());
+                assert_eq!(state.view().admission_count(), 1);
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            e5,
+                            Command::ReportSuccess {
+                                job,
+                                outcome: tag,
+                                output_context_id: ctx,
+                                proposed_expansion: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert_eq!(state.view().admission_count(), 0);
+                assert!(state.view().is_root_exited());
+                assert_eq!(ExecutionState::replay(state.event_log().accepted()), Ok(state));
+            },
+        );
+        assert_eq!(checked, Some(()));
+    }
+
+    proptest! {
+        #[test]
+        fn replay_reproduces_identical_state_across_random_ids(
+            session_raw in 1u64..=10_000,
+            job_raw in 1u64..=10_000,
+            ctx_raw in 1u64..=10_000,
+            tag_raw in 1u16..=1024,
+        ) {
+            check_replay_round_trip(session_raw, job_raw, ctx_raw, tag_raw);
+        }
+    }
+}

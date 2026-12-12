@@ -9,6 +9,7 @@
 mod domain;
 mod proofs;
 mod protocol;
+mod state;
 
 pub use crate::domain::{
     CapabilityId, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase, KernelToken, ROOT_SCOPE_ID,
@@ -21,3 +22,4 @@ pub use crate::protocol::{
     Command, CreatedJobSummary, Fact, JobRecord, KernelError, ReadyTransition, ScopeRollup,
     UnmatchedDataToken,
 };
+pub use crate::state::{ExecutionState, ExecutionView, WitnessedTransition};
