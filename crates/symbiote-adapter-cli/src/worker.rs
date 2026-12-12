@@ -6,13 +6,90 @@ use symbiote_atlas::PatternId;
 use symbiote_kernel::{FailureKind, JobId};
 use symbiote_runtime::{DispatchedJob, WorkerError, WorkerPort, WorkerReport};
 
-use crate::envelope::{parse_provider_response, render_job_prompt};
+use crate::envelope::parse_provider_response;
 use crate::provider::{
-    CliGatewayError, CliProviderConfig, PromptText, build_command_spec, extract_cli_assistant_text,
+    CliGatewayError, CliProviderConfig, CliProviderKind, PromptText, build_command_spec,
+    extract_cli_assistant_text,
 };
-use crate::runner::ProcessRunner;
+use crate::routing::{CapabilityTaskRouter, SyntheticOutcome, TaskRoute, render_routed_job_prompt};
+use crate::runner::{CommandSpec, ProcessOutput, ProcessRunner};
 
-/// [`WorkerPort`] adapter that executes atomic `Job`s through a local CLI provider.
+enum PreparedCliJob {
+    Synthetic(SyntheticOutcome),
+    Command(CommandSpec),
+}
+
+fn prepare_cli_job(
+    config: &CliProviderConfig,
+    catalog_ids: &[PatternId],
+    task_router: &CapabilityTaskRouter,
+    job: &DispatchedJob<String>,
+) -> Result<PreparedCliJob, FailureKind> {
+    let capability = *job.input.capability();
+    let (instructions, working_dir_override) = match task_router.get(capability) {
+        Some(TaskRoute::Synthetic(outcome)) => {
+            return Ok(PreparedCliJob::Synthetic(outcome.clone()));
+        }
+        Some(TaskRoute::Cli(route)) => (route.instructions(), route.working_dir()),
+        None => (None, None),
+    };
+
+    let Ok(prompt) = PromptText::try_new(render_routed_job_prompt(job, catalog_ids, instructions))
+    else {
+        return Err(FailureKind::ValidationRejected);
+    };
+
+    let mut spec = build_command_spec(config, &prompt);
+    if let Some(dir) = working_dir_override {
+        spec.working_dir = Some(dir.clone());
+    }
+    Ok(PreparedCliJob::Command(spec))
+}
+
+fn synthetic_report(job_id: JobId, synthetic: &SyntheticOutcome) -> WorkerReport<String> {
+    WorkerReport::Succeeded {
+        job: job_id,
+        outcome: synthetic.outcome(),
+        context_delta: synthetic.context_delta().items().to_vec(),
+        expansion: None,
+    }
+}
+
+fn translate_cli_output(
+    provider: CliProviderKind,
+    job_id: JobId,
+    output: &ProcessOutput,
+) -> WorkerReport<String> {
+    if !output.exit.is_success() {
+        return WorkerReport::Failed { job: job_id, reason: FailureKind::CapabilityError };
+    }
+
+    let assistant_text = match extract_cli_assistant_text(provider, &output.stdout) {
+        Ok(text) => text,
+        Err(CliGatewayError::ProviderReportedError(_)) => {
+            return WorkerReport::Failed { job: job_id, reason: FailureKind::CapabilityError };
+        }
+        Err(
+            CliGatewayError::EmptyOutput
+            | CliGatewayError::MalformedProviderOutput(_)
+            | CliGatewayError::MissingAssistantText,
+        ) => {
+            return WorkerReport::Failed { job: job_id, reason: FailureKind::ValidationRejected };
+        }
+    };
+
+    match parse_provider_response(&assistant_text) {
+        Ok(parsed) => WorkerReport::Succeeded {
+            job: job_id,
+            outcome: parsed.outcome,
+            context_delta: parsed.context_delta.items().to_vec(),
+            expansion: parsed.expansion,
+        },
+        Err(_) => WorkerReport::Failed { job: job_id, reason: FailureKind::ValidationRejected },
+    }
+}
+
+/// [`WorkerPort`] adapter that executes atomic `Job`s synchronously through a local CLI provider.
 ///
 /// Defers subprocess invocation until [`WorkerPort::poll_report`] drains the
 /// queued `Started` report so pre-execution [`WorkerPort::send_cancel`] calls
@@ -23,6 +100,7 @@ pub struct CliWorkerPort<R> {
     config: CliProviderConfig,
     runner: R,
     catalog_ids: Vec<PatternId>,
+    task_router: CapabilityTaskRouter,
     pending: VecDeque<DispatchedJob<String>>,
     reports: VecDeque<WorkerReport<String>>,
     cancelled: BTreeSet<JobId>,
@@ -36,10 +114,18 @@ impl<R> CliWorkerPort<R> {
             config,
             runner,
             catalog_ids,
+            task_router: CapabilityTaskRouter::new(),
             pending: VecDeque::new(),
             reports: VecDeque::new(),
             cancelled: BTreeSet::new(),
         }
+    }
+
+    /// Attach a per-capability [`CapabilityTaskRouter`] to this worker port.
+    #[must_use]
+    pub fn with_task_router(mut self, task_router: CapabilityTaskRouter) -> Self {
+        self.task_router = task_router;
+        self
     }
 
     /// Borrow the active [`CliProviderConfig`].
@@ -75,6 +161,20 @@ impl<R> CliWorkerPort<R> {
         self.catalog_ids = catalog_ids;
     }
 
+    /// Borrow the active [`CapabilityTaskRouter`].
+    #[inline]
+    #[must_use]
+    pub const fn task_router(&self) -> &CapabilityTaskRouter {
+        &self.task_router
+    }
+
+    /// Mutably borrow the active [`CapabilityTaskRouter`].
+    #[inline]
+    #[must_use]
+    pub const fn task_router_mut(&mut self) -> &mut CapabilityTaskRouter {
+        &mut self.task_router
+    }
+
     /// Return the number of dispatched `Job`s still waiting to execute.
     #[inline]
     #[must_use]
@@ -85,54 +185,19 @@ impl<R> CliWorkerPort<R> {
 
 impl<R: ProcessRunner> CliWorkerPort<R> {
     fn execute_job(&mut self, job: &DispatchedJob<String>) -> WorkerReport<String> {
-        let Ok(prompt) = PromptText::try_new(render_job_prompt(job, &self.catalog_ids)) else {
-            return WorkerReport::Failed {
-                job: job.job_id,
-                reason: FailureKind::ValidationRejected,
-            };
+        let spec = match prepare_cli_job(&self.config, &self.catalog_ids, &self.task_router, job) {
+            Ok(PreparedCliJob::Synthetic(outcome)) => {
+                return synthetic_report(job.job_id, &outcome);
+            }
+            Ok(PreparedCliJob::Command(spec)) => spec,
+            Err(reason) => return WorkerReport::Failed { job: job.job_id, reason },
         };
-        let spec = build_command_spec(&self.config, &prompt);
 
         let Ok(output) = self.runner.run(&spec) else {
             return WorkerReport::Failed { job: job.job_id, reason: FailureKind::CapabilityError };
         };
 
-        if !output.exit.is_success() {
-            return WorkerReport::Failed { job: job.job_id, reason: FailureKind::CapabilityError };
-        }
-
-        let assistant_text = match extract_cli_assistant_text(self.config.provider, &output.stdout)
-        {
-            Ok(text) => text,
-            Err(CliGatewayError::ProviderReportedError(_)) => {
-                return WorkerReport::Failed {
-                    job: job.job_id,
-                    reason: FailureKind::CapabilityError,
-                };
-            }
-            Err(
-                CliGatewayError::EmptyOutput
-                | CliGatewayError::MalformedProviderOutput(_)
-                | CliGatewayError::MissingAssistantText,
-            ) => {
-                return WorkerReport::Failed {
-                    job: job.job_id,
-                    reason: FailureKind::ValidationRejected,
-                };
-            }
-        };
-
-        match parse_provider_response(&assistant_text) {
-            Ok(parsed) => WorkerReport::Succeeded {
-                job: job.job_id,
-                outcome: parsed.outcome,
-                context_delta: parsed.context_delta.items().to_vec(),
-                expansion: parsed.expansion,
-            },
-            Err(_) => {
-                WorkerReport::Failed { job: job.job_id, reason: FailureKind::ValidationRejected }
-            }
-        }
+        translate_cli_output(self.config.provider, job.job_id, &output)
     }
 }
 
@@ -167,6 +232,8 @@ impl<R: ProcessRunner> WorkerPort<String> for CliWorkerPort<R> {
 
 #[cfg(test)]
 mod tests {
+    use core::str::FromStr;
+
     use symbiote_atlas::{PatternId, sequence};
     use symbiote_context::{Context, EffectiveInput};
     use symbiote_kernel::{CapabilityId, FailureKind, JobId, ROOT_SCOPE_ID};
@@ -174,8 +241,11 @@ mod tests {
     use symbiote_runtime::{DispatchedJob, ExpansionProposal, WorkerPort, WorkerReport};
 
     use super::CliWorkerPort;
-    use crate::provider::{CliProviderConfig, CliProviderKind};
-    use crate::runner::{ExitCode, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput};
+    use crate::provider::{CliProviderConfig, CliProviderKind, PromptText};
+    use crate::routing::{CapabilityTaskRouter, CliTaskRoute, SyntheticOutcome, TaskRoute};
+    use crate::runner::{
+        ExitCode, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput, WorkingDir,
+    };
 
     fn make_job(
         job_id: JobId,
@@ -336,6 +406,97 @@ mod tests {
                 assert_eq!(port.poll_report(), None);
                 assert_eq!(port.runner().recorded(), []);
                 assert_eq!(port.runner().remaining(), 1);
+            }
+
+            #[test]
+            fn applies_per_capability_cli_routes_and_synthetic_outcomes() {
+                let setup = PromptText::from_str("Work in task worktree A.")
+                    .ok()
+                    .zip(WorkingDir::from_str("/workspace/wt-task-a").ok())
+                    .zip(Context::try_new(vec!["joined-ok".to_owned()]).ok());
+
+                let checked = setup.map(|((instr, dir), delta)| {
+                    let mut router = CapabilityTaskRouter::new();
+                    assert_eq!(
+                        router.insert(
+                            CapabilityId::const_new::<10>(),
+                            TaskRoute::Cli(
+                                CliTaskRoute::with_instructions(instr)
+                                    .with_working_dir_override(dir.clone()),
+                            ),
+                        ),
+                        Ok(None)
+                    );
+                    assert_eq!(
+                        router.insert(
+                            CapabilityId::const_new::<20>(),
+                            TaskRoute::Synthetic(SyntheticOutcome::new(
+                                GuardTag::const_new::<3>(),
+                                delta,
+                            )),
+                        ),
+                        Ok(None)
+                    );
+
+                    let mut runner = FakeProcessRunner::new();
+                    runner.push_stdout(
+                        r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"outcome\":1,\"context_delta\":[\"cli-done\"]}"}}"#,
+                    );
+                    let mut port = CliWorkerPort::new(CliProviderConfig::codex(), runner, Vec::new())
+                        .with_task_router(router);
+                    assert_eq!(port.task_router().len(), 2);
+                    assert_eq!(port.task_router_mut().len(), 2);
+
+                    // Routed CLI capability gets custom instructions and WorkingDir override.
+                    let cli_job = make_job(
+                        JobId::const_new::<1>(),
+                        CapabilityId::const_new::<10>(),
+                        vec!["seed"],
+                    );
+                    assert_eq!(port.dispatch(cli_job), Ok(()));
+                    assert_eq!(
+                        port.poll_report(),
+                        Some(WorkerReport::Started { job: JobId::const_new::<1>() })
+                    );
+                    assert_eq!(
+                        port.poll_report(),
+                        Some(WorkerReport::Succeeded {
+                            job: JobId::const_new::<1>(),
+                            outcome: GuardTag::const_new::<1>(),
+                            context_delta: vec!["cli-done".to_owned()],
+                            expansion: None,
+                        })
+                    );
+
+                    // Routed Synthetic capability resolves without spawning any process.
+                    let syn_job = make_job(
+                        JobId::const_new::<2>(),
+                        CapabilityId::const_new::<20>(),
+                        vec![],
+                    );
+                    assert_eq!(port.dispatch(syn_job), Ok(()));
+                    assert_eq!(
+                        port.poll_report(),
+                        Some(WorkerReport::Started { job: JobId::const_new::<2>() })
+                    );
+                    assert_eq!(
+                        port.poll_report(),
+                        Some(WorkerReport::Succeeded {
+                            job: JobId::const_new::<2>(),
+                            outcome: GuardTag::const_new::<3>(),
+                            context_delta: vec!["joined-ok".to_owned()],
+                            expansion: None,
+                        })
+                    );
+                    assert_eq!(port.poll_report(), None);
+
+                    let recorded = port.runner().recorded();
+                    assert_eq!(recorded.len(), 1);
+                    assert_eq!(recorded[0].working_dir, Some(dir));
+                    assert!(recorded[0].stdin.contains("Work in task worktree A."));
+                    assert!(recorded[0].stdin.contains("seed"));
+                });
+                assert_eq!(checked, Some(()));
             }
         }
     }
