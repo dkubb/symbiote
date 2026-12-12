@@ -9,9 +9,11 @@
 
 extern crate alloc;
 
+mod combinators;
 mod id;
 mod pattern;
 
+pub use crate::combinators::{CombinatorError, sequence, sequence_place_count};
 pub use crate::id::{PatternId, PatternVersion};
 pub use crate::pattern::Pattern;
 #[cfg(feature = "schemars")]

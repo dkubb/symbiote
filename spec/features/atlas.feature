@@ -41,3 +41,14 @@ Feature: Externalized WorkflowNet Pattern Catalog and Combinators
       When pattern_json_schema runs for String actions and GuardTag guards
       Then the schema title is Pattern with additionalProperties set to false
       And the schema defines id, version, and workflow properties
+
+  Rule: Pure combinators produce validated WorkflowNet values with Z3-verified bounds
+
+    @ATLAS-07
+    Scenario: sequence builds a linear WorkflowNet and rejects empty or oversized inputs
+      Given action lists of length 0, 3, 255, and 256
+      When sequence runs on each action list
+      Then length 3 produces a linear WorkflowNet with 4 places and 3 transitions
+      And length 255 succeeds at MAX_PLACES
+      And length 0 fails with EmptySteps
+      And length 256 fails with PlaceLimitExceeded

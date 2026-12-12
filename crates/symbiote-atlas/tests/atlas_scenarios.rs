@@ -4,9 +4,12 @@
 
 use std::error::Error;
 
-use symbiote_atlas::{Pattern, PatternId, PatternVersion, pattern_json_schema};
+use symbiote_atlas::{
+    CombinatorError, Pattern, PatternId, PatternVersion, pattern_json_schema, sequence,
+    sequence_place_count,
+};
 use symbiote_petri::{
-    GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
+    GuardTag, InputPort, MAX_PLACES, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -137,4 +140,26 @@ fn atlas_06_pattern_json_schema_exports_closed_object() {
     assert!(props.is_some_and(|map| {
         map.contains_key("id") && map.contains_key("version") && map.contains_key("workflow")
     }));
+}
+
+/// Scenario `@ATLAS-07`: `sequence` builds a linear `WorkflowNet` and rejects empty or oversized inputs.
+#[test]
+fn atlas_07_sequence_combinator_and_bounds() -> TestResult {
+    assert_eq!(sequence::<&str>(Vec::new()), Err(CombinatorError::EmptySteps));
+    assert_eq!(sequence_place_count(3), Some(4));
+
+    let linear = sequence(vec!["plan", "build", "check"])?;
+    assert_eq!(linear.net().places().len(), 4);
+    assert_eq!(linear.net().transitions().len(), 3);
+    assert_eq!(linear.entry(), PlaceId::const_new::<1>());
+    assert_eq!(linear.exit(), PlaceId::const_new::<4>());
+
+    let max_linear = sequence((0..(MAX_PLACES - 1)).collect())?;
+    assert_eq!(max_linear.net().places().len(), MAX_PLACES);
+
+    assert_eq!(
+        sequence((0..MAX_PLACES).collect()),
+        Err(CombinatorError::PlaceLimitExceeded { required: MAX_PLACES + 1, max: MAX_PLACES })
+    );
+    Ok(())
 }
