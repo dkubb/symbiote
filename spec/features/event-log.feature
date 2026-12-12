@@ -86,3 +86,10 @@ Feature: Causal EventLog admission
     Then both calls succeed and EventId 2:1 is permanently rejected
     And submitting EventId 2:1 returns Refusal::RepeatedRejectedId
     And calling EventLog::record_rejected for accepted EventId 1:1 returns Refusal::RepeatedAcceptedId
+
+  @EL-12
+  Scenario: Snapshot accepted and rejected EventIds for recovery verification
+    Given an EventLog containing accepted EventIds 1:1 and 2:1 and rejected EventId 3:1
+    When the caller calls EventLog::snapshot_ids
+    Then the snapshot exposes accepted [1:1, 2:1] and rejected {3:1}
+    And restoring into a fresh EventLog reproduces an identical EventLogIdSnapshot

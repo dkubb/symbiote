@@ -333,6 +333,59 @@ fn el11_record_rejected_preserves_disjointness_and_is_idempotent()
     Ok(())
 }
 
+#[test]
+fn el12_snapshot_ids_round_trips_through_recovery() -> Result<(), Box<dyn std::error::Error>> {
+    let mut source = EventLog::<TestFact>::new();
+    let e1 = EventId::try_new(1, 1)?;
+    let e2 = EventId::try_new(2, 1)?;
+    let rejected = EventId::try_new(3, 1)?;
+    let missing = EventId::try_new(9, 9)?;
+
+    source.admit(Proposal::new(e1, TestFact::root("one")), accept_all())?;
+    source.admit(Proposal::new(e2, TestFact::with_causes("two", vec![e1])), accept_all())?;
+    drop(
+        source.admit(
+            Proposal::new(rejected, TestFact::with_causes("bad", vec![missing])),
+            accept_all(),
+        ),
+    );
+
+    let snap = source.snapshot_ids();
+    assert_eq!(snap.accepted(), &[e1, e2]);
+    assert!(snap.rejected().contains(&rejected));
+    assert_eq!(snap.rejected().len(), 1);
+    assert_eq!(snap.clone(), snap);
+    assert_ne!(format!("{snap:?}"), "");
+
+    let mut recovered = EventLog::<TestFact>::new();
+    for item in source.accepted() {
+        recovered.restore_accepted(item.id(), item.payload().clone())?;
+    }
+    for &rej in snap.rejected() {
+        recovered.record_rejected(rej)?;
+    }
+
+    assert_eq!(recovered.snapshot_ids(), snap);
+    assert_eq!(recovered, source);
+    Ok(())
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn snapshot_ids_serde_round_trips() -> Result<(), Box<dyn std::error::Error>> {
+    let mut log = EventLog::<TestFact>::new();
+    let e1 = EventId::try_new(1, 1)?;
+    let e2 = EventId::try_new(2, 1)?;
+    log.admit(Proposal::new(e1, TestFact::root("one")), accept_all())?;
+    log.record_rejected(e2)?;
+
+    let snap = log.snapshot_ids();
+    let json = serde_json::to_string(&snap)?;
+    let decoded: symbiote_event_log::EventLogIdSnapshot = serde_json::from_str(&json)?;
+    assert_eq!(decoded, snap);
+    Ok(())
+}
+
 #[cfg(feature = "serde")]
 #[test]
 fn accepted_serializes_without_diagnostic_metadata() -> Result<(), Box<dyn std::error::Error>> {

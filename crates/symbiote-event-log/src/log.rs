@@ -58,6 +58,30 @@ impl<E> Accepted<E> {
     }
 }
 
+/// Snapshot of accepted and rejected [`EventId`]s for durable recovery checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct EventLogIdSnapshot {
+    accepted: Vec<EventId>,
+    rejected: BTreeSet<EventId>,
+}
+
+impl EventLogIdSnapshot {
+    /// Return accepted [`EventId`]s in append order.
+    #[inline]
+    #[must_use]
+    pub fn accepted(&self) -> &[EventId] {
+        &self.accepted
+    }
+
+    /// Return permanently consumed rejected [`EventId`]s.
+    #[inline]
+    #[must_use]
+    pub const fn rejected(&self) -> &BTreeSet<EventId> {
+        &self.rejected
+    }
+}
+
 verin::verus! {
     /// Scan `cause_depths[idx..]` for the maximum [`CausalDepth`].
     #[must_use]
@@ -319,6 +343,15 @@ impl<E> EventLog<E> {
         }
         self.rejected.insert(id);
         Ok(())
+    }
+
+    /// Return a snapshot of accepted and rejected [`EventId`]s.
+    #[must_use]
+    pub fn snapshot_ids(&self) -> EventLogIdSnapshot {
+        EventLogIdSnapshot {
+            accepted: self.accepted.iter().map(Accepted::id).collect(),
+            rejected: self.rejected.clone(),
+        }
     }
 
     fn validate_causal<D>(
