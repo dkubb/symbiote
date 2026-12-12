@@ -80,6 +80,24 @@ pub enum JobPhase {
     Retried,
 }
 
+/// Closed output-return state of a `ScopeInstance`.
+///
+/// Tracks only whether a child `ScopeInstance` has already returned its `exit`
+/// `Token` to its parent via `ExitComposite`, or whether the root `ScopeInstance`
+/// holds at least one `Token` on its `exit` `Place`. Returning composite output
+/// never retires the `ScopeInstance` or blocks remaining enabled `Transition`s,
+/// open `Job`s, pending `Splice`s, or `Terminal` side-branches.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ScopeOutputState {
+    /// The `ScopeInstance` has not yet returned its `exit` output.
+    #[verin(wire = "pending")]
+    Pending,
+    /// The `ScopeInstance` has already returned its `exit` output.
+    #[verin(wire = "returned")]
+    Returned,
+}
+
 /// Closed classification of a non-success `Job` termination reason.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -236,6 +254,23 @@ verin::verus! {
         }
     }
 
+    impl ScopeOutputState {
+        /// Specification predicate: `true` when this `ScopeInstance` has returned its `exit` output.
+        pub open spec fn spec_is_returned(self) -> bool {
+            matches!(self, ScopeOutputState::Returned)
+        }
+
+        /// Return `true` when this `ScopeInstance` has returned its `exit` output.
+        #[inline]
+        #[must_use]
+        pub const fn is_returned(self) -> (out: bool)
+            ensures
+                out == self.spec_is_returned(),
+        {
+            matches!(self, Self::Returned)
+        }
+    }
+
     impl JobPhase {
         /// Specification predicate: `true` when this phase holds one admission capacity unit.
         pub open spec fn spec_is_admitted(self) -> bool {
@@ -312,7 +347,8 @@ mod tests {
 
     use super::{
         CapabilityId, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase, ROOT_SCOPE_ID,
-        RetrySafetyEvidence, RetrySafetyKind, RevisionId, ScopeInstanceId, SessionId,
+        RetrySafetyEvidence, RetrySafetyKind, RevisionId, ScopeInstanceId, ScopeOutputState,
+        SessionId,
     };
 
     const MAX_I64_U64: u64 = 9_223_372_036_854_775_807;
@@ -397,6 +433,26 @@ mod tests {
     }
 
     #[test]
+    fn scope_output_state_closed_set_and_predicate() {
+        assert_eq!(ScopeOutputState::members().len(), 2);
+        for (idx, &state) in ScopeOutputState::members().iter().enumerate() {
+            assert_eq!(state.index(), idx);
+            assert_eq!(*state.refined_index().as_inner(), idx);
+            assert_eq!(ScopeOutputState::verus_from_index(idx), Some(state));
+            assert_eq!(ScopeOutputState::parse(state.as_str()), Ok(state));
+            assert_eq!(ScopeOutputState::from_str(state.as_str()), Ok(state));
+            assert_eq!(ScopeOutputState::verus_parse_bytes(state.as_str().as_bytes()), Some(state));
+            assert_eq!(state.to_string(), state.as_str());
+        }
+        assert_eq!(ScopeOutputState::verus_from_index(2), None);
+        assert_eq!(ScopeOutputState::verus_parse_bytes(b"unknown"), None);
+        assert!(ScopeOutputState::parse("unknown").is_err());
+        assert!(ScopeOutputState::from_str("unknown").is_err());
+        assert!(!ScopeOutputState::Pending.is_returned());
+        assert!(ScopeOutputState::Returned.is_returned());
+    }
+
+    #[test]
     fn failure_kind_and_retry_safety_evidence_round_trip() {
         assert_eq!(FailureKind::members().len(), 4);
         for (idx, &kind) in FailureKind::members().iter().enumerate() {
@@ -451,6 +507,10 @@ mod tests {
         let phase = JobPhase::CancelObserved;
         let phase_json = serde_json::to_string(&phase)?;
         assert_eq!(serde_json::from_str::<JobPhase>(&phase_json)?, phase);
+
+        let output_state = ScopeOutputState::Returned;
+        let output_json = serde_json::to_string(&output_state)?;
+        assert_eq!(serde_json::from_str::<ScopeOutputState>(&output_json)?, output_state);
         Ok(())
     }
 
@@ -470,7 +530,7 @@ mod proptests {
 
     use super::{
         CapabilityId, JobId, RetrySafetyEvidence, RetrySafetyKind, RevisionId, ScopeInstanceId,
-        SessionId,
+        ScopeOutputState, SessionId,
     };
 
     const MAX_I64_U64: u64 = 9_223_372_036_854_775_807;
@@ -499,6 +559,15 @@ mod proptests {
             let policy = RetrySafetyEvidence::explicit_policy(id);
             prop_assert_eq!(policy.kind(), RetrySafetyKind::ExplicitPolicy);
             prop_assert_eq!(policy.proof_id(), id);
+        }
+
+        #[test]
+        fn scope_output_state_index_and_predicate_match(idx in 0usize..=4) {
+            let parsed = ScopeOutputState::verus_from_index(idx);
+            prop_assert_eq!(parsed.is_some(), idx < 2);
+            if let Some(state) = parsed {
+                prop_assert_eq!(state.is_returned(), state == ScopeOutputState::Returned);
+            }
         }
     }
 }
