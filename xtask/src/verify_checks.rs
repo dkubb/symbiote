@@ -1459,7 +1459,8 @@ fn normalize_relative_link_target(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::PathBuf;
+    use std::io;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
@@ -1475,6 +1476,7 @@ mod tests {
     };
 
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    const MAX_TEMP_DIR_ATTEMPTS: usize = 64;
 
     struct TempDir {
         path: PathBuf,
@@ -1482,12 +1484,34 @@ mod tests {
 
     impl TempDir {
         fn new(label: &str) -> Result<Self, String> {
-            let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("symbiote-xtask-{label}-{}-{id}", std::process::id()));
-            fs::create_dir_all(&path)
-                .map_err(|err| format!("failed to create temp dir `{}`: {err}", path.display()))?;
-            Ok(Self { path })
+            Self::create_in(&std::env::temp_dir(), label, &TEMP_COUNTER, MAX_TEMP_DIR_ATTEMPTS)
+        }
+
+        fn create_in(
+            base: &Path,
+            label: &str,
+            counter: &AtomicU64,
+            max_attempts: usize,
+        ) -> Result<Self, String> {
+            let pid = std::process::id();
+            for _ in 0..max_attempts {
+                let id = counter.fetch_add(1, Ordering::Relaxed);
+                let path = base.join(format!("symbiote-xtask-{label}-{pid}-{id}"));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Ok(Self { path }),
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(err) => {
+                        return Err(format!(
+                            "failed to create temp dir `{}`: {err}",
+                            path.display()
+                        ));
+                    }
+                }
+            }
+            Err(format!(
+                "failed to create exclusive temp dir under `{}` after {max_attempts} attempts",
+                base.display()
+            ))
         }
 
         fn write(&self, rel: &str, content: &str) -> Result<(), String> {
@@ -2047,6 +2071,44 @@ Ignore `[fake](missing.md)`.
         );
         assert_eq!(check_verin_crates_enable_verus_with_allowlist(&dir.path, &[]), Ok(()));
 
+        Ok(())
+    }
+
+    #[test]
+    fn temp_dir_preserves_preexisting_marker_on_collision_and_early_error() -> Result<(), String> {
+        let sandbox = TempDir::new("collision-sandbox")?;
+        let pid = std::process::id();
+        let colliding = sandbox.path.join(format!("symbiote-xtask-audit-{pid}-0"));
+        let marker = colliding.join("owner");
+        fs::create_dir(&colliding).map_err(|err| err.to_string())?;
+        fs::write(&marker, b"previous owner").map_err(|err| err.to_string())?;
+
+        // 1. Early-error startup (exhausted retry budget): Drop is never armed.
+        assert!(TempDir::create_in(&sandbox.path, "audit", &AtomicU64::new(0), 1).is_err());
+        assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
+
+        // 2. Normal completion: retries past colliding candidate, cleans only owned dir.
+        let owned = TempDir::create_in(&sandbox.path, "audit", &AtomicU64::new(0), 4)?;
+        let owned_path = owned.path.clone();
+        assert_ne!(owned_path, colliding);
+        owned.write("crates/demo/src/lib.rs", "pub fn ok() {}\n")?;
+        assert_eq!(check_no_personal_paths(&owned.path), Ok(()));
+        drop(owned);
+        assert!(!owned_path.exists());
+        assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
+
+        // 3. Early-error exit after exclusive creation (check fails): owned dir cleaned up,
+        //    colliding pre-existing marker preserved.
+        let owned_err = TempDir::create_in(&sandbox.path, "audit", &AtomicU64::new(0), 4)?;
+        let err_path = owned_err.path.clone();
+        owned_err.write(
+            "crates/demo/src/lib.rs",
+            concat!("const P: &str = \"", "/", "Users", "/alice/dev\";\n"),
+        )?;
+        assert!(check_no_personal_paths(&owned_err.path).is_err());
+        drop(owned_err);
+        assert!(!err_path.exists());
+        assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
         Ok(())
     }
 }
