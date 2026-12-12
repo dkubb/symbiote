@@ -148,14 +148,14 @@ tasks:
 - id: T-BUG-VERIN-PROPTEST-UNIFY
   title: Fix ValidBearerToken Debug under verin/proptest feature unification and ratchet CI check
   description: 'Confirmed bug from Continuous DST Hunter Wave 6 (surface-hardening): cargo check -p symbiote-adapter-llm -p symbiote-plan --features symbiote-plan/proptest fails with E0277 because private secret wrapper ValidBearerToken uses #[verin::domain] without impl Debug while verin/proptest expands impl Arbitrary requiring Debug. Fix: (1) add redacted impl fmt::Debug for ValidBearerToken (writing ValidBearerToken(<redacted>) with regression test proving secret never appears in Debug output); (2) sweep all #[verin::domain]/#[verin::closed_set]/#[verin::model] types across the workspace under unified proptest features; (3) ratchet workspace feature-unification check (enabling proptest features across workspace crates) in xtask so feature-unification build breaks cannot regress.'
-  status: active
+  status: completed
   assignee: antigravity:worker-bug-verin-proptest-unify
   depends_on:
   - T-ADAPTER-LLM
   git_branch: dkubb/fix/verin-proptest-unify
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-verin-proptest-unify
   git_base_revision: d8ae6f5603a281c9b4e2492347c271ae8ef699d9
-  git_head_revision: d8ae6f5603a281c9b4e2492347c271ae8ef699d9
+  git_head_revision: 7f2b1d8f968b8f1ad9065210de501b1ac073c60b
 - id: T-SIM
   title: Implement symbiote-sim seeded DST world, fault injection, and confluence oracle
   description: 'Maturity: publishable. Tier 3 crate crates/symbiote-sim (depends on symbiote-runtime, symbiote-atlas) + spec/features/sim.feature. Implement seeded PRNG SimWorld, FaultProfile (reordered completions, dropped Running acks/InDoubt, resurfaced superseded predecessors, cancellation races, malformed LLM splices, mid-flight crashes with replay recovery), replay-confluence oracle, and mock LLM splicing hierarchical atlas patterns. Must pass cargo xtask ci.'
