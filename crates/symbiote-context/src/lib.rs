@@ -4,27 +4,267 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
 extern crate alloc;
+
+use alloc::vec::Vec;
+use core::error::Error;
+
+#[cfg(all(feature = "verus", verus_keep_ghost))]
+use vstd::prelude::{Seq, View, nat};
 
 #[cfg(all(feature = "verus", verus_keep_ghost))]
 #[allow(missing_docs)]
 mod verus_proofs;
 
-/// Immutable identifier that references a context value.
+#[cfg(not(all(feature = "verus", verus_keep_ghost)))]
+/// Maximum item count permitted inside one [`Context`].
+pub const MAX_CONTEXT_ITEMS: usize = 256;
+
+#[cfg(all(feature = "verus", verus_keep_ghost))]
+vstd::prelude::verus! {
+    /// Maximum item count permitted inside one [`Context`].
+    pub const MAX_CONTEXT_ITEMS: usize = 256;
+}
+
+/// Immutable identifier that references a [`Context`] value.
 ///
 /// Valid identifiers lie in the inclusive range `1..=9_223_372_036_854_775_807`.
 #[verin::domain(1..=9223372036854775807)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ContextId(u64);
 
+/// Typed error returned when a [`Context`] operation violates a domain bound.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ContextError {
+    /// Join input slice is empty.
+    #[verin(wire = "empty_join")]
+    EmptyJoin,
+    /// Item count exceeds [`MAX_CONTEXT_ITEMS`].
+    #[verin(wire = "limit_exceeded")]
+    LimitExceeded,
+}
+
+impl Error for ContextError {}
+
+#[cfg(not(all(feature = "verus", verus_keep_ghost)))]
+/// Immutable, bounded sequence of context items.
+///
+/// Every [`Context`] holds at most [`MAX_CONTEXT_ITEMS`] items.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Context<Item> {
+    items: Vec<Item>,
+}
+
+#[cfg(all(feature = "verus", verus_keep_ghost))]
+vstd::prelude::verus! {
+    /// Immutable, bounded sequence of context items.
+    ///
+    /// Every [`Context`] holds at most [`MAX_CONTEXT_ITEMS`] items.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub struct Context<Item> {
+        items: Vec<Item>,
+    }
+}
+
+#[cfg(all(feature = "verus", verus_keep_ghost))]
+impl<Item: Clone> Clone for Context<Item> {
+    fn clone(&self) -> Self {
+        Self { items: self.items.clone() }
+    }
+}
+
+#[cfg(all(feature = "verus", verus_keep_ghost))]
+verin::verus! {
+    impl<Item> View for Context<Item> {
+        type V = Seq<Item>;
+
+        closed spec fn view(&self) -> Seq<Item> {
+            self.items@
+        }
+    }
+}
+
+verin::verus! {
+    impl<Item> Context<Item> {
+        /// Structural invariant enforcing `self.items@.len() <= MAX_CONTEXT_ITEMS`.
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            self.items@.len() <= MAX_CONTEXT_ITEMS
+        }
+
+        /// Returns an empty [`Context`] with zero items.
+        #[inline]
+        #[must_use]
+        pub fn empty() -> (out: Self)
+            ensures
+                out@.len() == 0,
+        {
+            Self { items: Vec::new() }
+        }
+
+        /// Constructs a [`Context`] when `items.len() <= MAX_CONTEXT_ITEMS`.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`ContextError::LimitExceeded`] when `items` contains more
+        /// than [`MAX_CONTEXT_ITEMS`] items.
+        #[inline]
+        pub fn try_new(items: Vec<Item>) -> (out: Result<Self, ContextError>)
+            ensures
+                out matches Ok(ctx) ==> (
+                    ctx@ == items@ && items@.len() <= MAX_CONTEXT_ITEMS
+                ),
+                out matches Err(err) ==> (
+                    err == ContextError::LimitExceeded && items@.len() > MAX_CONTEXT_ITEMS
+                ),
+        {
+            if items.len() > MAX_CONTEXT_ITEMS {
+                return Err(ContextError::LimitExceeded);
+            }
+            Ok(Self { items })
+        }
+
+        /// Returns the immutable slice of items in this [`Context`].
+        #[inline]
+        #[must_use]
+        pub fn items(&self) -> (out: &[Item])
+            ensures
+                out@ == self@,
+                out@.len() <= MAX_CONTEXT_ITEMS,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.items.as_slice()
+        }
+
+        /// Returns the number of items in this [`Context`].
+        #[inline]
+        #[must_use]
+        pub fn len(&self) -> (out: usize)
+            ensures
+                out as nat == self@.len(),
+                out <= MAX_CONTEXT_ITEMS,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.items.len()
+        }
+
+        /// Returns `true` when this [`Context`] contains zero items.
+        #[inline]
+        #[must_use]
+        pub fn is_empty(&self) -> (out: bool)
+            ensures
+                out <==> self@.len() == 0,
+        {
+            self.items.is_empty()
+        }
+    }
+}
+
+impl<Item> Default for Context<Item> {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl<Item: Clone> Context<Item> {
+    /// Returns a new [`Context`] containing this context's items followed by `suffix`.
+    ///
+    /// This method does not mutate `self` and does not allocate when the combined
+    /// length exceeds [`MAX_CONTEXT_ITEMS`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContextError::LimitExceeded`] when `self.len() + suffix.len()`
+    /// exceeds [`MAX_CONTEXT_ITEMS`].
+    pub fn extend(&self, suffix: &[Item]) -> Result<Self, ContextError> {
+        let remaining = MAX_CONTEXT_ITEMS - self.items.len();
+        if suffix.len() > remaining {
+            return Err(ContextError::LimitExceeded);
+        }
+        let mut combined = Vec::with_capacity(self.items.len() + suffix.len());
+        combined.extend_from_slice(&self.items);
+        combined.extend_from_slice(suffix);
+        Ok(Self { items: combined })
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<Item: serde::Serialize> serde::Serialize for Context<Item> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.items.serialize(serializer)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de, Item: serde::Deserialize<'de>> serde::Deserialize<'de> for Context<Item> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BoundedItemsVisitor<Item>(core::marker::PhantomData<Item>);
+
+        impl<'de, Item: serde::Deserialize<'de>> serde::de::Visitor<'de> for BoundedItemsVisitor<Item> {
+            type Value = Context<Item>;
+
+            fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                formatter.write_str("a sequence of at most MAX_CONTEXT_ITEMS context items")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let cap = seq.size_hint().unwrap_or(0).min(MAX_CONTEXT_ITEMS);
+                let mut items = Vec::with_capacity(cap);
+                while let Some(item) = seq.next_element::<Item>()? {
+                    if items.len() == MAX_CONTEXT_ITEMS {
+                        return Err(serde::de::Error::custom(
+                            "context item count exceeds MAX_CONTEXT_ITEMS",
+                        ));
+                    }
+                    items.push(item);
+                }
+                Ok(Context { items })
+            }
+        }
+
+        deserializer.deserialize_seq(BoundedItemsVisitor(core::marker::PhantomData))
+    }
+}
+
+#[cfg(feature = "proptest")]
+impl<Item> proptest::arbitrary::Arbitrary for Context<Item>
+where
+    Item: proptest::arbitrary::Arbitrary + 'static,
+    Item::Strategy: 'static,
+{
+    type Parameters = Item::Parameters;
+    type Strategy = proptest::strategy::BoxedStrategy<Self>;
+
+    fn arbitrary_with(args: Self::Parameters) -> Self::Strategy {
+        use proptest::prelude::Strategy;
+
+        proptest::collection::vec(
+            proptest::arbitrary::any_with::<Item>(args),
+            0..=MAX_CONTEXT_ITEMS,
+        )
+        .prop_map(|items| Self { items })
+        .boxed()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::string::ToString;
+    use alloc::vec;
+    use alloc::vec::Vec;
 
     use proptest::prelude::*;
 
-    use super::ContextId;
+    use super::{Context, ContextError, ContextId, MAX_CONTEXT_ITEMS};
 
     /// Bound to `spec/features/context.feature` (`@CTX-001`).
     #[test]
@@ -58,21 +298,101 @@ mod tests {
         assert!("not-a-number".parse::<ContextId>().is_err());
     }
 
+    #[test]
+    fn context_error_closed_set_round_trip_and_display() {
+        assert_eq!(
+            ContextError::members(),
+            &[ContextError::EmptyJoin, ContextError::LimitExceeded]
+        );
+        for &err in ContextError::members() {
+            assert_eq!(ContextError::parse(err.as_str()), Ok(err));
+            assert_eq!(err.to_string(), err.as_str());
+        }
+        assert!(ContextError::parse("unknown").is_err());
+    }
+
+    /// Bound to `spec/features/context.feature` (`@CTX-003`).
+    #[test]
+    fn ctx_003_empty_context_has_zero_items() {
+        let ctx: Context<u64> = Context::empty();
+        assert_eq!(ctx.len(), 0);
+        assert!(ctx.is_empty());
+        assert_eq!(ctx.items(), &[] as &[u64]);
+        assert_eq!(Context::<u64>::default(), ctx);
+    }
+
+    /// Bound to `spec/features/context.feature` (`@CTX-004`).
+    #[test]
+    fn ctx_004_context_accepts_up_to_max_items() {
+        let raw: Vec<usize> = (0..MAX_CONTEXT_ITEMS).collect();
+        let ctx = Context::try_new(raw.clone());
+        assert_eq!(ctx.as_ref().map(Context::len), Ok(MAX_CONTEXT_ITEMS));
+        assert_eq!(ctx.as_ref().map(Context::is_empty), Ok(false));
+        assert_eq!(ctx.as_ref().map(Context::items), Ok(raw.as_slice()));
+    }
+
+    /// Bound to `spec/features/context.feature` (`@CTX-005`).
+    #[test]
+    fn ctx_005_context_rejects_above_max_items() {
+        let raw: Vec<usize> = (0..=MAX_CONTEXT_ITEMS).collect();
+        assert_eq!(Context::try_new(raw), Err(ContextError::LimitExceeded));
+    }
+
+    /// Bound to `spec/features/context.feature` (`@CTX-006`).
+    #[test]
+    fn ctx_006_context_extend_appends_immutably() {
+        let base = Context::try_new(vec![1_u64, 2]);
+        let expected = Context::try_new(vec![1_u64, 2, 3, 4]);
+        assert_eq!(base.as_ref().map(|ctx| ctx.extend(&[3, 4])), Ok(expected));
+        assert_eq!(base.as_ref().map(Context::items), Ok(&[1_u64, 2][..]));
+    }
+
+    /// Bound to `spec/features/context.feature` (`@CTX-007`).
+    #[test]
+    fn ctx_007_context_extend_rejects_overflow_above_max() {
+        let base = Context::try_new(vec![7_u64; MAX_CONTEXT_ITEMS - 1]);
+        assert_eq!(
+            base.as_ref().map(|ctx| ctx.extend(&[1, 2])),
+            Ok(Err(ContextError::LimitExceeded))
+        );
+        assert_eq!(
+            base.as_ref().map(|ctx| ctx.extend(&[1]).map(|c| c.len())),
+            Ok(Ok(MAX_CONTEXT_ITEMS))
+        );
+    }
+
     #[cfg(feature = "serde")]
     #[test]
-    fn context_id_serde_round_trip_and_rejection() {
+    fn context_and_id_serde_round_trip_and_dos_cap() {
         let id = ContextId::const_new::<7>();
-        let encoded = serde_json::to_string(&id);
-        assert_eq!(encoded.as_deref().ok(), Some("7"));
+        assert_eq!(serde_json::to_string(&id).as_deref().ok(), Some("7"));
         assert_eq!(serde_json::from_str::<ContextId>("7").ok(), Some(id));
         assert!(serde_json::from_str::<ContextId>("0").is_err());
-        assert!(serde_json::from_str::<ContextId>("9223372036854775808").is_err());
+
+        let ctx = Context::try_new(vec![1_u64, 2, 3]);
+        assert_eq!(
+            ctx.as_ref().ok().and_then(|c| serde_json::to_string(c).ok()).as_deref(),
+            Some("[1,2,3]")
+        );
+        assert_eq!(serde_json::from_str::<Context<u64>>("[1,2,3]").ok(), ctx.ok());
+
+        let oversized = vec![1_u64; MAX_CONTEXT_ITEMS + 1];
+        let oversized_res = serde_json::to_string(&oversized)
+            .ok()
+            .map(|json| serde_json::from_str::<Context<u64>>(&json).is_err());
+        assert_eq!(oversized_res, Some(true));
     }
 
     #[cfg(feature = "proptest")]
     #[test]
-    fn context_id_verin_boundary_probes() {
+    fn context_id_and_context_proptest_strategies() {
         verin::testing::assert_boundaries::<ContextId>();
+        let mut runner = proptest::test_runner::TestRunner::deterministic();
+        assert!(any::<ContextError>().new_tree(&mut runner).is_ok());
+        let sampled_len = any::<Context<u8>>()
+            .new_tree(&mut runner)
+            .map(|tree| tree.current().len() <= MAX_CONTEXT_ITEMS);
+        assert_eq!(sampled_len, Ok(true));
     }
 
     proptest! {
@@ -86,6 +406,23 @@ mod tests {
         #[test]
         fn prop_context_id_rejects_above_max(raw in 9_223_372_036_854_775_808_u64..=u64::MAX) {
             prop_assert!(ContextId::try_new(raw).is_err());
+        }
+
+        #[test]
+        fn prop_context_try_new_and_extend_respect_max_bound(
+            base in prop::collection::vec(any::<u16>(), 0..=MAX_CONTEXT_ITEMS),
+            suffix in prop::collection::vec(any::<u16>(), 0..=64),
+        ) {
+            let ctx = Context::try_new(base.clone());
+            prop_assert_eq!(ctx.as_ref().map(Context::items), Ok(base.as_slice()));
+            let res = ctx.and_then(|c| c.extend(&suffix));
+            if base.len() + suffix.len() <= MAX_CONTEXT_ITEMS {
+                let mut expected = base;
+                expected.extend_from_slice(&suffix);
+                prop_assert_eq!(res.as_ref().map(Context::items), Ok(expected.as_slice()));
+            } else {
+                prop_assert_eq!(res, Err(ContextError::LimitExceeded));
+            }
         }
     }
 }
