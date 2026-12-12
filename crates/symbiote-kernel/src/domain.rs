@@ -132,6 +132,18 @@ pub enum ExpansionState {
     Rejected,
 }
 
+/// Closed structural admissibility outcome of validating a pending `Splice`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SpliceAdmissibility {
+    /// The proposed child `WorkflowNet` satisfies all structural `Splice` bounds.
+    #[verin(wire = "admissible")]
+    Admissible,
+    /// The proposed child `WorkflowNet` violates a structural `Splice` bound.
+    #[verin(wire = "inadmissible")]
+    Inadmissible,
+}
+
 /// Closed classification of a non-success `Job` termination reason.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -349,6 +361,23 @@ verin::verus! {
         }
     }
 
+    impl SpliceAdmissibility {
+        /// Specification predicate: `true` when the pending `Splice` is structurally admissible.
+        pub open spec fn spec_is_admissible(self) -> bool {
+            matches!(self, SpliceAdmissibility::Admissible)
+        }
+
+        /// Return `true` when the pending `Splice` satisfies all structural bounds.
+        #[inline]
+        #[must_use]
+        pub const fn is_admissible(self) -> (out: bool)
+            ensures
+                out == self.spec_is_admissible(),
+        {
+            matches!(self, Self::Admissible)
+        }
+    }
+
     impl JobPhase {
         /// Specification predicate: `true` when this phase holds one admission capacity unit.
         pub open spec fn spec_is_admitted(self) -> bool {
@@ -426,7 +455,7 @@ mod tests {
     use super::{
         CapabilityId, ExpansionState, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase,
         ROOT_SCOPE_ID, RetrySafetyEvidence, RetrySafetyKind, RevisionId, ScopeDrainState,
-        ScopeInstanceId, ScopeOutputState, SessionId,
+        ScopeInstanceId, ScopeOutputState, SessionId, SpliceAdmissibility,
     };
 
     const MAX_I64_U64: u64 = 9_223_372_036_854_775_807;
@@ -574,6 +603,29 @@ mod tests {
     }
 
     #[test]
+    fn splice_admissibility_closed_set_and_predicate() {
+        assert_eq!(SpliceAdmissibility::members().len(), 2);
+        for (idx, &admissibility) in SpliceAdmissibility::members().iter().enumerate() {
+            assert_eq!(admissibility.index(), idx);
+            assert_eq!(*admissibility.refined_index().as_inner(), idx);
+            assert_eq!(SpliceAdmissibility::verus_from_index(idx), Some(admissibility));
+            assert_eq!(SpliceAdmissibility::parse(admissibility.as_str()), Ok(admissibility));
+            assert_eq!(SpliceAdmissibility::from_str(admissibility.as_str()), Ok(admissibility));
+            assert_eq!(
+                SpliceAdmissibility::verus_parse_bytes(admissibility.as_str().as_bytes()),
+                Some(admissibility)
+            );
+            assert_eq!(admissibility.to_string(), admissibility.as_str());
+        }
+        assert_eq!(SpliceAdmissibility::verus_from_index(2), None);
+        assert_eq!(SpliceAdmissibility::verus_parse_bytes(b"unknown"), None);
+        assert!(SpliceAdmissibility::parse("unknown").is_err());
+        assert!(SpliceAdmissibility::from_str("unknown").is_err());
+        assert!(SpliceAdmissibility::Admissible.is_admissible());
+        assert!(!SpliceAdmissibility::Inadmissible.is_admissible());
+    }
+
+    #[test]
     fn failure_kind_and_retry_safety_evidence_round_trip() {
         assert_eq!(FailureKind::members().len(), 4);
         for (idx, &kind) in FailureKind::members().iter().enumerate() {
@@ -640,6 +692,13 @@ mod tests {
         let expansion_state = ExpansionState::Rejected;
         let expansion_json = serde_json::to_string(&expansion_state)?;
         assert_eq!(serde_json::from_str::<ExpansionState>(&expansion_json)?, expansion_state);
+
+        let admissibility = SpliceAdmissibility::Inadmissible;
+        let admissibility_json = serde_json::to_string(&admissibility)?;
+        assert_eq!(
+            serde_json::from_str::<SpliceAdmissibility>(&admissibility_json)?,
+            admissibility
+        );
         Ok(())
     }
 
@@ -659,7 +718,7 @@ mod proptests {
 
     use super::{
         CapabilityId, ExpansionState, JobId, RetrySafetyEvidence, RetrySafetyKind, RevisionId,
-        ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId,
+        ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId, SpliceAdmissibility,
     };
 
     const MAX_I64_U64: u64 = 9_223_372_036_854_775_807;
@@ -716,6 +775,18 @@ mod proptests {
                 let resolved = matches!(state, ExpansionState::Admitted | ExpansionState::Rejected);
                 prop_assert_eq!(state.is_resolved(), resolved);
                 prop_assert_eq!(state.is_pending(), !resolved);
+            }
+        }
+
+        #[test]
+        fn splice_admissibility_index_and_predicate_match(idx in 0usize..=4) {
+            let parsed = SpliceAdmissibility::verus_from_index(idx);
+            prop_assert_eq!(parsed.is_some(), idx < 2);
+            if let Some(admissibility) = parsed {
+                prop_assert_eq!(
+                    admissibility.is_admissible(),
+                    admissibility == SpliceAdmissibility::Admissible
+                );
             }
         }
     }
