@@ -2,8 +2,9 @@
 //!
 //! This Tier 2 crate defines Verus-verified runtime domain types, five
 //! injectable Sans-I/O effect traits (`EventLogStore`, `ArtifactStore`,
-//! `PatternCatalog`, `WorkerPort`, and `RuntimeEnv`), and a deterministic
-//! steppable `Coordinator` with zero Tokio, network, or filesystem I/O.
+//! `PatternCatalog`, `WorkerPort`, and `RuntimeEnv`), a deterministic
+//! steppable `Coordinator` with zero Tokio, network, or filesystem I/O, and
+//! optional `serde`-gated durable on-disk persistence stores.
 
 #![forbid(unsafe_code)]
 
@@ -12,6 +13,8 @@ mod coordinator;
 mod domain;
 mod env;
 mod event_store;
+#[cfg(feature = "serde")]
+mod file_store;
 mod worker;
 
 pub use symbiote_atlas::PatternCatalog;
@@ -29,4 +32,6 @@ pub use crate::domain::{
 };
 pub use crate::env::{DeterministicEnv, EnvError, RuntimeEnv};
 pub use crate::event_store::{EventLogSnapshot, EventLogStore, InMemoryEventLogStore, StoreError};
+#[cfg(feature = "serde")]
+pub use crate::file_store::{EVENT_LOG_FILE_NAME, FileEventLogStore, MAX_EVENT_LOG_LINE_BYTES};
 pub use crate::worker::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};
