@@ -81,3 +81,20 @@ Feature: Externalized WorkflowNet Pattern Catalog and Combinators
       When with_terminal_branch constructs the WorkflowNet and the main Transition fires
       Then the exit Place receives a Token without waiting for the side Transition
       And firing the side Transition deposits a Token into the single Terminal Place
+
+  Rule: PatternCatalog stores versioned Pattern entries deterministically
+
+    @ATLAS-12
+    Scenario: InMemoryPatternCatalog registers versions, resolves get and latest, and lists sorted IDs
+      Given an empty InMemoryPatternCatalog
+      When patterns for zeta/plan v1 and alpha/plan v3, v1, and v2 register out of order
+      Then get returns each exact version
+      And latest returns alpha/plan v3 and zeta/plan v1
+      And list_ids returns alpha/plan before zeta/plan
+
+    @ATLAS-13
+    Scenario: InMemoryPatternCatalog rejects duplicate PatternId and PatternVersion registration
+      Given an InMemoryPatternCatalog containing core/review at version 1
+      When a second Pattern with core/review at version 1 registers
+      Then registration fails with DuplicateVersion
+      And the original Pattern remains stored unchanged

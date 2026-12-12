@@ -5,9 +5,10 @@
 use std::error::Error;
 
 use symbiote_atlas::{
-    CombinatorError, MAX_FAN_OUT_BRANCHES, Pattern, PatternId, PatternVersion, composite_step,
-    fan_out_join, fan_out_join_place_count, guarded_branch, guarded_branch_place_count,
-    pattern_json_schema, sequence, sequence_place_count, with_terminal_branch,
+    CatalogError, CombinatorError, InMemoryPatternCatalog, MAX_FAN_OUT_BRANCHES, Pattern,
+    PatternCatalog, PatternId, PatternVersion, composite_step, fan_out_join,
+    fan_out_join_place_count, guarded_branch, guarded_branch_place_count, pattern_json_schema,
+    sequence, sequence_place_count, with_terminal_branch,
 };
 use symbiote_petri::{
     ColoredToken, GuardTag, InputPort, MAX_PLACES, PetriNet, PlaceId, PortKind, Transition,
@@ -278,5 +279,66 @@ fn atlas_11_with_terminal_branch_combinator() -> TestResult {
     let m2 = wf.fire(m1.marking(), TransitionId::const_new::<2>(), &[0], &tok)?;
     assert_eq!(m2.marking().count_at(wf.exit()), 1);
     assert_eq!(m2.marking().count_at(term), 1);
+    Ok(())
+}
+
+/// Scenario `@ATLAS-12`: `InMemoryPatternCatalog` registers versions, resolves `get` and `latest`, and lists sorted IDs.
+#[test]
+fn atlas_12_in_memory_catalog_versions_latest_and_list_ids() -> TestResult {
+    let mut catalog: InMemoryPatternCatalog<String> = InMemoryPatternCatalog::new();
+    let zeta = PatternId::try_new("zeta/plan".to_owned())?;
+    let alpha = PatternId::try_new("alpha/plan".to_owned())?;
+
+    let z1 = Pattern::new(
+        zeta.clone(),
+        PatternVersion::const_new::<1>(),
+        sequence(vec!["z1".to_owned()])?,
+    );
+    let a3 = Pattern::new(
+        alpha.clone(),
+        PatternVersion::const_new::<3>(),
+        sequence(vec!["a3".to_owned()])?,
+    );
+    let a1 = Pattern::new(
+        alpha.clone(),
+        PatternVersion::const_new::<1>(),
+        sequence(vec!["a1".to_owned()])?,
+    );
+    let a2 = Pattern::new(
+        alpha.clone(),
+        PatternVersion::const_new::<2>(),
+        sequence(vec!["a2".to_owned()])?,
+    );
+
+    catalog.register(z1.clone())?;
+    catalog.register(a3.clone())?;
+    catalog.register(a1.clone())?;
+    catalog.register(a2.clone())?;
+
+    assert_eq!(catalog.get(&alpha, PatternVersion::const_new::<1>()), Some(&a1));
+    assert_eq!(catalog.get(&alpha, PatternVersion::const_new::<2>()), Some(&a2));
+    assert_eq!(catalog.get(&alpha, PatternVersion::const_new::<3>()), Some(&a3));
+    assert_eq!(catalog.latest(&alpha), Some(&a3));
+    assert_eq!(catalog.latest(&zeta), Some(&z1));
+    assert_eq!(catalog.list_ids(), vec![alpha, zeta]);
+    Ok(())
+}
+
+/// Scenario `@ATLAS-13`: `InMemoryPatternCatalog` rejects duplicate `(PatternId, PatternVersion)` registration.
+#[test]
+fn atlas_13_in_memory_catalog_rejects_duplicate_version() -> TestResult {
+    let mut catalog: InMemoryPatternCatalog<String> = InMemoryPatternCatalog::new();
+    let id = PatternId::try_new("core/review".to_owned())?;
+    let v1 = PatternVersion::const_new::<1>();
+
+    let original = Pattern::new(id.clone(), v1, sequence(vec!["original".to_owned()])?);
+    let duplicate = Pattern::new(id.clone(), v1, sequence(vec!["duplicate".to_owned()])?);
+
+    catalog.register(original.clone())?;
+    assert_eq!(
+        catalog.register(duplicate),
+        Err(CatalogError::DuplicateVersion { id: id.clone(), version: v1 })
+    );
+    assert_eq!(catalog.get(&id, v1), Some(&original));
     Ok(())
 }
