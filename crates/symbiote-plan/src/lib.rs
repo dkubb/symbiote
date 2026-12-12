@@ -13,6 +13,7 @@ extern crate alloc;
 
 mod domain;
 mod graph;
+mod parser;
 mod proofs;
 
 pub use crate::domain::{
@@ -21,6 +22,7 @@ pub use crate::domain::{
     TaskDescription, TaskId, TaskStatus, TaskTitle, TaskWorktreePath,
 };
 pub use crate::graph::{TaskGraph, TaskGraphError};
+pub use crate::parser::{PlanParseError, parse_plan_yaml};
 pub use crate::proofs::{
     CompiledBudget, PETRI_MAX_INPUT_PORTS, PETRI_MAX_OUTPUT_PLACES, PETRI_MAX_PLACES,
     PETRI_MAX_TRANSITIONS, PLAN_FIRST_TASK_CAP, PLAN_FORK_CAP_RAW, PLAN_JOIN_CAP_RAW, PlanTopology,

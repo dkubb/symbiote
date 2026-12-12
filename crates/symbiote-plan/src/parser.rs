@@ -1,0 +1,1480 @@
+//! Strict, zero-dependency pure-Rust `dag-chart` `plan.yaml` parser.
+
+use alloc::borrow::ToOwned;
+use alloc::collections::BTreeSet;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::fmt;
+use core::str::FromStr;
+
+use crate::domain::{
+    MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, PlanTask, PlanYaml, TaskAssignee, TaskBranch,
+    TaskDescription, TaskId, TaskStatus, TaskTitle, TaskWorktreePath,
+};
+use crate::graph::{TaskGraph, TaskGraphError};
+
+/// Rejection returned when parsing a `dag-chart` [`PlanYaml`] fails syntax, schema, or DAG checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanParseError {
+    /// Raw YAML text violated [`PlanYaml`] byte bounds.
+    InvalidYamlDocument(String),
+    /// YAML syntax error at a 1-based line number.
+    YamlSyntax {
+        /// 1-based line number where the syntax error occurred.
+        line: usize,
+        /// Human-readable syntax diagnostic.
+        detail: String,
+    },
+    /// Document did not declare a top-level `tasks:` section.
+    MissingTasksSection,
+    /// Document declared an unrecognized top-level YAML key.
+    UnknownTopLevelKey {
+        /// 1-based line number of the unrecognized key.
+        line: usize,
+        /// Unrecognized key text.
+        key: String,
+    },
+    /// A task mapping declared an unrecognized field outside the `dag-chart` schema.
+    UnknownTaskField {
+        /// 1-based line number of the unrecognized field.
+        line: usize,
+        /// Unrecognized field name.
+        field: String,
+    },
+    /// A task mapping declared the same field more than once.
+    DuplicateField {
+        /// 1-based line number of the duplicate field.
+        line: usize,
+        /// Duplicated field name.
+        field: String,
+    },
+    /// A task mapping omitted a required field (`id`, `title`, or `status`).
+    MissingRequiredField {
+        /// 1-based line number where the task began.
+        line: usize,
+        /// Required field name.
+        field: &'static str,
+    },
+    /// A task field value failed domain validation.
+    InvalidFieldValue {
+        /// 1-based line number of the field.
+        line: usize,
+        /// Field name.
+        field: &'static str,
+        /// Domain validation diagnostic.
+        detail: String,
+    },
+    /// Parsed tasks violated [`TaskGraph`] bounds, references, or acyclicity.
+    InvalidGraph(TaskGraphError),
+}
+
+impl fmt::Display for PlanParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidYamlDocument(detail) => write!(f, "invalid plan YAML document: {detail}"),
+            Self::YamlSyntax { line, detail } => {
+                write!(f, "YAML syntax error on line {line}: {detail}")
+            }
+            Self::MissingTasksSection => {
+                f.write_str("plan YAML must declare a top-level `tasks:` section")
+            }
+            Self::UnknownTopLevelKey { line, key } => {
+                write!(f, "unknown top-level YAML key `{key}` on line {line}")
+            }
+            Self::UnknownTaskField { line, field } => {
+                write!(f, "unknown task field `{field}` on line {line}")
+            }
+            Self::DuplicateField { line, field } => {
+                write!(f, "duplicate task field `{field}` on line {line}")
+            }
+            Self::MissingRequiredField { line, field } => {
+                write!(f, "task starting on line {line} is missing required field `{field}`")
+            }
+            Self::InvalidFieldValue { line, field, detail } => {
+                write!(f, "invalid value for `{field}` on line {line}: {detail}")
+            }
+            Self::InvalidGraph(err) => write!(f, "task plan validation failed: {err}"),
+        }
+    }
+}
+
+impl core::error::Error for PlanParseError {}
+
+impl From<TaskGraphError> for PlanParseError {
+    #[inline]
+    fn from(err: TaskGraphError) -> Self {
+        Self::InvalidGraph(err)
+    }
+}
+
+impl TaskGraph {
+    /// Parse a validated [`PlanYaml`] document into a canonically ordered [`TaskGraph`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlanParseError`] when YAML syntax, schema fields, domain
+    /// bounds, or `TaskGraph` acyclicity checks fail.
+    pub fn from_yaml(yaml: &PlanYaml) -> Result<Self, PlanParseError> {
+        parse_plan_yaml(yaml)
+    }
+}
+
+impl FromStr for TaskGraph {
+    type Err = PlanParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let yaml = PlanYaml::try_new(s.to_owned())
+            .map_err(|err| PlanParseError::InvalidYamlDocument(err.to_string()))?;
+        parse_plan_yaml(&yaml)
+    }
+}
+
+/// Parse a bounded `dag-chart` [`PlanYaml`] document into a validated [`TaskGraph`].
+///
+/// Enforces strict fail-closed parsing over the `dag-chart` `tasks:` schema:
+/// supports plain, single-quoted (`''`), double-quoted, and block (`|` / `>`)
+/// scalars, inline and block `depends_on` sequences, and `git_prerequisites`
+/// metadata while rejecting unknown keys, duplicate fields, missing required
+/// fields, malformed syntax, and task count overflows.
+///
+/// # Errors
+///
+/// Returns [`PlanParseError`] when syntax, schema, domain, or DAG validation fails.
+pub fn parse_plan_yaml(yaml: &PlanYaml) -> Result<TaskGraph, PlanParseError> {
+    let lines: Vec<&str> =
+        yaml.as_str().lines().map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    let mut cursor = LineCursor { lines, pos: 0 };
+
+    cursor.skip_ignorable();
+    if let Some((line_no, text)) = cursor.peek()
+        && text.trim() == "---"
+    {
+        let _ = line_no;
+        cursor.advance();
+        cursor.skip_ignorable();
+    }
+
+    let Some((line_no, first_line)) = cursor.peek() else {
+        return Err(PlanParseError::MissingTasksSection);
+    };
+
+    let top_indent = leading_spaces(first_line, line_no)?;
+    if top_indent != 0 {
+        return Err(PlanParseError::YamlSyntax {
+            line: line_no,
+            detail: "top-level key must start at column 0".to_owned(),
+        });
+    }
+
+    let (top_key, top_rest) = split_key_value(first_line, line_no)?;
+    if top_key != "tasks" {
+        return Err(PlanParseError::UnknownTopLevelKey { line: line_no, key: top_key.to_owned() });
+    }
+    cursor.advance();
+
+    let tasks = parse_tasks_body(&mut cursor, line_no, top_rest)?;
+
+    cursor.skip_ignorable();
+    if let Some((end_line, text)) = cursor.peek() {
+        if text.trim() == "..." {
+            cursor.advance();
+            cursor.skip_ignorable();
+        } else {
+            let _ = end_line;
+        }
+    }
+
+    if let Some((extra_line, extra_text)) = cursor.peek() {
+        let indent = leading_spaces(extra_text, extra_line)?;
+        if indent == 0 {
+            let (key, _) = split_key_value(extra_text, extra_line)?;
+            return Err(PlanParseError::UnknownTopLevelKey {
+                line: extra_line,
+                key: key.to_owned(),
+            });
+        }
+        return Err(PlanParseError::YamlSyntax {
+            line: extra_line,
+            detail: "unexpected trailing indented content".to_owned(),
+        });
+    }
+
+    Ok(TaskGraph::try_new(tasks)?)
+}
+
+struct LineCursor<'a> {
+    lines: Vec<&'a str>,
+    pos: usize,
+}
+
+impl<'a> LineCursor<'a> {
+    fn peek(&self) -> Option<(usize, &'a str)> {
+        self.lines.get(self.pos).map(|&line| (self.pos + 1, line))
+    }
+
+    fn advance(&mut self) {
+        self.pos = self.pos.saturating_add(1).min(self.lines.len());
+    }
+
+    fn skip_ignorable(&mut self) {
+        while let Some((_, line)) = self.peek() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn leading_spaces(line: &str, line_no: usize) -> Result<usize, PlanParseError> {
+    let mut count = 0usize;
+    for b in line.bytes() {
+        if b == b' ' {
+            count += 1;
+        } else if b == b'\t' {
+            return Err(PlanParseError::YamlSyntax {
+                line: line_no,
+                detail: "tab indentation is not permitted in YAML".to_owned(),
+            });
+        } else {
+            break;
+        }
+    }
+    Ok(count)
+}
+
+fn split_key_value(content: &str, line_no: usize) -> Result<(&str, &str), PlanParseError> {
+    let Some(colon_idx) = content.find(':') else {
+        return Err(PlanParseError::YamlSyntax {
+            line: line_no,
+            detail: "expected `key: value` mapping entry".to_owned(),
+        });
+    };
+    let key = content[..colon_idx].trim();
+    if key.is_empty() {
+        return Err(PlanParseError::YamlSyntax {
+            line: line_no,
+            detail: "mapping key must not be empty".to_owned(),
+        });
+    }
+    let after_colon = &content[colon_idx + 1..];
+    if !after_colon.is_empty() && !after_colon.starts_with(' ') && !after_colon.starts_with('\t') {
+        return Err(PlanParseError::YamlSyntax {
+            line: line_no,
+            detail: "expected whitespace after `:`".to_owned(),
+        });
+    }
+    Ok((key, after_colon.trim_start()))
+}
+
+fn parse_tasks_body(
+    cursor: &mut LineCursor<'_>,
+    tasks_line: usize,
+    top_rest: &str,
+) -> Result<Vec<PlanTask>, PlanParseError> {
+    let inline = strip_inline_comment(top_rest);
+    if inline == "[]" {
+        return Ok(Vec::new());
+    }
+    if !inline.is_empty() {
+        return Err(PlanParseError::YamlSyntax {
+            line: tasks_line,
+            detail: "expected block sequence or `[]` under `tasks:`".to_owned(),
+        });
+    }
+
+    cursor.skip_ignorable();
+    let Some((first_item_line, first_item_text)) = cursor.peek() else {
+        return Ok(Vec::new());
+    };
+    if first_item_text.trim() == "..." {
+        return Ok(Vec::new());
+    }
+
+    let list_indent = leading_spaces(first_item_text, first_item_line)?;
+    let trimmed = &first_item_text[list_indent..];
+    if !(trimmed == "-" || trimmed.starts_with("- ")) {
+        if list_indent == 0 && trimmed.contains(':') {
+            let (key, _) = split_key_value(trimmed, first_item_line)?;
+            return Err(PlanParseError::UnknownTopLevelKey {
+                line: first_item_line,
+                key: key.to_owned(),
+            });
+        }
+        return Err(PlanParseError::YamlSyntax {
+            line: first_item_line,
+            detail: "expected `- ` task item under `tasks:`".to_owned(),
+        });
+    }
+
+    let mut tasks = Vec::new();
+    while let Some((line_no, line_text)) = cursor.peek() {
+        if line_text.trim() == "..." {
+            break;
+        }
+        let indent = leading_spaces(line_text, line_no)?;
+        let content = &line_text[indent..];
+        if indent < list_indent {
+            break;
+        }
+        if !(content == "-" || content.starts_with("- ")) {
+            break;
+        }
+
+        if tasks.len() >= MAX_PLAN_TASKS {
+            return Err(PlanParseError::InvalidGraph(TaskGraphError::TooManyTasks {
+                count: tasks.len() + 1,
+                max: MAX_PLAN_TASKS,
+            }));
+        }
+
+        tasks.push(parse_single_task(cursor, list_indent)?);
+        cursor.skip_ignorable();
+    }
+
+    Ok(tasks)
+}
+
+#[derive(Default)]
+struct RawTaskBuilder {
+    id: Option<TaskId>,
+    title: Option<TaskTitle>,
+    description: Option<TaskDescription>,
+    status: Option<TaskStatus>,
+    depends_on: Vec<TaskId>,
+    git_branch: Option<TaskBranch>,
+    git_worktree_path: Option<TaskWorktreePath>,
+    assignee: Option<TaskAssignee>,
+}
+
+fn parse_single_task(
+    cursor: &mut LineCursor<'_>,
+    list_indent: usize,
+) -> Result<PlanTask, PlanParseError> {
+    let (start_line, first_line) = cursor
+        .peek()
+        .ok_or(PlanParseError::YamlSyntax { line: 1, detail: "unexpected EOF".to_owned() })?;
+    let after_dash = first_line[list_indent..].strip_prefix('-').unwrap_or("");
+    cursor.advance();
+
+    let mut builder = RawTaskBuilder::default();
+    let mut seen_fields: BTreeSet<&'static str> = BTreeSet::new();
+    let mut field_indent: Option<usize> = None;
+
+    let first_inline = after_dash.trim_start();
+    if !first_inline.is_empty() && !first_inline.starts_with('#') {
+        let inline_field_indent = list_indent + 2;
+        field_indent = Some(inline_field_indent);
+        parse_task_field(
+            cursor,
+            start_line,
+            first_inline,
+            inline_field_indent,
+            &mut builder,
+            &mut seen_fields,
+        )?;
+    }
+
+    loop {
+        cursor.skip_ignorable();
+        let Some((line_no, line_text)) = cursor.peek() else {
+            break;
+        };
+        if line_text.trim() == "..." {
+            break;
+        }
+        let indent = leading_spaces(line_text, line_no)?;
+        let content = &line_text[indent..];
+        if indent <= list_indent {
+            break;
+        }
+        let expected_indent = if let Some(fi) = field_indent {
+            fi
+        } else {
+            field_indent = Some(indent);
+            indent
+        };
+        if indent != expected_indent {
+            return Err(PlanParseError::YamlSyntax {
+                line: line_no,
+                detail: "inconsistent indentation inside task mapping".to_owned(),
+            });
+        }
+        cursor.advance();
+        parse_task_field(
+            cursor,
+            line_no,
+            content,
+            expected_indent,
+            &mut builder,
+            &mut seen_fields,
+        )?;
+    }
+
+    let id =
+        builder.id.ok_or(PlanParseError::MissingRequiredField { line: start_line, field: "id" })?;
+    let title = builder
+        .title
+        .ok_or(PlanParseError::MissingRequiredField { line: start_line, field: "title" })?;
+    let status = builder
+        .status
+        .ok_or(PlanParseError::MissingRequiredField { line: start_line, field: "status" })?;
+
+    let mut task = PlanTask::new(id, title, status).with_depends_on(builder.depends_on);
+    if let Some(desc) = builder.description {
+        task = task.with_description(desc);
+    }
+    if let Some(branch) = builder.git_branch {
+        task = task.with_git_branch(branch);
+    }
+    if let Some(wt) = builder.git_worktree_path {
+        task = task.with_git_worktree_path(wt);
+    }
+    if let Some(assignee) = builder.assignee {
+        task = task.with_assignee(assignee);
+    }
+    Ok(task)
+}
+
+fn canonical_field_name(key: &str) -> Option<&'static str> {
+    match key {
+        "id" => Some("id"),
+        "title" => Some("title"),
+        "description" => Some("description"),
+        "status" => Some("status"),
+        "depends_on" => Some("depends_on"),
+        "git_branch" => Some("git_branch"),
+        "git_worktree_path" => Some("git_worktree_path"),
+        "assignee" => Some("assignee"),
+        "evidence" => Some("evidence"),
+        "git_base_revision" => Some("git_base_revision"),
+        "git_head_revision" => Some("git_head_revision"),
+        "git_prerequisites" => Some("git_prerequisites"),
+        _ => None,
+    }
+}
+
+fn parse_task_field(
+    cursor: &mut LineCursor<'_>,
+    line_no: usize,
+    content: &str,
+    field_indent: usize,
+    builder: &mut RawTaskBuilder,
+    seen_fields: &mut BTreeSet<&'static str>,
+) -> Result<(), PlanParseError> {
+    let (raw_key, raw_val) = split_key_value(content, line_no)?;
+    let Some(field) = canonical_field_name(raw_key) else {
+        return Err(PlanParseError::UnknownTaskField { line: line_no, field: raw_key.to_owned() });
+    };
+    if !seen_fields.insert(field) {
+        return Err(PlanParseError::DuplicateField { line: line_no, field: field.to_owned() });
+    }
+
+    match field {
+        "id" => {
+            let val = parse_scalar(cursor, line_no, raw_val, field_indent)?;
+            builder.id =
+                Some(TaskId::try_new(val).map_err(|err| PlanParseError::InvalidFieldValue {
+                    line: line_no,
+                    field: "id",
+                    detail: err.to_string(),
+                })?);
+        }
+        "title" => {
+            let val = parse_scalar(cursor, line_no, raw_val, field_indent)?;
+            builder.title =
+                Some(TaskTitle::try_new(val).map_err(|err| PlanParseError::InvalidFieldValue {
+                    line: line_no,
+                    field: "title",
+                    detail: err.to_string(),
+                })?);
+        }
+        "description" => {
+            let val = parse_scalar(cursor, line_no, raw_val, field_indent)?;
+            builder.description = Some(TaskDescription::try_new(val).map_err(|err| {
+                PlanParseError::InvalidFieldValue {
+                    line: line_no,
+                    field: "description",
+                    detail: err.to_string(),
+                }
+            })?);
+        }
+        "status" => {
+            let val = parse_scalar(cursor, line_no, raw_val, field_indent)?;
+            builder.status = Some(TaskStatus::from_str(val.trim()).map_err(|err| {
+                PlanParseError::InvalidFieldValue {
+                    line: line_no,
+                    field: "status",
+                    detail: err.to_string(),
+                }
+            })?);
+        }
+        "depends_on" => {
+            parse_depends_on_field(cursor, line_no, raw_val, field_indent, builder)?;
+        }
+        "git_branch" => {
+            let val = parse_scalar(cursor, line_no, raw_val, field_indent)?;
+            builder.git_branch = Some(TaskBranch::try_new(val).map_err(|err| {
+                PlanParseError::InvalidFieldValue {
+                    line: line_no,
+                    field: "git_branch",
+                    detail: err.to_string(),
+                }
+            })?);
+        }
+        "git_worktree_path" => {
+            let val = parse_scalar(cursor, line_no, raw_val, field_indent)?;
+            builder.git_worktree_path = Some(TaskWorktreePath::try_new(val).map_err(|err| {
+                PlanParseError::InvalidFieldValue {
+                    line: line_no,
+                    field: "git_worktree_path",
+                    detail: err.to_string(),
+                }
+            })?);
+        }
+        "assignee" => {
+            let val = parse_scalar(cursor, line_no, raw_val, field_indent)?;
+            builder.assignee = Some(TaskAssignee::try_new(val).map_err(|err| {
+                PlanParseError::InvalidFieldValue {
+                    line: line_no,
+                    field: "assignee",
+                    detail: err.to_string(),
+                }
+            })?);
+        }
+        "evidence" | "git_base_revision" | "git_head_revision" => {
+            let _ignored = parse_scalar(cursor, line_no, raw_val, field_indent)?;
+        }
+        _ => {
+            // `git_prerequisites`: validate block or empty inline sequence and ignore metadata.
+            skip_nested_sequence(cursor, line_no, raw_val, field_indent)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn parse_depends_on_field(
+    cursor: &mut LineCursor<'_>,
+    line_no: usize,
+    raw_val: &str,
+    field_indent: usize,
+    builder: &mut RawTaskBuilder,
+) -> Result<(), PlanParseError> {
+    let raw_items = parse_string_sequence(cursor, line_no, raw_val, field_indent)?;
+    if raw_items.len() > MAX_DEPENDS_PER_TASK {
+        return Err(PlanParseError::InvalidFieldValue {
+            line: line_no,
+            field: "depends_on",
+            detail: alloc::format!(
+                "declared {} dependencies, exceeding maximum {MAX_DEPENDS_PER_TASK}",
+                raw_items.len()
+            ),
+        });
+    }
+    for (offset, item) in raw_items.into_iter().enumerate() {
+        let dep_id = TaskId::try_new(item).map_err(|err| PlanParseError::InvalidFieldValue {
+            line: line_no + offset,
+            field: "depends_on",
+            detail: err.to_string(),
+        })?;
+        builder.depends_on.push(dep_id);
+    }
+    Ok(())
+}
+
+fn parse_scalar(
+    cursor: &mut LineCursor<'_>,
+    line_no: usize,
+    raw_val: &str,
+    field_indent: usize,
+) -> Result<String, PlanParseError> {
+    let trimmed = raw_val.trim();
+    if let Some(style) = parse_block_scalar_header(trimmed) {
+        return parse_block_scalar(cursor, field_indent, style);
+    }
+    if trimmed.starts_with('\'') {
+        return parse_single_quoted(trimmed, line_no);
+    }
+    if trimmed.starts_with('"') {
+        return parse_double_quoted(trimmed, line_no);
+    }
+    Ok(strip_inline_comment(trimmed).to_owned())
+}
+
+#[derive(Clone, Copy)]
+enum BlockFold {
+    Literal,
+    Folded,
+}
+
+#[derive(Clone, Copy)]
+enum BlockChomp {
+    Strip,
+    Clip,
+    Keep,
+}
+
+#[derive(Clone, Copy)]
+struct BlockScalarStyle {
+    fold: BlockFold,
+    chomp: BlockChomp,
+}
+
+fn parse_block_scalar_header(trimmed: &str) -> Option<BlockScalarStyle> {
+    let token = strip_inline_comment(trimmed);
+    match token {
+        "|" => Some(BlockScalarStyle { fold: BlockFold::Literal, chomp: BlockChomp::Clip }),
+        "|-" => Some(BlockScalarStyle { fold: BlockFold::Literal, chomp: BlockChomp::Strip }),
+        "|+" => Some(BlockScalarStyle { fold: BlockFold::Literal, chomp: BlockChomp::Keep }),
+        ">" => Some(BlockScalarStyle { fold: BlockFold::Folded, chomp: BlockChomp::Clip }),
+        ">-" => Some(BlockScalarStyle { fold: BlockFold::Folded, chomp: BlockChomp::Strip }),
+        ">+" => Some(BlockScalarStyle { fold: BlockFold::Folded, chomp: BlockChomp::Keep }),
+        _ => None,
+    }
+}
+
+fn parse_block_scalar(
+    cursor: &mut LineCursor<'_>,
+    field_indent: usize,
+    style: BlockScalarStyle,
+) -> Result<String, PlanParseError> {
+    let mut raw_lines: Vec<String> = Vec::new();
+    let mut content_indent: Option<usize> = None;
+
+    while let Some((line_no, line_text)) = cursor.peek() {
+        if line_text.trim().is_empty() {
+            raw_lines.push(String::new());
+            cursor.advance();
+            continue;
+        }
+        let indent = leading_spaces(line_text, line_no)?;
+        if indent <= field_indent {
+            break;
+        }
+        let base_indent = if let Some(ci) = content_indent {
+            ci
+        } else {
+            content_indent = Some(indent);
+            indent
+        };
+        let cut = base_indent.min(indent);
+        raw_lines.push(line_text[cut..].to_owned());
+        cursor.advance();
+    }
+
+    let mut trailing_blanks = 0usize;
+    while raw_lines.last().is_some_and(String::is_empty) {
+        drop(raw_lines.pop());
+        trailing_blanks += 1;
+    }
+
+    let mut out = match style.fold {
+        BlockFold::Literal => raw_lines.join("\n"),
+        BlockFold::Folded => {
+            let mut folded = String::new();
+            for (idx, line) in raw_lines.iter().enumerate() {
+                if idx > 0 {
+                    if line.is_empty() {
+                        folded.push('\n');
+                    } else if !raw_lines[idx - 1].is_empty() {
+                        folded.push(' ');
+                    }
+                }
+                folded.push_str(line);
+            }
+            folded
+        }
+    };
+
+    if !out.is_empty() {
+        match style.chomp {
+            BlockChomp::Strip => {}
+            BlockChomp::Clip => out.push('\n'),
+            BlockChomp::Keep => {
+                for _ in 0..=trailing_blanks {
+                    out.push('\n');
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+fn parse_single_quoted(input: &str, line_no: usize) -> Result<String, PlanParseError> {
+    let mut chars = input[1..].char_indices().peekable();
+    let mut out = String::new();
+
+    while let Some((rel_idx, ch)) = chars.next() {
+        if ch == '\'' {
+            if chars.peek().is_some_and(|&(_, next_ch)| next_ch == '\'') {
+                let _ = chars.next();
+                out.push('\'');
+                continue;
+            }
+            let trailing = input[1 + rel_idx + 1..].trim();
+            if !trailing.is_empty() && !trailing.starts_with('#') {
+                return Err(PlanParseError::YamlSyntax {
+                    line: line_no,
+                    detail: "unexpected trailing characters after single-quoted scalar".to_owned(),
+                });
+            }
+            return Ok(out);
+        }
+        out.push(ch);
+    }
+
+    Err(PlanParseError::YamlSyntax {
+        line: line_no,
+        detail: "unterminated single-quoted scalar".to_owned(),
+    })
+}
+
+fn parse_double_quoted(input: &str, line_no: usize) -> Result<String, PlanParseError> {
+    let mut chars = input[1..].char_indices();
+    let mut out = String::new();
+
+    while let Some((rel_idx, ch)) = chars.next() {
+        match ch {
+            '"' => {
+                let trailing = input[1 + rel_idx + 1..].trim();
+                if !trailing.is_empty() && !trailing.starts_with('#') {
+                    return Err(PlanParseError::YamlSyntax {
+                        line: line_no,
+                        detail: "unexpected trailing characters after double-quoted scalar"
+                            .to_owned(),
+                    });
+                }
+                return Ok(out);
+            }
+            '\\' => {
+                let Some((_, escaped)) = chars.next() else {
+                    return Err(PlanParseError::YamlSyntax {
+                        line: line_no,
+                        detail: "unterminated escape sequence in double-quoted scalar".to_owned(),
+                    });
+                };
+                match escaped {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    _ => {
+                        return Err(PlanParseError::YamlSyntax {
+                            line: line_no,
+                            detail: alloc::format!(
+                                "unsupported escape sequence `\\{escaped}` in double-quoted scalar"
+                            ),
+                        });
+                    }
+                }
+            }
+            other => out.push(other),
+        }
+    }
+
+    Err(PlanParseError::YamlSyntax {
+        line: line_no,
+        detail: "unterminated double-quoted scalar".to_owned(),
+    })
+}
+
+fn strip_inline_comment(input: &str) -> &str {
+    let bytes = input.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'#' && (idx == 0 || bytes[idx - 1].is_ascii_whitespace()) {
+            return input[..idx].trim_end();
+        }
+    }
+    input.trim_end()
+}
+
+fn parse_string_sequence(
+    cursor: &mut LineCursor<'_>,
+    line_no: usize,
+    raw_val: &str,
+    field_indent: usize,
+) -> Result<Vec<String>, PlanParseError> {
+    let inline = strip_inline_comment(raw_val);
+    if !inline.is_empty() {
+        return parse_inline_sequence(inline, line_no);
+    }
+
+    let mut items = Vec::new();
+    let mut seq_indent: Option<usize> = None;
+
+    loop {
+        cursor.skip_ignorable();
+        let Some((item_line, line_text)) = cursor.peek() else {
+            break;
+        };
+        if line_text.trim() == "..." {
+            break;
+        }
+        let indent = leading_spaces(line_text, item_line)?;
+        let content = &line_text[indent..];
+        if indent < field_indent {
+            break;
+        }
+        if indent == field_indent && !content.starts_with("- ") {
+            break;
+        }
+        let expected_indent = if let Some(si) = seq_indent {
+            si
+        } else {
+            if !content.starts_with("- ") {
+                return Err(PlanParseError::YamlSyntax {
+                    line: item_line,
+                    detail: "expected `- <item>` sequence entry".to_owned(),
+                });
+            }
+            seq_indent = Some(indent);
+            indent
+        };
+        if indent != expected_indent {
+            return Err(PlanParseError::YamlSyntax {
+                line: item_line,
+                detail: "inconsistent indentation in `depends_on` sequence".to_owned(),
+            });
+        }
+        let Some(raw_item) = content.strip_prefix("- ") else {
+            return Err(PlanParseError::YamlSyntax {
+                line: item_line,
+                detail: "expected `- <item>` sequence entry".to_owned(),
+            });
+        };
+        cursor.advance();
+        let val = parse_scalar(cursor, item_line, raw_item, expected_indent)?;
+        items.push(val);
+    }
+
+    Ok(items)
+}
+
+fn parse_inline_sequence(inline: &str, line_no: usize) -> Result<Vec<String>, PlanParseError> {
+    let Some(inner) = inline.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return Err(PlanParseError::YamlSyntax {
+            line: line_no,
+            detail: "expected inline `[...]` sequence or block sequence".to_owned(),
+        });
+    };
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut items = Vec::new();
+    for raw_part in split_inline_items(trimmed, line_no)? {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            return Err(PlanParseError::YamlSyntax {
+                line: line_no,
+                detail: "empty element in inline sequence".to_owned(),
+            });
+        }
+        let parsed = if part.starts_with('\'') {
+            parse_single_quoted(part, line_no)?
+        } else if part.starts_with('"') {
+            parse_double_quoted(part, line_no)?
+        } else {
+            part.to_owned()
+        };
+        items.push(parsed);
+    }
+    Ok(items)
+}
+
+fn split_inline_items(inner: &str, line_no: usize) -> Result<Vec<&str>, PlanParseError> {
+    let bytes = inner.as_bytes();
+    let mut items = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' if !in_double => {
+                if in_single && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = !in_single;
+            }
+            b'\\' if in_double => {
+                i += 2;
+                continue;
+            }
+            b'"' if !in_single => {
+                in_double = !in_double;
+            }
+            b',' if !in_single && !in_double => {
+                items.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if in_single || in_double {
+        return Err(PlanParseError::YamlSyntax {
+            line: line_no,
+            detail: "unterminated quote inside inline sequence".to_owned(),
+        });
+    }
+    items.push(&inner[start..]);
+    Ok(items)
+}
+
+fn skip_nested_sequence(
+    cursor: &mut LineCursor<'_>,
+    line_no: usize,
+    raw_val: &str,
+    field_indent: usize,
+) -> Result<(), PlanParseError> {
+    let inline = strip_inline_comment(raw_val);
+    if inline == "[]" {
+        return Ok(());
+    }
+    if !inline.is_empty() {
+        return Err(PlanParseError::YamlSyntax {
+            line: line_no,
+            detail: "expected block sequence or `[]` for `git_prerequisites`".to_owned(),
+        });
+    }
+
+    loop {
+        cursor.skip_ignorable();
+        let Some((sub_line, line_text)) = cursor.peek() else {
+            break;
+        };
+        if line_text.trim() == "..." {
+            break;
+        }
+        let indent = leading_spaces(line_text, sub_line)?;
+        let content = &line_text[indent..];
+        if indent < field_indent {
+            break;
+        }
+        if indent == field_indent && !(content == "-" || content.starts_with("- ")) {
+            break;
+        }
+        cursor.advance();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::boxed::Box;
+    use alloc::format;
+    use alloc::string::{String, ToString};
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use core::error::Error;
+    use core::fmt::Write as _;
+    use core::str::FromStr;
+
+    use crate::domain::{
+        MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, PlanYaml, TaskBranch, TaskDescription, TaskId,
+        TaskStatus, TaskWorktreePath,
+    };
+    use crate::graph::{TaskGraph, TaskGraphError};
+
+    use super::{PlanParseError, parse_plan_yaml};
+
+    type TestResult = Result<(), Box<dyn Error>>;
+
+    mod error_display {
+        use super::*;
+
+        #[test]
+        fn formats_every_parse_error_variant() -> TestResult {
+            let tid = TaskId::from_str("T-1")?;
+            let variants = [
+                PlanParseError::InvalidYamlDocument("empty".into()),
+                PlanParseError::YamlSyntax { line: 3, detail: "bad".into() },
+                PlanParseError::MissingTasksSection,
+                PlanParseError::UnknownTopLevelKey { line: 1, key: "extra".into() },
+                PlanParseError::UnknownTaskField { line: 4, field: "typo".into() },
+                PlanParseError::DuplicateField { line: 5, field: "status".into() },
+                PlanParseError::MissingRequiredField { line: 2, field: "title" },
+                PlanParseError::InvalidFieldValue {
+                    line: 6,
+                    field: "status",
+                    detail: "unknown".into(),
+                },
+                PlanParseError::InvalidGraph(TaskGraphError::DuplicateTaskId(tid)),
+            ];
+            for variant in variants {
+                assert_ne!(variant.to_string(), "");
+            }
+            Ok(())
+        }
+    }
+
+    mod valid_documents {
+        use super::*;
+
+        #[test]
+        fn parses_full_dag_chart_syntax_including_quotes_blocks_and_metadata() -> TestResult {
+            let yaml = "\
+---
+# Leading comment
+tasks:
+- id: T-A # trailing comment
+  title: 'Root task with ''quotes'''
+  description: |
+    Line one
+    Line two
+  status: completed
+  assignee: \"worker \\\"ok\\\" \\\\1\"
+  evidence: \"line1\\tcol2\\r\\nline2\"
+  git_branch: dkubb/add/root
+  git_worktree_path: worktrees/root
+  git_base_revision: 1111111
+  git_head_revision: 2222222
+  git_prerequisites: []
+-
+  id: T-B
+  title: \"Folded child\"
+  description: >-
+    First sentence
+    second sentence
+
+    new paragraph
+  status: active
+  depends_on:
+  - T-A
+  git_prerequisites:
+  - id: T-A
+    revision: 2222222
+    first_consumer: 2222222
+- id: T-C
+  title: Inline deps child
+  description: |+
+    Keep trailing blanks
+
+  status: pending
+  depends_on: ['T-A', \"T-B\"]
+...
+";
+            let graph = TaskGraph::from_str(yaml)?;
+            let ids: Vec<&str> = graph.tasks().iter().map(|t| t.id().as_str()).collect();
+            assert_eq!(ids, vec!["T-A", "T-B", "T-C"]);
+
+            let ta = graph.get(&TaskId::from_str("T-A")?).ok_or("missing T-A")?;
+            assert_eq!(ta.title().as_str(), "Root task with 'quotes'");
+            assert_eq!(ta.description().map(TaskDescription::as_str), Some("Line one\nLine two"));
+            assert_eq!(ta.status(), TaskStatus::Completed);
+            assert_eq!(ta.git_branch().map(TaskBranch::as_str), Some("dkubb/add/root"));
+            assert_eq!(
+                ta.git_worktree_path().map(TaskWorktreePath::as_str),
+                Some("worktrees/root")
+            );
+
+            let tb = graph.get(&TaskId::from_str("T-B")?).ok_or("missing T-B")?;
+            assert_eq!(
+                tb.description().map(TaskDescription::as_str),
+                Some("First sentence second sentence\nnew paragraph")
+            );
+            assert_eq!(tb.depends_on(), &[TaskId::from_str("T-A")?]);
+
+            let tc = graph.get(&TaskId::from_str("T-C")?).ok_or("missing T-C")?;
+            assert_eq!(tc.description().map(TaskDescription::as_str), Some("Keep trailing blanks"));
+            assert_eq!(tc.depends_on(), &[TaskId::from_str("T-A")?, TaskId::from_str("T-B")?]);
+            Ok(())
+        }
+
+        #[test]
+        fn parses_empty_tasks_variants_and_indented_sequence_and_block_styles() -> TestResult {
+            assert!(TaskGraph::from_str("tasks: []\n")?.is_empty());
+            assert!(TaskGraph::from_str("tasks:\n")?.is_empty());
+            assert!(TaskGraph::from_str("tasks:\n...\n")?.is_empty());
+
+            let indented = "\
+tasks:
+  - id: T-1
+    title: Indented task
+    description: |-
+      Stripped literal
+    status: pending
+    depends_on: []
+  - id: T-2
+    title: Folded clip
+    description: >
+      Alpha
+      beta
+    status: pending
+    depends_on:
+      - T-1
+  - id: T-3
+    title: Folded keep
+    description: >+
+      Gamma
+
+    status: error
+    depends_on: [T-1, T-2]
+";
+            let yaml = PlanYaml::try_new(indented.into())?;
+            let graph = TaskGraph::from_yaml(&yaml)?;
+            assert_eq!(graph.len(), 3);
+            let t2 = graph.get(&TaskId::from_str("T-2")?).ok_or("missing T-2")?;
+            assert_eq!(t2.description().map(TaskDescription::as_str), Some("Alpha beta"));
+            let t3 = graph.get(&TaskId::from_str("T-3")?).ok_or("missing T-3")?;
+            assert_eq!(t3.status(), TaskStatus::Error);
+
+            // `depends_on:` before `...` and `git_prerequisites:` at EOF.
+            let end_with_dots = "\
+tasks:
+- id: T-1
+  title: Ends before dots
+  status: pending
+  depends_on:
+...
+";
+            assert_eq!(TaskGraph::from_str(end_with_dots)?.len(), 1);
+
+            let prereqs_eof = "\
+tasks:
+- id: T-1
+  title: Prereqs at EOF
+  status: pending
+  git_prerequisites:
+  - id: T-0
+    revision: 1111
+";
+            assert_eq!(TaskGraph::from_str(prereqs_eof)?.len(), 1);
+            Ok(())
+        }
+    }
+
+    mod invalid_documents {
+        use super::*;
+
+        #[test]
+        fn rejects_missing_tasks_unknown_keys_duplicates_and_syntax_errors() {
+            assert!(matches!(TaskGraph::from_str(""), Err(PlanParseError::InvalidYamlDocument(_))));
+            assert!(matches!(
+                TaskGraph::from_str("# comments only\n"),
+                Err(PlanParseError::MissingTasksSection)
+            ));
+            assert!(matches!(
+                TaskGraph::from_str("  tasks: []\n"),
+                Err(PlanParseError::YamlSyntax { line: 1, .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str("other: []\n"),
+                Err(PlanParseError::UnknownTopLevelKey { line: 1, .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str("tasks: not_a_list\n"),
+                Err(PlanParseError::YamlSyntax { line: 1, .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str("tasks:\nother: 1\n"),
+                Err(PlanParseError::UnknownTopLevelKey { line: 2, .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str("tasks:\n  not_a_dash\n"),
+                Err(PlanParseError::YamlSyntax { line: 2, .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  - nested\n"
+                ),
+                Err(PlanParseError::YamlSyntax { .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\nextra: 1\n"
+                ),
+                Err(PlanParseError::UnknownTopLevelKey { line: 5, .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str("tasks: []\n  indented_junk: 1\n"),
+                Err(PlanParseError::YamlSyntax { line: 2, .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str("tasks:\n\t- id: T-1\n"),
+                Err(PlanParseError::YamlSyntax { line: 2, .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str("tasks:\n- id:T-1\n"),
+                Err(PlanParseError::YamlSyntax { line: 2, .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str("tasks:\n- : T-1\n"),
+                Err(PlanParseError::YamlSyntax { line: 2, .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str("tasks:\n- not_a_mapping\n"),
+                Err(PlanParseError::YamlSyntax { line: 2, .. })
+            ));
+        }
+
+        #[test]
+        fn rejects_unknown_duplicate_missing_and_invalid_task_fields() {
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  depend_on: []\n"
+                ),
+                Err(PlanParseError::UnknownTaskField { line: 5, .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  status: active\n"
+                ),
+                Err(PlanParseError::DuplicateField { line: 5, .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str("tasks:\n- title: No id\n  status: pending\n"),
+                Err(PlanParseError::MissingRequiredField { line: 2, field: "id" })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str("tasks:\n- id: T-1\n  status: pending\n"),
+                Err(PlanParseError::MissingRequiredField { line: 2, field: "title" })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str("tasks:\n- id: T-1\n  title: No status\n"),
+                Err(PlanParseError::MissingRequiredField { line: 2, field: "status" })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str("tasks:\n- id: 'bad id'\n  title: Ok\n  status: pending\n"),
+                Err(PlanParseError::InvalidFieldValue { field: "id", .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str("tasks:\n- id: T-1\n  title: ''\n  status: pending\n"),
+                Err(PlanParseError::InvalidFieldValue { field: "title", .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  description: ''\n  status: pending\n"
+                ),
+                Err(PlanParseError::InvalidFieldValue { field: "description", .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str("tasks:\n- id: T-1\n  title: Ok\n  status: bogus\n"),
+                Err(PlanParseError::InvalidFieldValue { field: "status", .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_branch: ''\n"
+                ),
+                Err(PlanParseError::InvalidFieldValue { field: "git_branch", .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_worktree_path: ''\n"
+                ),
+                Err(PlanParseError::InvalidFieldValue { field: "git_worktree_path", .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  assignee: ''\n"
+                ),
+                Err(PlanParseError::InvalidFieldValue { field: "assignee", .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  depends_on: ['bad id']\n"
+                ),
+                Err(PlanParseError::InvalidFieldValue { field: "depends_on", .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_prerequisites: bogus\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 5, .. })
+            ));
+        }
+
+        #[test]
+        fn rejects_malformed_quotes_sequences_indentation_and_dos_caps() {
+            // Single/double quote errors.
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: 'unterminated\n  status: pending\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 3, .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: 'ok' trailing\n  status: pending\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 3, .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: \"unterminated\n  status: pending\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 3, .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: \"ok\" trailing\n  status: pending\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 3, .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: \"bad\\xescape\"\n  status: pending\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 3, .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str("tasks:\n- id: T-1\n  title: \"dangling\\"),
+                Err(PlanParseError::YamlSyntax { line: 3, .. })
+            ));
+            // Sequence syntax errors.
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  depends_on: T-0\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 5, .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  depends_on: [T-0, ]\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 5, .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  depends_on: ['T-0]\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 5, .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  depends_on:\n    not_dash\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 6, .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  depends_on:\n    - T-0\n      - T-2\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 7, .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  depends_on:\n    - T-0\n    not_dash\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 7, .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str("tasks:\n- id: T-1\n   title: Bad indent\n  status: pending\n"),
+                Err(PlanParseError::YamlSyntax { line: 3, .. })
+            ));
+        }
+
+        #[test]
+        fn rejects_dos_caps_cycles_indented_trailing_and_edge_cases() {
+            // Exceeding MAX_PLAN_TASKS during parse fails eagerly.
+            let mut too_many = String::from("tasks:\n");
+            for i in 0..=MAX_PLAN_TASKS {
+                let _ = writeln!(too_many, "- id: T-{i}\n  title: Task {i}\n  status: pending");
+            }
+            if let Ok(plan_yaml) = PlanYaml::try_new(too_many) {
+                assert!(matches!(
+                    parse_plan_yaml(&plan_yaml),
+                    Err(PlanParseError::InvalidGraph(TaskGraphError::TooManyTasks { .. }))
+                ));
+            }
+
+            // Exceeding MAX_DEPENDS_PER_TASK during parse fails eagerly.
+            let deps: Vec<String> = (0..=MAX_DEPENDS_PER_TASK).map(|i| format!("D-{i}")).collect();
+            let too_many_deps = format!(
+                "tasks:\n- id: T-HEAVY\n  title: Heavy\n  status: pending\n  depends_on: [{}]\n",
+                deps.join(", ")
+            );
+            assert!(matches!(
+                TaskGraph::from_str(&too_many_deps),
+                Err(PlanParseError::InvalidFieldValue { field: "depends_on", .. })
+            ));
+
+            // Cycle inside valid YAML triggers `From<TaskGraphError>`.
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-A\n  title: A\n  status: pending\n  depends_on: [T-B]\n- id: T-B\n  title: B\n  status: pending\n  depends_on: [T-A]\n"
+                ),
+                Err(PlanParseError::InvalidGraph(TaskGraphError::CycleDetected { .. }))
+            ));
+
+            // Indented task sequence followed by top-level key (`indent < list_indent`)
+            // and over-indented sibling item (`indent > list_indent`).
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n  - id: T-1\n    title: A\n    status: pending\nextra: 1\n"
+                ),
+                Err(PlanParseError::UnknownTopLevelKey { line: 5, .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n  - id: T-1\n    title: A\n    status: pending\n   - id: T-2\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 5, .. })
+            ));
+
+            // Empty block scalar fails `TaskDescription` validation cleanly.
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Empty block\n  description: |\n  status: pending\n"
+                ),
+                Err(PlanParseError::InvalidFieldValue { field: "description", .. })
+            ));
+
+            // Escaped quotes inside inline sequence split cleanly and then fail TaskId validation.
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Escaped inline\n  status: pending\n  depends_on: ['T-''1', \"T-\\\"2\"]\n"
+                ),
+                Err(PlanParseError::InvalidFieldValue { field: "depends_on", .. })
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use alloc::format;
+    use alloc::string::String;
+
+    use proptest::prelude::*;
+
+    use crate::domain::TaskStatus;
+    use crate::graph::TaskGraph;
+
+    proptest! {
+        #[test]
+        fn single_quoted_titles_round_trip_through_parser(
+            raw_title in "[a-zA-Z0-9 '_-]{1,40}"
+        ) {
+            let trimmed = raw_title.trim_ascii();
+            if !trimmed.is_empty() {
+                let escaped = trimmed.replace('\'', "''");
+                let yaml = format!(
+                    "tasks:\n- id: T-1\n  title: '{escaped}'\n  status: pending\n"
+                );
+                let parsed = yaml.parse::<TaskGraph>();
+                prop_assert!(parsed.is_ok());
+                if let Ok(graph) = parsed {
+                    prop_assert_eq!(graph.len(), 1);
+                    prop_assert_eq!(graph.tasks()[0].title().as_str(), trimmed);
+                    prop_assert_eq!(graph.tasks()[0].status(), TaskStatus::Pending);
+                }
+            }
+        }
+
+        #[test]
+        fn arbitrary_garbage_never_panics_parser(raw in any::<String>()) {
+            drop(raw.parse::<TaskGraph>());
+        }
+    }
+}
