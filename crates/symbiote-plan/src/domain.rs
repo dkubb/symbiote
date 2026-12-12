@@ -262,6 +262,16 @@ verin::verus! {
             ensures
                 out == self@[0],
                 1 <= self@.len() && self@.len() <= 128,
+                self@ == vstd::utf8::encode_utf8(self.spec_chars()),
+                forall|i: vstd::prelude::int| 0 <= i < self@.len() ==> (
+                    (b'a' <= #[trigger] self@[i] && self@[i] <= b'z')
+                        || (b'A' <= self@[i] && self@[i] <= b'Z')
+                        || (b'0' <= self@[i] && self@[i] <= b'9')
+                        || self@[i] == b'-'
+                        || self@[i] == b'_'
+                        || self@[i] == b'.'
+                        || self@[i] == b'/'
+                ),
                 (b'a' <= out && out <= b'z')
                     || (b'A' <= out && out <= b'Z')
                     || (b'0' <= out && out <= b'9')
