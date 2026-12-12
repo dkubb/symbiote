@@ -269,7 +269,10 @@ fn app_06_run_wires_openresponses_over_fake_http_transport_and_curl_without_leak
                 assert!(summary.is_ok());
                 if let Ok(rep) = summary {
                     assert_eq!(rep.provider, ProviderChoice::OpenResponses);
-                    assert_eq!(rep.final_context, vec!["verify llm", "http-plan", "http-verify"]);
+                    assert_eq!(
+                        rep.final_context.items(),
+                        ["verify llm", "http-plan", "http-verify"]
+                    );
                     assert_eq!(rep.scope_rollup[0].scope_id, ROOT_SCOPE_ID);
                     assert_eq!(rep.scope_rollup[0].revision, RevisionId::const_new::<1>());
                     assert!(rep.scope_rollup[0].exited);

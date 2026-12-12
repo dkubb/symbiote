@@ -32,14 +32,20 @@ fn execute_command_dyn(
 ) -> Result<String, AppError> {
     match command {
         CliCommand::Demo(opts) => {
-            let profile = if opts.chaos { FaultProfile::chaos() } else { FaultProfile::clean() };
-            let report = run_hierarchical_splice_demo(opts.seed, profile)?;
-            Ok(format_demo_report(&report, opts.json))
+            let profile = match opts.mode {
+                DemoMode::Chaos => FaultProfile::chaos(),
+                DemoMode::Clean => FaultProfile::clean(),
+            };
+            let report = run_hierarchical_splice_demo(opts.seed.as_u64(), profile)?;
+            Ok(format_demo_report(&report, opts.format))
         }
         CliCommand::Dst(opts) => {
-            let reports =
-                run_seed_sweep(opts.start_seed, opts.seeds.into_inner(), FaultProfile::chaos())?;
-            Ok(format_dst_reports(opts.start_seed, &reports, opts.json))
+            let reports = run_seed_sweep(
+                opts.start_seed.as_u64(),
+                opts.seeds.into_inner(),
+                FaultProfile::chaos(),
+            )?;
+            Ok(format_dst_reports(opts.start_seed, &reports, opts.format))
         }
         CliCommand::Schema => Ok(format_provider_schema()),
         CliCommand::Run(opts) => {
@@ -47,8 +53,7 @@ fn execute_command_dyn(
             let dyn_runner = DynProcessRunner(runner);
             let summary = match opts.provider {
                 ProviderChoice::Agy => {
-                    let cfg =
-                        build_cli_provider_config(CliProviderKind::Agy, opts.model.as_deref());
+                    let cfg = build_cli_provider_config(CliProviderKind::Agy, opts.model.clone());
                     let worker = CliWorkerPort::new(cfg, dyn_runner, catalog_ids);
                     execute_session_with_worker(
                         ProviderChoice::Agy,
@@ -58,8 +63,7 @@ fn execute_command_dyn(
                     )?
                 }
                 ProviderChoice::Codex => {
-                    let cfg =
-                        build_cli_provider_config(CliProviderKind::Codex, opts.model.as_deref());
+                    let cfg = build_cli_provider_config(CliProviderKind::Codex, opts.model.clone());
                     let worker = CliWorkerPort::new(cfg, dyn_runner, catalog_ids);
                     execute_session_with_worker(
                         ProviderChoice::Codex,
@@ -80,22 +84,23 @@ fn execute_command_dyn(
                     )?
                 }
             };
-            Ok(format_session_summary(&summary, opts.json))
+            Ok(format_session_summary(&summary, opts.format))
         }
     }
 }
 
 pub use crate::cli::{
     AppCommand, CliCommand, CliParseError, DEFAULT_DST_SEEDS, DEFAULT_MAX_TICKS, DEFAULT_SEED,
-    DemoOptions, DstOptions, GoalText, MaxTicks, ProviderChoice, RunOptions, SeedCount,
-    parse_cli_args, usage_text,
+    DemoMode, DemoOptions, DstOptions, GoalText, MaxTicks, OutputFormat, ProviderChoice,
+    RunOptions, SeedCount, parse_cli_args, usage_text,
 };
 pub use crate::format::{
     format_demo_report, format_dst_reports, format_provider_schema, format_session_summary,
 };
 pub use crate::session::{
     AppError, CAP_CODE, CAP_DRAFT, CAP_INTEGRATE, CAP_PLAN, CAP_REMEDIATE, CAP_TESTS, CAP_VERIFY,
-    DEFAULT_SESSION_CAPACITY, PATTERN_FAN_OUT_IMPLEMENT, PATTERN_REMEDIATION, SessionSummary,
+    DEFAULT_SESSION_CAPACITY, EventCount, MAX_SCOPE_ROLLUPS, PATTERN_FAN_OUT_IMPLEMENT,
+    PATTERN_REMEDIATION, ScopeRollupList, ScopeRollupListError, SessionSummary,
     build_cli_provider_config, build_starter_catalog, build_starter_workflow,
     execute_session_with_worker, resolve_openresponses_config, starter_catalog_ids,
 };

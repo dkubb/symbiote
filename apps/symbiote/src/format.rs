@@ -5,8 +5,9 @@ use core::fmt::Write as _;
 use serde_json::{Value, json};
 use symbiote_adapter_cli::provider_response_json_schema;
 use symbiote_kernel::ScopeRollup;
-use symbiote_sim::SimReport;
+use symbiote_sim::{SimReport, SimSeed};
 
+use crate::cli::OutputFormat;
 use crate::session::SessionSummary;
 
 fn scope_rollup_json(rollup: &[ScopeRollup]) -> Vec<Value> {
@@ -58,10 +59,10 @@ fn append_scope_rollup_lines(out: &mut String, rollup: &[ScopeRollup]) {
     }
 }
 
-/// Format a single `demo` [`SimReport`] as either pretty JSON or human-readable text.
+/// Format a single `demo` [`SimReport`] according to [`OutputFormat`].
 #[must_use]
-pub fn format_demo_report(report: &SimReport, json_output: bool) -> String {
-    if json_output {
+pub fn format_demo_report(report: &SimReport, format: OutputFormat) -> String {
+    if format == OutputFormat::Json {
         return format!("{:#}", demo_report_json_value(report));
     }
 
@@ -81,9 +82,14 @@ pub fn format_demo_report(report: &SimReport, json_output: bool) -> String {
     out
 }
 
-/// Format a completed multi-seed `dst` sweep as either pretty JSON or human-readable text.
+/// Format a completed multi-seed `dst` sweep according to [`OutputFormat`].
 #[must_use]
-pub fn format_dst_reports(start_seed: u64, reports: &[SimReport], json_output: bool) -> String {
+pub fn format_dst_reports(
+    start_seed: SimSeed,
+    reports: &[SimReport],
+    format: OutputFormat,
+) -> String {
+    let start_seed_u64 = start_seed.as_u64();
     let total_ticks: usize = reports.iter().map(|r| r.ticks).sum();
     let total_accepted: usize = reports.iter().map(|r| r.accepted_events).sum();
     let total_rejected: usize = reports.iter().map(|r| r.rejected_events).sum();
@@ -93,10 +99,10 @@ pub fn format_dst_reports(start_seed: u64, reports: &[SimReport], json_output: b
     let total_cancel_races: usize = reports.iter().map(|r| r.cancel_races_tested).sum();
     let total_confluence_trials: usize = reports.iter().map(|r| r.confluence_trials_passed).sum();
 
-    if json_output {
+    if format == OutputFormat::Json {
         let per_seed: Vec<Value> = reports.iter().map(demo_report_json_value).collect();
         let value = json!({
-            "start_seed": start_seed,
+            "start_seed": start_seed_u64,
             "seeds_executed": reports.len(),
             "oracle_failures": 0,
             "total_ticks": total_ticks,
@@ -114,7 +120,7 @@ pub fn format_dst_reports(start_seed: u64, reports: &[SimReport], json_output: b
 
     let mut out = String::new();
     let _ = writeln!(out, "Symbiote DST Chaos Sweep");
-    let _ = writeln!(out, "start_seed: {start_seed}");
+    let _ = writeln!(out, "start_seed: {start_seed_u64}");
     let _ = writeln!(out, "seeds_executed: {}", reports.len());
     let _ = writeln!(out, "oracle_failures: 0");
     let _ = writeln!(out, "total_ticks: {total_ticks}");
@@ -128,18 +134,18 @@ pub fn format_dst_reports(start_seed: u64, reports: &[SimReport], json_output: b
     out
 }
 
-/// Format a completed provider `SessionSummary` as either pretty JSON or human-readable text.
+/// Format a completed provider [`SessionSummary`] according to [`OutputFormat`].
 #[must_use]
-pub fn format_session_summary(summary: &SessionSummary, json_output: bool) -> String {
-    if json_output {
+pub fn format_session_summary(summary: &SessionSummary, format: OutputFormat) -> String {
+    if format == OutputFormat::Json {
         let value = json!({
             "provider": summary.provider.as_str(),
-            "ticks": summary.ticks,
-            "accepted_events": summary.accepted_events,
-            "rejected_events": summary.rejected_events,
-            "splices_admitted": summary.splices_admitted,
-            "scope_rollup": scope_rollup_json(&summary.scope_rollup),
-            "final_context": summary.final_context,
+            "ticks": summary.ticks.into_inner(),
+            "accepted_events": summary.accepted_events.into_inner(),
+            "rejected_events": summary.rejected_events.into_inner(),
+            "splices_admitted": summary.splices_admitted.into_inner(),
+            "scope_rollup": scope_rollup_json(summary.scope_rollup.as_slice()),
+            "final_context": summary.final_context.items(),
         });
         return format!("{value:#}");
     }
@@ -147,12 +153,12 @@ pub fn format_session_summary(summary: &SessionSummary, json_output: bool) -> St
     let mut out = String::new();
     let _ = writeln!(out, "Symbiote Session Summary");
     let _ = writeln!(out, "provider: {}", summary.provider.as_str());
-    let _ = writeln!(out, "ticks: {}", summary.ticks);
-    let _ = writeln!(out, "accepted_events: {}", summary.accepted_events);
-    let _ = writeln!(out, "rejected_events: {}", summary.rejected_events);
-    let _ = writeln!(out, "splices_admitted: {}", summary.splices_admitted);
-    append_scope_rollup_lines(&mut out, &summary.scope_rollup);
-    let _ = write!(out, "final_context: [{}]", summary.final_context.join(", "));
+    let _ = writeln!(out, "ticks: {}", summary.ticks.into_inner());
+    let _ = writeln!(out, "accepted_events: {}", summary.accepted_events.into_inner());
+    let _ = writeln!(out, "rejected_events: {}", summary.rejected_events.into_inner());
+    let _ = writeln!(out, "splices_admitted: {}", summary.splices_admitted.into_inner());
+    append_scope_rollup_lines(&mut out, summary.scope_rollup.as_slice());
+    let _ = write!(out, "final_context: [{}]", summary.final_context.items().join(", "));
     out
 }
 
@@ -166,14 +172,15 @@ pub fn format_provider_schema() -> String {
 #[cfg(test)]
 mod tests {
     use serde_json::Value;
+    use symbiote_context::Context;
     use symbiote_kernel::{ROOT_SCOPE_ID, RevisionId, ScopeInstanceId, ScopeRollup};
-    use symbiote_sim::{FaultProfile, run_hierarchical_splice_demo, run_seed_sweep};
+    use symbiote_sim::{FaultProfile, SimSeed, run_hierarchical_splice_demo, run_seed_sweep};
 
     use super::{
         format_demo_report, format_dst_reports, format_provider_schema, format_session_summary,
     };
-    use crate::cli::ProviderChoice;
-    use crate::session::SessionSummary;
+    use crate::cli::{MaxTicks, OutputFormat, ProviderChoice};
+    use crate::session::{EventCount, ScopeRollupList, SessionSummary};
 
     mod format_demo_report {
         use super::*;
@@ -183,7 +190,7 @@ mod tests {
             let report = run_hierarchical_splice_demo(1, FaultProfile::clean());
             assert!(report.is_ok());
             if let Ok(rep) = report {
-                let text = format_demo_report(&rep, false);
+                let text = format_demo_report(&rep, OutputFormat::Text);
                 assert!(text.contains("seed: 1"));
                 assert!(text.contains("splices_admitted: 2"));
                 assert!(text.contains("confluence_trials_passed: 12"));
@@ -191,7 +198,7 @@ mod tests {
                 assert!(text.contains("scope=2 parent=1"));
                 assert!(text.contains("final_context: [goal, plan, remediate"));
 
-                let json_str = format_demo_report(&rep, true);
+                let json_str = format_demo_report(&rep, OutputFormat::Json);
                 let parsed = serde_json::from_str::<Value>(&json_str);
                 assert!(parsed.is_ok());
                 if let Ok(val) = parsed {
@@ -215,13 +222,13 @@ mod tests {
             let sweep = run_seed_sweep(1, 3, FaultProfile::chaos());
             assert!(sweep.is_ok());
             if let Ok(reports) = sweep {
-                let text = format_dst_reports(1, &reports, false);
+                let text = format_dst_reports(SimSeed::new(1), &reports, OutputFormat::Text);
                 assert!(text.contains("start_seed: 1"));
                 assert!(text.contains("seeds_executed: 3"));
                 assert!(text.contains("oracle_failures: 0"));
                 assert!(text.contains("total_splices_admitted: 6"));
 
-                let json_str = format_dst_reports(1, &reports, true);
+                let json_str = format_dst_reports(SimSeed::new(1), &reports, OutputFormat::Json);
                 let parsed = serde_json::from_str::<Value>(&json_str);
                 assert!(parsed.is_ok());
                 if let Ok(val) = parsed {
@@ -240,51 +247,58 @@ mod tests {
 
         #[test]
         fn formats_provider_session_summary_in_text_and_json() {
-            let summary = SessionSummary {
-                provider: ProviderChoice::OpenResponses,
-                ticks: 9,
-                accepted_events: 11,
-                rejected_events: 1,
-                splices_admitted: 1,
-                final_context: vec!["goal".to_owned(), "plan".to_owned(), "verify".to_owned()],
-                scope_rollup: vec![
-                    ScopeRollup {
-                        scope_id: ROOT_SCOPE_ID,
-                        parent: None,
-                        revision: RevisionId::const_new::<2>(),
-                        open_jobs: 0,
-                        completed_jobs: 2,
-                        exited: true,
-                    },
-                    ScopeRollup {
-                        scope_id: ScopeInstanceId::const_new::<2>(),
-                        parent: Some(ROOT_SCOPE_ID),
-                        revision: RevisionId::const_new::<1>(),
-                        open_jobs: 0,
-                        completed_jobs: 1,
-                        exited: true,
-                    },
-                ],
-            };
+            let final_context =
+                Context::try_new(vec!["goal".to_owned(), "plan".to_owned(), "verify".to_owned()]);
+            let scope_rollup = ScopeRollupList::try_new(vec![
+                ScopeRollup {
+                    scope_id: ROOT_SCOPE_ID,
+                    parent: None,
+                    revision: RevisionId::const_new::<2>(),
+                    open_jobs: 0,
+                    completed_jobs: 2,
+                    exited: true,
+                },
+                ScopeRollup {
+                    scope_id: ScopeInstanceId::const_new::<2>(),
+                    parent: Some(ROOT_SCOPE_ID),
+                    revision: RevisionId::const_new::<1>(),
+                    open_jobs: 0,
+                    completed_jobs: 1,
+                    exited: true,
+                },
+            ]);
+            assert!(final_context.is_ok());
+            assert!(scope_rollup.is_ok());
+            if let (Ok(final_context), Ok(scope_rollup)) = (final_context, scope_rollup) {
+                let summary = SessionSummary {
+                    provider: ProviderChoice::OpenResponses,
+                    ticks: MaxTicks::const_new::<9>(),
+                    accepted_events: EventCount::const_new::<11>(),
+                    rejected_events: EventCount::const_new::<1>(),
+                    splices_admitted: EventCount::const_new::<1>(),
+                    final_context,
+                    scope_rollup,
+                };
 
-            let text = format_session_summary(&summary, false);
-            assert!(text.contains("provider: openresponses"));
-            assert!(text.contains("ticks: 9"));
-            assert!(text.contains("splices_admitted: 1"));
-            assert!(text.contains("scope=1 parent=root"));
-            assert!(text.contains("scope=2 parent=1"));
-            assert!(text.contains("final_context: [goal, plan, verify]"));
+                let text = format_session_summary(&summary, OutputFormat::Text);
+                assert!(text.contains("provider: openresponses"));
+                assert!(text.contains("ticks: 9"));
+                assert!(text.contains("splices_admitted: 1"));
+                assert!(text.contains("scope=1 parent=root"));
+                assert!(text.contains("scope=2 parent=1"));
+                assert!(text.contains("final_context: [goal, plan, verify]"));
 
-            let json_str = format_session_summary(&summary, true);
-            let parsed = serde_json::from_str::<Value>(&json_str);
-            assert!(parsed.is_ok());
-            if let Ok(val) = parsed {
-                assert_eq!(val["provider"], "openresponses");
-                assert_eq!(val["ticks"], 9);
-                assert_eq!(val["accepted_events"], 11);
-                assert_eq!(val["rejected_events"], 1);
-                assert_eq!(val["splices_admitted"], 1);
-                assert_eq!(val["scope_rollup"].as_array().map(Vec::len), Some(2));
+                let json_str = format_session_summary(&summary, OutputFormat::Json);
+                let parsed = serde_json::from_str::<Value>(&json_str);
+                assert!(parsed.is_ok());
+                if let Ok(val) = parsed {
+                    assert_eq!(val["provider"], "openresponses");
+                    assert_eq!(val["ticks"], 9);
+                    assert_eq!(val["accepted_events"], 11);
+                    assert_eq!(val["rejected_events"], 1);
+                    assert_eq!(val["splices_admitted"], 1);
+                    assert_eq!(val["scope_rollup"].as_array().map(Vec::len), Some(2));
+                }
             }
         }
     }
@@ -312,11 +326,12 @@ mod tests {
 mod proptests {
     use proptest::prelude::*;
     use serde_json::Value;
+    use symbiote_context::Context;
     use symbiote_kernel::{ROOT_SCOPE_ID, RevisionId, ScopeRollup};
 
     use super::format_session_summary;
-    use crate::cli::ProviderChoice;
-    use crate::session::SessionSummary;
+    use crate::cli::{MaxTicks, OutputFormat, ProviderChoice};
+    use crate::session::{EventCount, ScopeRollupList, SessionSummary};
 
     mod format_session_summary {
         use super::*;
@@ -332,38 +347,54 @@ mod proptests {
                 items in prop::collection::vec("[a-zA-Z0-9_-]{1,12}", 1..=6),
             ) {
                 let provider = ProviderChoice::members()[provider_idx];
-                let summary = SessionSummary {
-                    provider,
-                    ticks,
-                    accepted_events: accepted,
-                    rejected_events: rejected,
-                    splices_admitted: splices,
-                    final_context: items.clone(),
-                    scope_rollup: vec![ScopeRollup {
+                if let (
+                    Ok(ticks_dom),
+                    Ok(accepted_dom),
+                    Ok(rejected_dom),
+                    Ok(splices_dom),
+                    Ok(final_context),
+                    Ok(scope_rollup),
+                ) = (
+                    MaxTicks::try_new(ticks),
+                    EventCount::try_new(accepted),
+                    EventCount::try_new(rejected),
+                    EventCount::try_new(splices),
+                    Context::try_new(items.clone()),
+                    ScopeRollupList::try_new(vec![ScopeRollup {
                         scope_id: ROOT_SCOPE_ID,
                         parent: None,
                         revision: RevisionId::const_new::<1>(),
                         open_jobs: 0,
                         completed_jobs: 2,
                         exited: true,
-                    }],
-                };
-                let json_str = format_session_summary(&summary, true);
-                let parsed = serde_json::from_str::<Value>(&json_str);
-                prop_assert!(parsed.is_ok());
-                if let Ok(val) = parsed {
-                    prop_assert_eq!(val["provider"].as_str(), Some(provider.as_str()));
-                    prop_assert_eq!(val["ticks"].as_u64(), Some(ticks as u64));
-                    prop_assert_eq!(val["accepted_events"].as_u64(), Some(accepted as u64));
-                    prop_assert_eq!(val["rejected_events"].as_u64(), Some(rejected as u64));
-                    prop_assert_eq!(val["splices_admitted"].as_u64(), Some(splices as u64));
-                    let parsed_items: Vec<String> = val["final_context"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-                        .collect();
-                    prop_assert_eq!(parsed_items, items);
+                    }]),
+                ) {
+                    let summary = SessionSummary {
+                        provider,
+                        ticks: ticks_dom,
+                        accepted_events: accepted_dom,
+                        rejected_events: rejected_dom,
+                        splices_admitted: splices_dom,
+                        final_context,
+                        scope_rollup,
+                    };
+                    let json_str = format_session_summary(&summary, OutputFormat::Json);
+                    let parsed = serde_json::from_str::<Value>(&json_str);
+                    prop_assert!(parsed.is_ok());
+                    if let Ok(val) = parsed {
+                        prop_assert_eq!(val["provider"].as_str(), Some(provider.as_str()));
+                        prop_assert_eq!(val["ticks"].as_u64(), Some(ticks as u64));
+                        prop_assert_eq!(val["accepted_events"].as_u64(), Some(accepted as u64));
+                        prop_assert_eq!(val["rejected_events"].as_u64(), Some(rejected as u64));
+                        prop_assert_eq!(val["splices_admitted"].as_u64(), Some(splices as u64));
+                        let parsed_items: Vec<String> = val["final_context"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                            .collect();
+                        prop_assert_eq!(parsed_items, items);
+                    }
                 }
             }
         }

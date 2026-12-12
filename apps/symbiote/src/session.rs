@@ -51,23 +51,104 @@ pub const PATTERN_FAN_OUT_IMPLEMENT: &str = "fan-out-implement";
 /// Default scheduler concurrency capacity for composed `Session`s (`4`).
 pub const DEFAULT_SESSION_CAPACITY: Capacity = Capacity::const_new::<4>();
 
+/// Bounded count of observable session `Event`s or `Splice`s (`0..=1_000_000`).
+#[verin::domain(0..=1_000_000)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EventCount(usize);
+
+/// Maximum number of [`ScopeRollup`] entries retained in a [`ScopeRollupList`] (`1024`).
+pub const MAX_SCOPE_ROLLUPS: usize = 1024;
+
+/// Error returned when a [`ScopeRollupList`] exceeds [`MAX_SCOPE_ROLLUPS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScopeRollupListError {
+    len: usize,
+}
+
+impl ScopeRollupListError {
+    /// Number of [`ScopeRollup`] entries supplied to [`ScopeRollupList::try_new`].
+    #[must_use]
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` when zero entries were supplied.
+    #[must_use]
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl fmt::Display for ScopeRollupListError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "scope rollup count {} exceeds maximum {MAX_SCOPE_ROLLUPS}", self.len)
+    }
+}
+
+impl core::error::Error for ScopeRollupListError {}
+
+/// Bounded hierarchical [`ScopeRollup`] collection (`0..=1024` entries).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScopeRollupList {
+    items: Vec<ScopeRollup>,
+}
+
+impl ScopeRollupList {
+    /// Construct an empty [`ScopeRollupList`].
+    #[must_use]
+    #[inline]
+    pub const fn empty() -> Self {
+        Self { items: Vec::new() }
+    }
+
+    /// Validate and wrap a list of [`ScopeRollup`] entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScopeRollupListError`] if `items.len() > MAX_SCOPE_ROLLUPS`.
+    pub fn try_new(items: Vec<ScopeRollup>) -> Result<Self, ScopeRollupListError> {
+        if items.len() > MAX_SCOPE_ROLLUPS {
+            return Err(ScopeRollupListError { len: items.len() });
+        }
+        Ok(Self { items })
+    }
+
+    /// Borrow the validated [`ScopeRollup`] entries as a slice.
+    #[must_use]
+    #[inline]
+    pub fn as_slice(&self) -> &[ScopeRollup] {
+        &self.items
+    }
+}
+
+impl core::ops::Deref for ScopeRollupList {
+    type Target = [ScopeRollup];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
 /// Observable summary returned when a provider-backed `Session` completes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSummary {
     /// Selected provider backend executed for this `Session`.
     pub provider: ProviderChoice,
     /// Total `Coordinator::tick` invocations executed.
-    pub ticks: usize,
+    pub ticks: MaxTicks,
     /// Total `Accepted` `Fact`s persisted in `EventLogStore`.
-    pub accepted_events: usize,
+    pub accepted_events: EventCount,
     /// Total permanently consumed rejected `EventId`s persisted in `EventLogStore`.
-    pub rejected_events: usize,
+    pub rejected_events: EventCount,
     /// Total dynamic `SpliceAdmitted` `Fact`s recorded during this `Session`.
-    pub splices_admitted: usize,
-    /// Final accumulated `Context` items carried by the root `exit` `Token`.
-    pub final_context: Vec<String>,
-    /// Final hierarchical [`ScopeRollup`] across every `ScopeInstance`.
-    pub scope_rollup: Vec<ScopeRollup>,
+    pub splices_admitted: EventCount,
+    /// Final accumulated `Context` carried by the root `exit` `Token`.
+    pub final_context: Context<String>,
+    /// Final bounded hierarchical [`ScopeRollupList`] across every `ScopeInstance`.
+    pub scope_rollup: ScopeRollupList,
 }
 
 /// Typed application error returned across CLI parsing, configuration, simulation, and execution.
@@ -93,7 +174,7 @@ pub enum AppError {
     /// `Session` exhausted its [`MaxTicks`] budget before reaching root `exit`.
     TickBudgetExceeded {
         /// Configured tick limit.
-        limit: usize,
+        limit: MaxTicks,
     },
 }
 
@@ -111,7 +192,7 @@ impl fmt::Display for AppError {
                 write!(f, "session halted without root exit in tick kind `{kind}`")
             }
             Self::TickBudgetExceeded { limit } => {
-                write!(f, "session exceeded tick budget of {limit} ticks")
+                write!(f, "session exceeded tick budget of {} ticks", limit.into_inner())
             }
         }
     }
@@ -182,14 +263,14 @@ pub fn starter_catalog_ids() -> Vec<PatternId> {
         .collect()
 }
 
-/// Build a [`CliProviderConfig`] for `agy` or `codex` with an optional model override.
+/// Build a [`CliProviderConfig`] for `agy` or `codex` with an optional validated [`ModelName`].
 #[must_use]
 pub fn build_cli_provider_config(
     provider: CliProviderKind,
-    model: Option<&str>,
+    model: Option<ModelName>,
 ) -> CliProviderConfig {
     let mut config = CliProviderConfig::new(provider);
-    config.model = model.and_then(|raw| ModelName::try_new(raw.to_owned()).ok());
+    config.model = model;
     config
 }
 
@@ -211,7 +292,7 @@ where
 /// # Errors
 ///
 /// Returns [`AppError::MissingConfig`] if base URL or model cannot be resolved,
-/// or [`AppError::InvalidConfig`] if either fails domain validation.
+/// or [`AppError::InvalidConfig`] if an environment variable fails domain validation.
 pub fn resolve_openresponses_config<F>(
     options: &RunOptions,
     env_get: F,
@@ -219,22 +300,26 @@ pub fn resolve_openresponses_config<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    let raw_url = options
-        .base_url
-        .clone()
-        .or_else(|| non_empty_env(&env_get, "OPENRESPONSES_BASE_URL"))
-        .or_else(|| non_empty_env(&env_get, "OPENAI_BASE_URL"))
-        .ok_or(AppError::MissingConfig("--base-url, OPENRESPONSES_BASE_URL, or OPENAI_BASE_URL"))?;
-    let base_url = EndpointUrl::try_new(raw_url)
-        .map_err(|err| AppError::InvalidConfig { field: "base_url", detail: err.to_string() })?;
+    let base_url = if let Some(url) = options.base_url.clone() {
+        url
+    } else {
+        let raw_url = non_empty_env(&env_get, "OPENRESPONSES_BASE_URL")
+            .or_else(|| non_empty_env(&env_get, "OPENAI_BASE_URL"))
+            .ok_or(AppError::MissingConfig(
+                "--base-url, OPENRESPONSES_BASE_URL, or OPENAI_BASE_URL",
+            ))?;
+        EndpointUrl::try_new(raw_url)
+            .map_err(|err| AppError::InvalidConfig { field: "base_url", detail: err.to_string() })?
+    };
 
-    let raw_model = options
-        .model
-        .clone()
-        .or_else(|| non_empty_env(&env_get, "OPENRESPONSES_MODEL"))
-        .ok_or(AppError::MissingConfig("--model or OPENRESPONSES_MODEL"))?;
-    let model = ModelName::try_new(raw_model)
-        .map_err(|err| AppError::InvalidConfig { field: "model", detail: err.to_string() })?;
+    let model = if let Some(model) = options.model.clone() {
+        model
+    } else {
+        let raw_model = non_empty_env(&env_get, "OPENRESPONSES_MODEL")
+            .ok_or(AppError::MissingConfig("--model or OPENRESPONSES_MODEL"))?;
+        ModelName::try_new(raw_model)
+            .map_err(|err| AppError::InvalidConfig { field: "model", detail: err.to_string() })?
+    };
 
     let token = non_empty_env(&env_get, "OPENRESPONSES_API_KEY")
         .or_else(|| non_empty_env(&env_get, "OPENAI_API_KEY"));
@@ -298,16 +383,28 @@ pub fn execute_session_with_worker<W: WorkerPort<String>>(
                 let final_context = exit_tokens
                     .first()
                     .and_then(|tok| coord.contexts().get(*tok.data()))
-                    .map_or_default(|ctx| ctx.items().to_vec());
+                    .cloned()
+                    .unwrap_or_default();
+                let ticks = MaxTicks::try_new(tick).unwrap_or(max_ticks);
+                let accepted_events = EventCount::try_new(snapshot.accepted.len())
+                    .unwrap_or_else(|_| EventCount::const_new::<1_000_000>());
+                let rejected_events = EventCount::try_new(snapshot.rejected.len())
+                    .unwrap_or_else(|_| EventCount::const_new::<1_000_000>());
+                let splices_admitted = EventCount::try_new(splices_admitted)
+                    .unwrap_or_else(|_| EventCount::const_new::<1_000_000>());
+                let scope_rollup =
+                    ScopeRollupList::try_new(coord.view().scope_rollup()).map_err(|err| {
+                        AppError::InvalidConfig { field: "scope_rollup", detail: err.to_string() }
+                    })?;
 
                 return Ok(SessionSummary {
                     provider,
-                    ticks: tick,
-                    accepted_events: snapshot.accepted.len(),
-                    rejected_events: snapshot.rejected.len(),
+                    ticks,
+                    accepted_events,
+                    rejected_events,
                     splices_admitted,
                     final_context,
-                    scope_rollup: coord.view().scope_rollup(),
+                    scope_rollup,
                 });
             }
             TickOutcome::Progressed(_) | TickOutcome::ReportRefused { .. } => {}
@@ -317,7 +414,7 @@ pub fn execute_session_with_worker<W: WorkerPort<String>>(
         }
     }
 
-    Err(AppError::TickBudgetExceeded { limit })
+    Err(AppError::TickBudgetExceeded { limit: max_ticks })
 }
 
 #[cfg(test)]
@@ -330,33 +427,43 @@ mod tests {
         CliProviderKind, CliWorkerPort, ExitCode, FakeProcessRunner, ModelName, ProcessExit,
         ProcessOutput,
     };
-    use symbiote_adapter_llm::{BearerToken, FakeHttpTransport, OpenResponsesWorkerPort};
+    use symbiote_adapter_llm::{
+        BearerToken, EndpointUrl, FakeHttpTransport, OpenResponsesWorkerPort,
+    };
     use symbiote_atlas::{PatternCatalog, PatternId, PatternVersion};
-    use symbiote_kernel::{JobId, KernelError, ROOT_SCOPE_ID, RevisionId};
+    use symbiote_kernel::{JobId, KernelError, ROOT_SCOPE_ID, RevisionId, ScopeRollup};
     use symbiote_runtime::{
         DispatchedJob, RuntimeError, TickKind, WorkerError, WorkerPort, WorkerReport,
     };
     use symbiote_sim::SimError;
 
     use super::{
-        AppError, PATTERN_FAN_OUT_IMPLEMENT, PATTERN_REMEDIATION, build_cli_provider_config,
-        build_starter_catalog, build_starter_workflow, execute_session_with_worker,
-        resolve_openresponses_config, starter_catalog_ids,
+        AppError, EventCount, MAX_SCOPE_ROLLUPS, PATTERN_FAN_OUT_IMPLEMENT, PATTERN_REMEDIATION,
+        ScopeRollupList, build_cli_provider_config, build_starter_catalog, build_starter_workflow,
+        execute_session_with_worker, resolve_openresponses_config, starter_catalog_ids,
     };
-    use crate::cli::{CliParseError, GoalText, MaxTicks, ProviderChoice, RunOptions};
+    use crate::cli::{CliParseError, GoalText, MaxTicks, OutputFormat, ProviderChoice, RunOptions};
 
     fn sample_run_options(
         provider: ProviderChoice,
         model: Option<&str>,
         base_url: Option<&str>,
     ) -> Option<RunOptions> {
+        let model = match model {
+            Some(raw) => Some(ModelName::try_new(raw.to_owned()).ok()?),
+            None => None,
+        };
+        let base_url = match base_url {
+            Some(raw) => Some(EndpointUrl::try_new(raw.to_owned()).ok()?),
+            None => None,
+        };
         GoalText::from_str("deliver milestone").ok().map(|goal| RunOptions {
             provider,
             goal,
-            model: model.map(ToOwned::to_owned),
-            base_url: base_url.map(ToOwned::to_owned),
+            model,
+            base_url,
             max_ticks: MaxTicks::const_new::<64>(),
-            json: false,
+            format: OutputFormat::Text,
         })
     }
 
@@ -411,12 +518,40 @@ mod tests {
                     detail: "unsupported scheme".to_owned(),
                 },
                 AppError::SessionHalted(TickKind::Idle),
-                AppError::TickBudgetExceeded { limit: 10 },
+                AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<10>() },
             ];
             for err in variants {
                 assert_ne!(err.to_string(), "");
                 let dyn_err: &dyn core::error::Error = &err;
                 assert_eq!(dyn_err.to_string(), err.to_string());
+            }
+        }
+    }
+
+    mod scope_rollup_list {
+        use super::*;
+
+        #[test]
+        fn accepts_within_bound_and_rejects_excessive_entries() {
+            assert!(ScopeRollupList::empty().is_empty());
+            let sample = ScopeRollup {
+                scope_id: ROOT_SCOPE_ID,
+                parent: None,
+                revision: RevisionId::const_new::<1>(),
+                open_jobs: 0,
+                completed_jobs: 0,
+                exited: false,
+            };
+            let ok = ScopeRollupList::try_new(vec![sample; MAX_SCOPE_ROLLUPS]);
+            assert!(ok.is_ok());
+            assert_eq!(ok.map(|list| list.len()), Ok(MAX_SCOPE_ROLLUPS));
+
+            let err = ScopeRollupList::try_new(vec![sample; MAX_SCOPE_ROLLUPS + 1]);
+            assert!(err.is_err());
+            if let Err(overflow) = err {
+                assert_eq!(overflow.len(), MAX_SCOPE_ROLLUPS + 1);
+                assert!(!overflow.is_empty());
+                assert!(overflow.to_string().contains("exceeds maximum"));
             }
         }
     }
@@ -459,7 +594,9 @@ mod tests {
 
         #[test]
         fn builds_agy_and_codex_configs_with_optional_model() {
-            let agy = build_cli_provider_config(CliProviderKind::Agy, Some("gemini-3.1-pro"));
+            let model = ModelName::try_new("gemini-3.1-pro".to_owned()).ok();
+            assert!(model.is_some());
+            let agy = build_cli_provider_config(CliProviderKind::Agy, model);
             assert_eq!(agy.provider, CliProviderKind::Agy);
             assert_eq!(agy.program.as_str(), "agy");
             assert_eq!(agy.model.as_ref().map(ModelName::as_str), Some("gemini-3.1-pro"));
@@ -536,7 +673,7 @@ mod tests {
         }
 
         #[test]
-        fn rejects_missing_or_invalid_url_and_model() {
+        fn rejects_missing_or_invalid_url_and_model_from_environment() {
             let checked =
                 sample_run_options(ProviderChoice::OpenResponses, None, None).map(|opts| {
                     assert!(matches!(
@@ -550,34 +687,35 @@ mod tests {
                         }),
                         Err(AppError::MissingConfig(_))
                     ));
+                    assert!(matches!(
+                        resolve_openresponses_config(&opts, |k| match k {
+                            "OPENRESPONSES_BASE_URL" => Some("ftp://invalid".to_owned()),
+                            "OPENRESPONSES_MODEL" => Some("gpt-5.4".to_owned()),
+                            _ => None,
+                        }),
+                        Err(AppError::InvalidConfig { field: "base_url", .. })
+                    ));
+                    assert!(matches!(
+                        resolve_openresponses_config(&opts, |k| match k {
+                            "OPENRESPONSES_BASE_URL" =>
+                                Some("https://api.example.com/v1".to_owned()),
+                            "OPENRESPONSES_MODEL" => Some("bad model!".to_owned()),
+                            _ => None,
+                        }),
+                        Err(AppError::InvalidConfig { field: "model", .. })
+                    ));
+                    assert!(matches!(
+                        resolve_openresponses_config(&opts, |k| match k {
+                            "OPENRESPONSES_BASE_URL" =>
+                                Some("https://api.example.com/v1".to_owned()),
+                            "OPENRESPONSES_MODEL" => Some("gpt-5.4".to_owned()),
+                            "OPENRESPONSES_API_KEY" => Some("sk-bad\r\nX-Inject: 1".to_owned()),
+                            _ => None,
+                        }),
+                        Err(AppError::InvalidConfig { field: "bearer_token", .. })
+                    ));
                 });
             assert_eq!(checked, Some(()));
-
-            let bad_url = sample_run_options(
-                ProviderChoice::OpenResponses,
-                Some("gpt-5.4"),
-                Some("ftp://invalid"),
-            )
-            .map(|opts| {
-                assert!(matches!(
-                    resolve_openresponses_config(&opts, |_| None),
-                    Err(AppError::InvalidConfig { field: "base_url", .. })
-                ));
-            });
-            assert_eq!(bad_url, Some(()));
-
-            let bad_model = sample_run_options(
-                ProviderChoice::OpenResponses,
-                Some("bad model!"),
-                Some("https://api.example.com/v1"),
-            )
-            .map(|opts| {
-                assert!(matches!(
-                    resolve_openresponses_config(&opts, |_| None),
-                    Err(AppError::InvalidConfig { field: "model", .. })
-                ));
-            });
-            assert_eq!(bad_model, Some(()));
         }
     }
 
@@ -617,7 +755,10 @@ mod tests {
                     "context_delta": ["verified"]
                 })));
                 let agy_worker = CliWorkerPort::new(
-                    build_cli_provider_config(CliProviderKind::Agy, Some("gemini-3.1-pro")),
+                    build_cli_provider_config(
+                        CliProviderKind::Agy,
+                        ModelName::try_new("gemini-3.1-pro".to_owned()).ok(),
+                    ),
                     agy_runner,
                     starter_catalog_ids(),
                 );
@@ -630,10 +771,10 @@ mod tests {
                 assert!(agy_summary.is_ok());
                 if let Ok(rep) = agy_summary {
                     assert_eq!(rep.provider, ProviderChoice::Agy);
-                    assert_eq!(rep.splices_admitted, 1);
+                    assert_eq!(rep.splices_admitted, EventCount::const_new::<1>());
                     assert_eq!(
-                        rep.final_context,
-                        vec!["ship verified app", "plan-ok", "remediated", "verified"]
+                        rep.final_context.items(),
+                        ["ship verified app", "plan-ok", "remediated", "verified"]
                     );
                     assert_eq!(rep.scope_rollup.len(), 1);
                     assert_eq!(rep.scope_rollup[0].scope_id, ROOT_SCOPE_ID);
@@ -651,7 +792,10 @@ mod tests {
                     "context_delta": ["codex-verify"]
                 })));
                 let codex_worker = CliWorkerPort::new(
-                    build_cli_provider_config(CliProviderKind::Codex, Some("gpt-5.4")),
+                    build_cli_provider_config(
+                        CliProviderKind::Codex,
+                        ModelName::try_new("gpt-5.4".to_owned()).ok(),
+                    ),
                     codex_runner,
                     starter_catalog_ids(),
                 );
@@ -664,10 +808,10 @@ mod tests {
                 assert!(codex_summary.is_ok());
                 if let Ok(rep) = codex_summary {
                     assert_eq!(rep.provider, ProviderChoice::Codex);
-                    assert_eq!(rep.splices_admitted, 0);
+                    assert_eq!(rep.splices_admitted, EventCount::const_new::<0>());
                     assert_eq!(
-                        rep.final_context,
-                        vec!["ship verified app", "codex-plan", "codex-verify"]
+                        rep.final_context.items(),
+                        ["ship verified app", "codex-plan", "codex-verify"]
                     );
                 }
             });
@@ -705,8 +849,8 @@ mod tests {
                     if let Ok(rep) = llm_summary {
                         assert_eq!(rep.provider, ProviderChoice::OpenResponses);
                         assert_eq!(
-                            rep.final_context,
-                            vec!["ship verified app", "llm-plan", "llm-verify"]
+                            rep.final_context.items(),
+                            ["ship verified app", "llm-plan", "llm-verify"]
                         );
                     }
                 }
@@ -736,7 +880,7 @@ mod tests {
                         MaxTicks::const_new::<2>(),
                         worker_budget,
                     ),
-                    Err(AppError::TickBudgetExceeded { limit: 2 })
+                    Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<2>() })
                 );
 
                 // Non-zero exit fails the Plan job so Session halts in Idle.
@@ -785,13 +929,14 @@ mod proptests {
 
     use proptest::prelude::*;
     use serde_json::json;
-    use symbiote_adapter_cli::{CliProviderKind, CliWorkerPort, FakeProcessRunner};
+    use symbiote_adapter_cli::{CliProviderKind, CliWorkerPort, FakeProcessRunner, ModelName};
+    use symbiote_adapter_llm::EndpointUrl;
 
     use super::{
-        build_cli_provider_config, execute_session_with_worker, resolve_openresponses_config,
-        starter_catalog_ids,
+        EventCount, build_cli_provider_config, execute_session_with_worker,
+        resolve_openresponses_config, starter_catalog_ids,
     };
-    use crate::cli::{GoalText, MaxTicks, ProviderChoice, RunOptions};
+    use crate::cli::{GoalText, MaxTicks, OutputFormat, ProviderChoice, RunOptions};
 
     mod resolve_openresponses_config {
         use super::*;
@@ -804,14 +949,18 @@ mod proptests {
                 secret in "sk-[a-zA-Z0-9]{8,20}",
             ) {
                 let flag_url = format!("https://{host}.example.com/v1");
-                if let Ok(goal) = GoalText::from_str("goal") {
+                if let (Ok(goal), Ok(parsed_model), Ok(parsed_url)) = (
+                    GoalText::from_str("goal"),
+                    ModelName::try_new(model.clone()),
+                    EndpointUrl::try_new(flag_url.clone()),
+                ) {
                     let opts = RunOptions {
                         provider: ProviderChoice::OpenResponses,
                         goal,
-                        model: Some(model.clone()),
-                        base_url: Some(flag_url.clone()),
+                        model: Some(parsed_model),
+                        base_url: Some(parsed_url),
                         max_ticks: MaxTicks::const_new::<32>(),
-                        json: false,
+                        format: OutputFormat::Text,
                     };
                     let resolved = resolve_openresponses_config(&opts, |key| match key {
                         "OPENRESPONSES_BASE_URL" => Some("https://fallback.example.com/v1".to_owned()),
@@ -883,10 +1032,10 @@ mod proptests {
                     prop_assert!(res.is_ok());
                     if let Ok(summary) = res {
                         prop_assert_eq!(
-                            summary.final_context,
-                            vec![goal_raw, plan_note, verify_note]
+                            summary.final_context.items(),
+                            &[goal_raw, plan_note, verify_note]
                         );
-                        prop_assert_eq!(summary.splices_admitted, 0);
+                        prop_assert_eq!(summary.splices_admitted, EventCount::const_new::<0>());
                     }
                 }
             }

@@ -6,6 +6,9 @@
 
 use core::fmt;
 
+use symbiote_adapter_llm::{EndpointUrl, ModelName};
+use symbiote_sim::SimSeed;
+
 /// Default initial seed for the `demo` and `dst` subcommands (`1`).
 pub const DEFAULT_SEED: u64 = 1;
 
@@ -63,21 +66,45 @@ pub struct MaxTicks(usize);
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GoalText(String);
 
+/// Closed set selecting human-readable text or structured JSON CLI output.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OutputFormat {
+    /// Human-readable plain text summary output.
+    #[verin(wire = "text")]
+    Text,
+    /// Pretty-printed structured JSON output.
+    #[verin(wire = "json")]
+    Json,
+}
+
+/// Closed set selecting clean or chaos fault injection for `demo`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DemoMode {
+    /// Execute with zero injected faults (`FaultProfile::clean()`).
+    #[verin(wire = "clean")]
+    Clean,
+    /// Execute with deterministic chaos fault injection (`FaultProfile::chaos()`).
+    #[verin(wire = "chaos")]
+    Chaos,
+}
+
 /// Validated options for the `demo` subcommand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DemoOptions {
-    /// Seed passed to `symbiote_sim::run_hierarchical_splice_demo`.
-    pub seed: u64,
-    /// When `true`, selects `FaultProfile::chaos()`; otherwise `FaultProfile::clean()`.
-    pub chaos: bool,
-    /// When `true`, emits JSON instead of human-readable summary text.
-    pub json: bool,
+    /// Explicit seed passed to `symbiote_sim::run_hierarchical_splice_demo`.
+    pub seed: SimSeed,
+    /// Fault profile mode (`Clean` or `Chaos`).
+    pub mode: DemoMode,
+    /// Output formatting mode (`Text` or `Json`).
+    pub format: OutputFormat,
 }
 
 impl Default for DemoOptions {
     #[inline]
     fn default() -> Self {
-        Self { seed: DEFAULT_SEED, chaos: false, json: false }
+        Self { seed: SimSeed::new(DEFAULT_SEED), mode: DemoMode::Clean, format: OutputFormat::Text }
     }
 }
 
@@ -85,20 +112,20 @@ impl Default for DemoOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DstOptions {
     /// Starting seed for `symbiote_sim::run_seed_sweep`.
-    pub start_seed: u64,
+    pub start_seed: SimSeed,
     /// Number of consecutive seeds executed under `FaultProfile::chaos()`.
     pub seeds: SeedCount,
-    /// When `true`, emits JSON instead of human-readable summary text.
-    pub json: bool,
+    /// Output formatting mode (`Text` or `Json`).
+    pub format: OutputFormat,
 }
 
 impl Default for DstOptions {
     #[inline]
     fn default() -> Self {
         Self {
-            start_seed: DEFAULT_SEED,
+            start_seed: SimSeed::new(DEFAULT_SEED),
             seeds: SeedCount::const_new::<DEFAULT_DST_SEEDS>(),
-            json: false,
+            format: OutputFormat::Text,
         }
     }
 }
@@ -110,14 +137,14 @@ pub struct RunOptions {
     pub provider: ProviderChoice,
     /// Initial goal placed in the root `Context`.
     pub goal: GoalText,
-    /// Optional model identifier forwarded to the provider adapter.
-    pub model: Option<String>,
-    /// Optional `OpenResponses` endpoint base URL (`openresponses` provider only).
-    pub base_url: Option<String>,
+    /// Optional validated model identifier forwarded to the provider adapter.
+    pub model: Option<ModelName>,
+    /// Optional validated `OpenResponses` endpoint base URL (`openresponses` provider only).
+    pub base_url: Option<EndpointUrl>,
     /// Maximum `Coordinator::tick` budget before halting with a budget error.
     pub max_ticks: MaxTicks,
-    /// When `true`, emits JSON instead of human-readable summary text.
-    pub json: bool,
+    /// Output formatting mode (`Text` or `Json`).
+    pub format: OutputFormat,
 }
 
 /// Fully parsed, validated CLI invocation ready for dispatch.
@@ -280,10 +307,10 @@ fn parse_demo_args(args: &[String]) -> Result<DemoOptions, CliParseError> {
         match arg.as_str() {
             "--seed" => {
                 let raw = next_flag_value("--seed", &mut iter)?;
-                opts.seed = parse_u64_flag("--seed", raw)?;
+                opts.seed = SimSeed::new(parse_u64_flag("--seed", raw)?);
             }
-            "--chaos" => opts.chaos = true,
-            "--json" => opts.json = true,
+            "--chaos" => opts.mode = DemoMode::Chaos,
+            "--json" => opts.format = OutputFormat::Json,
             other => return Err(reject_unrecognized(other)),
         }
     }
@@ -297,7 +324,7 @@ fn parse_dst_args(args: &[String]) -> Result<DstOptions, CliParseError> {
         match arg.as_str() {
             "--start-seed" => {
                 let raw = next_flag_value("--start-seed", &mut iter)?;
-                opts.start_seed = parse_u64_flag("--start-seed", raw)?;
+                opts.start_seed = SimSeed::new(parse_u64_flag("--start-seed", raw)?);
             }
             "--seeds" => {
                 let raw = next_flag_value("--seeds", &mut iter)?;
@@ -309,7 +336,7 @@ fn parse_dst_args(args: &[String]) -> Result<DstOptions, CliParseError> {
                         detail: err.to_string(),
                     })?;
             }
-            "--json" => opts.json = true,
+            "--json" => opts.format = OutputFormat::Json,
             other => return Err(reject_unrecognized(other)),
         }
     }
@@ -326,10 +353,10 @@ fn parse_schema_args(args: &[String]) -> Result<CliCommand, CliParseError> {
 fn parse_run_args(args: &[String]) -> Result<RunOptions, CliParseError> {
     let mut provider: Option<ProviderChoice> = None;
     let mut goal: Option<GoalText> = None;
-    let mut model: Option<String> = None;
-    let mut base_url: Option<String> = None;
+    let mut model: Option<ModelName> = None;
+    let mut base_url: Option<EndpointUrl> = None;
     let mut max_ticks = MaxTicks::const_new::<DEFAULT_MAX_TICKS>();
-    let mut json = false;
+    let mut format = OutputFormat::Text;
 
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -357,27 +384,25 @@ fn parse_run_args(args: &[String]) -> Result<RunOptions, CliParseError> {
             }
             "--model" => {
                 let raw = next_flag_value("--model", &mut iter)?;
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    return Err(CliParseError::InvalidFlagValue {
+                let parsed = ModelName::try_new(raw.to_owned()).map_err(|err| {
+                    CliParseError::InvalidFlagValue {
                         flag: "--model",
                         value: raw.to_owned(),
-                        detail: "model name must not be empty".to_owned(),
-                    });
-                }
-                model = Some(trimmed.to_owned());
+                        detail: err.to_string(),
+                    }
+                })?;
+                model = Some(parsed);
             }
             "--base-url" => {
                 let raw = next_flag_value("--base-url", &mut iter)?;
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    return Err(CliParseError::InvalidFlagValue {
+                let parsed = EndpointUrl::try_new(raw.to_owned()).map_err(|err| {
+                    CliParseError::InvalidFlagValue {
                         flag: "--base-url",
                         value: raw.to_owned(),
-                        detail: "base URL must not be empty".to_owned(),
-                    });
-                }
-                base_url = Some(trimmed.to_owned());
+                        detail: err.to_string(),
+                    }
+                })?;
+                base_url = Some(parsed);
             }
             "--max-ticks" => {
                 let raw = next_flag_value("--max-ticks", &mut iter)?;
@@ -394,7 +419,7 @@ fn parse_run_args(args: &[String]) -> Result<RunOptions, CliParseError> {
                         detail: err.to_string(),
                     })?;
             }
-            "--json" => json = true,
+            "--json" => format = OutputFormat::Json,
             other => return Err(reject_unrecognized(other)),
         }
     }
@@ -406,20 +431,47 @@ fn parse_run_args(args: &[String]) -> Result<RunOptions, CliParseError> {
         return Err(CliParseError::UnsupportedFlagForProvider { flag: "--base-url", provider });
     }
 
-    Ok(RunOptions { provider, goal, model, base_url, max_ticks, json })
+    Ok(RunOptions { provider, goal, model, base_url, max_ticks, format })
 }
 
 #[cfg(test)]
 mod tests {
     use core::str::FromStr;
 
+    use symbiote_adapter_llm::{EndpointUrl, ModelName};
+    use symbiote_sim::SimSeed;
     use verin::ClosedSet;
 
     use super::{
         AppCommand, CliCommand, CliParseError, DEFAULT_DST_SEEDS, DEFAULT_MAX_TICKS, DEFAULT_SEED,
-        DemoOptions, DstOptions, GoalText, MaxTicks, ProviderChoice, RunOptions, SeedCount,
-        parse_cli_args, usage_text,
+        DemoMode, DemoOptions, DstOptions, GoalText, MaxTicks, OutputFormat, ProviderChoice,
+        RunOptions, SeedCount, parse_cli_args, usage_text,
     };
+
+    mod output_format_and_demo_mode {
+        use super::*;
+
+        #[test]
+        fn round_trips_closed_set_wire_values() {
+            assert_eq!(OutputFormat::members(), &[OutputFormat::Text, OutputFormat::Json]);
+            for (idx, &fmt) in OutputFormat::members().iter().enumerate() {
+                assert_eq!(fmt.index(), idx);
+                assert_eq!(OutputFormat::parse(fmt.as_str()), Ok(fmt));
+                assert_eq!(OutputFormat::from_str(fmt.as_str()), Ok(fmt));
+                assert_eq!(fmt.to_string(), fmt.as_str());
+            }
+            assert!(OutputFormat::parse("xml").is_err());
+
+            assert_eq!(DemoMode::members(), &[DemoMode::Clean, DemoMode::Chaos]);
+            for (idx, &mode) in DemoMode::members().iter().enumerate() {
+                assert_eq!(mode.index(), idx);
+                assert_eq!(DemoMode::parse(mode.as_str()), Ok(mode));
+                assert_eq!(DemoMode::from_str(mode.as_str()), Ok(mode));
+                assert_eq!(mode.to_string(), mode.as_str());
+            }
+            assert!(DemoMode::parse("invalid").is_err());
+        }
+    }
 
     mod app_command {
         use super::*;
@@ -571,35 +623,46 @@ mod tests {
         fn parses_demo_dst_schema_and_run_with_defaults_and_overrides() {
             assert_eq!(
                 parse_cli_args(["demo"]),
-                Ok(CliCommand::Demo(DemoOptions { seed: DEFAULT_SEED, chaos: false, json: false }))
+                Ok(CliCommand::Demo(DemoOptions {
+                    seed: SimSeed::new(DEFAULT_SEED),
+                    mode: DemoMode::Clean,
+                    format: OutputFormat::Text,
+                }))
             );
             assert_eq!(
                 parse_cli_args(["demo", "--seed", "42", "--chaos", "--json"]),
-                Ok(CliCommand::Demo(DemoOptions { seed: 42, chaos: true, json: true }))
+                Ok(CliCommand::Demo(DemoOptions {
+                    seed: SimSeed::new(42),
+                    mode: DemoMode::Chaos,
+                    format: OutputFormat::Json,
+                }))
             );
 
             assert_eq!(
                 parse_cli_args(["dst"]),
                 Ok(CliCommand::Dst(DstOptions {
-                    start_seed: DEFAULT_SEED,
+                    start_seed: SimSeed::new(DEFAULT_SEED),
                     seeds: SeedCount::const_new::<DEFAULT_DST_SEEDS>(),
-                    json: false,
+                    format: OutputFormat::Text,
                 }))
             );
             assert_eq!(
                 parse_cli_args(["dst", "--start-seed", "10", "--seeds", "5", "--json"]),
                 Ok(CliCommand::Dst(DstOptions {
-                    start_seed: 10,
+                    start_seed: SimSeed::new(10),
                     seeds: SeedCount::const_new::<5>(),
-                    json: true,
+                    format: OutputFormat::Json,
                 }))
             );
 
             assert_eq!(parse_cli_args(["schema"]), Ok(CliCommand::Schema));
 
-            let goal = GoalText::from_str("build feature").ok();
+            let setup = GoalText::from_str("build feature")
+                .ok()
+                .zip(ModelName::from_str("gpt-5.4").ok())
+                .zip(EndpointUrl::from_str("https://api.example.com/v1").ok());
             assert_eq!(
-                goal.map(|g| {
+                setup.map(|((g, m), url)| {
                     assert_eq!(
                         parse_cli_args([
                             "run",
@@ -618,10 +681,10 @@ mod tests {
                         Ok(CliCommand::Run(RunOptions {
                             provider: ProviderChoice::OpenResponses,
                             goal: g,
-                            model: Some("gpt-5.4".to_owned()),
-                            base_url: Some("https://api.example.com/v1".to_owned()),
+                            model: Some(m),
+                            base_url: Some(url),
                             max_ticks: MaxTicks::const_new::<64>(),
-                            json: true,
+                            format: OutputFormat::Json,
                         }))
                     );
                 }),
@@ -767,8 +830,11 @@ mod tests {
 #[cfg(test)]
 mod proptests {
     use proptest::prelude::*;
+    use symbiote_sim::SimSeed;
 
-    use super::{CliCommand, CliParseError, ProviderChoice, parse_cli_args};
+    use super::{
+        CliCommand, CliParseError, DemoMode, OutputFormat, ProviderChoice, parse_cli_args,
+    };
 
     mod parse_cli_args {
         use super::*;
@@ -781,6 +847,8 @@ mod proptests {
                 json in any::<bool>(),
                 count in 1u64..=100_000,
             ) {
+                let expected_mode = if chaos { DemoMode::Chaos } else { DemoMode::Clean };
+                let expected_format = if json { OutputFormat::Json } else { OutputFormat::Text };
                 let seed_str = seed.to_string();
                 let mut demo_args = vec!["demo".to_owned(), "--seed".to_owned(), seed_str.clone()];
                 if chaos {
@@ -792,7 +860,10 @@ mod proptests {
                 let parsed_demo = parse_cli_args(&demo_args);
                 prop_assert!(matches!(
                     parsed_demo,
-                    Ok(CliCommand::Demo(opts)) if opts.seed == seed && opts.chaos == chaos && opts.json == json
+                    Ok(CliCommand::Demo(opts))
+                        if opts.seed == SimSeed::new(seed)
+                            && opts.mode == expected_mode
+                            && opts.format == expected_format
                 ));
 
                 let mut dst_args = vec![
@@ -808,7 +879,10 @@ mod proptests {
                 let parsed_dst = parse_cli_args(&dst_args);
                 prop_assert!(matches!(
                     parsed_dst,
-                    Ok(CliCommand::Dst(opts)) if opts.start_seed == seed && opts.seeds.into_inner() == count && opts.json == json
+                    Ok(CliCommand::Dst(opts))
+                        if opts.start_seed == SimSeed::new(seed)
+                            && opts.seeds.into_inner() == count
+                            && opts.format == expected_format
                 ));
             }
 
@@ -839,6 +913,7 @@ mod proptests {
             ) {
                 prop_assume!(!goal.trim().is_empty());
                 let provider = ProviderChoice::members()[provider_idx];
+                let expected_format = if json { OutputFormat::Json } else { OutputFormat::Text };
                 let mut args = vec![
                     "run".to_owned(),
                     "--provider".to_owned(),
@@ -858,7 +933,7 @@ mod proptests {
                         if opts.provider == provider
                             && opts.goal.as_str() == goal.trim()
                             && opts.max_ticks.into_inner() == max_ticks
-                            && opts.json == json
+                            && opts.format == expected_format
                 ));
             }
         }
