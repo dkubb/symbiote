@@ -1,0 +1,271 @@
+//! Regression tests for generic `Pattern` `JsonSchema` identity and closed-schema export.
+
+#![forbid(unsafe_code)]
+#![cfg(feature = "schemars")]
+
+use schemars::JsonSchema;
+use serde_json::{Map, Value, json};
+use symbiote_atlas::{Pattern, pattern_json_schema};
+use symbiote_petri::GuardTag;
+
+fn resolve_def<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
+    let name = reference.strip_prefix("#/$defs/")?;
+    root.get("$defs")?.get(name)
+}
+
+fn type_matches(value: &Value, expected: &str) -> bool {
+    match expected {
+        "null" => value.is_null(),
+        "boolean" => value.is_boolean(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "number" => value.is_number(),
+        "string" => value.is_string(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        _ => false,
+    }
+}
+
+fn validate_array(root: &Value, obj: &Map<String, Value>, arr: &[Value]) -> bool {
+    if let Some(min_items) = obj.get("minItems").and_then(Value::as_u64)
+        && (arr.len() as u64) < min_items
+    {
+        return false;
+    }
+    if let Some(max_items) = obj.get("maxItems").and_then(Value::as_u64)
+        && (arr.len() as u64) > max_items
+    {
+        return false;
+    }
+    let prefix = obj.get("prefixItems").and_then(Value::as_array);
+    for (idx, item) in arr.iter().enumerate() {
+        if let Some(prefix_schema) = prefix.and_then(|list| list.get(idx)) {
+            if !validate_against(root, prefix_schema, item) {
+                return false;
+            }
+        } else if let Some(items_schema) = obj.get("items")
+            && !validate_against(root, items_schema, item)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_object(root: &Value, obj: &Map<String, Value>, map: &Map<String, Value>) -> bool {
+    if let Some(required) = obj.get("required").and_then(Value::as_array) {
+        for req in required.iter().filter_map(Value::as_str) {
+            if !map.contains_key(req) {
+                return false;
+            }
+        }
+    }
+    let props = obj.get("properties").and_then(Value::as_object);
+    let additional = obj.get("additionalProperties");
+    for (key, val) in map {
+        if let Some(prop_schema) = props.and_then(|p| p.get(key)) {
+            if !validate_against(root, prop_schema, val) {
+                return false;
+            }
+        } else if let Some(add_schema) = additional
+            && !validate_against(root, add_schema, val)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_scalars(obj: &Map<String, Value>, instance: &Value) -> bool {
+    if let Some(ty) = obj.get("type") {
+        let matched = match ty {
+            Value::String(single) => type_matches(instance, single),
+            Value::Array(items) => {
+                items.iter().filter_map(Value::as_str).any(|t| type_matches(instance, t))
+            }
+            _ => false,
+        };
+        if !matched {
+            return false;
+        }
+    }
+    if let Some(const_val) = obj.get("const")
+        && instance != const_val
+    {
+        return false;
+    }
+    if let Some(enum_vals) = obj.get("enum").and_then(Value::as_array)
+        && !enum_vals.iter().any(|candidate| candidate == instance)
+    {
+        return false;
+    }
+    if let Some(n) = instance.as_f64() {
+        if let Some(min) = obj.get("minimum").and_then(Value::as_f64)
+            && n < min
+        {
+            return false;
+        }
+        if let Some(max) = obj.get("maximum").and_then(Value::as_f64)
+            && n > max
+        {
+            return false;
+        }
+    }
+    if let Some(s) = instance.as_str() {
+        let len = s.chars().count() as u64;
+        if let Some(min_len) = obj.get("minLength").and_then(Value::as_u64)
+            && len < min_len
+        {
+            return false;
+        }
+        if let Some(max_len) = obj.get("maxLength").and_then(Value::as_u64)
+            && len > max_len
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_against(root: &Value, schema: &Value, instance: &Value) -> bool {
+    if let Some(allowed) = schema.as_bool() {
+        return allowed;
+    }
+    let Some(obj) = schema.as_object() else {
+        return false;
+    };
+
+    if let Some(reference) = obj.get("$ref").and_then(Value::as_str) {
+        let Some(target) = resolve_def(root, reference) else {
+            return false;
+        };
+        if !validate_against(root, target, instance) {
+            return false;
+        }
+    }
+    if !validate_scalars(obj, instance) {
+        return false;
+    }
+    if let Some(one_of) = obj.get("oneOf").and_then(Value::as_array)
+        && one_of.iter().filter(|branch| validate_against(root, branch, instance)).count() != 1
+    {
+        return false;
+    }
+    if let Some(any_of) = obj.get("anyOf").and_then(Value::as_array)
+        && !any_of.iter().any(|branch| validate_against(root, branch, instance))
+    {
+        return false;
+    }
+    if let Some(all_of) = obj.get("allOf").and_then(Value::as_array)
+        && !all_of.iter().all(|branch| validate_against(root, branch, instance))
+    {
+        return false;
+    }
+    if let Some(arr) = instance.as_array()
+        && !validate_array(root, obj, arr)
+    {
+        return false;
+    }
+    if let Some(map) = instance.as_object()
+        && !validate_object(root, obj, map)
+    {
+        return false;
+    }
+    true
+}
+
+fn validate_schema(schema: &schemars::Schema, instance: &Value) -> bool {
+    let root = schema.as_value();
+    validate_against(root, root, instance)
+}
+
+fn sample_pattern_json(action: &Value, guard: &Value) -> Value {
+    json!({
+        "id": "core/step",
+        "version": 1,
+        "workflow": {
+            "net": {
+                "places": [1, 2],
+                "transitions": [{
+                    "id": 1,
+                    "inputs": [{"place": 1, "kind": "dependency", "guard": guard}],
+                    "outputs": [2],
+                    "body": {"Atomic": action}
+                }]
+            },
+            "entry": 1,
+            "exit": 2,
+            "terminals": []
+        }
+    })
+}
+
+#[test]
+fn generic_pattern_has_distinct_schema_ids_across_action_and_guard_params() {
+    assert_ne!(
+        <Pattern<String, GuardTag> as JsonSchema>::schema_id(),
+        <Pattern<u16, GuardTag> as JsonSchema>::schema_id()
+    );
+    assert_ne!(
+        <Pattern<u16, GuardTag> as JsonSchema>::schema_id(),
+        <Pattern<u16, bool> as JsonSchema>::schema_id()
+    );
+
+    let single = pattern_json_schema::<String, GuardTag>();
+    assert_eq!(single.as_value().get("title").and_then(Value::as_str), Some("Pattern"));
+    assert!(
+        single
+            .as_value()
+            .get("$defs")
+            .and_then(Value::as_object)
+            .is_some_and(|defs| defs.contains_key("WorkflowNet"))
+    );
+}
+
+#[test]
+fn mixed_pattern_pairs_generate_distinct_defs_and_validate_both_orders() {
+    let str_pat = sample_pattern_json(&json!("work"), &json!(null));
+    let num_pat = sample_pattern_json(&json!(7), &json!(null));
+
+    let str_first = schemars::schema_for!((Pattern<String>, Pattern<u16>));
+    let prefix = str_first.as_value().get("prefixItems").and_then(Value::as_array);
+    assert_eq!(prefix.map(Vec::len), Some(2));
+    assert_ne!(
+        prefix.and_then(|p| p.first()).and_then(|s| s.get("$ref")),
+        prefix.and_then(|p| p.get(1)).and_then(|s| s.get("$ref")),
+    );
+    assert!(validate_schema(&str_first, &json!([str_pat, num_pat])));
+    assert!(!validate_schema(&str_first, &json!([str_pat, str_pat])));
+    assert!(!validate_schema(&str_first, &json!([num_pat, num_pat])));
+
+    let num_first = schemars::schema_for!((Pattern<u16>, Pattern<String>));
+    let rev_prefix = num_first.as_value().get("prefixItems").and_then(Value::as_array);
+    assert_eq!(rev_prefix.map(Vec::len), Some(2));
+    assert_ne!(
+        rev_prefix.and_then(|p| p.first()).and_then(|s| s.get("$ref")),
+        rev_prefix.and_then(|p| p.get(1)).and_then(|s| s.get("$ref")),
+    );
+    assert!(validate_schema(&num_first, &json!([num_pat, str_pat])));
+    assert!(!validate_schema(&num_first, &json!([num_pat, num_pat])));
+    assert!(!validate_schema(&num_first, &json!([str_pat, str_pat])));
+
+    let guard_pair = schemars::schema_for!((Pattern<u16, GuardTag>, Pattern<u16, bool>));
+    let tag_pat = sample_pattern_json(&json!(7), &json!(1));
+    let bool_pat = sample_pattern_json(&json!(7), &json!(true));
+    assert!(validate_schema(&guard_pair, &json!([tag_pat, bool_pat])));
+    assert!(!validate_schema(&guard_pair, &json!([tag_pat, tag_pat])));
+    assert!(!validate_schema(&guard_pair, &json!([bool_pat, bool_pat])));
+
+    #[cfg(feature = "serde")]
+    {
+        type StrNum = (Pattern<String>, Pattern<u16>);
+        type NumStr = (Pattern<u16>, Pattern<String>);
+        type GuardMix = (Pattern<u16, GuardTag>, Pattern<u16, bool>);
+        assert!(serde_json::from_value::<StrNum>(json!([str_pat, num_pat])).is_ok());
+        assert!(serde_json::from_value::<StrNum>(json!([str_pat, str_pat])).is_err());
+        assert!(serde_json::from_value::<NumStr>(json!([num_pat, str_pat])).is_ok());
+        assert!(serde_json::from_value::<NumStr>(json!([num_pat, num_pat])).is_err());
+        assert!(serde_json::from_value::<GuardMix>(json!([tag_pat, bool_pat])).is_ok());
+        assert!(serde_json::from_value::<GuardMix>(json!([tag_pat, tag_pat])).is_err());
+    }
+}

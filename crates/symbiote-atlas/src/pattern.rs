@@ -139,6 +139,10 @@ where
         alloc::borrow::Cow::Borrowed("Pattern")
     }
 
+    fn schema_id() -> alloc::borrow::Cow<'static, str> {
+        RawPattern::<A, G>::schema_id()
+    }
+
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         RawPattern::<A, G>::json_schema(generator)
     }
