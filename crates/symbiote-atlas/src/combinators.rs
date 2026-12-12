@@ -393,6 +393,26 @@ pub fn guarded_branch<A>(
         .and_then(|transitions| build_workflow(places, transitions, entry, exit, Vec::new()))
 }
 
+/// Wrap a validated child `WorkflowNet` as a hierarchical `TransitionBody::Composite`
+/// inside an enclosing `entry -> composite -> exit` `WorkflowNet`.
+///
+/// # Errors
+///
+/// Returns [`CombinatorError`] if underlying `Transition`, `PetriNet`, or
+/// `WorkflowNet` validation fails.
+pub fn composite_step<A>(inner: WorkflowNet<A>) -> Result<WorkflowNet<A>, CombinatorError> {
+    let entry = PlaceId::const_new::<1>();
+    let exit = PlaceId::const_new::<2>();
+    Transition::try_composite(
+        TransitionId::const_new::<1>(),
+        vec![InputPort::dependency(entry, None)],
+        vec![exit],
+        inner,
+    )
+    .map_err(CombinatorError::Transition)
+    .and_then(|tr| build_workflow(vec![entry, exit], vec![tr], entry, exit, Vec::new()))
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::string::ToString;
@@ -405,8 +425,9 @@ mod tests {
     };
 
     use super::{
-        CombinatorError, MAX_FAN_OUT_BRANCHES, fan_out_join, fan_out_join_place_count,
-        guarded_branch, guarded_branch_place_count, sequence, sequence_place_count,
+        CombinatorError, MAX_FAN_OUT_BRANCHES, composite_step, fan_out_join,
+        fan_out_join_place_count, guarded_branch, guarded_branch_place_count, sequence,
+        sequence_place_count,
     };
 
     mod combinator_error {
@@ -753,6 +774,33 @@ mod tests {
             );
         }
     }
+
+    mod composite_step {
+        use super::*;
+
+        #[test]
+        fn wraps_child_workflow_in_composite_transition() {
+            let checked = sequence(vec!["inner_a", "inner_b"]).and_then(|child| {
+                composite_step(child.clone()).map(|outer| {
+                    assert_eq!(outer.entry(), PlaceId::const_new::<1>());
+                    assert_eq!(outer.exit(), PlaceId::const_new::<2>());
+                    assert_eq!(outer.terminals(), []);
+                    assert_eq!(outer.net().places().len(), 2);
+                    assert_eq!(outer.net().transitions().len(), 1);
+                    let tr = &outer.net().transitions()[0];
+                    assert!(tr.is_composite());
+                    assert_eq!(tr.inputs().len(), 1);
+                    assert_eq!(tr.inputs()[0].kind(), PortKind::Dependency);
+                    assert_eq!(tr.outputs(), &[PlaceId::const_new::<2>()]);
+                    assert_eq!(
+                        tr.body(),
+                        &TransitionBody::Composite(alloc::boxed::Box::new(child))
+                    );
+                })
+            });
+            assert_eq!(checked, Ok(()));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -760,11 +808,12 @@ mod proptests {
     use alloc::vec::Vec;
 
     use proptest::prelude::*;
-    use symbiote_petri::{GuardTag, MAX_PLACES, MAX_TRANSITIONS, PortKind};
+    use symbiote_petri::{GuardTag, MAX_PLACES, MAX_TRANSITIONS, PortKind, TransitionBody};
 
     use super::{
-        CombinatorError, MAX_FAN_OUT_BRANCHES, fan_out_join, fan_out_join_place_count,
-        guarded_branch, guarded_branch_place_count, sequence, sequence_place_count,
+        CombinatorError, MAX_FAN_OUT_BRANCHES, composite_step, fan_out_join,
+        fan_out_join_place_count, guarded_branch, guarded_branch_place_count, sequence,
+        sequence_place_count,
     };
 
     mod sequence_place_count {
@@ -910,6 +959,28 @@ mod proptests {
                         result.map(|wf| (wf.net().places().len(), wf.net().transitions().len()));
                     prop_assert_eq!(summary, Ok((expected_places, expected_transitions)));
                 }
+            }
+        }
+    }
+
+    mod composite_step {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn wraps_any_valid_sequence_without_losing_child(len in 1usize..=16usize) {
+                let child = sequence((0..len).collect());
+                let wrapped = child.and_then(|inner| {
+                    let expected_body = TransitionBody::Composite(alloc::boxed::Box::new(inner.clone()));
+                    composite_step(inner).map(|outer| {
+                        (
+                            outer.net().places().len(),
+                            outer.net().transitions().len(),
+                            outer.net().transitions()[0].body() == &expected_body,
+                        )
+                    })
+                });
+                prop_assert_eq!(wrapped, Ok((2, 1, true)));
             }
         }
     }

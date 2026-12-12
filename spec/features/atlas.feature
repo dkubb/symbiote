@@ -67,3 +67,10 @@ Feature: Externalized WorkflowNet Pattern Catalog and Combinators
       Then both WorkflowNets enforce ConflictsResolved on the shared decision Place
       And duplicate GuardTag values fail with DuplicateGuard
       And empty or oversized branch lists fail with EmptyBranches or BranchLimitExceeded
+
+    @ATLAS-10
+    Scenario: composite_step nests a child WorkflowNet inside a Composite Transition
+      Given a validated child WorkflowNet built by sequence
+      When composite_step wraps the child WorkflowNet
+      Then the enclosing WorkflowNet contains one Composite Transition from entry to exit
+      And the Composite Transition preserves the exact child WorkflowNet body

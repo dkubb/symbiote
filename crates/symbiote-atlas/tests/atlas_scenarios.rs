@@ -5,13 +5,13 @@
 use std::error::Error;
 
 use symbiote_atlas::{
-    CombinatorError, MAX_FAN_OUT_BRANCHES, Pattern, PatternId, PatternVersion, fan_out_join,
-    fan_out_join_place_count, guarded_branch, guarded_branch_place_count, pattern_json_schema,
-    sequence, sequence_place_count,
+    CombinatorError, MAX_FAN_OUT_BRANCHES, Pattern, PatternId, PatternVersion, composite_step,
+    fan_out_join, fan_out_join_place_count, guarded_branch, guarded_branch_place_count,
+    pattern_json_schema, sequence, sequence_place_count,
 };
 use symbiote_petri::{
     ColoredToken, GuardTag, InputPort, MAX_PLACES, PetriNet, PlaceId, PortKind, Transition,
-    TransitionId, WorkflowNet,
+    TransitionBody, TransitionId, WorkflowNet,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -238,5 +238,26 @@ fn atlas_09_guarded_branch_combinator() -> TestResult {
     let m2 = joined.fire(m1.marking(), TransitionId::const_new::<3>(), &[0], &tok)?;
     let m3 = joined.fire(m2.marking(), TransitionId::const_new::<4>(), &[0], &tok)?;
     assert_eq!(m3.marking().count_at(joined.exit()), 1);
+    Ok(())
+}
+
+/// Scenario `@ATLAS-10`: `composite_step` nests a child `WorkflowNet` inside a `Composite` `Transition`.
+#[test]
+fn atlas_10_composite_step_combinator() -> TestResult {
+    let child = sequence(vec!["draft".to_owned(), "polish".to_owned()])?;
+    let outer = composite_step(child.clone())?;
+    assert_eq!(outer.net().places().len(), 2);
+    assert_eq!(outer.net().transitions().len(), 1);
+    let tr = &outer.net().transitions()[0];
+    assert!(tr.is_composite());
+    assert_eq!(tr.body(), &TransitionBody::Composite(Box::new(child)));
+
+    let pattern = Pattern::new(
+        PatternId::try_new("core/nested_review".to_owned())?,
+        PatternVersion::const_new::<1>(),
+        outer,
+    );
+    let json = pattern.to_json()?;
+    assert_eq!(Pattern::<String>::from_json(&json)?, pattern);
     Ok(())
 }
