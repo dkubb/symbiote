@@ -212,11 +212,75 @@ verin::verus! {
                 ),
     {
     }
+
+    /// Specification of strict lexicographic ordering on `(rank_key, causal_depth, job_id)`.
+    pub open spec fn spec_tie_break_lt(lhs: (u64, u64, u64), rhs: (u64, u64, u64)) -> bool {
+        lhs.0 < rhs.0
+            || (lhs.0 == rhs.0 && lhs.1 < rhs.1)
+            || (lhs.0 == rhs.0 && lhs.1 == rhs.1 && lhs.2 < rhs.2)
+    }
+
+    /// Compare two `(rank_key, causal_depth, job_id)` triples in strict lexicographic order.
+    ///
+    /// Returns `true` if and only if `lhs` strictly precedes `rhs`.
+    #[inline]
+    #[must_use]
+    pub const fn compare_tie_break(lhs: (u64, u64, u64), rhs: (u64, u64, u64)) -> (out: bool)
+        ensures
+            out == spec_tie_break_lt(lhs, rhs),
+    {
+        if lhs.0 != rhs.0 {
+            lhs.0 < rhs.0
+        } else if lhs.1 != rhs.1 {
+            lhs.1 < rhs.1
+        } else {
+            lhs.2 < rhs.2
+        }
+    }
+
+    /// Prove that `spec_tie_break_lt` is irreflexive.
+    pub proof fn tie_break_irreflexive(triple: (u64, u64, u64))
+        ensures
+            !spec_tie_break_lt(triple, triple),
+    {
+    }
+
+    /// Prove that `spec_tie_break_lt` is asymmetric.
+    pub proof fn tie_break_asymmetric(lhs: (u64, u64, u64), rhs: (u64, u64, u64))
+        requires
+            spec_tie_break_lt(lhs, rhs),
+        ensures
+            !spec_tie_break_lt(rhs, lhs),
+    {
+    }
+
+    /// Prove that `spec_tie_break_lt` is transitive.
+    pub proof fn tie_break_transitive(
+        first: (u64, u64, u64),
+        second: (u64, u64, u64),
+        third: (u64, u64, u64),
+    )
+        requires
+            spec_tie_break_lt(first, second),
+            spec_tie_break_lt(second, third),
+        ensures
+            spec_tie_break_lt(first, third),
+    {
+    }
+
+    /// Prove that `spec_tie_break_lt` strictly orders every pair of distinct triples.
+    pub proof fn tie_break_total(lhs: (u64, u64, u64), rhs: (u64, u64, u64))
+        requires
+            lhs != rhs,
+        ensures
+            spec_tie_break_lt(lhs, rhs) || spec_tie_break_lt(rhs, lhs),
+    {
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_disposition, remaining_capacity, selected_count};
+    use super::{classify_disposition, compare_tie_break, remaining_capacity, selected_count};
     use crate::domain::{Capacity, DispositionKind};
 
     mod remaining_capacity {
@@ -266,13 +330,28 @@ mod tests {
             assert_eq!(classify_disposition(false, 4, 0, false, true), DispositionKind::Waiting);
         }
     }
+
+    mod compare_tie_break {
+        use super::*;
+
+        #[test]
+        fn orders_by_rank_then_causal_depth_then_job_id() {
+            assert!(compare_tie_break((1, 9, 9), (2, 0, 0)));
+            assert!(!compare_tie_break((2, 0, 0), (1, 9, 9)));
+            assert!(compare_tie_break((1, 2, 9), (1, 3, 0)));
+            assert!(!compare_tie_break((1, 3, 0), (1, 2, 9)));
+            assert!(compare_tie_break((1, 2, 3), (1, 2, 4)));
+            assert!(!compare_tie_break((1, 2, 4), (1, 2, 3)));
+            assert!(!compare_tie_break((1, 2, 3), (1, 2, 3)));
+        }
+    }
 }
 
 #[cfg(test)]
 mod proptests {
     use proptest::prelude::*;
 
-    use super::{classify_disposition, remaining_capacity, selected_count};
+    use super::{classify_disposition, compare_tie_break, remaining_capacity, selected_count};
     use crate::domain::{Capacity, DispositionKind};
 
     mod remaining_capacity {
@@ -350,6 +429,31 @@ mod proptests {
                 prop_assert_eq!(kind == DispositionKind::Blocked, is_blocked);
                 prop_assert_eq!(kind == DispositionKind::Stuck, is_stuck);
                 prop_assert_eq!(kind == DispositionKind::Waiting, is_waiting);
+            }
+        }
+    }
+
+    mod compare_tie_break {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn satisfies_strict_total_order_laws(
+                a in (0u64..=4, 0u64..=4, 0u64..=4),
+                b in (0u64..=4, 0u64..=4, 0u64..=4),
+                c in (0u64..=4, 0u64..=4, 0u64..=4),
+            ) {
+                prop_assert_eq!(compare_tie_break(a, b), a < b);
+                prop_assert!(!compare_tie_break(a, a));
+                if compare_tie_break(a, b) {
+                    prop_assert!(!compare_tie_break(b, a));
+                }
+                if compare_tie_break(a, b) && compare_tie_break(b, c) {
+                    prop_assert!(compare_tie_break(a, c));
+                }
+                if a != b {
+                    prop_assert!(compare_tie_break(a, b) ^ compare_tie_break(b, a));
+                }
             }
         }
     }
