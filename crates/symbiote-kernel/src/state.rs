@@ -1984,45 +1984,59 @@ fn find_matching_indices(
     inputs: &[InputPort<GuardTag>],
     marking: &Marking<KernelToken>,
 ) -> Option<Vec<usize>> {
-    let mut chosen = Vec::with_capacity(inputs.len());
-    let mut used = BTreeSet::new();
-    if search_matching_indices(inputs, marking, 0, &mut used, &mut chosen) {
-        Some(chosen)
-    } else {
-        None
+    let mut ports_by_place: BTreeMap<PlaceId, Vec<(usize, Option<GuardTag>)>> = BTreeMap::new();
+    for (port_idx, port) in inputs.iter().enumerate() {
+        ports_by_place.entry(port.place()).or_default().push((port_idx, port.guard().copied()));
     }
-}
 
-fn search_matching_indices(
-    inputs: &[InputPort<GuardTag>],
-    marking: &Marking<KernelToken>,
-    port_idx: usize,
-    used: &mut BTreeSet<(PlaceId, usize)>,
-    chosen: &mut Vec<usize>,
-) -> bool {
-    let Some(port) = inputs.get(port_idx) else {
-        return true;
-    };
-    let place = port.place();
-    let tokens = marking.tokens_at(place);
-    for (token_idx, token) in tokens.iter().enumerate() {
-        if used.contains(&(place, token_idx)) {
-            continue;
+    let mut chosen = vec![0; inputs.len()];
+    for (place, ports) in ports_by_place {
+        let tokens = marking.tokens_at(place);
+        if ports.len() > tokens.len() {
+            return None;
         }
-        if let Some(guard) = port.guard()
-            && !token.matches_guard(guard)
-        {
-            continue;
+
+        let mut guard_demand: BTreeMap<GuardTag, usize> = BTreeMap::new();
+        for &(_, guard) in &ports {
+            if let Some(tag) = guard {
+                *guard_demand.entry(tag).or_insert(0) += 1;
+            }
         }
-        let _ = used.insert((place, token_idx));
-        chosen.push(token_idx);
-        if search_matching_indices(inputs, marking, port_idx + 1, used, chosen) {
-            return true;
+
+        let mut remaining_by_tag: BTreeMap<GuardTag, usize> = BTreeMap::new();
+        for token in tokens {
+            *remaining_by_tag.entry(*token.tag()).or_insert(0) += 1;
         }
-        let _ = chosen.pop();
-        let _ = used.remove(&(place, token_idx));
+
+        // Select the lexicographically smallest valid assignment in declared
+        // port order while reserving enough matching tokens for remaining
+        // guarded ports on this place.
+        let mut used = vec![false; tokens.len()];
+        for (port_idx, guard) in ports {
+            let token_idx = tokens.iter().enumerate().position(|(idx, token)| {
+                if used[idx] {
+                    return false;
+                }
+                let tag = *token.tag();
+                if let Some(req) = guard {
+                    tag == req
+                } else {
+                    let available = remaining_by_tag.get(&tag).copied().unwrap_or(0);
+                    let needed = guard_demand.get(&tag).copied().unwrap_or(0);
+                    available > needed
+                }
+            })?;
+            used[token_idx] = true;
+            let tag = *tokens[token_idx].tag();
+            remaining_by_tag.entry(tag).and_modify(|count| *count -= 1);
+            if let Some(req) = guard {
+                guard_demand.entry(req).and_modify(|demand| *demand -= 1);
+            }
+            chosen[port_idx] = token_idx;
+        }
     }
-    false
+
+    Some(chosen)
 }
 
 #[cfg(test)]
@@ -2086,6 +2100,105 @@ mod tests {
                 let impossible = vec![InputPort::dependency(p1, Some(GuardTag::const_new::<9>()))];
                 assert_eq!(find_matching_indices(&impossible, &marking), None);
             });
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn find_matching_indices_rejects_twenty_tokens_for_twenty_one_ports_without_backtracking() {
+        let p_entry = PlaceId::const_new::<1>();
+        let p_exit = PlaceId::const_new::<2>();
+        let p_q = PlaceId::const_new::<3>();
+        let p_term = PlaceId::const_new::<4>();
+        let t_fork = TransitionId::const_new::<1>();
+        let t_sink = TransitionId::const_new::<2>();
+        let cap = CapabilityId::const_new::<1>();
+        let g1 = GuardTag::const_new::<1>();
+        let g2 = GuardTag::const_new::<2>();
+        let ctx = ContextId::const_new::<1>();
+
+        let mut fork_outputs = vec![p_exit];
+        fork_outputs.extend(std::iter::repeat_n(p_q, 20));
+        let sink_inputs = vec![InputPort::dependency(p_q, None); 21];
+
+        let wf = Transition::try_atomic(
+            t_fork,
+            vec![InputPort::dependency(p_entry, None)],
+            fork_outputs,
+            cap,
+        )
+        .ok()
+        .zip(Transition::try_atomic(t_sink, sink_inputs.clone(), vec![p_term], cap).ok())
+        .and_then(|(tr1, tr2)| {
+            PetriNet::try_new(vec![p_entry, p_exit, p_q, p_term], vec![tr1, tr2]).ok()
+        })
+        .and_then(|net| WorkflowNet::try_new(net, p_entry, p_exit, vec![p_term]).ok());
+
+        let events = EventId::try_new(1, 1)
+            .ok()
+            .zip(EventId::try_new(1, 2).ok())
+            .zip(EventId::try_new(1, 3).ok())
+            .zip(EventId::try_new(1, 4).ok())
+            .zip(EventId::try_new(1, 5).ok());
+        let checked = wf.zip(events).map(|(wf, ((((e1, e2), e3), e4), e5))| {
+            let mut state = ExecutionState::new();
+            let job = JobId::const_new::<1>();
+            assert!(
+                state
+                    .apply(Proposal::new(
+                        e1,
+                        Command::StartSession {
+                            session: SessionId::const_new::<1>(),
+                            workflow: wf,
+                            initial_context_id: ctx,
+                            entry_outcome: g1,
+                        },
+                    ))
+                    .is_ok()
+            );
+            assert!(
+                state
+                    .apply(Proposal::new(
+                        e2,
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job,
+                            transition: t_fork,
+                            selected_indices: vec![0],
+                        },
+                    ))
+                    .is_ok()
+            );
+            assert!(state.apply(Proposal::new(e3, Command::SubmitJob { job })).is_ok());
+            assert!(state.apply(Proposal::new(e4, Command::MarkRunning { job })).is_ok());
+            assert!(
+                state
+                    .apply(Proposal::new(
+                        e5,
+                        Command::ReportSuccess {
+                            job,
+                            outcome: g1,
+                            output_context_id: ctx,
+                            proposed_expansion: None,
+                        },
+                    ))
+                    .is_ok()
+            );
+
+            // 20 tokens on p_q vs 21 unguarded inputs on t_sink must reject immediately.
+            let view = state.view();
+            assert_eq!(view.ready_atomic_transitions(), Vec::new());
+            assert_eq!(view.scope_rollup().len(), 1);
+            let marking_checked = view.scope_marking(ROOT_SCOPE_ID).map(|marking| {
+                assert_eq!(marking.count_at(p_q), 20);
+                assert_eq!(find_matching_indices(&sink_inputs, marking), None);
+
+                // 20 tokens of G1 vs 19 unguarded + 1 guarded G2 must also reject immediately.
+                let mut guarded_miss = vec![InputPort::dependency(p_q, None); 19];
+                guarded_miss.push(InputPort::control(p_q, Some(g2)));
+                assert_eq!(find_matching_indices(&guarded_miss, marking), None);
+            });
+            assert_eq!(marking_checked, Some(()));
+        });
         assert_eq!(checked, Some(()));
     }
 
@@ -3559,6 +3672,94 @@ mod proptests {
                             Ok(expected)
                         );
                     }
+                }
+            }
+        }
+
+        mod find_matching_indices_oracle {
+            use std::collections::BTreeSet;
+
+            use symbiote_petri::{GuardedToken, Marking};
+
+            use super::super::super::find_matching_indices;
+            use super::*;
+            use crate::domain::KernelToken;
+
+            fn brute_force_matching_indices(
+                inputs: &[InputPort<GuardTag>],
+                marking: &Marking<KernelToken>,
+            ) -> Option<Vec<usize>> {
+                fn dfs(
+                    inputs: &[InputPort<GuardTag>],
+                    marking: &Marking<KernelToken>,
+                    port_idx: usize,
+                    used: &mut BTreeSet<(PlaceId, usize)>,
+                    chosen: &mut Vec<usize>,
+                ) -> bool {
+                    let Some(port) = inputs.get(port_idx) else {
+                        return true;
+                    };
+                    let place = port.place();
+                    for (token_idx, token) in marking.tokens_at(place).iter().enumerate() {
+                        if used.contains(&(place, token_idx)) {
+                            continue;
+                        }
+                        if let Some(guard) = port.guard()
+                            && !token.matches_guard(guard)
+                        {
+                            continue;
+                        }
+                        let _ = used.insert((place, token_idx));
+                        chosen.push(token_idx);
+                        if dfs(inputs, marking, port_idx + 1, used, chosen) {
+                            return true;
+                        }
+                        let _ = chosen.pop();
+                        let _ = used.remove(&(place, token_idx));
+                    }
+                    false
+                }
+
+                let mut chosen = Vec::with_capacity(inputs.len());
+                let mut used = BTreeSet::new();
+                if dfs(inputs, marking, 0, &mut used, &mut chosen) { Some(chosen) } else { None }
+            }
+
+            proptest! {
+                #[test]
+                fn matches_brute_force_lexicographically_smallest_selection(
+                    raw_tokens in prop::collection::vec((1u16..=3, 1u16..=3), 0..=8),
+                    raw_ports in prop::collection::vec((1u16..=3, prop::option::of(1u16..=3), any::<bool>()), 1..=5),
+                ) {
+                    let ctx = ContextId::const_new::<1>();
+                    let mut marking = Marking::empty();
+                    for (idx, (raw_place, raw_tag)) in raw_tokens.into_iter().enumerate() {
+                        if let (Ok(place), Ok(tag), Ok(eid)) = (
+                            PlaceId::try_new(raw_place),
+                            GuardTag::try_new(raw_tag),
+                            EventId::try_new(1, (idx + 1) as u64),
+                        ) {
+                            marking.push(place, KernelToken::new(eid, ctx, tag));
+                        }
+                    }
+
+                    let mut inputs = Vec::with_capacity(raw_ports.len());
+                    for (raw_place, raw_guard, is_dep) in raw_ports {
+                        if let Ok(place) = PlaceId::try_new(raw_place) {
+                            let guard = raw_guard.and_then(|g| GuardTag::try_new(g).ok());
+                            let port = if is_dep {
+                                InputPort::dependency(place, guard)
+                            } else {
+                                InputPort::control(place, guard)
+                            };
+                            inputs.push(port);
+                        }
+                    }
+
+                    prop_assert_eq!(
+                        find_matching_indices(&inputs, &marking),
+                        brute_force_matching_indices(&inputs, &marking)
+                    );
                 }
             }
         }
