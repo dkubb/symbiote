@@ -39,6 +39,13 @@ Rules:
 - Never mirror every Rust function in Lean. Keep day-to-day invariants in
   `verin` and Verus proofs close to the code, and add sparing Lean only when a
   cross-cutting law genuinely outgrows local Verus proofs.
+- Confine raw primitives to outer system boundaries (ingress/egress wire DTOs,
+  CLI parsing, and syscall or FFI arguments and returns). Parse valid inputs
+  immediately at the boundary into constrained `verin` or smart-constructor
+  domain types and carry those typed witnesses throughout the inner system
+  without unwrapping back to raw primitives until egress. Enforce via
+  `cargo xtask primitive-audit --strict` with allowlists restricted to explicit
+  boundary modules.
 - Enforce **Verus constraint completeness** via `state-space-minimization` and
   `state-space-minimization-formal` (pre-context during authoring and
   post-context during trailing audits):

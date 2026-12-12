@@ -10,6 +10,15 @@ Verus gates over time.
     `#[verin::closed_set]`, `#[verin::model]`, `verin::verus!`) across the
     board so domain bounds and cross-field invariants are verified by Verus and
     cannot drift during design evolution.
+- **Zero primitive obsession inside the inner system:** Confine raw primitives
+    (`String`, bare integers, raw booleans, raw paths/bytes) to outer system
+    boundaries (ingress/egress wire DTOs, CLI parsing, and syscall/FFI
+    arguments and returns). Once data passes a boundary and is parsed as valid,
+    wrap it in a constrained domain type with a smart constructor (and matching
+    `#[verifier::type_invariant]`) and carry that typed witness inward without
+    unwrapping until egress. Enforce mechanically via
+    `cargo xtask primitive-audit --strict` with exceptions scoped strictly to
+    explicit boundary modules.
 - **Verus constraint completeness (`state-space-minimization`):** Apply
     `state-space-minimization` and `state-space-minimization-formal` to every
     data model and function signature. Always specify `requires` and `ensures`
