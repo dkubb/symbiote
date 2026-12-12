@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod artifact_store;
+mod coordinator;
 mod domain;
 mod env;
 mod event_store;
@@ -18,6 +19,9 @@ pub use symbiote_atlas::PatternCatalog;
 pub use crate::artifact_store::{
     ArtifactLookup, ArtifactStore, ArtifactStoreError, DEFAULT_MAX_ARTIFACT_BYTES,
     InMemoryArtifactStore,
+};
+pub use crate::coordinator::{
+    COORDINATOR_PRODUCER, Coordinator, RuntimeError, TickOutcome, WORKER_PRODUCER,
 };
 pub use crate::domain::{
     ArtifactDigest, ArtifactDigestError, ArtifactStatus, TickKind, fnv1a_128_hex,
