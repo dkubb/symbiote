@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+mod verify_checks;
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -236,11 +238,14 @@ fn run_verify(repo_root: &Path) -> Result<(), String> {
     check_tcb_manifest(repo_root)?;
     check_rust_hygiene(repo_root)?;
     check_tier0_isolation(repo_root)?;
-    println!("verify: passed no-Python, TCB manifest, AST hygiene, and Tier 0 isolation");
+    verify_checks::run_all(repo_root)?;
+    println!(
+        "verify: passed no-Python, TCB manifest, AST hygiene, Tier 0 isolation, and SDLC ratchets"
+    );
     Ok(())
 }
 
-fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+pub(crate) fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     if !dir.exists() {
         return Ok(());
     }
