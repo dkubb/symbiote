@@ -671,6 +671,18 @@ mod tests {
         verify_replay_confluence,
     };
 
+    fn apply_seq_with_contexts<Item: Clone + Eq>(
+        cmds: Vec<(u16, u64, Command)>,
+        contexts: &ContextStore<Item>,
+    ) -> Option<ExecutionState> {
+        cmds.into_iter().try_fold(ExecutionState::new(), |mut st, (p, s, cmd)| {
+            EventId::try_new(p, s)
+                .ok()
+                .and_then(|eid| st.apply_with_contexts(Proposal::new(eid, cmd), contexts).ok())
+                .map(|_| st)
+        })
+    }
+
     fn apply_seq(cmds: Vec<(u16, u64, Command)>) -> Option<ExecutionState> {
         cmds.into_iter().try_fold(ExecutionState::new(), |mut st, (p, s, cmd)| {
             EventId::try_new(p, s)
@@ -2647,11 +2659,12 @@ mod tests {
             let p8 = PlaceId::const_new::<8>();
             let p9 = PlaceId::const_new::<9>();
             let p10 = PlaceId::const_new::<10>();
+            let p11 = PlaceId::const_new::<11>();
             let transitions = vec![
                 Transition::try_atomic(
                     TransitionId::const_new::<1>(),
                     vec![InputPort::dependency(p1, None)],
-                    vec![p2, p3, p4, p10, p6],
+                    vec![p2, p3, p11, p10, p6],
                     CapabilityId::const_new::<1>(),
                 )
                 .ok()?,
@@ -2683,88 +2696,111 @@ mod tests {
                     CapabilityId::const_new::<5>(),
                 )
                 .ok()?,
+                Transition::try_atomic(
+                    TransitionId::const_new::<6>(),
+                    vec![InputPort::dependency(p11, None)],
+                    vec![p4],
+                    CapabilityId::const_new::<6>(),
+                )
+                .ok()?,
             ];
             let child_net =
-                PetriNet::try_new(vec![p1, p2, p3, p4, p5, p6, p7, p8, p9, p10], transitions)
+                PetriNet::try_new(vec![p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11], transitions)
                     .ok()?;
             let child_wf = WorkflowNet::try_new(child_net, p1, p2, vec![p7, p8, p9]).ok()?;
             composite_step(child_wf).ok()
         }
 
-        #[test]
-        fn composite_entry_rejected_replays_confluently_across_splice_exit_and_job_created() {
-            let ctx = ContextId::const_new::<1>();
-            let ctx2 = ContextId::const_new::<2>();
+        fn build_composite_entry_rejected_confluence_state(
+            store: &ContextStore<u64>,
+            ctx: ContextId,
+            ctx_left: ContextId,
+            ctx_right: ContextId,
+        ) -> Option<ExecutionState> {
+            let wf = build_composite_entry_rejected_confluence_workflow()?;
+            let splice_wf = sequence(vec![CapabilityId::const_new::<4>()]).ok()?;
+            let splice_source = EventId::try_new(2, 8).ok()?;
             let tag = GuardTag::const_new::<1>();
             let c_scope = ScopeInstanceId::const_new::<2>();
             let j1 = JobId::const_new::<1>();
             let j2 = JobId::const_new::<2>();
             let j3 = JobId::const_new::<3>();
             let j4 = JobId::const_new::<4>();
-            let checked = build_composite_entry_rejected_confluence_workflow()
-                .zip(sequence(vec![CapabilityId::const_new::<4>()]).ok())
-                .zip(EventId::try_new(2, 6).ok())
-                .and_then(|((wf, splice_wf), splice_source)| {
-                    apply_seq(vec![
-                        (
-                            1,
-                            1,
-                            Command::StartSession {
-                                session: SessionId::const_new::<1>(),
-                                workflow: wf,
-                                initial_context_id: ctx,
-                                entry_outcome: tag,
-                            },
-                        ),
-                        (
-                            1,
-                            2,
-                            Command::EnterComposite {
-                                parent_scope: ROOT_SCOPE_ID,
-                                child_scope: c_scope,
-                                transition: TransitionId::const_new::<1>(),
-                                selected_indices: vec![0],
-                                entry_context_id: ctx,
-                            },
-                        ),
-                        (1, 3, create_cmd(c_scope, j1, TransitionId::const_new::<1>(), vec![0])),
-                        (1, 4, Command::SubmitJob { job: j1 }),
-                        (2, 1, Command::MarkRunning { job: j1 }),
-                        (2, 2, succeed_cmd(j1, ctx, tag, None)),
-                        (1, 5, create_cmd(c_scope, j4, TransitionId::const_new::<5>(), vec![0])),
-                        (1, 6, Command::SubmitJob { job: j4 }),
-                        (2, 3, Command::MarkRunning { job: j4 }),
-                        (2, 4, succeed_cmd(j4, ctx2, tag, None)),
-                        // Interleave CompositeExited, CompositeEntryRejected, JobCreated, and SpliceAdmitted
-                        // in the same child scope so pure Fact::causes() explores multiple linearizations.
-                        (
-                            1,
-                            7,
-                            Command::ExitComposite { child_scope: c_scope, exit_token_index: 0 },
-                        ),
-                        (
-                            1,
-                            8,
-                            Command::RejectCompositeEntry {
-                                parent_scope: c_scope,
-                                transition: TransitionId::const_new::<3>(),
-                                selected_indices: vec![0, 0],
-                            },
-                        ),
-                        (1, 9, create_cmd(c_scope, j3, TransitionId::const_new::<4>(), vec![0])),
-                        (1, 10, create_cmd(c_scope, j2, TransitionId::const_new::<2>(), vec![0])),
-                        (1, 11, Command::SubmitJob { job: j2 }),
-                        (2, 5, Command::MarkRunning { job: j2 }),
-                        (2, 6, succeed_cmd(j2, ctx, tag, Some(splice_wf))),
-                        (1, 12, splice_cmd(c_scope, splice_source, RevisionId::const_new::<2>())),
-                    ])
+            let j5 = JobId::const_new::<5>();
+            let start = Command::StartSession {
+                session: SessionId::const_new::<1>(),
+                workflow: wf,
+                initial_context_id: ctx,
+                entry_outcome: tag,
+            };
+            let enter = Command::EnterComposite {
+                parent_scope: ROOT_SCOPE_ID,
+                child_scope: c_scope,
+                transition: TransitionId::const_new::<1>(),
+                selected_indices: vec![0],
+                entry_context_id: ctx,
+            };
+            let exit = Command::ExitComposite { child_scope: c_scope, exit_token_index: 0 };
+            let reject = Command::RejectCompositeEntry {
+                parent_scope: c_scope,
+                transition: TransitionId::const_new::<3>(),
+                selected_indices: vec![0, 0],
+            };
+            apply_seq_with_contexts(
+                vec![
+                    (1, 1, start),
+                    (1, 2, enter),
+                    (1, 3, create_cmd(c_scope, j1, TransitionId::const_new::<1>(), vec![0])),
+                    (1, 4, Command::SubmitJob { job: j1 }),
+                    (2, 1, Command::MarkRunning { job: j1 }),
+                    (2, 2, succeed_cmd(j1, ctx, tag, None)),
+                    // Two genuinely divergent branches: 129 + 128 = 257 > MAX_CONTEXT_ITEMS.
+                    (1, 5, create_cmd(c_scope, j5, TransitionId::const_new::<6>(), vec![0])),
+                    (1, 6, Command::SubmitJob { job: j5 }),
+                    (2, 3, Command::MarkRunning { job: j5 }),
+                    (2, 4, succeed_cmd(j5, ctx_left, tag, None)),
+                    (1, 7, create_cmd(c_scope, j4, TransitionId::const_new::<5>(), vec![0])),
+                    (1, 8, Command::SubmitJob { job: j4 }),
+                    (2, 5, Command::MarkRunning { job: j4 }),
+                    (2, 6, succeed_cmd(j4, ctx_right, tag, None)),
+                    // Interleave CompositeExited, CompositeEntryRejected, JobCreated, and SpliceAdmitted
+                    // in the same child scope so pure Fact::causes() explores multiple linearizations.
+                    (1, 9, exit),
+                    (1, 10, reject),
+                    (1, 11, create_cmd(c_scope, j3, TransitionId::const_new::<4>(), vec![0])),
+                    (1, 12, create_cmd(c_scope, j2, TransitionId::const_new::<2>(), vec![0])),
+                    (1, 13, Command::SubmitJob { job: j2 }),
+                    (2, 7, Command::MarkRunning { job: j2 }),
+                    (2, 8, succeed_cmd(j2, ctx, tag, Some(splice_wf))),
+                    (1, 14, splice_cmd(c_scope, splice_source, RevisionId::const_new::<2>())),
+                ],
+                store,
+            )
+        }
+
+        #[test]
+        fn composite_entry_rejected_replays_confluently_across_splice_exit_and_job_created() {
+            let mut store = ContextStore::<u64>::new();
+            let ctx = store.intern(Context::empty()).ok();
+            let ctx_left =
+                Context::try_new((1u64..=129).collect()).ok().and_then(|c| store.intern(c).ok());
+            let ctx_right = Context::try_new((1001u64..=1128).collect())
+                .ok()
+                .and_then(|c| store.intern(c).ok());
+            let checked = ctx
+                .zip(ctx_left)
+                .zip(ctx_right)
+                .and_then(|((ctx, ctx_left), ctx_right)| {
+                    build_composite_entry_rejected_confluence_state(
+                        &store, ctx, ctx_left, ctx_right,
+                    )
                 })
                 .map(|st| {
                     let snapshot = EventLogSnapshot {
                         accepted: st.view().event_log().accepted().to_vec(),
                         rejected: Vec::new(),
                     };
-                    verify_replay_confluence(&snapshot, 53, 32)
+                    crate::verify_replay_confluence_with_contexts(&snapshot, &store, 53, 32)
                 });
             assert!(matches!(
                 checked,
