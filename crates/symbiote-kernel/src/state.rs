@@ -457,22 +457,72 @@ impl ExecutionState {
         let mut state = Self::with_max_events(max_events);
         for event in events {
             let event_id = event.id();
-            let fact = event.payload();
-            let command = state.command_from_fact(event_id, fact)?;
+            let command = state.command_from_fact(event_id, event.payload())?;
             let witnessed = state.validate_command(event_id, command)?;
-            if *witnessed.fact() != *fact {
-                return Err(KernelError::ReplayLogMismatch(event_id));
-            }
-            let restored = state
-                .log
-                .restore_accepted(event_id, fact.clone())
-                .map_err(|_| KernelError::ReplayLogMismatch(event_id))?;
-            if restored != *event {
-                return Err(KernelError::ReplayLogMismatch(event_id));
-            }
-            state.apply_witnessed(witnessed, restored.depth());
+            state.replay_step(event, witnessed)?;
         }
         Ok(state)
+    }
+
+    /// Reconstruct an entire [`ExecutionState`] from accepted [`Fact`]s while
+    /// verifying every `ContextId` against `contexts`, using [`DEFAULT_MAX_EVENTS`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelError`] when any fact violates kernel transition laws,
+    /// `contexts` verification (including 0-port and multi-port composite
+    /// entries), causal `EventLog` admission, or recorded `CausalDepth`.
+    pub fn replay_with_contexts<Item: Clone + Eq>(
+        events: &[Accepted<Fact>],
+        contexts: &ContextStore<Item>,
+    ) -> Result<Self, KernelError> {
+        Self::replay_with_contexts_and_max_events(events, contexts, DEFAULT_MAX_EVENTS)
+    }
+
+    /// Reconstruct an entire [`ExecutionState`] from accepted [`Fact`]s while
+    /// verifying every `ContextId` against `contexts`, with an explicit
+    /// `EventLog` event limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelError`] when any fact violates kernel transition laws,
+    /// `contexts` verification, causal `EventLog` admission, `max_events`
+    /// capacity, or recorded `CausalDepth`.
+    pub fn replay_with_contexts_and_max_events<Item: Clone + Eq>(
+        events: &[Accepted<Fact>],
+        contexts: &ContextStore<Item>,
+        max_events: usize,
+    ) -> Result<Self, KernelError> {
+        let mut state = Self::with_max_events(max_events);
+        for event in events {
+            let event_id = event.id();
+            let command = state.command_from_fact(event_id, event.payload())?;
+            let witnessed = state.validate_command(event_id, command)?;
+            verify_witnessed_contexts(&witnessed, contexts)?;
+            state.replay_step(event, witnessed)?;
+        }
+        Ok(state)
+    }
+
+    fn replay_step(
+        &mut self,
+        event: &Accepted<Fact>,
+        witnessed: WitnessedTransition,
+    ) -> Result<(), KernelError> {
+        let event_id = event.id();
+        let fact = event.payload();
+        if *witnessed.fact() != *fact {
+            return Err(KernelError::ReplayLogMismatch(event_id));
+        }
+        let restored = self
+            .log
+            .restore_accepted(event_id, fact.clone())
+            .map_err(|_| KernelError::ReplayLogMismatch(event_id))?;
+        if restored != *event {
+            return Err(KernelError::ReplayLogMismatch(event_id));
+        }
+        self.apply_witnessed(witnessed, restored.depth());
+        Ok(())
     }
 
     /// Permanently record a rejected [`EventId`] during durable recovery.
@@ -3360,6 +3410,229 @@ mod tests {
             }
         }
 
+        mod replay_with_contexts {
+            use symbiote_context::{Context, ContextStore};
+
+            use super::*;
+            use crate::domain::{CompositeEntryRejectionReason, ScopeInstanceId};
+
+            fn control_only_wf() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let child = Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2],
+                    CapabilityId::const_new::<10>(),
+                )
+                .ok()
+                .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok())?;
+                Transition::try_composite(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::control(p1, None)],
+                    vec![p2],
+                    child,
+                )
+                .ok()
+                .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok())
+            }
+
+            #[test]
+            fn reproduces_valid_zero_port_history_and_rejects_forged_entry() {
+                let tag = GuardTag::const_new::<1>();
+                let mut store = ContextStore::<u32>::new();
+                let seed = Context::try_new(vec![5]).ok().and_then(|c| store.intern(c).ok());
+                let empty = store.intern(Context::empty()).ok();
+                let events = EventId::try_new(1, 1).ok().zip(EventId::try_new(1, 2).ok());
+                let checked = control_only_wf().zip(seed.zip(empty)).zip(events).map(
+                    |((wf, (seed, empty)), (e1, e2))| {
+                        let start = Command::StartSession {
+                            session: SessionId::const_new::<1>(),
+                            workflow: wf,
+                            initial_context_id: seed,
+                            entry_outcome: tag,
+                        };
+                        let enter = |ctx| Command::EnterComposite {
+                            parent_scope: ROOT_SCOPE_ID,
+                            child_scope: ScopeInstanceId::const_new::<2>(),
+                            transition: TransitionId::const_new::<1>(),
+                            selected_indices: vec![0],
+                            entry_context_id: ctx,
+                        };
+                        let mut valid = ExecutionState::new();
+                        assert!(
+                            valid
+                                .apply_with_contexts(Proposal::new(e1, start.clone()), &store)
+                                .is_ok()
+                        );
+                        assert!(
+                            valid
+                                .apply_with_contexts(Proposal::new(e2, enter(empty)), &store)
+                                .is_ok()
+                        );
+                        assert_eq!(
+                            ExecutionState::replay_with_contexts(
+                                valid.event_log().accepted(),
+                                &store
+                            ),
+                            Ok(valid)
+                        );
+
+                        let mut forged = ExecutionState::new();
+                        assert!(forged.apply(Proposal::new(e1, start)).is_ok());
+                        assert!(forged.apply(Proposal::new(e2, enter(seed))).is_ok());
+                        assert_eq!(
+                            ExecutionState::replay_with_contexts(
+                                forged.event_log().accepted(),
+                                &store
+                            ),
+                            Err(KernelError::CompositeEntryContextMismatch {
+                                expected: Some(empty),
+                                supplied: seed,
+                            })
+                        );
+                    },
+                );
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn rejects_admissible_composite_entry_rejected_fact() {
+                let tag = GuardTag::const_new::<1>();
+                let mut store = ContextStore::<u32>::new();
+                let seed = Context::try_new(vec![5]).ok().and_then(|c| store.intern(c).ok());
+                let events = EventId::try_new(1, 1).ok().zip(EventId::try_new(1, 2).ok());
+                let checked =
+                    control_only_wf().zip(seed).zip(events).map(|((wf, seed), (e1, e2))| {
+                        let mut bogus = ExecutionState::new();
+                        assert!(
+                            bogus
+                                .apply(Proposal::new(
+                                    e1,
+                                    Command::StartSession {
+                                        session: SessionId::const_new::<1>(),
+                                        workflow: wf,
+                                        initial_context_id: seed,
+                                        entry_outcome: tag,
+                                    },
+                                ))
+                                .is_ok()
+                        );
+                        assert!(
+                            bogus
+                                .apply(Proposal::new(
+                                    e2,
+                                    Command::RejectCompositeEntry {
+                                        parent_scope: ROOT_SCOPE_ID,
+                                        transition: TransitionId::const_new::<1>(),
+                                        selected_indices: vec![0],
+                                        reason: CompositeEntryRejectionReason::ContextLimitExceeded,
+                                    },
+                                ))
+                                .is_ok()
+                        );
+                        assert_eq!(
+                            ExecutionState::replay_with_contexts(
+                                bogus.event_log().accepted(),
+                                &store
+                            ),
+                            Err(KernelError::CompositeEntryStillAdmissible {
+                                scope: ROOT_SCOPE_ID,
+                                transition: TransitionId::const_new::<1>(),
+                            })
+                        );
+                    });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod replay_with_contexts_and_max_events {
+            use symbiote_context::{Context, ContextStore};
+
+            use super::*;
+
+            #[test]
+            fn enforces_max_events_and_verifies_contexts() {
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let t1 = TransitionId::const_new::<1>();
+                let wf = Transition::try_atomic(
+                    t1,
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2],
+                    CapabilityId::const_new::<1>(),
+                )
+                .ok()
+                .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
+                let mut store = ContextStore::<u32>::new();
+                let ctx = store.intern(Context::empty()).ok();
+                let events = EventId::try_new(1, 1).ok().zip(EventId::try_new(1, 2).ok());
+                let checked = wf.zip(ctx).zip(events).map(|((wf, ctx), (e1, e2))| {
+                    let mut state = ExecutionState::with_max_events(2);
+                    assert!(
+                        state
+                            .apply_with_contexts(
+                                Proposal::new(
+                                    e1,
+                                    Command::StartSession {
+                                        session: SessionId::const_new::<1>(),
+                                        workflow: wf,
+                                        initial_context_id: ctx,
+                                        entry_outcome: GuardTag::const_new::<1>(),
+                                    },
+                                ),
+                                &store,
+                            )
+                            .is_ok()
+                    );
+                    assert!(
+                        state
+                            .apply_with_contexts(
+                                Proposal::new(
+                                    e2,
+                                    Command::CreateJob {
+                                        scope: ROOT_SCOPE_ID,
+                                        job: JobId::const_new::<1>(),
+                                        transition: t1,
+                                        selected_indices: vec![0],
+                                    },
+                                ),
+                                &store,
+                            )
+                            .is_ok()
+                    );
+                    assert_eq!(
+                        ExecutionState::replay_with_contexts_and_max_events(
+                            state.event_log().accepted(),
+                            &store,
+                            1,
+                        ),
+                        Err(KernelError::ReplayLogMismatch(e2))
+                    );
+                    assert_eq!(
+                        ExecutionState::replay_with_contexts_and_max_events(
+                            state.event_log().accepted(),
+                            &ContextStore::<u32>::new(),
+                            2,
+                        ),
+                        Err(KernelError::MissingContext(ctx))
+                    );
+                    assert_eq!(
+                        ExecutionState::replay_with_contexts_and_max_events(
+                            state.event_log().accepted(),
+                            &store,
+                            2,
+                        ),
+                        Ok(state)
+                    );
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
         mod restore_rejected {
             use super::*;
 
@@ -4836,6 +5109,159 @@ mod proptests {
                                 |_| Err(()),
                             );
                             prop_assert_eq!(repeat, Ok(Err(Refusal::RepeatedRejectedId(eid))));
+                        }
+                    }
+                }
+            }
+        }
+
+        mod replay_with_contexts {
+            use symbiote_context::{Context, ContextStore};
+
+            use super::*;
+            use crate::domain::ScopeInstanceId;
+
+            proptest! {
+                #[test]
+                fn accepts_valid_zero_port_replay_and_rejects_forged_context(
+                    val in 1u32..=1_000,
+                    forge in any::<bool>(),
+                ) {
+                    let p1 = PlaceId::const_new::<1>();
+                    let p2 = PlaceId::const_new::<2>();
+                    let child = Transition::try_atomic(
+                        TransitionId::const_new::<1>(),
+                        vec![InputPort::dependency(p1, None)],
+                        vec![p2],
+                        CapabilityId::const_new::<10>(),
+                    )
+                    .ok()
+                    .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                    .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
+                    let wf = child.and_then(|child_wf| {
+                        Transition::try_composite(
+                            TransitionId::const_new::<1>(),
+                            vec![InputPort::control(p1, None)],
+                            vec![p2],
+                            child_wf,
+                        )
+                        .ok()
+                        .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                        .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok())
+                    });
+                    let mut store = ContextStore::<u32>::new();
+                    let seed = Context::try_new(vec![val]).ok().and_then(|c| store.intern(c).ok());
+                    let empty = store.intern(Context::empty()).ok();
+                    if let (Some(wf), Some(seed), Some(empty), Ok(e1), Ok(e2)) =
+                        (wf, seed, empty, EventId::try_new(1, 1), EventId::try_new(1, 2))
+                    {
+                        let mut state = ExecutionState::new();
+                        let s1 = state.apply(Proposal::new(
+                            e1,
+                            Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: wf,
+                                initial_context_id: seed,
+                                entry_outcome: GuardTag::const_new::<1>(),
+                            },
+                        ));
+                        let entry_id = if forge { seed } else { empty };
+                        let s2 = state.apply(Proposal::new(
+                            e2,
+                            Command::EnterComposite {
+                                parent_scope: ROOT_SCOPE_ID,
+                                child_scope: ScopeInstanceId::const_new::<2>(),
+                                transition: TransitionId::const_new::<1>(),
+                                selected_indices: vec![0],
+                                entry_context_id: entry_id,
+                            },
+                        ));
+                        prop_assert!(s1.is_ok() && s2.is_ok());
+                        let replayed =
+                            ExecutionState::replay_with_contexts(state.event_log().accepted(), &store);
+                        if forge {
+                            prop_assert_eq!(
+                                replayed,
+                                Err(KernelError::CompositeEntryContextMismatch {
+                                    expected: Some(empty),
+                                    supplied: seed,
+                                })
+                            );
+                        } else {
+                            prop_assert_eq!(replayed, Ok(state));
+                        }
+                    }
+                }
+            }
+        }
+
+        mod replay_with_contexts_and_max_events {
+            use symbiote_context::{Context, ContextStore};
+
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn enforces_capacity_and_context_presence_across_bounds(
+                    max_events in 0usize..=4,
+                    present in any::<bool>(),
+                ) {
+                    let p1 = PlaceId::const_new::<1>();
+                    let p2 = PlaceId::const_new::<2>();
+                    let t1 = TransitionId::const_new::<1>();
+                    let wf = Transition::try_atomic(
+                        t1,
+                        vec![InputPort::dependency(p1, None)],
+                        vec![p2],
+                        CapabilityId::const_new::<1>(),
+                    )
+                    .ok()
+                    .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                    .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
+                    let mut store = ContextStore::<u32>::new();
+                    let ctx = store.intern(Context::empty()).ok();
+                    if let (Some(wf), Some(ctx), Ok(e1), Ok(e2)) =
+                        (wf, ctx, EventId::try_new(1, 1), EventId::try_new(1, 2))
+                    {
+                        let mut state = ExecutionState::with_max_events(max_events.max(2));
+                        let s1 = state.apply_with_contexts(
+                            Proposal::new(
+                                e1,
+                                Command::StartSession {
+                                    session: SessionId::const_new::<1>(),
+                                    workflow: wf,
+                                    initial_context_id: ctx,
+                                    entry_outcome: GuardTag::const_new::<1>(),
+                                },
+                            ),
+                            &store,
+                        );
+                        let s2 = state.apply_with_contexts(
+                            Proposal::new(
+                                e2,
+                                Command::CreateJob {
+                                    scope: ROOT_SCOPE_ID,
+                                    job: JobId::const_new::<1>(),
+                                    transition: t1,
+                                    selected_indices: vec![0],
+                                },
+                            ),
+                            &store,
+                        );
+                        prop_assert!(s1.is_ok() && s2.is_ok());
+                        let replay_store = if present { store } else { ContextStore::new() };
+                        let replayed = ExecutionState::replay_with_contexts_and_max_events(
+                            state.event_log().accepted(),
+                            &replay_store,
+                            max_events,
+                        );
+                        if !present {
+                            prop_assert_eq!(replayed, Err(KernelError::MissingContext(ctx)));
+                        } else if max_events < 2 {
+                            let expected_id = state.event_log().accepted()[max_events].id();
+                            prop_assert_eq!(replayed, Err(KernelError::ReplayLogMismatch(expected_id)));
+                        } else {
+                            prop_assert_eq!(replayed, Ok(state));
                         }
                     }
                 }

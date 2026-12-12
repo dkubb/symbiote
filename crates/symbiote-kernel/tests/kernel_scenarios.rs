@@ -3694,5 +3694,43 @@ fn kernel_15_apply_with_contexts_rejects_forged_multi_port_and_zero_port_entries
         state.derive_effective_input(child_job, &store)?.context().items(),
         &["root", "left", "right"]
     );
+    let mut replayed = ExecutionState::replay_with_contexts(state.event_log().accepted(), &store)?;
+    for &rej in state.event_log().rejected() {
+        replayed.restore_rejected(rej)?;
+    }
+    assert_eq!(replayed, state);
+    Ok(())
+}
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-15`).
+#[test]
+fn kernel_15_replay_with_contexts_rejects_forged_multi_port_entry() -> TestResult {
+    let child_scope = ScopeInstanceId::const_new::<2>();
+    let mut store = ContextStore::<&'static str>::new();
+    let seed_ctx = store.intern(Context::try_new(vec!["root"])?)?;
+    let left_ctx = store.intern(Context::try_new(vec!["root", "left"])?)?;
+    let right_ctx = store.intern(Context::try_new(vec!["root", "right"])?)?;
+    let joined_ctx = store.intern(Context::try_new(vec!["root", "left", "right"])?)?;
+    let unrelated_ctx = store.intern(Context::try_new(vec!["unrelated"])?)?;
+
+    let (mut forged_state, seq_after_branches) =
+        prepare_two_branch_state(&store, seed_ctx, left_ctx, right_ctx)?;
+    forged_state.apply(Proposal::new(
+        EventId::try_new(1, seq_after_branches)?,
+        Command::EnterComposite {
+            parent_scope: ROOT_SCOPE_ID,
+            child_scope,
+            transition: TransitionId::const_new::<4>(),
+            selected_indices: vec![0, 0],
+            entry_context_id: unrelated_ctx,
+        },
+    ))?;
+    assert_eq!(
+        ExecutionState::replay_with_contexts(forged_state.event_log().accepted(), &store),
+        Err(KernelError::CompositeEntryContextMismatch {
+            expected: Some(joined_ctx),
+            supplied: unrelated_ctx,
+        })
+    );
     Ok(())
 }
