@@ -1,0 +1,28 @@
+[package]
+name                   = "symbiote-adapter-cli"
+version                = "0.0.0"
+description            = "Local CLI provider adapter driving agy and codex behind an injectable ProcessRunner for Symbiote."
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+authors.workspace      = true
+publish.workspace      = true
+
+[dependencies]
+schemars         = { version = "1.2", default-features = false, features = ["derive"] }
+serde            = { version = "1.0", default-features = false, features = ["alloc", "derive"] }
+serde_json       = { version = "1.0", default-features = false, features = ["alloc"] }
+symbiote-atlas   = { path = "../symbiote-atlas", features = ["serde", "schemars"] }
+symbiote-context = { path = "../symbiote-context", features = ["serde"] }
+symbiote-kernel  = { path = "../symbiote-kernel", features = ["serde"] }
+symbiote-petri   = { path = "../symbiote-petri", features = ["serde", "schemars"] }
+symbiote-runtime = { path = "../symbiote-runtime", features = ["serde"] }
+verin            = { path = "../../../symbiote-2026-dec/.tools/verin-pin", default-features = false, features = ["serde", "schemars"] }
+
+[dev-dependencies]
+proptest           = { version = "1.6", default-features = false, features = ["std"] }
+symbiote-event-log = { path = "../symbiote-event-log", features = ["serde"] }
+symbiote-scheduler = { path = "../symbiote-scheduler" }
+
+[lints]
+workspace = true
