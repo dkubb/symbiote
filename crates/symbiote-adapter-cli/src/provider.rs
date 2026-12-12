@@ -5,10 +5,123 @@
 //! and `codex exec --json` JSONL events) fail-closed.
 
 use core::fmt;
+use core::ops::Deref;
 
 use serde_json::Value;
 
 use crate::runner::{CommandArgs, CommandSpec, CommandStdin, ProgramName, WorkingDir};
+
+/// Maximum number of additional provider-specific CLI arguments permitted in [`ExtraCliArgs`].
+pub const MAX_EXTRA_CLI_ARGS: usize = 64;
+
+/// Validated model identifier submitted to local CLI or `OpenResponses` providers.
+///
+/// Trims leading and trailing ASCII whitespace on construction and permits `1`
+/// to `128` ASCII bytes from `[A-Za-z0-9._:/-]`.
+#[verin::domain(
+    normalize(trim_ascii),
+    bytes(1..=128),
+    each_char(ascii_alphanumeric | '-' | '_' | '.' | ':' | '/')
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ModelName(String);
+
+/// Validated single-line extra CLI argument (`1..=4096` printable bytes).
+#[verin::domain(bytes(1..=4096), printable_line)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CliArg(String);
+
+#[verin::domain(len(0..=64))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ValidExtraCliArgs(Vec<CliArg>);
+
+/// Typed error returned when constructing [`ExtraCliArgs`] fails validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtraCliArgsError(String);
+
+impl fmt::Display for ExtraCliArgsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl core::error::Error for ExtraCliArgsError {}
+
+/// Bounded sequence of validated extra CLI arguments (`0..=64` entries).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct ExtraCliArgs {
+    items: Vec<CliArg>,
+}
+
+impl ExtraCliArgs {
+    /// Construct an empty [`ExtraCliArgs`] list.
+    #[inline]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self { items: Vec::new() }
+    }
+
+    /// Validate `args` against [`MAX_EXTRA_CLI_ARGS`] and construct [`ExtraCliArgs`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtraCliArgsError`] if `args.len() > MAX_EXTRA_CLI_ARGS`.
+    pub fn try_new(args: Vec<CliArg>) -> Result<Self, ExtraCliArgsError> {
+        ValidExtraCliArgs::try_new(args)
+            .map(|validated| Self { items: validated.into_inner() })
+            .map_err(|err| ExtraCliArgsError(err.to_string()))
+    }
+
+    /// Borrow the underlying slice of validated [`CliArg`] entries.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[CliArg] {
+        &self.items
+    }
+}
+
+impl Deref for ExtraCliArgs {
+    type Target = [CliArg];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
+impl serde::Serialize for ExtraCliArgs {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.items.serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ExtraCliArgs {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        ValidExtraCliArgs::deserialize(deserializer)
+            .map(|validated| Self { items: validated.into_inner() })
+    }
+}
+
+impl schemars::JsonSchema for ExtraCliArgs {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("ExtraCliArgs")
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        ValidExtraCliArgs::json_schema(generator)
+    }
+}
+
+/// Validated non-empty instruction payload sent to a CLI or HTTP provider (`1..=131_072` bytes).
+#[verin::domain(bytes(1..=131_072))]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PromptText(String);
 
 /// Closed set of supported local agent CLI providers.
 #[verin::closed_set]
@@ -23,11 +136,14 @@ pub enum CliProviderKind {
 }
 
 impl CliProviderKind {
-    /// Return the default executable name resolved from `PATH`.
+    /// Return the default [`ProgramName`] resolved from `PATH`.
     #[inline]
     #[must_use]
-    pub const fn default_program(self) -> &'static str {
-        self.as_str()
+    pub const fn default_program(self) -> ProgramName {
+        match self {
+            Self::Agy => ProgramName::AGY,
+            Self::Codex => ProgramName::CODEX,
+        }
     }
 }
 
@@ -39,27 +155,27 @@ impl CliProviderKind {
 pub struct CliProviderConfig {
     /// Target local CLI provider kind.
     pub provider: CliProviderKind,
-    /// Executable binary name resolved via `PATH` or explicit override.
-    pub program: String,
-    /// Additional provider-specific CLI arguments appended before prompt delivery.
+    /// Validated executable binary name resolved via `PATH` or explicit override.
+    pub program: ProgramName,
+    /// Bounded provider-specific CLI arguments appended before instruction delivery.
     #[serde(default)]
-    pub extra_args: Vec<String>,
-    /// Optional model identifier passed via `--model`.
+    pub extra_args: ExtraCliArgs,
+    /// Optional validated model identifier passed via `--model`.
     #[serde(default)]
-    pub model: Option<String>,
-    /// Optional working directory for child process execution.
+    pub model: Option<ModelName>,
+    /// Optional validated working directory for child process execution.
     #[serde(default)]
-    pub working_dir: Option<String>,
+    pub working_dir: Option<WorkingDir>,
 }
 
 impl CliProviderConfig {
     /// Construct a default [`CliProviderConfig`] resolving the binary from `PATH`.
     #[must_use]
-    pub fn new(provider: CliProviderKind) -> Self {
+    pub const fn new(provider: CliProviderKind) -> Self {
         Self {
             provider,
-            program: provider.default_program().to_owned(),
-            extra_args: Vec::new(),
+            program: provider.default_program(),
+            extra_args: ExtraCliArgs::empty(),
             model: None,
             working_dir: None,
         }
@@ -67,13 +183,13 @@ impl CliProviderConfig {
 
     /// Construct a default configuration for the `agy` CLI.
     #[must_use]
-    pub fn agy() -> Self {
+    pub const fn agy() -> Self {
         Self::new(CliProviderKind::Agy)
     }
 
     /// Construct a default configuration for the `codex` CLI.
     #[must_use]
-    pub fn codex() -> Self {
+    pub const fn codex() -> Self {
         Self::new(CliProviderKind::Codex)
     }
 }
@@ -119,7 +235,7 @@ impl core::error::Error for CliGatewayError {}
 ///   `exec --json --ephemeral --sandbox read-only --color never` with `-` so
 ///   instructions stream via `stdin` without shell or `ARG_MAX` limits.
 #[must_use]
-pub fn build_command_spec(config: &CliProviderConfig, prompt: &str) -> CommandSpec {
+pub fn build_command_spec(config: &CliProviderConfig, prompt: &PromptText) -> CommandSpec {
     let mut args = Vec::new();
     let stdin = match config.provider {
         CliProviderKind::Agy => {
@@ -130,11 +246,11 @@ pub fn build_command_spec(config: &CliProviderConfig, prompt: &str) -> CommandSp
             args.push("plan".to_owned());
             if let Some(model) = &config.model {
                 args.push("--model".to_owned());
-                args.push(model.clone());
+                args.push(model.as_str().to_owned());
             }
-            args.extend(config.extra_args.iter().cloned());
-            args.push(format!("--print={prompt}"));
-            String::new()
+            args.extend(config.extra_args.iter().map(|arg| arg.as_str().to_owned()));
+            args.push(format!("--print={}", prompt.as_str()));
+            CommandStdin::empty()
         }
         CliProviderKind::Codex => {
             args.push("exec".to_owned());
@@ -146,27 +262,19 @@ pub fn build_command_spec(config: &CliProviderConfig, prompt: &str) -> CommandSp
             args.push("never".to_owned());
             if let Some(model) = &config.model {
                 args.push("--model".to_owned());
-                args.push(model.clone());
+                args.push(model.as_str().to_owned());
             }
-            args.extend(config.extra_args.iter().cloned());
+            args.extend(config.extra_args.iter().map(|arg| arg.as_str().to_owned()));
             args.push("-".to_owned());
-            prompt.to_owned()
+            CommandStdin::try_new(prompt.as_str().to_owned()).unwrap_or_default()
         }
     };
 
-    let default_program = match config.provider {
-        CliProviderKind::Agy => ProgramName::AGY,
-        CliProviderKind::Codex => ProgramName::CODEX,
-    };
-    let program = ProgramName::try_new(config.program.clone()).unwrap_or(default_program);
-    let working_dir =
-        config.working_dir.as_ref().and_then(|dir| WorkingDir::try_new(dir.clone()).ok());
-
     CommandSpec {
-        program,
+        program: config.program.clone(),
         args: CommandArgs::try_new(args).unwrap_or_default(),
-        stdin: CommandStdin::try_new(stdin).unwrap_or_default(),
-        working_dir,
+        stdin,
+        working_dir: config.working_dir.clone(),
     }
 }
 
@@ -354,9 +462,74 @@ mod tests {
     use verin::ClosedSet;
 
     use super::{
-        CliGatewayError, CliProviderConfig, CliProviderKind, build_command_spec,
-        extract_cli_assistant_text,
+        CliArg, CliGatewayError, CliProviderConfig, CliProviderKind, ExtraCliArgs,
+        MAX_EXTRA_CLI_ARGS, ModelName, PromptText, build_command_spec, extract_cli_assistant_text,
     };
+    use crate::runner::{ProgramName, WorkingDir};
+
+    mod model_name {
+        use super::*;
+
+        #[test]
+        fn validates_allowed_characters_and_length_bounds() {
+            let trimmed = ModelName::try_new("  openai/gpt-5.4:latest_v1  ".to_owned());
+            assert_eq!(trimmed.as_ref().map(ModelName::as_str), Ok("openai/gpt-5.4:latest_v1"));
+            assert_eq!(
+                ModelName::from_str("gpt-5.4").as_ref().map(ModelName::as_str),
+                Ok("gpt-5.4")
+            );
+            assert!(ModelName::try_new(String::new()).is_err());
+            assert!(ModelName::try_new("   ".to_owned()).is_err());
+            assert!(ModelName::try_new("a".repeat(129)).is_err());
+            assert!(ModelName::try_new("bad model".to_owned()).is_err());
+            assert!(schemars::schema_for!(ModelName).as_object().is_some());
+        }
+    }
+
+    mod extra_cli_args {
+        use super::*;
+
+        #[test]
+        fn enforces_bounds_and_round_trips_serde() {
+            let empty = ExtraCliArgs::empty();
+            assert!(empty.is_empty());
+            assert_eq!(ExtraCliArgs::default(), empty);
+
+            let checked = CliArg::from_str("--flag").ok().map(|arg| {
+                let valid = ExtraCliArgs::try_new(vec![arg.clone()]);
+                assert_eq!(valid.as_ref().map(ExtraCliArgs::as_slice), Ok(&[arg.clone()][..]));
+                let encoded = valid.as_ref().ok().and_then(|v| serde_json::to_string(v).ok());
+                assert_eq!(
+                    encoded.as_deref().and_then(|s| serde_json::from_str::<ExtraCliArgs>(s).ok()),
+                    valid.ok()
+                );
+
+                let too_many = ExtraCliArgs::try_new(vec![arg; MAX_EXTRA_CLI_ARGS + 1]);
+                assert!(too_many.as_ref().is_err_and(|e| !e.to_string().is_empty()));
+                if let Err(err) = too_many {
+                    let dyn_err: &dyn core::error::Error = &err;
+                    assert_eq!(dyn_err.to_string(), err.to_string());
+                }
+            });
+            assert_eq!(checked, Some(()));
+            assert!(CliArg::try_new(String::new()).is_err());
+            assert!(CliArg::try_new("bad\narg".to_owned()).is_err());
+            assert!(schemars::schema_for!(ExtraCliArgs).as_object().is_some());
+        }
+    }
+
+    mod prompt_text {
+        use super::*;
+
+        #[test]
+        fn enforces_non_empty_and_upper_byte_bounds() {
+            let ok = PromptText::from_str("Execute Job 1\nwith details");
+            assert_eq!(ok.as_ref().map(PromptText::as_str), Ok("Execute Job 1\nwith details"));
+            assert!(PromptText::try_new(String::new()).is_err());
+            assert!(PromptText::try_new("a".repeat(131_073)).is_err());
+            assert!(schemars::schema_for!(PromptText).as_object().is_some());
+        }
+    }
 
     mod cli_provider_kind {
         use super::*;
@@ -374,7 +547,7 @@ mod tests {
                 );
                 assert_eq!(CliProviderKind::parse(kind.as_str()), Ok(kind));
                 assert_eq!(CliProviderKind::from_str(kind.as_str()), Ok(kind));
-                assert_eq!(kind.default_program(), kind.as_str());
+                assert_eq!(kind.default_program().as_str(), kind.as_str());
                 assert_eq!(kind.to_string(), kind.as_str());
             }
             assert_eq!(CliProviderKind::verus_from_index(2), None);
@@ -392,14 +565,14 @@ mod tests {
         fn constructs_path_resolved_defaults_and_round_trips_json() {
             let agy = CliProviderConfig::agy();
             assert_eq!(agy.provider, CliProviderKind::Agy);
-            assert_eq!(agy.program, "agy");
-            assert_eq!(agy.extra_args, Vec::<String>::new());
+            assert_eq!(agy.program, ProgramName::AGY);
+            assert_eq!(agy.extra_args, ExtraCliArgs::empty());
             assert_eq!(agy.model, None);
             assert_eq!(agy.working_dir, None);
 
             let codex = CliProviderConfig::codex();
             assert_eq!(codex.provider, CliProviderKind::Codex);
-            assert_eq!(codex.program, "codex");
+            assert_eq!(codex.program, ProgramName::CODEX);
 
             let encoded = serde_json::to_string(&agy);
             assert_eq!(
@@ -439,63 +612,93 @@ mod tests {
 
         #[test]
         fn builds_exact_agy_and_codex_invocations() {
-            let mut agy_cfg = CliProviderConfig::agy();
-            agy_cfg.model = Some("gemini-3.1-pro".to_owned());
-            agy_cfg.extra_args = vec!["--print-timeout".to_owned(), "2m".to_owned()];
-            agy_cfg.working_dir = Some("/workspace/repo".to_owned());
+            let setup = ModelName::from_str("gemini-3.1-pro")
+                .ok()
+                .zip(
+                    CliArg::from_str("--print-timeout")
+                        .ok()
+                        .zip(CliArg::from_str("2m").ok())
+                        .and_then(|(a, b)| ExtraCliArgs::try_new(vec![a, b]).ok()),
+                )
+                .zip(WorkingDir::from_str("/workspace/repo").ok())
+                .zip(PromptText::from_str("--leading-dash prompt").ok())
+                .zip(ModelName::from_str("gpt-5.4").ok())
+                .zip(
+                    CliArg::from_str("--skip-git-repo-check")
+                        .ok()
+                        .and_then(|a| ExtraCliArgs::try_new(vec![a]).ok()),
+                )
+                .zip(PromptText::from_str("structured prompt").ok())
+                .zip(PromptText::from_str("hi").ok());
 
-            let agy_spec = build_command_spec(&agy_cfg, "--leading-dash prompt");
-            assert_eq!(agy_spec.program.as_str(), "agy");
-            assert_eq!(
-                agy_spec.args.as_slice(),
-                &[
-                    "--sandbox",
-                    "--output-format",
-                    "json",
-                    "--mode",
-                    "plan",
-                    "--model",
-                    "gemini-3.1-pro",
-                    "--print-timeout",
-                    "2m",
-                    "--print=--leading-dash prompt",
-                ]
+            let checked = setup.map(
+                |(
+                    (
+                        (((((agy_model, agy_extra), dir), dash_prompt), codex_model), codex_extra),
+                        structured_prompt,
+                    ),
+                    hi,
+                )| {
+                    let mut agy_cfg = CliProviderConfig::agy();
+                    agy_cfg.model = Some(agy_model);
+                    agy_cfg.extra_args = agy_extra;
+                    agy_cfg.working_dir = Some(dir);
+
+                    let agy_spec = build_command_spec(&agy_cfg, &dash_prompt);
+                    assert_eq!(agy_spec.program.as_str(), "agy");
+                    assert_eq!(
+                        agy_spec.args.as_slice(),
+                        &[
+                            "--sandbox",
+                            "--output-format",
+                            "json",
+                            "--mode",
+                            "plan",
+                            "--model",
+                            "gemini-3.1-pro",
+                            "--print-timeout",
+                            "2m",
+                            "--print=--leading-dash prompt",
+                        ]
+                    );
+                    assert_eq!(agy_spec.stdin.as_str(), "");
+                    assert_eq!(
+                        agy_spec.working_dir.as_ref().map(WorkingDir::as_str),
+                        Some("/workspace/repo")
+                    );
+
+                    let mut codex_cfg = CliProviderConfig::codex();
+                    codex_cfg.model = Some(codex_model);
+                    codex_cfg.extra_args = codex_extra;
+
+                    let codex_spec = build_command_spec(&codex_cfg, &structured_prompt);
+                    assert_eq!(codex_spec.program.as_str(), "codex");
+                    assert_eq!(
+                        codex_spec.args.as_slice(),
+                        &[
+                            "exec",
+                            "--json",
+                            "--ephemeral",
+                            "--sandbox",
+                            "read-only",
+                            "--color",
+                            "never",
+                            "--model",
+                            "gpt-5.4",
+                            "--skip-git-repo-check",
+                            "-",
+                        ]
+                    );
+                    assert_eq!(codex_spec.stdin.as_str(), "structured prompt");
+                    assert_eq!(codex_spec.working_dir, None);
+
+                    let minimal_agy = build_command_spec(&CliProviderConfig::agy(), &hi);
+                    assert!(!minimal_agy.args.iter().any(|arg| arg == "--model"));
+                    let minimal_codex = build_command_spec(&CliProviderConfig::codex(), &hi);
+                    assert!(!minimal_codex.args.iter().any(|arg| arg == "--model"));
+                },
             );
-            assert_eq!(agy_spec.stdin.as_str(), "");
-            assert_eq!(
-                agy_spec.working_dir.as_ref().map(crate::runner::WorkingDir::as_str),
-                Some("/workspace/repo")
-            );
-
-            let mut codex_cfg = CliProviderConfig::codex();
-            codex_cfg.model = Some("gpt-5.4".to_owned());
-            codex_cfg.extra_args = vec!["--skip-git-repo-check".to_owned()];
-
-            let codex_spec = build_command_spec(&codex_cfg, "structured prompt");
-            assert_eq!(codex_spec.program.as_str(), "codex");
-            assert_eq!(
-                codex_spec.args.as_slice(),
-                &[
-                    "exec",
-                    "--json",
-                    "--ephemeral",
-                    "--sandbox",
-                    "read-only",
-                    "--color",
-                    "never",
-                    "--model",
-                    "gpt-5.4",
-                    "--skip-git-repo-check",
-                    "-",
-                ]
-            );
-            assert_eq!(codex_spec.stdin.as_str(), "structured prompt");
-            assert_eq!(codex_spec.working_dir, None);
-
-            let minimal_agy = build_command_spec(&CliProviderConfig::agy(), "hi");
-            assert!(!minimal_agy.args.iter().any(|arg| arg == "--model"));
-            let minimal_codex = build_command_spec(&CliProviderConfig::codex(), "hi");
-            assert!(!minimal_codex.args.iter().any(|arg| arg == "--model"));
+            assert_eq!(checked, Some(()));
         }
     }
 
@@ -681,7 +884,8 @@ mod proptests {
     use proptest::prelude::*;
 
     use super::{
-        CliProviderConfig, CliProviderKind, build_command_spec, extract_cli_assistant_text,
+        CliProviderConfig, CliProviderKind, ModelName, PromptText, build_command_spec,
+        extract_cli_assistant_text,
     };
 
     mod build_command_spec {
@@ -690,24 +894,30 @@ mod proptests {
         proptest! {
             #[test]
             fn delivers_any_prompt_safely_for_both_providers(
-                prompt in "[-a-zA-Z0-9_{}\":, \\n]{0,64}",
-                model in prop::option::of("[a-z0-9.-]{1,24}"),
+                prompt_raw in "[-a-zA-Z0-9_{}\":, \\n]{1,64}",
+                model_raw in prop::option::of("[a-z0-9.-]{1,24}"),
             ) {
-                let mut agy_cfg = CliProviderConfig::agy();
-                agy_cfg.model.clone_from(&model);
-                let agy_spec = build_command_spec(&agy_cfg, &prompt);
-                prop_assert_eq!(agy_spec.program.as_str(), "agy");
-                prop_assert_eq!(agy_spec.stdin.as_str(), "");
-                let expected_flag = format!("--print={prompt}");
-                prop_assert_eq!(agy_spec.args.last().map(String::as_str), Some(expected_flag.as_str()));
+                if let Ok(prompt) = PromptText::try_new(prompt_raw.clone()) {
+                    let model = model_raw.and_then(|m| ModelName::try_new(m).ok());
+                    let mut agy_cfg = CliProviderConfig::agy();
+                    agy_cfg.model.clone_from(&model);
+                    let agy_spec = build_command_spec(&agy_cfg, &prompt);
+                    prop_assert_eq!(agy_spec.program.as_str(), "agy");
+                    prop_assert_eq!(agy_spec.stdin.as_str(), "");
+                    let expected_flag = format!("--print={prompt_raw}");
+                    prop_assert_eq!(
+                        agy_spec.args.last().map(String::as_str),
+                        Some(expected_flag.as_str())
+                    );
 
-                let mut codex_cfg = CliProviderConfig::codex();
-                codex_cfg.model = model;
-                let codex_spec = build_command_spec(&codex_cfg, &prompt);
-                prop_assert_eq!(codex_spec.program.as_str(), "codex");
-                prop_assert_eq!(codex_spec.stdin.as_str(), prompt.as_str());
-                prop_assert_eq!(codex_spec.args.first().map(String::as_str), Some("exec"));
-                prop_assert_eq!(codex_spec.args.last().map(String::as_str), Some("-"));
+                    let mut codex_cfg = CliProviderConfig::codex();
+                    codex_cfg.model = model;
+                    let codex_spec = build_command_spec(&codex_cfg, &prompt);
+                    prop_assert_eq!(codex_spec.program.as_str(), "codex");
+                    prop_assert_eq!(codex_spec.stdin.as_str(), prompt_raw.as_str());
+                    prop_assert_eq!(codex_spec.args.first().map(String::as_str), Some("exec"));
+                    prop_assert_eq!(codex_spec.args.last().map(String::as_str), Some("-"));
+                }
             }
         }
     }

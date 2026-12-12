@@ -153,7 +153,7 @@ impl<T: HttpTransport> OpenResponsesWorkerPort<T> {
             Ok(parsed) => WorkerReport::Succeeded {
                 job: job.job_id,
                 outcome: parsed.outcome,
-                context_delta: parsed.context_delta,
+                context_delta: parsed.context_delta.items().to_vec(),
                 expansion: parsed.expansion,
             },
             Err(_) => {

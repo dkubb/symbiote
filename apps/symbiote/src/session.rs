@@ -189,7 +189,7 @@ pub fn build_cli_provider_config(
     model: Option<&str>,
 ) -> CliProviderConfig {
     let mut config = CliProviderConfig::new(provider);
-    config.model = model.map(ToOwned::to_owned);
+    config.model = model.and_then(|raw| ModelName::try_new(raw.to_owned()).ok());
     config
 }
 
@@ -321,7 +321,8 @@ mod tests {
 
     use serde_json::json;
     use symbiote_adapter_cli::{
-        CliProviderKind, CliWorkerPort, ExitCode, FakeProcessRunner, ProcessExit, ProcessOutput,
+        CliProviderKind, CliWorkerPort, ExitCode, FakeProcessRunner, ModelName, ProcessExit,
+        ProcessOutput,
     };
     use symbiote_adapter_llm::{FakeHttpTransport, OpenResponsesWorkerPort};
     use symbiote_atlas::{PatternCatalog, PatternId, PatternVersion};
@@ -454,12 +455,12 @@ mod tests {
         fn builds_agy_and_codex_configs_with_optional_model() {
             let agy = build_cli_provider_config(CliProviderKind::Agy, Some("gemini-3.1-pro"));
             assert_eq!(agy.provider, CliProviderKind::Agy);
-            assert_eq!(agy.program, "agy");
-            assert_eq!(agy.model.as_deref(), Some("gemini-3.1-pro"));
+            assert_eq!(agy.program.as_str(), "agy");
+            assert_eq!(agy.model.as_ref().map(ModelName::as_str), Some("gemini-3.1-pro"));
 
             let codex = build_cli_provider_config(CliProviderKind::Codex, None);
             assert_eq!(codex.provider, CliProviderKind::Codex);
-            assert_eq!(codex.program, "codex");
+            assert_eq!(codex.program.as_str(), "codex");
             assert_eq!(codex.model, None);
         }
     }

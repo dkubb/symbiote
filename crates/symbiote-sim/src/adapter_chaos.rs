@@ -681,7 +681,7 @@ fn stage_cli_response(
         2 => {
             // Spawn error -> CapabilityError.
             shared.0.borrow_mut().runner_mut().push_error(ProcessError::SpawnFailed {
-                program: provider.default_program().to_owned(),
+                program: provider.default_program().as_str().to_owned(),
                 detail: "simulated spawn failure".to_owned(),
             });
         }

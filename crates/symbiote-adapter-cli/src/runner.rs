@@ -64,8 +64,8 @@ impl ProgramName {
     ///
     /// Returns [`ProgramNameError`] if `raw` is empty after ASCII trimming,
     /// exceeds `256` bytes, or contains control characters or newlines.
-    pub fn try_new(raw: String) -> Result<Self, ProgramNameError> {
-        CustomProgramName::try_new(raw)
+    pub fn try_new(raw: impl Into<String>) -> Result<Self, ProgramNameError> {
+        CustomProgramName::try_new(raw.into())
             .map(|validated| Self(ProgramNameRepr::Custom(validated)))
             .map_err(|err| ProgramNameError(err.to_string()))
     }
@@ -291,8 +291,8 @@ impl CommandStdin {
     /// # Errors
     ///
     /// Returns [`CommandStdinError`] if `raw.len() > MAX_COMMAND_STDIN_BYTES`.
-    pub fn try_new(raw: String) -> Result<Self, CommandStdinError> {
-        ValidCommandStdin::try_new(raw)
+    pub fn try_new(raw: impl Into<String>) -> Result<Self, CommandStdinError> {
+        ValidCommandStdin::try_new(raw.into())
             .map(|validated| Self { inner: validated.into_inner() })
             .map_err(|err| CommandStdinError(err.to_string()))
     }

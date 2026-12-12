@@ -5,7 +5,7 @@ use core::fmt;
 use core::fmt::Write as _;
 
 use symbiote_atlas::{PatternId, PatternVersion, pattern_json_schema};
-use symbiote_context::MAX_CONTEXT_ITEMS;
+use symbiote_context::{Context, MAX_CONTEXT_ITEMS};
 use symbiote_kernel::CapabilityId;
 use symbiote_petri::{GuardTag, WorkflowNet};
 use symbiote_runtime::{DispatchedJob, ExpansionProposal};
@@ -48,8 +48,8 @@ pub enum ExpansionDto {
 pub struct ParsedProviderOutput {
     /// Validated output [`GuardTag`].
     pub outcome: GuardTag,
-    /// Bounded `Context` delta items (`len() <= MAX_CONTEXT_ITEMS`).
-    pub context_delta: Vec<String>,
+    /// Validated bounded [`Context`] delta items (`len() <= MAX_CONTEXT_ITEMS`).
+    pub context_delta: Context<String>,
     /// Optional validated [`ExpansionProposal`].
     pub expansion: Option<ExpansionProposal>,
 }
@@ -152,12 +152,10 @@ pub fn parse_provider_response(raw_text: &str) -> Result<ParsedProviderOutput, P
     let outcome =
         GuardTag::try_new(dto.outcome).map_err(|_| ParseError::InvalidOutcome(dto.outcome))?;
 
-    if dto.context_delta.len() > MAX_CONTEXT_ITEMS {
-        return Err(ParseError::ContextDeltaTooLarge {
-            actual: dto.context_delta.len(),
-            max: MAX_CONTEXT_ITEMS,
-        });
-    }
+    let actual_len = dto.context_delta.len();
+    let context_delta = Context::try_new(dto.context_delta).map_err(|_| {
+        ParseError::ContextDeltaTooLarge { actual: actual_len, max: MAX_CONTEXT_ITEMS }
+    })?;
 
     let expansion = match dto.expansion {
         None => None,
@@ -181,7 +179,7 @@ pub fn parse_provider_response(raw_text: &str) -> Result<ParsedProviderOutput, P
         }
     };
 
-    Ok(ParsedProviderOutput { outcome, context_delta: dto.context_delta, expansion })
+    Ok(ParsedProviderOutput { outcome, context_delta, expansion })
 }
 
 /// Render a deterministic structured instruction string for a [`DispatchedJob`].
@@ -321,11 +319,13 @@ mod tests {
         fn parses_raw_and_fenced_json_with_pattern_ref_and_inline_workflow() {
             let raw = r#"{"outcome":1,"context_delta":["note-a"],"expansion":null}"#;
             assert_eq!(
-                parse_provider_response(raw),
-                Ok(ParsedProviderOutput {
-                    outcome: GuardTag::const_new::<1>(),
-                    context_delta: vec!["note-a".to_owned()],
-                    expansion: None,
+                parse_provider_response(raw).ok(),
+                Context::try_new(vec!["note-a".to_owned()]).ok().map(|context_delta| {
+                    ParsedProviderOutput {
+                        outcome: GuardTag::const_new::<1>(),
+                        context_delta,
+                        expansion: None,
+                    }
                 })
             );
 
@@ -335,7 +335,7 @@ mod tests {
                 parsed.ok(),
                 PatternId::try_new("core/review".to_owned()).ok().map(|id| ParsedProviderOutput {
                     outcome: GuardTag::const_new::<2>(),
-                    context_delta: Vec::new(),
+                    context_delta: Context::empty(),
                     expansion: Some(ExpansionProposal::PatternRef {
                         id,
                         version: Some(PatternVersion::const_new::<3>()),
@@ -347,11 +347,14 @@ mod tests {
             let latest_parsed = parse_provider_response(bare_fence);
             assert_eq!(
                 latest_parsed.ok(),
-                PatternId::try_new("core/latest".to_owned()).ok().map(|id| ParsedProviderOutput {
-                    outcome: GuardTag::const_new::<4>(),
-                    context_delta: vec!["x".to_owned()],
-                    expansion: Some(ExpansionProposal::PatternRef { id, version: None }),
-                })
+                PatternId::try_new("core/latest".to_owned())
+                    .ok()
+                    .zip(Context::try_new(vec!["x".to_owned()]).ok())
+                    .map(|(id, context_delta)| ParsedProviderOutput {
+                        outcome: GuardTag::const_new::<4>(),
+                        context_delta,
+                        expansion: Some(ExpansionProposal::PatternRef { id, version: None }),
+                    })
             );
 
             let wf = sequence(vec![CapabilityId::const_new::<7>()]);
@@ -368,7 +371,7 @@ mod tests {
             });
             assert!(inline_check.is_some_and(|(decoded, workflow)| {
                 decoded.outcome == GuardTag::const_new::<5>()
-                    && decoded.context_delta == vec!["spliced".to_owned()]
+                    && decoded.context_delta.items() == ["spliced"]
                     && decoded.expansion == Some(ExpansionProposal::Inline(workflow))
             }));
         }
@@ -571,7 +574,7 @@ mod proptests {
                     prop_assert!(parsed.is_ok());
                     if let Ok(out) = parsed {
                         prop_assert_eq!(out.outcome.into_inner(), raw_outcome);
-                        prop_assert_eq!(out.context_delta, delta);
+                        prop_assert_eq!(out.context_delta.items(), delta.as_slice());
                         match (raw_pattern, out.expansion) {
                             (None, None) => {}
                             (Some((id, ver)), Some(ExpansionProposal::PatternRef { id: pid, version })) => {

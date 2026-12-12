@@ -7,7 +7,8 @@ use core::str::FromStr;
 use symbiote_adapter_cli::{
     CliProviderConfig, CliWorkerPort, CommandArgs, CommandSpec, CommandStdin, ExitCode,
     FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput, ProcessRunner, ProgramName,
-    StdProcessRunner, build_command_spec, provider_response_json_schema, render_job_prompt,
+    PromptText, StdProcessRunner, build_command_spec, provider_response_json_schema,
+    render_job_prompt,
 };
 use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, sequence,
@@ -394,19 +395,22 @@ fn acli_05_pre_execution_cancel_avoids_spawning_subprocess() {
 /// Bound to `spec/features/adapter-cli.feature` (`@ACLI-06`).
 #[test]
 fn acli_06_command_spec_uses_path_resolved_binaries_and_safe_prompt_delivery() {
-    let agy_spec = build_command_spec(&CliProviderConfig::agy(), "--help should not run");
-    assert_eq!(agy_spec.program.as_str(), "agy");
-    assert_eq!(agy_spec.args.last().map(String::as_str), Some("--print=--help should not run"));
-    assert_eq!(agy_spec.stdin.as_str(), "");
+    let checked = PromptText::from_str("--help should not run").ok().map(|prompt| {
+        let agy_spec = build_command_spec(&CliProviderConfig::agy(), &prompt);
+        assert_eq!(agy_spec.program.as_str(), "agy");
+        assert_eq!(agy_spec.args.last().map(String::as_str), Some("--print=--help should not run"));
+        assert_eq!(agy_spec.stdin.as_str(), "");
 
-    let codex_spec = build_command_spec(&CliProviderConfig::codex(), "--help should not run");
-    assert_eq!(codex_spec.program.as_str(), "codex");
-    assert_eq!(codex_spec.args.first().map(String::as_str), Some("exec"));
-    assert!(codex_spec.args.iter().any(|arg| arg == "--json"));
-    assert!(codex_spec.args.iter().any(|arg| arg == "--ephemeral"));
-    assert!(codex_spec.args.iter().any(|arg| arg == "read-only"));
-    assert_eq!(codex_spec.args.last().map(String::as_str), Some("-"));
-    assert_eq!(codex_spec.stdin.as_str(), "--help should not run");
+        let codex_spec = build_command_spec(&CliProviderConfig::codex(), &prompt);
+        assert_eq!(codex_spec.program.as_str(), "codex");
+        assert_eq!(codex_spec.args.first().map(String::as_str), Some("exec"));
+        assert!(codex_spec.args.iter().any(|arg| arg == "--json"));
+        assert!(codex_spec.args.iter().any(|arg| arg == "--ephemeral"));
+        assert!(codex_spec.args.iter().any(|arg| arg == "read-only"));
+        assert_eq!(codex_spec.args.last().map(String::as_str), Some("-"));
+        assert_eq!(codex_spec.stdin.as_str(), "--help should not run");
+    });
+    assert_eq!(checked, Some(()));
 }
 
 /// Bound to `spec/features/adapter-cli.feature` (`@ACLI-07`).

@@ -81,17 +81,8 @@ impl EndpointUrl {
     }
 }
 
-/// Validated model identifier submitted in `OpenResponses` requests.
-///
-/// Trims leading and trailing ASCII whitespace on construction and permits 1
-/// to 128 ASCII bytes from `[A-Za-z0-9._:/-]`.
-#[verin::domain(
-    normalize(trim_ascii),
-    bytes(1..=128),
-    each_char(ascii_alphanumeric | '-' | '_' | '.' | ':' | '/')
-)]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ModelName(String);
+/// Shared validated model identifier re-exported from `symbiote-adapter-cli`.
+pub use symbiote_adapter_cli::ModelName;
 
 /// Bounded HTTP request timeout in seconds (`1..=600`).
 #[verin::domain(1..=600)]

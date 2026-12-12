@@ -8,7 +8,7 @@ use symbiote_runtime::{DispatchedJob, WorkerError, WorkerPort, WorkerReport};
 
 use crate::envelope::{parse_provider_response, render_job_prompt};
 use crate::provider::{
-    CliGatewayError, CliProviderConfig, build_command_spec, extract_cli_assistant_text,
+    CliGatewayError, CliProviderConfig, PromptText, build_command_spec, extract_cli_assistant_text,
 };
 use crate::runner::ProcessRunner;
 
@@ -85,7 +85,12 @@ impl<R> CliWorkerPort<R> {
 
 impl<R: ProcessRunner> CliWorkerPort<R> {
     fn execute_job(&mut self, job: &DispatchedJob<String>) -> WorkerReport<String> {
-        let prompt = render_job_prompt(job, &self.catalog_ids);
+        let Ok(prompt) = PromptText::try_new(render_job_prompt(job, &self.catalog_ids)) else {
+            return WorkerReport::Failed {
+                job: job.job_id,
+                reason: FailureKind::ValidationRejected,
+            };
+        };
         let spec = build_command_spec(&self.config, &prompt);
 
         let Ok(output) = self.runner.run(&spec) else {
@@ -121,7 +126,7 @@ impl<R: ProcessRunner> CliWorkerPort<R> {
             Ok(parsed) => WorkerReport::Succeeded {
                 job: job.job_id,
                 outcome: parsed.outcome,
-                context_delta: parsed.context_delta,
+                context_delta: parsed.context_delta.items().to_vec(),
                 expansion: parsed.expansion,
             },
             Err(_) => {
