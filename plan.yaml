@@ -708,11 +708,15 @@ tasks:
 - id: T-BUG-COORD-CMD-ORDER-AND-CANCEL
   title: Guard all Coordinator commands against buffered reports, redeliver cancel on recovery, and bind run identity
   description: 'Astra Deep Audit High #5 complete + durable run identity: (1) block conflicting request_cancel and record_retry_evidence (matching mark_in_doubt and retry_job) while pending_report awaits persistence; (2) idempotently redeliver outstanding CancelRequested on Coordinator::recover before polling launches queued work on retained workers; (3) bind retained worker ports to a durable run identity so recovering Session B with Session A worker cannot consume A JobId(1).'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: active
+  assignee: antigravity:worker-coord-cmd-order
   depends_on:
   - T-BUG-RECOVERY-CANCEL-CODEX
   - T-DEPS-UPDATE-VERIN
+  git_branch: dkubb/fix/coord-cmd-order-cancel
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-coord-cmd-order
+  git_base_revision: 0259cdf8dafc60f5ae9bd7085b67c66cd05391eb
+  git_head_revision: 0259cdf8dafc60f5ae9bd7085b67c66cd05391eb
 - id: T-BUG-SCHEMA-IDENTITY-AND-FEATURES
   title: Fix generic schemars schema_id collisions and isolated schemars-only Atlas build
   description: 'Astra Verin-Comparison Ledger (/private/tmp/symbiote-verin-ledger.5jVGLcFX): (1) delegate JsonSchema::schema_id() on all four generic manual impls (Pattern, WorkflowNet, PetriNet, Transition) to their parameterized raw types so (Pattern<String>, Pattern<u16>) never collide; (2) fix symbiote-atlas library compilation with --features schemars (without serde) and restore additionalProperties: false across all five schema object types under schemars-only; (3) ratchet isolated optional-feature library build checks (schemars-only, serde-only) into cargo xtask verify.'
@@ -730,17 +734,25 @@ tasks:
 - id: T-BUG-TEMP-DIR-OWNERSHIP
   title: Enforce exclusive temp-dir ownership in simulator and all nine test cleanup helpers
   description: 'Astra Verin-Comparison Ledger (/private/tmp/symbiote-verin-ledger.5jVGLcFX): TempSessionDir in crates/symbiote-sim/src/file_store_chaos.rs:41 and nine test cleanup helpers (4 app, 3 runtime including file_store.rs:1357, 2 xtask per gate/ownership.txt) use create_dir_all or drop-remove paths they did not exclusively create, deleting pre-existing files on collision. Switch all 10 sites to exclusive leaf creation (create_dir retry on AlreadyExists or owned temp parent for nonexistent-child tests) and only arm cleanup on successful creation, with regression tests proving pre-existing markers survive both success and early-error exits.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: active
+  assignee: antigravity:worker-temp-dir-ownership
   depends_on:
   - T-DEPS-UPDATE-VERIN
+  git_branch: dkubb/fix/temp-dir-ownership
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-temp-dir-ownership
+  git_base_revision: 0259cdf8dafc60f5ae9bd7085b67c66cd05391eb
+  git_head_revision: 0259cdf8dafc60f5ae9bd7085b67c66cd05391eb
 - id: T-DOGFOOD-CLI-UX
   title: Enforce --json-schema on agy, surface failure diagnostics in run-plan NDJSON, and scope-check CLI task routing
   description: 'Real-world self-hosting dogfooding fixes from Wave 1 live run: (1) pass --json-schema <provider_response_json_schema> to agy in crates/symbiote-adapter-cli/src/provider.rs so agy natively enforces ProviderResponseDto (preventing validation_rejected on completed workers); (2) emit WorkerReport::Failed diagnostic detail on run-plan live stderr NDJSON telemetry; (3) scope-check prepare_cli_job / CapabilityTaskRouter (crates/symbiote-adapter-cli/src/worker.rs:25-50) on (scope, transition, capability) so spliced child-scope jobs cannot hijack root PlanFork/PlanJoin synthetic routes or another task worktree; (4) increase default run-plan wait budget for multi-commit coding turns.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: active
+  assignee: antigravity:worker-dogfood-cli-ux
   depends_on:
   - T-DEPS-UPDATE-VERIN
+  git_branch: dkubb/fix/dogfood-cli-ux
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-dogfood-cli-ux
+  git_base_revision: 0259cdf8dafc60f5ae9bd7085b67c66cd05391eb
+  git_head_revision: 0259cdf8dafc60f5ae9bd7085b67c66cd05391eb
 - id: T-BUG-PROVIDER-SCHEMA-AND-URL
   title: Enforce object-only provider decoding, validated EndpointUrl paths, and YAML line/null parity
   description: 'Astra Deep Audit High #6 + Finding #8 + EndpointUrl + Verin-Comparison Ledger: (1) enforce strict object-only decoding (rejecting positional JSON arrays, user-role messages, incomplete messages, and duplicate JSON keys in ExpansionDto/InlineWorkflow and PatternRef before lossy Value/map conversion) in symbiote-adapter-llm/gateway.rs and symbiote-adapter-cli/envelope.rs; (2) wire InlineWorkflow in provider JSON schema to the concrete bounded workflow definition in $defs rather than true; (3) fix envelope.rs:554 schema proptest ignoring _seed with real differential valid/invalid document validation; (4) validate EndpointUrl host and append /responses to URL path rather than query string; (5) reject or handle raw U+0085/U+2028/U+2029 line separators and YAML null tokens (~, null) cleanly in symbiote-plan/parser.rs.'
@@ -811,10 +823,14 @@ tasks:
 - id: T-VERUS-POSTCONDITIONS-AND-PROVENANCE
   title: Strengthen Verus postconditions, string provenance accessors, and CompiledBudget model check
   description: 'Astra Verus/Verin audit (/private/tmp/symbiote-verus-audit.3vita26O): (1) strengthen postconditions on all 7 Verus proof functions (compiled_net_budget exact iff, find_conflict_in_range/find_conflict_arc_pair i<j, collect_fresh_u16_in_range prefix & lo-bound, allocate_fresh_u16_ids/place_ids/transition_ids exact min(requested, free_slots) cardinality); (2) strengthen whole-string UTF-8 & alphabet provenance contracts on PatternId, TaskId, and ArtifactDigest; (3) add fork + join < transitions cross-field check to CompiledBudget verin::model.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: active
+  assignee: antigravity:worker-verus-postconditions
   depends_on:
   - T-DEPS-UPDATE-VERIN
+  git_branch: dkubb/change/verus-postconditions-provenance
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-verus-postconditions
+  git_base_revision: 0259cdf8dafc60f5ae9bd7085b67c66cd05391eb
+  git_head_revision: 0259cdf8dafc60f5ae9bd7085b67c66cd05391eb
 - id: T-MODEL-STATE-SPACE-MINIMIZE
   title: Collapse TaskBinding and CompiledStepSummary to role enums and tighten standalone plan/guard constructors
   description: 'Astra MODEL.md Sections 1-2 + Verus audit Section 4: (1) collapse TaskBinding (384 -> 18) and CompiledStepSummary (96 -> 4) into closed tagged enums where role determines payload by construction; (2) derive trusted PlanTopology/CompiledBudget from validated TaskGraph (eliminating impossible standalone tuples); (3) close standalone Serde holes on SessionDisposition (non-empty Selected/Stuck); (4) make Guard serialization distinguish None vs Some(None).'
