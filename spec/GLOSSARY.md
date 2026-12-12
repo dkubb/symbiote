@@ -41,6 +41,7 @@ docstrings. Never introduce silent synonyms.
 | `SessionDisposition` | Noun | The four-state scheduler output: `Selected`, `Blocked`, `Stuck`, or `Waiting`. | `sched_result`, `status` |
 | `Pattern` | Noun | A named, validated, externalized `WorkflowNet` stored in a `PatternCatalog` for human or model reuse. | `template`, `blueprint` |
 | `Runtime` | Noun | The thin steppable `Coordinator` and its five injectable effect traits (`EventLogStore`, `ArtifactStore`, `PatternCatalog`, `WorkerPort`, `RuntimeEnv`). | `engine`, `executor_loop` |
+| `WorkerJobOwnership` | Noun | A closed classification (`Unknown` or `Owned`) stating whether a `WorkerPort` holds in-flight execution state or an unacknowledged report for a `Job`. | `worker_owns_flag` |
 | `PlanTask` | Noun | A validated `dag-chart` task definition with a unique `TaskId`, title, `TaskStatus`, ordered `depends_on` list, and optional description or Git metadata. | `yaml_node`, `plan_item` |
 | `TaskGraph` | Noun | A validated, acyclic, topologically ordered collection of `PlanTask` definitions parsed fail-closed from a `dag-chart` YAML plan. | `task_dag_raw`, `plan_tree` |
 | `PlanFilter` | Noun | A closed classification (`All`, `Runnable`, or `PendingOnly`) selecting which `PlanTask` subset compiles into a `WorkflowNet`. | `task_filter_mode` |

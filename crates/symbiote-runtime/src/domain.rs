@@ -52,6 +52,18 @@ pub enum TickKind {
     Idle,
 }
 
+/// Closed two-state ownership classification reported by [`crate::WorkerPort`].
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WorkerJobOwnership {
+    /// Worker holds neither in-flight execution state nor an unacknowledged report for the `Job`.
+    #[verin(wire = "unknown")]
+    Unknown,
+    /// Worker currently holds in-flight execution state or an unacknowledged report for the `Job`.
+    #[verin(wire = "owned")]
+    Owned,
+}
+
 /// Compute the 32-character lowercase hexadecimal FNV-1a 128-bit digest for `bytes`.
 #[must_use]
 pub fn fnv1a_128_hex(bytes: &[u8]) -> String {
@@ -146,6 +158,18 @@ verin::verus! {
             matches!(self, Self::Completed | Self::Stuck)
         }
     }
+
+    impl WorkerJobOwnership {
+        /// Return `true` when the worker actively owns in-flight state or an unacknowledged report for the `Job`.
+        #[inline]
+        #[must_use]
+        pub const fn is_owned(self) -> (out: bool)
+            ensures
+                out <==> matches!(self, WorkerJobOwnership::Owned),
+        {
+            matches!(self, Self::Owned)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -154,7 +178,7 @@ mod tests {
 
     use verin::{ClosedSet, DomainType};
 
-    use super::{ArtifactDigest, ArtifactStatus, TickKind, fnv1a_128_hex};
+    use super::{ArtifactDigest, ArtifactStatus, TickKind, WorkerJobOwnership, fnv1a_128_hex};
 
     mod fnv1a_128_hex {
         use super::*;
@@ -380,6 +404,60 @@ mod tests {
             assert!(serde_json::from_str::<TickKind>("\"unknown\"").is_err());
         }
     }
+
+    mod worker_job_ownership {
+        use super::*;
+
+        #[test]
+        fn enforces_two_state_closed_set_wire_round_trip() {
+            assert_eq!(
+                WorkerJobOwnership::members(),
+                &[WorkerJobOwnership::Unknown, WorkerJobOwnership::Owned]
+            );
+            for (idx, &ownership) in WorkerJobOwnership::members().iter().enumerate() {
+                assert_eq!(ownership.index(), idx);
+                assert_eq!(*ownership.refined_index().as_inner(), idx);
+                assert_eq!(WorkerJobOwnership::verus_from_index(idx), Some(ownership));
+                assert_eq!(WorkerJobOwnership::parse(ownership.as_str()), Ok(ownership));
+                assert_eq!(WorkerJobOwnership::from_str(ownership.as_str()), Ok(ownership));
+                assert_eq!(
+                    WorkerJobOwnership::verus_parse_bytes(ownership.as_str().as_bytes()),
+                    Some(ownership)
+                );
+                assert_eq!(ownership.to_string(), ownership.as_str());
+            }
+            assert_eq!(WorkerJobOwnership::verus_from_index(2), None);
+            assert_eq!(WorkerJobOwnership::verus_parse_bytes(b"other"), None);
+            assert!(WorkerJobOwnership::parse("other").is_err());
+            assert!(WorkerJobOwnership::from_str("other").is_err());
+        }
+
+        mod is_owned {
+            use super::*;
+
+            #[test]
+            fn returns_true_only_for_owned() {
+                assert!(!WorkerJobOwnership::Unknown.is_owned());
+                assert!(WorkerJobOwnership::Owned.is_owned());
+            }
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn round_trips_json_and_rejects_unknown_wire_values() {
+            for &ownership in WorkerJobOwnership::members() {
+                let encoded = serde_json::to_string(&ownership);
+                assert!(encoded.is_ok());
+                if let Ok(json) = encoded {
+                    assert_eq!(
+                        serde_json::from_str::<WorkerJobOwnership>(&json).ok(),
+                        Some(ownership)
+                    );
+                }
+            }
+            assert!(serde_json::from_str::<WorkerJobOwnership>("\"other\"").is_err());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -387,7 +465,7 @@ mod proptests {
     use proptest::prelude::*;
     use verin::ClosedSet;
 
-    use super::{ArtifactDigest, ArtifactStatus, TickKind, fnv1a_128_hex};
+    use super::{ArtifactDigest, ArtifactStatus, TickKind, WorkerJobOwnership, fnv1a_128_hex};
 
     mod fnv1a_128_hex {
         use super::*;
@@ -536,6 +614,36 @@ mod proptests {
                         kind.is_terminal(),
                         matches!(kind, TickKind::Completed | TickKind::Stuck)
                     );
+                }
+            }
+        }
+    }
+
+    mod worker_job_ownership {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn index_and_wire_representation_round_trip(idx in 0usize..2) {
+                let ownership = WorkerJobOwnership::members()[idx];
+                prop_assert_eq!(ownership.index(), idx);
+                prop_assert_eq!(WorkerJobOwnership::verus_from_index(idx), Some(ownership));
+                prop_assert_eq!(WorkerJobOwnership::parse(ownership.as_str()), Ok(ownership));
+                prop_assert_eq!(
+                    WorkerJobOwnership::verus_parse_bytes(ownership.as_str().as_bytes()),
+                    Some(ownership)
+                );
+            }
+        }
+
+        mod is_owned {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_owned_variant(idx in 0usize..2) {
+                    let ownership = WorkerJobOwnership::members()[idx];
+                    prop_assert_eq!(ownership.is_owned(), ownership == WorkerJobOwnership::Owned);
                 }
             }
         }
