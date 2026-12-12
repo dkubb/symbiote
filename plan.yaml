@@ -384,10 +384,15 @@ tasks:
 - id: T-BUG-COMPOSITE-JOIN-OVERFLOW
   title: Fix Coordinator wedge on multi-input Composite join ContextError::LimitExceeded
   description: 'Confirmed bug discovered by Continuous DST Hunter (SimSeed(1), clean profile) and independent splice-admission sweep: when a multi-input Composite transition''s joined Dependency Context exceeds MAX_CONTEXT_ITEMS (256) — even on a non-returning Terminal side-branch — Coordinator::enter_ready_composite returns Err(RuntimeError::Context(ContextError::LimitExceeded)) without consuming tokens, permanently wedging Priority 4 of Coordinator::tick() and starving healthy main workflow paths. Introduce a clean kernel-level composite-entry rejection command/fact (Command::RejectCompositeEntry / Fact::CompositeEntryRejected) with Verus proofs, pure-Fact::causes() replay confluence, and Coordinator handling so overflowing composite joins fail closed once while preserving Terminal side-branch isolation.'
-  status: active
+  status: completed
   assignee: antigravity:worker-bug-composite-join-overflow
   depends_on:
   - T-BUG-REPORT-DURABILITY
+  git_branch: dkubb/fix/composite-join-overflow
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-composite-join-overflow
+  git_base_revision: 704c4b5f2589004e52bff0dfdeee518c076c646d
+  git_head_revision: a59ca05aaf97edf3abb6a4b402b70e190a235016
+  evidence: 'HEAD a59ca05aaf97edf3abb6a4b402b70e190a235016: 4 atomic commits adding CompositeEntryRejectionReason, Verus ScopeAction::RejectCompositeEntry proofs (symbiote-kernel 223 verified/0 errors, 649 total), Command::RejectCompositeEntry / Fact::CompositeEntryRejected with structural-reader causal tracking, and Coordinator isolation of overflowing composite joins (@KERNEL-14, @RT-14); 100% production line coverage; cargo xtask ci + deny + primitive-audit PASS.'
 - id: T-DDD-SEMANTIC-AUDIT
   title: Tighten core DDD abstractions and simplify public interfaces
   description: 'Post-bugfix DDD semantic tightening and API simplification: review WitnessedTransition, RetrySafetyEvidence, EffectiveInput, ScopeInstance (including multi-token child exit parity/fail-closed contract from scope-retirement sweep), and SessionDisposition (including explicit all_scopes_drained gate in Coordinator::schedule_or_diagnose, BlockedCounts hardening with symbiote-runtime, and residual pre-split wording cleanup in app.feature/docstrings). Simplify public APIs where semantics are clearer and verify with Verus + cargo xtask ci.'
@@ -421,6 +426,10 @@ tasks:
   depends_on:
   - T-BUG-REPORT-DURABILITY
   - T-BUG-MARKING-CANONICAL
+  git_branch: dkubb/add/sim-store-faults
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-sim-store-faults
+  git_base_revision: 704c4b5f2589004e52bff0dfdeee518c076c646d
+  git_head_revision: 704c4b5f2589004e52bff0dfdeee518c076c646d
 - id: T-VERIFY-RATCHET
   title: Add SDLC mechanical checks to xtask verify and fix cargo-deny
   description: 'Maturity: publishable. Promote overnight SDLC ratchet candidates into xtask verify: glossary forbidden-synonym check parsed from spec/GLOSSARY.md, OSS hardcoded personal-path check (/Users/, /home/), Verus cross-crate feature-forwarding check, mod-tests-before-proptests check, and fix .cargo/deny.toml so cargo xtask deny passes green.'
