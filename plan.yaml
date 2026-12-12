@@ -440,6 +440,17 @@ tasks:
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-adapter-async-harden
   git_base_revision: a51741b37df42b8998dcd80329858cacac6cf01b
   git_head_revision: 0cfc07da0712c34c0ad1f96caba3b44728c7dffc
+- id: T-BUG-ADAPTER-KILL-CODEX
+  title: Fix StdSpawnedProcess kill state loss, overflow polling, and cancel retry
+  description: 'Trailing Codex Pass #7 findings on T-BUG-ADAPTER-ASYNC-HARDEN (surface-hardening): (1) in StdSpawnedProcess::kill(), call child.kill() BEFORE mutating lifecycle/streams so EPERM/kill failure does not block on wait() or drop handles/streams; (2) check cancelled flag BEFORE running work in ThreadedProcessSpawner and ThreadedHttpTransportSpawner so cancelled work cannot start after cancel acknowledgement; (3) poll fatal MAX_PROCESS_OUTPUT_BYTES stream overflow errors immediately in StdSpawnedProcess::try_wait() (terminating the overflowing child instead of stalling until exit); (4) retry failed cancellations on subsequent poll_report() calls in ConcurrentCliWorkerPort and ConcurrentOpenResponsesWorkerPort via a cancel-pending state instead of silently dropping failed kill/cancel attempts.'
+  status: active
+  assignee: antigravity:worker-bug-adapter-kill-codex
+  depends_on:
+  - T-BUG-ADAPTER-ASYNC-HARDEN
+  git_branch: dkubb/fix/adapter-kill-codex
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-adapter-kill-codex
+  git_base_revision: 1733245725937ec077d9cc66e41f98e56c2d1661
+  git_head_revision: 1733245725937ec077d9cc66e41f98e56c2d1661
 - id: T-DDD-SEMANTIC-AUDIT
   title: Tighten core DDD abstractions and simplify public interfaces
   description: 'Post-bugfix DDD semantic tightening and API simplification: review WitnessedTransition, RetrySafetyEvidence, EffectiveInput, ScopeInstance (including multi-token child exit parity/fail-closed contract from scope-retirement sweep), and SessionDisposition (including explicit all_scopes_drained gate in Coordinator::schedule_or_diagnose, BlockedCounts hardening with symbiote-runtime, and residual pre-split wording cleanup in app.feature/docstrings). Simplify public APIs where semantics are clearer and verify with Verus + cargo xtask ci.'
@@ -567,6 +578,7 @@ tasks:
   - T-STORE-DURABLE
   - T-BUG-ADAPTER-ASYNC-HARDEN
   - T-BUG-STORE-DURABLE-CODEX
+  - T-BUG-ADAPTER-KILL-CODEX
 - id: T-RUN-PLAN-CLI
   title: Add symbiote run-plan and status CLI commands for self-hosted agy DAG execution
   description: 'Maturity: publishable. Wire symbiote-plan, durable FileEventLogStore/FileContextStore, and non-blocking CliWorkerPort into apps/symbiote (symbiote run-plan <plan.yaml> [--provider agy|codex] [--capacity N] [--state-dir DIR] [--dry-run] [--json], plus symbiote status <state-dir>) with live structured NDJSON tick/event monitoring so a coordinator can observe, steer, and dogfood Symbiote driving agy CLI workers on real plan.yaml tasks.'
