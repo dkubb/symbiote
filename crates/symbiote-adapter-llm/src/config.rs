@@ -155,14 +155,18 @@ impl verin::Predicate<str> for HttpScheme {
 pub struct EndpointUrl(String);
 
 impl EndpointUrl {
-    /// Compute the canonical `<base>/responses` endpoint URL.
+    /// Compute the canonical validated `<base>/responses` endpoint URL.
     ///
     /// Strips any trailing `/` characters from the base URL before appending
-    /// `/responses`.
-    #[must_use]
-    pub fn responses_url(&self) -> String {
+    /// `/responses` and re-validates the combined length bound (`<= 2048` bytes).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EndpointUrlError`] if appending `/responses` exceeds the
+    /// `2048`-byte upper bound of [`EndpointUrl`].
+    pub fn responses_url(&self) -> Result<Self, EndpointUrlError> {
         let trimmed = self.as_str().trim_end_matches('/');
-        format!("{trimmed}/responses")
+        Self::try_new(format!("{trimmed}/responses"))
     }
 }
 
@@ -415,21 +419,25 @@ mod tests {
             fn strips_trailing_slashes_and_appends_responses() {
                 let plain = EndpointUrl::from_str("http://127.0.0.1:8080");
                 assert_eq!(
-                    plain.as_ref().map(EndpointUrl::responses_url).as_deref(),
+                    plain.and_then(|u| u.responses_url()).as_ref().map(EndpointUrl::as_str),
                     Ok("http://127.0.0.1:8080/responses")
                 );
 
                 let single_slash = EndpointUrl::from_str("https://api.example.com/v1/");
                 assert_eq!(
-                    single_slash.as_ref().map(EndpointUrl::responses_url).as_deref(),
+                    single_slash.and_then(|u| u.responses_url()).as_ref().map(EndpointUrl::as_str),
                     Ok("https://api.example.com/v1/responses")
                 );
 
                 let multi_slash = EndpointUrl::from_str("https://api.example.com/v1///");
                 assert_eq!(
-                    multi_slash.as_ref().map(EndpointUrl::responses_url).as_deref(),
+                    multi_slash.and_then(|u| u.responses_url()).as_ref().map(EndpointUrl::as_str),
                     Ok("https://api.example.com/v1/responses")
                 );
+
+                let near_limit =
+                    EndpointUrl::try_new(format!("https://api.example.com/{}", "a".repeat(2020)));
+                assert!(near_limit.is_ok_and(|u| u.responses_url().is_err()));
             }
         }
     }
@@ -646,7 +654,11 @@ mod proptests {
                     let raw = format!("{scheme}{host}/v1{suffix}");
                     if let Ok(url) = EndpointUrl::try_new(raw) {
                         let computed = url.responses_url();
-                        prop_assert_eq!(computed, format!("{scheme}{host}/v1/responses"));
+                        let expected = format!("{scheme}{host}/v1/responses");
+                        prop_assert_eq!(
+                            computed.as_ref().map(EndpointUrl::as_str).ok(),
+                            Some(expected.as_str())
+                        );
                     }
                 }
             }

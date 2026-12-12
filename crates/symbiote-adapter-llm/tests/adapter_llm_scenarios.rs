@@ -7,9 +7,10 @@ use core::str::FromStr;
 use serde_json::json;
 use symbiote_adapter_cli::FakeProcessRunner;
 use symbiote_adapter_llm::{
-    BearerToken, CurlHttpTransport, EndpointUrl, FakeHttpTransport, HttpRequest, HttpResponse,
-    HttpTransport, ModelName, OpenResponsesConfig, OpenResponsesWorkerPort,
-    PROVIDER_RESPONSE_SCHEMA_NAME, SystemInstructions, TimeoutSecs, TransportError,
+    BearerToken, CurlHttpTransport, EndpointUrl, FakeHttpTransport, HttpBody, HttpHeader,
+    HttpHeaders, HttpRequest, HttpResponse, HttpStatusCode, HttpTransport, ModelName,
+    OpenResponsesConfig, OpenResponsesWorkerPort, PROVIDER_RESPONSE_SCHEMA_NAME,
+    SystemInstructions, TimeoutSecs, TransportError,
 };
 use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, sequence,
@@ -152,8 +153,8 @@ fn allm_01_coordinator_drives_open_responses_session_with_pattern_ref_splice() {
         let recorded = coord.worker().transport().recorded();
         assert_eq!(recorded.len(), 2);
         for req in recorded {
-            assert_eq!(req.url, "https://api.example.com/v1/responses");
-            let wire: serde_json::Value = serde_json::from_str(&req.body).ok()?;
+            assert_eq!(req.url.as_str(), "https://api.example.com/v1/responses");
+            let wire: serde_json::Value = serde_json::from_str(req.body.as_str()).ok()?;
             assert_eq!(
                 wire.pointer("/text/format/type").and_then(serde_json::Value::as_str),
                 Some("json_schema")
@@ -294,11 +295,17 @@ fn allm_03_malformed_and_refused_outputs_fail_closed_with_validation_rejected() 
 #[test]
 fn allm_04_rate_limit_server_transport_and_api_errors_map_to_capability_error() {
     let cases = [
-        Ok(HttpResponse { status_code: 429, body: "rate limited".to_owned() }),
-        Ok(HttpResponse { status_code: 500, body: "internal error".to_owned() }),
+        Ok(HttpResponse {
+            status_code: HttpStatusCode::const_new::<429>(),
+            body: "rate limited".to_owned(),
+        }),
+        Ok(HttpResponse {
+            status_code: HttpStatusCode::const_new::<500>(),
+            body: "internal error".to_owned(),
+        }),
         Err(TransportError::IoFailed("connection refused".to_owned())),
         Ok(HttpResponse {
-            status_code: 200,
+            status_code: HttpStatusCode::OK,
             body: json!({
                 "id": "resp_err",
                 "status": "failed",
@@ -347,7 +354,10 @@ fn allm_04_rate_limit_server_transport_and_api_errors_map_to_capability_error() 
 #[test]
 fn allm_05_http_408_and_transport_timeout_map_to_timed_out() {
     let cases = [
-        Ok(HttpResponse { status_code: 408, body: "request timeout".to_owned() }),
+        Ok(HttpResponse {
+            status_code: HttpStatusCode::REQUEST_TIMEOUT,
+            body: "request timeout".to_owned(),
+        }),
         Err(TransportError::TimedOut("deadline exceeded".to_owned())),
     ];
 
@@ -433,20 +443,20 @@ fn allm_06_pre_execution_cancel_avoids_sending_http_request() {
 /// Bound to `spec/features/adapter-llm.feature` (`@ALLM-07`).
 #[test]
 fn allm_07_credentials_redacted_in_debug_and_isolated_from_curl_argv() {
-    let checked = default_config().map(|cfg| {
+    let checked = default_config().and_then(|cfg| {
         let cfg_debug = format!("{cfg:?}");
-        assert!(cfg_debug.contains("<redacted>"));
+        assert!(cfg_debug.contains("BearerToken(<redacted>)"));
         assert!(!cfg_debug.contains("sk-scenario-secret"));
 
-        let req = HttpRequest {
-            url: cfg.base_url.responses_url(),
-            headers: vec![
-                ("Content-Type".to_owned(), "application/json".to_owned()),
-                ("Authorization".to_owned(), "Bearer sk-scenario-secret".to_owned()),
-            ],
-            body: r#"{"model":"gpt-5.4","input":"hello"}"#.to_owned(),
-            timeout_secs: cfg.timeout_secs,
-        };
+        let url = cfg.base_url.responses_url().ok()?;
+        let token = cfg.bearer_token.clone()?;
+        let headers = HttpHeaders::try_new(vec![
+            HttpHeader::content_type_json(),
+            HttpHeader::authorization_bearer(token),
+        ])
+        .ok()?;
+        let body = HttpBody::from_str(r#"{"model":"gpt-5.4","input":"hello"}"#).ok()?;
+        let req = HttpRequest { url, headers, body, timeout_secs: cfg.timeout_secs };
         let req_debug = format!("{req:?}");
         assert!(req_debug.contains("<redacted>"));
         assert!(!req_debug.contains("sk-scenario-secret"));
@@ -457,7 +467,7 @@ fn allm_07_credentials_redacted_in_debug_and_isolated_from_curl_argv() {
         assert_eq!(
             transport.post_json(&req),
             Ok(HttpResponse {
-                status_code: 200,
+                status_code: HttpStatusCode::OK,
                 body: "{\"id\":\"r1\",\"status\":\"completed\"}".to_owned(),
             })
         );
@@ -469,6 +479,7 @@ fn allm_07_credentials_redacted_in_debug_and_isolated_from_curl_argv() {
         assert!(!spec.args.iter().any(|arg| arg.contains("sk-scenario-secret")));
         assert!(!spec.args.iter().any(|arg| arg.contains("Authorization")));
         assert!(spec.stdin.contains("header = \"Authorization: Bearer sk-scenario-secret\""));
+        Some(())
     });
     assert_eq!(checked, Some(()));
 }
@@ -478,7 +489,7 @@ fn allm_07_credentials_redacted_in_debug_and_isolated_from_curl_argv() {
 fn allm_08_validated_config_types_enforce_bounds_and_normalize_responses_url() {
     let url = EndpointUrl::try_new("  http://127.0.0.1:8080/v1///  ".to_owned());
     assert_eq!(
-        url.as_ref().map(EndpointUrl::responses_url).as_deref(),
+        url.and_then(|u| u.responses_url()).as_ref().map(EndpointUrl::as_str),
         Ok("http://127.0.0.1:8080/v1/responses")
     );
     assert!(EndpointUrl::try_new("ftp://127.0.0.1:8080".to_owned()).is_err());

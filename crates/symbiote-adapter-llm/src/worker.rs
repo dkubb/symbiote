@@ -11,7 +11,9 @@ use crate::config::OpenResponsesConfig;
 use crate::gateway::{
     GatewayError, ResponsesResponseDto, build_responses_request, extract_output_text,
 };
-use crate::transport::{HttpRequest, HttpTransport, TransportError};
+use crate::transport::{
+    HttpBody, HttpHeader, HttpHeaders, HttpRequest, HttpTransport, TransportError,
+};
 
 /// [`WorkerPort`] adapter executing atomic `Job`s over an `OpenResponses` `/responses` endpoint.
 ///
@@ -95,17 +97,22 @@ impl<T: HttpTransport> OpenResponsesWorkerPort<T> {
                 reason: FailureKind::ValidationRejected,
             };
         };
-        let request_dto = build_responses_request(&self.config, &prompt);
-        let mut headers = vec![("Content-Type".to_owned(), "application/json".to_owned())];
-        if let Some(token) = &self.config.bearer_token {
-            headers.push(("Authorization".to_owned(), format!("Bearer {}", token.expose_secret())));
-        }
-        let request = HttpRequest {
-            url: self.config.base_url.responses_url(),
-            headers,
-            body: request_dto.to_json_value().to_string(),
-            timeout_secs: self.config.timeout_secs,
+        let Ok(url) = self.config.base_url.responses_url() else {
+            return WorkerReport::Failed { job: job.job_id, reason: FailureKind::CapabilityError };
         };
+        let request_dto = build_responses_request(&self.config, &prompt);
+        let Ok(body) = HttpBody::try_new(request_dto.to_json_value().to_string()) else {
+            return WorkerReport::Failed {
+                job: job.job_id,
+                reason: FailureKind::ValidationRejected,
+            };
+        };
+        let mut raw_headers = vec![HttpHeader::content_type_json()];
+        if let Some(token) = &self.config.bearer_token {
+            raw_headers.push(HttpHeader::authorization_bearer(token.clone()));
+        }
+        let headers = HttpHeaders::try_new(raw_headers).unwrap_or_default();
+        let request = HttpRequest { url, headers, body, timeout_secs: self.config.timeout_secs };
 
         let response = match self.transport.post_json(&request) {
             Ok(resp) => resp,
@@ -124,10 +131,10 @@ impl<T: HttpTransport> OpenResponsesWorkerPort<T> {
             }
         };
 
-        if response.status_code == 408 {
+        if response.status_code.is_timeout() {
             return WorkerReport::Failed { job: job.job_id, reason: FailureKind::TimedOut };
         }
-        if !(200..=299).contains(&response.status_code) {
+        if !response.status_code.is_success() {
             return WorkerReport::Failed { job: job.job_id, reason: FailureKind::CapabilityError };
         }
 
@@ -210,7 +217,10 @@ mod tests {
 
     use super::OpenResponsesWorkerPort;
     use crate::config::{BearerToken, EndpointUrl, ModelName, OpenResponsesConfig};
-    use crate::transport::{FakeHttpTransport, HttpResponse, TransportError};
+    use crate::transport::{
+        FakeHttpTransport, HttpHeaderName, HttpHeaderValue, HttpResponse, HttpStatusCode,
+        TransportError,
+    };
 
     fn sample_config(with_token: bool) -> Option<OpenResponsesConfig> {
         EndpointUrl::from_str("https://api.example.com/v1/")
@@ -326,12 +336,17 @@ mod tests {
 
                         let recorded = port.transport().recorded();
                         assert_eq!(recorded.len(), 1);
-                        assert_eq!(recorded[0].url, "https://api.example.com/v1/responses");
-                        assert!(
-                            recorded[0].headers.iter().any(|(k, v)| {
-                                k == "Authorization" && v == "Bearer sk-test-token"
-                            })
+                        assert_eq!(
+                            recorded[0].url.as_str(),
+                            "https://api.example.com/v1/responses"
                         );
+                        assert!(recorded[0].headers.iter().any(|header| {
+                            header.name == HttpHeaderName::AUTHORIZATION
+                                && matches!(
+                                    &header.value,
+                                    HttpHeaderValue::Bearer(tok) if tok.expose_secret() == "sk-test-token"
+                                )
+                        }));
                     })
                 });
                 assert_eq!(checked, Some(()));
@@ -347,17 +362,17 @@ mod tests {
                     transport.push_error(TransportError::IoFailed("connection reset".to_owned()));
                     // Job 3: HTTP 408 -> TimedOut.
                     transport.push_response(HttpResponse {
-                        status_code: 408,
+                        status_code: HttpStatusCode::REQUEST_TIMEOUT,
                         body: "timeout".to_owned(),
                     });
                     // Job 4: HTTP 429 -> CapabilityError.
                     transport.push_response(HttpResponse {
-                        status_code: 429,
+                        status_code: HttpStatusCode::const_new::<429>(),
                         body: "rate limited".to_owned(),
                     });
                     // Job 5: HTTP 500 -> CapabilityError.
                     transport.push_response(HttpResponse {
-                        status_code: 500,
+                        status_code: HttpStatusCode::const_new::<500>(),
                         body: "server error".to_owned(),
                     });
                     // Job 6: HTTP 200 non-JSON body -> ValidationRejected.
@@ -462,7 +477,7 @@ mod proptests {
 
     use super::OpenResponsesWorkerPort;
     use crate::config::{EndpointUrl, ModelName, OpenResponsesConfig};
-    use crate::transport::{FakeHttpTransport, HttpResponse};
+    use crate::transport::{FakeHttpTransport, HttpResponse, HttpStatusCode};
 
     mod open_responses_worker_port {
         use super::*;
@@ -531,11 +546,12 @@ mod proptests {
 
             #[test]
             fn non_2xx_http_status_maps_to_timed_out_for_408_and_capability_error_otherwise(
-                status_code in prop_oneof![300u16..=599],
+                raw_status in prop_oneof![300u16..=599],
             ) {
-                if let (Ok(url), Ok(model)) = (
+                if let (Ok(url), Ok(model), Ok(status_code)) = (
                     EndpointUrl::try_new("https://api.example.com/v1".to_owned()),
                     ModelName::try_new("gpt-5.4".to_owned()),
+                    HttpStatusCode::try_new(raw_status),
                 ) {
                     let mut transport = FakeHttpTransport::new();
                     transport.push_response(HttpResponse {
@@ -559,7 +575,7 @@ mod proptests {
                     };
                     prop_assert_eq!(port.dispatch(job), Ok(()));
                     prop_assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
-                    let expected_reason = if status_code == 408 {
+                    let expected_reason = if status_code.is_timeout() {
                         FailureKind::TimedOut
                     } else {
                         FailureKind::CapabilityError

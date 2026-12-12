@@ -2,34 +2,402 @@
 //!
 //! Separates deterministic scripted testing ([`FakeHttpTransport`]) from real
 //! HTTP execution ([`CurlHttpTransport`]) over [`ProcessRunner`] with zero
-//! additional HTTP/TLS crate dependencies and zero credentials in process
-//! `argv`.
+//! additional HTTP/TLS crate dependencies, zero credentials in process `argv`,
+//! and CRLF header injection made unrepresentable by construction.
 
+use core::cmp::Ordering;
 use core::fmt;
 use core::fmt::Write as _;
+use core::hash::{Hash, Hasher};
+use core::ops::Deref;
+use core::str::FromStr;
 use std::collections::VecDeque;
 
 use symbiote_adapter_cli::{
     CommandArgs, CommandSpec, CommandStdin, ExitCode, ProcessExit, ProcessRunner, ProgramName,
 };
 
-use crate::config::TimeoutSecs;
+use crate::config::{BearerToken, EndpointUrl, TimeoutSecs};
 
 /// Canonical `curl` exit code for operation timeout (`CURLE_OPERATION_TIMEDOUT`).
 const CURL_EXIT_TIMED_OUT: ExitCode = ExitCode::const_new::<28>();
 
+/// Maximum number of HTTP request headers permitted in [`HttpHeaders`].
+pub const MAX_HTTP_HEADERS: usize = 64;
+
+/// Validated numeric HTTP status code (`100..=599`).
+#[verin::domain(100..=599)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HttpStatusCode(u16);
+
+impl HttpStatusCode {
+    /// HTTP `200 OK`.
+    pub const OK: Self = Self::const_new::<200>();
+
+    /// HTTP `408 Request Timeout`.
+    pub const REQUEST_TIMEOUT: Self = Self::const_new::<408>();
+
+    /// Return the underlying `u16` status code in `100..=599`.
+    #[inline]
+    #[must_use]
+    pub const fn as_u16(self) -> u16 {
+        *self.as_inner()
+    }
+
+    /// Return `true` if this status code lies in the `2xx` success range (`200..=299`).
+    #[inline]
+    #[must_use]
+    pub const fn is_success(self) -> bool {
+        let code = self.as_u16();
+        code >= 200 && code <= 299
+    }
+
+    /// Return `true` if this status code is `408 Request Timeout`.
+    #[inline]
+    #[must_use]
+    pub const fn is_timeout(self) -> bool {
+        self.as_u16() == 408
+    }
+}
+
+#[verin::domain(
+    normalize(trim_ascii),
+    bytes(1..=128),
+    each_char(ascii_alphanumeric | '-' | '_')
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct CustomHeaderName(String);
+
+#[derive(Debug, Clone)]
+enum HeaderNameRepr {
+    Builtin(&'static str),
+    Custom(CustomHeaderName),
+}
+
+/// Typed error returned when constructing an [`HttpHeaderName`] fails validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpHeaderNameError(String);
+
+impl fmt::Display for HttpHeaderNameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl core::error::Error for HttpHeaderNameError {}
+
+/// Validated HTTP header field name (`1..=128` ASCII token bytes from `[A-Za-z0-9_-]`).
+///
+/// Rejects whitespace, colons, CR/LF, and control characters at construction time.
+#[derive(Clone)]
+pub struct HttpHeaderName(HeaderNameRepr);
+
+impl HttpHeaderName {
+    /// Canonical `Content-Type` header name.
+    pub const CONTENT_TYPE: Self = Self(HeaderNameRepr::Builtin("Content-Type"));
+
+    /// Canonical `Authorization` header name.
+    pub const AUTHORIZATION: Self = Self(HeaderNameRepr::Builtin("Authorization"));
+
+    /// Validate `raw` and construct an [`HttpHeaderName`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpHeaderNameError`] if `raw` is empty, exceeds `128` bytes,
+    /// or contains characters outside `[A-Za-z0-9_-]`.
+    pub fn try_new(raw: impl Into<String>) -> Result<Self, HttpHeaderNameError> {
+        CustomHeaderName::try_new(raw.into())
+            .map(|validated| Self(HeaderNameRepr::Custom(validated)))
+            .map_err(|err| HttpHeaderNameError(err.to_string()))
+    }
+
+    /// Borrow the validated header field name as `&str`.
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match &self.0 {
+            HeaderNameRepr::Builtin(name) => name,
+            HeaderNameRepr::Custom(name) => name.as_str(),
+        }
+    }
+}
+
+impl fmt::Debug for HttpHeaderName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("HttpHeaderName").field(&self.as_str()).finish()
+    }
+}
+
+impl fmt::Display for HttpHeaderName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl PartialEq for HttpHeaderName {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for HttpHeaderName {}
+
+impl PartialOrd for HttpHeaderName {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HttpHeaderName {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl Hash for HttpHeaderName {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl FromStr for HttpHeaderName {
+    type Err = HttpHeaderNameError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::try_new(s)
+    }
+}
+
+#[verin::domain(normalize(trim_ascii), bytes(1..=4096), printable_line)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct CustomHeaderPlainValue(String);
+
+#[derive(Debug, Clone)]
+enum HeaderPlainValueRepr {
+    Builtin(&'static str),
+    Custom(CustomHeaderPlainValue),
+}
+
+/// Typed error returned when constructing an [`HttpHeaderPlainValue`] fails validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpHeaderValueError(String);
+
+impl fmt::Display for HttpHeaderValueError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl core::error::Error for HttpHeaderValueError {}
+
+/// Validated single-line printable non-secret HTTP header value (`1..=4096` bytes).
+///
+/// Rejects empty, oversized, and CR/LF or control-character values at construction time.
+#[derive(Clone)]
+pub struct HttpHeaderPlainValue(HeaderPlainValueRepr);
+
+impl HttpHeaderPlainValue {
+    /// Canonical `application/json` media type header value.
+    pub const APPLICATION_JSON: Self = Self(HeaderPlainValueRepr::Builtin("application/json"));
+
+    /// Validate `raw` and construct an [`HttpHeaderPlainValue`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpHeaderValueError`] if `raw` is empty, exceeds `4096`
+    /// bytes, or contains CR/LF or control characters.
+    pub fn try_new(raw: impl Into<String>) -> Result<Self, HttpHeaderValueError> {
+        CustomHeaderPlainValue::try_new(raw.into())
+            .map(|validated| Self(HeaderPlainValueRepr::Custom(validated)))
+            .map_err(|err| HttpHeaderValueError(err.to_string()))
+    }
+
+    /// Borrow the validated header value as `&str`.
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match &self.0 {
+            HeaderPlainValueRepr::Builtin(value) => value,
+            HeaderPlainValueRepr::Custom(value) => value.as_str(),
+        }
+    }
+}
+
+impl fmt::Debug for HttpHeaderPlainValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("HttpHeaderPlainValue").field(&self.as_str()).finish()
+    }
+}
+
+impl fmt::Display for HttpHeaderPlainValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl PartialEq for HttpHeaderPlainValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for HttpHeaderPlainValue {}
+
+impl PartialOrd for HttpHeaderPlainValue {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HttpHeaderPlainValue {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl Hash for HttpHeaderPlainValue {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl FromStr for HttpHeaderPlainValue {
+    type Err = HttpHeaderValueError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::try_new(s)
+    }
+}
+
+/// Validated HTTP header value separating plain headers from redacted bearer credentials.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum HttpHeaderValue {
+    /// Single-line printable non-secret header value.
+    Plain(HttpHeaderPlainValue),
+    /// Sealed bearer credential encoded on the wire as `Bearer <token>` and always redacted in `Debug`.
+    Bearer(BearerToken),
+}
+
+impl fmt::Debug for HttpHeaderValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Plain(value) => f.debug_tuple("Plain").field(value).finish(),
+            Self::Bearer(_) => f.write_str("Bearer(<redacted>)"),
+        }
+    }
+}
+
+/// Validated single HTTP request header whose name and value cannot contain CR/LF.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HttpHeader {
+    /// Validated HTTP header field name.
+    pub name: HttpHeaderName,
+    /// Validated HTTP header value (plain or redacted bearer credential).
+    pub value: HttpHeaderValue,
+}
+
+impl HttpHeader {
+    /// Construct a `Content-Type: application/json` header.
+    #[inline]
+    #[must_use]
+    pub const fn content_type_json() -> Self {
+        Self {
+            name: HttpHeaderName::CONTENT_TYPE,
+            value: HttpHeaderValue::Plain(HttpHeaderPlainValue::APPLICATION_JSON),
+        }
+    }
+
+    /// Construct an `Authorization: Bearer <token>` header carrying a sealed [`BearerToken`].
+    #[inline]
+    #[must_use]
+    pub const fn authorization_bearer(token: BearerToken) -> Self {
+        Self { name: HttpHeaderName::AUTHORIZATION, value: HttpHeaderValue::Bearer(token) }
+    }
+
+    /// Construct a validated plain HTTP header.
+    #[inline]
+    #[must_use]
+    pub const fn plain(name: HttpHeaderName, value: HttpHeaderPlainValue) -> Self {
+        Self { name, value: HttpHeaderValue::Plain(value) }
+    }
+}
+
+/// Typed error returned when constructing [`HttpHeaders`] exceeds [`MAX_HTTP_HEADERS`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpHeadersError {
+    actual: usize,
+    max: usize,
+}
+
+impl fmt::Display for HttpHeadersError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "HTTP header count {} exceeds maximum {}", self.actual, self.max)
+    }
+}
+
+impl core::error::Error for HttpHeadersError {}
+
+/// Bounded ordered list of validated [`HttpHeader`] entries (`0..=64`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct HttpHeaders {
+    items: Vec<HttpHeader>,
+}
+
+impl HttpHeaders {
+    /// Construct an empty [`HttpHeaders`] list.
+    #[inline]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self { items: Vec::new() }
+    }
+
+    /// Validate `headers.len() <= MAX_HTTP_HEADERS` and construct [`HttpHeaders`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpHeadersError`] if `headers.len() > MAX_HTTP_HEADERS`.
+    pub fn try_new(headers: Vec<HttpHeader>) -> Result<Self, HttpHeadersError> {
+        if headers.len() > MAX_HTTP_HEADERS {
+            return Err(HttpHeadersError { actual: headers.len(), max: MAX_HTTP_HEADERS });
+        }
+        Ok(Self { items: headers })
+    }
+
+    /// Borrow the underlying [`HttpHeader`] slice.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[HttpHeader] {
+        &self.items
+    }
+}
+
+impl Deref for HttpHeaders {
+    type Target = [HttpHeader];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
+/// Bounded non-empty UTF-8 JSON HTTP request body (`1..=262_144` bytes).
+#[verin::domain(bytes(1..=262_144))]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HttpBody(String);
+
 /// HTTP POST JSON request handed to an [`HttpTransport`] implementation.
 ///
-/// The [`fmt::Debug`] implementation redacts any `Authorization` header value
-/// (case-insensitive) as `"<redacted>"` so credentials never leak into logs.
+/// The [`fmt::Debug`] implementation redacts both [`HttpHeaderValue::Bearer`]
+/// entries and any `Authorization` header value (case-insensitive) as
+/// `"<redacted>"` so credentials never leak into diagnostic logs.
 #[derive(Clone, PartialEq, Eq)]
 pub struct HttpRequest {
-    /// Target endpoint URL (typically `<base_url>/responses`).
-    pub url: String,
-    /// Ordered HTTP request headers (`(name, value)`).
-    pub headers: Vec<(String, String)>,
-    /// UTF-8 JSON request body.
-    pub body: String,
+    /// Validated target endpoint URL (typically `<base_url>/responses`).
+    pub url: EndpointUrl,
+    /// Bounded validated HTTP request headers (CR/LF injection unrepresentable).
+    pub headers: HttpHeaders,
+    /// Bounded non-empty UTF-8 JSON request body.
+    pub body: HttpBody,
     /// Bounded timeout applied to this request.
     pub timeout_secs: TimeoutSecs,
 }
@@ -39,13 +407,16 @@ impl fmt::Debug for HttpRequest {
         let redacted_headers: Vec<(&str, &str)> = self
             .headers
             .iter()
-            .map(|(name, value)| {
-                let shown = if name.eq_ignore_ascii_case("authorization") {
+            .map(|header| {
+                let shown = if header.name.as_str().eq_ignore_ascii_case("authorization") {
                     "<redacted>"
                 } else {
-                    value.as_str()
+                    match &header.value {
+                        HttpHeaderValue::Plain(value) => value.as_str(),
+                        HttpHeaderValue::Bearer(_) => "<redacted>",
+                    }
                 };
-                (name.as_str(), shown)
+                (header.name.as_str(), shown)
             })
             .collect();
         f.debug_struct("HttpRequest")
@@ -60,8 +431,8 @@ impl fmt::Debug for HttpRequest {
 /// Captured HTTP response status code and UTF-8 body from [`HttpTransport::post_json`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpResponse {
-    /// Numeric HTTP status code (`100..=599`).
-    pub status_code: u16,
+    /// Validated numeric HTTP status code (`100..=599`).
+    pub status_code: HttpStatusCode,
     /// Raw UTF-8 response body.
     pub body: String,
 }
@@ -132,7 +503,7 @@ impl FakeHttpTransport {
 
     /// Enqueue an HTTP `200 OK` [`HttpResponse`] with `body`.
     pub fn push_json_ok(&mut self, body: impl Into<String>) {
-        self.push_response(HttpResponse { status_code: 200, body: body.into() });
+        self.push_response(HttpResponse { status_code: HttpStatusCode::OK, body: body.into() });
     }
 
     /// Enqueue an explicit [`HttpResponse`] (including non-2xx status codes).
@@ -174,27 +545,27 @@ impl HttpTransport for FakeHttpTransport {
 /// credentials never appear in process `argv`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CurlHttpTransport<R> {
-    program: String,
+    program: ProgramName,
     runner: R,
 }
 
 impl<R> CurlHttpTransport<R> {
     /// Construct a [`CurlHttpTransport`] resolving `curl` from `PATH`.
     #[must_use]
-    pub fn new(runner: R) -> Self {
-        Self::with_program("curl", runner)
+    pub const fn new(runner: R) -> Self {
+        Self::with_program(ProgramName::CURL, runner)
     }
 
-    /// Construct a [`CurlHttpTransport`] using an explicit executable name or path.
+    /// Construct a [`CurlHttpTransport`] using a validated [`ProgramName`].
     #[must_use]
-    pub fn with_program(program: impl Into<String>, runner: R) -> Self {
-        Self { program: program.into(), runner }
+    pub const fn with_program(program: ProgramName, runner: R) -> Self {
+        Self { program, runner }
     }
 
-    /// Return the configured executable name.
+    /// Return the configured validated [`ProgramName`].
     #[inline]
     #[must_use]
-    pub fn program(&self) -> &str {
+    pub const fn program(&self) -> &ProgramName {
         &self.program
     }
 
@@ -215,10 +586,9 @@ impl<R> CurlHttpTransport<R> {
 
 impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
     fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
-        let stdin_raw = build_curl_stdin_config(request)?;
+        let stdin_raw = build_curl_stdin_config(request);
         let stdin = CommandStdin::try_new(stdin_raw)
             .map_err(|err| TransportError::IoFailed(err.to_string()))?;
-        let program = ProgramName::try_new(self.program.clone()).unwrap_or(ProgramName::CURL);
         let args = CommandArgs::try_new(vec![
             "-q".to_owned(),
             "-sS".to_owned(),
@@ -232,7 +602,7 @@ impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
             "-".to_owned(),
         ])
         .unwrap_or_default();
-        let spec = CommandSpec { program, args, stdin, working_dir: None };
+        let spec = CommandSpec { program: self.program.clone(), args, stdin, working_dir: None };
 
         let output =
             self.runner.run(&spec).map_err(|err| TransportError::IoFailed(err.to_string()))?;
@@ -251,10 +621,6 @@ impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
     }
 }
 
-fn contains_crlf(text: &str) -> bool {
-    text.bytes().any(|b| b == b'\r' || b == b'\n')
-}
-
 fn escape_curl_config_value(raw: &str) -> String {
     let mut escaped = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -270,35 +636,33 @@ fn escape_curl_config_value(raw: &str) -> String {
     escaped
 }
 
-fn build_curl_stdin_config(request: &HttpRequest) -> Result<String, TransportError> {
-    if contains_crlf(&request.url) {
-        return Err(TransportError::IoFailed("request URL contains control newline".to_owned()));
-    }
-
+fn build_curl_stdin_config(request: &HttpRequest) -> String {
     let mut cfg = String::new();
-    let escaped_url = escape_curl_config_value(&request.url);
+    let escaped_url = escape_curl_config_value(request.url.as_str());
     let _ = writeln!(cfg, "url = \"{escaped_url}\"");
 
-    let has_content_type =
-        request.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type"));
+    let has_content_type = request
+        .headers
+        .iter()
+        .any(|header| header.name.as_str().eq_ignore_ascii_case("content-type"));
     if !has_content_type {
         let _ = writeln!(cfg, "header = \"Content-Type: application/json\"");
     }
 
-    for (name, value) in &request.headers {
-        if contains_crlf(name) || contains_crlf(value) {
-            return Err(TransportError::IoFailed(
-                "HTTP header contains control newline".to_owned(),
-            ));
-        }
-        let escaped_name = escape_curl_config_value(name);
-        let escaped_value = escape_curl_config_value(value);
+    for header in request.headers.iter() {
+        let escaped_name = escape_curl_config_value(header.name.as_str());
+        let escaped_value = match &header.value {
+            HttpHeaderValue::Plain(value) => escape_curl_config_value(value.as_str()),
+            HttpHeaderValue::Bearer(token) => {
+                format!("Bearer {}", escape_curl_config_value(token.expose_secret()))
+            }
+        };
         let _ = writeln!(cfg, "header = \"{escaped_name}: {escaped_value}\"");
     }
 
-    let escaped_body = escape_curl_config_value(&request.body);
+    let escaped_body = escape_curl_config_value(request.body.as_str());
     let _ = writeln!(cfg, "data-raw = \"{escaped_body}\"");
-    Ok(cfg)
+    cfg
 }
 
 fn stderr_detail(stderr: &str, fallback: &str) -> String {
@@ -312,38 +676,127 @@ fn parse_curl_stdout(stdout: &str) -> Result<HttpResponse, TransportError> {
             "curl output missing trailing HTTP status line".to_owned(),
         ));
     };
-    let status_code = status_line.trim().parse::<u16>().map_err(|_| {
+    let raw_code = status_line.trim().parse::<u16>().map_err(|_| {
         TransportError::InvalidResponse(format!(
             "unparseable HTTP status code `{}`",
             status_line.trim()
         ))
     })?;
-    if !(100..=599).contains(&status_code) {
-        return Err(TransportError::InvalidResponse(format!(
-            "HTTP status code {status_code} outside 100..=599"
-        )));
-    }
+    let status_code = HttpStatusCode::try_new(raw_code).map_err(|_| {
+        TransportError::InvalidResponse(format!("HTTP status code {raw_code} outside 100..=599"))
+    })?;
     Ok(HttpResponse { status_code, body: body.to_owned() })
 }
 
 #[cfg(test)]
 mod tests {
+    use core::str::FromStr;
+    use std::collections::BTreeSet;
+
     use symbiote_adapter_cli::{
-        ExitCode, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput,
+        ExitCode, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput, ProgramName,
     };
 
     use super::{
-        CurlHttpTransport, FakeHttpTransport, HttpRequest, HttpResponse, HttpTransport,
-        TransportError,
+        CurlHttpTransport, FakeHttpTransport, HttpBody, HttpHeader, HttpHeaderName,
+        HttpHeaderPlainValue, HttpHeaderValue, HttpHeaders, HttpRequest, HttpResponse,
+        HttpStatusCode, HttpTransport, MAX_HTTP_HEADERS, TransportError,
     };
-    use crate::config::TimeoutSecs;
+    use crate::config::{BearerToken, EndpointUrl, TimeoutSecs};
 
-    fn sample_request(headers: Vec<(&str, &str)>, body: &str) -> HttpRequest {
-        HttpRequest {
-            url: "https://api.example.com/v1/responses".to_owned(),
-            headers: headers.into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect(),
-            body: body.to_owned(),
-            timeout_secs: TimeoutSecs::const_new::<30>(),
+    fn sample_request(headers: Vec<HttpHeader>, body: &str) -> Option<HttpRequest> {
+        let url = EndpointUrl::from_str("https://api.example.com/v1/responses").ok()?;
+        let headers = HttpHeaders::try_new(headers).ok()?;
+        let body = HttpBody::from_str(body).ok()?;
+        Some(HttpRequest { url, headers, body, timeout_secs: TimeoutSecs::const_new::<30>() })
+    }
+
+    mod http_status_code {
+        use super::*;
+
+        #[test]
+        fn validates_range_and_classifies_success_and_timeout() {
+            assert_eq!(HttpStatusCode::OK.as_u16(), 200);
+            assert!(HttpStatusCode::OK.is_success());
+            assert!(!HttpStatusCode::OK.is_timeout());
+
+            assert_eq!(HttpStatusCode::REQUEST_TIMEOUT.as_u16(), 408);
+            assert!(!HttpStatusCode::REQUEST_TIMEOUT.is_success());
+            assert!(HttpStatusCode::REQUEST_TIMEOUT.is_timeout());
+
+            assert!(HttpStatusCode::const_new::<299>().is_success());
+            assert!(!HttpStatusCode::const_new::<199>().is_success());
+            assert!(!HttpStatusCode::const_new::<300>().is_success());
+
+            assert!(HttpStatusCode::try_new(99).is_err());
+            assert!(HttpStatusCode::try_new(600).is_err());
+            assert!(schemars::schema_for!(HttpStatusCode).as_object().is_some());
+        }
+    }
+
+    mod http_headers {
+        use super::*;
+
+        #[test]
+        fn rejects_crlf_injection_and_enforces_header_count_bound() {
+            assert_eq!(HttpHeaderName::CONTENT_TYPE.as_str(), "Content-Type");
+            assert_eq!(HttpHeaderName::AUTHORIZATION.as_str(), "Authorization");
+            assert_eq!(HttpHeaderName::CONTENT_TYPE.to_string(), "Content-Type");
+            assert!(format!("{:?}", HttpHeaderName::CONTENT_TYPE).contains("Content-Type"));
+
+            let custom_ct = HttpHeaderName::from_str("Content-Type");
+            assert_eq!(custom_ct.as_ref().ok(), Some(&HttpHeaderName::CONTENT_TYPE));
+
+            let mut names = BTreeSet::new();
+            assert!(names.insert(HttpHeaderName::CONTENT_TYPE));
+            assert!(names.insert(HttpHeaderName::AUTHORIZATION));
+            assert!(!names.insert(
+                HttpHeaderName::from_str("Content-Type").unwrap_or(HttpHeaderName::AUTHORIZATION)
+            ));
+
+            for bad_name in ["", "Bad Name", "X-Bad:Colon", "X-Bad\r\nEvil"] {
+                let err = HttpHeaderName::try_new(bad_name);
+                assert!(err.as_ref().is_err_and(|e| !e.to_string().is_empty()));
+                if let Err(e) = err {
+                    let dyn_err: &dyn core::error::Error = &e;
+                    assert_eq!(dyn_err.to_string(), e.to_string());
+                }
+            }
+
+            assert_eq!(HttpHeaderPlainValue::APPLICATION_JSON.as_str(), "application/json");
+            assert_eq!(HttpHeaderPlainValue::APPLICATION_JSON.to_string(), "application/json");
+            assert!(
+                format!("{:?}", HttpHeaderPlainValue::APPLICATION_JSON)
+                    .contains("application/json")
+            );
+            let custom_json = HttpHeaderPlainValue::from_str("application/json");
+            assert_eq!(custom_json.as_ref().ok(), Some(&HttpHeaderPlainValue::APPLICATION_JSON));
+
+            let mut vals = BTreeSet::new();
+            assert!(vals.insert(HttpHeaderPlainValue::APPLICATION_JSON));
+            if let Ok(other) = HttpHeaderPlainValue::from_str("text/plain") {
+                assert!(vals.insert(other));
+            }
+
+            for bad_val in ["", "   ", "ok\r\nEvil: 1", "line1\nline2"] {
+                let err = HttpHeaderPlainValue::try_new(bad_val);
+                assert!(err.as_ref().is_err_and(|e| !e.to_string().is_empty()));
+                if let Err(e) = err {
+                    let dyn_err: &dyn core::error::Error = &e;
+                    assert_eq!(dyn_err.to_string(), e.to_string());
+                }
+            }
+
+            assert!(HttpHeaders::empty().is_empty());
+            assert_eq!(HttpHeaders::default(), HttpHeaders::empty());
+            let too_many =
+                HttpHeaders::try_new(vec![HttpHeader::content_type_json(); MAX_HTTP_HEADERS + 1]);
+            assert!(too_many.as_ref().is_err_and(|e| !e.to_string().is_empty()));
+            if let Err(err) = too_many {
+                let dyn_err: &dyn core::error::Error = &err;
+                assert_eq!(dyn_err.to_string(), err.to_string());
+            }
+            assert!(HttpBody::try_new(String::new()).is_err());
         }
     }
 
@@ -351,20 +804,38 @@ mod tests {
         use super::*;
 
         #[test]
-        fn debug_redacts_authorization_header_case_insensitively() {
-            let req = sample_request(
-                vec![
-                    ("Content-Type", "application/json"),
-                    ("Authorization", "Bearer sk-secret-123"),
-                    ("authorization", "Bearer sk-secret-456"),
-                ],
-                r#"{"model":"gpt-5.4"}"#,
-            );
-            let debug_text = format!("{req:?}");
-            assert!(!debug_text.contains("sk-secret-123"));
-            assert!(!debug_text.contains("sk-secret-456"));
-            assert!(debug_text.contains("application/json"));
-            assert!(debug_text.contains("<redacted>"));
+        fn debug_redacts_bearer_and_authorization_headers_case_insensitively() {
+            let checked = BearerToken::from_str("sk-secret-123")
+                .ok()
+                .zip(HttpHeaderName::from_str("authorization").ok())
+                .zip(HttpHeaderPlainValue::from_str("Bearer sk-secret-456").ok())
+                .zip(HttpHeaderName::from_str("X-Custom-Token").ok())
+                .zip(BearerToken::from_str("sk-secret-789").ok())
+                .and_then(|((((tok1, lower_auth), raw_auth_val), custom_name), tok3)| {
+                    sample_request(
+                        vec![
+                            HttpHeader::content_type_json(),
+                            HttpHeader::authorization_bearer(tok1),
+                            HttpHeader::plain(lower_auth, raw_auth_val),
+                            HttpHeader { name: custom_name, value: HttpHeaderValue::Bearer(tok3) },
+                        ],
+                        r#"{"model":"gpt-5.4"}"#,
+                    )
+                })
+                .map(|req| {
+                    let debug_text = format!("{req:?}");
+                    assert!(!debug_text.contains("sk-secret-123"));
+                    assert!(!debug_text.contains("sk-secret-456"));
+                    assert!(!debug_text.contains("sk-secret-789"));
+                    assert!(debug_text.contains("application/json"));
+                    assert!(debug_text.contains("<redacted>"));
+
+                    let val_debug = format!("{:?}", req.headers[1].value);
+                    assert_eq!(val_debug, "Bearer(<redacted>)");
+                    let plain_debug = format!("{:?}", req.headers[0].value);
+                    assert!(plain_debug.contains("application/json"));
+                });
+            assert_eq!(checked, Some(()));
         }
     }
 
@@ -397,33 +868,47 @@ mod tests {
             assert_eq!(transport.recorded(), []);
 
             transport.push_json_ok(r#"{"id":"r1"}"#);
-            transport.push_response(HttpResponse { status_code: 503, body: "busy".to_owned() });
+            transport.push_response(HttpResponse {
+                status_code: HttpStatusCode::const_new::<503>(),
+                body: "busy".to_owned(),
+            });
             transport.push_error(TransportError::TimedOut("slow".to_owned()));
             assert_eq!(transport.remaining(), 3);
 
-            let req_a = sample_request(vec![], r#"{"a":1}"#);
-            let req_b = sample_request(vec![], r#"{"b":2}"#);
-            let req_c = sample_request(vec![], r#"{"c":3}"#);
-            let req_d = sample_request(vec![], r#"{"d":4}"#);
-
-            assert_eq!(
-                transport.post_json(&req_a),
-                Ok(HttpResponse { status_code: 200, body: r#"{"id":"r1"}"#.to_owned() })
-            );
-            assert_eq!(
-                transport.post_json(&req_b),
-                Ok(HttpResponse { status_code: 503, body: "busy".to_owned() })
-            );
-            assert_eq!(
-                transport.post_json(&req_c),
-                Err(TransportError::TimedOut("slow".to_owned()))
-            );
-            assert_eq!(transport.post_json(&req_d), Err(TransportError::NoScriptedResponse));
-            assert_eq!(transport.remaining(), 0);
-            assert_eq!(transport.recorded(), &[req_a, req_b, req_c, req_d]);
+            let checked = sample_request(vec![], r#"{"a":1}"#)
+                .zip(sample_request(vec![], r#"{"b":2}"#))
+                .zip(sample_request(vec![], r#"{"c":3}"#))
+                .zip(sample_request(vec![], r#"{"d":4}"#))
+                .map(|(((req_a, req_b), req_c), req_d)| {
+                    assert_eq!(
+                        transport.post_json(&req_a),
+                        Ok(HttpResponse {
+                            status_code: HttpStatusCode::OK,
+                            body: r#"{"id":"r1"}"#.to_owned(),
+                        })
+                    );
+                    assert_eq!(
+                        transport.post_json(&req_b),
+                        Ok(HttpResponse {
+                            status_code: HttpStatusCode::const_new::<503>(),
+                            body: "busy".to_owned(),
+                        })
+                    );
+                    assert_eq!(
+                        transport.post_json(&req_c),
+                        Err(TransportError::TimedOut("slow".to_owned()))
+                    );
+                    assert_eq!(
+                        transport.post_json(&req_d),
+                        Err(TransportError::NoScriptedResponse)
+                    );
+                    assert_eq!(transport.remaining(), 0);
+                    assert_eq!(transport.recorded(), &[req_a, req_b, req_c, req_d]);
+                });
+            assert_eq!(checked, Some(()));
 
             let preloaded = FakeHttpTransport::with_responses([Ok(HttpResponse {
-                status_code: 201,
+                status_code: HttpStatusCode::const_new::<201>(),
                 body: "created".to_owned(),
             })]);
             assert_eq!(preloaded.remaining(), 1);
@@ -436,13 +921,15 @@ mod tests {
         #[test]
         fn exposes_program_and_runner_accessors() {
             let mut transport = CurlHttpTransport::new(FakeProcessRunner::new());
-            assert_eq!(transport.program(), "curl");
+            assert_eq!(transport.program(), &ProgramName::CURL);
             assert_eq!(transport.runner().remaining(), 0);
             transport.runner_mut().push_stdout("{}\n200");
             assert_eq!(transport.runner().remaining(), 1);
 
-            let custom = CurlHttpTransport::with_program("curl-custom", FakeProcessRunner::new());
-            assert_eq!(custom.program(), "curl-custom");
+            let custom = ProgramName::from_str("curl-custom")
+                .ok()
+                .map(|prog| CurlHttpTransport::with_program(prog, FakeProcessRunner::new()));
+            assert_eq!(custom.as_ref().map(|t| t.program().as_str()), Some("curl-custom"));
         }
 
         mod http_transport {
@@ -457,43 +944,57 @@ mod tests {
                     runner.push_stdout("{\"id\":\"resp_1\",\"status\":\"completed\"}\n200");
                     let mut transport = CurlHttpTransport::new(runner);
 
-                    let req = sample_request(
-                        vec![("Authorization", "Bearer sk-never-in-argv")],
-                        "{\"text\":\"line1\\nline2\t\r\n\\\"quoted\\\"\"}",
-                    );
-                    let resp = transport.post_json(&req);
-                    assert_eq!(
-                        resp,
-                        Ok(HttpResponse {
-                            status_code: 200,
-                            body: "{\"id\":\"resp_1\",\"status\":\"completed\"}".to_owned(),
+                    let checked = BearerToken::from_str("sk-never-in-argv")
+                        .ok()
+                        .and_then(|token| {
+                            sample_request(
+                                vec![HttpHeader::authorization_bearer(token)],
+                                "{\"text\":\"line1\\nline2\t\r\n\\\"quoted\\\"\"}",
+                            )
                         })
-                    );
+                        .map(|req| {
+                            let resp = transport.post_json(&req);
+                            assert_eq!(
+                                resp,
+                                Ok(HttpResponse {
+                                    status_code: HttpStatusCode::OK,
+                                    body: "{\"id\":\"resp_1\",\"status\":\"completed\"}".to_owned(),
+                                })
+                            );
 
-                    let specs = transport.runner().recorded();
-                    assert_eq!(specs.len(), 1);
-                    let spec = &specs[0];
-                    assert_eq!(spec.program.as_str(), "curl");
-                    assert!(spec.args.contains(&"-K".to_owned()));
-                    assert!(spec.args.contains(&"-".to_owned()));
-                    assert!(spec.args.contains(&"--max-time".to_owned()));
-                    assert!(spec.args.contains(&"30".to_owned()));
-                    // Credentials and payload MUST NOT appear in process argv.
-                    assert!(!spec.args.iter().any(|arg| arg.contains("sk-never-in-argv")));
-                    assert!(!spec.args.iter().any(|arg| arg.contains("Authorization")));
-                    assert!(!spec.args.iter().any(|arg| arg.contains("line1")));
-                    // Headers and body travel via stdin config.
-                    assert!(spec.stdin.contains("url = \"https://api.example.com/v1/responses\""));
-                    assert!(spec.stdin.contains("header = \"Content-Type: application/json\""));
-                    assert!(
-                        spec.stdin.contains("header = \"Authorization: Bearer sk-never-in-argv\"")
-                    );
-                    assert!(spec.stdin.contains("data-raw = "));
-                    assert!(spec.stdin.contains("\\t"));
-                    assert!(spec.stdin.contains("\\r"));
-                    assert!(spec.stdin.contains("\\n"));
-                    assert!(spec.stdin.contains("\\\\"));
-                    assert!(spec.stdin.contains("\\\""));
+                            let specs = transport.runner().recorded();
+                            assert_eq!(specs.len(), 1);
+                            let spec = &specs[0];
+                            assert_eq!(spec.program.as_str(), "curl");
+                            assert!(spec.args.contains(&"-K".to_owned()));
+                            assert!(spec.args.contains(&"-".to_owned()));
+                            assert!(spec.args.contains(&"--max-time".to_owned()));
+                            assert!(spec.args.contains(&"30".to_owned()));
+                            // Credentials and payload MUST NOT appear in process argv.
+                            assert!(!spec.args.iter().any(|arg| arg.contains("sk-never-in-argv")));
+                            assert!(!spec.args.iter().any(|arg| arg.contains("Authorization")));
+                            assert!(!spec.args.iter().any(|arg| arg.contains("line1")));
+                            // Headers and body travel via stdin config.
+                            assert!(
+                                spec.stdin
+                                    .contains("url = \"https://api.example.com/v1/responses\"")
+                            );
+                            assert!(
+                                spec.stdin.contains("header = \"Content-Type: application/json\"")
+                            );
+                            assert!(
+                                spec.stdin.contains(
+                                    "header = \"Authorization: Bearer sk-never-in-argv\""
+                                )
+                            );
+                            assert!(spec.stdin.contains("data-raw = "));
+                            assert!(spec.stdin.contains("\\t"));
+                            assert!(spec.stdin.contains("\\r"));
+                            assert!(spec.stdin.contains("\\n"));
+                            assert!(spec.stdin.contains("\\\\"));
+                            assert!(spec.stdin.contains("\\\""));
+                        });
+                    assert_eq!(checked, Some(()));
                 }
 
                 #[test]
@@ -502,17 +1003,24 @@ mod tests {
                     runner.push_stdout("{}\n200");
                     let mut transport = CurlHttpTransport::new(runner);
 
-                    let req = sample_request(
-                        vec![("Content-Type", "application/json; charset=utf-8")],
-                        "{}",
-                    );
-                    assert!(transport.post_json(&req).is_ok());
-                    let stdin = &transport.runner().recorded()[0].stdin;
-                    assert_eq!(stdin.matches("Content-Type").count(), 1);
+                    let checked = HttpHeaderPlainValue::from_str("application/json; charset=utf-8")
+                        .ok()
+                        .and_then(|val| {
+                            sample_request(
+                                vec![HttpHeader::plain(HttpHeaderName::CONTENT_TYPE, val)],
+                                "{}",
+                            )
+                        })
+                        .map(|req| {
+                            assert!(transport.post_json(&req).is_ok());
+                            let stdin = transport.runner().recorded()[0].stdin.as_str();
+                            assert_eq!(stdin.matches("Content-Type").count(), 1);
+                        });
+                    assert_eq!(checked, Some(()));
                 }
 
                 #[test]
-                fn rejects_crlf_injection_maps_timeouts_errors_and_invalid_status() {
+                fn maps_timeouts_errors_and_invalid_status() {
                     let mut runner = FakeProcessRunner::new();
                     runner.push_error(ProcessError::SpawnFailed {
                         program: "curl".to_owned(),
@@ -544,57 +1052,41 @@ mod tests {
 
                     let mut transport = CurlHttpTransport::new(runner);
 
-                    // CRLF injection rejected before spawning subprocess.
-                    let bad_url_req = HttpRequest {
-                        url: "https://example.com/a\nb".to_owned(),
-                        headers: Vec::new(),
-                        body: "{}".to_owned(),
-                        timeout_secs: TimeoutSecs::const_new::<10>(),
-                    };
-                    assert!(matches!(
-                        transport.post_json(&bad_url_req),
-                        Err(TransportError::IoFailed(_))
-                    ));
-                    let bad_header_req = sample_request(vec![("X-Test", "ok\r\nEvil: 1")], "{}");
-                    assert!(matches!(
-                        transport.post_json(&bad_header_req),
-                        Err(TransportError::IoFailed(_))
-                    ));
-                    assert_eq!(transport.runner().recorded().len(), 0);
-
-                    let ok_req = sample_request(vec![], "{}");
-                    assert!(matches!(
-                        transport.post_json(&ok_req),
-                        Err(TransportError::IoFailed(_))
-                    ));
-                    assert_eq!(
-                        transport.post_json(&ok_req),
-                        Err(TransportError::TimedOut("Operation timed out".to_owned()))
-                    );
-                    assert_eq!(
-                        transport.post_json(&ok_req),
-                        Err(TransportError::TimedOut("curl operation timed out".to_owned()))
-                    );
-                    assert!(matches!(
-                        transport.post_json(&ok_req),
-                        Err(TransportError::IoFailed(ref detail)) if detail.contains("exit code 7")
-                    ));
-                    assert!(matches!(
-                        transport.post_json(&ok_req),
-                        Err(TransportError::IoFailed(ref detail)) if detail.contains("exit code 56")
-                    ));
-                    assert!(matches!(
-                        transport.post_json(&ok_req),
-                        Err(TransportError::InvalidResponse(_))
-                    ));
-                    assert!(matches!(
-                        transport.post_json(&ok_req),
-                        Err(TransportError::InvalidResponse(_))
-                    ));
-                    assert!(matches!(
-                        transport.post_json(&ok_req),
-                        Err(TransportError::InvalidResponse(_))
-                    ));
+                    let checked = sample_request(vec![], "{}").map(|ok_req| {
+                        assert!(matches!(
+                            transport.post_json(&ok_req),
+                            Err(TransportError::IoFailed(_))
+                        ));
+                        assert_eq!(
+                            transport.post_json(&ok_req),
+                            Err(TransportError::TimedOut("Operation timed out".to_owned()))
+                        );
+                        assert_eq!(
+                            transport.post_json(&ok_req),
+                            Err(TransportError::TimedOut("curl operation timed out".to_owned()))
+                        );
+                        assert!(matches!(
+                            transport.post_json(&ok_req),
+                            Err(TransportError::IoFailed(ref detail)) if detail.contains("exit code 7")
+                        ));
+                        assert!(matches!(
+                            transport.post_json(&ok_req),
+                            Err(TransportError::IoFailed(ref detail)) if detail.contains("exit code 56")
+                        ));
+                        assert!(matches!(
+                            transport.post_json(&ok_req),
+                            Err(TransportError::InvalidResponse(_))
+                        ));
+                        assert!(matches!(
+                            transport.post_json(&ok_req),
+                            Err(TransportError::InvalidResponse(_))
+                        ));
+                        assert!(matches!(
+                            transport.post_json(&ok_req),
+                            Err(TransportError::InvalidResponse(_))
+                        ));
+                    });
+                    assert_eq!(checked, Some(()));
                 }
             }
         }
@@ -603,14 +1095,33 @@ mod tests {
 
 #[cfg(test)]
 mod proptests {
+    use core::str::FromStr;
+
     use proptest::prelude::*;
     use symbiote_adapter_cli::FakeProcessRunner;
 
     use super::{
-        CurlHttpTransport, FakeHttpTransport, HttpRequest, HttpResponse, HttpTransport,
-        TransportError,
+        CurlHttpTransport, FakeHttpTransport, HttpBody, HttpHeader, HttpHeaders, HttpRequest,
+        HttpResponse, HttpStatusCode, HttpTransport, TransportError,
     };
-    use crate::config::TimeoutSecs;
+    use crate::config::{BearerToken, EndpointUrl, TimeoutSecs};
+
+    mod http_status_code {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn try_new_and_classification_match_http_ranges(raw in any::<u16>()) {
+                let parsed = HttpStatusCode::try_new(raw);
+                prop_assert_eq!(parsed.is_ok(), (100..=599).contains(&raw));
+                if let Ok(code) = parsed {
+                    prop_assert_eq!(code.as_u16(), raw);
+                    prop_assert_eq!(code.is_success(), (200..=299).contains(&raw));
+                    prop_assert_eq!(code.is_timeout(), raw == 408);
+                }
+            }
+        }
+    }
 
     mod fake_http_transport {
         use super::*;
@@ -618,44 +1129,53 @@ mod proptests {
         proptest! {
             #[test]
             fn replays_all_responses_in_fifo_order(
-                statuses in prop::collection::vec(100u16..=599, 0..=8)
+                raw_statuses in prop::collection::vec(100u16..=599, 0..=8)
             ) {
-                let mut transport = FakeHttpTransport::new();
-                for &status_code in &statuses {
-                    transport.push_response(HttpResponse {
-                        status_code,
-                        body: format!("status-{status_code}"),
-                    });
-                }
-                prop_assert_eq!(transport.remaining(), statuses.len());
+                if let (Ok(url), Ok(body)) = (
+                    EndpointUrl::from_str("https://api.example.com/responses"),
+                    HttpBody::from_str("{}"),
+                ) {
+                    let mut transport = FakeHttpTransport::new();
+                    let statuses: Vec<HttpStatusCode> = raw_statuses
+                        .into_iter()
+                        .filter_map(|raw| HttpStatusCode::try_new(raw).ok())
+                        .collect();
+                    for &status_code in &statuses {
+                        transport.push_response(HttpResponse {
+                            status_code,
+                            body: format!("status-{}", status_code.as_u16()),
+                        });
+                    }
+                    prop_assert_eq!(transport.remaining(), statuses.len());
 
-                for &status_code in &statuses {
-                    let req = HttpRequest {
-                        url: "https://api.example.com/responses".to_owned(),
-                        headers: Vec::new(),
-                        body: "{}".to_owned(),
+                    for &status_code in &statuses {
+                        let req = HttpRequest {
+                            url: url.clone(),
+                            headers: HttpHeaders::empty(),
+                            body: body.clone(),
+                            timeout_secs: TimeoutSecs::const_new::<10>(),
+                        };
+                        prop_assert_eq!(
+                            transport.post_json(&req),
+                            Ok(HttpResponse {
+                                status_code,
+                                body: format!("status-{}", status_code.as_u16()),
+                            })
+                        );
+                    }
+
+                    let extra_req = HttpRequest {
+                        url,
+                        headers: HttpHeaders::empty(),
+                        body,
                         timeout_secs: TimeoutSecs::const_new::<10>(),
                     };
                     prop_assert_eq!(
-                        transport.post_json(&req),
-                        Ok(HttpResponse {
-                            status_code,
-                            body: format!("status-{status_code}"),
-                        })
+                        transport.post_json(&extra_req),
+                        Err(TransportError::NoScriptedResponse)
                     );
+                    prop_assert_eq!(transport.recorded().len(), statuses.len() + 1);
                 }
-
-                let extra_req = HttpRequest {
-                    url: "https://api.example.com/responses".to_owned(),
-                    headers: Vec::new(),
-                    body: "{}".to_owned(),
-                    timeout_secs: TimeoutSecs::const_new::<10>(),
-                };
-                prop_assert_eq!(
-                    transport.post_json(&extra_req),
-                    Err(TransportError::NoScriptedResponse)
-                );
-                prop_assert_eq!(transport.recorded().len(), statuses.len() + 1);
             }
         }
     }
@@ -667,25 +1187,33 @@ mod proptests {
             #[test]
             fn never_places_authorization_secret_in_argv_and_parses_valid_status(
                 secret in "tok-[A-Za-z0-9]{8,24}",
-                status_code in 100u16..=599,
+                raw_status in 100u16..=599,
                 body in "[a-zA-Z0-9_{}\":, \\n-]{0,32}",
             ) {
-                let mut runner = FakeProcessRunner::new();
-                runner.push_stdout(format!("{body}\n{status_code}"));
-                let mut transport = CurlHttpTransport::new(runner);
+                if let (Ok(url), Ok(token), Ok(req_body), Ok(status_code)) = (
+                    EndpointUrl::from_str("https://api.example.com/v1/responses"),
+                    BearerToken::try_new(secret.clone()),
+                    HttpBody::from_str("{\"ok\":true}"),
+                    HttpStatusCode::try_new(raw_status),
+                ) && let Ok(headers) = HttpHeaders::try_new(vec![HttpHeader::authorization_bearer(token)])
+                {
+                    let mut runner = FakeProcessRunner::new();
+                    runner.push_stdout(format!("{body}\n{raw_status}"));
+                    let mut transport = CurlHttpTransport::new(runner);
 
-                let req = HttpRequest {
-                    url: "https://api.example.com/v1/responses".to_owned(),
-                    headers: vec![("Authorization".to_owned(), format!("Bearer {secret}"))],
-                    body: "{\"ok\":true}".to_owned(),
-                    timeout_secs: TimeoutSecs::const_new::<15>(),
-                };
-                let resp = transport.post_json(&req);
-                prop_assert_eq!(resp, Ok(HttpResponse { status_code, body }));
+                    let req = HttpRequest {
+                        url,
+                        headers,
+                        body: req_body,
+                        timeout_secs: TimeoutSecs::const_new::<15>(),
+                    };
+                    let resp = transport.post_json(&req);
+                    prop_assert_eq!(resp, Ok(HttpResponse { status_code, body }));
 
-                let spec = &transport.runner().recorded()[0];
-                prop_assert!(!spec.args.iter().any(|arg| arg.contains(&secret)));
-                prop_assert!(spec.stdin.contains(&secret));
+                    let spec = &transport.runner().recorded()[0];
+                    prop_assert!(!spec.args.iter().any(|arg| arg.contains(&secret)));
+                    prop_assert!(spec.stdin.contains(&secret));
+                }
             }
         }
     }

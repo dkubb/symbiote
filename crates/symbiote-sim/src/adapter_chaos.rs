@@ -11,8 +11,8 @@ use symbiote_adapter_cli::{
     ProcessExit, ProcessOutput,
 };
 use symbiote_adapter_llm::{
-    BearerToken, EndpointUrl, FakeHttpTransport, HttpResponse, ModelName, OpenResponsesConfig,
-    OpenResponsesWorkerPort, TransportError,
+    BearerToken, EndpointUrl, FakeHttpTransport, HttpResponse, HttpStatusCode, ModelName,
+    OpenResponsesConfig, OpenResponsesWorkerPort, TransportError,
 };
 use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, sequence,
@@ -760,27 +760,24 @@ fn stage_llm_response(
         }
         1 => {
             // HTTP 408 Request Timeout -> TimedOut.
-            shared
-                .0
-                .borrow_mut()
-                .transport_mut()
-                .push_response(HttpResponse { status_code: 408, body: "timeout".to_owned() });
+            shared.0.borrow_mut().transport_mut().push_response(HttpResponse {
+                status_code: HttpStatusCode::REQUEST_TIMEOUT,
+                body: "timeout".to_owned(),
+            });
         }
         2 => {
             // HTTP 429 Too Many Requests -> CapabilityError.
-            shared
-                .0
-                .borrow_mut()
-                .transport_mut()
-                .push_response(HttpResponse { status_code: 429, body: "rate limited".to_owned() });
+            shared.0.borrow_mut().transport_mut().push_response(HttpResponse {
+                status_code: HttpStatusCode::const_new::<429>(),
+                body: "rate limited".to_owned(),
+            });
         }
         3 => {
             // HTTP 500 Internal Server Error -> CapabilityError.
-            shared
-                .0
-                .borrow_mut()
-                .transport_mut()
-                .push_response(HttpResponse { status_code: 500, body: "server error".to_owned() });
+            shared.0.borrow_mut().transport_mut().push_response(HttpResponse {
+                status_code: HttpStatusCode::const_new::<500>(),
+                body: "server error".to_owned(),
+            });
         }
         4 => {
             // Transport timeout -> TimedOut.
