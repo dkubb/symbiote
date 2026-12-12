@@ -823,14 +823,15 @@ tasks:
 - id: T-VERUS-POSTCONDITIONS-AND-PROVENANCE
   title: Strengthen Verus postconditions, string provenance accessors, and CompiledBudget model check
   description: 'Astra Verus/Verin audit (/private/tmp/symbiote-verus-audit.3vita26O): (1) strengthen postconditions on all 7 Verus proof functions (compiled_net_budget exact iff, find_conflict_in_range/find_conflict_arc_pair i<j, collect_fresh_u16_in_range prefix & lo-bound, allocate_fresh_u16_ids/place_ids/transition_ids exact min(requested, free_slots) cardinality); (2) strengthen whole-string UTF-8 & alphabet provenance contracts on PatternId, TaskId, and ArtifactDigest; (3) add fork + join < transitions cross-field check to CompiledBudget verin::model.'
-  status: active
+  status: completed
   assignee: antigravity:worker-verus-postconditions
   depends_on:
   - T-DEPS-UPDATE-VERIN
   git_branch: dkubb/change/verus-postconditions-provenance
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-verus-postconditions
   git_base_revision: 0259cdf8dafc60f5ae9bd7085b67c66cd05391eb
-  git_head_revision: 0259cdf8dafc60f5ae9bd7085b67c66cd05391eb
+  git_head_revision: ef98894fcc37f2aebf1df7d3932a3c0ff0577e51
+  evidence: 'HEAD ef98894fcc37f2aebf1df7d3932a3c0ff0577e51: 7 atomic commits strengthening all 7 Verus postconditions, whole-string UTF-8/alphabet provenance on PatternId/TaskId/ArtifactDigest, and CompiledBudget MissingTask model check + @PLAN-09. cargo xtask ci, verus (verus and verus,serde across all 9 crates; symbiote-plan 162 verified), deny, primitive-audit, and 100% new-code coverage PASS.'
 - id: T-MODEL-STATE-SPACE-MINIMIZE
   title: Collapse TaskBinding and CompiledStepSummary to role enums and tighten standalone plan/guard constructors
   description: 'Astra MODEL.md Sections 1-2 + Verus audit Section 4: (1) collapse TaskBinding (384 -> 18) and CompiledStepSummary (96 -> 4) into closed tagged enums where role determines payload by construction; (2) derive trusted PlanTopology/CompiledBudget from validated TaskGraph (eliminating impossible standalone tuples); (3) close standalone Serde holes on SessionDisposition (non-empty Selected/Stuck); (4) make Guard serialization distinguish None vs Some(None).'
