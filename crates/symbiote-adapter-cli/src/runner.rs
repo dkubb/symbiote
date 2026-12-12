@@ -16,8 +16,11 @@ use std::process::{Command, Stdio};
 /// Maximum number of command-line arguments permitted in [`CommandArgs`].
 pub const MAX_COMMAND_ARGS: usize = 128;
 
-/// Maximum UTF-8 byte length permitted in [`CommandStdin`] (`256 KiB`).
-pub const MAX_COMMAND_STDIN_BYTES: usize = 262_144;
+/// Maximum UTF-8 byte length permitted in [`CommandStdin`] (`2 MiB`).
+///
+/// Sized strictly above the worst-case escaped `curl -K -` stdin config
+/// carrying maximum-size `EndpointUrl`, `MAX_HTTP_HEADERS`, and `HttpBody`.
+pub const MAX_COMMAND_STDIN_BYTES: usize = 2_097_152;
 
 #[verin::domain(normalize(trim_ascii), bytes(1..=256), printable_line)]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -256,7 +259,7 @@ impl schemars::JsonSchema for CommandArgs {
     }
 }
 
-#[verin::domain(bytes(0..=262_144))]
+#[verin::domain(bytes(0..=2_097_152))]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct ValidCommandStdin(String);
 
@@ -272,7 +275,7 @@ impl fmt::Display for CommandStdinError {
 
 impl core::error::Error for CommandStdinError {}
 
-/// Bounded UTF-8 payload written to child process standard input (`0..=262_144` bytes).
+/// Bounded UTF-8 payload written to child process standard input (`0..=2_097_152` bytes).
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CommandStdin {
     inner: String,

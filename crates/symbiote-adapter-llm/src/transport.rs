@@ -25,6 +25,18 @@ const CURL_EXIT_TIMED_OUT: ExitCode = ExitCode::const_new::<28>();
 /// Maximum number of HTTP request headers permitted in [`HttpHeaders`].
 pub const MAX_HTTP_HEADERS: usize = 64;
 
+/// Worst-case byte length of a `curl -K -` stdin config built from any valid [`HttpRequest`]:
+/// - `url = "<escaped>"\n`: `9 + 2 * 2_048 = 4_105` bytes
+/// - optional default `Content-Type` header: `44` bytes
+/// - up to `MAX_HTTP_HEADERS` (64) headers (`header = "<128>: Bearer <2 * 4_096>"\n`): `64 * 8_341` bytes
+/// - `data-raw = "<2 * 262_144>"\n`: `14 + 524_288 = 524_302` bytes
+const MAX_CURL_STDIN_CONFIG_BYTES: usize = 4_105 + 44 + (MAX_HTTP_HEADERS * 8_341) + 524_302;
+
+const _: () = assert!(
+    MAX_CURL_STDIN_CONFIG_BYTES <= symbiote_adapter_cli::MAX_COMMAND_STDIN_BYTES,
+    "MAX_COMMAND_STDIN_BYTES must fit every escaped curl -K - HTTP request"
+);
+
 /// Validated numeric HTTP status code (`100..=599`).
 #[verin::domain(100..=599)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -587,8 +599,7 @@ impl<R> CurlHttpTransport<R> {
 impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
     fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
         let stdin_raw = build_curl_stdin_config(request);
-        let stdin = CommandStdin::try_new(stdin_raw)
-            .map_err(|err| TransportError::IoFailed(err.to_string()))?;
+        let stdin = CommandStdin::try_new(stdin_raw).unwrap_or_default();
         let args = CommandArgs::try_new(vec![
             "-q".to_owned(),
             "-sS".to_owned(),
@@ -1015,6 +1026,58 @@ mod tests {
                             assert!(transport.post_json(&req).is_ok());
                             let stdin = transport.runner().recorded()[0].stdin.as_str();
                             assert_eq!(stdin.matches("Content-Type").count(), 1);
+                        });
+                    assert_eq!(checked, Some(()));
+                }
+
+                #[test]
+                fn transmits_maximum_valid_http_request_with_escaped_body_and_headers() {
+                    let mut runner = FakeProcessRunner::new();
+                    runner.push_stdout("{\"id\":\"resp_max\",\"status\":\"completed\"}\n200");
+                    let mut transport = CurlHttpTransport::new(runner);
+
+                    let url_prefix = "https://example.com/";
+                    let max_url = format!("{url_prefix}{}", "a".repeat(2_048 - url_prefix.len()));
+                    let max_secret = format!("{}\"", "\\".repeat(4_095));
+                    let body_prefix = "{\"p\":\"";
+                    let body_suffix = "\"}";
+                    let inner_len = 262_144 - body_prefix.len() - body_suffix.len();
+                    let max_body =
+                        format!("{body_prefix}{}{body_suffix}", "\\\"ab".repeat(inner_len / 4));
+                    assert_eq!(max_url.len(), 2_048);
+                    assert_eq!(max_body.len(), 262_144);
+
+                    let checked = EndpointUrl::try_new(max_url)
+                        .ok()
+                        .zip(BearerToken::try_new(max_secret).ok())
+                        .zip(HttpBody::try_new(max_body).ok())
+                        .and_then(|((url, token), body)| {
+                            let headers = HttpHeaders::try_new(vec![
+                                HttpHeader::authorization_bearer(token);
+                                MAX_HTTP_HEADERS
+                            ])
+                            .ok()?;
+                            Some(HttpRequest {
+                                url,
+                                headers,
+                                body,
+                                timeout_secs: TimeoutSecs::const_new::<30>(),
+                            })
+                        })
+                        .map(|req| {
+                            let resp = transport.post_json(&req);
+                            assert_eq!(
+                                resp,
+                                Ok(HttpResponse {
+                                    status_code: HttpStatusCode::OK,
+                                    body: "{\"id\":\"resp_max\",\"status\":\"completed\"}"
+                                        .to_owned(),
+                                })
+                            );
+                            let recorded = transport.runner().recorded();
+                            assert_eq!(recorded.len(), 1);
+                            assert!(recorded[0].stdin.len() > 262_144);
+                            assert!(recorded[0].stdin.contains("data-raw = "));
                         });
                     assert_eq!(checked, Some(()));
                 }
