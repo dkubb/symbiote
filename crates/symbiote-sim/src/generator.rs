@@ -10,11 +10,11 @@ use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, composite_step,
     fan_out_join, guarded_branch, sequence, with_terminal_branch,
 };
-use symbiote_context::{Context, ContextStore};
-use symbiote_kernel::{CapabilityId, Fact, SessionId};
+use symbiote_context::{Context, ContextId, ContextStore};
+use symbiote_kernel::{CapabilityId, Fact, KernelToken, SessionId};
 use symbiote_petri::{
-    GuardTag, InputPort, MAX_OUTPUT_PLACES, PetriNet, PlaceId, Transition, TransitionId,
-    WorkflowNet,
+    FireError, GuardTag, InputPort, MAX_OUTPUT_PLACES, Marking, PetriNet, PlaceId, Transition,
+    TransitionId, WorkflowNet,
 };
 use symbiote_runtime::{
     Coordinator, DeterministicEnv, EventLogStore, ExpansionProposal, RuntimeError, TickKind,
@@ -1092,6 +1092,125 @@ fn handle_progressed_fact<R: Ranker>(
     Ok(())
 }
 
+fn sim_kernel_token(seq: u64, ctx: ContextId, tag: GuardTag) -> Option<KernelToken> {
+    let origin = symbiote_event_log::EventId::try_new(1, seq).ok()?;
+    Some(KernelToken::new(origin, ctx, tag))
+}
+
+fn verify_petri_fire_error_boundaries() -> bool {
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let t_id = TransitionId::const_new::<1>();
+    let missing_tid = TransitionId::const_new::<99>();
+    let Ok(t_dup) = Transition::try_atomic(
+        t_id,
+        vec![
+            InputPort::dependency(p1, None),
+            InputPort::dependency(p1, Some(TAG_SAME_PLACE_GUARDED)),
+        ],
+        vec![p2],
+        CapabilityId::const_new::<1>(),
+    ) else {
+        return false;
+    };
+    let Ok(net) = PetriNet::try_new(vec![p1, p2], vec![t_dup]) else {
+        return false;
+    };
+    let Ok(wf) = WorkflowNet::try_new(net, p1, p2, Vec::new()) else {
+        return false;
+    };
+    let (Some(tok1), Some(tok2), Some(produced)) = (
+        sim_kernel_token(1, ContextId::const_new::<10>(), GuardTag::const_new::<1>()),
+        sim_kernel_token(2, ContextId::const_new::<20>(), TAG_SAME_PLACE_GUARDED),
+        sim_kernel_token(3, ContextId::const_new::<30>(), GuardTag::const_new::<1>()),
+    ) else {
+        return false;
+    };
+    let mut marking: Marking<KernelToken> = Marking::empty();
+    marking.push(p1, tok1);
+    marking.push(p1, tok2);
+
+    let unknown = wf.fire(&marking, missing_tid, &[0, 1], &produced);
+    let arity = wf.fire(&marking, t_id, &[0], &produced);
+    let oob = wf.fire(&marking, t_id, &[0, 5], &produced);
+    let dup = wf.fire(&marking, t_id, &[1, 1], &produced);
+    let guard = wf.fire(&marking, t_id, &[1, 0], &produced);
+    let valid = wf.fire(&marking, t_id, &[0, 1], &produced);
+
+    matches!(&unknown, Err(FireError::UnknownTransition(_)))
+        && unknown.as_ref().is_err_and(|e| !e.to_string().is_empty())
+        && matches!(&arity, Err(FireError::InputArityMismatch { .. }))
+        && arity.as_ref().is_err_and(|e| !e.to_string().is_empty())
+        && matches!(&oob, Err(FireError::TokenIndexOutOfBounds { .. }))
+        && oob.as_ref().is_err_and(|e| !e.to_string().is_empty())
+        && matches!(&dup, Err(FireError::DuplicateTokenSelection { .. }))
+        && dup.as_ref().is_err_and(|e| !e.to_string().is_empty())
+        && matches!(&guard, Err(FireError::GuardMismatch { .. }))
+        && guard.as_ref().is_err_and(|e| !e.to_string().is_empty())
+        && valid.as_ref().is_ok_and(|out| {
+            out.consumed().len() == 2
+                && out.marking().tokens_at(p2).len() == 1
+                && out.clone().into_parts().1.len() == 2
+        })
+}
+
+fn verify_petri_fire_semantics(wf: &WorkflowNet<CapabilityId, GuardTag>) -> bool {
+    let (Some(entry_tok), Some(produced), Some(tok_a), Some(tok_b)) = (
+        sim_kernel_token(1, ContextId::const_new::<1>(), GuardTag::const_new::<1>()),
+        sim_kernel_token(2, ContextId::const_new::<2>(), GuardTag::const_new::<1>()),
+        sim_kernel_token(3, ContextId::const_new::<3>(), GuardTag::const_new::<1>()),
+        sim_kernel_token(4, ContextId::const_new::<4>(), GuardTag::const_new::<1>()),
+    ) else {
+        return false;
+    };
+    let mut marking: Marking<KernelToken> = Marking::empty();
+    marking.push(wf.entry(), entry_tok);
+
+    let Some(first_tid) = wf
+        .net()
+        .transitions()
+        .iter()
+        .find(|t| t.inputs().len() == 1 && t.inputs()[0].place() == wf.entry())
+        .map(Transition::id)
+    else {
+        return true;
+    };
+    if !wf.is_enabled(&marking, first_tid, &[0]) {
+        return false;
+    }
+    let Ok(outcome) = wf.fire(&marking, first_tid, &[0], &produced) else {
+        return false;
+    };
+    let (after_first, consumed) = outcome.into_parts();
+    if consumed.len() != 1 {
+        return false;
+    }
+
+    // Check commutation whenever two input-disjoint single-input transitions are concurrently enabled.
+    let enabled: Vec<(TransitionId, PlaceId)> = wf
+        .net()
+        .transitions()
+        .iter()
+        .filter(|t| t.inputs().len() == 1 && wf.is_enabled(&after_first, t.id(), &[0]))
+        .map(|t| (t.id(), t.inputs()[0].place()))
+        .collect();
+    if enabled.len() >= 2 && enabled[0].1 != enabled[1].1 {
+        let ab = wf
+            .fire(&after_first, enabled[0].0, &[0], &tok_a)
+            .and_then(|o| wf.fire(o.marking(), enabled[1].0, &[0], &tok_b));
+        let ba = wf
+            .fire(&after_first, enabled[1].0, &[0], &tok_b)
+            .and_then(|o| wf.fire(o.marking(), enabled[0].0, &[0], &tok_a));
+        if let (Ok(ab_out), Ok(ba_out)) = (ab, ba)
+            && ab_out.marking() != ba_out.marking()
+        {
+            return false;
+        }
+    }
+
+    verify_petri_fire_error_boundaries()
+}
+
 /// Generate a random valid [`GeneratedWorld`] from `seed`, execute it under
 /// bimodal chaos + crash recovery + variable-latency/hostile worker delivery +
 /// 15-field replay confluence, and verify differential root-exit `Context`
@@ -1103,6 +1222,11 @@ fn handle_progressed_fact<R: Ranker>(
 /// checking, replay confluence, or differential policy equivalence fails.
 pub fn run_generated_workflow_chaos(seed: u64) -> Result<GeneratedChaosReport, SimError> {
     let world = generate_world(seed).ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
+    if !verify_petri_fire_semantics(&world.workflow) {
+        return Err(SimError::Oracle(crate::oracle::OracleError::StateMismatch {
+            field: "petri_fire_semantics",
+        }));
+    }
     let chaos_metrics = match world.ranker {
         RankerKind::CausalFifo => {
             execute_generated_with_ranker(&world, world.capacity, &CausalFifoRanker, false)?
