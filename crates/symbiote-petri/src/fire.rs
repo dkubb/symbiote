@@ -163,6 +163,14 @@ impl<A, G> PetriNet<A, G> {
     /// Consumed tokens are returned in declared input-port order. `produced_token`
     /// is inserted into every declared output `Place` in canonical ascending order.
     ///
+    /// Two enabled transitions `A` and `B` commute with fixed saved `selected_indices`
+    /// on canonical `Marking`s when neither reads a `Place` written or read by the
+    /// other (`(inputs(A) U outputs(A)) ∩ inputs(B) = ∅` and
+    /// `(inputs(B) U outputs(B)) ∩ inputs(A) = ∅`). When one writes into an input
+    /// `Place` of the other, canonical insertion can shift saved indices; re-selecting
+    /// the target tokens by value commutes for all input-disjoint transitions, and
+    /// multiset token counts commute in both cases.
+    ///
     /// # Errors
     ///
     /// Returns [`FireError`] when the transition is unknown, selection arity
@@ -216,6 +224,9 @@ impl<A, G> WorkflowNet<A, G> {
     }
 
     /// Fire `transition_id` in this `WorkflowNet`, returning the new `Marking` and consumed tokens.
+    ///
+    /// Fixed-index commutation holds for transitions without input or cross-write/input
+    /// overlap; value-selected firing commutes for all input-disjoint transitions.
     ///
     /// # Errors
     ///

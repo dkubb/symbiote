@@ -634,9 +634,11 @@ fn petri_09_fire_rejects_invalid_selections() -> TestResult {
     Ok(())
 }
 
-/// Scenario `@PETRI-10`: Firing two input-disjoint enabled transitions commutes on multiset counts.
+/// Scenario `@PETRI-10`: Independent transitions commute with fixed indices, while
+/// cross-writing input-disjoint transitions commute on multiset counts and by token value.
 #[test]
 fn petri_10_input_disjoint_transitions_commute() -> TestResult {
+    // Independent pair: (inputs(T1) U outputs(T1)) ∩ inputs(T2) == ∅ and symmetrically.
     let t1 = Transition::try_atomic(t(1), vec![dep_un(p(1))], vec![p(3)], "left")?;
     let t2 = Transition::try_atomic(t(2), vec![dep_un(p(2))], vec![p(3), p(4)], "right")?;
     let net = PetriNet::try_new(vec![p(1), p(2), p(3), p(4)], vec![t1, t2])?;
@@ -654,6 +656,62 @@ fn petri_10_input_disjoint_transitions_commute() -> TestResult {
     for place in [p(1), p(2), p(3), p(4)] {
         assert_eq!(ab.marking().count_at(place), ba.marking().count_at(place));
     }
+
+    // Cross-writing input-disjoint pair: A reads P1 and writes 10 to P2; B reads P2 (holding 20).
+    let t_a = Transition::try_atomic(t(1), vec![dep_un(p(1))], vec![p(2)], "write_p2")?;
+    let t_b = Transition::try_atomic(t(2), vec![dep_un(p(2))], vec![p(3)], "read_p2")?;
+    let cross_net = PetriNet::try_new(vec![p(1), p(2), p(3)], vec![t_a, t_b])?;
+
+    let input_a = ColoredToken::new(1u32, 1u32, g(1));
+    let existing_b = ColoredToken::new(20u32, 20u32, g(1));
+    let emitted_a = ColoredToken::new(10u32, 10u32, g(1));
+    let emitted_b = ColoredToken::new(30u32, 30u32, g(1));
+
+    let mut cross_m0 = Marking::empty();
+    cross_m0.push(p(1), input_a);
+    cross_m0.push(p(2), existing_b);
+
+    // Fixed saved index [0] diverges on token identity because canonical insertion shifts 20 -> index 1.
+    let fixed_ab = cross_net.fire(
+        cross_net.fire(&cross_m0, t(1), &[0], &emitted_a)?.marking(),
+        t(2),
+        &[0],
+        &emitted_b,
+    )?;
+    let fixed_ba = cross_net.fire(
+        cross_net.fire(&cross_m0, t(2), &[0], &emitted_b)?.marking(),
+        t(1),
+        &[0],
+        &emitted_a,
+    )?;
+    assert_eq!(fixed_ab.marking().tokens_at(p(2)), &[existing_b]);
+    assert_eq!(fixed_ba.marking().tokens_at(p(2)), &[emitted_a]);
+    assert_ne!(fixed_ab.marking(), fixed_ba.marking());
+    for place in [p(1), p(2), p(3)] {
+        assert_eq!(fixed_ab.marking().count_at(place), fixed_ba.marking().count_at(place));
+    }
+
+    // Re-selecting existing_b by value commutes to identical canonical Markings in both orders.
+    let after_a = cross_net.fire(&cross_m0, t(1), &[0], &emitted_a)?;
+    let idx_b_after_a = after_a
+        .marking()
+        .tokens_at(p(2))
+        .iter()
+        .position(|tok| *tok == existing_b)
+        .ok_or("existing_b missing after firing A")?;
+    let val_ab = cross_net.fire(after_a.marking(), t(2), &[idx_b_after_a], &emitted_b)?;
+
+    let idx_b_initial = cross_m0
+        .tokens_at(p(2))
+        .iter()
+        .position(|tok| *tok == existing_b)
+        .ok_or("existing_b missing in initial marking")?;
+    let after_b = cross_net.fire(&cross_m0, t(2), &[idx_b_initial], &emitted_b)?;
+    let val_ba = cross_net.fire(after_b.marking(), t(1), &[0], &emitted_a)?;
+
+    assert_eq!(val_ab.marking(), val_ba.marking());
+    assert_eq!(val_ab.consumed(), &[existing_b]);
+    assert_eq!(after_b.consumed(), &[existing_b]);
     Ok(())
 }
 
@@ -701,6 +759,53 @@ proptest! {
                     prop_assert_eq!(ab.marking(), ba.marking());
                     for place in [p(1), p(2), p(3), p(4)] {
                         prop_assert_eq!(ab.marking().count_at(place), ba.marking().count_at(place));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prop_fire_value_selected_commutes_under_cross_write(
+        p1_vals in prop::collection::vec(1u32..=100, 1..=5),
+        p2_vals in prop::collection::vec(1u32..=100, 1..=5),
+        a_out_val in 1u32..=100,
+        b_out_val in 1u32..=100,
+        pick_a_raw in 0usize..=10,
+        pick_b_raw in 0usize..=10,
+    ) {
+        let t_a = Transition::try_atomic(t(1), vec![dep_un(p(1))], vec![p(2)], "write_p2");
+        let t_b = Transition::try_atomic(t(2), vec![dep_un(p(2))], vec![p(3)], "read_p2");
+        if let (Ok(t_a), Ok(t_b)) = (t_a, t_b)
+            && let Ok(net) = PetriNet::try_new(vec![p(1), p(2), p(3)], vec![t_a, t_b])
+        {
+            let mut m = Marking::empty();
+            for &v in &p1_vals {
+                m.push(p(1), ColoredToken::new(v, v, g(1)));
+            }
+            for &v in &p2_vals {
+                m.push(p(2), ColoredToken::new(v, v, g(1)));
+            }
+            let target_a = m.tokens_at(p(1))[pick_a_raw % m.count_at(p(1))];
+            let target_b = m.tokens_at(p(2))[pick_b_raw % m.count_at(p(2))];
+            let prod_a = ColoredToken::new(a_out_val, a_out_val, g(1));
+            let prod_b = ColoredToken::new(b_out_val, b_out_val, g(1));
+
+            let idx_a0 = m.tokens_at(p(1)).iter().position(|tok| *tok == target_a);
+            let idx_b0 = m.tokens_at(p(2)).iter().position(|tok| *tok == target_b);
+            if let (Some(ia0), Some(ib0)) = (idx_a0, idx_b0)
+                && let (Ok(fa), Ok(fb)) =
+                    (net.fire(&m, t(1), &[ia0], &prod_a), net.fire(&m, t(2), &[ib0], &prod_b))
+            {
+                let ib1 = fa.marking().tokens_at(p(2)).iter().position(|tok| *tok == target_b);
+                let ia1 = fb.marking().tokens_at(p(1)).iter().position(|tok| *tok == target_a);
+                prop_assert!(ib1.is_some() && ia1.is_some());
+                if let (Some(ib1), Some(ia1)) = (ib1, ia1) {
+                    let ab = net.fire(fa.marking(), t(2), &[ib1], &prod_b);
+                    let ba = net.fire(fb.marking(), t(1), &[ia1], &prod_a);
+                    prop_assert!(ab.is_ok() && ba.is_ok());
+                    if let (Ok(ab), Ok(ba)) = (ab, ba) {
+                        prop_assert_eq!(ab.marking(), ba.marking());
                     }
                 }
             }

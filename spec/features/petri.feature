@@ -75,10 +75,13 @@ Feature: Constrained Colored PetriNet and Hierarchical WorkflowNet
       Then enablement returns false and firing returns the matching FireError
 
     @PETRI-10
-    Scenario: Input-disjoint transitions commute on canonical Markings and multiset token counts
+    Scenario: Independent transitions commute with fixed indices and input-disjoint transitions commute by token value
       Given a valid PetriNet with two enabled transitions reading disjoint input places
-      When both transitions fire in either order
+      When neither transition writes to the other transition's input places and both fire with fixed indices in either order
       Then both orders produce identical canonical Markings and token counts at every Place
+      When one transition writes a smaller Token to the other transition's input Place
+      Then fixed-index firing diverges on Token identity while multiset counts remain equal
+      And value-selected firing produces identical canonical Markings in either order
 
   Rule: Splice immutably installs a validated child WorkflowNet with fresh identifiers
 

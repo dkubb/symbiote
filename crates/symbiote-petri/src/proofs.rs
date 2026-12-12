@@ -358,9 +358,13 @@ verin::verus! {
         }
     }
 
-    /// Prove the diamond commutation law for two input-disjoint enabled transitions:
-    /// firing `a` then `b` preserves mutual enablement and yields the exact same
-    /// multiset marking as firing `b` then `a`.
+    /// Prove the multiset token-count diamond commutation law for two input-disjoint
+    /// enabled transitions: firing `a` then `b` preserves mutual enablement and yields
+    /// the exact same per-place token counts (`Map<u16, nat>`) as firing `b` then `a`.
+    ///
+    /// On colored canonical `Marking<T>` values, fixed-index firing additionally requires
+    /// no cross-write into the other transition's input places so canonical insertion does
+    /// not shift saved indices; value-selected firing commutes for all input-disjoint pairs.
     pub proof fn fire_disjoint_commutes(
         m: Map<u16, nat>,
         in_a: Seq<u16>,
