@@ -1,17 +1,15 @@
 //! Steppable `Runtime` `Coordinator` wiring kernel, scheduler, and five effect ports.
 
 use core::fmt;
-use std::collections::BTreeMap;
 
 use symbiote_atlas::PatternCatalog;
 use symbiote_context::{Context, ContextError, ContextId, ContextStore};
 use symbiote_event_log::{Accepted, EventId, ProducerId, Proposal, Refusal};
 use symbiote_kernel::{
-    CapabilityId, Command, ExecutionState, ExecutionView, Fact, FailureKind, INITIAL_REVISION_ID,
-    JobId, KernelError, KernelToken, ROOT_SCOPE_ID, ReadyTransition, RevisionId, ScopeInstanceId,
-    SessionId, UnmatchedDataToken,
+    CapabilityId, Command, ExecutionState, ExecutionView, Fact, FailureKind, JobId, KernelError,
+    KernelToken, ReadyTransition, SessionId, UnmatchedDataToken,
 };
-use symbiote_petri::{GuardTag, PortKind, TransitionBody, TransitionId, WorkflowNet};
+use symbiote_petri::{GuardTag, PortKind, WorkflowNet};
 use symbiote_scheduler::{
     CausalFifoRanker, Ranker, SchedulerPolicy, SessionDisposition, plan_submissions,
 };
@@ -539,24 +537,15 @@ where
     }
 }
 
-fn composite_child_workflow(
-    body: &TransitionBody<CapabilityId, GuardTag>,
-) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
-    match body {
-        TransitionBody::Composite(child) => Some((**child).clone()),
-        TransitionBody::Atomic(_) => None,
-    }
-}
-
 fn derive_composite_entry_input<Item: Clone + Eq>(
     view: ExecutionView<'_>,
     ready: &ReadyTransition,
     contexts: &ContextStore<Item>,
 ) -> Result<(Context<Item>, GuardTag), RuntimeError> {
-    active_workflow_for_scope(view, ready.scope)
+    view.scope_workflow(ready.scope)
         .ok_or(RuntimeError::Kernel(KernelError::UnknownScope(ready.scope)))
         .and_then(|workflow| {
-            workflow.net().transition(ready.transition).cloned().ok_or(RuntimeError::Kernel(
+            workflow.net().transition(ready.transition).ok_or(RuntimeError::Kernel(
                 KernelError::ExpectedCompositeTransition(ready.transition),
             ))
         })
@@ -607,68 +596,6 @@ fn derive_composite_entry_input<Item: Clone + Eq>(
                         })
                 })
         })
-}
-
-fn active_workflow_for_scope(
-    view: ExecutionView<'_>,
-    target_scope: ScopeInstanceId,
-) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
-    let mut workflows: BTreeMap<ScopeInstanceId, WorkflowNet<CapabilityId, GuardTag>> =
-        BTreeMap::new();
-    let mut prior: BTreeMap<(ScopeInstanceId, RevisionId), WorkflowNet<CapabilityId, GuardTag>> =
-        BTreeMap::new();
-    let mut revisions: BTreeMap<ScopeInstanceId, RevisionId> = BTreeMap::new();
-    let mut pending: BTreeMap<EventId, (TransitionId, WorkflowNet<CapabilityId, GuardTag>)> =
-        BTreeMap::new();
-
-    for accepted in view.event_log().accepted() {
-        match accepted.payload() {
-            Fact::SessionStarted { workflow, .. } => {
-                drop(workflows.insert(ROOT_SCOPE_ID, workflow.clone()));
-                let _ = revisions.insert(ROOT_SCOPE_ID, INITIAL_REVISION_ID);
-            }
-            Fact::CompositeEntered {
-                parent_scope,
-                child_scope,
-                parent_revision,
-                transition,
-                ..
-            } => {
-                let child_wf = prior
-                    .get(&(*parent_scope, *parent_revision))
-                    .or_else(|| workflows.get(parent_scope))
-                    .and_then(|wf| wf.net().transition(*transition))
-                    .and_then(|tr| composite_child_workflow(tr.body()));
-                let _ = child_wf.map(|child| {
-                    drop(workflows.insert(*child_scope, child));
-                    let _ = revisions.insert(*child_scope, INITIAL_REVISION_ID);
-                });
-            }
-            Fact::JobSucceeded { job, proposed_expansion: Some(child_wf), .. } => {
-                let _ = view.job(*job).map(|rec| {
-                    drop(pending.insert(accepted.id(), (rec.transition, child_wf.clone())));
-                });
-            }
-            Fact::SpliceAdmitted { scope, source_result_event, new_revision, .. } => {
-                let spliced = pending
-                    .remove(source_result_event)
-                    .zip(workflows.get(scope))
-                    .and_then(|((target_tr, child_wf), current_wf)| {
-                        current_wf.splice(target_tr, &child_wf).ok()
-                    });
-                let _ = spliced.map(|spliced_wf| {
-                    let prev_rev = revisions.get(scope).copied().unwrap_or(INITIAL_REVISION_ID);
-                    let next_wf = spliced_wf.into_workflow();
-                    let _ = workflows.insert(*scope, next_wf).map(|prev_wf| {
-                        drop(prior.insert((*scope, prev_rev), prev_wf));
-                    });
-                    let _ = revisions.insert(*scope, *new_revision);
-                });
-            }
-            _ => {}
-        }
-    }
-    workflows.remove(&target_scope)
 }
 
 #[cfg(test)]
@@ -1397,13 +1324,6 @@ mod tests {
 
         #[test]
         fn propagates_store_and_context_errors() {
-            assert_eq!(
-                crate::coordinator::composite_child_workflow(
-                    &symbiote_petri::TransitionBody::Atomic(CapabilityId::const_new::<1>()),
-                ),
-                None
-            );
-
             let load_err = Coordinator::recover(
                 FailingStore::new(true, false, false),
                 InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
@@ -1599,13 +1519,6 @@ mod tests {
                     );
                 });
                 assert_eq!(checked_replay, Some(()));
-                assert_eq!(
-                    crate::coordinator::active_workflow_for_scope(
-                        replay_coord.view(),
-                        ScopeInstanceId::const_new::<99>(),
-                    ),
-                    None
-                );
             });
             assert_eq!(checked, Some(()));
         }
