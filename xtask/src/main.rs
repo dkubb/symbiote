@@ -1,0 +1,513 @@
+//! Self-hosted repository automation for `symbiote`.
+
+#![forbid(unsafe_code)]
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+
+/// Supported `cargo xtask` subcommands.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskCommand {
+    /// Type-check workspace and `xtask`.
+    #[verin(wire = "check")]
+    Check,
+    /// Check formatting across workspace and `xtask`.
+    #[verin(wire = "fmt-check")]
+    FmtCheck,
+    /// Run Clippy across workspace and `xtask`.
+    #[verin(wire = "lint")]
+    Lint,
+    /// Run unit, integration, and doc tests.
+    #[verin(wire = "test")]
+    Test,
+    /// Check Markdown files with `mado`.
+    #[verin(wire = "docs")]
+    Docs,
+    /// Build rustdoc with warnings denied.
+    #[verin(wire = "doc-build")]
+    DocBuild,
+    /// Verify AST hygiene, layer isolation, and TCB manifest.
+    #[verin(wire = "verify")]
+    Verify,
+    /// Run Verus formal verification on Verus-enabled crates.
+    #[verin(wire = "verus")]
+    Verus,
+    /// Run LLVM-cov coverage summary across the workspace.
+    #[verin(wire = "coverage")]
+    Coverage,
+    /// Run `cargo-deny` supply-chain checks.
+    #[verin(wire = "deny")]
+    Deny,
+    /// Run the full PR verification gate.
+    #[verin(wire = "ci")]
+    Ci,
+}
+
+fn main() -> ExitCode {
+    let mut args = env::args().skip(1);
+    let Some(raw_cmd) = args.next() else {
+        print_usage();
+        return ExitCode::FAILURE;
+    };
+
+    let Ok(cmd) = TaskCommand::parse(&raw_cmd) else {
+        eprintln!("unknown xtask command: `{raw_cmd}`");
+        print_usage();
+        return ExitCode::FAILURE;
+    };
+
+    let repo_root = match resolve_repo_root() {
+        Ok(path) => path,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match dispatch(cmd, &repo_root) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("xtask `{}` failed: {err}", cmd.as_str());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn print_usage() {
+    eprintln!("Usage: cargo xtask <command>");
+    eprintln!("Commands:");
+    for variant in TaskCommand::members() {
+        eprintln!("  {}", variant.as_str());
+    }
+}
+
+fn resolve_repo_root() -> Result<PathBuf, String> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest_dir
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "xtask manifest has no parent repository directory".to_owned())
+}
+
+fn dispatch(cmd: TaskCommand, repo_root: &Path) -> Result<(), String> {
+    match cmd {
+        TaskCommand::Check => run_check(repo_root),
+        TaskCommand::FmtCheck => run_fmt_check(repo_root),
+        TaskCommand::Lint => run_lint(repo_root),
+        TaskCommand::Test => run_test(repo_root),
+        TaskCommand::Docs => run_docs(repo_root),
+        TaskCommand::DocBuild => run_doc_build(repo_root),
+        TaskCommand::Verify => run_verify(repo_root),
+        TaskCommand::Verus => run_verus(repo_root),
+        TaskCommand::Coverage => run_coverage(repo_root),
+        TaskCommand::Deny => run_deny(repo_root),
+        TaskCommand::Ci => {
+            run_fmt_check(repo_root)?;
+            run_check(repo_root)?;
+            run_lint(repo_root)?;
+            run_test(repo_root)?;
+            run_docs(repo_root)?;
+            run_doc_build(repo_root)?;
+            run_verify(repo_root)?;
+            run_verus(repo_root)
+        }
+    }
+}
+
+fn run_status(
+    repo_root: &Path,
+    program: &str,
+    args: &[&str],
+    envs: &[(&str, String)],
+) -> Result<(), String> {
+    let mut command = Command::new(program);
+    command.current_dir(repo_root).args(args).stdin(Stdio::inherit());
+    for (k, v) in envs {
+        command.env(k, v);
+    }
+    let status = command.status().map_err(|err| format!("failed to spawn `{program}`: {err}"))?;
+    if !status.success() {
+        return Err(format!("`{program} {}` exited with {status}", args.join(" ")));
+    }
+    Ok(())
+}
+
+fn run_check(repo_root: &Path) -> Result<(), String> {
+    run_status(repo_root, "cargo", &["check", "--workspace", "--all-targets"], &[])?;
+    run_status(
+        repo_root,
+        "cargo",
+        &["check", "--manifest-path", "xtask/Cargo.toml", "--all-targets"],
+        &[],
+    )
+}
+
+fn run_fmt_check(repo_root: &Path) -> Result<(), String> {
+    run_status(repo_root, "cargo", &["fmt", "--all", "--", "--check"], &[])?;
+    run_status(
+        repo_root,
+        "cargo",
+        &["fmt", "--manifest-path", "xtask/Cargo.toml", "--", "--check"],
+        &[],
+    )
+}
+
+fn run_lint(repo_root: &Path) -> Result<(), String> {
+    run_status(
+        repo_root,
+        "cargo",
+        &["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
+        &[],
+    )?;
+    run_status(
+        repo_root,
+        "cargo",
+        &["clippy", "--manifest-path", "xtask/Cargo.toml", "--all-targets", "--", "-D", "warnings"],
+        &[],
+    )
+}
+
+fn has_library_crates(repo_root: &Path) -> bool {
+    let crates_dir = repo_root.join("crates");
+    fs::read_dir(&crates_dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| entry.path().join("src/lib.rs").is_file())
+    })
+}
+
+fn run_test(repo_root: &Path) -> Result<(), String> {
+    run_status(repo_root, "cargo", &["test", "--workspace", "--all-targets"], &[])?;
+    if has_library_crates(repo_root) {
+        run_status(repo_root, "cargo", &["test", "--workspace", "--doc"], &[])?;
+    }
+    run_status(repo_root, "cargo", &["test", "--manifest-path", "xtask/Cargo.toml"], &[])
+}
+
+fn run_docs(repo_root: &Path) -> Result<(), String> {
+    run_status(repo_root, "mado", &["check", "."], &[])
+}
+
+fn run_doc_build(repo_root: &Path) -> Result<(), String> {
+    run_status(
+        repo_root,
+        "cargo",
+        &["doc", "--no-deps", "--workspace"],
+        &[("RUSTDOCFLAGS", "-D warnings".to_owned())],
+    )
+}
+
+fn run_coverage(repo_root: &Path) -> Result<(), String> {
+    run_status(
+        repo_root,
+        "cargo",
+        &["llvm-cov", "--workspace", "--all-targets", "--summary-only"],
+        &[],
+    )
+}
+
+fn run_deny(repo_root: &Path) -> Result<(), String> {
+    run_status(repo_root, "cargo", &["deny", "check"], &[])
+}
+
+fn run_verify(repo_root: &Path) -> Result<(), String> {
+    check_no_python(repo_root)?;
+    check_tcb_manifest(repo_root)?;
+    check_rust_hygiene(repo_root)?;
+    check_tier0_isolation(repo_root)?;
+    println!("verify: passed no-Python, TCB manifest, AST hygiene, and Tier 0 isolation");
+    Ok(())
+}
+
+fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    let entries = fs::read_dir(dir)
+        .map_err(|err| format!("failed to read directory `{}`: {err}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("failed to read entry: {err}"))?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(name_str.as_ref(), ".git" | "target" | ".tools" | "mutants.out") {
+            continue;
+        }
+        if path.is_dir() {
+            collect_files(&path, out)?;
+        } else {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn check_no_python(repo_root: &Path) -> Result<(), String> {
+    let mut files = Vec::new();
+    collect_files(repo_root, &mut files)?;
+    for file in files {
+        if file.extension().and_then(|e| e.to_str()) == Some("py") {
+            return Err(format!("Python script forbidden: `{}`", file.display()));
+        }
+    }
+    Ok(())
+}
+
+fn check_tcb_manifest(repo_root: &Path) -> Result<(), String> {
+    let manifest = repo_root.join("docs/verification.md");
+    if !manifest.is_file() {
+        return Err(format!("missing TCB manifest `{}`", manifest.display()));
+    }
+    Ok(())
+}
+
+fn check_rust_hygiene(repo_root: &Path) -> Result<(), String> {
+    const FORBIDDEN_PATTERNS: &[&str] = &[
+        "#[coverage(off)]",
+        "admit(",
+        "assume(",
+        "assume_",
+        "exec_spec_unverified",
+        "inline_air_stmt",
+        "#[verifier::external_body]",
+    ];
+
+    for root in ["crates", "apps"] {
+        let mut files = Vec::new();
+        collect_files(&repo_root.join(root), &mut files)?;
+        for file in files {
+            if file.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let content = fs::read_to_string(&file)
+                .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
+            for pattern in FORBIDDEN_PATTERNS {
+                if content.contains(pattern) {
+                    return Err(format!(
+                        "forbidden pattern `{pattern}` found in `{}`",
+                        file.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_tier0_isolation(repo_root: &Path) -> Result<(), String> {
+    const TIER0_CRATES: &[(&str, &[&str])] = &[
+        (
+            "symbiote-petri",
+            &["session", "revision", "context", "capability", "executor", "scheduler", "llm"],
+        ),
+        (
+            "symbiote-event-log",
+            &[
+                "petri",
+                "workflow",
+                "session",
+                "revision",
+                "context",
+                "capability",
+                "executor",
+                "scheduler",
+                "llm",
+            ],
+        ),
+        (
+            "symbiote-context",
+            &[
+                "petri",
+                "workflow",
+                "session",
+                "revision",
+                "executor",
+                "scheduler",
+                "event_log",
+                "llm",
+            ],
+        ),
+    ];
+
+    for (crate_name, banned_words) in TIER0_CRATES {
+        let crate_dir = repo_root.join("crates").join(crate_name);
+        if !crate_dir.is_dir() {
+            continue;
+        }
+        let cargo_toml = fs::read_to_string(crate_dir.join("Cargo.toml"))
+            .map_err(|err| format!("failed to read Cargo.toml for `{crate_name}`: {err}"))?;
+        for line in cargo_toml.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("symbiote-") {
+                return Err(format!("Tier 0 crate `{crate_name}` must not depend on `{trimmed}`"));
+            }
+        }
+
+        let mut src_files = Vec::new();
+        collect_files(&crate_dir.join("src"), &mut src_files)?;
+        for file in src_files {
+            if file.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let content = fs::read_to_string(&file)
+                .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
+            let lower = content.to_ascii_lowercase();
+            for word in *banned_words {
+                if contains_identifier_word(&lower, word) {
+                    return Err(format!(
+                        "Tier 0 vocabulary leak: `{word}` found in `{}`",
+                        file.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn contains_identifier_word(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    for (idx, _) in haystack.match_indices(needle) {
+        let prev_ok = idx == 0 || !is_ident_char(bytes[idx - 1]);
+        let next_idx = idx + nlen;
+        let next_ok = next_idx == bytes.len() || !is_ident_char(bytes[next_idx]);
+        if prev_ok && next_ok {
+            return true;
+        }
+    }
+    false
+}
+
+const fn is_ident_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn find_verus_dir(repo_root: &Path) -> Option<PathBuf> {
+    let candidates = [
+        repo_root.join(".tools/verus-arm64-macos"),
+        repo_root.join("../vs-next/.tools/verus-arm64-macos"),
+        PathBuf::from("/Users/dkubb/workspace/dkubb/vs-next/.tools/verus-arm64-macos"),
+    ];
+    candidates.into_iter().find(|p| p.join("cargo-verus").is_file())
+}
+
+fn discover_verus_packages(repo_root: &Path) -> Result<Vec<String>, String> {
+    let crates_dir = repo_root.join("crates");
+    if !crates_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut packages = Vec::new();
+    let entries = fs::read_dir(&crates_dir)
+        .map_err(|err| format!("failed to read `{}`: {err}", crates_dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("failed to read crate entry: {err}"))?;
+        let manifest_path = entry.path().join("Cargo.toml");
+        if !manifest_path.is_file() {
+            continue;
+        }
+        let content = fs::read_to_string(&manifest_path)
+            .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
+        if content.contains("[package.metadata.verus]") && content.contains("verify = true") {
+            let pkg_name = parse_package_name(&content)
+                .ok_or_else(|| format!("missing package name in `{}`", manifest_path.display()))?;
+            packages.push(pkg_name);
+        }
+    }
+    packages.sort();
+    Ok(packages)
+}
+
+fn parse_package_name(cargo_toml: &str) -> Option<String> {
+    let mut in_package = false;
+    for line in cargo_toml.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_package = trimmed == "[package]";
+            continue;
+        }
+        if in_package && trimmed.starts_with("name") {
+            let (_, rhs) = trimmed.split_once('=')?;
+            let value = rhs.trim().trim_matches('"');
+            if !value.is_empty() {
+                return Some(value.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn run_verus(repo_root: &Path) -> Result<(), String> {
+    let packages = discover_verus_packages(repo_root)?;
+    if packages.is_empty() {
+        println!("verus: no crates with `[package.metadata.verus] verify = true` yet");
+        return Ok(());
+    }
+
+    let mut envs = Vec::new();
+    let program = if let Some(dir) = find_verus_dir(repo_root) {
+        let existing_path = env::var("PATH").unwrap_or_default();
+        envs.push(("PATH", format!("{}:{existing_path}", dir.display())));
+        envs.push(("VERUS_Z3_PATH", dir.join("z3").display().to_string()));
+        dir.join("cargo-verus").display().to_string()
+    } else {
+        "cargo-verus".to_owned()
+    };
+
+    for pkg in packages {
+        let mut command = Command::new(&program);
+        command.current_dir(repo_root).args([
+            "verify",
+            "--features",
+            "verus",
+            "--no-default-features",
+            "--package",
+            &pkg,
+        ]);
+        for (k, v) in &envs {
+            command.env(k, v);
+        }
+        let output = command
+            .output()
+            .map_err(|err| format!("failed to run `{program}` for `{pkg}`: {err}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        print!("{stdout}");
+        eprint!("{stderr}");
+        if !output.status.success() {
+            return Err(format!("cargo-verus failed for `{pkg}`"));
+        }
+        if stdout.contains("automatically chose triggers")
+            || stderr.contains("automatically chose triggers")
+        {
+            return Err(format!("`{pkg}` emitted Verus auto-chosen trigger notes"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TaskCommand, contains_identifier_word, parse_package_name};
+
+    #[test]
+    fn command_wire_round_trip() {
+        for &cmd in TaskCommand::members() {
+            assert_eq!(TaskCommand::parse(cmd.as_str()), Ok(cmd));
+        }
+    }
+
+    #[test]
+    fn identifier_word_boundary_matching() {
+        assert!(contains_identifier_word("let session_id = 1;", "session_id"));
+        assert!(contains_identifier_word("fn run(session: u64)", "session"));
+        assert!(!contains_identifier_word("let obsession = 1;", "session"));
+    }
+
+    #[test]
+    fn parses_package_name_from_manifest() {
+        let toml = "[package]\nname = \"symbiote-petri\"\nversion = \"0.0.0\"\n";
+        assert_eq!(parse_package_name(toml).as_deref(), Some("symbiote-petri"));
+    }
+}

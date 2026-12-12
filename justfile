@@ -1,0 +1,48 @@
+set shell := ["bash", "--noprofile", "--norc", "-o", "errexit", "-o", "errtrace", "-o", "nounset", "-o", "pipefail", "-c"]
+
+default:
+    just --list
+
+# Fast type-check across workspace and xtask
+check:
+    cargo xtask check
+
+# Check rustfmt formatting across workspace and xtask
+fmt-check:
+    cargo xtask fmt-check
+
+# Run clippy across workspace and xtask
+lint:
+    cargo xtask lint
+
+# Run unit, integration, and doc tests across workspace and xtask
+test:
+    cargo xtask test
+
+# Check markdown formatting with mado
+docs:
+    cargo xtask docs
+
+# Verify rustdoc builds cleanly without warnings
+doc-build:
+    cargo xtask doc-build
+
+# Run AST hygiene, layer isolation, and TCB manifest verifier
+verify:
+    cargo xtask verify
+
+# Run Verus formal verification on all Verus-enabled workspace crates
+verus:
+    cargo xtask verus
+
+# Run workspace LLVM-cov coverage report
+coverage:
+    cargo xtask coverage
+
+# Run cargo-deny supply-chain check
+deny:
+    cargo xtask deny
+
+# Run the full local PR verification gate
+ci:
+    cargo xtask ci
