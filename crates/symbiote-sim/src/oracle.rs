@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use symbiote_context::ContextId;
 use symbiote_event_log::{Accepted, CausalRecord, EventId};
-use symbiote_kernel::{ExecutionState, ExecutionView, Fact, KernelError, ScopeRollup};
+use symbiote_kernel::{ExecutionState, ExecutionView, Fact, JobId, KernelError, ScopeRollup};
 use symbiote_petri::GuardTag;
 use symbiote_runtime::EventLogSnapshot;
 use symbiote_scheduler::Capacity;
@@ -63,6 +63,8 @@ pub struct StateFingerprint {
     pub root_exit_tokens: Vec<(EventId, ContextId, GuardTag)>,
     /// Hierarchical [`ScopeRollup`] entries in ascending `ScopeInstanceId` order.
     pub scope_rollup: Vec<ScopeRollup>,
+    /// Recorded late-notification `EventId`s per `JobId` as exposed by [`ExecutionView::late_notifications`].
+    pub late_notifications: BTreeMap<JobId, Vec<EventId>>,
 }
 
 impl StateFingerprint {
@@ -75,11 +77,18 @@ impl StateFingerprint {
             .map(|tok| (*tok.origin(), *tok.data(), *tok.tag()))
             .collect();
         root_exit_tokens.sort();
+        let mut late_notifications = BTreeMap::new();
+        for event in view.event_log().accepted() {
+            if let Fact::LateNotificationRecorded { job, .. } = event.payload() {
+                drop(late_notifications.insert(*job, view.late_notifications(*job).to_vec()));
+            }
+        }
         Self {
             admission_count: view.admission_count(),
             is_root_exited: view.is_root_exited(),
             root_exit_tokens,
             scope_rollup: view.scope_rollup(),
+            late_notifications,
         }
     }
 }
@@ -170,6 +179,9 @@ pub fn check_fingerprint_match(
     }
     if expected.scope_rollup != actual.scope_rollup {
         return Err(OracleError::StateMismatch { field: "scope_rollup" });
+    }
+    if expected.late_notifications != actual.late_notifications {
+        return Err(OracleError::StateMismatch { field: "late_notifications" });
     }
     Ok(())
 }
@@ -537,6 +549,7 @@ mod tests {
                         output_state: ScopeOutputState::Pending,
                         drain_state: ScopeDrainState::Active,
                     }],
+                    late_notifications: std::collections::BTreeMap::new(),
                 };
                 assert_eq!(check_fingerprint_match(&base, &base), Ok(()));
 
@@ -570,6 +583,13 @@ mod tests {
                 assert_eq!(
                     check_fingerprint_match(&base, &diff_rollup),
                     Err(OracleError::StateMismatch { field: "scope_rollup" })
+                );
+
+                let mut diff_late = base.clone();
+                drop(diff_late.late_notifications.insert(JobId::const_new::<1>(), vec![eid]));
+                assert_eq!(
+                    check_fingerprint_match(&base, &diff_late),
+                    Err(OracleError::StateMismatch { field: "late_notifications" })
                 );
             });
             assert_eq!(checked, Some(()));
@@ -1246,18 +1266,33 @@ mod tests {
                     let orig = st.view().event_log().accepted().to_vec();
                     let mut swapped = orig.clone();
                     let len = swapped.len();
+                    let l1 = orig[len - 2].id();
+                    let l2 = orig[len - 1].id();
                     swapped.swap(len - 2, len - 1);
                     let ids: Vec<EventId> =
                         swapped.iter().map(symbiote_event_log::Accepted::id).collect();
                     assert!(st.event_log().is_valid_causal_order(&ids));
                     let r1 = ExecutionState::replay(&orig);
                     let r2 = ExecutionState::replay(&swapped);
-                    (
-                        r1.map(|s| s.view().late_notifications(j1).to_vec()),
-                        r2.map(|s| s.view().late_notifications(j1).to_vec()),
-                    )
+                    assert_eq!(
+                        r1.as_ref().map(|s| s.view().late_notifications(j1).to_vec()),
+                        Ok(vec![l1, l2])
+                    );
+                    assert_eq!(
+                        r2.as_ref().map(|s| s.view().late_notifications(j1).to_vec()),
+                        Ok(vec![l1, l2])
+                    );
+                    let snapshot = EventLogSnapshot { accepted: orig, rejected: Vec::new() };
+                    let report = verify_replay_confluence(&snapshot, 31, 16);
+                    (report, l1, l2)
                 });
-            assert!(matches!(checked, Some((Ok(ref a), Ok(ref b))) if a == b));
+            assert!(matches!(
+                checked,
+                Some((Ok(ref rep), l1, l2))
+                    if rep.trials_passed == 16
+                        && rep.distinct_linearizations >= 2
+                        && rep.fingerprint.late_notifications.get(&j1) == Some(&vec![l1, l2])
+            ));
         }
 
         #[test]
@@ -1477,6 +1512,8 @@ mod proptests {
     }
 
     mod check_fingerprint_match {
+        use std::collections::BTreeMap;
+
         use super::*;
 
         proptest! {
@@ -1486,18 +1523,32 @@ mod proptests {
                 b_adm in 0usize..=8,
                 a_exit in any::<bool>(),
                 b_exit in any::<bool>(),
+                a_late in any::<bool>(),
+                b_late in any::<bool>(),
             ) {
+                let mut lhs_late = BTreeMap::new();
+                let mut rhs_late = BTreeMap::new();
+                if let Ok(eid) = EventId::try_new(1, 1) {
+                    if a_late {
+                        drop(lhs_late.insert(JobId::const_new::<1>(), vec![eid]));
+                    }
+                    if b_late {
+                        drop(rhs_late.insert(JobId::const_new::<1>(), vec![eid]));
+                    }
+                }
                 let lhs = StateFingerprint {
                     admission_count: a_adm,
                     is_root_exited: a_exit,
                     root_exit_tokens: Vec::new(),
                     scope_rollup: Vec::new(),
+                    late_notifications: lhs_late,
                 };
                 let rhs = StateFingerprint {
                     admission_count: b_adm,
                     is_root_exited: b_exit,
                     root_exit_tokens: Vec::new(),
                     scope_rollup: Vec::new(),
+                    late_notifications: rhs_late,
                 };
                 prop_assert_eq!(check_fingerprint_match(&lhs, &rhs).is_ok(), lhs == rhs);
             }
