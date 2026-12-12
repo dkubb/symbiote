@@ -189,3 +189,46 @@ tasks:
     revision: 5c21705754c7e12ed36e63c218ed33cdc1eeb699
     first_consumer: 5c21705754c7e12ed36e63c218ed33cdc1eeb699
   evidence: 'HEAD 443bf5a: 5 atomic commits, cargo xtask ci PASS, crate llvm-cov 96.99% regions/96.12% fns/96.71% lines (100% main.rs), live demo/chaos/25-seed dst/schema verified, 8 Gherkin scenarios.'
+- id: T-AUDIT-VERIN
+  title: Audit codebase for primitive obsession and add ast-grep xtask check
+  description: 'Maturity: publishable. Audit all crates in symbiote-2026-dec for primitive obsession and surface-hardening opportunities using verin (following surface-hardening, verin, and ast-grep skills). Write prioritized findings in docs/primitive-obsession-audit.md, add ast-grep rules under rules/ast-grep/primitive-obsession.yml, and wire cargo xtask primitive-audit (plus tests) to scan Rust sources deterministically.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-APP
+- id: T-DST-CONTINUOUS
+  title: Expand symbiote-sim DST coverage and run continuous bug-hunting sweeps
+  description: 'Maturity: publishable. Expand symbiote-sim to stress deeper harness functionality: 3-level nested hierarchies, concurrent invocations of the same composite transition, guarded conflict branching, Stuck unmatched-token diagnosis, ArtifactStore fault statuses, and fuzzing CliWorkerPort and OpenResponsesWorkerPort. Run high-seed continuous chaos sweeps and escalate any discovered bug immediately to the coordinator for dag-chart triage.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-APP
+- id: T-HARDEN-PRIMITIVES
+  title: Remediate top primitive obsession findings using verin and Verus
+  description: 'Maturity: publishable. Replace the highest-priority primitive obsession and surface-hardening findings documented by T-AUDIT-VERIN with verin refined types, closed sets, and Verus type invariants, ratcheting cargo xtask primitive-audit.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-AUDIT-VERIN
+- id: T-KERNEL-CAUSAL
+  title: Harden kernel replay causality and ExecutionView ergonomics
+  description: 'Maturity: publishable. Follow up on T-SIM DST and T-RUNTIME findings: link CancelRequested and RetryEvidenceRecorded cleanly in causal replay, expose ExecutionState::restore_rejected and ExecutionView::scope_workflow so symbiote-runtime drops its sentinel workaround and O(N) workflow scan, and add explicit optional schemars feature on symbiote-kernel. Verify with Verus proofs and cargo xtask ci.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-APP
+- id: T-PLAN-TO-PETRI
+  title: Design and prototype plan.yaml to WorkflowNet translator for self-hosted execution
+  description: 'Maturity: provisional. Translate a dag-chart plan.yaml task graph into a validated symbiote-petri WorkflowNet so Symbiote can execute and monitor task DAGs as a network of subagents.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-KERNEL-CAUSAL
+  - T-DST-CONTINUOUS
+- id: T-VERIFY-RATCHET
+  title: Add SDLC mechanical checks to xtask verify and fix cargo-deny
+  description: 'Maturity: publishable. Promote overnight SDLC ratchet candidates into xtask verify: glossary forbidden-synonym check parsed from spec/GLOSSARY.md, OSS hardcoded personal-path check (/Users/, /home/), Verus cross-crate feature-forwarding check, mod-tests-before-proptests check, and fix .cargo/deny.toml so cargo xtask deny passes green.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-APP
