@@ -9,6 +9,7 @@
 
 mod artifact_store;
 mod domain;
+mod env;
 mod event_store;
 mod worker;
 
@@ -21,5 +22,6 @@ pub use crate::artifact_store::{
 pub use crate::domain::{
     ArtifactDigest, ArtifactDigestError, ArtifactStatus, TickKind, fnv1a_128_hex,
 };
+pub use crate::env::{DeterministicEnv, EnvError, RuntimeEnv};
 pub use crate::event_store::{EventLogSnapshot, EventLogStore, InMemoryEventLogStore, StoreError};
 pub use crate::worker::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};
