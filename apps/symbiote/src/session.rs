@@ -341,6 +341,12 @@ where
         .or_else(|| non_empty_env(&env_get, "OPENAI_API_KEY"));
 
     let config = OpenResponsesConfig::new(base_url, model);
+    drop(
+        config.validate_responses_endpoint().map_err(|err| AppError::InvalidConfig {
+            field: "base_url",
+            detail: err.to_string(),
+        })?,
+    );
     match token {
         Some(secret) => {
             let sealed = BearerToken::try_new(secret).map_err(|err| AppError::InvalidConfig {
@@ -784,6 +790,41 @@ mod tests {
                     ));
                 });
             assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn rejects_base_url_whose_responses_endpoint_exceeds_bound() {
+            let prefix = "https://api.example.com/";
+            let near_limit = format!("{prefix}{}", "a".repeat(2_044 - prefix.len()));
+            assert_eq!(near_limit.len(), 2_044);
+
+            // Via --base-url CLI option.
+            let flag_checked = sample_run_options(
+                ProviderChoice::OpenResponses,
+                Some("gpt-5.4"),
+                Some(&near_limit),
+            )
+            .map(|opts| {
+                assert!(matches!(
+                    resolve_openresponses_config(&opts, |_| None),
+                    Err(AppError::InvalidConfig { field: "base_url", .. })
+                ));
+            });
+            assert_eq!(flag_checked, Some(()));
+
+            // Via OPENRESPONSES_BASE_URL environment variable.
+            let env_checked =
+                sample_run_options(ProviderChoice::OpenResponses, Some("gpt-5.4"), None).map(
+                    |opts| {
+                        assert!(matches!(
+                            resolve_openresponses_config(&opts, |k| {
+                                (k == "OPENRESPONSES_BASE_URL").then(|| near_limit.clone())
+                            }),
+                            Err(AppError::InvalidConfig { field: "base_url", .. })
+                        ));
+                    },
+                );
+            assert_eq!(env_checked, Some(()));
         }
     }
 

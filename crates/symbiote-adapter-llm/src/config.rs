@@ -238,6 +238,16 @@ impl OpenResponsesConfig {
         self.instructions = Some(instructions);
         self
     }
+
+    /// Validate and return the canonical `<base_url>/responses` [`EndpointUrl`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EndpointUrlError`] if appending `/responses` exceeds the
+    /// `2048`-byte upper bound of [`EndpointUrl`].
+    pub fn validate_responses_endpoint(&self) -> Result<EndpointUrl, EndpointUrlError> {
+        self.base_url.responses_url()
+    }
 }
 
 impl fmt::Debug for OpenResponsesConfig {
@@ -508,6 +518,20 @@ mod tests {
         use super::*;
 
         #[test]
+        fn validate_responses_endpoint_rejects_near_limit_base_url() {
+            let prefix = "https://api.example.com/";
+            let near_limit = format!("{prefix}{}", "a".repeat(2_044 - prefix.len()));
+            let checked = EndpointUrl::try_new(near_limit)
+                .ok()
+                .zip(ModelName::from_str("gpt-5.4").ok())
+                .map(|(url, model)| {
+                    let cfg = OpenResponsesConfig::new(url, model);
+                    assert!(cfg.validate_responses_endpoint().is_err());
+                });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
         fn constructs_config_redacts_debug_and_skips_serializing_bearer_token() {
             let built = EndpointUrl::from_str("https://api.example.com/v1")
                 .ok()
@@ -519,6 +543,10 @@ mod tests {
                     assert_eq!(base.timeout_secs.into_inner(), DEFAULT_TIMEOUT_SECS);
                     assert_eq!(base.bearer_token, None);
                     assert_eq!(base.instructions, None);
+                    assert_eq!(
+                        base.validate_responses_endpoint().as_ref().map(EndpointUrl::as_str),
+                        Ok("https://api.example.com/v1/responses")
+                    );
 
                     let without_token_debug = format!("{base:?}");
                     assert!(without_token_debug.contains("bearer_token: None"));
