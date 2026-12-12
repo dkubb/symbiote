@@ -6,8 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use symbiote_context::ContextId;
 use symbiote_event_log::{Accepted, CausalRecord, EventId};
 use symbiote_kernel::{
-    ExecutionState, ExecutionView, Fact, JobId, KernelError, RevisionId, ScopeInstanceId,
-    ScopeRollup,
+    ExecutionState, ExecutionView, Fact, KernelError, RevisionId, ScopeInstanceId, ScopeRollup,
 };
 use symbiote_petri::GuardTag;
 use symbiote_runtime::EventLogSnapshot;
@@ -254,16 +253,13 @@ pub fn verify_replay_confluence(
         })
 }
 
-fn add_edge(adj: &mut [Vec<usize>], in_degree: &mut [usize], from: usize, to: usize) {
-    if !adj[from].contains(&to) {
-        adj[from].push(to);
-        in_degree[to] += 1;
-    }
+fn add_edge(adj: &mut [BTreeSet<usize>], in_degree: &mut [usize], from: usize, to: usize) {
+    in_degree[to] += usize::from(adj[from].insert(to));
 }
 
-fn build_precedence_table(events: &[Accepted<Fact>]) -> (Vec<Vec<usize>>, Vec<usize>) {
+fn build_precedence_table(events: &[Accepted<Fact>]) -> (Vec<BTreeSet<usize>>, Vec<usize>) {
     let count = events.len();
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); count];
+    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); count];
     let mut in_degree: Vec<usize> = vec![0; count];
     let mut id_to_index: BTreeMap<EventId, usize> = BTreeMap::new();
 
@@ -271,7 +267,8 @@ fn build_precedence_table(events: &[Accepted<Fact>]) -> (Vec<Vec<usize>>, Vec<us
         let _ = id_to_index.insert(event.id(), idx);
     }
 
-    // 1. Direct causal ancestor edges declared on every Fact.
+    // 1. Direct causal ancestor edges declared on every Fact (including
+    //    CancelRequested, RetryEvidenceRecorded, and cross-scope SpliceAdmitted).
     for (idx, event) in events.iter().enumerate() {
         for cause_id in event.payload().causes() {
             let _ = id_to_index.get(cause_id).map(|&cause_idx| {
@@ -280,53 +277,13 @@ fn build_precedence_table(events: &[Accepted<Fact>]) -> (Vec<Vec<usize>>, Vec<us
         }
     }
 
-    // 2. Per-job phase preservation for non-phase-mutating facts (CancelRequested,
-    //    RetryEvidenceRecorded) that must replay before the job leaves their required phase.
-    let mut cancel_req_idx: BTreeMap<JobId, usize> = BTreeMap::new();
-    let mut retry_evid_indices: BTreeMap<JobId, Vec<usize>> = BTreeMap::new();
-    for (idx, event) in events.iter().enumerate() {
-        match event.payload() {
-            Fact::CancelRequested { job, .. } => {
-                let _ = cancel_req_idx.insert(*job, idx);
-            }
-            Fact::RetryEvidenceRecorded { job, .. } => {
-                retry_evid_indices.entry(*job).or_default().push(idx);
-            }
-            Fact::JobSucceeded { job, .. }
-            | Fact::JobFailed { job, .. }
-            | Fact::JobCancelled { job, .. }
-            | Fact::JobInDoubt { job, .. } => {
-                if let Some(&req_idx) = cancel_req_idx.get(job) {
-                    add_edge(&mut adj, &mut in_degree, req_idx, idx);
-                }
-                if let Some(ev_list) = retry_evid_indices.get(job) {
-                    for &ev_idx in ev_list {
-                        add_edge(&mut adj, &mut in_degree, ev_idx, idx);
-                    }
-                }
-            }
-            Fact::JobRunning { job, .. } | Fact::JobRetried { superseded: job, .. } => {
-                if let Some(ev_list) = retry_evid_indices.get(job) {
-                    for &ev_idx in ev_list {
-                        add_edge(&mut adj, &mut in_degree, ev_idx, idx);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // 3. Session-global SpliceAdmitted strictly increasing revision ordering and
-    //    per-scope pre-splice revision consistency for JobCreated / CompositeEntered.
+    // 2. Per-scope pre-splice revision consistency for concurrent JobCreated /
+    //    CompositeEntered facts whose recorded revision predates a same-scope splice.
     let mut splices: Vec<(RevisionId, ScopeInstanceId, usize)> = Vec::new();
     for (idx, event) in events.iter().enumerate() {
         if let Fact::SpliceAdmitted { scope, new_revision, .. } = event.payload() {
             splices.push((*new_revision, *scope, idx));
         }
-    }
-    splices.sort_by_key(|&(rev, _, _)| rev);
-    for pair in splices.windows(2) {
-        add_edge(&mut adj, &mut in_degree, pair[0].2, pair[1].2);
     }
     for (idx, event) in events.iter().enumerate() {
         let scope_rev = match event.payload() {
@@ -348,7 +305,11 @@ fn build_precedence_table(events: &[Accepted<Fact>]) -> (Vec<Vec<usize>>, Vec<us
     (adj, in_degree)
 }
 
-fn kahn_linearize(adj: &[Vec<usize>], base_in_degree: &[usize], rng: &mut SimRng) -> Vec<usize> {
+fn kahn_linearize(
+    adj: &[BTreeSet<usize>],
+    base_in_degree: &[usize],
+    rng: &mut SimRng,
+) -> Vec<usize> {
     let count = adj.len();
     let mut in_degree = base_in_degree.to_vec();
     let mut ready: Vec<usize> = (0..count).filter(|&i| in_degree[i] == 0).collect();
