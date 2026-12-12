@@ -5,9 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use symbiote_context::ContextId;
 use symbiote_event_log::{Accepted, CausalRecord, EventId};
-use symbiote_kernel::{
-    ExecutionState, ExecutionView, Fact, KernelError, RevisionId, ScopeInstanceId, ScopeRollup,
-};
+use symbiote_kernel::{ExecutionState, ExecutionView, Fact, KernelError, ScopeRollup};
 use symbiote_petri::GuardTag;
 use symbiote_runtime::EventLogSnapshot;
 use symbiote_scheduler::Capacity;
@@ -267,38 +265,12 @@ fn build_precedence_table(events: &[Accepted<Fact>]) -> (Vec<BTreeSet<usize>>, V
         let _ = id_to_index.insert(event.id(), idx);
     }
 
-    // 1. Direct causal ancestor edges declared on every Fact (including
-    //    CancelRequested, RetryEvidenceRecorded, and cross-scope SpliceAdmitted).
+    // Direct causal ancestor edges declared on every Fact (pure Fact::causes()).
     for (idx, event) in events.iter().enumerate() {
         for cause_id in event.payload().causes() {
             let _ = id_to_index.get(cause_id).map(|&cause_idx| {
                 add_edge(&mut adj, &mut in_degree, cause_idx, idx);
             });
-        }
-    }
-
-    // 2. Per-scope pre-splice revision consistency for concurrent JobCreated /
-    //    CompositeEntered facts whose recorded revision predates a same-scope splice.
-    let mut splices: Vec<(RevisionId, ScopeInstanceId, usize)> = Vec::new();
-    for (idx, event) in events.iter().enumerate() {
-        if let Fact::SpliceAdmitted { scope, new_revision, .. } = event.payload() {
-            splices.push((*new_revision, *scope, idx));
-        }
-    }
-    for (idx, event) in events.iter().enumerate() {
-        let scope_rev = match event.payload() {
-            Fact::JobCreated { scope, revision, .. } => Some((*scope, *revision)),
-            Fact::CompositeEntered { parent_scope, parent_revision, .. } => {
-                Some((*parent_scope, *parent_revision))
-            }
-            _ => None,
-        };
-        if let Some((ev_scope, ev_rev)) = scope_rev {
-            for &(splice_rev, splice_scope, splice_idx) in &splices {
-                if ev_scope == splice_scope && ev_rev < splice_rev {
-                    add_edge(&mut adj, &mut in_degree, idx, splice_idx);
-                }
-            }
         }
     }
 
