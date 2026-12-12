@@ -12,9 +12,14 @@ use core::hash::{Hash, Hasher};
 use core::ops::Deref;
 use core::str::FromStr;
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::mpsc::{self, TryRecvError};
+use std::thread;
 
 use symbiote_adapter_cli::{
-    CommandArgs, CommandSpec, CommandStdin, ExitCode, ProcessExit, ProcessRunner, ProgramName,
+    CommandArgs, CommandSpec, CommandStdin, ExitCode, ProcessExit, ProcessOutput, ProcessRunner,
+    ProcessSpawner, ProgramName, SpawnedProcess,
 };
 
 use crate::config::{BearerToken, EndpointUrl, TimeoutSecs};
@@ -494,7 +499,7 @@ impl fmt::Display for TransportError {
 
 impl core::error::Error for TransportError {}
 
-/// Injectable seam for sending HTTP POST JSON requests.
+/// Injectable seam for sending HTTP POST JSON requests synchronously.
 pub trait HttpTransport {
     /// Execute an HTTP POST request carrying a JSON body and return its [`HttpResponse`].
     ///
@@ -503,6 +508,37 @@ pub trait HttpTransport {
     /// Returns [`TransportError`] if the request times out, transport I/O
     /// fails, or the response framing cannot be parsed.
     fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError>;
+}
+
+/// Injectable handle to an active HTTP POST JSON exchange supporting
+/// non-blocking completion polling and cooperative cancellation.
+pub trait SpawnedHttpRequest: Send {
+    /// Poll whether the HTTP exchange has finished without blocking.
+    ///
+    /// Returns `Ok(None)` while the exchange remains in flight, or
+    /// `Ok(Some(response))` once the response is ready.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] if the exchange timed out, failed, or
+    /// produced unreadable framing.
+    fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError>;
+
+    /// Cancel the active HTTP exchange (idempotent once completed).
+    fn cancel(&mut self);
+}
+
+/// Injectable non-blocking seam for spawning concurrent HTTP POST JSON exchanges.
+pub trait HttpTransportSpawner {
+    /// Concrete [`SpawnedHttpRequest`] handle returned for each spawned call.
+    type Handle: SpawnedHttpRequest;
+
+    /// Start sending `request` without blocking on the HTTP response.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] if starting the exchange fails immediately.
+    fn spawn_post_json(&mut self, request: &HttpRequest) -> Result<Self::Handle, TransportError>;
 }
 
 /// Deterministic scripted [`HttpTransport`] for unit, property, and scenario tests.
@@ -615,39 +651,180 @@ impl<R> CurlHttpTransport<R> {
     }
 }
 
+fn build_curl_command_spec(program: &ProgramName, request: &HttpRequest) -> CommandSpec {
+    let stdin_raw = build_curl_stdin_config(request);
+    let stdin = CommandStdin::try_new(stdin_raw).unwrap_or_default();
+    let args = CommandArgs::try_new(vec![
+        "-q".to_owned(),
+        "-sS".to_owned(),
+        "-X".to_owned(),
+        "POST".to_owned(),
+        "--max-time".to_owned(),
+        request.timeout_secs.into_inner().to_string(),
+        "--write-out".to_owned(),
+        "\n%{http_code}".to_owned(),
+        "-K".to_owned(),
+        "-".to_owned(),
+    ])
+    .unwrap_or_default();
+    CommandSpec { program: program.clone(), args, stdin, working_dir: None }
+}
+
+fn interpret_curl_output(output: &ProcessOutput) -> Result<HttpResponse, TransportError> {
+    if output.exit == ProcessExit::Exited(CURL_EXIT_TIMED_OUT) {
+        let detail = stderr_detail(&output.stderr, "curl operation timed out");
+        return Err(TransportError::TimedOut(detail));
+    }
+
+    if !output.exit.is_success() {
+        let detail = stderr_detail(&output.stderr, "curl exited with non-zero status");
+        return Err(TransportError::IoFailed(format!("curl {}: {detail}", output.exit)));
+    }
+
+    parse_curl_stdout(&output.stdout)
+}
+
 impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
     fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
-        let stdin_raw = build_curl_stdin_config(request);
-        let stdin = CommandStdin::try_new(stdin_raw).unwrap_or_default();
-        let args = CommandArgs::try_new(vec![
-            "-q".to_owned(),
-            "-sS".to_owned(),
-            "-X".to_owned(),
-            "POST".to_owned(),
-            "--max-time".to_owned(),
-            request.timeout_secs.into_inner().to_string(),
-            "--write-out".to_owned(),
-            "\n%{http_code}".to_owned(),
-            "-K".to_owned(),
-            "-".to_owned(),
-        ])
-        .unwrap_or_default();
-        let spec = CommandSpec { program: self.program.clone(), args, stdin, working_dir: None };
-
+        let spec = build_curl_command_spec(&self.program, request);
         let output =
             self.runner.run(&spec).map_err(|err| TransportError::IoFailed(err.to_string()))?;
+        interpret_curl_output(&output)
+    }
+}
 
-        if output.exit == ProcessExit::Exited(CURL_EXIT_TIMED_OUT) {
-            let detail = stderr_detail(&output.stderr, "curl operation timed out");
-            return Err(TransportError::TimedOut(detail));
+/// Non-blocking [`SpawnedHttpRequest`] handle backed by a spawned `curl` child process.
+#[derive(Debug)]
+pub struct CurlSpawnedRequest<H> {
+    handle: H,
+}
+
+impl<H: SpawnedProcess> SpawnedHttpRequest for CurlSpawnedRequest<H> {
+    fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+        let Some(output) =
+            self.handle.try_wait().map_err(|err| TransportError::IoFailed(err.to_string()))?
+        else {
+            return Ok(None);
+        };
+        interpret_curl_output(&output).map(Some)
+    }
+
+    fn cancel(&mut self) {
+        drop(self.handle.kill());
+    }
+}
+
+impl<S: ProcessSpawner> HttpTransportSpawner for CurlHttpTransport<S> {
+    type Handle = CurlSpawnedRequest<S::Handle>;
+
+    fn spawn_post_json(&mut self, request: &HttpRequest) -> Result<Self::Handle, TransportError> {
+        let spec = build_curl_command_spec(&self.program, request);
+        let handle =
+            self.runner.spawn(&spec).map_err(|err| TransportError::IoFailed(err.to_string()))?;
+        Ok(CurlSpawnedRequest { handle })
+    }
+}
+
+/// Non-blocking [`SpawnedHttpRequest`] handle backed by a background thread executing an [`HttpTransport`].
+#[derive(Debug)]
+pub struct ThreadedHttpHandle {
+    receiver: Option<mpsc::Receiver<Result<HttpResponse, TransportError>>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl ThreadedHttpHandle {
+    /// Return `true` if [`SpawnedHttpRequest::cancel`] has marked this handle cancelled.
+    #[inline]
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(AtomicOrdering::Acquire)
+    }
+}
+
+impl SpawnedHttpRequest for ThreadedHttpHandle {
+    fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+        let Some(receiver) = self.receiver.as_ref() else {
+            return Err(TransportError::IoFailed("HTTP handle already completed".to_owned()));
+        };
+        match receiver.try_recv() {
+            Ok(result) => {
+                self.receiver = None;
+                result.map(Some)
+            }
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => {
+                self.receiver = None;
+                Err(TransportError::IoFailed(
+                    "HTTP worker thread exited without response".to_owned(),
+                ))
+            }
         }
+    }
 
-        if !output.exit.is_success() {
-            let detail = stderr_detail(&output.stderr, "curl exited with non-zero status");
-            return Err(TransportError::IoFailed(format!("curl {}: {detail}", output.exit)));
-        }
+    fn cancel(&mut self) {
+        self.cancelled.store(true, AtomicOrdering::Release);
+        self.receiver = None;
+    }
+}
 
-        parse_curl_stdout(&output.stdout)
+impl Drop for ThreadedHttpHandle {
+    fn drop(&mut self) {
+        self.cancelled.store(true, AtomicOrdering::Release);
+    }
+}
+
+/// Concurrent [`HttpTransportSpawner`] executing each HTTP POST JSON call on a
+/// background thread via a cloned [`HttpTransport`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadedHttpTransportSpawner<T> {
+    transport: T,
+}
+
+impl<T> ThreadedHttpTransportSpawner<T> {
+    /// Wrap a cloneable [`HttpTransport`] for concurrent background execution.
+    #[inline]
+    #[must_use]
+    pub const fn new(transport: T) -> Self {
+        Self { transport }
+    }
+
+    /// Borrow the underlying [`HttpTransport`].
+    #[inline]
+    #[must_use]
+    pub const fn transport(&self) -> &T {
+        &self.transport
+    }
+
+    /// Mutably borrow the underlying [`HttpTransport`].
+    #[inline]
+    #[must_use]
+    pub const fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
+    }
+}
+
+impl<T: HttpTransport + Clone + Send + 'static> HttpTransportSpawner
+    for ThreadedHttpTransportSpawner<T>
+{
+    type Handle = ThreadedHttpHandle;
+
+    fn spawn_post_json(&mut self, request: &HttpRequest) -> Result<Self::Handle, TransportError> {
+        let mut transport = self.transport.clone();
+        let owned_request = request.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_worker = Arc::clone(&cancelled);
+        let (tx, rx) = mpsc::sync_channel::<Result<HttpResponse, TransportError>>(1);
+
+        let _handle = thread::Builder::new()
+            .spawn(move || {
+                let result = transport.post_json(&owned_request);
+                if !cancelled_worker.load(AtomicOrdering::Acquire) {
+                    drop(tx.send(result));
+                }
+            })
+            .map_err(|err| TransportError::IoFailed(err.to_string()))?;
+
+        Ok(ThreadedHttpHandle { receiver: Some(rx), cancelled })
     }
 }
 
@@ -721,16 +898,22 @@ fn parse_curl_stdout(stdout: &str) -> Result<HttpResponse, TransportError> {
 #[cfg(test)]
 mod tests {
     use core::str::FromStr;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeSet, VecDeque};
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+    use std::sync::{Arc, Barrier, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use symbiote_adapter_cli::{
-        ExitCode, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput, ProgramName,
+        CommandSpec, ExitCode, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput,
+        ProcessSpawner, ProgramName, SpawnedProcess,
     };
 
     use super::{
         CurlHttpTransport, FakeHttpTransport, HttpBody, HttpHeader, HttpHeaderName,
         HttpHeaderPlainValue, HttpHeaderValue, HttpHeaders, HttpRequest, HttpResponse,
-        HttpStatusCode, HttpTransport, MAX_HTTP_HEADERS, TransportError,
+        HttpStatusCode, HttpTransport, HttpTransportSpawner, MAX_HTTP_HEADERS, SpawnedHttpRequest,
+        ThreadedHttpTransportSpawner, TransportError,
     };
     use crate::config::{BearerToken, EndpointUrl, TimeoutSecs};
 
@@ -1209,6 +1392,182 @@ mod tests {
                     assert_eq!(checked, Some(()));
                 }
             }
+
+            mod http_transport_spawner {
+                use super::*;
+
+                #[derive(Debug)]
+                struct MockCurlProcess {
+                    polls: VecDeque<Result<Option<ProcessOutput>, ProcessError>>,
+                    killed: Arc<AtomicBool>,
+                }
+
+                impl SpawnedProcess for MockCurlProcess {
+                    fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                        self.polls.pop_front().unwrap_or(Ok(None))
+                    }
+
+                    fn kill(&mut self) -> Result<(), ProcessError> {
+                        self.killed.store(true, AtomicOrdering::Release);
+                        Ok(())
+                    }
+                }
+
+                #[derive(Debug, Default)]
+                struct MockCurlSpawner {
+                    handles: VecDeque<Result<MockCurlProcess, ProcessError>>,
+                }
+
+                impl ProcessSpawner for MockCurlSpawner {
+                    type Handle = MockCurlProcess;
+
+                    fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                        self.handles.pop_front().unwrap_or(Err(ProcessError::NoScriptedResponse))
+                    }
+                }
+
+                #[test]
+                fn spawns_non_blocking_curl_handles_and_kills_process_on_cancel() {
+                    let killed_ok = Arc::new(AtomicBool::new(false));
+                    let killed_cancel = Arc::new(AtomicBool::new(false));
+
+                    let mut spawner = MockCurlSpawner::default();
+                    spawner.handles.push_back(Ok(MockCurlProcess {
+                        polls: VecDeque::from([
+                            Ok(None),
+                            Ok(Some(ProcessOutput {
+                                exit: ProcessExit::SUCCESS,
+                                stdout: "{\"id\":\"r1\",\"status\":\"completed\"}\n200".to_owned(),
+                                stderr: String::new(),
+                            })),
+                        ]),
+                        killed: Arc::clone(&killed_ok),
+                    }));
+                    spawner.handles.push_back(Ok(MockCurlProcess {
+                        polls: VecDeque::from([Ok(None)]),
+                        killed: Arc::clone(&killed_cancel),
+                    }));
+                    spawner.handles.push_back(Err(ProcessError::SpawnFailed {
+                        program: "curl".to_owned(),
+                        detail: "missing".to_owned(),
+                    }));
+
+                    let mut transport = CurlHttpTransport::new(spawner);
+                    let checked = sample_request(Vec::new(), r#"{"model":"gpt-5.4"}"#).map(|req| {
+                        let ok_call = transport.spawn_post_json(&req);
+                        assert!(ok_call.is_ok());
+                        if let Ok(mut handle) = ok_call {
+                            assert_eq!(handle.try_poll(), Ok(None));
+                            assert_eq!(
+                                handle.try_poll(),
+                                Ok(Some(HttpResponse {
+                                    status_code: HttpStatusCode::OK,
+                                    body: "{\"id\":\"r1\",\"status\":\"completed\"}".to_owned(),
+                                }))
+                            );
+                        }
+
+                        if let Ok(mut cancel_handle) = transport.spawn_post_json(&req) {
+                            assert_eq!(cancel_handle.try_poll(), Ok(None));
+                            cancel_handle.cancel();
+                            assert!(killed_cancel.load(AtomicOrdering::Acquire));
+                        }
+
+                        assert!(matches!(
+                            transport.spawn_post_json(&req),
+                            Err(TransportError::IoFailed(_))
+                        ));
+                    });
+                    assert_eq!(checked, Some(()));
+                }
+            }
+        }
+    }
+
+    mod threaded_http_transport_spawner {
+        use super::*;
+
+        #[derive(Clone)]
+        struct BarrierHttpTransport {
+            barrier: Arc<Barrier>,
+            gate_rx: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+        }
+
+        impl HttpTransport for BarrierHttpTransport {
+            fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+                let _ = self.barrier.wait();
+                if let Ok(guard) = self.gate_rx.lock()
+                    && let Some(rx) = guard.as_ref()
+                {
+                    let _ = rx.recv();
+                }
+                Ok(HttpResponse {
+                    status_code: HttpStatusCode::OK,
+                    body: request.body.as_str().to_owned(),
+                })
+            }
+        }
+
+        fn poll_http_until_done<H: SpawnedHttpRequest>(
+            handle: &mut H,
+            timeout: Duration,
+        ) -> Result<HttpResponse, TransportError> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                if let Some(resp) = handle.try_poll()? {
+                    return Ok(resp);
+                }
+                if Instant::now() >= deadline {
+                    return Err(TransportError::TimedOut(
+                        "timed out waiting for HTTP response".to_owned(),
+                    ));
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        #[test]
+        fn runs_two_http_requests_concurrently_without_blocking_poll_and_supports_cancel() {
+            let barrier = Arc::new(Barrier::new(2));
+            let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+            let transport =
+                BarrierHttpTransport { barrier, gate_rx: Arc::new(Mutex::new(Some(gate_rx))) };
+
+            let mut spawner = ThreadedHttpTransportSpawner::new(transport);
+            let _ = spawner.transport();
+            let _ = spawner.transport_mut();
+
+            let checked = sample_request(Vec::new(), r#"{"job":1}"#)
+                .zip(sample_request(Vec::new(), r#"{"job":2}"#))
+                .map(|(req_a, req_b)| {
+                    let h1 = spawner.spawn_post_json(&req_a);
+                    let h2 = spawner.spawn_post_json(&req_b);
+                    assert!(h1.is_ok());
+                    assert!(h2.is_ok());
+
+                    if let (Ok(mut handle_a), Ok(mut handle_b)) = (h1, h2) {
+                        assert!(!handle_a.is_cancelled());
+                        assert_eq!(handle_a.try_poll(), Ok(None));
+                        assert_eq!(handle_b.try_poll(), Ok(None));
+
+                        drop(gate_tx);
+
+                        let resp_a = poll_http_until_done(&mut handle_a, Duration::from_secs(5));
+                        let resp_b = poll_http_until_done(&mut handle_b, Duration::from_secs(5));
+                        assert_eq!(resp_a.as_ref().map(|r| r.body.as_str()), Ok(r#"{"job":1}"#));
+                        assert_eq!(resp_b.as_ref().map(|r| r.body.as_str()), Ok(r#"{"job":2}"#));
+                        assert!(handle_a.try_poll().is_err());
+                    }
+
+                    let mut single_spawner =
+                        ThreadedHttpTransportSpawner::new(FakeHttpTransport::new());
+                    if let Ok(mut handle) = single_spawner.spawn_post_json(&req_a) {
+                        handle.cancel();
+                        assert!(handle.is_cancelled());
+                        assert!(handle.try_poll().is_err());
+                    }
+                });
+            assert_eq!(checked, Some(()));
         }
     }
 }
