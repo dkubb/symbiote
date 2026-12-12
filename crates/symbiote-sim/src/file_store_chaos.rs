@@ -443,6 +443,88 @@ fn probe_disk_corruptions(base_dir: &Path, good_event_log: &Path, good_ctx_log: 
         }
     }
 
+    rejected += probe_event_log_tamper_and_duplicates(base_dir, good_event_log);
+    rejected
+}
+
+fn probe_event_log_tamper_and_duplicates(base_dir: &Path, good_event_log: &Path) -> usize {
+    let mut rejected = 0usize;
+
+    // 5. Empty-path rejection probes.
+    let empty_path = Path::new("");
+    if FileEventLogStore::open(empty_path).is_err() {
+        rejected += 1;
+    }
+    if FileContextLog::open::<String>(empty_path).is_err() {
+        rejected += 1;
+    }
+    if SessionPersistence::open(empty_path).is_err() {
+        rejected += 1;
+    }
+
+    // 6. Accepted-event JSONL tampering: duplicate accepted ID and causal depth mismatch.
+    if let Ok(raw_log) = fs::read_to_string(good_event_log)
+        && let Some(first_line) = raw_log.lines().next()
+    {
+        let dup_dir = base_dir.join("ev-dup-accepted");
+        if fs::create_dir_all(&dup_dir).is_ok() {
+            let target = dup_dir.join(symbiote_runtime::EVENT_LOG_FILE_NAME);
+            let body = format!("{first_line}\n{first_line}\n");
+            if fs::write(&target, body.as_bytes()).is_ok()
+                && FileEventLogStore::open(&dup_dir).is_err()
+            {
+                rejected += 1;
+            }
+        }
+        let depth_dir = base_dir.join("ev-bad-depth");
+        if fs::create_dir_all(&depth_dir).is_ok() {
+            let target = depth_dir.join(symbiote_runtime::EVENT_LOG_FILE_NAME);
+            let tampered = first_line.replacen("\"depth\":0", "\"depth\":9", 1);
+            let body = format!("{tampered}\n");
+            if tampered != first_line
+                && fs::write(&target, body.as_bytes()).is_ok()
+                && FileEventLogStore::open(&depth_dir).is_err()
+            {
+                rejected += 1;
+            }
+        }
+    }
+
+    // 7. Live duplicate-id / idempotent-rejection checks and accessors on a copied store.
+    let live_probe_dir = base_dir.join("ev-live-probe");
+    if fs::create_dir_all(&live_probe_dir).is_ok() {
+        let target = live_probe_dir.join(symbiote_runtime::EVENT_LOG_FILE_NAME);
+        drop(fs::copy(good_event_log, &target));
+        if let Ok(mut store) = FileEventLogStore::open(&live_probe_dir) {
+            let accessors_ok = store.dir() == live_probe_dir
+                && store.path() == target
+                && !store.is_empty()
+                && !store.is_poisoned()
+                && !store.accepted().is_empty();
+            let _ = store.rejected_reasons().len();
+            if accessors_ok && let Some(first_ev) = store.accepted().first().cloned() {
+                if matches!(
+                    store.persist_accepted(&first_ev),
+                    Err(symbiote_runtime::StoreError::DuplicateEvent(_))
+                ) {
+                    rejected += 1;
+                }
+                if matches!(
+                    store.persist_rejected(first_ev.id(), "dup-against-accepted"),
+                    Err(symbiote_runtime::StoreError::DuplicateEvent(_))
+                ) {
+                    rejected += 1;
+                }
+                if let Ok(rej_id) = symbiote_event_log::EventId::try_new(9, 7777)
+                    && store.persist_rejected(rej_id, "first").is_ok()
+                    && store.persist_rejected(rej_id, "second-idempotent").is_ok()
+                {
+                    rejected += 1;
+                }
+            }
+        }
+    }
+
     rejected
 }
 
@@ -566,7 +648,7 @@ mod tests {
                     assert!(rep.in_memory_parity_verified);
                     assert!(rep.contexts_snapshot_round_trip_verified);
                     assert_eq!(rep.splices_admitted, 2);
-                    assert_eq!(rep.corruption_probes_rejected, 15);
+                    assert_eq!(rep.corruption_probes_rejected, 23);
                     assert_eq!(rep.confluence_trials_passed, 8);
                     assert_eq!(rep.final_context_items, expected);
                     total_reopens += rep.disk_reopens;
