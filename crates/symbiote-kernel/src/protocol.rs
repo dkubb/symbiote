@@ -17,6 +17,7 @@ use crate::domain::{
 /// Untrusted runtime or executor `Command` submitted to the kernel for validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub enum Command {
     /// Start a new `Session` with an initial `WorkflowNet` and entry `Token`.
     StartSession {
@@ -165,6 +166,7 @@ pub enum Command {
 /// Minimal domain `Fact` committed to the `EventLog` after a `WitnessedTransition` fires.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub enum Fact {
     /// Root `Session` started with an initial `WorkflowNet` and entry `Token`.
     SessionStarted {
@@ -895,6 +897,20 @@ mod tests {
         };
         let reject_comp_fact_json = serde_json::to_string(&reject_comp_fact)?;
         assert_eq!(serde_json::from_str::<Fact>(&reject_comp_fact_json)?, reject_comp_fact);
+
+        // Unknown or misspelled fields must fail closed on both Command and Fact.
+        assert!(
+            serde_json::from_str::<Command>(
+                r#"{"ReportSuccess":{"job":1,"outcome":1,"output_context_id":1,"proposed_expansoin":null}}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<Fact>(
+                r#"{"JobSucceeded":{"job":1,"outcome":1,"output_context_id":1,"proposed_expansoin":null,"causes":[{"producer":1,"seq":1}]}}"#
+            )
+            .is_err()
+        );
         Ok(())
     }
 }
