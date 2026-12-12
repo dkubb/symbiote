@@ -38,7 +38,7 @@ pub enum TickKind {
     /// A worker report failed admission and its `EventId` was persisted as rejected.
     #[verin(wire = "report_refused")]
     ReportRefused,
-    /// Root `WorkflowNet` exited and zero open `Job`s remain.
+    /// Root `WorkflowNet` returned exit output and every `ScopeInstance` drained.
     #[verin(wire = "completed")]
     Completed,
     /// Admitted `Job`s or exhausted capacity prevent submitting additional `Job`s.

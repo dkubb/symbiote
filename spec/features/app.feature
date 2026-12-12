@@ -82,7 +82,7 @@ Feature: Symbiote thin composition root CLI binary
     Scenario: Asynchronous WorkerPort with empty polls completes or fails closed on MaxTicks, Stuck, or Idle
       Given an asynchronous WorkerPort that returns empty poll_report results while a Job is Running
       When execute_session_with_worker ticks Coordinator through Blocked outcomes
-      Then the Session completes with the accumulated Context and exited root ScopeRollup once the Job succeeds
+      Then the Session completes with the accumulated Context and Returned, Drained root ScopeRollup once the Job succeeds
       And a WorkerPort that remains Blocked past MaxTicks returns AppError::TickBudgetExceeded
       And unmatched guarded Tokens or quiescent failure return AppError::SessionHalted with HaltKind::Stuck or HaltKind::Idle
 
