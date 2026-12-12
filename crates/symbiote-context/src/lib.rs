@@ -423,7 +423,7 @@ impl<Item> ContextStore<Item> {
 
     /// Returns the existing [`ContextId`] for `context`, or invokes `persist`
     /// with the next deterministic `(ContextId, &Context<Item>)` before
-    /// committing `context` into memory.
+    /// committing `context` into this store.
     ///
     /// When `context` is already interned, `persist` is not called.
     /// When `persist` returns `Err(err)`, the store remains unchanged.
@@ -1051,6 +1051,10 @@ mod tests {
             )
             .ok()?;
             assert_eq!(valid_gap.next_id(), Some(ContextId::const_new::<10>()));
+
+            let non_empty_exhausted =
+                ContextStore::from_entries_with_next_id(vec![(id2, c1.clone())], None).ok()?;
+            assert_eq!(non_empty_exhausted.next_id(), None);
 
             let bad_watermark =
                 ContextStore::from_entries_with_next_id(vec![(id7, c2.clone())], Some(id7));
