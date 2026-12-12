@@ -56,3 +56,13 @@ Feature: Pure read-only capacity Scheduler over ExecutionView
       When plan_submissions runs under different SchedulerPolicy values on both ExecutionViews
       Then both ExecutionViews produce identical SessionDisposition outputs for each SchedulerPolicy
       And neither ExecutionState nor its EventLog mutates when SchedulerPolicy changes
+
+  Rule: verify_ranked_prefix enforces the strict ranked-prefix submission contract
+
+    @SCHED-08
+    Scenario: verify_ranked_prefix accepts valid prefixes and rejects skips, reorders, duplicates, and capacity overflow
+      Given an ExecutionView with three Created Jobs and a SchedulerPolicy of Capacity 2
+      When verify_ranked_prefix validates candidate JobId submission batches
+      Then the empty batch, the first-ranked single Job, and the top-two ranked prefix return true
+      And batches that exceed remaining capacity, skip a higher-ranked Job, reorder Jobs, duplicate a JobId, or cite an unknown JobId return false
+

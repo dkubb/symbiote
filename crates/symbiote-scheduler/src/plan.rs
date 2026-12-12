@@ -105,6 +105,27 @@ pub fn plan_submissions<R: Ranker>(
     }
 }
 
+/// Verify that `submitted_batch` obeys the strict ranked-prefix admission contract.
+///
+/// Returns `true` if and only if `submitted_batch` stays within remaining
+/// admission capacity and forms an exact prefix of
+/// `rank_created_jobs(&view.created_jobs(), policy.ranker())` without skipping,
+/// reordering, duplicating, or substituting any `JobId`.
+#[must_use]
+pub fn verify_ranked_prefix<R: Ranker>(
+    view: &ExecutionView<'_>,
+    policy: &SchedulerPolicy<R>,
+    submitted_batch: &[JobId],
+) -> bool {
+    let created = view.created_jobs();
+    let max_batch = selected_count(policy.capacity(), view.admission_count(), created.len());
+    if submitted_batch.len() > max_batch {
+        return false;
+    }
+    let ranked = rank_created_jobs(&created, policy.ranker());
+    ranked.starts_with(submitted_batch)
+}
+
 #[cfg(test)]
 mod test_support {
     use symbiote_context::ContextId;
@@ -448,7 +469,7 @@ mod tests {
         apply_all, build_parallel_state, build_ready_work_state, guarded_with_sibling,
         single_atomic_workflow,
     };
-    use super::{SessionDisposition, plan_submissions, rank_created_jobs};
+    use super::{SessionDisposition, plan_submissions, rank_created_jobs, verify_ranked_prefix};
     use crate::domain::{Capacity, DispositionKind};
     use crate::policy::{CapabilityPriorityRanker, CausalFifoRanker, Ranker, SchedulerPolicy};
 
@@ -772,6 +793,49 @@ mod tests {
             assert_eq!(checked, Some(()));
         }
     }
+
+    mod verify_ranked_prefix {
+        use super::*;
+
+        #[test]
+        fn accepts_valid_prefixes_and_rejects_skips_reorders_duplicates_and_overflow() {
+            let checked = build_parallel_state(3, 0).zip(build_parallel_state(3, 2)).map(
+                |(zero_admitted, two_admitted)| {
+                    // Under CapabilityPriorityRanker, ranked order is [J4, J3, J2].
+                    let cap2 =
+                        SchedulerPolicy::new(Capacity::const_new::<2>(), CapabilityPriorityRanker);
+                    let view = zero_admitted.view();
+                    let j2 = JobId::const_new::<2>();
+                    let j3 = JobId::const_new::<3>();
+                    let j4 = JobId::const_new::<4>();
+                    let unknown = JobId::const_new::<99>();
+
+                    // Valid prefixes within capacity 2.
+                    assert!(verify_ranked_prefix(&view, &cap2, &[]));
+                    assert!(verify_ranked_prefix(&view, &cap2, &[j4]));
+                    assert!(verify_ranked_prefix(&view, &cap2, &[j4, j3]));
+
+                    // Over capacity (len 3 > cap 2).
+                    assert!(!verify_ranked_prefix(&view, &cap2, &[j4, j3, j2]));
+                    // Skips highest-ranked J4.
+                    assert!(!verify_ranked_prefix(&view, &cap2, &[j3]));
+                    assert!(!verify_ranked_prefix(&view, &cap2, &[j4, j2]));
+                    // Reordered batch.
+                    assert!(!verify_ranked_prefix(&view, &cap2, &[j3, j4]));
+                    // Duplicate JobId.
+                    assert!(!verify_ranked_prefix(&view, &cap2, &[j4, j4]));
+                    // Unknown JobId.
+                    assert!(!verify_ranked_prefix(&view, &cap2, &[unknown]));
+
+                    // Exhausted capacity (admitted = 2, cap = 2) allows only empty batch.
+                    let full_view = two_admitted.view();
+                    assert!(verify_ranked_prefix(&full_view, &cap2, &[]));
+                    assert!(!verify_ranked_prefix(&full_view, &cap2, &[j4]));
+                },
+            );
+            assert_eq!(checked, Some(()));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -788,7 +852,7 @@ mod proptests {
     use symbiote_petri::{GuardTag, PlaceId, TransitionId};
 
     use super::test_support::{build_parallel_state, build_ready_work_state};
-    use super::{SessionDisposition, plan_submissions, rank_created_jobs};
+    use super::{SessionDisposition, plan_submissions, rank_created_jobs, verify_ranked_prefix};
     use crate::domain::{Capacity, DispositionKind};
     use crate::policy::{CapabilityPriorityRanker, CausalFifoRanker, SchedulerPolicy};
     use crate::proofs::selected_count;
@@ -979,6 +1043,56 @@ mod proptests {
                             assert_eq!(disp.kind(), DispositionKind::Stuck);
                         } else {
                             assert_eq!(disp, SessionDisposition::Waiting);
+                        }
+                    });
+                prop_assert_eq!(checked, Some(()));
+            }
+        }
+    }
+
+    mod verify_ranked_prefix {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn accepts_every_bounded_prefix_and_rejects_violations(
+                branches in 1usize..=5,
+                submit_count in 0usize..=5,
+                cap_raw in 1usize..=6,
+                use_cap_ranker in any::<bool>(),
+            ) {
+                let checked = build_parallel_state(branches, submit_count)
+                    .zip(Capacity::try_new(cap_raw).ok())
+                    .map(|(state, cap)| {
+                        let view = state.view();
+                        let created = view.created_jobs();
+                        let max_batch = selected_count(cap, view.admission_count(), created.len());
+                        let check_with = |ranked: Vec<JobId>,
+                                          verify: &dyn Fn(&[JobId]) -> bool| {
+                            for len in 0..=max_batch {
+                                assert!(verify(&ranked[..len]));
+                            }
+                            if ranked.len() > max_batch {
+                                assert!(!verify(&ranked[..=max_batch]));
+                            }
+                            if ranked.len() >= 2 && max_batch >= 1 {
+                                assert!(!verify(&[ranked[1]]));
+                            }
+                            if max_batch >= 2 {
+                                assert!(!verify(&[ranked[1], ranked[0]]));
+                                assert!(!verify(&[ranked[0], ranked[0]]));
+                            }
+                            assert!(!verify(&[JobId::const_new::<999>()]));
+                        };
+
+                        if use_cap_ranker {
+                            let policy = SchedulerPolicy::new(cap, CapabilityPriorityRanker);
+                            let ranked = rank_created_jobs(&created, &CapabilityPriorityRanker);
+                            check_with(ranked, &|batch| verify_ranked_prefix(&view, &policy, batch));
+                        } else {
+                            let policy = SchedulerPolicy::new(cap, CausalFifoRanker);
+                            let ranked = rank_created_jobs(&created, &CausalFifoRanker);
+                            check_with(ranked, &|batch| verify_ranked_prefix(&view, &policy, batch));
                         }
                     });
                 prop_assert_eq!(checked, Some(()));

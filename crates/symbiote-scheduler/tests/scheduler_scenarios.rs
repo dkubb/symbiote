@@ -15,7 +15,7 @@ use symbiote_petri::{
 };
 use symbiote_scheduler::{
     CapabilityPriorityRanker, Capacity, CausalFifoRanker, DispositionKind, SchedulerPolicy,
-    SessionDisposition, plan_submissions, rank_created_jobs,
+    SessionDisposition, plan_submissions, rank_created_jobs, verify_ranked_prefix,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -449,5 +449,38 @@ fn sched_07_plan_submissions_replay_order_independent_and_unlogged() -> TestResu
         plan_submissions(&state_reordered.view(), &cap_all)
     );
     assert_eq!(state_forward.event_log().accepted().len(), before_log_len);
+    Ok(())
+}
+
+/// Scenario `@SCHED-08`: `verify_ranked_prefix` accepts valid prefixes and rejects skips, reorders, duplicates, and capacity overflow.
+#[test]
+fn sched_08_verify_ranked_prefix_enforces_order_and_capacity() -> TestResult {
+    let mut drv = create_three_parallel_jobs()?;
+    let j2 = JobId::const_new::<2>();
+    let j3 = JobId::const_new::<3>();
+    let j4 = JobId::const_new::<4>();
+    let unknown = JobId::const_new::<99>();
+
+    // Fan-out capabilities: J2=30, J3=10, J4=20 -> CapabilityPriorityRanker order is [J3, J4, J2].
+    let policy = SchedulerPolicy::new(Capacity::const_new::<2>(), CapabilityPriorityRanker);
+    let view = drv.state.view();
+
+    assert!(verify_ranked_prefix(&view, &policy, &[]));
+    assert!(verify_ranked_prefix(&view, &policy, &[j3]));
+    assert!(verify_ranked_prefix(&view, &policy, &[j3, j4]));
+
+    assert!(!verify_ranked_prefix(&view, &policy, &[j3, j4, j2]));
+    assert!(!verify_ranked_prefix(&view, &policy, &[j4]));
+    assert!(!verify_ranked_prefix(&view, &policy, &[j3, j2]));
+    assert!(!verify_ranked_prefix(&view, &policy, &[j4, j3]));
+    assert!(!verify_ranked_prefix(&view, &policy, &[j3, j3]));
+    assert!(!verify_ranked_prefix(&view, &policy, &[unknown]));
+
+    // Submit J3 and J4 to fill Capacity 2; submitting J2 now exceeds remaining capacity.
+    let _ = drv.ok(Command::SubmitJob { job: j3 })?;
+    let _ = drv.ok(Command::SubmitJob { job: j4 })?;
+    let full_view = drv.state.view();
+    assert!(verify_ranked_prefix(&full_view, &policy, &[]));
+    assert!(!verify_ranked_prefix(&full_view, &policy, &[j2]));
     Ok(())
 }
