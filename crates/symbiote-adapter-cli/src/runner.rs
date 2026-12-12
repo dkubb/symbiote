@@ -645,10 +645,145 @@ fn take_ready_bytes(slot: &mut Option<StreamSlot<Vec<u8>>>) -> Result<Vec<u8>, P
     }
 }
 
-enum ChildLifecycle {
-    Running(Child),
-    Exited(ExitStatus),
+trait ManagedChild {
+    fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>>;
+    fn send_kill(&mut self) -> io::Result<()>;
+    fn wait_reap(&mut self) -> io::Result<()>;
+}
+
+impl ManagedChild for Child {
+    fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>> {
+        self.try_wait().map(|status| status.map(status_to_process_exit))
+    }
+
+    fn send_kill(&mut self) -> io::Result<()> {
+        self.kill()
+    }
+
+    fn wait_reap(&mut self) -> io::Result<()> {
+        self.wait().map(|_| ())
+    }
+}
+
+enum ChildLifecycle<C> {
+    Running(C),
+    Exited(ProcessExit),
     Completed,
+}
+
+struct ManagedProcess<C> {
+    lifecycle: ChildLifecycle<C>,
+    stdin_state: Option<StreamSlot<()>>,
+    stdout_state: Option<StreamSlot<Vec<u8>>>,
+    stderr_state: Option<StreamSlot<Vec<u8>>>,
+}
+
+impl<C> ManagedProcess<C> {
+    fn clear_streams(&mut self) {
+        self.stdin_state = None;
+        self.stdout_state = None;
+        self.stderr_state = None;
+    }
+
+    const fn is_active(&self) -> bool {
+        !matches!(self.lifecycle, ChildLifecycle::Completed)
+    }
+}
+
+impl<C: ManagedChild> ManagedProcess<C> {
+    fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+        let exit = match &mut self.lifecycle {
+            ChildLifecycle::Completed => {
+                return Err(ProcessError::IoFailed("process handle already completed".to_owned()));
+            }
+            ChildLifecycle::Exited(exit) => *exit,
+            ChildLifecycle::Running(child) => {
+                let Some(exit) =
+                    child.try_wait_exit().map_err(|err| ProcessError::IoFailed(err.to_string()))?
+                else {
+                    return Ok(None);
+                };
+                self.lifecycle = ChildLifecycle::Exited(exit);
+                exit
+            }
+        };
+
+        let stdin_ready = match poll_stream_slot(&mut self.stdin_state, "stdin") {
+            Ok(ready) => ready,
+            Err(err) => {
+                self.lifecycle = ChildLifecycle::Completed;
+                self.clear_streams();
+                return Err(err);
+            }
+        };
+        let stdout_ready = match poll_stream_slot(&mut self.stdout_state, "stdout") {
+            Ok(ready) => ready,
+            Err(err) => {
+                self.lifecycle = ChildLifecycle::Completed;
+                self.clear_streams();
+                return Err(err);
+            }
+        };
+        let stderr_ready = match poll_stream_slot(&mut self.stderr_state, "stderr") {
+            Ok(ready) => ready,
+            Err(err) => {
+                self.lifecycle = ChildLifecycle::Completed;
+                self.clear_streams();
+                return Err(err);
+            }
+        };
+
+        if !stdin_ready || !stdout_ready || !stderr_ready {
+            return Ok(None);
+        }
+
+        self.lifecycle = ChildLifecycle::Completed;
+        if let Some(StreamSlot::Ready(Err(err))) = self.stdin_state.take()
+            && err.kind() != io::ErrorKind::BrokenPipe
+        {
+            self.clear_streams();
+            return Err(ProcessError::IoFailed(err.to_string()));
+        }
+
+        let stdout_bytes = take_ready_bytes(&mut self.stdout_state)?;
+        let stderr_bytes = take_ready_bytes(&mut self.stderr_state)?;
+
+        Ok(Some(ProcessOutput {
+            exit,
+            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        }))
+    }
+
+    fn kill(&mut self) -> Result<(), ProcessError> {
+        match &mut self.lifecycle {
+            ChildLifecycle::Running(child) => {
+                if let Err(err) = child.send_kill()
+                    && err.kind() != io::ErrorKind::InvalidInput
+                {
+                    return Err(ProcessError::IoFailed(err.to_string()));
+                }
+                drop(child.wait_reap());
+                self.lifecycle = ChildLifecycle::Completed;
+                self.clear_streams();
+                Ok(())
+            }
+            ChildLifecycle::Exited(_) | ChildLifecycle::Completed => {
+                self.lifecycle = ChildLifecycle::Completed;
+                self.clear_streams();
+                Ok(())
+            }
+        }
+    }
+}
+
+fn kill_and_reap<C: ManagedChild>(child: &mut C) {
+    if let Err(err) = child.send_kill()
+        && err.kind() != io::ErrorKind::InvalidInput
+    {
+        return;
+    }
+    drop(child.wait_reap());
 }
 
 /// Production [`ProcessRunner`] and [`ProcessSpawner`] backed by [`std::process::Command`].
@@ -703,117 +838,30 @@ impl ProcessRunner for StdProcessRunner {
 /// reaps the child process (detaching streams cleanly) on
 /// [`SpawnedProcess::kill`] or drop.
 pub struct StdSpawnedProcess {
-    lifecycle: ChildLifecycle,
-    stdin_state: Option<StreamSlot<()>>,
-    stdout_state: Option<StreamSlot<Vec<u8>>>,
-    stderr_state: Option<StreamSlot<Vec<u8>>>,
-}
-
-impl StdSpawnedProcess {
-    fn clear_streams(&mut self) {
-        self.stdin_state = None;
-        self.stdout_state = None;
-        self.stderr_state = None;
-    }
+    inner: ManagedProcess<Child>,
 }
 
 impl fmt::Debug for StdSpawnedProcess {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StdSpawnedProcess")
-            .field("active", &!matches!(self.lifecycle, ChildLifecycle::Completed))
+            .field("active", &self.inner.is_active())
             .finish_non_exhaustive()
     }
 }
 
-fn kill_and_reap(child: &mut Child) {
-    drop(child.kill());
-    drop(child.wait());
-}
-
 impl SpawnedProcess for StdSpawnedProcess {
     fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
-        let status = match &mut self.lifecycle {
-            ChildLifecycle::Completed => {
-                return Err(ProcessError::IoFailed("process handle already completed".to_owned()));
-            }
-            ChildLifecycle::Exited(status) => *status,
-            ChildLifecycle::Running(child) => {
-                let Some(status) =
-                    child.try_wait().map_err(|err| ProcessError::IoFailed(err.to_string()))?
-                else {
-                    return Ok(None);
-                };
-                self.lifecycle = ChildLifecycle::Exited(status);
-                status
-            }
-        };
-
-        let stdin_ready = match poll_stream_slot(&mut self.stdin_state, "stdin") {
-            Ok(ready) => ready,
-            Err(err) => {
-                self.lifecycle = ChildLifecycle::Completed;
-                self.clear_streams();
-                return Err(err);
-            }
-        };
-        let stdout_ready = match poll_stream_slot(&mut self.stdout_state, "stdout") {
-            Ok(ready) => ready,
-            Err(err) => {
-                self.lifecycle = ChildLifecycle::Completed;
-                self.clear_streams();
-                return Err(err);
-            }
-        };
-        let stderr_ready = match poll_stream_slot(&mut self.stderr_state, "stderr") {
-            Ok(ready) => ready,
-            Err(err) => {
-                self.lifecycle = ChildLifecycle::Completed;
-                self.clear_streams();
-                return Err(err);
-            }
-        };
-
-        if !stdin_ready || !stdout_ready || !stderr_ready {
-            return Ok(None);
-        }
-
-        self.lifecycle = ChildLifecycle::Completed;
-        if let Some(StreamSlot::Ready(Err(err))) = self.stdin_state.take()
-            && err.kind() != io::ErrorKind::BrokenPipe
-        {
-            self.clear_streams();
-            return Err(ProcessError::IoFailed(err.to_string()));
-        }
-
-        let stdout_bytes = take_ready_bytes(&mut self.stdout_state)?;
-        let stderr_bytes = take_ready_bytes(&mut self.stderr_state)?;
-
-        Ok(Some(ProcessOutput {
-            exit: status_to_process_exit(status),
-            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
-        }))
+        self.inner.try_wait()
     }
 
     fn kill(&mut self) -> Result<(), ProcessError> {
-        let prev = core::mem::replace(&mut self.lifecycle, ChildLifecycle::Completed);
-        self.clear_streams();
-        if let ChildLifecycle::Running(mut child) = prev {
-            if let Err(err) = child.kill()
-                && err.kind() != io::ErrorKind::InvalidInput
-            {
-                drop(child.wait());
-                return Err(ProcessError::IoFailed(err.to_string()));
-            }
-            drop(child.wait());
-        }
-        Ok(())
+        self.inner.kill()
     }
 }
 
 impl Drop for StdSpawnedProcess {
     fn drop(&mut self) {
-        drop(self.kill());
+        drop(self.inner.kill());
     }
 }
 
@@ -859,10 +907,12 @@ impl ProcessSpawner for StdProcessRunner {
         };
 
         Ok(StdSpawnedProcess {
-            lifecycle: ChildLifecycle::Running(child),
-            stdin_state,
-            stdout_state,
-            stderr_state,
+            inner: ManagedProcess {
+                lifecycle: ChildLifecycle::Running(child),
+                stdin_state,
+                stdout_state,
+                stderr_state,
+            },
         })
     }
 }
@@ -1536,6 +1586,151 @@ mod tests {
                     }
                 });
                 assert_eq!(checked, Some(()));
+            }
+
+            struct FakeManagedChild {
+                try_wait_outcomes: std::collections::VecDeque<std::io::Result<Option<ProcessExit>>>,
+                kill_outcomes: std::collections::VecDeque<std::io::Result<()>>,
+                wait_calls: Arc<std::sync::atomic::AtomicUsize>,
+            }
+
+            impl super::super::super::ManagedChild for FakeManagedChild {
+                fn try_wait_exit(&mut self) -> std::io::Result<Option<ProcessExit>> {
+                    self.try_wait_outcomes.pop_front().unwrap_or(Ok(None))
+                }
+
+                fn send_kill(&mut self) -> std::io::Result<()> {
+                    self.kill_outcomes.pop_front().unwrap_or(Ok(()))
+                }
+
+                fn wait_reap(&mut self) -> std::io::Result<()> {
+                    let _ = self.wait_calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    Ok(())
+                }
+            }
+
+            #[test]
+            fn failed_kill_preserves_running_state_streams_and_skips_wait_until_retry() {
+                use std::collections::VecDeque;
+                use std::io;
+                use std::sync::atomic::{AtomicUsize, Ordering};
+
+                use super::super::super::{ChildLifecycle, ManagedProcess, StreamSlot};
+
+                let wait_calls = Arc::new(AtomicUsize::new(0));
+                let child = FakeManagedChild {
+                    try_wait_outcomes: VecDeque::from([Ok(None)]),
+                    kill_outcomes: VecDeque::from([
+                        Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")),
+                        Ok(()),
+                    ]),
+                    wait_calls: Arc::clone(&wait_calls),
+                };
+                let mut managed = ManagedProcess {
+                    lifecycle: ChildLifecycle::Running(child),
+                    stdin_state: None,
+                    stdout_state: Some(StreamSlot::Ready(Ok(b"preserved-stdout".to_vec()))),
+                    stderr_state: Some(StreamSlot::Ready(Ok(b"preserved-stderr".to_vec()))),
+                };
+
+                assert!(matches!(
+                    managed.kill(),
+                    Err(ProcessError::IoFailed(ref detail)) if detail.contains("EPERM")
+                ));
+                assert!(managed.is_active());
+                assert!(managed.stdout_state.is_some());
+                assert!(managed.stderr_state.is_some());
+                assert_eq!(wait_calls.load(Ordering::Acquire), 0);
+                assert_eq!(managed.try_wait(), Ok(None));
+
+                assert_eq!(managed.kill(), Ok(()));
+                assert_eq!(wait_calls.load(Ordering::Acquire), 1);
+                assert!(!managed.is_active());
+                assert!(managed.stdout_state.is_none());
+                assert!(managed.stderr_state.is_none());
+                assert!(managed.try_wait().is_err());
+            }
+
+            #[test]
+            fn failed_kill_allows_recovering_natural_exit_and_streams() {
+                use std::collections::VecDeque;
+                use std::io;
+                use std::sync::atomic::{AtomicUsize, Ordering};
+
+                use super::super::super::{ChildLifecycle, ManagedProcess, StreamSlot};
+
+                let wait_calls = Arc::new(AtomicUsize::new(0));
+                let child = FakeManagedChild {
+                    try_wait_outcomes: VecDeque::from([Ok(None), Ok(Some(ProcessExit::SUCCESS))]),
+                    kill_outcomes: VecDeque::from([Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "EPERM",
+                    ))]),
+                    wait_calls: Arc::clone(&wait_calls),
+                };
+                let mut managed = ManagedProcess {
+                    lifecycle: ChildLifecycle::Running(child),
+                    stdin_state: None,
+                    stdout_state: Some(StreamSlot::Ready(Ok(b"real-stdout".to_vec()))),
+                    stderr_state: Some(StreamSlot::Ready(Ok(b"real-stderr".to_vec()))),
+                };
+
+                assert!(matches!(
+                    managed.kill(),
+                    Err(ProcessError::IoFailed(ref detail)) if detail.contains("EPERM")
+                ));
+                assert_eq!(wait_calls.load(Ordering::Acquire), 0);
+                assert_eq!(managed.try_wait(), Ok(None));
+                assert_eq!(
+                    managed.try_wait(),
+                    Ok(Some(ProcessOutput {
+                        exit: ProcessExit::SUCCESS,
+                        stdout: "real-stdout".to_owned(),
+                        stderr: "real-stderr".to_owned(),
+                    }))
+                );
+                assert!(!managed.is_active());
+            }
+
+            #[test]
+            fn kill_reaps_already_exited_child_on_invalid_input() {
+                use std::collections::VecDeque;
+                use std::io;
+                use std::sync::atomic::{AtomicUsize, Ordering};
+
+                use super::super::super::{ChildLifecycle, ManagedProcess, kill_and_reap};
+
+                let wait_calls = Arc::new(AtomicUsize::new(0));
+                let child = FakeManagedChild {
+                    try_wait_outcomes: VecDeque::new(),
+                    kill_outcomes: VecDeque::from([Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "already exited",
+                    ))]),
+                    wait_calls: Arc::clone(&wait_calls),
+                };
+                let mut managed = ManagedProcess {
+                    lifecycle: ChildLifecycle::Running(child),
+                    stdin_state: None,
+                    stdout_state: None,
+                    stderr_state: None,
+                };
+
+                assert_eq!(managed.kill(), Ok(()));
+                assert_eq!(wait_calls.load(Ordering::Acquire), 1);
+                assert!(!managed.is_active());
+
+                let unkillable_waits = Arc::new(AtomicUsize::new(0));
+                let mut unkillable = FakeManagedChild {
+                    try_wait_outcomes: VecDeque::new(),
+                    kill_outcomes: VecDeque::from([Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "EPERM",
+                    ))]),
+                    wait_calls: Arc::clone(&unkillable_waits),
+                };
+                kill_and_reap(&mut unkillable);
+                assert_eq!(unkillable_waits.load(Ordering::Acquire), 0);
             }
         }
     }
