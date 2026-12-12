@@ -490,6 +490,36 @@ fn acli_07_schema_and_prompt_export_closed_definitions_deterministically() {
         schema.get("additionalProperties").and_then(serde_json::Value::as_bool),
         Some(false)
     );
+    assert_eq!(
+        schema.pointer("/properties/outcome/minimum").and_then(serde_json::Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        schema.pointer("/properties/outcome/maximum").and_then(serde_json::Value::as_u64),
+        Some(1024)
+    );
+    assert_eq!(
+        schema.pointer("/properties/context_delta/maxItems").and_then(serde_json::Value::as_u64),
+        Some(256)
+    );
+    assert_eq!(
+        schema
+            .pointer("/$defs/ExpansionDto/oneOf/0/properties/PatternRef/properties/id/minLength")
+            .and_then(serde_json::Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        schema
+            .pointer("/$defs/ExpansionDto/oneOf/0/properties/PatternRef/properties/version/minimum")
+            .and_then(serde_json::Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        schema
+            .pointer("/$defs/ExpansionDto/oneOf/1/properties/InlineWorkflow/$ref")
+            .and_then(serde_json::Value::as_str),
+        Some("#/$defs/WorkflowNet")
+    );
     assert!(
         schema.get("$defs").and_then(serde_json::Value::as_object).is_some_and(|defs| {
             defs.contains_key("Pattern") && defs.contains_key("WorkflowNet")

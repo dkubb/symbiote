@@ -10,13 +10,17 @@ use symbiote_kernel::CapabilityId;
 use symbiote_petri::{GuardTag, WorkflowNet};
 use symbiote_runtime::{DispatchedJob, ExpansionProposal};
 
+const _: () = assert!(MAX_CONTEXT_ITEMS == 256);
+
 /// External 1:1 JSON wire DTO representing a provider's structured `Job` response.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ProviderResponseDto {
     /// Raw output tag mapped into [`GuardTag`] (`1..=1024`).
+    #[schemars(with = "GuardTag")]
     pub outcome: u16,
     /// Bounded sequence of `Context` items appended to the `Job`'s derived `Context`.
+    #[schemars(length(max = 256))]
     pub context_delta: Vec<String>,
     /// Optional dynamic `Splice` expansion proposed by the provider.
     #[schemars(default)]
@@ -30,13 +34,14 @@ pub enum ExpansionDto {
     /// Reference to a named `Pattern` registered in a `PatternCatalog`.
     PatternRef {
         /// Raw `PatternId` string validated through [`PatternId::try_new`].
+        #[schemars(with = "PatternId")]
         id: String,
         /// Optional raw `PatternVersion` validated through [`PatternVersion::try_new`].
-        #[schemars(default)]
+        #[schemars(default, with = "Option<PatternVersion>")]
         version: Option<u16>,
     },
     /// Untrusted inline JSON value validated strictly through [`WorkflowNet::try_new`].
-    InlineWorkflow(serde_json::Value),
+    InlineWorkflow(#[schemars(with = "WorkflowNet<CapabilityId, GuardTag>")] serde_json::Value),
 }
 
 pub(crate) struct StrictJsonValue(pub(crate) serde_json::Value);
@@ -577,27 +582,290 @@ mod tests {
         }
     }
 
+    pub(super) fn validate_against_schema(
+        root: &serde_json::Value,
+        doc: &serde_json::Value,
+    ) -> bool {
+        validate_node(root, root, doc)
+    }
+
+    fn matches_json_type(type_name: &str, value: &serde_json::Value) -> bool {
+        match type_name {
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "string" => value.is_string(),
+            "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+            "null" => value.is_null(),
+            _ => false,
+        }
+    }
+
+    fn matches_pattern_id_regex(pattern: &str, text: &str) -> bool {
+        if pattern == r"^[\-/-9_a-z]*$" {
+            return text.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'/')
+            });
+        }
+        false
+    }
+
+    fn validate_type_keyword(constraint: &serde_json::Value, value: &serde_json::Value) -> bool {
+        if let Some(single) = constraint.as_str() {
+            return matches_json_type(single, value);
+        }
+        constraint.as_array().is_some_and(|types| {
+            types.iter().filter_map(serde_json::Value::as_str).any(|t| matches_json_type(t, value))
+        })
+    }
+
+    fn validate_scalar_keyword(
+        keyword: &str,
+        constraint: &serde_json::Value,
+        value: &serde_json::Value,
+    ) -> Option<bool> {
+        match keyword {
+            "$schema" | "$defs" | "title" | "description" | "default" | "format" => Some(true),
+            "type" => Some(validate_type_keyword(constraint, value)),
+            "enum" => Some(
+                constraint
+                    .as_array()
+                    .is_some_and(|allowed| allowed.iter().any(|candidate| candidate == value)),
+            ),
+            "minimum" => {
+                Some(value.as_i64().zip(constraint.as_i64()).is_none_or(|(num, min)| num >= min))
+            }
+            "maximum" => {
+                Some(value.as_i64().zip(constraint.as_i64()).is_none_or(|(num, max)| num <= max))
+            }
+            "minLength" => Some(
+                value
+                    .as_str()
+                    .zip(constraint.as_u64())
+                    .is_none_or(|(text, min)| (text.chars().count() as u64) >= min),
+            ),
+            "maxLength" => Some(
+                value
+                    .as_str()
+                    .zip(constraint.as_u64())
+                    .is_none_or(|(text, max)| (text.chars().count() as u64) <= max),
+            ),
+            "pattern" => Some(value.as_str().is_none_or(|text| {
+                constraint.as_str().is_some_and(|pat| matches_pattern_id_regex(pat, text))
+            })),
+            "maxItems" => Some(
+                value
+                    .as_array()
+                    .zip(constraint.as_u64())
+                    .is_none_or(|(items, max)| (items.len() as u64) <= max),
+            ),
+            _ => None,
+        }
+    }
+
+    fn validate_structural_keyword(
+        root: &serde_json::Value,
+        obj: &serde_json::Map<String, serde_json::Value>,
+        keyword: &str,
+        constraint: &serde_json::Value,
+        value: &serde_json::Value,
+    ) -> bool {
+        match keyword {
+            "oneOf" => constraint.as_array().is_some_and(|branches| {
+                branches.iter().filter(|branch| validate_node(root, branch, value)).count() == 1
+            }),
+            "anyOf" => constraint.as_array().is_some_and(|branches| {
+                branches.iter().any(|branch| validate_node(root, branch, value))
+            }),
+            "items" => value
+                .as_array()
+                .is_none_or(|items| items.iter().all(|item| validate_node(root, constraint, item))),
+            "required" => value.as_object().is_none_or(|map| {
+                constraint.as_array().is_some_and(|req| {
+                    req.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .all(|field| map.contains_key(field))
+                })
+            }),
+            "properties" => value.as_object().is_none_or(|map| {
+                constraint.as_object().is_some_and(|prop_schemas| {
+                    map.iter().all(|(k, v)| {
+                        prop_schemas
+                            .get(k)
+                            .is_none_or(|prop_schema| validate_node(root, prop_schema, v))
+                    })
+                })
+            }),
+            "additionalProperties" => value.as_object().is_none_or(|map| {
+                if constraint != &serde_json::Value::Bool(false) {
+                    return true;
+                }
+                let prop_schemas = obj.get("properties").and_then(serde_json::Value::as_object);
+                map.keys().all(|k| prop_schemas.is_some_and(|props| props.contains_key(k)))
+            }),
+            _ => false,
+        }
+    }
+
+    fn validate_node(
+        root: &serde_json::Value,
+        schema: &serde_json::Value,
+        value: &serde_json::Value,
+    ) -> bool {
+        if let Some(flag) = schema.as_bool() {
+            return flag;
+        }
+        let Some(obj) = schema.as_object() else {
+            return false;
+        };
+
+        if let Some(ref_path) = obj.get("$ref").and_then(serde_json::Value::as_str) {
+            let Some(def_name) = ref_path.strip_prefix("#/$defs/") else {
+                return false;
+            };
+            let Some(target) = root
+                .get("$defs")
+                .and_then(serde_json::Value::as_object)
+                .and_then(|defs| defs.get(def_name))
+            else {
+                return false;
+            };
+            return validate_node(root, target, value);
+        }
+
+        obj.iter().all(|(keyword, constraint)| {
+            validate_scalar_keyword(keyword, constraint, value).unwrap_or_else(|| {
+                validate_structural_keyword(root, obj, keyword, constraint, value)
+            })
+        })
+    }
+
     mod provider_response_json_schema {
         use super::*;
 
         #[test]
         fn exports_root_object_schema_with_atlas_pattern_and_workflow_defs() {
             let schema = provider_response_json_schema();
+            assert_eq!(schema, provider_response_json_schema());
             assert_eq!(schema.get("type").and_then(serde_json::Value::as_str), Some("object"));
             assert_eq!(
                 schema.get("additionalProperties").and_then(serde_json::Value::as_bool),
                 Some(false)
             );
-            let props = schema.get("properties").and_then(serde_json::Value::as_object);
-            assert!(props.is_some_and(|map| {
-                map.contains_key("outcome")
-                    && map.contains_key("context_delta")
-                    && map.contains_key("expansion")
-            }));
+            assert_eq!(
+                schema.pointer("/properties/outcome/minimum").and_then(serde_json::Value::as_u64),
+                Some(1)
+            );
+            assert_eq!(
+                schema.pointer("/properties/outcome/maximum").and_then(serde_json::Value::as_u64),
+                Some(1024)
+            );
+            assert_eq!(
+                schema
+                    .pointer("/properties/context_delta/maxItems")
+                    .and_then(serde_json::Value::as_u64),
+                Some(MAX_CONTEXT_ITEMS as u64)
+            );
+            assert_eq!(
+                schema
+                    .pointer("/$defs/ExpansionDto/oneOf/1/properties/InlineWorkflow/$ref")
+                    .and_then(serde_json::Value::as_str),
+                Some("#/$defs/WorkflowNet")
+            );
+            assert_eq!(
+                schema
+                    .pointer(
+                        "/$defs/ExpansionDto/oneOf/0/properties/PatternRef/properties/id/minLength"
+                    )
+                    .and_then(serde_json::Value::as_u64),
+                Some(1)
+            );
+            assert_eq!(
+                schema
+                    .pointer("/$defs/ExpansionDto/oneOf/0/properties/PatternRef/properties/version/minimum")
+                    .and_then(serde_json::Value::as_u64),
+                Some(1)
+            );
             let defs = schema.get("$defs").and_then(serde_json::Value::as_object);
             assert!(defs.is_some_and(|map| {
                 map.contains_key("Pattern") && map.contains_key("WorkflowNet")
             }));
+        }
+
+        #[test]
+        fn agrees_with_parser_on_all_representable_boundary_examples() {
+            let schema = provider_response_json_schema();
+            let wf_json = sequence(vec![CapabilityId::const_new::<7>()])
+                .ok()
+                .and_then(|wf| serde_json::to_value(&wf).ok());
+            assert!(wf_json.is_some());
+            if let Some(wf) = wf_json {
+                let cases = [
+                    ("minimal", serde_json::json!({"outcome": 1, "context_delta": []}), true),
+                    (
+                        "pattern-ref-ok",
+                        serde_json::json!({"outcome": 1, "context_delta": [], "expansion": {"PatternRef": {"id": "core/review", "version": 1}}}),
+                        true,
+                    ),
+                    (
+                        "pattern-ref-null-version",
+                        serde_json::json!({"outcome": 1, "context_delta": [], "expansion": {"PatternRef": {"id": "core/review", "version": null}}}),
+                        true,
+                    ),
+                    (
+                        "inline-ok",
+                        serde_json::json!({"outcome": 1, "context_delta": [], "expansion": {"InlineWorkflow": wf}}),
+                        true,
+                    ),
+                    (
+                        "inline-false",
+                        serde_json::json!({"outcome": 1, "context_delta": [], "expansion": {"InlineWorkflow": false}}),
+                        false,
+                    ),
+                    ("zero-outcome", serde_json::json!({"outcome": 0, "context_delta": []}), false),
+                    (
+                        "outcome-1025",
+                        serde_json::json!({"outcome": 1025, "context_delta": []}),
+                        false,
+                    ),
+                    (
+                        "delta-256",
+                        serde_json::json!({"outcome": 1, "context_delta": vec!["x"; MAX_CONTEXT_ITEMS]}),
+                        true,
+                    ),
+                    (
+                        "delta-257",
+                        serde_json::json!({"outcome": 1, "context_delta": vec!["x"; MAX_CONTEXT_ITEMS + 1]}),
+                        false,
+                    ),
+                    (
+                        "empty-id",
+                        serde_json::json!({"outcome": 1, "context_delta": [], "expansion": {"PatternRef": {"id": ""}}}),
+                        false,
+                    ),
+                    (
+                        "version-zero",
+                        serde_json::json!({"outcome": 1, "context_delta": [], "expansion": {"PatternRef": {"id": "one", "version": 0}}}),
+                        false,
+                    ),
+                    (
+                        "unexpected-field",
+                        serde_json::json!({"outcome": 1, "context_delta": [], "no": 99}),
+                        false,
+                    ),
+                ];
+                for (name, doc, expected) in cases {
+                    assert_eq!(
+                        validate_against_schema(&schema, &doc),
+                        expected,
+                        "schema mismatch for {name}"
+                    );
+                    assert_eq!(
+                        parse_provider_response(&doc.to_string()).is_ok(),
+                        expected,
+                        "parser mismatch for {name}"
+                    );
+                }
+            }
         }
     }
 
@@ -922,16 +1190,156 @@ mod proptests {
     mod provider_response_json_schema {
         use super::*;
 
+        #[derive(Debug, Clone)]
+        enum GeneratedExpansion {
+            Omitted,
+            Null,
+            ValidPatternRef { id: String, version: Option<u16> },
+            EmptyPatternId,
+            InvalidPatternChars(String),
+            ZeroPatternVersion { id: String },
+            ValidInlineWorkflow(u16),
+            InvalidInlineBool(bool),
+            InvalidInlineZeroCap,
+        }
+
+        fn expansion_strategy() -> impl Strategy<Value = GeneratedExpansion> {
+            prop_oneof![
+                Just(GeneratedExpansion::Omitted),
+                Just(GeneratedExpansion::Null),
+                ("[a-z0-9_/-]{1,24}", prop::option::of(1u16..=u16::MAX))
+                    .prop_map(|(id, version)| GeneratedExpansion::ValidPatternRef { id, version }),
+                Just(GeneratedExpansion::EmptyPatternId),
+                "[A-Z!@#]{1,8}".prop_map(GeneratedExpansion::InvalidPatternChars),
+                "[a-z0-9_/-]{1,16}".prop_map(|id| GeneratedExpansion::ZeroPatternVersion { id }),
+                (1u16..=u16::MAX).prop_map(GeneratedExpansion::ValidInlineWorkflow),
+                any::<bool>().prop_map(GeneratedExpansion::InvalidInlineBool),
+                Just(GeneratedExpansion::InvalidInlineZeroCap),
+            ]
+        }
+
+        fn outcome_strategy() -> impl Strategy<Value = u16> {
+            prop_oneof![Just(0u16), 1u16..=1024, 1025u16..=u16::MAX]
+        }
+
+        fn delta_len_strategy() -> impl Strategy<Value = usize> {
+            prop_oneof![
+                0usize..=6,
+                Just(MAX_CONTEXT_ITEMS),
+                (MAX_CONTEXT_ITEMS + 1)..=(MAX_CONTEXT_ITEMS + 8),
+            ]
+        }
+
         proptest! {
             #[test]
-            fn always_returns_deterministic_object_schema(_seed in any::<u8>()) {
-                let first = provider_response_json_schema();
-                let second = provider_response_json_schema();
-                prop_assert_eq!(&first, &second);
-                prop_assert_eq!(
-                    first.get("type").and_then(serde_json::Value::as_str),
-                    Some("object")
-                );
+            fn schema_agrees_with_parser_across_valid_and_invalid_provider_documents(
+                outcome in outcome_strategy(),
+                delta_len in delta_len_strategy(),
+                expansion in expansion_strategy(),
+                add_extra_field in any::<bool>(),
+            ) {
+                let schema = provider_response_json_schema();
+                let mut obj = serde_json::Map::new();
+                drop(obj.insert("outcome".to_owned(), serde_json::json!(outcome)));
+                drop(obj.insert("context_delta".to_owned(), serde_json::json!(vec!["x"; delta_len])));
+
+                let expansion_valid = match expansion {
+                    GeneratedExpansion::Omitted => true,
+                    GeneratedExpansion::Null => {
+                        drop(obj.insert("expansion".to_owned(), serde_json::Value::Null));
+                        true
+                    }
+                    GeneratedExpansion::ValidPatternRef { id, version } => {
+                        let mut pr = serde_json::Map::new();
+                        drop(pr.insert("id".to_owned(), serde_json::Value::String(id)));
+                        if let Some(ver) = version {
+                            drop(pr.insert("version".to_owned(), serde_json::json!(ver)));
+                        }
+                        drop(obj.insert(
+                            "expansion".to_owned(),
+                            serde_json::json!({ "PatternRef": pr }),
+                        ));
+                        true
+                    }
+                    GeneratedExpansion::EmptyPatternId => {
+                        drop(obj.insert(
+                            "expansion".to_owned(),
+                            serde_json::json!({ "PatternRef": { "id": "" } }),
+                        ));
+                        false
+                    }
+                    GeneratedExpansion::InvalidPatternChars(bad_id) => {
+                        drop(obj.insert(
+                            "expansion".to_owned(),
+                            serde_json::json!({ "PatternRef": { "id": bad_id } }),
+                        ));
+                        false
+                    }
+                    GeneratedExpansion::ZeroPatternVersion { id } => {
+                        drop(obj.insert(
+                            "expansion".to_owned(),
+                            serde_json::json!({ "PatternRef": { "id": id, "version": 0 } }),
+                        ));
+                        false
+                    }
+                    GeneratedExpansion::ValidInlineWorkflow(cap) => {
+                        if let Ok(cap_id) = CapabilityId::try_new(cap)
+                            && let Ok(wf) = sequence(vec![cap_id])
+                            && let Ok(wf_val) = serde_json::to_value(&wf)
+                        {
+                            drop(obj.insert(
+                                "expansion".to_owned(),
+                                serde_json::json!({ "InlineWorkflow": wf_val }),
+                            ));
+                            true
+                        } else {
+                            return Ok(());
+                        }
+                    }
+                    GeneratedExpansion::InvalidInlineBool(flag) => {
+                        drop(obj.insert(
+                            "expansion".to_owned(),
+                            serde_json::json!({ "InlineWorkflow": flag }),
+                        ));
+                        false
+                    }
+                    GeneratedExpansion::InvalidInlineZeroCap => {
+                        drop(obj.insert(
+                            "expansion".to_owned(),
+                            serde_json::json!({
+                                "InlineWorkflow": {
+                                    "net": {
+                                        "places": [1, 2],
+                                        "transitions": [{
+                                            "id": 1,
+                                            "inputs": [{"place": 1, "kind": "dependency", "guard": null}],
+                                            "outputs": [2],
+                                            "body": {"Atomic": 0}
+                                        }]
+                                    },
+                                    "entry": 1,
+                                    "exit": 2,
+                                    "terminals": []
+                                }
+                            }),
+                        ));
+                        false
+                    }
+                };
+
+                if add_extra_field {
+                    drop(obj.insert("unexpected".to_owned(), serde_json::json!(1)));
+                }
+
+                let doc = serde_json::Value::Object(obj);
+                let expected_valid = (1..=1024).contains(&outcome)
+                    && delta_len <= MAX_CONTEXT_ITEMS
+                    && expansion_valid
+                    && !add_extra_field;
+                let schema_ok = super::super::tests::validate_against_schema(&schema, &doc);
+                let parser_ok = parse_provider_response(&doc.to_string()).is_ok();
+                prop_assert_eq!(schema_ok, expected_valid);
+                prop_assert_eq!(parser_ok, expected_valid);
             }
         }
     }

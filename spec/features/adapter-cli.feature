@@ -67,7 +67,7 @@ Feature: Local CLI provider adapter for agy and codex
     Scenario: provider_response_json_schema and render_job_prompt expose closed WorkflowNet definitions deterministically
       Given a DispatchedJob with EffectiveInput Context values and registered PatternId catalog names
       When provider_response_json_schema and render_job_prompt execute
-      Then the exported JSON Schema has root type object, additionalProperties false, and Pattern plus WorkflowNet definitions
+      Then the exported JSON Schema has root type object, additionalProperties false, bounded outcome, context_delta, and PatternRef fields, and ExpansionDto InlineWorkflow referencing WorkflowNet in $defs alongside Pattern
       And render_job_prompt produces byte-identical text listing CapabilityId, Context values, PatternId names, and the JSON Schema
 
   Rule: StdProcessRunner executes portable local processes without unsafe code
