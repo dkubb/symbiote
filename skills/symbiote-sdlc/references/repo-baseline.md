@@ -37,18 +37,10 @@ Match `vs-next` from the first workspace commit and ratchet upward:
 
 ## 3. Tiered verification cadence
 
-Preserve three distinct tiers (never wire deep checks into `cargo xtask ci`):
-
-- **Fast dev loop (seconds)**: `cargo xtask check`, `fmt-check`, `lint`,
-  `test`, `verify` (AST hygiene and TCB manifest), `docs` (`mado`),
-  `shell-lint`.
-- **PR / milestone gates (bounded, deterministic)**: `cargo xtask ci`,
-  `coverage` (100.00% 4-axis coverage — 0 missed regions, functions, lines,
-  and branches, 0 `#[coverage(off)]`), `doc-build`, `deny`, plus applicable
-  sparing formal checks (Lean, Verus, or Kani where adopted).
-- **Opt-in / scheduled deep checks**: `cargo xtask mutants`, `rti` / `rti-all`
-  (`rust-test-isolator` per-function 100% 4-axis coverage), `fuzz`, and
-  proof-mutation sweeps (`verus-mutants` or Lean mutation where adopted).
+Follow the exact trigger-to-gate matrix in [`gates.md`](gates.md) so edits stay
+fast while `publishable` commits, PR handoffs, and periodic deep audits never
+skip required verification. Never wire heavy fuzzing or full-workspace mutation
+sweeps into `cargo xtask ci`.
 
 ## 4. TCB, supply-chain, and CI pinning
 

@@ -107,8 +107,11 @@ Load these local references when needed:
 
 - [`references/repo-baseline.md`](references/repo-baseline.md) — `vs-next`
   (`verin`) reference conventions: `cargo xtask` router, no-Python rule,
-  `#![forbid(unsafe_code)]`, Clippy baseline, `mado` Markdown lint, 100%
-  4-axis coverage, tiered verification gates, and CI SHA pinning.
+  `#![forbid(unsafe_code)]`, Clippy baseline, `mado` Markdown lint, TCB
+  manifest, and CI SHA pinning.
+- [`references/gates.md`](references/gates.md) — exact trigger-to-gate matrix
+  (inner edit loop vs. `provisional` checkpoint vs. `publishable` commit vs.
+  PR handoff vs. deep audit), RTI test layout, and failure diagnosis.
 - [`references/triad-and-glossary.md`](references/triad-and-glossary.md) —
   lockstep rules for Glossary, Gherkin (STE), sparing Lean, Rust docstrings,
   tiering by maturity, and cross-surface disagreement handling.
@@ -165,12 +168,10 @@ and apply the triad according to task maturity and boundary criticality:
 
 ### 4. Verify and shape history
 
-- Run fast local `cargo xtask` checks during iteration, then run all required
-  maturity gates before handoff (see
-  [`references/repo-baseline.md`](references/repo-baseline.md)). `provisional`
-  checkpoints must pass their declared checkpoint checks. `publishable` work
-  must pass `cargo xtask ci`, 100.00% 4-axis coverage, and applicable formal
-  or opt-in deep checks.
+- Load [`references/gates.md`](references/gates.md) and run the exact gate tier
+  for your current trigger: stay fast during inner-loop edits and `provisional`
+  checkpoints, and run the full required bar (including 100.00% 4-axis coverage
+  and diff-scoped RTI) before every `publishable` commit and PR handoff.
 - Never weaken gates, skip required checks, or redefine acceptance criteria to
   force a pass.
 - Shape commits with `atomic-changes`: each commit changes one coherent thing,
