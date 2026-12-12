@@ -605,7 +605,7 @@ where
             SessionDisposition::Stuck(tokens) => Ok(TickOutcome::Stuck(tokens)),
             SessionDisposition::Waiting => {
                 let view = self.persisted.view();
-                if view.is_root_exited() {
+                if view.is_root_exited() && view.is_all_scopes_drained() {
                     Ok(TickOutcome::Completed(view.root_exit_tokens()))
                 } else {
                     Ok(TickOutcome::Idle)
@@ -2805,6 +2805,76 @@ mod tests {
                     Err(RuntimeError::Refused { refusal: Refusal::CapacityExceeded, .. })
                 ));
                 assert!(coord.pending_report.is_some());
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn schedule_or_diagnose_requires_all_scopes_drained_before_completed() {
+            let p1 = PlaceId::const_new::<1>();
+            let p2 = PlaceId::const_new::<2>();
+            let p3 = PlaceId::const_new::<3>();
+            let p4 = PlaceId::const_new::<4>();
+            let t1 = Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, None)],
+                vec![p2, p3],
+                CapabilityId::const_new::<1>(),
+            )
+            .ok();
+            let t2 = Transition::try_atomic(
+                TransitionId::const_new::<2>(),
+                vec![InputPort::dependency(p3, None)],
+                vec![p4],
+                CapabilityId::const_new::<2>(),
+            )
+            .ok();
+            let wf = t1
+                .zip(t2)
+                .and_then(|(a, b)| PetriNet::try_new(vec![p1, p2, p3, p4], vec![a, b]).ok())
+                .and_then(|net| WorkflowNet::try_new(net, p1, p2, vec![p4]).ok());
+            let checked = wf.map(|wf| {
+                let tag = GuardTag::const_new::<1>();
+                let mut coord = make_coordinator(2);
+                assert!(
+                    coord
+                        .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                        .is_ok()
+                );
+                // Run T1 so root exit (p2) has a token while Terminal side-branch T2 (p3 -> p4) is still ready.
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                let j1 = JobId::const_new::<1>();
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: Vec::new(),
+                    expansion: None,
+                });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                assert!(coord.view().is_root_exited());
+                assert!(!coord.view().is_all_scopes_drained());
+                // Explicit drain gate must return Idle rather than premature Completed.
+                assert_eq!(coord.schedule_or_diagnose(), Ok(TickOutcome::Idle));
+
+                // Drain side-branch T2; now schedule_or_diagnose returns Completed.
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                let j2 = JobId::const_new::<2>();
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j2 });
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j2,
+                    outcome: tag,
+                    context_delta: Vec::new(),
+                    expansion: None,
+                });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert!(coord.view().is_all_scopes_drained());
+                assert!(matches!(coord.schedule_or_diagnose(), Ok(TickOutcome::Completed(_))));
             });
             assert_eq!(checked, Some(()));
         }
