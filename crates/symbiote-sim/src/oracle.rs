@@ -2514,8 +2514,6 @@ mod tests {
 
         #[test]
         fn composite_entry_rejected_replays_confluently_across_splice_exit_and_job_created() {
-            use symbiote_kernel::CompositeEntryRejectionReason;
-
             let ctx = ContextId::const_new::<1>();
             let tag = GuardTag::const_new::<1>();
             let c_scope = ScopeInstanceId::const_new::<2>();
@@ -2566,7 +2564,6 @@ mod tests {
                                 parent_scope: c_scope,
                                 transition: TransitionId::const_new::<3>(),
                                 selected_indices: vec![0, 0],
-                                reason: CompositeEntryRejectionReason::ContextLimitExceeded,
                             },
                         ),
                         (1, 7, create_cmd(c_scope, j3, TransitionId::const_new::<4>(), vec![0])),

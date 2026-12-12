@@ -2905,7 +2905,6 @@ fn kernel_14_reject_composite_entry_consumes_tokens_and_enforces_validation() ->
             parent_scope: ROOT_SCOPE_ID,
             transition: TransitionId::const_new::<1>(),
             selected_indices: vec![0],
-            reason: CompositeEntryRejectionReason::ContextLimitExceeded,
         })?,
         Refusal::DomainRejected(KernelError::ExpectedCompositeTransition(
             TransitionId::const_new::<1>(),
@@ -2918,7 +2917,6 @@ fn kernel_14_reject_composite_entry_consumes_tokens_and_enforces_validation() ->
             parent_scope: ScopeInstanceId::const_new::<99>(),
             transition: TransitionId::const_new::<2>(),
             selected_indices: vec![0, 0],
-            reason: CompositeEntryRejectionReason::ContextLimitExceeded,
         })?,
         Refusal::DomainRejected(KernelError::UnknownScope(ScopeInstanceId::const_new::<99>()))
     );
@@ -2948,7 +2946,6 @@ fn kernel_14_reject_composite_entry_consumes_tokens_and_enforces_validation() ->
         parent_scope: ROOT_SCOPE_ID,
         transition: TransitionId::const_new::<2>(),
         selected_indices: vec![0, 0],
-        reason: CompositeEntryRejectionReason::ContextLimitExceeded,
     })?;
     let tok = KernelToken::new(t1_ok_ev, ctx2, tag);
     assert_eq!(
@@ -2974,7 +2971,6 @@ fn kernel_14_reject_composite_entry_consumes_tokens_and_enforces_validation() ->
             parent_scope: ROOT_SCOPE_ID,
             transition: TransitionId::const_new::<2>(),
             selected_indices: vec![0, 0],
-            reason: CompositeEntryRejectionReason::ContextLimitExceeded,
         })?,
         Refusal::DomainRejected(KernelError::Petri(FireError::TokenIndexOutOfBounds {
             place: PlaceId::const_new::<2>(),
@@ -3170,7 +3166,6 @@ fn kernel_14_reject_composite_entry_in_returned_child_scope_and_splice_confluenc
                 parent_scope: child_scope,
                 transition: TransitionId::const_new::<4>(),
                 selected_indices: vec![0],
-                reason: CompositeEntryRejectionReason::ContextLimitExceeded,
             },
         ))?
         .id();
@@ -3653,7 +3648,6 @@ fn kernel_15_apply_with_contexts_rejects_forged_multi_port_and_zero_port_entries
                     parent_scope: ROOT_SCOPE_ID,
                     transition: TransitionId::const_new::<4>(),
                     selected_indices: vec![0, 0],
-                    reason: CompositeEntryRejectionReason::ContextLimitExceeded,
                 },
             ),
             &store,

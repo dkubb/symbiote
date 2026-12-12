@@ -597,18 +597,13 @@ impl ExecutionState {
                 &selected_indices,
                 entry_context_id,
             ),
-            Command::RejectCompositeEntry {
-                parent_scope,
-                transition,
-                selected_indices,
-                reason,
-            } => self.validate_reject_composite_entry(
-                event_id,
-                parent_scope,
-                transition,
-                &selected_indices,
-                reason,
-            ),
+            Command::RejectCompositeEntry { parent_scope, transition, selected_indices } => self
+                .validate_reject_composite_entry(
+                    event_id,
+                    parent_scope,
+                    transition,
+                    &selected_indices,
+                ),
             Command::ExitComposite { child_scope, exit_token_index } => {
                 self.validate_exit_composite(event_id, child_scope, exit_token_index)
             }
@@ -799,7 +794,6 @@ impl ExecutionState {
         parent_scope: ScopeInstanceId,
         transition_id: TransitionId,
         selected_indices: &[usize],
-        reason: CompositeEntryRejectionReason,
     ) -> Result<WitnessedTransition, KernelError> {
         let parent_state = self.scope(parent_scope)?;
         let role = if parent_state.parent.is_some() { ScopeRole::Child } else { ScopeRole::Root };
@@ -825,7 +819,7 @@ impl ExecutionState {
             parent_revision: parent_state.active_revision,
             transition: transition_id,
             consumed_tokens,
-            reason,
+            reason: CompositeEntryRejectionReason::ContextLimitExceeded,
             causes,
         };
         Ok(WitnessedTransition {
@@ -1337,11 +1331,10 @@ impl ExecutionState {
         parent_scope: ScopeInstanceId,
         transition: TransitionId,
         consumed_tokens: &[KernelToken],
-        reason: CompositeEntryRejectionReason,
     ) -> Result<Command, KernelError> {
         let selected_indices =
             self.find_replay_indices(event_id, parent_scope, transition, consumed_tokens)?;
-        Ok(Command::RejectCompositeEntry { parent_scope, transition, selected_indices, reason })
+        Ok(Command::RejectCompositeEntry { parent_scope, transition, selected_indices })
     }
 
     fn command_from_fact(&self, event_id: EventId, fact: &Fact) -> Result<Command, KernelError> {
@@ -1380,19 +1373,13 @@ impl ExecutionState {
                 consumed_tokens,
                 *entry_context_id,
             ),
-            Fact::CompositeEntryRejected {
-                parent_scope,
-                transition,
-                consumed_tokens,
-                reason,
-                ..
-            } => self.composite_entry_rejected_command(
-                event_id,
-                *parent_scope,
-                *transition,
-                consumed_tokens,
-                *reason,
-            ),
+            Fact::CompositeEntryRejected { parent_scope, transition, consumed_tokens, .. } => self
+                .composite_entry_rejected_command(
+                    event_id,
+                    *parent_scope,
+                    *transition,
+                    consumed_tokens,
+                ),
             Fact::CompositeExited { child_scope, exit_token, .. } => {
                 let exit_token_index =
                     self.find_replay_exit_index(event_id, *child_scope, *exit_token)?;
@@ -3186,8 +3173,6 @@ mod tests {
                             parent_scope: ROOT_SCOPE_ID,
                             transition: TransitionId::const_new::<4>(),
                             selected_indices: vec![0, 0],
-                            reason:
-                                crate::domain::CompositeEntryRejectionReason::ContextLimitExceeded,
                         };
                         seq += 1;
                         assert_eq!(
@@ -3299,7 +3284,6 @@ mod tests {
                                             parent_scope: ROOT_SCOPE_ID,
                                             transition: TransitionId::const_new::<4>(),
                                             selected_indices: vec![0, 0],
-                                            reason: crate::domain::CompositeEntryRejectionReason::ContextLimitExceeded,
                                         },
                                     ),
                                     &ov_store,
@@ -3414,7 +3398,7 @@ mod tests {
             use symbiote_context::{Context, ContextStore};
 
             use super::*;
-            use crate::domain::{CompositeEntryRejectionReason, ScopeInstanceId};
+            use crate::domain::ScopeInstanceId;
 
             fn control_only_wf() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
                 let p1 = PlaceId::const_new::<1>();
@@ -3528,7 +3512,6 @@ mod tests {
                                         parent_scope: ROOT_SCOPE_ID,
                                         transition: TransitionId::const_new::<1>(),
                                         selected_indices: vec![0],
-                                        reason: CompositeEntryRejectionReason::ContextLimitExceeded,
                                     },
                                 ))
                                 .is_ok()
@@ -4650,7 +4633,6 @@ mod tests {
                                     parent_scope: child_scope,
                                     transition: TransitionId::const_new::<4>(),
                                     selected_indices: vec![0],
-                                    reason: CompositeEntryRejectionReason::ContextLimitExceeded,
                                 },
                             ))
                             .ok()?;

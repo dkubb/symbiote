@@ -62,8 +62,6 @@ pub enum Command {
         transition: TransitionId,
         /// Non-FIFO token indices matching each declared input port in `parent_scope`.
         selected_indices: Vec<usize>,
-        /// Closed classification of why composite entry was rejected.
-        reason: CompositeEntryRejectionReason,
     },
     /// Forward one `exit` `Token` from a child `ScopeInstance` to its parent outputs.
     ExitComposite {
@@ -919,10 +917,15 @@ mod tests {
             parent_scope: ROOT_SCOPE_ID,
             transition: TransitionId::const_new::<1>(),
             selected_indices: vec![0, 0],
-            reason: CompositeEntryRejectionReason::ContextLimitExceeded,
         };
         let reject_comp_cmd_json = serde_json::to_string(&reject_comp_cmd)?;
         assert_eq!(serde_json::from_str::<Command>(&reject_comp_cmd_json)?, reject_comp_cmd);
+
+        // Legacy or tampered JSON carrying removed caller-supplied fields fails closed.
+        let legacy_enter = r#"{"EnterComposite":{"parent_scope":1,"child_scope":2,"transition":1,"selected_indices":[0],"entry_context_id":1,"entry_outcome":2}}"#;
+        assert!(serde_json::from_str::<Command>(legacy_enter).is_err());
+        let legacy_reject = r#"{"RejectCompositeEntry":{"parent_scope":1,"transition":1,"selected_indices":[0,0],"reason":"context_limit_exceeded"}}"#;
+        assert!(serde_json::from_str::<Command>(legacy_reject).is_err());
 
         let tok = KernelToken::new(e1, ContextId::const_new::<1>(), GuardTag::const_new::<1>());
         let reject_comp_fact = Fact::CompositeEntryRejected {

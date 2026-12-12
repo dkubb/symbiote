@@ -6,8 +6,8 @@ use symbiote_atlas::PatternCatalog;
 use symbiote_context::{Context, ContextError, ContextId, ContextStore};
 use symbiote_event_log::{Accepted, EventId, ProducerId, Proposal, Refusal};
 use symbiote_kernel::{
-    CapabilityId, Command, CompositeEntryRejectionReason, ExecutionView, Fact, FailureKind, JobId,
-    JobPhase, KernelError, KernelToken, ReadyTransition, SessionId, UnmatchedDataToken,
+    CapabilityId, Command, ExecutionView, Fact, FailureKind, JobId, JobPhase, KernelError,
+    KernelToken, ReadyTransition, SessionId, UnmatchedDataToken,
 };
 use symbiote_petri::{GuardTag, WorkflowNet};
 use symbiote_scheduler::{
@@ -723,7 +723,6 @@ where
                     parent_scope: ready.scope,
                     transition: ready.transition,
                     selected_indices: ready.selected_indices,
-                    reason: CompositeEntryRejectionReason::ContextLimitExceeded,
                 })
                 .map(TickOutcome::Progressed),
             Err(err) => Err(RuntimeError::Kernel(err)),
