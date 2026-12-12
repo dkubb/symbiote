@@ -2248,6 +2248,165 @@ fn rt_20_direct_record_retry_evidence_and_retry_job_completes_recovered_in_doubt
     assert_eq!(checked, Some(()));
 }
 
+#[derive(Debug, Default, Clone)]
+struct QueuedCancelRetainingWorker {
+    pending_jobs: VecDeque<JobId>,
+    reports: VecDeque<WorkerReport<String>>,
+    unacked: Option<WorkerReport<String>>,
+    cancelled: std::collections::BTreeSet<JobId>,
+    executed: Vec<JobId>,
+}
+
+impl WorkerPort<String> for QueuedCancelRetainingWorker {
+    fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+        self.reports.push_back(WorkerReport::Started { job: job.job_id });
+        self.pending_jobs.push_back(job.job_id);
+        Ok(())
+    }
+
+    fn send_cancel(&mut self, job: JobId) {
+        let _ = self.cancelled.insert(job);
+    }
+
+    fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+        if let Some(report) = self.unacked.take() {
+            return Some(report);
+        }
+        if let Some(report) = self.reports.pop_front() {
+            return Some(report);
+        }
+        let job = self.pending_jobs.pop_front()?;
+        if self.cancelled.remove(&job) {
+            self.reports.push_back(WorkerReport::Failed { job, reason: FailureKind::Cancelled });
+            return Some(WorkerReport::CancelAcknowledged { job });
+        }
+        self.executed.push(job);
+        Some(WorkerReport::Succeeded {
+            job,
+            outcome: GuardTag::const_new::<1>(),
+            context_delta: vec!["ran".to_owned()],
+            expansion: None,
+        })
+    }
+
+    fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+        if let Some(report) = self.unacked.as_ref() {
+            return Some(report.clone());
+        }
+        let next = self.poll_report()?;
+        self.unacked = Some(next.clone());
+        Some(next)
+    }
+
+    fn acknowledge_report(&mut self, job: JobId) {
+        if self.unacked.as_ref().is_some_and(|r| r.job_id() == job) {
+            self.unacked = None;
+        }
+    }
+
+    fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+        if self.unacked.as_ref().is_some_and(|r| r.job_id() == job)
+            || self.reports.iter().any(|r| r.job_id() == job)
+            || self.pending_jobs.contains(&job)
+        {
+            WorkerJobOwnership::Owned
+        } else {
+            WorkerJobOwnership::Unknown
+        }
+    }
+}
+
+/// Bound to `spec/features/runtime.feature` (`@RT-21`).
+#[test]
+fn rt_21_recover_redelivers_outstanding_cancel_and_preserves_buffered_success() {
+    let checked = (|| -> Option<()> {
+        let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+        let tag = GuardTag::const_new::<1>();
+        let j1 = JobId::const_new::<1>();
+
+        let mut before = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            QueuedCancelRetainingWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        before.start_session(SessionId::const_new::<37>(), wf, Context::empty(), tag).ok()?;
+        assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(before.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+
+        let worker_before_cancel = before.worker().clone();
+        let mut worker_with_buffered_success = before.worker().clone();
+        assert!(matches!(
+            worker_with_buffered_success.poll_durable_report(),
+            Some(WorkerReport::Succeeded { job, .. }) if job == j1
+        ));
+
+        before.request_cancel(j1).ok()?;
+        let worker_after_cancel = before.worker().clone();
+
+        // 1. Undelivered cut point: recover redelivers send_cancel before first poll -> Cancelled, 0 executions.
+        let mut recovered_cut = Coordinator::recover(
+            before.store().clone(),
+            InMemoryPatternCatalog::new(),
+            worker_before_cancel,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            before.contexts().clone(),
+        )
+        .ok()?;
+        assert_eq!(recovered_cut.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(recovered_cut.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(recovered_cut.view().job(j1).map(|r| r.phase), Some(JobPhase::Cancelled));
+        assert_eq!(recovered_cut.worker().executed, Vec::new());
+        assert_eq!(recovered_cut.store().rejected_reasons(), &[]);
+
+        // 2. Delivered cut point + repeated restarts remain idempotent -> Cancelled, 0 executions.
+        let recovered_first = Coordinator::recover(
+            before.store().clone(),
+            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+            worker_after_cancel,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            before.contexts().clone(),
+        )
+        .ok()?;
+        let mut recovered_second = Coordinator::recover(
+            before.store().clone(),
+            InMemoryPatternCatalog::new(),
+            recovered_first.worker().clone(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            before.contexts().clone(),
+        )
+        .ok()?;
+        assert_eq!(recovered_second.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(recovered_second.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(recovered_second.view().job(j1).map(|r| r.phase), Some(JobPhase::Cancelled));
+        assert_eq!(recovered_second.worker().executed, Vec::new());
+        assert_eq!(recovered_second.store().rejected_reasons(), &[]);
+
+        // 3. Buffered terminal Succeeded report is preserved across recovery cancel redelivery.
+        let mut recovered_done = Coordinator::recover(
+            before.store().clone(),
+            InMemoryPatternCatalog::new(),
+            worker_with_buffered_success,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            before.contexts().clone(),
+        )
+        .ok()?;
+        assert_eq!(recovered_done.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(recovered_done.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+        assert_eq!(recovered_done.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
 #[cfg(feature = "serde")]
 mod durable_persistence_scenarios {
     use std::fs;

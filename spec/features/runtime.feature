@@ -208,3 +208,13 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       When Coordinator recovers with WorkerJobOwnership::Unknown on InMemoryEventLogStore or on-disk SessionPersistence
       Then Coordinator::tick emits Fact::JobCancelled directly without entering InDoubt or violating ObservedCancellationForbidsSuccess and releases admission capacity
       And when an orphaned Running Job enters InDoubt on recovery, invoking Coordinator::record_retry_evidence and Coordinator::retry_job directly completes the Session with replay parity
+
+  Rule: Coordinator::recover redelivers outstanding CancelRequested signals before polling launches work
+
+    @RT-21
+    Scenario: Coordinator::recover idempotently redelivers outstanding CancelRequested to retained workers while preserving buffered terminal reports
+      Given a Session whose Submitted or Running Job persisted Fact::CancelRequested before a crash
+      When Coordinator recovers via Coordinator::recover with a retained WorkerPort holding the queued Job
+      Then Coordinator::recover redelivers WorkerPort::send_cancel before the first tick polls queued work so the retained worker emits CancelAcknowledged and JobCancelled without executing the Job
+      And repeating Coordinator::recover across multiple restarts remains idempotent with zero duplicate reports or refused EventIds
+      And when a retained WorkerPort already buffered WorkerReport::Succeeded before the crash, redelivering send_cancel preserves that buffered terminal report so ticking completes the Session

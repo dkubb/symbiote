@@ -1541,7 +1541,7 @@ fn drain_pending_sim_retries(
     Ok(())
 }
 
-fn crash_and_recover_coord<W: Clone>(
+fn crash_and_recover_coord<W: WorkerPort<String> + Clone>(
     coord: GenericBoundaryCoord<W>,
     catalog: InMemoryPatternCatalog<CapabilityId, GuardTag>,
     capacity: Capacity,

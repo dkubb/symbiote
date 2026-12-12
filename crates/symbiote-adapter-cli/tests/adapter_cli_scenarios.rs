@@ -1364,3 +1364,79 @@ fn acli_13_cli_workers_record_structured_failure_diagnostics() {
         Some(CliFailureClass::Cancelled)
     );
 }
+
+/// Regression test (`T-BUG-COORD-CMD-ORDER-AND-CANCEL`): crashing after persisting
+/// `Fact::CancelRequested` but before `WorkerPort::send_cancel` notifies a retained
+/// `CliWorkerPort` must still cancel queued work on `Coordinator::recover` with zero
+/// runner calls across both cut points and repeated restarts.
+#[test]
+fn recover_redelivers_outstanding_cancel_to_retained_cli_worker_with_zero_runner_calls() {
+    let checked = (|| -> Option<()> {
+        let workflow = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+        let session = SessionId::const_new::<42>();
+        let job_id = JobId::const_new::<1>();
+        let tag = GuardTag::const_new::<1>();
+        let goal = Context::try_new(vec!["goal".to_owned()]).ok()?;
+        let receipt = r#"{"status":"SUCCESS","structured_output":{"outcome":1,"context_delta":["ran"],"expansion":null}}"#;
+
+        let make_ready = || -> Option<CliCoordinator> {
+            let mut runner = FakeProcessRunner::new();
+            runner.push_stdout(receipt);
+            let mut coord = Coordinator::new(
+                InMemoryEventLogStore::new(),
+                InMemoryPatternCatalog::new(),
+                CliWorkerPort::new(CliProviderConfig::agy(), runner, Vec::new()),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            drop(coord.start_session(session, workflow.clone(), goal.clone(), tag).ok()?);
+            for _ in 0..3 {
+                assert_eq!(
+                    coord.tick().map(|o| o.kind()),
+                    Ok(symbiote_runtime::TickKind::Progressed)
+                );
+            }
+            assert_eq!(coord.view().job(job_id).map(|r| r.phase), Some(JobPhase::Running));
+            assert_eq!(coord.worker().pending_count(), 1);
+            assert_eq!(coord.worker().runner().recorded().len(), 0);
+            Some(coord)
+        };
+
+        let mut before = make_ready()?;
+        let mut after = make_ready()?;
+        drop(after.request_cancel(job_id).ok()?);
+
+        let dummy_port =
+            CliWorkerPort::new(CliProviderConfig::agy(), FakeProcessRunner::new(), Vec::new());
+        let undelivered_worker = core::mem::replace(before.worker_mut(), dummy_port);
+        let dummy_port2 =
+            CliWorkerPort::new(CliProviderConfig::agy(), FakeProcessRunner::new(), Vec::new());
+        let delivered_worker = core::mem::replace(after.worker_mut(), dummy_port2);
+
+        // Both cut points (undelivered and already-delivered) cancel with zero runner calls.
+        for retained in [undelivered_worker, delivered_worker] {
+            let mut recovered = Coordinator::recover(
+                after.store().clone(),
+                InMemoryPatternCatalog::new(),
+                retained,
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                after.contexts().clone(),
+            )
+            .ok()?;
+            assert_eq!(
+                recovered.tick().map(|o| o.kind()),
+                Ok(symbiote_runtime::TickKind::Progressed)
+            );
+            assert_eq!(
+                recovered.tick().map(|o| o.kind()),
+                Ok(symbiote_runtime::TickKind::Progressed)
+            );
+            assert_eq!(recovered.view().job(job_id).map(|r| r.phase), Some(JobPhase::Cancelled));
+            assert_eq!(recovered.worker().runner().recorded().len(), 0);
+        }
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
