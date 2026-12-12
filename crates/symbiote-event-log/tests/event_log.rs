@@ -288,6 +288,28 @@ fn el09_validate_causal_linearizations_and_view_independent_depth()
     Ok(())
 }
 
+#[test]
+fn el10_restore_accepted_enforces_causal_invariants() -> Result<(), Box<dyn std::error::Error>> {
+    let mut log = EventLog::<TestFact>::new();
+    let root_id = EventId::try_new(1, 1)?;
+    let child_id = EventId::try_new(2, 1)?;
+    let bad_id = EventId::try_new(3, 1)?;
+    let missing_id = EventId::try_new(9, 1)?;
+
+    let root = log.restore_accepted(root_id, TestFact::root("root"))?;
+    let child = log.restore_accepted(child_id, TestFact::with_causes("child", vec![root_id]))?;
+
+    assert_eq!(root.depth(), CausalDepth::ZERO);
+    assert_eq!(child.depth(), CausalDepth::try_new(1)?);
+    assert_eq!(log.len(), 2);
+
+    let err = log.restore_accepted(bad_id, TestFact::with_causes("corrupt", vec![missing_id]));
+    assert_eq!(err, Err(Refusal::MissingCause(missing_id)));
+    assert!(log.contains_rejected(bad_id));
+    assert!(!log.contains_accepted(bad_id));
+    Ok(())
+}
+
 #[cfg(feature = "serde")]
 #[test]
 fn accepted_serializes_without_diagnostic_metadata() -> Result<(), Box<dyn std::error::Error>> {

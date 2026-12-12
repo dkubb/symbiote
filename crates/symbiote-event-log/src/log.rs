@@ -282,6 +282,26 @@ impl<E> EventLog<E> {
         Ok(self.commit_accepted(id, payload, depth, &cause_indices))
     }
 
+    /// Re-verify causal invariants and mint a sealed [`Accepted`] fact during
+    /// durable replay recovery.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal`] if `id` is not fresh, capacity or maximum depth is
+    /// exceeded, a declared cause is missing, or same-producer causal
+    /// monotonicity is violated.
+    pub fn restore_accepted(
+        &mut self,
+        id: EventId,
+        payload: E,
+    ) -> Result<Accepted<E>, Refusal<core::convert::Infallible>>
+    where
+        E: CausalRecord + Clone,
+    {
+        let (cause_indices, depth) = self.validate_causal(id, &payload)?;
+        Ok(self.commit_accepted(id, payload, depth, &cause_indices))
+    }
+
     fn validate_causal<D>(
         &mut self,
         id: EventId,

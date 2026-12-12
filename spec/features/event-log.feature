@@ -71,3 +71,10 @@ Feature: Causal EventLog admission
     Then EventLog::is_valid_causal_order accepts [1:1, 2:1, 3:1, 4:1] and [1:1, 3:1, 2:1, 4:1]
     And EventLog::is_valid_causal_order rejects missing, unknown, duplicate, or out-of-order sequences
     And replaying the same events in [1:1, 3:1, 2:1, 4:1] yields identical CausalDepth for every EventId
+
+  @EL-10
+  Scenario: Restore accepted facts through verified replay loading
+    Given an empty EventLog
+    When recovery calls EventLog::restore_accepted for root 1:1 and child 2:1 caused by 1:1
+    Then EventLog mints sealed Accepted facts with CausalDepth 0 and 1
+    And EventLog::restore_accepted refuses a missing cause and consumes that EventId
