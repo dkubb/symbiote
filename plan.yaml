@@ -513,14 +513,14 @@ tasks:
 - id: T-BUG-PLAN-PARSER-W2
   title: Fix bare-CR line splitting, blank-line block indent, NBSP trim, and DAG edge bound in symbiote-plan
   description: 'Trailing Codex Pass #8 findings on symbiote-plan (surface-hardening): (1) reject bare CR (\r) or split YAML 1.2 line breaks on \r\n, \n, and bare \r so bare CR cannot hide depends_on inside comments; (2) enforce YAML 1.2 section 8.1.1.1 leading blank-line space limit in block scalars (reject leading blank lines with more spaces than content_indent); (3) use ASCII/exact space trimming instead of str::trim() on parsed scalar values (especially status/IDs) so "completed\u00A0" is rejected instead of trimmed to completed; (4) tighten git_prerequisites validation (reject duplicate prerequisite IDs, require valid hex git OIDs and required fields per dag-chart schema, allow arbitrary valid spacing after dash); (5) accept valid dedented trailing comments after block scalars and exact YAML block sequence indent; (6) tighten PlanTopology Verus invariant with simple-DAG edge cap edges <= tasks * (tasks - 1) / 2.'
-  status: active
+  status: completed
   assignee: antigravity:worker-bug-plan-parser-w2
   depends_on:
   - T-BUG-PLAN-PARSER-CODEX
   git_branch: dkubb/fix/plan-parser-w2
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-plan-parser-w2
   git_base_revision: 8b59f294750311ab51c97874724ca31d965cf4cd
-  git_head_revision: 8b59f294750311ab51c97874724ca31d965cf4cd
+  git_head_revision: c8701ae265507b9fa3b2e100b34c5207528b7084
 - id: T-SDLC-RATCHET-W2
   title: Ratchet xtask coverage 4-axis Gate Honesty and update verin feature requests
   description: 'Post-Wave-2 SDLC Ratchet ratified by symbiote-plan SDLC worker: (1) make cargo xtask coverage clean stale profraw and fail non-zero on any missed 4-axis metric by default (explicit opt-in flag for temporary baseline); (2) add .load_snapshot().unwrap_or_default(), StateFingerprint::from_view .sort(), and skills/ frontmatter/naming/link checks to cargo xtask verify, and fix remaining prod try_new(...).unwrap_or_default()/unwrap_or(...) sites in session.rs and provider.rs; (3) verify opt-in cargo xtask dst-cov (isolated target dir, landed in T-DST-GEN-VARIANCE); (4) refine rules/ast-grep/primitive-obsession.yml (*Error exemption on pub-struct-bare-int-field, and *Dto allowlist scoped strictly to explicit gateway modules gateway.rs/envelope.rs, not repo-wide); (5) file NonZero* Request #7 in docs/verin-feature-requests.md (keeping Verus trait parity checked via cargo xtask verus feature combinations rather than regex).'
