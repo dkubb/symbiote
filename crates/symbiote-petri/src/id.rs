@@ -21,13 +21,26 @@ pub struct TransitionId(u16);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GuardTag(u16);
 
+/// Closed classification of an input arc on a `Transition`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PortKind {
+    /// Supplies input data and guard matching.
+    #[verin(wire = "dependency")]
+    Dependency,
+    /// Supplies synchronization and guard matching only.
+    #[verin(wire = "control")]
+    Control,
+}
+
 #[cfg(test)]
 mod tests {
     use core::str::FromStr;
 
     use proptest::prelude::*;
+    use verin::ClosedSet;
 
-    use super::{GuardTag, PlaceId, TransitionId};
+    use super::{GuardTag, PlaceId, PortKind, TransitionId};
 
     #[test]
     fn place_id_accepts_bounds_and_rejects_outside() {
@@ -75,6 +88,29 @@ mod tests {
         assert_eq!(max.into_inner(), 1024);
         assert!(GuardTag::try_new(0).is_err());
         assert!(GuardTag::try_new(1025).is_err());
+    }
+
+    #[test]
+    fn port_kind_round_trips_wire_strings() {
+        assert_eq!(PortKind::members(), &[PortKind::Dependency, PortKind::Control]);
+        assert_eq!(PortKind::Dependency.as_str(), "dependency");
+        assert_eq!(PortKind::Control.as_str(), "control");
+        assert_eq!(PortKind::parse("dependency"), Ok(PortKind::Dependency));
+        assert_eq!(PortKind::parse("control"), Ok(PortKind::Control));
+        assert_eq!(PortKind::from_str("dependency"), Ok(PortKind::Dependency));
+        assert_eq!(PortKind::from_str("control"), Ok(PortKind::Control));
+        assert!(PortKind::parse("unknown").is_err());
+        assert!(PortKind::from_str("unknown").is_err());
+        assert_eq!(PortKind::Dependency.index(), 0);
+        assert_eq!(PortKind::Control.index(), 1);
+        assert_eq!(PortKind::verus_from_index(0), Some(PortKind::Dependency));
+        assert_eq!(PortKind::verus_from_index(1), Some(PortKind::Control));
+        assert_eq!(PortKind::verus_from_index(2), None);
+        assert_eq!(PortKind::verus_parse_bytes(b"dependency"), Some(PortKind::Dependency));
+        assert_eq!(PortKind::verus_parse_bytes(b"control"), Some(PortKind::Control));
+        assert_eq!(PortKind::verus_parse_bytes(b"other"), None);
+        assert_eq!(*PortKind::Dependency.refined_index().as_inner(), 0);
+        assert_eq!(*PortKind::Control.refined_index().as_inner(), 1);
     }
 
     proptest! {
