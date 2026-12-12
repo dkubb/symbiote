@@ -68,10 +68,11 @@ Rules:
        automatically, so omit redundant `ensures` restating it. When projecting
        to a primitive or wider return type (`u64`, `&str`, `String`, etc.),
        Verus erases `Self`'s `#[verifier::type_invariant]` (`Erases`), so call
-       `proof { use_type_invariant(self); }` and attach explicit `ensures`
-       clauses preserving the invariant on the returned value (`#[verin::domain]`
-       already emits this for its generated `as_inner`, `into_inner`, and
-       `as_str` methods).
+       `proof { use_type_invariant(self); }` and attach `ensures` clauses
+       matching the full constraints known from the type's provenance (exact
+       view/value relation and every carried invariant, never a weakened
+       subset). (`#[verin::domain]` already emits this for its generated
+       `as_inner`, `into_inner`, and `as_str` methods.)
 - Place constructive and bimodal generators behind each owning crate's
   `proptest` feature surface so unit proptests, RTI, and DST share and
   strengthen one canonical generator family rather than drifting across static

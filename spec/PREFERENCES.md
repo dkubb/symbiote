@@ -34,10 +34,11 @@ Verus gates over time.
     a raw or wider return type (`u64`, `&str`, `String`, etc.). On every
     hand-written unwrapper or accessor (`get()`, `as_inner()`, `into_inner()`,
     `as_str()`, `to_string()`, etc.) that projects to a primitive or wider type,
-    call `proof { use_type_invariant(self); }` and attach explicit `ensures`
-    clauses carrying the invariant onto the return value (`#[verin::domain]`
-    already emits this for its generated `as_inner`, `into_inner`, and `as_str`
-    methods).
+    call `proof { use_type_invariant(self); }` and attach `ensures` clauses
+    matching the full set of constraints known from the type's provenance
+    (exact view/value relation and every carried invariant, not a weakened
+    subset). (`#[verin::domain]` already emits this for its generated
+    `as_inner`, `into_inner`, and `as_str` methods.)
 - **Verus and plain-Rust `cfg`-split trait parity:** Whenever a type is split
     behind `verus_keep_ghost`, keep its public traits and feature-gated impls
     (`serde`, `schemars`, etc.) identical on both branches, verified by the
