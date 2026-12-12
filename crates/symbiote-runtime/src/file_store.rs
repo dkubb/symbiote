@@ -30,6 +30,9 @@ pub const MAX_CONTEXT_LOG_LINE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum permitted stored [`Context`] entry count in `contexts.jsonl`.
 pub const MAX_CONTEXT_LOG_ENTRIES: usize = DEFAULT_MAX_EVENTS;
 
+/// Maximum permitted total JSONL record count (entries plus watermarks) in `contexts.jsonl`.
+pub const MAX_CONTEXT_LOG_LINES: usize = MAX_CONTEXT_LOG_ENTRIES * 2;
+
 /// Maximum permitted serialized file size (in bytes) for `contexts.json`.
 pub const MAX_CONTEXTS_FILE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -699,9 +702,11 @@ pub struct FileContextLog {
     path: PathBuf,
     file: File,
     committed_len: u64,
+    line_count: usize,
     poisoned_reason: Option<String>,
     max_line_bytes: usize,
     max_entries: usize,
+    max_lines: usize,
     persisted_ids: BTreeSet<ContextId>,
 }
 
@@ -727,11 +732,12 @@ impl FileContextLog {
             .map_err(|err| io_backend_error("open context log", &path, &err))?;
         acquire_exclusive_lock(&file, &path)?;
         sync_dir(&dir)?;
-        let (store, persisted_ids, committed_len) = parse_context_log_reader::<_, Item>(
+        let (store, persisted_ids, committed_len, line_count) = parse_context_log_reader::<_, Item>(
             BufReader::new(&file),
             &path,
             MAX_CONTEXT_LOG_LINE_BYTES,
             MAX_CONTEXT_LOG_ENTRIES,
+            MAX_CONTEXT_LOG_LINES,
         )?;
         Ok((
             Self {
@@ -739,9 +745,11 @@ impl FileContextLog {
                 path,
                 file,
                 committed_len,
+                line_count,
                 poisoned_reason: None,
                 max_line_bytes: MAX_CONTEXT_LOG_LINE_BYTES,
                 max_entries: MAX_CONTEXT_LOG_ENTRIES,
+                max_lines: MAX_CONTEXT_LOG_LINES,
                 persisted_ids,
             },
             store,
@@ -751,6 +759,17 @@ impl FileContextLog {
     fn ensure_not_poisoned(&self) -> Result<(), StoreError> {
         if let Some(reason) = &self.poisoned_reason {
             return Err(StoreError::Backend(format!("context log is poisoned: {reason}")));
+        }
+        Ok(())
+    }
+
+    fn ensure_line_capacity(&self) -> Result<(), StoreError> {
+        if self.line_count >= self.max_lines {
+            return Err(StoreError::Backend(format!(
+                "context log `{}` line count exceeds maximum {}",
+                self.path.display(),
+                self.max_lines
+            )));
         }
         Ok(())
     }
@@ -765,6 +784,7 @@ impl FileContextLog {
                 self.committed_len = self
                     .committed_len
                     .saturating_add(u64::try_from(expected_len).unwrap_or(u64::MAX));
+                self.line_count = self.line_count.saturating_add(1);
                 Ok(())
             }
             Err(AppendRollbackError::RolledBack(err)) => Err(err),
@@ -779,9 +799,10 @@ impl FileContextLog {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::Backend`] when the log is poisoned or disk persistence fails.
+    /// Returns [`StoreError::Backend`] when the log is poisoned, at its line cap, or disk persistence fails.
     pub fn persist_watermark(&mut self, next_id: Option<ContextId>) -> Result<(), StoreError> {
         self.ensure_not_poisoned()?;
+        self.ensure_line_capacity()?;
         let line = encode_jsonl_line(
             &ContextLogLineRef::<()>::Watermark { next_id },
             self.max_line_bytes,
@@ -834,6 +855,7 @@ impl<Item: serde::Serialize> ContextStoreSink<Item> for FileContextLog {
         context: &Context<Item>,
     ) -> Result<(), StoreError> {
         self.ensure_not_poisoned()?;
+        self.ensure_line_capacity()?;
         if self.persisted_ids.contains(&id) {
             return Err(StoreError::Backend(format!(
                 "context id {id} is already persisted in `{}`",
@@ -862,13 +884,20 @@ fn parse_context_log_reader<R: BufRead, Item: serde::de::DeserializeOwned>(
     path: &Path,
     max_line_bytes: usize,
     max_entries: usize,
-) -> Result<(ContextStore<Item>, BTreeSet<ContextId>, u64), StoreError> {
+    max_lines: usize,
+) -> Result<(ContextStore<Item>, BTreeSet<ContextId>, u64, usize), StoreError> {
     let mut entries = Vec::new();
     let mut watermark: Option<Option<ContextId>> = None;
     let mut committed_len = 0u64;
     let mut line_num = 0usize;
 
     while let Some(line) = read_bounded_line(&mut reader, path, max_line_bytes, line_num + 1)? {
+        if line_num >= max_lines {
+            return Err(StoreError::Backend(format!(
+                "context log `{}` line count exceeds maximum {max_lines}",
+                path.display()
+            )));
+        }
         line_num += 1;
         let raw_line_len = u64::try_from(line.len()).unwrap_or(u64::MAX).saturating_add(1);
         committed_len = committed_len.saturating_add(raw_line_len);
@@ -912,7 +941,7 @@ fn parse_context_log_reader<R: BufRead, Item: serde::de::DeserializeOwned>(
         StoreError::Backend(format!("invalid context log `{}`: {err}", path.display()))
     })?;
 
-    Ok((store, persisted_ids, committed_len))
+    Ok((store, persisted_ids, committed_len, line_num))
 }
 
 /// Durable on-disk persistence bundle for one `Session` directory.
@@ -1931,13 +1960,33 @@ mod tests {
                     Err(StoreError::Backend(msg)) if msg.contains("already persisted")
                 ));
 
-                // Entry count cap fails closed before writing.
+                // Entry count cap, line count cap, and line byte cap fail closed before writing.
                 log.max_entries = 1;
                 assert!(matches!(
                     log.persist_context(ContextId::const_new::<2>(), &c2),
                     Err(StoreError::Backend(msg)) if msg.contains("entry count")
                 ));
                 log.max_entries = super::super::MAX_CONTEXT_LOG_ENTRIES;
+                log.max_lines = 1;
+                assert!(matches!(
+                    log.persist_context(ContextId::const_new::<2>(), &c2),
+                    Err(StoreError::Backend(msg)) if msg.contains("line count")
+                ));
+                assert!(matches!(
+                    log.persist_watermark(Some(ContextId::const_new::<9>())),
+                    Err(StoreError::Backend(msg)) if msg.contains("line count")
+                ));
+                log.max_lines = super::super::MAX_CONTEXT_LOG_LINES;
+                log.max_line_bytes = 8;
+                assert!(matches!(
+                    log.persist_context(ContextId::const_new::<2>(), &c2),
+                    Err(StoreError::Backend(_))
+                ));
+                assert!(matches!(
+                    log.persist_watermark(Some(ContextId::const_new::<9>())),
+                    Err(StoreError::Backend(_))
+                ));
+                log.max_line_bytes = super::super::MAX_CONTEXT_LOG_LINE_BYTES;
 
                 // Simulated partial write + sync failure rolls back cleanly without poisoning.
                 let len_before = fs::metadata(log.path()).ok()?.len();
@@ -1956,7 +2005,7 @@ mod tests {
                 let log_path = log.path().to_path_buf();
                 log.file = File::open(&log_path).ok()?;
                 assert!(matches!(
-                    log.persist_context(ContextId::const_new::<2>(), &c2),
+                    log.persist_watermark(Some(ContextId::const_new::<9>())),
                     Err(StoreError::Backend(msg)) if msg.contains("rollback")
                 ));
                 assert!(log.is_poisoned());
@@ -1969,11 +2018,28 @@ mod tests {
                     Err(StoreError::Backend(msg)) if msg.contains("poisoned")
                 ));
                 drop(log);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
 
-                // Corrupt JSON, unknown field, duplicate ID, and entry cap fail replay closed.
+        #[test]
+        fn enforces_replay_caps_and_watermark_edge_cases() {
+            let checked = (|| -> Option<()> {
+                // Corrupt contexts.jsonl fails FileContextLog::open closed.
+                let corrupt_dir = TempSessionDir::new("context-log-corrupt-open");
+                fs::create_dir_all(corrupt_dir.path()).ok()?;
+                fs::write(corrupt_dir.path().join(CONTEXT_LOG_FILE_NAME), b"{corrupt\n").ok()?;
+                assert!(matches!(
+                    FileContextLog::open::<String>(corrupt_dir.path()),
+                    Err(StoreError::Backend(_))
+                ));
+
+                // Corrupt, truncated, unknown field, duplicate ID, entry cap, and watermark flood fail replay closed.
                 let p = Path::new(CONTEXT_LOG_FILE_NAME);
                 for raw in [
                     &b"{bad\n"[..],
+                    br#"{"kind":"watermark","next_id":1}"#,
                     br#"{"kind":"watermark","next_id":1,"extra":true}
 "#,
                     br#"{"kind":"entry","id":1,"context":["a"]}
@@ -1981,7 +2047,7 @@ mod tests {
 "#,
                 ] {
                     assert!(matches!(
-                        parse_context_log_reader::<_, String>(Cursor::new(raw), p, 1024, 16),
+                        parse_context_log_reader::<_, String>(Cursor::new(raw), p, 1024, 16, 32),
                         Err(StoreError::Backend(_))
                     ));
                 }
@@ -1995,9 +2061,52 @@ mod tests {
                         p,
                         1024,
                         1,
+                        32,
                     ),
                     Err(StoreError::Backend(msg)) if msg.contains("entry count")
                 ));
+                assert!(matches!(
+                    parse_context_log_reader::<_, String>(
+                        Cursor::new(
+                            br#"{"kind":"watermark","next_id":1}
+{"kind":"watermark","next_id":2}
+"#
+                        ),
+                        p,
+                        1024,
+                        16,
+                        1,
+                    ),
+                    Err(StoreError::Backend(msg)) if msg.contains("line count")
+                ));
+
+                // Watermark > max_id and exhausted watermark (None) with existing entries restore cleanly.
+                let (above_store, _, _, _) = parse_context_log_reader::<_, String>(
+                    Cursor::new(
+                        br#"{"kind":"entry","id":1,"context":["a"]}
+{"kind":"watermark","next_id":10}
+"#,
+                    ),
+                    p,
+                    1024,
+                    16,
+                    32,
+                )
+                .ok()?;
+                assert_eq!(above_store.next_id(), Some(ContextId::const_new::<10>()));
+                let (none_store, _, _, _) = parse_context_log_reader::<_, String>(
+                    Cursor::new(
+                        br#"{"kind":"entry","id":1,"context":["a"]}
+{"kind":"watermark","next_id":null}
+"#,
+                    ),
+                    p,
+                    1024,
+                    16,
+                    32,
+                )
+                .ok()?;
+                assert_eq!(none_store.next_id(), None);
                 Some(())
             })();
             assert_eq!(checked, Some(()));
