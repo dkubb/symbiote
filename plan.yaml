@@ -408,19 +408,20 @@ tasks:
 - id: T-BUG-RUNTIME-CODEX
   title: 'Fix Codex runtime/adapter/app findings: recovery context check, dispatch leak, report guards, bounds'
   description: 'Confirmed High/Medium/Low findings from Codex (gpt-6.3-astra) trailing review: (1) verify all EventLog-referenced ContextIds exist in ContextStore during Coordinator::recover (fail closed before interning); (2) make translate_worker_success fallible so MissingContext propagates while retaining pending_report; (3) emit terminal FailureKind::CapabilityError on definite WorkerError::DispatchRejected so Submitted admission capacity cannot leak; (4) guard worker-originated WorkerReport::Failed to admitted phases only (never killing Created jobs); (5) treat EventLog CapacityExceeded as terminal RuntimeError preserving pending_report; (6) align CommandStdin vs HttpBody curl framing bound, validate responses_url() eagerly in OpenResponsesConfig, and raise ScopeRollupList bound / handle multiple exit tokens in apps/symbiote.'
-  status: active
+  status: completed
   assignee: antigravity:worker-bug-runtime-codex
   depends_on:
   - T-BUG-COMPOSITE-JOIN-OVERFLOW
   git_branch: dkubb/fix/runtime-codex
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-runtime-codex
-  git_base_revision: c4b27cf5eb4b9b72c9369f4e6f11e2e4051dac2a
-  git_head_revision: c4b27cf5eb4b9b72c9369f4e6f11e2e4051dac2a
+  git_base_revision: 3b1ed279e6f079b1016a5e83a5d5b100f5297942
+  git_head_revision: 7b4762bd40cc13cd6ccf6524b7336d10d6cb4785
+  evidence: 'HEAD 7b4762bd40cc13cd6ccf6524b7336d10d6cb4785: 10 atomic commits fixing Coordinator::recover IncompleteContextRecovery (@RT-15), fallible translate_worker_success, DispatchRejected cleanup with pending_dispatch_failure (@RT-16), Created-phase WorkerReport::Failed guard (@RT-13), CapacityExceeded retaining pending_report, compile-time cross-layer HttpBody/CommandStdin/ScopeRollupList bounds, eager responses_url() validation, and multi-exit-token Context::join (@APP-10); coordinator.rs 100% fn / 0 uncovered prod lines; apps/symbiote 0 primitive-audit findings; cargo xtask ci + deny PASS.'
 - id: T-DDD-SEMANTIC-AUDIT
   title: Tighten core DDD abstractions and simplify public interfaces
   description: 'Post-bugfix DDD semantic tightening and API simplification: review WitnessedTransition, RetrySafetyEvidence, EffectiveInput, ScopeInstance (including multi-token child exit parity/fail-closed contract from scope-retirement sweep), and SessionDisposition (including explicit all_scopes_drained gate in Coordinator::schedule_or_diagnose, BlockedCounts hardening with symbiote-runtime, and residual pre-split wording cleanup in app.feature/docstrings). Simplify public APIs where semantics are clearer and verify with Verus + cargo xtask ci.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: active
+  assignee: antigravity:worker-ddd-semantic-audit
   depends_on:
   - T-BUG-PERSIST-ATOMICITY
   - T-BUG-SCOPE-RETIREMENT
