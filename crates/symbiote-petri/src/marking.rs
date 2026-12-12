@@ -93,9 +93,49 @@ impl<T: Ord> Marking<T> {
 }
 
 #[cfg(feature = "serde")]
+fn deserialize_unique_places<'de, D, T>(
+    deserializer: D,
+) -> Result<BTreeMap<PlaceId, Vec<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    struct UniquePlacesVisitor<T>(core::marker::PhantomData<T>);
+
+    impl<'de, T> serde::de::Visitor<'de> for UniquePlacesVisitor<T>
+    where
+        T: serde::Deserialize<'de>,
+    {
+        type Value = BTreeMap<PlaceId, Vec<T>>;
+
+        fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            formatter.write_str("a map of unique PlaceId keys to token lists")
+        }
+
+        fn visit_map<M>(self, mut access: M) -> Result<Self::Value, M::Error>
+        where
+            M: serde::de::MapAccess<'de>,
+        {
+            let mut places = BTreeMap::new();
+            while let Some((place, tokens)) = access.next_entry::<PlaceId, Vec<T>>()? {
+                if places.insert(place, tokens).is_some() {
+                    return Err(serde::de::Error::custom(alloc::format!(
+                        "duplicate place key {place} in marking"
+                    )));
+                }
+            }
+            Ok(places)
+        }
+    }
+
+    deserializer.deserialize_map(UniquePlacesVisitor(core::marker::PhantomData))
+}
+
+#[cfg(feature = "serde")]
 #[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, bound(deserialize = "T: serde::Deserialize<'de>"))]
 struct RawMarking<T> {
+    #[serde(deserialize_with = "deserialize_unique_places")]
     places: BTreeMap<PlaceId, Vec<T>>,
 }
 
@@ -217,6 +257,64 @@ mod tests {
         let bad_outer =
             MapDeserializer::<_, ValueError>::new(core::iter::once(("unknown_field", 1u32)));
         assert!(Marking::<u32>::deserialize(bad_outer).is_err());
+
+        let non_map_places =
+            MapDeserializer::<_, ValueError>::new(core::iter::once(("places", 1u32)));
+        assert!(Marking::<u32>::deserialize(non_map_places).is_err());
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn marking_deserialize_rejects_duplicate_place_keys_and_preserves_multiplicity() {
+        use alloc::string::ToString;
+
+        use serde::Deserialize;
+        use serde::de::value::{Error as ValueError, MapDeserializer, SeqDeserializer};
+
+        let p1 = PlaceId::const_new::<1>();
+
+        let dup_erase = vec![
+            (1u16, SeqDeserializer::new(vec![7u8].into_iter())),
+            (1u16, SeqDeserializer::new(Vec::<u8>::new().into_iter())),
+        ];
+        let outer_erase = MapDeserializer::<_, ValueError>::new(core::iter::once((
+            "places",
+            MapDeserializer::<_, ValueError>::new(dup_erase.into_iter()),
+        )));
+        let err_erase = Marking::<u8>::deserialize(outer_erase);
+        assert!(err_erase.is_err());
+        assert!(err_erase.err().is_some_and(|e| e.to_string().contains("duplicate place key")));
+
+        let dup_override = vec![
+            (1u16, SeqDeserializer::new(Vec::<u8>::new().into_iter())),
+            (1u16, SeqDeserializer::new(vec![7u8].into_iter())),
+        ];
+        let outer_override = MapDeserializer::<_, ValueError>::new(core::iter::once((
+            "places",
+            MapDeserializer::<_, ValueError>::new(dup_override.into_iter()),
+        )));
+        assert!(Marking::<u8>::deserialize(outer_override).is_err());
+
+        let distinct = vec![
+            (1u16, SeqDeserializer::new(vec![7u8].into_iter())),
+            (2u16, SeqDeserializer::new(Vec::<u8>::new().into_iter())),
+        ];
+        let outer_distinct = MapDeserializer::<_, ValueError>::new(core::iter::once((
+            "places",
+            MapDeserializer::<_, ValueError>::new(distinct.into_iter()),
+        )));
+        let decoded_distinct = Marking::<u8>::deserialize(outer_distinct);
+        assert_eq!(decoded_distinct, Ok(Marking::with_token(p1, 7u8)));
+
+        let multiplicity = vec![(1u16, SeqDeserializer::new(vec![7u8, 7u8].into_iter()))];
+        let outer_mult = MapDeserializer::<_, ValueError>::new(core::iter::once((
+            "places",
+            MapDeserializer::<_, ValueError>::new(multiplicity.into_iter()),
+        )));
+        let mut expected_mult = Marking::empty();
+        expected_mult.push(p1, 7u8);
+        expected_mult.push(p1, 7u8);
+        assert_eq!(Marking::<u8>::deserialize(outer_mult), Ok(expected_mult));
     }
 }
 
