@@ -367,6 +367,10 @@ where
     )
 )]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[cfg_attr(
+    not(feature = "serde"),
+    expect(dead_code, reason = "fields exist to derive JsonSchema when serde is disabled")
+)]
 struct RawWorkflowNet<A, G = GuardTag> {
     net: PetriNet<A, G>,
     entry: PlaceId,
