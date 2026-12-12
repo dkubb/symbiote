@@ -8,6 +8,7 @@
 
 mod domain;
 mod proofs;
+mod protocol;
 
 pub use crate::domain::{
     CapabilityId, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase, KernelToken, ROOT_SCOPE_ID,
@@ -15,4 +16,8 @@ pub use crate::domain::{
 };
 pub use crate::proofs::{
     LifecycleAction, TransitionOutcome, check_phase_transition, check_revision_strictly_increasing,
+};
+pub use crate::protocol::{
+    Command, CreatedJobSummary, Fact, JobRecord, KernelError, ReadyTransition, ScopeRollup,
+    UnmatchedDataToken,
 };
