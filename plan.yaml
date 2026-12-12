@@ -208,18 +208,19 @@ tasks:
 - id: T-BUG-CONTEXT-VERUS-SERDE
   title: Fix symbiote-context verus plus serde feature unification compile error
   description: 'Confirmed DST bug from T-DST-CONTINUOUS: crates/symbiote-context/src/lib.rs omits serde Serialize/Deserialize impls on Context and EffectiveInput under cfg(all(feature = verus, verus_keep_ghost)), breaking cargo-verus verify when any downstream crate unifies symbiote-context/serde. Fix cleanly, add regression check (cargo xtask verus with serde enabled), and sibling sweep other verus_keep_ghost mirrored structs.'
-  status: active
+  status: completed
   assignee: antigravity:worker-bug-context-verus-serde
   depends_on:
   - T-APP
   git_branch: dkubb/fix/context-verus-serde
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-context-verus-serde
-  git_base_revision: cc585bcc62fad78a615b08541bc278747d4d3744
-  git_head_revision: cc585bcc62fad78a615b08541bc278747d4d3744
+  git_base_revision: 16faa0bdafd6fb21441dfb3c4b1ba312a34ca014
+  git_head_revision: 3d3b79352797dc2ade56636ae4b2f04eb9f83e33
   git_prerequisites:
   - id: T-APP
     revision: 443bf5a1239b9840be9aa1148d8b371e4773e7b6
     first_consumer: cc585bcc62fad78a615b08541bc278747d4d3744
+  evidence: 'HEAD 3d3b79352797dc2ade56636ae4b2f04eb9f83e33: 2 atomic commits unifying EffectiveInput serde impls outside verus! with AssertSerde guard + adding verus,serde matrix check to cargo xtask verus; independent research sibling sweep confirmed 0 siblings; symbiote-context 100.00% coverage; all 434 Verus proofs pass under both verus and verus,serde.'
 - id: T-DST-CONTINUOUS
   title: Expand symbiote-sim DST coverage and run continuous bug-hunting sweeps
   description: 'Maturity: publishable. Expand symbiote-sim to stress deeper harness functionality: 3-level nested hierarchies, concurrent invocations of the same composite transition, guarded conflict branching, Stuck unmatched-token diagnosis, ArtifactStore fault statuses, and fuzzing CliWorkerPort and OpenResponsesWorkerPort. Run high-seed continuous chaos sweeps and escalate any discovered bug immediately to the coordinator for dag-chart triage.'
@@ -281,6 +282,10 @@ tasks:
   assignee: antigravity:sweep-cancel-confluence
   depends_on:
   - T-KERNEL-CAUSAL
+  git_branch: dkubb/fix/cancel-confluence-sweep
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-sweep-cancel-confluence
+  git_base_revision: 16faa0bdafd6fb21441dfb3c4b1ba312a34ca014
+  git_head_revision: 16faa0bdafd6fb21441dfb3c4b1ba312a34ca014
 - id: T-BUG-PERSIST-ATOMICITY
   title: Fix split-brain live state on EventLogStore write failure
   description: 'Confirmed advisory audit bug (audit_failed_append): Coordinator mutates ExecutionState before EventLogStore::persist_accepted succeeds, leaving a live session that dispatches jobs and produces unreplayable history (UnknownScope). Follow surface-hardening failure-to-rule: introduce staged prepare/persist/commit on ExecutionState so failed store writes never mutate live state, add audit_failed_append regression test, and sibling-sweep all Coordinator persistence paths (start_session, tick, request_cancel, retry_job, persist_rejected).'
