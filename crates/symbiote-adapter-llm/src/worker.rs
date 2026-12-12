@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 
-use symbiote_adapter_cli::{parse_provider_response, render_job_prompt};
+use symbiote_adapter_cli::{PromptText, parse_provider_response, render_job_prompt};
 use symbiote_atlas::PatternId;
 use symbiote_kernel::{FailureKind, JobId};
 use symbiote_runtime::{DispatchedJob, WorkerError, WorkerPort, WorkerReport};
@@ -89,11 +89,16 @@ impl<T> OpenResponsesWorkerPort<T> {
 
 impl<T: HttpTransport> OpenResponsesWorkerPort<T> {
     fn execute_job(&mut self, job: &DispatchedJob<String>) -> WorkerReport<String> {
-        let prompt = render_job_prompt(job, &self.catalog_ids);
-        let request_dto = build_responses_request(&self.config, prompt);
+        let Ok(prompt) = PromptText::try_new(render_job_prompt(job, &self.catalog_ids)) else {
+            return WorkerReport::Failed {
+                job: job.job_id,
+                reason: FailureKind::ValidationRejected,
+            };
+        };
+        let request_dto = build_responses_request(&self.config, &prompt);
         let mut headers = vec![("Content-Type".to_owned(), "application/json".to_owned())];
         if let Some(token) = &self.config.bearer_token {
-            headers.push(("Authorization".to_owned(), format!("Bearer {token}")));
+            headers.push(("Authorization".to_owned(), format!("Bearer {}", token.expose_secret())));
         }
         let request = HttpRequest {
             url: self.config.base_url.responses_url(),
@@ -204,16 +209,22 @@ mod tests {
     use symbiote_runtime::{DispatchedJob, ExpansionProposal, WorkerPort, WorkerReport};
 
     use super::OpenResponsesWorkerPort;
-    use crate::config::{EndpointUrl, ModelName, OpenResponsesConfig};
+    use crate::config::{BearerToken, EndpointUrl, ModelName, OpenResponsesConfig};
     use crate::transport::{FakeHttpTransport, HttpResponse, TransportError};
 
     fn sample_config(with_token: bool) -> Option<OpenResponsesConfig> {
         EndpointUrl::from_str("https://api.example.com/v1/")
             .ok()
             .zip(ModelName::from_str("gpt-5.4").ok())
-            .map(|(base_url, model)| {
+            .and_then(|(base_url, model)| {
                 let cfg = OpenResponsesConfig::new(base_url, model);
-                if with_token { cfg.with_bearer_token("sk-test-token") } else { cfg }
+                if with_token {
+                    BearerToken::from_str("sk-test-token")
+                        .ok()
+                        .map(|tok| cfg.with_bearer_token(tok))
+                } else {
+                    Some(cfg)
+                }
             })
     }
 

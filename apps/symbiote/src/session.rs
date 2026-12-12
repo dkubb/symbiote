@@ -4,7 +4,7 @@
 use core::fmt;
 
 use symbiote_adapter_cli::{CliProviderConfig, CliProviderKind};
-use symbiote_adapter_llm::{EndpointUrl, ModelName, OpenResponsesConfig};
+use symbiote_adapter_llm::{BearerToken, EndpointUrl, ModelName, OpenResponsesConfig};
 use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, fan_out_join,
     sequence,
@@ -240,10 +240,16 @@ where
         .or_else(|| non_empty_env(&env_get, "OPENAI_API_KEY"));
 
     let config = OpenResponsesConfig::new(base_url, model);
-    Ok(match token {
-        Some(secret) => config.with_bearer_token(secret),
-        None => config,
-    })
+    match token {
+        Some(secret) => {
+            let sealed = BearerToken::try_new(secret).map_err(|err| AppError::InvalidConfig {
+                field: "bearer_token",
+                detail: err.to_string(),
+            })?;
+            Ok(config.with_bearer_token(sealed))
+        }
+        None => Ok(config),
+    }
 }
 
 /// Compose the starter `WorkflowNet`, `PatternCatalog`, `InMemoryEventLogStore`,
@@ -324,7 +330,7 @@ mod tests {
         CliProviderKind, CliWorkerPort, ExitCode, FakeProcessRunner, ModelName, ProcessExit,
         ProcessOutput,
     };
-    use symbiote_adapter_llm::{FakeHttpTransport, OpenResponsesWorkerPort};
+    use symbiote_adapter_llm::{BearerToken, FakeHttpTransport, OpenResponsesWorkerPort};
     use symbiote_atlas::{PatternCatalog, PatternId, PatternVersion};
     use symbiote_kernel::{JobId, KernelError, ROOT_SCOPE_ID, RevisionId};
     use symbiote_runtime::{
@@ -483,7 +489,10 @@ mod tests {
                     if let Ok(resolved) = cfg {
                         assert_eq!(resolved.base_url.as_str(), "https://openai.example.com/v1");
                         assert_eq!(resolved.model.as_str(), "gpt-5.4");
-                        assert_eq!(resolved.bearer_token.as_deref(), Some("sk-env-secret"));
+                        assert_eq!(
+                            resolved.bearer_token.as_ref().map(BearerToken::expose_secret),
+                            Some("sk-env-secret")
+                        );
                         assert!(!format!("{resolved:?}").contains("sk-env-secret"));
                     }
 
@@ -501,7 +510,10 @@ mod tests {
                     assert!(preferred.is_ok());
                     if let Ok(resolved) = preferred {
                         assert_eq!(resolved.base_url.as_str(), "https://preferred.example.com/v1");
-                        assert_eq!(resolved.bearer_token.as_deref(), Some("sk-preferred"));
+                        assert_eq!(
+                            resolved.bearer_token.as_ref().map(BearerToken::expose_secret),
+                            Some("sk-preferred")
+                        );
                     }
                 });
             assert_eq!(checked, Some(()));
@@ -811,7 +823,12 @@ mod proptests {
                     if let Ok(cfg) = resolved {
                         prop_assert_eq!(cfg.base_url.as_str(), flag_url.as_str());
                         prop_assert_eq!(cfg.model.as_str(), model.as_str());
-                        prop_assert_eq!(cfg.bearer_token.as_deref(), Some(secret.as_str()));
+                        prop_assert_eq!(
+                            cfg.bearer_token
+                                .as_ref()
+                                .map(symbiote_adapter_llm::BearerToken::expose_secret),
+                            Some(secret.as_str())
+                        );
                         let rendered = format!("{cfg:?}");
                         prop_assert!(!rendered.contains(&secret));
                     }

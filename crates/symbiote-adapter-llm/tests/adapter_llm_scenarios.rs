@@ -7,9 +7,9 @@ use core::str::FromStr;
 use serde_json::json;
 use symbiote_adapter_cli::FakeProcessRunner;
 use symbiote_adapter_llm::{
-    CurlHttpTransport, EndpointUrl, FakeHttpTransport, HttpRequest, HttpResponse, HttpTransport,
-    ModelName, OpenResponsesConfig, OpenResponsesWorkerPort, PROVIDER_RESPONSE_SCHEMA_NAME,
-    TimeoutSecs, TransportError,
+    BearerToken, CurlHttpTransport, EndpointUrl, FakeHttpTransport, HttpRequest, HttpResponse,
+    HttpTransport, ModelName, OpenResponsesConfig, OpenResponsesWorkerPort,
+    PROVIDER_RESPONSE_SCHEMA_NAME, SystemInstructions, TimeoutSecs, TransportError,
 };
 use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, sequence,
@@ -33,10 +33,12 @@ fn default_config() -> Option<OpenResponsesConfig> {
     EndpointUrl::from_str("https://api.example.com/v1/")
         .ok()
         .zip(ModelName::from_str("gpt-5.4").ok())
-        .map(|(url, model)| {
+        .zip(BearerToken::from_str("sk-scenario-secret").ok())
+        .zip(SystemInstructions::from_str("Return strict Symbiote JSON.").ok())
+        .map(|(((url, model), token), instructions)| {
             OpenResponsesConfig::new(url, model)
-                .with_bearer_token("sk-scenario-secret")
-                .with_instructions("Return strict Symbiote JSON.")
+                .with_bearer_token(token)
+                .with_instructions(instructions)
         })
 }
 

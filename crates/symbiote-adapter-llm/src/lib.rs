@@ -12,8 +12,8 @@ mod transport;
 mod worker;
 
 pub use crate::config::{
-    DEFAULT_TIMEOUT_SECS, EndpointUrl, HttpScheme, HttpSchemeError, ModelName, OpenResponsesConfig,
-    TimeoutSecs,
+    BearerToken, BearerTokenError, DEFAULT_TIMEOUT_SECS, EndpointUrl, HttpScheme, HttpSchemeError,
+    ModelName, OpenResponsesConfig, SystemInstructions, TimeoutSecs,
 };
 pub use crate::gateway::{
     ApiErrorDto, ContentPartDto, GatewayError, OutputItemDto, PROVIDER_RESPONSE_SCHEMA_NAME,

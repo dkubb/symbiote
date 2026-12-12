@@ -1,9 +1,94 @@
 //! Validated configuration domain types for the `OpenResponses` HTTP adapter.
 
 use core::fmt;
+use core::str::FromStr;
 
 /// Default per-request HTTP timeout in seconds (`60`).
 pub const DEFAULT_TIMEOUT_SECS: u16 = 60;
+
+#[verin::domain(normalize(trim_ascii), bytes(1..=4096), printable_line)]
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ValidBearerToken(String);
+
+/// Typed error returned when constructing a [`BearerToken`] fails validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BearerTokenError(String);
+
+impl fmt::Display for BearerTokenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl core::error::Error for BearerTokenError {}
+
+/// Sealed, redacted bearer authentication token (`1..=4096` printable single-line bytes).
+///
+/// Always formats as `"BearerToken(<redacted>)"` in [`fmt::Debug`], omits
+/// [`fmt::Display`] and [`serde::Serialize`] so credentials never leak into
+/// logs or serialized JSON, and exposes raw bytes only via
+/// [`BearerToken::expose_secret`].
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct BearerToken(ValidBearerToken);
+
+impl BearerToken {
+    /// Validate `raw` and construct a sealed [`BearerToken`].
+    ///
+    /// Trims leading and trailing ASCII whitespace and rejects empty,
+    /// oversized (`> 4096` bytes), or multi-line / control-character values.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BearerTokenError`] when validation fails.
+    pub fn try_new(raw: impl Into<String>) -> Result<Self, BearerTokenError> {
+        ValidBearerToken::try_new(raw.into())
+            .map(Self)
+            .map_err(|err| BearerTokenError(err.to_string()))
+    }
+
+    /// Explicitly borrow the underlying secret token string for transport wire encoding.
+    #[inline]
+    #[must_use]
+    pub fn expose_secret(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Debug for BearerToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BearerToken(<redacted>)")
+    }
+}
+
+impl FromStr for BearerToken {
+    type Err = BearerTokenError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::try_new(s)
+    }
+}
+
+impl TryFrom<&str> for BearerToken {
+    type Error = BearerTokenError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::from_str(value)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for BearerToken {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        ValidBearerToken::deserialize(deserializer).map(Self)
+    }
+}
+
+/// Validated top-level system instructions forwarded to `OpenResponses` (`1..=32_768` bytes after trim).
+#[verin::domain(normalize(trim_ascii), bytes(1..=32_768))]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SystemInstructions(String);
 
 /// Typed error returned when an [`EndpointUrl`] fails HTTP scheme or host validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -95,8 +180,9 @@ const fn default_timeout_secs() -> TimeoutSecs {
 
 /// Configuration for calling an `OpenResponses` `/responses` endpoint.
 ///
-/// The [`fmt::Debug`] implementation always redacts `bearer_token` as
-/// `Some("<redacted>")` so secret credentials never leak into diagnostic logs.
+/// The [`fmt::Debug`] implementation always redacts `bearer_token` via
+/// [`BearerToken`] and [`serde::Serialize`] omits `bearer_token` so secret
+/// credentials never leak into logs or serialized configuration dumps.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenResponsesConfig {
@@ -104,15 +190,15 @@ pub struct OpenResponsesConfig {
     pub base_url: EndpointUrl,
     /// Validated target model name.
     pub model: ModelName,
-    /// Optional bearer token sent in the `Authorization` HTTP header.
-    #[serde(default)]
-    pub bearer_token: Option<String>,
+    /// Optional sealed bearer token sent in the `Authorization` HTTP header.
+    #[serde(default, skip_serializing)]
+    pub bearer_token: Option<BearerToken>,
     /// Per-request HTTP timeout bound in seconds.
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: TimeoutSecs,
-    /// Optional top-level system instructions forwarded in `ResponsesRequestDto`.
+    /// Optional validated top-level system instructions forwarded in `ResponsesRequestDto`.
     #[serde(default)]
-    pub instructions: Option<String>,
+    pub instructions: Option<SystemInstructions>,
 }
 
 impl OpenResponsesConfig {
@@ -128,10 +214,10 @@ impl OpenResponsesConfig {
         }
     }
 
-    /// Attach an optional bearer authentication token.
+    /// Attach a sealed [`BearerToken`] credential.
     #[must_use]
-    pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
-        self.bearer_token = Some(token.into());
+    pub fn with_bearer_token(mut self, token: BearerToken) -> Self {
+        self.bearer_token = Some(token);
         self
     }
 
@@ -142,21 +228,20 @@ impl OpenResponsesConfig {
         self
     }
 
-    /// Attach top-level provider instructions sent on each request.
+    /// Attach validated top-level provider instructions sent on each request.
     #[must_use]
-    pub fn with_instructions(mut self, instructions: impl Into<String>) -> Self {
-        self.instructions = Some(instructions.into());
+    pub fn with_instructions(mut self, instructions: SystemInstructions) -> Self {
+        self.instructions = Some(instructions);
         self
     }
 }
 
 impl fmt::Debug for OpenResponsesConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let redacted = self.bearer_token.as_ref().map(|_| "<redacted>");
         f.debug_struct("OpenResponsesConfig")
             .field("base_url", &self.base_url)
             .field("model", &self.model)
-            .field("bearer_token", &redacted)
+            .field("bearer_token", &self.bearer_token)
             .field("timeout_secs", &self.timeout_secs)
             .field("instructions", &self.instructions)
             .finish()
@@ -170,9 +255,69 @@ mod tests {
     use verin::Predicate;
 
     use super::{
-        DEFAULT_TIMEOUT_SECS, EndpointUrl, HttpScheme, HttpSchemeError, ModelName,
-        OpenResponsesConfig, TimeoutSecs,
+        BearerToken, DEFAULT_TIMEOUT_SECS, EndpointUrl, HttpScheme, HttpSchemeError, ModelName,
+        OpenResponsesConfig, SystemInstructions, TimeoutSecs,
     };
+
+    mod bearer_token {
+        use super::*;
+
+        #[test]
+        fn validates_redacts_debug_and_rejects_control_characters() {
+            let token = BearerToken::try_new("  sk-secret-token-123  ");
+            assert_eq!(token.as_ref().map(BearerToken::expose_secret), Ok("sk-secret-token-123"));
+            assert_eq!(
+                BearerToken::from_str("sk-abc").as_ref().map(BearerToken::expose_secret),
+                Ok("sk-abc")
+            );
+            assert_eq!(
+                BearerToken::try_from("sk-xyz").as_ref().map(BearerToken::expose_secret),
+                Ok("sk-xyz")
+            );
+            if let Ok(tok) = &token {
+                let debug = format!("{tok:?}");
+                assert_eq!(debug, "BearerToken(<redacted>)");
+                assert!(!debug.contains("sk-secret-token-123"));
+            }
+
+            for bad in [
+                String::new(),
+                "   ".to_owned(),
+                "sk-part1\r\nX-Injected: 1".to_owned(),
+                "a".repeat(4097),
+            ] {
+                let err = BearerToken::try_new(bad);
+                assert!(err.as_ref().is_err_and(|e| !e.to_string().is_empty()));
+                if let Err(e) = err {
+                    let dyn_err: &dyn core::error::Error = &e;
+                    assert_eq!(dyn_err.to_string(), e.to_string());
+                }
+            }
+
+            assert_eq!(
+                serde_json::from_str::<BearerToken>("\"sk-json\"")
+                    .ok()
+                    .as_ref()
+                    .map(BearerToken::expose_secret),
+                Some("sk-json")
+            );
+            assert!(serde_json::from_str::<BearerToken>("\"bad\\nline\"").is_err());
+        }
+    }
+
+    mod system_instructions {
+        use super::*;
+
+        #[test]
+        fn trims_and_enforces_non_empty_upper_bound() {
+            let ok = SystemInstructions::try_new("  Return strict JSON.  ".to_owned());
+            assert_eq!(ok.as_ref().map(SystemInstructions::as_str), Ok("Return strict JSON."));
+            assert!(SystemInstructions::try_new(String::new()).is_err());
+            assert!(SystemInstructions::try_new("   ".to_owned()).is_err());
+            assert!(SystemInstructions::try_new("a".repeat(32_769)).is_err());
+            assert!(schemars::schema_for!(SystemInstructions).as_object().is_some());
+        }
+    }
 
     mod http_scheme_error {
         use super::*;
@@ -355,11 +500,13 @@ mod tests {
         use super::*;
 
         #[test]
-        fn constructs_config_round_trips_json_and_redacts_bearer_token_in_debug() {
+        fn constructs_config_redacts_debug_and_skips_serializing_bearer_token() {
             let built = EndpointUrl::from_str("https://api.example.com/v1")
                 .ok()
                 .zip(ModelName::from_str("gpt-5.4").ok())
-                .map(|(url, model)| {
+                .zip(BearerToken::from_str("sk-super-secret-token-999").ok())
+                .zip(SystemInstructions::from_str("Return strict JSON.").ok())
+                .map(|(((url, model), token), instructions)| {
                     let base = OpenResponsesConfig::new(url, model);
                     assert_eq!(base.timeout_secs.into_inner(), DEFAULT_TIMEOUT_SECS);
                     assert_eq!(base.bearer_token, None);
@@ -369,26 +516,48 @@ mod tests {
                     assert!(without_token_debug.contains("bearer_token: None"));
 
                     let configured = base
-                        .with_bearer_token("sk-super-secret-token-999")
+                        .with_bearer_token(token)
                         .with_timeout_secs(TimeoutSecs::const_new::<30>())
-                        .with_instructions("Return strict JSON.");
+                        .with_instructions(instructions);
                     assert_eq!(configured.timeout_secs.into_inner(), 30);
                     assert_eq!(
-                        configured.bearer_token.as_deref(),
+                        configured.bearer_token.as_ref().map(BearerToken::expose_secret),
                         Some("sk-super-secret-token-999")
                     );
-                    assert_eq!(configured.instructions.as_deref(), Some("Return strict JSON."));
+                    assert_eq!(
+                        configured.instructions.as_ref().map(SystemInstructions::as_str),
+                        Some("Return strict JSON.")
+                    );
 
                     let debug_text = format!("{configured:?}");
                     assert!(!debug_text.contains("sk-super-secret-token-999"));
-                    assert!(debug_text.contains("<redacted>"));
+                    assert!(debug_text.contains("BearerToken(<redacted>)"));
 
+                    // Serializing OpenResponsesConfig MUST omit bearer_token so secrets never leak.
                     let encoded = serde_json::to_string(&configured).ok();
+                    assert!(encoded.as_deref().is_some_and(|s| {
+                        !s.contains("sk-super-secret-token-999") && !s.contains("bearer_token")
+                    }));
+                    let mut expected_without_secret = configured;
+                    expected_without_secret.bearer_token = None;
                     assert_eq!(
                         encoded
                             .as_deref()
                             .and_then(|s| serde_json::from_str::<OpenResponsesConfig>(s).ok()),
-                        Some(configured)
+                        Some(expected_without_secret)
+                    );
+
+                    // Deserializing JSON containing a bearer_token still validates it into BearerToken.
+                    let deserialized_with_token = serde_json::from_str::<OpenResponsesConfig>(
+                        r#"{"base_url":"http://127.0.0.1:8080","model":"gpt-5.4","bearer_token":"sk-from-json"}"#,
+                    );
+                    assert_eq!(
+                        deserialized_with_token
+                            .as_ref()
+                            .ok()
+                            .and_then(|c| c.bearer_token.as_ref())
+                            .map(BearerToken::expose_secret),
+                        Some("sk-from-json")
                     );
 
                     // Default timeout when omitted in JSON.
@@ -426,7 +595,9 @@ mod proptests {
     use proptest::prelude::*;
     use verin::Predicate;
 
-    use super::{EndpointUrl, HttpScheme, ModelName, OpenResponsesConfig, TimeoutSecs};
+    use super::{
+        BearerToken, EndpointUrl, HttpScheme, ModelName, OpenResponsesConfig, TimeoutSecs,
+    };
 
     mod http_scheme {
         use super::*;
@@ -525,14 +696,18 @@ mod proptests {
             fn debug_never_exposes_non_empty_bearer_token(
                 secret in "tok-[a-zA-Z0-9]{8,24}",
             ) {
-                if let (Ok(url), Ok(model)) = (
+                if let (Ok(url), Ok(model), Ok(token)) = (
                     EndpointUrl::try_new("https://api.example.com/v1".to_owned()),
                     ModelName::try_new("gpt-5.4".to_owned()),
+                    BearerToken::try_new(secret.clone()),
                 ) {
-                    let cfg = OpenResponsesConfig::new(url, model).with_bearer_token(secret.clone());
+                    let cfg = OpenResponsesConfig::new(url, model).with_bearer_token(token);
                     let rendered = format!("{cfg:?}");
                     prop_assert!(!rendered.contains(&secret));
-                    prop_assert!(rendered.contains("<redacted>"));
+                    prop_assert!(rendered.contains("BearerToken(<redacted>)"));
+                    if let Ok(encoded) = serde_json::to_string(&cfg) {
+                        prop_assert!(!encoded.contains(&secret));
+                    }
                 }
             }
         }

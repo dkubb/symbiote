@@ -7,7 +7,7 @@
 use core::fmt;
 
 use serde_json::{Map, Value};
-use symbiote_adapter_cli::provider_response_json_schema;
+use symbiote_adapter_cli::{PromptText, provider_response_json_schema};
 
 use crate::config::OpenResponsesConfig;
 
@@ -206,11 +206,14 @@ impl core::error::Error for GatewayError {}
 /// Embeds [`provider_response_json_schema`] under `text.format` with
 /// `type = "json_schema"` and `strict = true`.
 #[must_use]
-pub fn build_responses_request(config: &OpenResponsesConfig, input: String) -> ResponsesRequestDto {
+pub fn build_responses_request(
+    config: &OpenResponsesConfig,
+    input: &PromptText,
+) -> ResponsesRequestDto {
     ResponsesRequestDto {
         model: config.model.as_str().to_owned(),
-        input,
-        instructions: config.instructions.clone(),
+        input: input.as_str().to_owned(),
+        instructions: config.instructions.as_ref().map(|i| i.as_str().to_owned()),
         text: Some(TextConfigDto {
             format: TextFormatDto::JsonSchema {
                 name: PROVIDER_RESPONSE_SCHEMA_NAME.to_owned(),
@@ -271,13 +274,14 @@ mod tests {
     use core::str::FromStr;
 
     use serde_json::json;
+    use symbiote_adapter_cli::PromptText;
 
     use super::{
         ApiErrorDto, ContentPartDto, GatewayError, OutputItemDto, PROVIDER_RESPONSE_SCHEMA_NAME,
         ResponsesRequestDto, ResponsesResponseDto, TextConfigDto, TextFormatDto,
         build_responses_request, extract_output_text,
     };
-    use crate::config::{EndpointUrl, ModelName, OpenResponsesConfig};
+    use crate::config::{EndpointUrl, ModelName, OpenResponsesConfig, SystemInstructions};
 
     mod gateway_error {
         use super::*;
@@ -355,10 +359,11 @@ mod tests {
             let built = EndpointUrl::from_str("https://api.example.com/v1")
                 .ok()
                 .zip(ModelName::from_str("gpt-5.4").ok())
-                .map(|(url, model)| {
-                    let cfg = OpenResponsesConfig::new(url, model)
-                        .with_instructions("Follow strict JSON schema.");
-                    let dto = build_responses_request(&cfg, "Execute Job 1".to_owned());
+                .zip(SystemInstructions::from_str("Follow strict JSON schema.").ok())
+                .zip(PromptText::from_str("Execute Job 1").ok())
+                .map(|(((url, model), instructions), input)| {
+                    let cfg = OpenResponsesConfig::new(url, model).with_instructions(instructions);
+                    let dto = build_responses_request(&cfg, &input);
                     assert_eq!(dto.model, "gpt-5.4");
                     assert_eq!(dto.input, "Execute Job 1");
                     assert_eq!(dto.instructions.as_deref(), Some("Follow strict JSON schema."));
@@ -491,12 +496,13 @@ mod tests {
 #[cfg(test)]
 mod proptests {
     use proptest::prelude::*;
+    use symbiote_adapter_cli::PromptText;
 
     use super::{
         ContentPartDto, GatewayError, OutputItemDto, ResponsesRequestDto, ResponsesResponseDto,
         TextConfigDto, TextFormatDto, build_responses_request, extract_output_text,
     };
-    use crate::config::{EndpointUrl, ModelName, OpenResponsesConfig};
+    use crate::config::{EndpointUrl, ModelName, OpenResponsesConfig, SystemInstructions};
 
     mod responses_request_dto {
         use super::*;
@@ -540,19 +546,22 @@ mod proptests {
             #[test]
             fn propagates_model_input_and_instructions_with_strict_schema(
                 model_raw in "[a-z0-9._:-]{1,24}",
-                input in "[a-zA-Z0-9 _-]{1,48}",
-                instructions in prop::option::of("[a-zA-Z0-9 ._-]{1,24}"),
+                input_raw in "[a-zA-Z0-9 _-]{1,48}",
+                instructions_raw in prop::option::of("[a-zA-Z0-9._-]{1,24}"),
             ) {
-                if let (Ok(url), Ok(model)) = (
+                if let (Ok(url), Ok(model), Ok(input)) = (
                     EndpointUrl::try_new("https://api.example.com/v1".to_owned()),
                     ModelName::try_new(model_raw.clone()),
+                    PromptText::try_new(input_raw.clone()),
                 ) {
                     let mut cfg = OpenResponsesConfig::new(url, model);
-                    cfg.instructions.clone_from(&instructions);
-                    let dto = build_responses_request(&cfg, input.clone());
+                    cfg.instructions = instructions_raw
+                        .as_ref()
+                        .and_then(|s| SystemInstructions::try_new(s.clone()).ok());
+                    let dto = build_responses_request(&cfg, &input);
                     prop_assert_eq!(dto.model, model_raw);
-                    prop_assert_eq!(dto.input, input);
-                    prop_assert_eq!(dto.instructions, instructions);
+                    prop_assert_eq!(dto.input, input_raw);
+                    prop_assert_eq!(dto.instructions, instructions_raw);
                     let is_strict_schema = matches!(
                         dto.text,
                         Some(TextConfigDto {

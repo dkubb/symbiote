@@ -11,7 +11,7 @@ use symbiote_adapter_cli::{
     ProcessExit, ProcessOutput,
 };
 use symbiote_adapter_llm::{
-    EndpointUrl, FakeHttpTransport, HttpResponse, ModelName, OpenResponsesConfig,
+    BearerToken, EndpointUrl, FakeHttpTransport, HttpResponse, ModelName, OpenResponsesConfig,
     OpenResponsesWorkerPort, TransportError,
 };
 use symbiote_atlas::{
@@ -381,12 +381,13 @@ pub fn run_llm_adapter_chaos(
 ) -> Result<AdapterChaosReport, SimError> {
     let setup = build_adapter_chaos_workflow()
         .zip(EndpointUrl::from_str("https://api.example.com/v1").ok())
-        .zip(ModelName::from_str("gpt-5.4").ok());
+        .zip(ModelName::from_str("gpt-5.4").ok())
+        .zip(BearerToken::try_new("sk-sim-secret").ok());
     setup.ok_or(SimError::SessionDidNotComplete(TickKind::Idle)).and_then(
-        |((workflow, base_url), model)| {
+        |(((workflow, base_url), model), bearer)| {
             let catalog_ids: Vec<PatternId> =
                 PatternId::try_new(ADAPTER_SPLICE_PATTERN.to_owned()).into_iter().collect();
-            let cfg = OpenResponsesConfig::new(base_url, model).with_bearer_token("sk-sim-secret");
+            let cfg = OpenResponsesConfig::new(base_url, model).with_bearer_token(bearer);
             let shared = SharedWorker::new(OpenResponsesWorkerPort::new(
                 cfg,
                 FakeHttpTransport::new(),
