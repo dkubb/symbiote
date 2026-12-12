@@ -4,7 +4,7 @@
 //! confluence, and fail-closed corruption probing.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -32,22 +32,38 @@ static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const MAX_FS_TICKS: usize = 1024;
 const MAX_FS_REOPENS: usize = 6;
+const MAX_TEMP_DIR_ATTEMPTS: usize = 64;
 
 struct TempSessionDir {
     path: PathBuf,
 }
 
 impl TempSessionDir {
-    fn create(label: &str, seed: u64) -> Result<Self, SimError> {
-        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    fn create_in(
+        base: &Path,
+        label: &str,
+        seed: u64,
+        counter: &AtomicU64,
+        max_attempts: usize,
+    ) -> Result<Self, SimError> {
         let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("symbiote-sim-{label}-{pid}-{seed}-{seq}"));
-        fs::create_dir_all(&path).map_err(|err| {
-            SimError::Runtime(RuntimeError::Store(symbiote_runtime::StoreError::Backend(
-                err.to_string(),
-            )))
-        })?;
-        Ok(Self { path })
+        for _ in 0..max_attempts {
+            let seq = counter.fetch_add(1, Ordering::Relaxed);
+            let path = base.join(format!("symbiote-sim-{label}-{pid}-{seed}-{seq}"));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => {
+                    return Err(SimError::Runtime(RuntimeError::Store(
+                        symbiote_runtime::StoreError::Backend(err.to_string()),
+                    )));
+                }
+            }
+        }
+        Err(SimError::Runtime(RuntimeError::Store(symbiote_runtime::StoreError::Backend(format!(
+            "failed to create exclusive temp session directory under `{}` after {max_attempts} attempts",
+            base.display()
+        )))))
     }
 
     fn path(&self) -> &Path {
@@ -704,7 +720,23 @@ pub fn run_file_store_chaos(
     seed: u64,
     profile: FaultProfile,
 ) -> Result<FileStoreChaosReport, SimError> {
-    let temp = TempSessionDir::create("fs-chaos", seed)?;
+    run_file_store_chaos_in(
+        &std::env::temp_dir(),
+        seed,
+        profile,
+        &TEMP_DIR_SEQ,
+        MAX_TEMP_DIR_ATTEMPTS,
+    )
+}
+
+fn run_file_store_chaos_in(
+    base: &Path,
+    seed: u64,
+    profile: FaultProfile,
+    counter: &AtomicU64,
+    max_attempts: usize,
+) -> Result<FileStoreChaosReport, SimError> {
+    let temp = TempSessionDir::create_in(base, "fs-chaos", seed, counter, max_attempts)?;
     let live_dir = temp.path().join("live");
     let persistence = SessionPersistence::open(&live_dir)
         .map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
@@ -789,12 +821,118 @@ pub fn run_file_store_chaos(
 
 #[cfg(test)]
 mod tests {
-    use super::run_file_store_chaos;
+    use std::fs;
+    use std::sync::atomic::AtomicU64;
+
+    use symbiote_runtime::SessionPersistence;
+
+    use super::{
+        MAX_TEMP_DIR_ATTEMPTS, TEMP_DIR_SEQ, TempSessionDir, run_file_store_chaos,
+        run_file_store_chaos_in,
+    };
     use crate::fault::FaultProfile;
     use crate::scenario::EXPECTED_DEMO_CONTEXT;
 
     mod run_file_store_chaos {
         use super::*;
+
+        #[test]
+        fn preserves_preexisting_marker_on_collision_for_normal_and_early_error_paths() {
+            let sandbox = TempSessionDir::create_in(
+                &std::env::temp_dir(),
+                "collision-sandbox",
+                0,
+                &TEMP_DIR_SEQ,
+                MAX_TEMP_DIR_ATTEMPTS,
+            );
+            assert!(sandbox.is_ok(), "failed to create test sandbox: {:?}", sandbox.as_ref().err());
+            let Ok(sandbox) = sandbox else {
+                return;
+            };
+            let pid = std::process::id();
+
+            // 1. Normal completion: pre-existing colliding candidate and sentinel survive;
+            //    the exclusively created retry sibling is cleaned up on drop.
+            let seed_ok = 7_u64;
+            let existing_ok =
+                sandbox.path().join(format!("symbiote-sim-fs-chaos-{pid}-{seed_ok}-0"));
+            let marker_ok = existing_ok.join("preexisting.txt");
+            let created_ok =
+                sandbox.path().join(format!("symbiote-sim-fs-chaos-{pid}-{seed_ok}-1"));
+            assert!(fs::create_dir(&existing_ok).is_ok());
+            assert!(fs::write(&marker_ok, b"older work").is_ok());
+            let counter_ok = AtomicU64::new(0);
+            let res_ok = run_file_store_chaos_in(
+                sandbox.path(),
+                seed_ok,
+                FaultProfile::chaos(),
+                &counter_ok,
+                MAX_TEMP_DIR_ATTEMPTS,
+            );
+            assert!(res_ok.is_ok(), "chaos run should retry past collision: {res_ok:?}");
+            assert!(existing_ok.exists(), "colliding pre-existing dir must survive normal exit");
+            assert_eq!(fs::read_to_string(&marker_ok).ok().as_deref(), Some("older work"));
+            assert!(!created_ok.exists(), "exclusively created retry dir must be cleaned up");
+
+            // 2. Early-error startup path (retry exhaustion on collision with blocking `live` file):
+            //    Drop is never armed, error is returned, and colliding sentinel survives.
+            let seed_err = 9_u64;
+            let existing_err =
+                sandbox.path().join(format!("symbiote-sim-fs-chaos-{pid}-{seed_err}-0"));
+            let marker_err = existing_err.join("preexisting.txt");
+            assert!(fs::create_dir(&existing_err).is_ok());
+            assert!(fs::write(&marker_err, b"early error owner").is_ok());
+            assert!(fs::write(existing_err.join("live"), b"blocking file").is_ok());
+            let counter_exhaust = AtomicU64::new(0);
+            let res_exhaust = run_file_store_chaos_in(
+                sandbox.path(),
+                seed_err,
+                FaultProfile::chaos(),
+                &counter_exhaust,
+                1,
+            );
+            assert!(res_exhaust.is_err(), "exhausted retry budget must fail closed");
+            assert!(existing_err.exists(), "colliding dir must survive exhausted retry error");
+            assert_eq!(fs::read_to_string(&marker_err).ok().as_deref(), Some("early error owner"));
+
+            // 3. Early-error startup path after skipping collision to an exclusively owned leaf:
+            //    only the owned leaf is cleaned up while the colliding sentinel survives.
+            let counter_early = AtomicU64::new(0);
+            let owned = TempSessionDir::create_in(
+                sandbox.path(),
+                "fs-chaos",
+                seed_err,
+                &counter_early,
+                MAX_TEMP_DIR_ATTEMPTS,
+            );
+            assert!(owned.is_ok(), "expected exclusive retry dir: {:?}", owned.as_ref().err());
+            if let Ok(temp) = owned {
+                let owned_path = temp.path().to_path_buf();
+                assert_ne!(owned_path, existing_err);
+                let live_blocker = owned_path.join("live");
+                assert!(fs::write(&live_blocker, b"ordinary file").is_ok());
+                assert!(SessionPersistence::open(&live_blocker).is_err());
+                drop(temp);
+                assert!(!owned_path.exists(), "owned dir must be cleaned up after early error");
+            }
+            assert!(existing_err.exists(), "colliding dir must survive sibling early error");
+            assert_eq!(fs::read_to_string(&marker_err).ok().as_deref(), Some("early error owner"));
+
+            // 4. Non-AlreadyExists creation error (base path is an ordinary file):
+            //    fails closed without arming Drop or deleting the blocking file.
+            let not_a_dir = sandbox.path().join("not-a-dir");
+            assert!(fs::write(&not_a_dir, b"file-marker").is_ok());
+            let counter_bad_base = AtomicU64::new(0);
+            let res_bad_base = run_file_store_chaos_in(
+                &not_a_dir,
+                11,
+                FaultProfile::chaos(),
+                &counter_bad_base,
+                MAX_TEMP_DIR_ATTEMPTS,
+            );
+            assert!(res_bad_base.is_err(), "non-directory base must fail closed");
+            assert_eq!(fs::read_to_string(&not_a_dir).ok().as_deref(), Some("file-marker"));
+        }
 
         #[test]
         fn survives_mid_flight_disk_reopens_matches_memory_and_rejects_all_corruptions() {
@@ -826,9 +964,15 @@ mod tests {
 
 #[cfg(test)]
 mod proptests {
+    use std::fs;
+    use std::sync::atomic::AtomicU64;
+
     use proptest::prelude::*;
 
-    use super::run_file_store_chaos;
+    use super::{
+        MAX_TEMP_DIR_ATTEMPTS, TEMP_DIR_SEQ, TempSessionDir, run_file_store_chaos,
+        run_file_store_chaos_in,
+    };
     use crate::fault::FaultProfile;
 
     mod run_file_store_chaos {
@@ -843,6 +987,59 @@ mod proptests {
                 let second = run_file_store_chaos(seed, FaultProfile::chaos());
                 prop_assert_eq!(&first, &second);
                 prop_assert!(first.is_ok(), "seed {seed} failed: {first:?}");
+            }
+
+            #[test]
+            fn skips_colliding_preexisting_dir_without_deleting_marker_for_any_seed(seed in any::<u64>()) {
+                let sandbox = TempSessionDir::create_in(
+                    &std::env::temp_dir(),
+                    "prop-collision",
+                    seed,
+                    &TEMP_DIR_SEQ,
+                    MAX_TEMP_DIR_ATTEMPTS,
+                );
+                prop_assert!(sandbox.is_ok());
+                if let Ok(sandbox) = sandbox {
+                    let pid = std::process::id();
+                    let colliding =
+                        sandbox.path().join(format!("symbiote-sim-fs-chaos-{pid}-{seed}-0"));
+                    let marker = colliding.join("sentinel.txt");
+                    prop_assert!(fs::create_dir(&colliding).is_ok());
+                    prop_assert!(fs::write(&marker, b"keep").is_ok());
+
+                    let exhausted = run_file_store_chaos_in(
+                        sandbox.path(),
+                        seed,
+                        FaultProfile::chaos(),
+                        &AtomicU64::new(0),
+                        1,
+                    );
+                    prop_assert!(exhausted.is_err());
+                    prop_assert!(marker.exists());
+
+                    let ok_run = run_file_store_chaos_in(
+                        sandbox.path(),
+                        seed,
+                        FaultProfile::chaos(),
+                        &AtomicU64::new(0),
+                        MAX_TEMP_DIR_ATTEMPTS,
+                    );
+                    prop_assert!(ok_run.is_ok());
+                    let marker_text = fs::read_to_string(&marker).ok();
+                    prop_assert_eq!(marker_text.as_deref(), Some("keep"));
+
+                    let file_base = sandbox.path().join("blocker");
+                    prop_assert!(fs::write(&file_base, b"x").is_ok());
+                    let bad_base = run_file_store_chaos_in(
+                        &file_base,
+                        seed,
+                        FaultProfile::chaos(),
+                        &AtomicU64::new(0),
+                        MAX_TEMP_DIR_ATTEMPTS,
+                    );
+                    prop_assert!(bad_base.is_err());
+                    prop_assert!(file_base.exists());
+                }
             }
         }
     }
