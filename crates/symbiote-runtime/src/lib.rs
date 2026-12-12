@@ -8,7 +8,9 @@
 #![forbid(unsafe_code)]
 
 mod domain;
+mod event_store;
 
 pub use crate::domain::{
     ArtifactDigest, ArtifactDigestError, ArtifactStatus, TickKind, fnv1a_128_hex,
 };
+pub use crate::event_store::{EventLogSnapshot, EventLogStore, InMemoryEventLogStore, StoreError};

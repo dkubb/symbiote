@@ -13,17 +13,21 @@ verify = true
 
 [features]
 default = []
-verus   = ["verin/verus", "dep:vstd"]
-serde   = ["verin/serde", "dep:serde"]
+verus   = ["verin/verus", "symbiote-event-log/verus", "symbiote-kernel/verus", "dep:vstd"]
+serde   = ["verin/serde", "symbiote-event-log/serde", "symbiote-kernel/serde", "dep:serde"]
 
 [dependencies]
-serde = { version = "1.0", default-features = false, features = ["alloc", "derive"], optional = true }
-verin = { path = "../../../symbiote-2026-dec/.tools/verin-pin", default-features = false }
-vstd  = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["alloc"], optional = true }
+serde              = { version = "1.0", default-features = false, features = ["alloc", "derive"], optional = true }
+symbiote-event-log = { path = "../symbiote-event-log", default-features = false }
+symbiote-kernel    = { path = "../symbiote-kernel", default-features = false }
+verin              = { path = "../../../symbiote-2026-dec/.tools/verin-pin", default-features = false }
+vstd               = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["alloc"], optional = true }
 
 [dev-dependencies]
-proptest   = { version = "1.6", default-features = false, features = ["std"] }
-serde_json = "1.0"
+proptest         = { version = "1.6", default-features = false, features = ["std"] }
+serde_json       = "1.0"
+symbiote-context = { path = "../symbiote-context", default-features = false }
+symbiote-petri   = { path = "../symbiote-petri", default-features = false }
 
 [lints]
 workspace = true
