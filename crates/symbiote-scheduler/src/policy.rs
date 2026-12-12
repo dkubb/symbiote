@@ -1,6 +1,6 @@
 //! Pure unlogged `Ranker` traits and `SchedulerPolicy` admission parameters.
 
-use symbiote_kernel::CreatedJobSummary;
+use symbiote_kernel::{CapabilityId, CreatedJobSummary};
 
 /// Pure deterministic priority key extractor for `Created` `Job` summaries.
 ///
@@ -26,6 +26,21 @@ impl Ranker for CausalFifoRanker {
     fn rank(&self, _job: &CreatedJobSummary) -> Self::Key {}
 }
 
+/// Built-in [`Ranker`] that orders `Created` `Job`s by ascending `CapabilityId`.
+///
+/// Equal `CapabilityId` values break ties by `(causal_depth, job_id)`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct CapabilityPriorityRanker;
+
+impl Ranker for CapabilityPriorityRanker {
+    type Key = CapabilityId;
+
+    #[inline]
+    fn rank(&self, job: &CreatedJobSummary) -> Self::Key {
+        job.capability
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use symbiote_event_log::CausalDepth;
@@ -34,7 +49,7 @@ mod tests {
     };
     use symbiote_petri::TransitionId;
 
-    use super::{CausalFifoRanker, Ranker};
+    use super::{CapabilityPriorityRanker, CausalFifoRanker, Ranker};
 
     fn sample_summary(
         job_id: JobId,
@@ -86,6 +101,36 @@ mod tests {
             }
         }
     }
+
+    mod capability_priority_ranker {
+        use super::*;
+
+        mod ranker {
+            use super::*;
+
+            mod rank {
+                use super::*;
+
+                #[test]
+                fn returns_job_capability_identifier_in_ascending_order() {
+                    let ranker = CapabilityPriorityRanker;
+                    let low = sample_summary(
+                        JobId::const_new::<2>(),
+                        CapabilityId::const_new::<3>(),
+                        CausalDepth::const_new::<4>(),
+                    );
+                    let high = sample_summary(
+                        JobId::const_new::<1>(),
+                        CapabilityId::const_new::<9>(),
+                        CausalDepth::ZERO,
+                    );
+                    assert_eq!(ranker.rank(&low), CapabilityId::const_new::<3>());
+                    assert_eq!(ranker.rank(&high), CapabilityId::const_new::<9>());
+                    assert_eq!(compare_ranks(&ranker, &low, &high), core::cmp::Ordering::Less);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -97,7 +142,7 @@ mod proptests {
     };
     use symbiote_petri::TransitionId;
 
-    use super::{CausalFifoRanker, Ranker};
+    use super::{CapabilityPriorityRanker, CausalFifoRanker, Ranker};
 
     fn compare_ranks<R: Ranker>(
         ranker: &R,
@@ -161,6 +206,43 @@ mod proptests {
                                 compare_ranks(&CausalFifoRanker, &first, &second),
                                 core::cmp::Ordering::Equal
                             );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod capability_priority_ranker {
+        use super::*;
+
+        mod ranker {
+            use super::*;
+
+            mod rank {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn returns_exact_summary_capability_id(
+                        job_raw in 1u64..=10_000,
+                        cap_raw in 1u16..=65_535,
+                        depth_raw in 0u32..=10_000,
+                    ) {
+                        if let (Ok(job_id), Ok(capability), Ok(causal_depth)) = (
+                            JobId::try_new(job_raw),
+                            CapabilityId::try_new(cap_raw),
+                            CausalDepth::try_new(depth_raw),
+                        ) {
+                            let summary = CreatedJobSummary {
+                                job_id,
+                                scope: ROOT_SCOPE_ID,
+                                revision: INITIAL_REVISION_ID,
+                                transition: TransitionId::const_new::<1>(),
+                                capability,
+                                causal_depth,
+                            };
+                            prop_assert_eq!(CapabilityPriorityRanker.rank(&summary), capability);
                         }
                     }
                 }
