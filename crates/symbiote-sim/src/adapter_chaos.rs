@@ -929,11 +929,10 @@ mod tests {
             assert!(total_crashes > 0);
         }
 
-        /// Deterministic regression reproducer for `T-BUG-CANCEL-CONFLUENCE`:
+        /// Deterministic regression test for `T-BUG-CANCEL-CONFLUENCE`:
         /// `Coordinator::request_cancel` while `JobPhase::Submitted` followed by
-        /// `WorkerReport::Started` creates causally concurrent `CancelRequested`
-        /// and `JobRunning` facts whose replay fails `verify_replay_confluence`
-        /// with `KernelError::ReplayLogMismatch`.
+        /// `WorkerReport::Started` replays confluently across randomized causal
+        /// linearizations without `KernelError::ReplayLogMismatch`.
         #[test]
         fn submitted_phase_cancel_replays_confluently_across_concurrent_job_running() {
             use symbiote_adapter_cli::{CliProviderConfig, CliWorkerPort, FakeProcessRunner};
