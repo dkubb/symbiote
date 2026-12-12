@@ -43,6 +43,16 @@ coverage:
 deny:
     cargo xtask deny
 
+# Run diff-scoped RTI isolated coverage and mutation gate (opt-in)
+[positional-arguments]
+rti *args:
+    cargo xtask rti "$@"
+
+# Run full-workspace RTI isolated coverage and mutation audit (opt-in)
+[positional-arguments]
+rti-all *args:
+    cargo xtask rti-all "$@"
+
 # Run the full local PR verification gate
 ci:
     cargo xtask ci

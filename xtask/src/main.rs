@@ -41,6 +41,12 @@ enum TaskCommand {
     /// Run `cargo-deny` supply-chain checks.
     #[verin(wire = "deny")]
     Deny,
+    /// Run diff-scoped RTI isolated coverage and mutation gate.
+    #[verin(wire = "rti")]
+    Rti,
+    /// Run full-workspace RTI isolated coverage and mutation audit.
+    #[verin(wire = "rti-all")]
+    RtiAll,
     /// Run the full PR verification gate.
     #[verin(wire = "ci")]
     Ci,
@@ -52,6 +58,7 @@ fn main() -> ExitCode {
         print_usage();
         return ExitCode::FAILURE;
     };
+    let extra_args: Vec<String> = args.collect();
 
     let Ok(cmd) = TaskCommand::parse(&raw_cmd) else {
         eprintln!("unknown xtask command: `{raw_cmd}`");
@@ -67,7 +74,7 @@ fn main() -> ExitCode {
         }
     };
 
-    match dispatch(cmd, &repo_root) {
+    match dispatch(cmd, &repo_root, &extra_args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("xtask `{}` failed: {err}", cmd.as_str());
@@ -92,7 +99,7 @@ fn resolve_repo_root() -> Result<PathBuf, String> {
         .ok_or_else(|| "xtask manifest has no parent repository directory".to_owned())
 }
 
-fn dispatch(cmd: TaskCommand, repo_root: &Path) -> Result<(), String> {
+fn dispatch(cmd: TaskCommand, repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
     match cmd {
         TaskCommand::Check => run_check(repo_root),
         TaskCommand::FmtCheck => run_fmt_check(repo_root),
@@ -104,6 +111,8 @@ fn dispatch(cmd: TaskCommand, repo_root: &Path) -> Result<(), String> {
         TaskCommand::Verus => run_verus(repo_root),
         TaskCommand::Coverage => run_coverage(repo_root),
         TaskCommand::Deny => run_deny(repo_root),
+        TaskCommand::Rti => run_rti(repo_root, false, extra_args),
+        TaskCommand::RtiAll => run_rti(repo_root, true, extra_args),
         TaskCommand::Ci => {
             run_fmt_check(repo_root)?;
             run_check(repo_root)?;
@@ -115,6 +124,17 @@ fn dispatch(cmd: TaskCommand, repo_root: &Path) -> Result<(), String> {
             run_verus(repo_root)
         }
     }
+}
+
+fn run_rti(repo_root: &Path, all_functions: bool, extra_args: &[String]) -> Result<(), String> {
+    let rti_bin = env::var("RTI_BIN").unwrap_or_else(|_| "rti".to_owned());
+    let mut owned_args = vec!["--coverage".to_owned(), "--mutate".to_owned()];
+    if all_functions {
+        owned_args.push("--all-functions".to_owned());
+    }
+    owned_args.extend(extra_args.iter().cloned());
+    let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+    run_status(repo_root, &rti_bin, &arg_refs, &[])
 }
 
 fn run_status(
