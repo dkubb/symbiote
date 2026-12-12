@@ -7,6 +7,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "adapters")]
+mod adapter_chaos;
 mod deep_hierarchy;
 mod fault;
 mod guarded_branching;
@@ -15,6 +17,15 @@ mod rng;
 mod scenario;
 mod scheduler_stress;
 mod worker;
+
+#[cfg(feature = "adapters")]
+pub use crate::adapter_chaos::{
+    ADAPTER_SPLICE_PATTERN, AdapterChaosReport, ArtifactChaosReport, CAP_ADAPTER_PLAN,
+    CAP_ADAPTER_SHIP, CAP_ADAPTER_SIDE_1, CAP_ADAPTER_SIDE_2, CAP_ADAPTER_SIDE_3,
+    CAP_ADAPTER_SPLICE, CAP_ADAPTER_VERIFY, EXPECTED_ADAPTER_CONTEXT, build_adapter_chaos_catalog,
+    build_adapter_chaos_workflow, run_artifact_store_chaos, run_cli_adapter_chaos,
+    run_llm_adapter_chaos,
+};
 
 pub use crate::deep_hierarchy::{
     CAP_DEEP_AUDIT, CAP_DEEP_BRANCH_A, CAP_DEEP_BRANCH_B, CAP_DEEP_COLLECT_A, CAP_DEEP_COLLECT_B,

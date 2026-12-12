@@ -15,11 +15,12 @@ use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 use symbiote_sim::{
     BranchSelection, CAP_PLAN, CAP_SCHED_B1, CAP_SCHED_B2, CAP_SCHED_B3, CAP_SCHED_B4,
     CAP_SCHED_JOIN, CAP_SCHED_START, CancelRaceMode, CapabilityBehavior, DemoScenario,
-    EXPECTED_DEEP_HIERARCHY_CONTEXT, EXPECTED_DEMO_CONTEXT, EXPECTED_GUARDED_CONTEXT,
-    EXPECTED_SCHEDULER_CONTEXT, FaultProfile, GuardedOutcome, InvariantOracle, Percent, SimSeed,
-    SimWorker, TAG_CONTROL_DENY, TAG_PATH_UNMATCHED, run_deep_hierarchy_scenario,
-    run_guarded_branching_scenario, run_hierarchical_splice_demo, run_scheduler_stress_scenario,
-    run_seed_sweep, verify_replay_confluence,
+    EXPECTED_ADAPTER_CONTEXT, EXPECTED_DEEP_HIERARCHY_CONTEXT, EXPECTED_DEMO_CONTEXT,
+    EXPECTED_GUARDED_CONTEXT, EXPECTED_SCHEDULER_CONTEXT, FaultProfile, GuardedOutcome,
+    InvariantOracle, Percent, SimSeed, SimWorker, TAG_CONTROL_DENY, TAG_PATH_UNMATCHED,
+    run_artifact_store_chaos, run_cli_adapter_chaos, run_deep_hierarchy_scenario,
+    run_guarded_branching_scenario, run_hierarchical_splice_demo, run_llm_adapter_chaos,
+    run_scheduler_stress_scenario, run_seed_sweep, verify_replay_confluence,
 };
 
 fn canonical_context() -> Vec<String> {
@@ -455,4 +456,78 @@ fn sim_10_multi_policy_scheduler_stress_enforces_capacity_and_preserves_canonica
             Ok(())
         );
     }
+}
+
+/// Bound to `spec/features/sim.feature` (`@SIM-11`).
+#[test]
+fn sim_11_artifact_store_fault_injection_exercises_all_five_statuses_and_size_bounds() {
+    for seed in 1u64..=12 {
+        let report = run_artifact_store_chaos(seed);
+        assert_eq!(
+            report.map(|rep| {
+                assert_eq!(rep.stored_count, 8);
+                assert_eq!(rep.available_hits, 16);
+                assert_eq!(rep.transient_faults, 8);
+                assert_eq!(rep.missing_faults, 9);
+                assert_eq!(rep.invalid_faults, 8);
+                assert_eq!(rep.redacted_faults, 8);
+                assert_eq!(rep.oversized_rejections, 1);
+            }),
+            Ok(())
+        );
+    }
+}
+
+/// Bound to `spec/features/sim.feature` (`@SIM-12`).
+#[test]
+fn sim_12_cli_and_openresponses_adapters_survive_seeded_chaos_and_coordinator_recovery() {
+    use symbiote_adapter_cli::CliProviderKind;
+
+    let expected: Vec<String> = EXPECTED_ADAPTER_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
+    for provider in [CliProviderKind::Agy, CliProviderKind::Codex] {
+        let mut val = 0usize;
+        let mut cap = 0usize;
+        let mut cancels = 0usize;
+        for seed in 1u64..=16 {
+            let report = run_cli_adapter_chaos(seed, provider, FaultProfile::chaos());
+            assert_eq!(
+                report.map(|rep| {
+                    assert_eq!(rep.splices_admitted, 1);
+                    assert_eq!(rep.final_context_items, expected);
+                    assert_eq!(rep.confluence_trials_passed, 8);
+                    val += rep.validation_failures;
+                    cap += rep.capability_failures;
+                    cancels += rep.cancelled_jobs;
+                }),
+                Ok(())
+            );
+        }
+        assert!(val > 0);
+        assert!(cap > 0);
+        assert!(cancels > 0);
+    }
+
+    let mut llm_val = 0usize;
+    let mut llm_cap = 0usize;
+    let mut llm_timeout = 0usize;
+    let mut llm_cancel = 0usize;
+    for seed in 1u64..=20 {
+        let report = run_llm_adapter_chaos(seed, FaultProfile::chaos());
+        assert_eq!(
+            report.map(|rep| {
+                assert_eq!(rep.splices_admitted, 1);
+                assert_eq!(rep.final_context_items, expected);
+                assert_eq!(rep.confluence_trials_passed, 8);
+                llm_val += rep.validation_failures;
+                llm_cap += rep.capability_failures;
+                llm_timeout += rep.timeout_failures;
+                llm_cancel += rep.cancelled_jobs;
+            }),
+            Ok(())
+        );
+    }
+    assert!(llm_val > 0);
+    assert!(llm_cap > 0);
+    assert!(llm_timeout > 0);
+    assert!(llm_cancel > 0);
 }

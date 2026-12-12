@@ -12,8 +12,9 @@ publish.workspace      = true
 verify = true
 
 [features]
-default = []
-verus   = [
+default  = ["adapters"]
+adapters = ["dep:serde_json", "dep:symbiote-adapter-cli", "dep:symbiote-adapter-llm"]
+verus    = [
     "verin/verus",
     "symbiote-petri/verus",
     "symbiote-event-log/verus",
@@ -26,7 +27,10 @@ verus   = [
 ]
 
 [dependencies]
-symbiote-atlas     = { path = "../symbiote-atlas", default-features = false }
+serde_json           = { version = "1.0", default-features = false, features = ["alloc"], optional = true }
+symbiote-adapter-cli = { path = "../symbiote-adapter-cli", optional = true }
+symbiote-adapter-llm = { path = "../symbiote-adapter-llm", optional = true }
+symbiote-atlas       = { path = "../symbiote-atlas", default-features = false }
 symbiote-context   = { path = "../symbiote-context", default-features = false }
 symbiote-event-log = { path = "../symbiote-event-log", default-features = false }
 symbiote-kernel    = { path = "../symbiote-kernel", default-features = false }

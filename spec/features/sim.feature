@@ -101,3 +101,24 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       Then CausalFifoRanker and CapabilityPriorityRanker select distinct submission orders when Created Jobs compete for Capacity
       And TickOutcome::Blocked triggers accurately while admission_count stays less than or equal to Capacity on every tick
       And every policy configuration completes with the exact same canonical Context and passes causal replay confluence
+
+  Rule: ArtifactStore enforces five-state availability fault injection and payload size bounds
+
+    @SIM-11
+    Scenario: ArtifactStore fault injection exercises all five ArtifactStatus modes and byte limits
+      Given an InMemoryArtifactStore configured with a bounded byte cap
+      When run_artifact_store_chaos stores seeded payloads, checks deduplication, overrides every ArtifactStatus mode, clears overrides, and submits an oversized payload
+      Then lookups return Available, TransientlyUnavailable, DurablyMissing, Invalid, and Redacted with zero silent data corruption
+      And clearing an override restores the exact stored byte sequence
+      And oversized payloads fail closed with ArtifactStoreError::PayloadTooLarge
+
+  Rule: Live CLI and OpenResponses adapters fail closed under seeded chaos and Coordinator recovery
+
+    @SIM-12
+    Scenario: CliWorkerPort and OpenResponsesWorkerPort survive transport, HTTP, malformed payload, and cancel chaos across Coordinator recovery
+      Given an adapter chaos WorkflowNet with a main path proposing dynamic Splices and three isolated Terminal side-branches
+      When run_cli_adapter_chaos fuzzes agy and codex FakeProcessRunner outputs and run_llm_adapter_chaos fuzzes OpenResponses FakeHttpTransport responses under mid-flight Coordinator::recover
+      Then malformed JSON, refusals, and invalid inline WorkflowNets fail side-branch Jobs with FailureKind::ValidationRejected
+      And non-zero exits, spawn failures, provider errors, and HTTP 429 or 500 fail side-branch Jobs with FailureKind::CapabilityError while HTTP 408 and transport timeouts fail with FailureKind::TimedOut
+      And pre-execution request_cancel admits JobCancelled with zero subprocess or HTTP calls
+      And every Session completes with the exact canonical Context and passes causal replay confluence
