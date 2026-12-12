@@ -45,6 +45,22 @@ impl fmt::Display for EventId {
     }
 }
 
+/// View-independent causal depth of an accepted event in `0..=65535`.
+///
+/// Root events with no causes have depth `0`. Every other event has depth
+/// equal to `1 + max(depth(cause))` over its direct causes.
+#[verin::domain(0..=65535)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CausalDepth(u32);
+
+impl CausalDepth {
+    /// Depth of a root event with zero causes.
+    pub const ZERO: Self = Self::const_new::<0>();
+
+    /// Maximum permitted causal depth (`65535`).
+    pub const MAX: Self = Self::const_new::<65_535>();
+}
+
 verin::verus! {
     impl ProducerId {
         /// Return the underlying raw `u16` value in `1..=65535`.
@@ -110,6 +126,35 @@ verin::verus! {
                 ),
         {
             *self.producer() == *other.producer() && *self.seq() < *other.seq()
+        }
+    }
+
+    impl CausalDepth {
+        /// Return the underlying raw `u32` value in `0..=65535`.
+        #[inline]
+        #[must_use]
+        pub const fn as_u32(self) -> (out: u32)
+            ensures
+                out == self@,
+                out <= 65_535,
+        {
+            *self.as_inner()
+        }
+
+        /// Return `self + 1`, or `None` when already at `65535`.
+        #[inline]
+        #[must_use]
+        pub fn increment(self) -> (out: Option<Self>)
+            ensures
+                out matches Some(next) ==> (next@ == self@ + 1 && next@ <= 65_535),
+                out is None ==> self@ == 65_535,
+        {
+            let raw = self.as_u32();
+            if raw < 65_535 {
+                Self::try_new(raw + 1).ok()
+            } else {
+                None
+            }
         }
     }
 }
