@@ -556,6 +556,7 @@ fn sim_13_continuous_multi_scenario_sweep_verifies_all_worlds_under_chaos() {
             assert_eq!(m.total_splices_admitted, 70);
             assert_eq!(m.total_stuck_diagnosed, 4);
             assert!(m.total_crashes_recovered > 0);
+            assert!(m.total_store_faults_recovered > 0);
             assert!(m.total_retries_executed > 0);
             assert!(m.total_cancel_races > 0);
             assert!(m.total_blocked_ticks > 0);
@@ -585,6 +586,7 @@ fn stress_500_seeds_all_scenarios() {
             println!("total_sessions:             {}", m.total_sessions);
             println!("total_ticks:                {}", m.total_ticks);
             println!("total_crashes_recovered:    {}", m.total_crashes_recovered);
+            println!("total_store_faults_recov:   {}", m.total_store_faults_recovered);
             println!("total_splices_admitted:     {}", m.total_splices_admitted);
             println!("total_retries_executed:     {}", m.total_retries_executed);
             println!("total_cancel_races:         {}", m.total_cancel_races);
@@ -601,6 +603,7 @@ fn stress_500_seeds_all_scenarios() {
             assert_eq!(m.total_stuck_diagnosed, 200);
             assert_eq!(m.total_artifact_faults_verified, 25_000);
             assert!(m.total_crashes_recovered > 0);
+            assert!(m.total_store_faults_recovered > 0);
             assert!(m.total_retries_executed > 0);
             assert!(m.total_cancel_races > 0);
             assert!(m.total_blocked_ticks > 0);
@@ -609,6 +612,34 @@ fn stress_500_seeds_all_scenarios() {
             assert!(m.total_adapter_timeout_failures > 0);
             assert!(m.total_adapter_cancelled_jobs > 0);
             assert!(m.total_confluence_trials_passed >= 24_000);
+        }),
+        Ok(())
+    );
+}
+
+/// Bound to `spec/features/sim.feature` (`@SIM-14`).
+#[test]
+fn sim_14_transient_store_faults_preserve_store_parity_and_report_durability() {
+    let profile = FaultProfile {
+        cancel_race_pct: Percent::const_new::<50>(),
+        store_fault_pct: Percent::HUNDRED,
+        ..FaultProfile::clean()
+    };
+    let sweep = run_seed_sweep(200, 12, profile);
+    assert_eq!(
+        sweep.map(|reports| {
+            let mut total_store_faults = 0usize;
+            let mut total_rejected = 0usize;
+            for rep in reports {
+                assert!(rep.store_faults_recovered > 0);
+                assert_eq!(rep.splices_admitted, 2);
+                assert_eq!(rep.final_context_items, canonical_context());
+                assert_eq!(rep.confluence_trials_passed, 12);
+                total_store_faults += rep.store_faults_recovered;
+                total_rejected += rep.rejected_events;
+            }
+            assert!(total_store_faults > 0);
+            assert!(total_rejected > 0);
         }),
         Ok(())
     );

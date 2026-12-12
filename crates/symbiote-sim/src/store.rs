@@ -1,14 +1,114 @@
 //! Deterministic fault-injecting [`EventLogStore`] wrapper for DST store-fault chaos.
 
+use symbiote_atlas::PatternCatalog;
+use symbiote_context::Context;
 use symbiote_event_log::{Accepted, EventId};
-use symbiote_kernel::Fact;
-use symbiote_runtime::{EventLogSnapshot, EventLogStore, InMemoryEventLogStore, StoreError};
+use symbiote_kernel::{CapabilityId, Fact, SessionId};
+use symbiote_petri::{GuardTag, WorkflowNet};
+use symbiote_runtime::{
+    Coordinator, EventLogSnapshot, EventLogStore, InMemoryEventLogStore, RuntimeEnv, RuntimeError,
+    StoreError, TickOutcome, WorkerPort,
+};
+use symbiote_scheduler::{Capacity, Ranker};
 
 use crate::fault::Percent;
+use crate::oracle::{OracleError, check_step_invariants, check_store_parity};
 use crate::rng::{SimRng, SimSeed};
+use crate::scenario::SimError;
 
 /// Default upper bound on consecutive transient faults injected before forcing a write through.
 const DEFAULT_MAX_CONSECUTIVE_FAULTS: usize = 2;
+
+/// Retry a `Coordinator` write operation across transient `RuntimeError::Store`
+/// faults, running `verify` on every failed attempt to enforce store parity.
+pub(crate) fn retry_store_write<C, T>(
+    coord: &mut C,
+    mut op: impl FnMut(&mut C) -> Result<T, RuntimeError>,
+    mut verify: impl FnMut(&C) -> Result<(), OracleError>,
+    recovered_counter: &mut usize,
+) -> Result<T, SimError> {
+    loop {
+        match op(coord) {
+            Ok(val) => return Ok(val),
+            Err(RuntimeError::Store(_)) => {
+                *recovered_counter += 1;
+                verify(coord).map_err(SimError::Oracle)?;
+            }
+            Err(err) => return Err(SimError::Runtime(err)),
+        }
+    }
+}
+
+/// Start a `Session` on `coord`, retrying across transient `RuntimeError::Store`
+/// faults while enforcing step invariants and store parity on every attempt.
+pub(crate) fn start_session_with_retries<Item, P, W, E, R>(
+    coord: &mut Coordinator<Item, FaultyEventLogStore, P, W, E, R>,
+    session: SessionId,
+    workflow: WorkflowNet<CapabilityId, GuardTag>,
+    initial_context: Context<Item>,
+    entry_outcome: GuardTag,
+    capacity: Capacity,
+    store_faults_recovered: &mut usize,
+) -> Result<(), SimError>
+where
+    Item: Clone + PartialEq,
+    E: RuntimeEnv,
+{
+    if coord.store().fault_pct().is_zero() {
+        drop(
+            coord
+                .start_session(session, workflow, initial_context, entry_outcome)
+                .map_err(SimError::Runtime)?,
+        );
+    } else {
+        drop(retry_store_write(
+            coord,
+            |c| c.start_session(session, workflow.clone(), initial_context.clone(), entry_outcome),
+            |c| {
+                check_step_invariants(&c.view(), capacity)?;
+                check_store_parity(&c.view(), c.store())
+            },
+            store_faults_recovered,
+        )?);
+    }
+    check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
+    check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)
+}
+
+/// Step `coord.tick()` once, handling transient `RuntimeError::Store` faults by
+/// verifying step invariants and store parity and returning `Ok(None)` so the
+/// caller retries the tick without dropping buffered worker reports.
+pub(crate) fn step_tick_with_store_parity<Item, S, P, W, E, R>(
+    coord: &mut Coordinator<Item, S, P, W, E, R>,
+    capacity: Capacity,
+    ticks: &mut usize,
+    store_faults_recovered: &mut usize,
+) -> Result<Option<TickOutcome>, SimError>
+where
+    Item: Clone + Eq,
+    S: EventLogStore,
+    P: PatternCatalog<CapabilityId, GuardTag>,
+    W: WorkerPort<Item>,
+    E: RuntimeEnv,
+    R: Ranker,
+{
+    let result = coord.tick();
+    *ticks += 1;
+    match result {
+        Ok(outcome) => {
+            check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
+            check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
+            Ok(Some(outcome))
+        }
+        Err(RuntimeError::Store(_)) => {
+            *store_faults_recovered += 1;
+            check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
+            check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
+            Ok(None)
+        }
+        Err(err) => Err(SimError::Runtime(err)),
+    }
+}
 
 /// Deterministic fault-injecting [`EventLogStore`] wrapping [`InMemoryEventLogStore`].
 ///

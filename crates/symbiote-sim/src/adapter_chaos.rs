@@ -24,8 +24,8 @@ use symbiote_petri::{
 };
 use symbiote_runtime::{
     ArtifactDigest, ArtifactLookup, ArtifactStatus, ArtifactStore, ArtifactStoreError, Coordinator,
-    DeterministicEnv, DispatchedJob, EventLogStore, InMemoryArtifactStore, InMemoryEventLogStore,
-    RuntimeError, TickKind, TickOutcome, WorkerError, WorkerPort, WorkerReport,
+    DeterministicEnv, DispatchedJob, EventLogStore, InMemoryArtifactStore, RuntimeError, TickKind,
+    TickOutcome, WorkerError, WorkerPort, WorkerReport,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
@@ -33,6 +33,9 @@ use crate::fault::FaultProfile;
 use crate::oracle::{check_step_invariants, check_store_parity, verify_replay_confluence};
 use crate::rng::{SimRng, SimSeed};
 use crate::scenario::SimError;
+use crate::store::{
+    FaultyEventLogStore, retry_store_write, start_session_with_retries, step_tick_with_store_parity,
+};
 
 /// Capability identifier for the adapter chaos main-path `Plan` `Transition`.
 pub const CAP_ADAPTER_PLAN: CapabilityId = CapabilityId::const_new::<401>();
@@ -89,6 +92,8 @@ pub struct AdapterChaosReport {
     pub blocked_ticks: usize,
     /// Count of mid-flight `Coordinator` crashes recovered via [`Coordinator::recover`].
     pub crashes_recovered: usize,
+    /// Count of transient `EventLogStore` persistence faults recovered without losing state.
+    pub store_faults_recovered: usize,
     /// Count of dynamic `SpliceAdmitted` facts committed during the `Session`.
     pub splices_admitted: usize,
     /// Count of `Fact::JobFailed` events classified by [`FailureKind::ValidationRejected`].
@@ -502,46 +507,48 @@ where
         rng_seed ^ 0x2545_f491_4f6c_dd1d,
         profile.has_any_fault(),
     );
+    let store = FaultyEventLogStore::new(
+        SimSeed(rng_seed ^ 0xa54f_f53a_5f1d_36f1),
+        profile.store_fault_pct,
+    );
     let mut coord = Coordinator::new(
-        InMemoryEventLogStore::new(),
+        store,
         catalog.clone(),
         delayed_worker.clone(),
         DeterministicEnv::new(),
         SchedulerPolicy::new(capacity, CausalFifoRanker),
         ContextStore::new(),
     );
-    drop(
-        coord
-            .start_session(
-                SessionId::const_new::<1>(),
-                workflow,
-                initial_context,
-                GuardTag::const_new::<1>(),
-            )
-            .map_err(SimError::Runtime)?,
-    );
-    check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
-    check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
+    let mut stats = AdapterLoopStats::default();
+    start_session_with_retries(
+        &mut coord,
+        SessionId::const_new::<1>(),
+        workflow,
+        initial_context,
+        GuardTag::const_new::<1>(),
+        capacity,
+        &mut stats.store_faults_recovered,
+    )?;
 
     let mut rng = SimRng::from_u64(rng_seed);
     let mut pre_cancel_on_running: BTreeSet<JobId> = BTreeSet::new();
-    let mut ticks = 0usize;
-    let mut blocked_ticks = 0usize;
-    let mut crashes_recovered = 0usize;
 
-    while ticks < 1024 {
-        let outcome = coord.tick().map_err(SimError::Runtime)?;
-        ticks += 1;
-        check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
-        check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
+    while stats.ticks < 1024 {
+        let Some(outcome) = step_tick_with_store_parity(
+            &mut coord,
+            capacity,
+            &mut stats.ticks,
+            &mut stats.store_faults_recovered,
+        )?
+        else {
+            continue;
+        };
 
         match outcome {
             TickOutcome::Completed(exit_tokens) => {
                 return finalize_adapter_report(
                     seed,
-                    ticks,
-                    blocked_ticks,
-                    crashes_recovered,
+                    &stats,
                     count_invocations(),
                     &coord,
                     &exit_tokens,
@@ -554,7 +561,15 @@ where
                     }
                 }
                 Fact::JobRunning { job, .. } if pre_cancel_on_running.remove(&job) => {
-                    drop(coord.request_cancel(job).map_err(SimError::Runtime)?);
+                    drop(retry_store_write(
+                        &mut coord,
+                        |c| c.request_cancel(job),
+                        |c| {
+                            check_step_invariants(&c.view(), capacity)?;
+                            check_store_parity(&c.view(), c.store())
+                        },
+                        &mut stats.store_faults_recovered,
+                    )?);
                     check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
                     check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
                 }
@@ -562,28 +577,36 @@ where
             },
             TickOutcome::ReportRefused { .. } => {}
             TickOutcome::Blocked { .. } => {
-                blocked_ticks += 1;
+                stats.blocked_ticks += 1;
             }
             TickOutcome::Stuck(_) | TickOutcome::Idle => {
                 return Err(SimError::SessionDidNotComplete(outcome.kind()));
             }
         }
 
-        if crashes_recovered < MAX_CRASHES_PER_RUN
+        if stats.crashes_recovered < MAX_CRASHES_PER_RUN
             && rng.chance_percent(profile.crash_recover_pct.as_u8())
         {
             coord =
                 recover_adapter_coord(coord, catalog.clone(), delayed_worker.clone(), capacity)?;
-            crashes_recovered += 1;
+            stats.crashes_recovered += 1;
         }
     }
 
     Err(SimError::TickBudgetExceeded { limit: 1024 })
 }
 
+#[derive(Default)]
+struct AdapterLoopStats {
+    ticks: usize,
+    blocked_ticks: usize,
+    crashes_recovered: usize,
+    store_faults_recovered: usize,
+}
+
 type AdapterCoordinator<W> = Coordinator<
     String,
-    InMemoryEventLogStore,
+    FaultyEventLogStore,
     InMemoryPatternCatalog<CapabilityId, GuardTag>,
     DelayedSharedWorker<W>,
     DeterministicEnv,
@@ -615,9 +638,7 @@ fn recover_adapter_coord<W: WorkerPort<String>>(
 
 fn finalize_adapter_report<S: EventLogStore, W: WorkerPort<String>>(
     seed: SimSeed,
-    ticks: usize,
-    blocked_ticks: usize,
-    crashes_recovered: usize,
+    stats: &AdapterLoopStats,
     transport_invocations: usize,
     coord: &Coordinator<
         String,
@@ -662,9 +683,10 @@ fn finalize_adapter_report<S: EventLogStore, W: WorkerPort<String>>(
 
             AdapterChaosReport {
                 seed,
-                ticks,
-                blocked_ticks,
-                crashes_recovered,
+                ticks: stats.ticks,
+                blocked_ticks: stats.blocked_ticks,
+                crashes_recovered: stats.crashes_recovered,
+                store_faults_recovered: stats.store_faults_recovered,
                 splices_admitted,
                 validation_failures,
                 capability_failures,
@@ -1115,7 +1137,7 @@ mod tests {
             };
             use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
-            use super::super::{SharedWorker, finalize_adapter_report};
+            use super::super::{AdapterLoopStats, SharedWorker, finalize_adapter_report};
             use crate::rng::SimSeed;
             use crate::scenario::SimError;
 
@@ -1149,7 +1171,13 @@ mod tests {
                 SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
                 ContextStore::new(),
             );
-            let res = finalize_adapter_report(SimSeed(1), 1, 0, 0, 0, &coord, &[]);
+            let res = finalize_adapter_report(
+                SimSeed(1),
+                &AdapterLoopStats { ticks: 1, ..AdapterLoopStats::default() },
+                0,
+                &coord,
+                &[],
+            );
             assert_eq!(
                 res,
                 Err(SimError::Runtime(RuntimeError::Store(StoreError::Backend(

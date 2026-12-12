@@ -51,7 +51,7 @@ verin::verus! {
     }
 }
 
-/// Deterministic fault-injection probabilities covering all five runtime fault classes.
+/// Deterministic fault-injection probabilities covering all runtime fault classes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FaultProfile {
     /// Probability (`0..=100`) of arbitrarily reordering in-flight completion delivery.
@@ -64,6 +64,8 @@ pub struct FaultProfile {
     pub malformed_splice_pct: Percent,
     /// Probability (`0..=100`) of dropping and recovering `Coordinator` mid-flight.
     pub crash_recover_pct: Percent,
+    /// Probability (`0..=100`) of injecting a transient `EventLogStore` persistence error.
+    pub store_fault_pct: Percent,
 }
 
 impl Default for FaultProfile {
@@ -84,10 +86,11 @@ impl FaultProfile {
             cancel_race_pct: Percent::ZERO,
             malformed_splice_pct: Percent::ZERO,
             crash_recover_pct: Percent::ZERO,
+            store_fault_pct: Percent::ZERO,
         }
     }
 
-    /// Construct a high-entropy [`FaultProfile`] with non-zero probabilities across all five fault classes.
+    /// Construct a high-entropy [`FaultProfile`] with non-zero probabilities across every fault class.
     #[inline]
     #[must_use]
     pub const fn chaos() -> Self {
@@ -97,7 +100,16 @@ impl FaultProfile {
             cancel_race_pct: Percent::const_new::<30>(),
             malformed_splice_pct: Percent::const_new::<25>(),
             crash_recover_pct: Percent::const_new::<25>(),
+            store_fault_pct: Percent::const_new::<20>(),
         }
+    }
+
+    /// Override `store_fault_pct` on this [`FaultProfile`].
+    #[inline]
+    #[must_use]
+    pub const fn with_store_fault_pct(mut self, pct: Percent) -> Self {
+        self.store_fault_pct = pct;
+        self
     }
 
     /// Validate five raw `u8` percentages (`0..=100`) into a [`FaultProfile`].
@@ -118,10 +130,11 @@ impl FaultProfile {
             cancel_race_pct: Percent::try_new(cancel_race)?,
             malformed_splice_pct: Percent::try_new(malformed_splice)?,
             crash_recover_pct: Percent::try_new(crash_recover)?,
+            store_fault_pct: Percent::ZERO,
         })
     }
 
-    /// Return `true` when all five fault-injection probabilities are `0`.
+    /// Return `true` when every fault-injection probability is `0`.
     #[inline]
     #[must_use]
     pub const fn is_clean(&self) -> bool {
@@ -130,6 +143,7 @@ impl FaultProfile {
             && self.cancel_race_pct.is_zero()
             && self.malformed_splice_pct.is_zero()
             && self.crash_recover_pct.is_zero()
+            && self.store_fault_pct.is_zero()
     }
 
     /// Return `true` when at least one fault-injection probability is non-zero.
@@ -190,6 +204,12 @@ mod tests {
             assert!(chaos.cancel_race_pct.is_nonzero());
             assert!(chaos.malformed_splice_pct.is_nonzero());
             assert!(chaos.crash_recover_pct.is_nonzero());
+            assert!(chaos.store_fault_pct.is_nonzero());
+
+            let store_only = FaultProfile::clean().with_store_fault_pct(Percent::const_new::<25>());
+            assert!(!store_only.is_clean());
+            assert!(store_only.has_any_fault());
+            assert_eq!(store_only.store_fault_pct, Percent::const_new::<25>());
         }
 
         mod try_from_raw {
@@ -206,6 +226,7 @@ mod tests {
                         cancel_race_pct: Percent::const_new::<30>(),
                         malformed_splice_pct: Percent::const_new::<40>(),
                         crash_recover_pct: Percent::const_new::<50>(),
+                        store_fault_pct: Percent::ZERO,
                     })
                 );
 

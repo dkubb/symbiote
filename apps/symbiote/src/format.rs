@@ -36,6 +36,7 @@ fn demo_report_json_value(report: &SimReport) -> Value {
         "splices_admitted": report.splices_admitted,
         "retries_executed": report.retries_executed,
         "crashes_recovered": report.crashes_recovered,
+        "store_faults_recovered": report.store_faults_recovered,
         "cancel_races_tested": report.cancel_races_tested,
         "confluence_trials_passed": report.confluence_trials_passed,
         "scope_rollup": scope_rollup_json(&report.scope_rollup),
@@ -77,6 +78,7 @@ pub fn format_demo_report(report: &SimReport, format: OutputFormat) -> String {
     let _ = writeln!(out, "splices_admitted: {}", report.splices_admitted);
     let _ = writeln!(out, "retries_executed: {}", report.retries_executed);
     let _ = writeln!(out, "crashes_recovered: {}", report.crashes_recovered);
+    let _ = writeln!(out, "store_faults_recovered: {}", report.store_faults_recovered);
     let _ = writeln!(out, "cancel_races_tested: {}", report.cancel_races_tested);
     let _ = writeln!(out, "confluence_trials_passed: {}", report.confluence_trials_passed);
     append_scope_rollup_lines(&mut out, &report.scope_rollup);
@@ -98,6 +100,7 @@ pub fn format_dst_reports(
     let total_splices: usize = reports.iter().map(|r| r.splices_admitted).sum();
     let total_retries: usize = reports.iter().map(|r| r.retries_executed).sum();
     let total_crashes: usize = reports.iter().map(|r| r.crashes_recovered).sum();
+    let total_store_faults: usize = reports.iter().map(|r| r.store_faults_recovered).sum();
     let total_cancel_races: usize = reports.iter().map(|r| r.cancel_races_tested).sum();
     let total_confluence_trials: usize = reports.iter().map(|r| r.confluence_trials_passed).sum();
 
@@ -113,6 +116,7 @@ pub fn format_dst_reports(
             "total_splices_admitted": total_splices,
             "total_retries_executed": total_retries,
             "total_crashes_recovered": total_crashes,
+            "total_store_faults_recovered": total_store_faults,
             "total_cancel_races_tested": total_cancel_races,
             "total_confluence_trials_passed": total_confluence_trials,
             "reports": per_seed,
@@ -131,6 +135,7 @@ pub fn format_dst_reports(
     let _ = writeln!(out, "total_splices_admitted: {total_splices}");
     let _ = writeln!(out, "total_retries_executed: {total_retries}");
     let _ = writeln!(out, "total_crashes_recovered: {total_crashes}");
+    let _ = writeln!(out, "total_store_faults_recovered: {total_store_faults}");
     let _ = writeln!(out, "total_cancel_races_tested: {total_cancel_races}");
     let _ = write!(out, "total_confluence_trials_passed: {total_confluence_trials}");
     out

@@ -32,6 +32,8 @@ pub struct ContinuousSweepMetrics {
     pub total_ticks: usize,
     /// Total mid-flight `Coordinator` crashes recovered via `Coordinator::recover`.
     pub total_crashes_recovered: usize,
+    /// Total transient `EventLogStore` persistence faults recovered with intact store parity.
+    pub total_store_faults_recovered: usize,
     /// Total dynamic `SpliceAdmitted` facts committed.
     pub total_splices_admitted: usize,
     /// Total `JobRetried` facts executed after accepted `RetrySafetyEvidence`.
@@ -65,6 +67,7 @@ impl ContinuousSweepMetrics {
             total_sessions: 0,
             total_ticks: 0,
             total_crashes_recovered: 0,
+            total_store_faults_recovered: 0,
             total_splices_admitted: 0,
             total_retries_executed: 0,
             total_cancel_races: 0,
@@ -124,6 +127,7 @@ pub fn run_continuous_sweep(
         metrics.total_sessions += 1;
         metrics.total_ticks += demo_rep.ticks;
         metrics.total_crashes_recovered += demo_rep.crashes_recovered;
+        metrics.total_store_faults_recovered += demo_rep.store_faults_recovered;
         metrics.total_splices_admitted += demo_rep.splices_admitted;
         metrics.total_retries_executed += demo_rep.retries_executed;
         metrics.total_cancel_races += demo_rep.cancel_races_tested;
@@ -139,6 +143,7 @@ pub fn run_continuous_sweep(
         metrics.total_sessions += 1;
         metrics.total_ticks += deep_rep.ticks;
         metrics.total_crashes_recovered += deep_rep.crashes_recovered;
+        metrics.total_store_faults_recovered += deep_rep.store_faults_recovered;
         metrics.total_splices_admitted += deep_rep.splices_admitted;
         metrics.total_retries_executed += deep_rep.retries_executed;
         metrics.total_cancel_races += deep_rep.cancel_races_tested;
@@ -149,6 +154,7 @@ pub fn run_continuous_sweep(
         metrics.total_sessions += 1;
         metrics.total_ticks += guard_rep.ticks;
         metrics.total_crashes_recovered += guard_rep.crashes_recovered;
+        metrics.total_store_faults_recovered += guard_rep.store_faults_recovered;
         metrics.total_confluence_trials_passed += guard_rep.confluence_trials_passed;
         if matches!(guard_rep.outcome, GuardedOutcome::Stuck { .. }) {
             metrics.total_stuck_diagnosed += 1;
@@ -167,6 +173,7 @@ pub fn run_continuous_sweep(
             metrics.total_ticks += run.ticks;
             metrics.total_blocked_ticks += run.blocked_ticks;
             metrics.total_crashes_recovered += run.crashes_recovered;
+            metrics.total_store_faults_recovered += run.store_faults_recovered;
             metrics.total_confluence_trials_passed += run.confluence_trials_passed;
         }
 
@@ -251,6 +258,7 @@ const fn record_adapter_metrics(
     metrics.total_ticks += rep.ticks;
     metrics.total_blocked_ticks += rep.blocked_ticks;
     metrics.total_crashes_recovered += rep.crashes_recovered;
+    metrics.total_store_faults_recovered += rep.store_faults_recovered;
     metrics.total_splices_admitted += rep.splices_admitted;
     metrics.total_adapter_validation_failures += rep.validation_failures;
     metrics.total_adapter_capability_failures += rep.capability_failures;
@@ -280,6 +288,7 @@ mod tests {
                     assert_eq!(m.total_sessions, 120);
                     assert!(m.total_ticks > 1000);
                     assert!(m.total_crashes_recovered > 0);
+                    assert!(m.total_store_faults_recovered > 0);
                     assert_eq!(m.total_splices_admitted, 70);
                     assert!(m.total_retries_executed > 0);
                     assert!(m.total_cancel_races > 0);

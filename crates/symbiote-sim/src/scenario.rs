@@ -14,8 +14,8 @@ use symbiote_petri::{
     GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
 };
 use symbiote_runtime::{
-    Coordinator, DeterministicEnv, EventLogStore, ExpansionProposal, InMemoryEventLogStore,
-    RuntimeError, TickKind, TickOutcome,
+    Coordinator, DeterministicEnv, EventLogStore, ExpansionProposal, RuntimeError, TickKind,
+    TickOutcome,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
@@ -24,6 +24,9 @@ use crate::oracle::{
     OracleError, check_step_invariants, check_store_parity, verify_replay_confluence,
 };
 use crate::rng::{SimRng, SimSeed};
+use crate::store::{
+    FaultyEventLogStore, retry_store_write, start_session_with_retries, step_tick_with_store_parity,
+};
 use crate::worker::{CapabilityBehavior, SimWorker};
 
 /// Capability identifier for the root `Plan` transition.
@@ -114,6 +117,8 @@ pub struct SimReport {
     pub rejected_events: usize,
     /// Count of mid-flight `Coordinator` crashes recovered via [`Coordinator::recover`].
     pub crashes_recovered: usize,
+    /// Count of transient `EventLogStore` persistence faults recovered without losing state.
+    pub store_faults_recovered: usize,
     /// Count of dynamic `SpliceAdmitted` facts committed during the `Session`.
     pub splices_admitted: usize,
     /// Count of `JobRetried` facts committed after accepted `RetrySafetyEvidence`.
@@ -328,26 +333,28 @@ impl DemoScenario {
         initial_context: Context<String>,
     ) -> Result<SimReport, SimError> {
         let policy = SchedulerPolicy::new(self.capacity, CausalFifoRanker);
+        let store = FaultyEventLogStore::new(
+            SimSeed(seed.as_u64() ^ 0x6a09_e667_f3bc_c908),
+            profile.store_fault_pct,
+        );
         let mut coord = Coordinator::new(
-            InMemoryEventLogStore::new(),
+            store,
             catalog.clone(),
             worker,
             DeterministicEnv::new(),
             policy,
             ContextStore::new(),
         );
-        drop(
-            coord
-                .start_session(
-                    SessionId::const_new::<1>(),
-                    workflow,
-                    initial_context,
-                    GuardTag::const_new::<1>(),
-                )
-                .map_err(SimError::Runtime)?,
-        );
-        check_step_invariants(&coord.view(), self.capacity).map_err(SimError::Oracle)?;
-        check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
+        let mut store_faults_recovered = 0usize;
+        start_session_with_retries(
+            &mut coord,
+            SessionId::const_new::<1>(),
+            workflow,
+            initial_context,
+            GuardTag::const_new::<1>(),
+            self.capacity,
+            &mut store_faults_recovered,
+        )?;
 
         let mut driver_rng = SimRng::from_u64(seed.as_u64() ^ 0x9e37_79b9_7f4a_7c15);
         let mut cancel_attempted: BTreeSet<JobId> = BTreeSet::new();
@@ -355,10 +362,15 @@ impl DemoScenario {
         let mut crashes_recovered = 0usize;
 
         while ticks < self.max_ticks {
-            let outcome = coord.tick().map_err(SimError::Runtime)?;
-            ticks += 1;
-            check_step_invariants(&coord.view(), self.capacity).map_err(SimError::Oracle)?;
-            check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
+            let Some(outcome) = step_tick_with_store_parity(
+                &mut coord,
+                self.capacity,
+                &mut ticks,
+                &mut store_faults_recovered,
+            )?
+            else {
+                continue;
+            };
 
             match outcome {
                 TickOutcome::Completed(exit_tokens) => {
@@ -366,6 +378,7 @@ impl DemoScenario {
                         seed,
                         ticks,
                         crashes_recovered,
+                        store_faults_recovered,
                         &coord,
                         &exit_tokens,
                     );
@@ -377,6 +390,7 @@ impl DemoScenario {
                         profile,
                         &mut driver_rng,
                         &mut cancel_attempted,
+                        &mut store_faults_recovered,
                     )?;
                 }
                 TickOutcome::ReportRefused { .. } => {}
@@ -409,18 +423,36 @@ impl DemoScenario {
         profile: FaultProfile,
         driver_rng: &mut SimRng,
         cancel_attempted: &mut BTreeSet<JobId>,
+        store_faults_recovered: &mut usize,
     ) -> Result<(), SimError> {
+        let capacity = self.capacity;
         if let Fact::JobRunning { job, .. } = fact
             && cancel_attempted.insert(*job)
             && driver_rng.chance_percent(profile.cancel_race_pct.as_u8())
         {
-            drop(coord.request_cancel(*job).map_err(SimError::Runtime)?);
+            drop(retry_store_write(
+                coord,
+                |c| c.request_cancel(*job),
+                |c| {
+                    check_step_invariants(&c.view(), capacity)?;
+                    check_store_parity(&c.view(), c.store())
+                },
+                store_faults_recovered,
+            )?);
             check_step_invariants(&coord.view(), self.capacity).map_err(SimError::Oracle)?;
             check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
         }
 
         while let Some((superseded, evidence_event)) = find_pending_retry(coord.view()) {
-            drop(coord.retry_job(superseded, evidence_event).map_err(SimError::Runtime)?);
+            drop(retry_store_write(
+                coord,
+                |c| c.retry_job(superseded, evidence_event),
+                |c| {
+                    check_step_invariants(&c.view(), capacity)?;
+                    check_store_parity(&c.view(), c.store())
+                },
+                store_faults_recovered,
+            )?);
             coord.worker_mut().notify_job_retried(superseded);
             check_step_invariants(&coord.view(), self.capacity).map_err(SimError::Oracle)?;
             check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
@@ -457,6 +489,7 @@ impl DemoScenario {
         seed: SimSeed,
         ticks: usize,
         crashes_recovered: usize,
+        store_faults_recovered: usize,
         coord: &Coordinator<
             String,
             S,
@@ -501,6 +534,7 @@ impl DemoScenario {
                 accepted_events: snapshot.accepted.len(),
                 rejected_events: snapshot.rejected.len(),
                 crashes_recovered,
+                store_faults_recovered,
                 splices_admitted,
                 retries_executed,
                 cancel_races_tested,
@@ -514,7 +548,7 @@ impl DemoScenario {
 
 type SimCoordinator = Coordinator<
     String,
-    InMemoryEventLogStore,
+    FaultyEventLogStore,
     InMemoryPatternCatalog<CapabilityId, GuardTag>,
     SimWorker,
     DeterministicEnv,
@@ -726,7 +760,7 @@ mod tests {
                 SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
                 ContextStore::new(),
             );
-            let res = DemoScenario::new().finalize_report(SimSeed(1), 1, 0, &coord, &[]);
+            let res = DemoScenario::new().finalize_report(SimSeed(1), 1, 0, 0, &coord, &[]);
             assert_eq!(
                 res,
                 Err(SimError::Runtime(RuntimeError::Store(StoreError::Backend(
@@ -746,6 +780,7 @@ mod tests {
                 sweep.map(|reports| {
                     assert_eq!(reports.len(), 56);
                     let mut total_crashes = 0usize;
+                    let mut total_store_faults = 0usize;
                     let mut total_retries = 0usize;
                     let mut total_cancels = 0usize;
                     let mut total_rejected = 0usize;
@@ -762,12 +797,14 @@ mod tests {
                                 && r.open_jobs == 0
                         }));
                         total_crashes += rep.crashes_recovered;
+                        total_store_faults += rep.store_faults_recovered;
                         total_retries += rep.retries_executed;
                         total_cancels += rep.cancel_races_tested;
                         total_rejected += rep.rejected_events;
                     }
 
                     assert!(total_crashes > 0);
+                    assert!(total_store_faults > 0);
                     assert!(total_retries > 0);
                     assert!(total_cancels > 0);
                     assert!(total_rejected > 0);

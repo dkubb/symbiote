@@ -12,8 +12,7 @@ use symbiote_petri::{
     GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
 };
 use symbiote_runtime::{
-    Coordinator, DeterministicEnv, EventLogStore, InMemoryEventLogStore, RuntimeError, TickKind,
-    TickOutcome,
+    Coordinator, DeterministicEnv, EventLogStore, RuntimeError, TickKind, TickOutcome,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
@@ -21,6 +20,9 @@ use crate::fault::FaultProfile;
 use crate::oracle::{check_step_invariants, check_store_parity, verify_replay_confluence};
 use crate::rng::{SimRng, SimSeed};
 use crate::scenario::SimError;
+use crate::store::{
+    FaultyEventLogStore, retry_store_write, start_session_with_retries, step_tick_with_store_parity,
+};
 use crate::worker::{CapabilityBehavior, SimWorker};
 
 /// Capability identifier for the root entry fork `Transition`.
@@ -154,6 +156,8 @@ pub struct GuardedBranchReport {
     pub ticks: usize,
     /// Count of mid-flight `Coordinator` crashes recovered via [`Coordinator::recover`].
     pub crashes_recovered: usize,
+    /// Count of transient `EventLogStore` persistence faults recovered without losing state.
+    pub store_faults_recovered: usize,
     /// Count of random causal linearizations verified by [`verify_replay_confluence`].
     pub confluence_trials_passed: usize,
     /// Observed terminal outcome (`Completed` or `Stuck`).
@@ -305,103 +309,101 @@ impl GuardedBranchingScenario {
         profile: FaultProfile,
         selection: BranchSelection,
     ) -> Result<GuardedBranchReport, SimError> {
-        Self::build_workflow().ok_or(SimError::SessionDidNotComplete(TickKind::Idle)).and_then(
-            |workflow| {
-                let catalog = InMemoryPatternCatalog::new();
-                let worker = Self::build_worker(seed, profile, selection);
-                let initial_context = Context::try_new(vec!["goal".to_owned()]).unwrap_or_default();
-                let policy = SchedulerPolicy::new(self.capacity, CausalFifoRanker);
-                let mut coord = Coordinator::new(
-                    InMemoryEventLogStore::new(),
-                    catalog.clone(),
-                    worker,
-                    DeterministicEnv::new(),
-                    policy,
-                    ContextStore::new(),
-                );
-                drop(
-                    coord
-                        .start_session(
-                            SessionId::const_new::<1>(),
-                            workflow,
-                            initial_context,
-                            GuardTag::const_new::<1>(),
-                        )
-                        .map_err(SimError::Runtime)?,
-                );
-                check_step_invariants(&coord.view(), self.capacity).map_err(SimError::Oracle)?;
-                check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
+        let workflow =
+            Self::build_workflow().ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
+        let catalog = InMemoryPatternCatalog::new();
+        let worker = Self::build_worker(seed, profile, selection);
+        let initial_context = Context::try_new(vec!["goal".to_owned()]).unwrap_or_default();
+        let policy = SchedulerPolicy::new(self.capacity, CausalFifoRanker);
+        let store = FaultyEventLogStore::new(
+            SimSeed(seed.as_u64() ^ 0xbb67_ae85_84ca_a73b),
+            profile.store_fault_pct,
+        );
+        let mut coord = Coordinator::new(
+            store,
+            catalog.clone(),
+            worker,
+            DeterministicEnv::new(),
+            policy,
+            ContextStore::new(),
+        );
+        let mut stats = GuardedLoopStats::default();
+        start_session_with_retries(
+            &mut coord,
+            SessionId::const_new::<1>(),
+            workflow,
+            initial_context,
+            GuardTag::const_new::<1>(),
+            self.capacity,
+            &mut stats.store_faults_recovered,
+        )?;
 
-                let mut driver_rng = SimRng::from_u64(seed.as_u64() ^ 0xa076_1d64_78bd_642f);
-                let mut cancel_attempted = BTreeSet::new();
-                let mut ticks = 0usize;
-                let mut crashes_recovered = 0usize;
+        let mut driver_rng = SimRng::from_u64(seed.as_u64() ^ 0xa076_1d64_78bd_642f);
+        let mut cancel_attempted = BTreeSet::new();
 
-                while ticks < self.max_ticks {
-                    let outcome = coord.tick().map_err(SimError::Runtime)?;
-                    ticks += 1;
-                    check_step_invariants(&coord.view(), self.capacity)
-                        .map_err(SimError::Oracle)?;
-                    check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
+        while stats.ticks < self.max_ticks {
+            let Some(outcome) = step_tick_with_store_parity(
+                &mut coord,
+                self.capacity,
+                &mut stats.ticks,
+                &mut stats.store_faults_recovered,
+            )?
+            else {
+                continue;
+            };
 
-                    match outcome {
-                        TickOutcome::Completed(exit_tokens) => {
-                            let final_context_items = exit_tokens
-                                .first()
-                                .and_then(|tok| coord.contexts().get(*tok.data()))
-                                .map_or_default(|ctx| ctx.items().to_vec());
-                            let executed_branches = collect_executed_branches(coord.view());
-                            return self.finalize(
-                                seed,
-                                selection,
-                                ticks,
-                                crashes_recovered,
-                                &coord,
-                                GuardedOutcome::Completed {
-                                    executed_branches,
-                                    final_context_items,
-                                },
-                            );
-                        }
-                        TickOutcome::Stuck(unmatched) => {
-                            return self.finalize(
-                                seed,
-                                selection,
-                                ticks,
-                                crashes_recovered,
-                                &coord,
-                                GuardedOutcome::Stuck { unmatched },
-                            );
-                        }
-                        TickOutcome::Progressed(accepted) => {
-                            self.handle_progressed(
-                                &mut coord,
-                                &accepted.payload().clone(),
-                                profile,
-                                &mut driver_rng,
-                                &mut cancel_attempted,
-                            )?;
-                        }
-                        TickOutcome::ReportRefused { .. } => {}
-                        TickOutcome::Blocked { .. } | TickOutcome::Idle => {
-                            if !coord.worker().has_pending_work() {
-                                return Err(SimError::SessionDidNotComplete(outcome.kind()));
-                            }
-                            let _ = coord.worker_mut().step_delivery();
-                        }
-                    }
-
-                    if crashes_recovered < MAX_CRASHES_PER_RUN
-                        && driver_rng.chance_percent(profile.crash_recover_pct.as_u8())
-                    {
-                        coord = self.crash_and_recover(coord, catalog.clone())?;
-                        crashes_recovered += 1;
-                    }
+            match outcome {
+                TickOutcome::Completed(exit_tokens) => {
+                    let final_context_items = exit_tokens
+                        .first()
+                        .and_then(|tok| coord.contexts().get(*tok.data()))
+                        .map_or_default(|ctx| ctx.items().to_vec());
+                    let executed_branches = collect_executed_branches(coord.view());
+                    return self.finalize(
+                        seed,
+                        selection,
+                        stats,
+                        &coord,
+                        GuardedOutcome::Completed { executed_branches, final_context_items },
+                    );
                 }
+                TickOutcome::Stuck(unmatched) => {
+                    return self.finalize(
+                        seed,
+                        selection,
+                        stats,
+                        &coord,
+                        GuardedOutcome::Stuck { unmatched },
+                    );
+                }
+                TickOutcome::Progressed(accepted) => {
+                    self.handle_progressed(
+                        &mut coord,
+                        &accepted.payload().clone(),
+                        profile,
+                        &mut driver_rng,
+                        &mut cancel_attempted,
+                        &mut stats.store_faults_recovered,
+                    )?;
+                }
+                TickOutcome::ReportRefused { .. } => {}
+                TickOutcome::Blocked { .. } | TickOutcome::Idle => {
+                    if !coord.worker().has_pending_work() {
+                        return Err(SimError::SessionDidNotComplete(outcome.kind()));
+                    }
+                    let _ = coord.worker_mut().step_delivery();
+                }
+            }
 
-                Err(SimError::TickBudgetExceeded { limit: self.max_ticks })
-            },
-        )
+            if stats.crashes_recovered < MAX_CRASHES_PER_RUN
+                && driver_rng.chance_percent(profile.crash_recover_pct.as_u8())
+            {
+                coord = self.crash_and_recover(coord, catalog.clone())?;
+                stats.crashes_recovered += 1;
+            }
+        }
+
+        Err(SimError::TickBudgetExceeded { limit: self.max_ticks })
     }
 
     /// Execute the guarded-branching scenario with the seeded [`BranchSelection::for_seed`].
@@ -424,17 +426,35 @@ impl GuardedBranchingScenario {
         profile: FaultProfile,
         driver_rng: &mut SimRng,
         cancel_attempted: &mut BTreeSet<JobId>,
+        store_faults_recovered: &mut usize,
     ) -> Result<(), SimError> {
+        let capacity = self.capacity;
         if let Fact::JobRunning { job, .. } = fact
             && cancel_attempted.insert(*job)
             && driver_rng.chance_percent(profile.cancel_race_pct.as_u8())
         {
-            drop(coord.request_cancel(*job).map_err(SimError::Runtime)?);
+            drop(retry_store_write(
+                coord,
+                |c| c.request_cancel(*job),
+                |c| {
+                    check_step_invariants(&c.view(), capacity)?;
+                    check_store_parity(&c.view(), c.store())
+                },
+                store_faults_recovered,
+            )?);
             check_step_invariants(&coord.view(), self.capacity).map_err(SimError::Oracle)?;
             check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
         }
         while let Some((superseded, evid)) = find_pending_retry(coord.view()) {
-            drop(coord.retry_job(superseded, evid).map_err(SimError::Runtime)?);
+            drop(retry_store_write(
+                coord,
+                |c| c.retry_job(superseded, evid),
+                |c| {
+                    check_step_invariants(&c.view(), capacity)?;
+                    check_store_parity(&c.view(), c.store())
+                },
+                store_faults_recovered,
+            )?);
             coord.worker_mut().notify_job_retried(superseded);
             check_step_invariants(&coord.view(), self.capacity).map_err(SimError::Oracle)?;
             check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
@@ -469,8 +489,7 @@ impl GuardedBranchingScenario {
         &self,
         seed: SimSeed,
         selection: BranchSelection,
-        ticks: usize,
-        crashes_recovered: usize,
+        stats: GuardedLoopStats,
         coord: &Coordinator<
             String,
             S,
@@ -494,17 +513,25 @@ impl GuardedBranchingScenario {
         .map(|conf| GuardedBranchReport {
             seed,
             selection,
-            ticks,
-            crashes_recovered,
+            ticks: stats.ticks,
+            crashes_recovered: stats.crashes_recovered,
+            store_faults_recovered: stats.store_faults_recovered,
             confluence_trials_passed: conf.trials_passed,
             outcome,
         })
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct GuardedLoopStats {
+    ticks: usize,
+    crashes_recovered: usize,
+    store_faults_recovered: usize,
+}
+
 type GuardedCoordinator = Coordinator<
     String,
-    InMemoryEventLogStore,
+    FaultyEventLogStore,
     InMemoryPatternCatalog<CapabilityId, GuardTag>,
     SimWorker,
     DeterministicEnv,
@@ -698,6 +725,7 @@ mod tests {
             };
             use symbiote_scheduler::{CausalFifoRanker, SchedulerPolicy};
 
+            use super::super::GuardedLoopStats;
             use crate::worker::SimWorker;
 
             struct FailingSnapshotStore;
@@ -731,8 +759,7 @@ mod tests {
             let res = GuardedBranchingScenario::new().finalize(
                 SimSeed(1),
                 BranchSelection::Alpha,
-                1,
-                0,
+                GuardedLoopStats { ticks: 1, ..GuardedLoopStats::default() },
                 &coord,
                 GuardedOutcome::Stuck { unmatched: Vec::new() },
             );

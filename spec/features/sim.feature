@@ -130,4 +130,14 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       Given FaultProfile::chaos across DemoScenario, DeepHierarchyScenario, GuardedBranchingScenario, SchedulerStressScenario, ArtifactStore chaos, and CLI and OpenResponses adapter chaos
       When run_continuous_sweep executes consecutive seeds across every scenario track
       Then every seed satisfies every InvariantOracle check, exact canonical Context or Stuck diagnosis, and randomized Kahn causal replay confluence
-      And aggregate ContinuousSweepMetrics confirm crashes, retries, cancel races, splices, Stuck diagnoses, Blocked ticks, and adapter and ArtifactStore faults all execute cleanly
+      And aggregate ContinuousSweepMetrics confirm crashes, store faults, retries, cancel races, splices, Stuck diagnoses, Blocked ticks, and adapter and ArtifactStore faults all execute cleanly
+
+  Rule: Transient EventLogStore persistence faults preserve store parity and WorkerReport durability
+
+    @SIM-14
+    Scenario: FaultyEventLogStore injects transient persistence failures while preserving store parity and canonical replay
+      Given a FaultProfile with store_fault_pct set to 100 and FaultyEventLogStore capping consecutive faults
+      When DemoScenario executes under transient persist_accepted and persist_rejected errors
+      Then check_store_parity holds on every failed and succeeded tick
+      And pending WorkerReport values remain durable across retries until persisted
+      And the Session completes with the exact canonical Context and passes causal replay confluence

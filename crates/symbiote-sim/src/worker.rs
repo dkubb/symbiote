@@ -540,9 +540,8 @@ mod tests {
             let profile = FaultProfile {
                 reorder_pct: Percent::HUNDRED,
                 in_doubt_pct: Percent::HUNDRED,
-                cancel_race_pct: Percent::ZERO,
                 malformed_splice_pct: Percent::HUNDRED,
-                crash_recover_pct: Percent::ZERO,
+                ..FaultProfile::clean()
             };
             let mut worker = SimWorker::new(SimSeed(7), profile);
             let _ = worker.register_capability(
