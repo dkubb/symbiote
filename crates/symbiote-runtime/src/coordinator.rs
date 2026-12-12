@@ -453,7 +453,9 @@ where
 {
     /// Execute one deterministic coordination tick.
     ///
-    /// Follows strict step priority:
+    /// Follows strict step priority (emitting at most one accepted `Fact` per tick):
+    /// 0. Flush any pending dispatch failure recorded after a rejected [`WorkerPort::dispatch`]
+    ///    via [`Command::ReportFailure`] with [`FailureKind::CapabilityError`].
     /// 1. Poll one [`WorkerReport`] from [`WorkerPort`] and admit or refuse cleanly.
     /// 2. Admit an admissible pending `Splice` under the next strictly greater `RevisionId`,
     ///    or reject an inadmissible pending `Splice` once via [`Command::RejectSplice`].
@@ -644,13 +646,7 @@ where
         match self.worker.dispatch(DispatchedJob { job_id, scope, transition, input }) {
             Ok(()) => Ok(TickOutcome::Progressed(accepted)),
             Err(worker_err) => {
-                if let Err(persist_err) = self.apply_coordinator_command(Command::ReportFailure {
-                    job: job_id,
-                    reason: FailureKind::CapabilityError,
-                }) {
-                    self.pending_dispatch_failure = Some(job_id);
-                    return Err(persist_err);
-                }
+                self.pending_dispatch_failure = Some(job_id);
                 Err(RuntimeError::Worker(worker_err))
             }
         }
@@ -2598,7 +2594,8 @@ mod tests {
                     assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 }
 
-                // First queued branch job 2 hits DispatchRejected.
+                // First queued branch job 2 hits DispatchRejected: emits only JobSubmitted on this tick.
+                let accepted_before = coord.view().event_log().len();
                 coord.worker_mut().reject_dispatch = Some("offline".to_owned());
                 assert_eq!(
                     coord.tick(),
@@ -2606,6 +2603,25 @@ mod tests {
                 );
                 let j2 = JobId::const_new::<2>();
                 let j3 = JobId::const_new::<3>();
+                assert_eq!(coord.view().event_log().len(), accepted_before + 1);
+                assert_eq!(coord.pending_dispatch_failure, Some(j2));
+                assert_eq!(coord.view().job(j2).map(|r| r.phase), Some(JobPhase::Submitted));
+
+                // Next tick flushes JobFailed(CapabilityError) and releases admission capacity.
+                let flush = coord.tick();
+                assert!(matches!(
+                    flush,
+                    Ok(TickOutcome::Progressed(ref accepted))
+                        if matches!(
+                            accepted.payload(),
+                            Fact::JobFailed {
+                                job,
+                                reason: FailureKind::CapabilityError,
+                                ..
+                            } if *job == j2
+                        )
+                ));
+                assert_eq!(coord.pending_dispatch_failure, None);
                 assert_eq!(coord.view().job(j2).map(|r| r.phase), Some(JobPhase::Failed));
                 assert_eq!(coord.view().admission_count(), 0);
 
@@ -2688,15 +2704,23 @@ mod tests {
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 assert_eq!(
                     coord.tick(),
-                    Err(RuntimeError::Store(StoreError::Backend(
-                        "transient failure write".to_owned()
-                    )))
+                    Err(RuntimeError::Worker(WorkerError::DispatchRejected("offline".to_owned())))
                 );
                 let j1 = JobId::const_new::<1>();
                 assert_eq!(coord.pending_dispatch_failure, Some(j1));
                 assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Submitted));
 
-                // Next tick flushes pending_dispatch_failure and releases admission capacity.
+                // Next tick tries to flush ReportFailure and hits transient store error #4.
+                assert_eq!(
+                    coord.tick(),
+                    Err(RuntimeError::Store(StoreError::Backend(
+                        "transient failure write".to_owned()
+                    )))
+                );
+                assert_eq!(coord.pending_dispatch_failure, Some(j1));
+                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Submitted));
+
+                // Subsequent tick flushes pending_dispatch_failure and releases admission capacity.
                 let flush = coord.tick();
                 assert!(matches!(
                     flush,

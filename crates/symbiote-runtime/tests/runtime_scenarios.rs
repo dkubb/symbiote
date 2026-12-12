@@ -1634,7 +1634,8 @@ fn rt_16_dispatch_rejection_releases_admission_capacity_for_queued_siblings() {
         });
         tick_progressed(&mut coord, 4);
 
-        // First queued branch job hits WorkerError::DispatchRejected and frees admission capacity.
+        // First queued branch job hits WorkerError::DispatchRejected: strictly 1 Fact on this tick.
+        let accepted_before = coord.view().event_log().len();
         coord.worker_mut().reject_dispatch = Some("worker offline".to_owned());
         assert_eq!(
             coord.tick(),
@@ -1642,6 +1643,15 @@ fn rt_16_dispatch_rejection_releases_admission_capacity_for_queued_siblings() {
         );
         let j2 = JobId::const_new::<2>();
         let j3 = JobId::const_new::<3>();
+        assert_eq!(coord.view().event_log().len(), accepted_before + 1);
+        assert_eq!(coord.view().job(j2).map(|r| r.phase), Some(JobPhase::Submitted));
+        assert!(matches!(
+            coord.view().event_log().accepted().last().map(symbiote_event_log::Accepted::payload),
+            Some(Fact::JobSubmitted { job, .. }) if *job == j2
+        ));
+
+        // Next tick flushes Fact::JobFailed(CapabilityError) and releases admission capacity.
+        tick_progressed(&mut coord, 1);
         assert_eq!(coord.view().job(j2).map(|r| r.phase), Some(JobPhase::Failed));
         assert_eq!(coord.view().admission_count(), 0);
         assert!(matches!(
