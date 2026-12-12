@@ -394,6 +394,19 @@ where
             .inspect(|_| self.worker.send_cancel(job))
     }
 
+    /// Mark a `Submitted` or `Running` `Job` as `InDoubt`, persisting [`Fact::JobInDoubt`].
+    ///
+    /// Enables a recovered [`Coordinator`] whose process crashed between `JobSubmitted`
+    /// and worker dispatch to move any unowned `Submitted` `Job` into `InDoubt` for
+    /// standard reconciliation or [`Self::retry_job`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] if ID allocation, kernel admission, or persistence fails.
+    pub fn mark_in_doubt(&mut self, job: JobId) -> Result<Accepted<Fact>, RuntimeError> {
+        self.apply_coordinator_command(Command::MarkInDoubt { job })
+    }
+
     /// Supersede an `InDoubt` `Job` into `Retried` using an accepted [`Fact::RetryEvidenceRecorded`]
     /// event and materialize a fresh replacement `Job`.
     ///
@@ -2738,6 +2751,72 @@ mod tests {
                 assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Failed));
                 assert_eq!(coord.view().admission_count(), 0);
             });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn mark_in_doubt_recovers_orphaned_submitted_job_after_crash_and_refuses_created_job() {
+            let checked = (|| -> Option<()> {
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let mut before = make_coordinator(1);
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                before
+                    .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                    .ok()?;
+
+                // Created job refuses mark_in_doubt.
+                assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert!(matches!(before.mark_in_doubt(j1), Err(RuntimeError::Refused { .. })));
+
+                // SubmitJob commits, dispatch rejects, then process crashes before next tick.
+                before.worker_mut().reject_dispatch = Some("offline".to_owned());
+                let expected_err =
+                    RuntimeError::Worker(WorkerError::DispatchRejected("offline".to_owned()));
+                assert_eq!(before.tick(), Err(expected_err));
+                assert_eq!(before.view().job(j1).map(|r| r.phase), Some(JobPhase::Submitted));
+
+                let mut recovered = Coordinator::recover(
+                    before.store().clone(),
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    before.contexts().clone(),
+                )
+                .ok()?;
+
+                // Recovered coordinator marks unowned Submitted job InDoubt, retries, and completes.
+                let marked = recovered.mark_in_doubt(j1).ok()?;
+                assert!(matches!(marked.payload(), Fact::JobInDoubt { job, .. } if *job == j1));
+                assert_eq!(recovered.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+
+                let evidence =
+                    RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<9>());
+                recovered
+                    .worker_mut()
+                    .reports
+                    .push_back(WorkerReport::RetryEvidence { job: j1, evidence });
+                let evidence_id = match recovered.tick().ok()? {
+                    TickOutcome::Progressed(acc) => acc.id(),
+                    _ => return None,
+                };
+                assert!(recovered.retry_job(j1, evidence_id).is_ok());
+
+                let j2 = JobId::const_new::<2>();
+                assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                recovered.worker_mut().reports.push_back(WorkerReport::Started { job: j2 });
+                recovered.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j2,
+                    outcome: tag,
+                    context_delta: vec!["recovered".to_owned()],
+                    expansion: None,
+                });
+                assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+                Some(())
+            })();
             assert_eq!(checked, Some(()));
         }
 
