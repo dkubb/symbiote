@@ -16,7 +16,7 @@ use symbiote_scheduler::{
 };
 
 use crate::fault::FaultProfile;
-use crate::oracle::{check_step_invariants, verify_replay_confluence};
+use crate::oracle::{check_step_invariants, check_store_parity, verify_replay_confluence};
 use crate::rng::{SimRng, SimSeed};
 use crate::scenario::SimError;
 use crate::worker::{CapabilityBehavior, SimWorker};
@@ -192,6 +192,7 @@ impl SchedulerStressScenario {
                         .map_err(SimError::Runtime)?,
                 );
                 check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
+                check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
 
                 let mut driver_rng = SimRng::from_u64(seed.as_u64() ^ 0xe703_7ed1_a0b4_28db);
                 let mut cancel_attempted = BTreeSet::new();
@@ -201,6 +202,7 @@ impl SchedulerStressScenario {
                     let outcome = coord.tick().map_err(SimError::Runtime)?;
                     stats.ticks += 1;
                     check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
+                    check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
                     let admitted = coord.view().admission_count();
                     if admitted > stats.max_admitted_observed {
                         stats.max_admitted_observed = admitted;
@@ -382,11 +384,13 @@ fn handle_progressed<R: Ranker>(
     {
         drop(coord.request_cancel(*job).map_err(SimError::Runtime)?);
         check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
+        check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
     }
     while let Some((superseded, evid)) = find_pending_retry(coord.view()) {
         drop(coord.retry_job(superseded, evid).map_err(SimError::Runtime)?);
         coord.worker_mut().notify_job_retried(superseded);
         check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
+        check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
     }
     Ok(())
 }
@@ -411,6 +415,7 @@ fn crash_and_recover<R: Ranker + Copy>(
     )
     .map_err(SimError::Runtime)?;
     check_step_invariants(&recovered.view(), capacity).map_err(SimError::Oracle)?;
+    check_store_parity(&recovered.view(), recovered.store()).map_err(SimError::Oracle)?;
     Ok(recovered)
 }
 

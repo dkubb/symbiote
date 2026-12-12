@@ -30,7 +30,7 @@ use symbiote_runtime::{
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
 use crate::fault::FaultProfile;
-use crate::oracle::{check_step_invariants, verify_replay_confluence};
+use crate::oracle::{check_step_invariants, check_store_parity, verify_replay_confluence};
 use crate::rng::{SimRng, SimSeed};
 use crate::scenario::SimError;
 
@@ -521,6 +521,7 @@ where
             .map_err(SimError::Runtime)?,
     );
     check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
+    check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
 
     let mut rng = SimRng::from_u64(rng_seed);
     let mut pre_cancel_on_running: BTreeSet<JobId> = BTreeSet::new();
@@ -532,6 +533,7 @@ where
         let outcome = coord.tick().map_err(SimError::Runtime)?;
         ticks += 1;
         check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
+        check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
 
         match outcome {
             TickOutcome::Completed(exit_tokens) => {
@@ -554,6 +556,7 @@ where
                 Fact::JobRunning { job, .. } if pre_cancel_on_running.remove(&job) => {
                     drop(coord.request_cancel(job).map_err(SimError::Runtime)?);
                     check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
+                    check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
                 }
                 _ => {}
             },
@@ -606,6 +609,7 @@ fn recover_adapter_coord<W: WorkerPort<String>>(
     )
     .map_err(SimError::Runtime)?;
     check_step_invariants(&recovered.view(), capacity).map_err(SimError::Oracle)?;
+    check_store_parity(&recovered.view(), recovered.store()).map_err(SimError::Oracle)?;
     Ok(recovered)
 }
 

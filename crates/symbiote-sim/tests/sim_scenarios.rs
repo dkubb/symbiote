@@ -123,6 +123,7 @@ fn sim_03_in_doubt_reconciliation_guarded_retry_and_late_notification_isolation(
                 InvariantOracle::check_step_invariants(&coord.view(), Capacity::const_new::<4>()),
                 Ok(())
             );
+            assert_eq!(InvariantOracle::check_store_parity(&coord.view(), coord.store()), Ok(()));
             match outcome {
                 Ok(TickOutcome::Completed(_)) => break,
                 Ok(TickOutcome::Progressed(acc)) => match acc.payload() {
