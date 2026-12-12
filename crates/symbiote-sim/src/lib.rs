@@ -9,6 +9,7 @@
 
 #[cfg(feature = "adapters")]
 mod adapter_chaos;
+mod boundary_chaos;
 mod deep_hierarchy;
 mod fault;
 mod guarded_branching;
@@ -29,6 +30,23 @@ pub use crate::adapter_chaos::{
     run_llm_adapter_chaos,
 };
 
+pub use crate::boundary_chaos::{
+    BoundaryCompositeOverflowScenario, BoundaryContextJoinScenario,
+    BoundaryLoopAndRetryChaosScenario, BoundarySpliceRaceScenario, CAP_BND_CTX_ATOM_JOIN,
+    CAP_BND_CTX_COMP_MAIN, CAP_BND_CTX_COMP_OVERFLOW_SIDE, CAP_BND_CTX_FILL_A, CAP_BND_CTX_FILL_B,
+    CAP_BND_CTX_FILL_C, CAP_BND_CTX_FILL_D, CAP_BND_CTX_SPLIT, CAP_BND_LOOP_AGAIN,
+    CAP_BND_LOOP_CANCEL_VICTIM, CAP_BND_LOOP_CHAIN, CAP_BND_LOOP_CHILD_MAIN,
+    CAP_BND_LOOP_CHILD_SIDE, CAP_BND_LOOP_CHILD_SPLICE, CAP_BND_LOOP_DONE, CAP_BND_LOOP_INIT,
+    CAP_BND_OVF_L1_FORK, CAP_BND_OVF_L1_SPLICE_CHECK, CAP_BND_OVF_L1_SPLICER,
+    CAP_BND_OVF_REJECTED_CHILD, CAP_BND_OVF_ROOT_FINISH, CAP_BND_OVF_ROOT_SPLICE,
+    CAP_BND_SPLICE_BIG_STEP, CAP_BND_SPLICE_PAD, CAP_BND_SPLICE_RACE_A, CAP_BND_SPLICE_RACE_B,
+    CAP_BND_SPLICE_SMALL_C, CAP_BND_SPLICE_SMALL_STEP, CAP_BND_SPLICE_START, CAP_BND_SPLICE_WAIT_1,
+    CAP_BND_SPLICE_WAIT_2, CompositeOverflowReport, ContextJoinBoundaryReport,
+    EXPECTED_COMPOSITE_OVERFLOW_CONTEXT, LoopRetryChaosReport, SpliceCeilingKind, SpliceRaceReport,
+    TAG_BND_LOOP_AGAIN, TAG_BND_LOOP_DONE, run_boundary_composite_overflow_scenario,
+    run_boundary_context_join_scenario, run_boundary_loop_retry_scenario,
+    run_boundary_splice_race_scenario,
+};
 pub use crate::deep_hierarchy::{
     CAP_DEEP_AUDIT, CAP_DEEP_BRANCH_A, CAP_DEEP_BRANCH_B, CAP_DEEP_COLLECT_A, CAP_DEEP_COLLECT_B,
     CAP_DEEP_JOIN, CAP_DEEP_SPLIT, CAP_L1_FINISH, CAP_L1_START, CAP_L2_JOIN, CAP_L2_LEFT,
