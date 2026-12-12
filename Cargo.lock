@@ -292,6 +292,10 @@ dependencies = [
 [[package]]
 name = "symbiote"
 version = "0.0.0"
+dependencies = [
+ "proptest",
+ "verin",
+]
 
 [[package]]
 name = "symbiote-adapter-cli"

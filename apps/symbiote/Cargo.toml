@@ -8,5 +8,11 @@ license.workspace      = true
 authors.workspace      = true
 publish.workspace      = true
 
+[dependencies]
+verin = { path = "../../../symbiote-2026-dec/.tools/verin-pin", default-features = false }
+
+[dev-dependencies]
+proptest = { version = "1.6", default-features = false, features = ["std"] }
+
 [lints]
 workspace = true
