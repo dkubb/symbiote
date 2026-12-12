@@ -252,34 +252,73 @@ impl ExecutionState {
         &mut self,
         proposal: Proposal<Command, Diag>,
     ) -> Result<Accepted<Fact>, Refusal<KernelError>> {
-        let (event_id, command, _diagnostic) = proposal.into_parts();
-        self.apply_command(event_id, command)
+        let Ok(outcome) =
+            self.apply_with_persist(proposal, |_| Ok::<(), core::convert::Infallible>(()));
+        outcome
     }
 
-    fn apply_command(
+    /// Validate an untrusted [`Command`] into a sealed [`WitnessedTransition`],
+    /// invoke `persist` with the sealed [`Accepted`] [`Fact`] or
+    /// `(EventId, &Refusal)` before mutating state, and apply the effect or
+    /// refusal only when `persist` returns `Ok(())`.
+    ///
+    /// Diagnostic metadata on `proposal` is stripped before minting an
+    /// [`Accepted`] [`Fact`]. If `persist` returns `Err(err)`, this
+    /// [`ExecutionState`] remains unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(err)` when `persist` fails.
+    /// Returns `Ok(Err(refusal))` when causal admission or kernel validation
+    /// rejects the proposal and `persist` succeeds.
+    pub fn apply_with_persist<Diag, PErr>(
+        &mut self,
+        proposal: Proposal<Command, Diag>,
+        persist: impl FnOnce(
+            Result<&Accepted<Fact>, (EventId, &Refusal<KernelError>)>,
+        ) -> Result<(), PErr>,
+    ) -> Result<Result<Accepted<Fact>, Refusal<KernelError>>, PErr> {
+        let (event_id, command, _diagnostic) = proposal.into_parts();
+        self.apply_command_with_persist(event_id, command, persist)
+    }
+
+    fn apply_command_with_persist<PErr>(
         &mut self,
         event_id: EventId,
         command: Command,
-    ) -> Result<Accepted<Fact>, Refusal<KernelError>> {
+        persist: impl FnOnce(
+            Result<&Accepted<Fact>, (EventId, &Refusal<KernelError>)>,
+        ) -> Result<(), PErr>,
+    ) -> Result<Result<Accepted<Fact>, Refusal<KernelError>>, PErr> {
         if self.log.contains_accepted(event_id) {
-            return Err(Refusal::RepeatedAcceptedId(event_id));
+            let refusal = Refusal::RepeatedAcceptedId(event_id);
+            persist(Err((event_id, &refusal)))?;
+            return Ok(Err(refusal));
         }
         if self.log.contains_rejected(event_id) {
-            return Err(Refusal::RepeatedRejectedId(event_id));
+            let refusal = Refusal::RepeatedRejectedId(event_id);
+            persist(Err((event_id, &refusal)))?;
+            return Ok(Err(refusal));
         }
 
         let witnessed = match self.validate_command(event_id, command) {
             Ok(witnessed) => witnessed,
             Err(err) => {
+                let refusal = Refusal::DomainRejected(err);
+                persist(Err((event_id, &refusal)))?;
                 let _ = self.log.record_rejected(event_id);
-                return Err(Refusal::DomainRejected(err));
+                return Ok(Err(refusal));
             }
         };
 
         let fact_proposal = Proposal::new(event_id, witnessed.fact.clone());
-        let accepted = self.log.admit(fact_proposal, |_, _| Ok(()))?;
-        self.apply_witnessed(witnessed, accepted.depth());
-        Ok(accepted)
+        match self.log.admit_with_persist(fact_proposal, |_, _| Ok(()), persist)? {
+            Ok(accepted) => {
+                self.apply_witnessed(witnessed, accepted.depth());
+                Ok(Ok(accepted))
+            }
+            Err(refusal) => Ok(Err(refusal)),
+        }
     }
 
     /// Reconstruct an entire [`ExecutionState`] purely from accepted [`Fact`]s.
@@ -1789,6 +1828,234 @@ mod tests {
         use super::*;
         use crate::protocol::KernelError;
 
+        mod apply_with_persist {
+            use symbiote_event_log::Accepted;
+
+            use super::*;
+            use crate::protocol::Fact;
+
+            fn single_atomic_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let t1 = TransitionId::const_new::<1>();
+                Transition::try_atomic(
+                    t1,
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2],
+                    CapabilityId::const_new::<1>(),
+                )
+                .ok()
+                .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok())
+            }
+
+            #[derive(Default)]
+            struct StubPersist {
+                accept_err: Option<&'static str>,
+                reject_err: Option<&'static str>,
+                accepted: Vec<EventId>,
+                rejected: Vec<(EventId, Refusal<KernelError>)>,
+            }
+
+            impl StubPersist {
+                fn apply_cmd(
+                    &mut self,
+                    state: &mut ExecutionState,
+                    id: EventId,
+                    cmd: Command,
+                ) -> Result<Result<Accepted<Fact>, Refusal<KernelError>>, &'static str>
+                {
+                    state.apply_with_persist(Proposal::new(id, cmd), |decision| match decision {
+                        Ok(acc) => {
+                            if let Some(err) = self.accept_err {
+                                return Err(err);
+                            }
+                            self.accepted.push(acc.id());
+                            Ok(())
+                        }
+                        Err((rej_id, refusal)) => {
+                            if let Some(err) = self.reject_err {
+                                return Err(err);
+                            }
+                            self.rejected.push((rej_id, refusal.clone()));
+                            Ok(())
+                        }
+                    })
+                }
+            }
+
+            #[test]
+            fn leaves_state_unchanged_when_accept_persistence_fails() {
+                let checked = single_atomic_workflow()
+                    .zip(EventId::try_new(1, 1).ok().zip(EventId::try_new(1, 2).ok()))
+                    .map(|(wf, (e1, e2))| {
+                        let mut state = ExecutionState::new();
+                        let mut persist = StubPersist {
+                            accept_err: Some("store down"),
+                            ..StubPersist::default()
+                        };
+                        let start_cmd = Command::StartSession {
+                            session: SessionId::const_new::<1>(),
+                            workflow: wf,
+                            initial_context_id: ContextId::const_new::<1>(),
+                            entry_outcome: GuardTag::const_new::<1>(),
+                        };
+                        let before_start = state.clone();
+                        assert_eq!(
+                            persist.apply_cmd(&mut state, e1, start_cmd.clone()),
+                            Err("store down")
+                        );
+                        assert_eq!(state, before_start);
+                        assert_eq!(state.view().session_id(), None);
+
+                        persist.accept_err = None;
+                        assert!(matches!(persist.apply_cmd(&mut state, e1, start_cmd), Ok(Ok(_))));
+                        assert_eq!(persist.accepted, vec![e1]);
+                        assert_eq!(state.view().session_id(), Some(SessionId::const_new::<1>()));
+
+                        // Mid-session failure leaves marking and job table unchanged.
+                        persist.accept_err = Some("mid-session store down");
+                        let before_create = state.clone();
+                        assert_eq!(
+                            persist.apply_cmd(
+                                &mut state,
+                                e2,
+                                Command::CreateJob {
+                                    scope: ROOT_SCOPE_ID,
+                                    job: JobId::const_new::<1>(),
+                                    transition: TransitionId::const_new::<1>(),
+                                    selected_indices: vec![0],
+                                },
+                            ),
+                            Err("mid-session store down")
+                        );
+                        assert_eq!(state, before_create);
+                    });
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn leaves_state_unchanged_on_domain_and_duplicate_reject_errors() {
+                let events = EventId::try_new(1, 1).ok().zip(EventId::try_new(1, 2).ok());
+                let checked = single_atomic_workflow().zip(events).map(|(wf, (e1, e2))| {
+                    let mut state = ExecutionState::new();
+                    let mut persist =
+                        StubPersist { reject_err: Some("reject down"), ..StubPersist::default() };
+                    let before_domain = state.clone();
+                    assert_eq!(
+                        persist.apply_cmd(
+                            &mut state,
+                            e1,
+                            Command::SubmitJob { job: JobId::const_new::<1>() },
+                        ),
+                        Err("reject down")
+                    );
+                    assert_eq!(state, before_domain);
+
+                    assert!(
+                        persist
+                            .apply_cmd(
+                                &mut state,
+                                e1,
+                                Command::StartSession {
+                                    session: SessionId::const_new::<1>(),
+                                    workflow: wf,
+                                    initial_context_id: ContextId::const_new::<1>(),
+                                    entry_outcome: GuardTag::const_new::<1>(),
+                                },
+                            )
+                            .is_ok()
+                    );
+
+                    // RepeatedAcceptedId hook error leaves state unchanged.
+                    let before_dup = state.clone();
+                    assert_eq!(
+                        persist.apply_cmd(
+                            &mut state,
+                            e1,
+                            Command::SubmitJob { job: JobId::const_new::<1>() },
+                        ),
+                        Err("reject down")
+                    );
+                    assert_eq!(state, before_dup);
+
+                    // Domain refusal with Ok hook records e2; RepeatedRejectedId hook error leaves state unchanged.
+                    persist.reject_err = None;
+                    assert_eq!(
+                        persist.apply_cmd(
+                            &mut state,
+                            e2,
+                            Command::SubmitJob { job: JobId::const_new::<99>() },
+                        ),
+                        Ok(Err(Refusal::DomainRejected(KernelError::UnknownJob(
+                            JobId::const_new::<99>()
+                        ))))
+                    );
+                    assert_eq!(persist.rejected.len(), 1);
+                    persist.reject_err = Some("dup rej down");
+                    let before_dup_rej = state.clone();
+                    assert_eq!(
+                        persist.apply_cmd(
+                            &mut state,
+                            e2,
+                            Command::SubmitJob { job: JobId::const_new::<99>() },
+                        ),
+                        Err("dup rej down")
+                    );
+                    assert_eq!(state, before_dup_rej);
+                });
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn leaves_state_unchanged_on_causal_reject_errors() {
+                let events = EventId::try_new(1, 1)
+                    .ok()
+                    .zip(EventId::try_new(1, 2).ok())
+                    .zip(EventId::try_new(1, 3).ok());
+                let checked = single_atomic_workflow().zip(events).map(|(wf, ((e1, e2), e3))| {
+                    let mut state = ExecutionState::with_max_events(1);
+                    let mut persist = StubPersist::default();
+                    assert!(
+                        persist
+                            .apply_cmd(
+                                &mut state,
+                                e1,
+                                Command::StartSession {
+                                    session: SessionId::const_new::<1>(),
+                                    workflow: wf,
+                                    initial_context_id: ContextId::const_new::<1>(),
+                                    entry_outcome: GuardTag::const_new::<1>(),
+                                },
+                            )
+                            .is_ok()
+                    );
+
+                    let create_cmd = Command::CreateJob {
+                        scope: ROOT_SCOPE_ID,
+                        job: JobId::const_new::<1>(),
+                        transition: TransitionId::const_new::<1>(),
+                        selected_indices: vec![0],
+                    };
+                    persist.reject_err = Some("cap down");
+                    let before_cap = state.clone();
+                    assert_eq!(
+                        persist.apply_cmd(&mut state, e2, create_cmd.clone()),
+                        Err("cap down")
+                    );
+                    assert_eq!(state, before_cap);
+
+                    persist.reject_err = None;
+                    assert_eq!(
+                        persist.apply_cmd(&mut state, e3, create_cmd),
+                        Ok(Err(Refusal::CapacityExceeded))
+                    );
+                    assert!(state.event_log().contains_rejected(e3));
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
         mod restore_rejected {
             use super::*;
 
@@ -2029,6 +2296,68 @@ mod proptests {
 
     mod execution_state {
         use super::*;
+
+        mod apply_with_persist {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn failed_persist_always_preserves_exact_pre_call_state(
+                    session_raw in 1u64..=10_000,
+                    seq in 1u64..=10_000,
+                    valid_command in any::<bool>(),
+                    fail_persist in any::<bool>(),
+                ) {
+                    let p1 = PlaceId::const_new::<1>();
+                    let p2 = PlaceId::const_new::<2>();
+                    let t1 = TransitionId::const_new::<1>();
+                    let wf = Transition::try_atomic(
+                        t1,
+                        vec![InputPort::dependency(p1, None)],
+                        vec![p2],
+                        CapabilityId::const_new::<1>(),
+                    )
+                    .ok()
+                    .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                    .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
+                    if let (Some(wf), Ok(session), Ok(eid)) = (
+                        wf,
+                        SessionId::try_new(session_raw),
+                        EventId::try_new(1, seq),
+                    ) {
+                        let mut state = ExecutionState::new();
+                        let before = state.clone();
+                        let command = if valid_command {
+                            Command::StartSession {
+                                session,
+                                workflow: wf,
+                                initial_context_id: ContextId::const_new::<1>(),
+                                entry_outcome: GuardTag::const_new::<1>(),
+                            }
+                        } else {
+                            Command::SubmitJob { job: JobId::const_new::<1>() }
+                        };
+                        let res = state.apply_with_persist(
+                            Proposal::new(eid, command),
+                            |_| if fail_persist { Err(()) } else { Ok(()) },
+                        );
+                        if fail_persist {
+                            prop_assert_eq!(res, Err(()));
+                            prop_assert_eq!(state, before);
+                        } else if valid_command {
+                            prop_assert!(matches!(res, Ok(Ok(_))));
+                            prop_assert_eq!(state.view().session_id(), Some(session));
+                        } else {
+                            prop_assert_eq!(
+                                res,
+                                Ok(Err(Refusal::DomainRejected(KernelError::SessionNotStarted)))
+                            );
+                            prop_assert!(state.event_log().contains_rejected(eid));
+                        }
+                    }
+                }
+            }
+        }
 
         mod restore_rejected {
             use super::*;
