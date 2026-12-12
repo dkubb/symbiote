@@ -386,6 +386,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "symbiote-sim"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
