@@ -1,0 +1,31 @@
+[package]
+name                   = "symbiote-event-log"
+version                = "0.0.0"
+description            = "Timestamp-free causal event log foundation for Symbiote."
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+authors.workspace      = true
+publish.workspace      = true
+
+[package.metadata.verus]
+verify = true
+
+[features]
+default  = []
+verus    = ["verin/verus", "dep:vstd"]
+serde    = ["verin/serde", "dep:serde"]
+proptest = ["verin/proptest", "dep:proptest"]
+
+[dependencies]
+verin    = { path = "../../../symbiote-2026-dec/.tools/verin-pin", default-features = false }
+vstd     = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["alloc"], optional = true }
+serde    = { version = "1.0", default-features = false, features = ["alloc", "derive"], optional = true }
+proptest = { version = "1.6", default-features = false, features = ["std"], optional = true }
+
+[dev-dependencies]
+proptest   = { version = "1.6", default-features = false, features = ["std"] }
+serde_json = "1.0"
+
+[lints]
+workspace = true
