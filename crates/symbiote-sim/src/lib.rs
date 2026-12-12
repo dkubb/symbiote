@@ -10,6 +10,7 @@
 mod fault;
 mod oracle;
 mod rng;
+mod worker;
 
 pub use crate::fault::{FaultProfile, Percent, PercentError};
 pub use crate::oracle::{
@@ -17,3 +18,4 @@ pub use crate::oracle::{
     check_fingerprint_match, check_step_invariants, verify_replay_confluence,
 };
 pub use crate::rng::{SimRng, SimSeed};
+pub use crate::worker::{CancelRaceMode, CapabilityBehavior, SimWorker};
