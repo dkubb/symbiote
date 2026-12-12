@@ -98,6 +98,22 @@ pub enum ScopeOutputState {
     Returned,
 }
 
+/// Closed work-drain state of a `ScopeInstance`.
+///
+/// Tracks whether a `ScopeInstance` (or any descendant child `ScopeInstance`)
+/// still has remaining work: open `Job`s, enabled `Transition`s, ready composite
+/// exits, pending `Splice`s, or unmatched guarded `Token`s.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ScopeDrainState {
+    /// At least one open `Job`, ready `Transition`, ready exit, pending `Splice`, or unmatched `Token` remains.
+    #[verin(wire = "active")]
+    Active,
+    /// Zero open `Job`s, ready `Transition`s, ready exits, pending `Splice`s, or unmatched `Token`s remain.
+    #[verin(wire = "drained")]
+    Drained,
+}
+
 /// Closed classification of a non-success `Job` termination reason.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -271,6 +287,23 @@ verin::verus! {
         }
     }
 
+    impl ScopeDrainState {
+        /// Specification predicate: `true` when zero remaining work exists in this `ScopeInstance`.
+        pub open spec fn spec_is_drained(self) -> bool {
+            matches!(self, ScopeDrainState::Drained)
+        }
+
+        /// Return `true` when zero remaining work exists in this `ScopeInstance`.
+        #[inline]
+        #[must_use]
+        pub const fn is_drained(self) -> (out: bool)
+            ensures
+                out == self.spec_is_drained(),
+        {
+            matches!(self, Self::Drained)
+        }
+    }
+
     impl JobPhase {
         /// Specification predicate: `true` when this phase holds one admission capacity unit.
         pub open spec fn spec_is_admitted(self) -> bool {
@@ -347,8 +380,8 @@ mod tests {
 
     use super::{
         CapabilityId, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase, ROOT_SCOPE_ID,
-        RetrySafetyEvidence, RetrySafetyKind, RevisionId, ScopeInstanceId, ScopeOutputState,
-        SessionId,
+        RetrySafetyEvidence, RetrySafetyKind, RevisionId, ScopeDrainState, ScopeInstanceId,
+        ScopeOutputState, SessionId,
     };
 
     const MAX_I64_U64: u64 = 9_223_372_036_854_775_807;
@@ -453,6 +486,26 @@ mod tests {
     }
 
     #[test]
+    fn scope_drain_state_closed_set_and_predicate() {
+        assert_eq!(ScopeDrainState::members().len(), 2);
+        for (idx, &state) in ScopeDrainState::members().iter().enumerate() {
+            assert_eq!(state.index(), idx);
+            assert_eq!(*state.refined_index().as_inner(), idx);
+            assert_eq!(ScopeDrainState::verus_from_index(idx), Some(state));
+            assert_eq!(ScopeDrainState::parse(state.as_str()), Ok(state));
+            assert_eq!(ScopeDrainState::from_str(state.as_str()), Ok(state));
+            assert_eq!(ScopeDrainState::verus_parse_bytes(state.as_str().as_bytes()), Some(state));
+            assert_eq!(state.to_string(), state.as_str());
+        }
+        assert_eq!(ScopeDrainState::verus_from_index(2), None);
+        assert_eq!(ScopeDrainState::verus_parse_bytes(b"unknown"), None);
+        assert!(ScopeDrainState::parse("unknown").is_err());
+        assert!(ScopeDrainState::from_str("unknown").is_err());
+        assert!(!ScopeDrainState::Active.is_drained());
+        assert!(ScopeDrainState::Drained.is_drained());
+    }
+
+    #[test]
     fn failure_kind_and_retry_safety_evidence_round_trip() {
         assert_eq!(FailureKind::members().len(), 4);
         for (idx, &kind) in FailureKind::members().iter().enumerate() {
@@ -511,6 +564,10 @@ mod tests {
         let output_state = ScopeOutputState::Returned;
         let output_json = serde_json::to_string(&output_state)?;
         assert_eq!(serde_json::from_str::<ScopeOutputState>(&output_json)?, output_state);
+
+        let drain_state = ScopeDrainState::Drained;
+        let drain_json = serde_json::to_string(&drain_state)?;
+        assert_eq!(serde_json::from_str::<ScopeDrainState>(&drain_json)?, drain_state);
         Ok(())
     }
 
@@ -529,8 +586,8 @@ mod proptests {
     use proptest::prelude::*;
 
     use super::{
-        CapabilityId, JobId, RetrySafetyEvidence, RetrySafetyKind, RevisionId, ScopeInstanceId,
-        ScopeOutputState, SessionId,
+        CapabilityId, JobId, RetrySafetyEvidence, RetrySafetyKind, RevisionId, ScopeDrainState,
+        ScopeInstanceId, ScopeOutputState, SessionId,
     };
 
     const MAX_I64_U64: u64 = 9_223_372_036_854_775_807;
@@ -567,6 +624,15 @@ mod proptests {
             prop_assert_eq!(parsed.is_some(), idx < 2);
             if let Some(state) = parsed {
                 prop_assert_eq!(state.is_returned(), state == ScopeOutputState::Returned);
+            }
+        }
+
+        #[test]
+        fn scope_drain_state_index_and_predicate_match(idx in 0usize..=4) {
+            let parsed = ScopeDrainState::verus_from_index(idx);
+            prop_assert_eq!(parsed.is_some(), idx < 2);
+            if let Some(state) = parsed {
+                prop_assert_eq!(state.is_drained(), state == ScopeDrainState::Drained);
             }
         }
     }
