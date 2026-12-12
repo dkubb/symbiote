@@ -387,13 +387,7 @@ mod tests {
                             .map(|_| st)
                     })
                     .map(|mut state| {
-                        drop(state.apply(Proposal::new(
-                            bad_id,
-                            Command::ExitComposite {
-                                child_scope: ROOT_SCOPE_ID,
-                                exit_token_index: 0,
-                            },
-                        )));
+                        let _ = state.restore_rejected(bad_id);
                         state
                     })
             },
