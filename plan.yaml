@@ -605,8 +605,8 @@ tasks:
 - id: T-RUN-PLAN-CLI
   title: Add symbiote run-plan and status CLI commands for self-hosted agy DAG execution
   description: 'Maturity: publishable. Wire symbiote-plan, durable FileEventLogStore/FileContextStore, and non-blocking CliWorkerPort into apps/symbiote (symbiote run-plan <plan.yaml> [--provider agy|codex] [--capacity N] [--state-dir DIR] [--dry-run] [--json], plus symbiote status <state-dir>) with live structured NDJSON tick/event monitoring so a coordinator can observe, steer, and dogfood Symbiote driving agy CLI workers on real plan.yaml tasks.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: active
+  assignee: antigravity:worker-run-plan-cli
   depends_on:
   - T-PLAN-TO-PETRI
   - T-ADAPTER-ASYNC
@@ -616,6 +616,10 @@ tasks:
   - T-BUG-REPORT-ACK-RECOVERY
   - T-BUG-COMPOSITE-ENTRY-AUTH
   - T-BUG-PLAN-PARSER-W2
+  git_branch: dkubb/add/run-plan-cli
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-run-plan-cli
+  git_base_revision: 748b954443f5b60418bef97765ce0ccbe1860cca
+  git_head_revision: 748b954443f5b60418bef97765ce0ccbe1860cca
 - id: T-VERIFY-RATCHET
   title: Add SDLC mechanical checks to xtask verify and fix cargo-deny
   description: 'Maturity: publishable. Promote overnight SDLC ratchet candidates into xtask verify: glossary forbidden-synonym check parsed from spec/GLOSSARY.md, OSS hardcoded personal-path check (/Users/, /home/), Verus cross-crate feature-forwarding check, mod-tests-before-proptests check, and fix .cargo/deny.toml so cargo xtask deny passes green.'
