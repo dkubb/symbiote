@@ -256,10 +256,15 @@ tasks:
 - id: T-BUG-ASYNC-BLOCKED
   title: Fix apps/symbiote halting on first Blocked poll for async workers
   description: 'Confirmed advisory audit bug (one_poll_late): execute_session_with_worker treats TickOutcome::Blocked as fatal SessionHalted(Blocked) on the first empty poll between Started and Succeeded. Distinguish normal in-flight Blocked polling (continue until completion or max_ticks) from terminal Stuck/Idle halts, add one_poll_late regression test, and sibling-sweep CLI session loop error paths.'
-  status: active
+  status: completed
   assignee: antigravity:worker-bug-async-blocked
   depends_on:
   - T-HARDEN-PRIMITIVES
+  git_branch: dkubb/fix/async-blocked
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-async-blocked
+  git_base_revision: 22559a4e732766013c2705f8c26ba6e16eb9053c
+  git_head_revision: 011d12accfc90c9bff748ec571931f7d189c86c3
+  evidence: 'HEAD 011d12accfc90c9bff748ec571931f7d189c86c3: 3 atomic commits introducing HaltKind closed set (Stuck|Idle) so SessionHalted(Blocked) is compile-time unrepresentable, fixing one_poll_late (@APP-09), keeping apps/symbiote at 0 primitive-audit findings; sibling audit identified adapter_chaos.rs:484 Blocked handling -> folded into T-SIM-STORE-FAULTS; cargo xtask ci + deny PASS.'
 - id: T-KERNEL-CAUSAL
   title: Harden kernel replay causality and ExecutionView ergonomics
   description: 'Maturity: publishable. Follow up on T-SIM DST and T-RUNTIME findings: link CancelRequested and RetryEvidenceRecorded cleanly in causal replay, expose ExecutionState::restore_rejected and ExecutionView::scope_workflow so symbiote-runtime drops its sentinel workaround and O(N) workflow scan, and add explicit optional schemars feature on symbiote-kernel. Verify with Verus proofs and cargo xtask ci.'
@@ -307,19 +312,20 @@ tasks:
 - id: T-BUG-SCOPE-RETIREMENT
   title: Separate output return from scope retirement for nested Terminal branches
   description: 'Confirmed advisory audit bug (audit_nested_terminal) + Sibling Bug 1 from T-BUG-CANCEL-CONFLUENCE sweep: ExitComposite conflates returning a child WorkflowNet exit result with retiring the child ScopeInstance, causing non-returning Terminal side-branches inside composite transitions to disappear unexecuted AND causing concurrent same-scope JobCreated/CompositeEntered/SpliceAdmitted to fail replay with ScopeAlreadyExited. Separate output_returned from scope retirement in symbiote-kernel and symbiote-runtime, update docs/architecture.md and spec/GLOSSARY.md, update Verus proofs, add audit_nested_terminal regression test, and un-ignore all 3 child_scope_exit_replays_confluently_across_concurrent_* tests in symbiote-sim/src/oracle.rs.'
-  status: active
+  status: completed
   assignee: antigravity:worker-bug-scope-retirement
   depends_on:
   - T-KERNEL-CAUSAL
   git_branch: dkubb/fix/scope-retirement
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-scope-retirement
-  git_base_revision: 33f2a9c5b7618d25033906c2bef4a319cea74051
-  git_head_revision: 33f2a9c5b7618d25033906c2bef4a319cea74051
+  git_base_revision: 7ed676a081313f9650da9d6635bf3b02376288b5
+  git_head_revision: 22559a4e732766013c2705f8c26ba6e16eb9053c
+  evidence: 'HEAD 22559a4e732766013c2705f8c26ba6e16eb9053c: 4 atomic commits introducing Verus-verified ScopeOutputState and ScopeDrainState, fixing audit_nested_terminal (@RT-10, @KERNEL-12) and un-ignoring all 3 child_scope_exit_replays_confluently_* tests in oracle.rs; symbiote-kernel Verus proofs grew to 156 verified/0 errors (582 total across workspace); cargo xtask ci + deny PASS; 100.00% fn / 100.00% line kernel coverage.'
 - id: T-BUG-SPLICE-ADMISSION
   title: Prevent permanently pending invalid expansion splice refusal loops
   description: 'Confirmed advisory audit bug (audit_splice_too_large): when parent.splice(target, child) exceeds MAX_PLACES, AdmitSplice fails repeatedly on every tick under fresh EventIds while leaving the expansion permanently pending. Resolve failed expansion admission deterministically (either validate spliceability at admission or emit terminal ExpansionRejected fact clearing pending_expansions), add audit_splice_too_large regression test, and sibling-sweep all pending_expansions failure modes.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: active
+  assignee: antigravity:worker-bug-splice-admission
   depends_on:
   - T-KERNEL-CAUSAL
 - id: T-BUG-SPLICE-CAUSALITY
@@ -368,7 +374,7 @@ tasks:
   - T-BUG-ASYNC-BLOCKED
 - id: T-SIM-STORE-FAULTS
   title: Add EventLogStore parity oracle and transient store-fault injection to symbiote-sim
-  description: 'Confirmed hardening gap from independent T-BUG-PERSIST-ATOMICITY sweep: add per-tick check_store_parity verifying EventLogStore::load_snapshot() == view.event_log(), replace silent .load_snapshot().unwrap_or_default() across symbiote-sim and apps/symbiote, and add FaultyEventLogStore transient write-failure injection with retry-to-completion verification in DST chaos sweeps.'
+  description: 'Confirmed hardening gaps from independent sibling sweeps: (1) add per-tick check_store_parity verifying EventLogStore::load_snapshot() == view.event_log(); (2) replace silent .load_snapshot().unwrap_or_default() across symbiote-sim and apps/symbiote; (3) add FaultyEventLogStore transient write-failure injection with retry-to-completion verification in DST chaos sweeps; (4) fix adapter_chaos.rs:484 treating TickOutcome::Blocked as fatal and add async empty-poll chaos coverage.'
   status: pending
   assignee: https://github.com/dkubb
   depends_on:
