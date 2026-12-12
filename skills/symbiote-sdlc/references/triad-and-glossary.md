@@ -62,6 +62,12 @@ Rules:
        `#[verifier::type_invariant]`). If the same `requires` repeats across
        callers or `G(f)` stays wide, tighten the parameter or return type with
        `verin`.
+    1. For every unwrapper or accessor (`get()`, `as_inner()`, `into_inner()`,
+       `as_str()`, `to_string()`, etc.) that projects a constrained type to a
+       primitive or less-constrained return type, confirm whether the return
+       type carries the invariant. If it erases the invariant (`Erases`), add
+       explicit Verus `ensures` clauses that preserve the type invariant on the
+       returned value.
 - Place constructive and bimodal generators behind each owning crate's
   `proptest` feature surface so unit proptests, RTI, and DST share and
   strengthen one canonical generator family rather than drifting across static
