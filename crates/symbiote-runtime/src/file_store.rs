@@ -1330,7 +1330,7 @@ fn append_with_rollback(
 #[cfg(test)]
 mod tests {
     use std::fs::{self, File};
-    use std::io::Cursor;
+    use std::io::{self, Cursor};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1353,27 +1353,58 @@ mod tests {
     use crate::event_store::{ContextStoreSink, EventLogSnapshot, EventLogStore, StoreError};
 
     static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+    const MAX_TEMP_DIR_ATTEMPTS: usize = 64;
 
     struct TempSessionDir {
-        path: PathBuf,
+        owned_parent: PathBuf,
+        session_path: PathBuf,
     }
 
     impl TempSessionDir {
-        fn new(label: &str) -> Self {
-            let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("symbiote-runtime-{label}-{}-{seq}", std::process::id()));
-            Self { path }
+        fn new(label: &str) -> io::Result<Self> {
+            Self::create_in(&std::env::temp_dir(), label, &TEMP_DIR_COUNTER, MAX_TEMP_DIR_ATTEMPTS)
+        }
+
+        fn create_in(
+            base: &Path,
+            label: &str,
+            counter: &AtomicU64,
+            max_attempts: usize,
+        ) -> io::Result<Self> {
+            let pid = std::process::id();
+            for _ in 0..max_attempts {
+                let seq = counter.fetch_add(1, Ordering::Relaxed);
+                let owned_parent = base.join(format!("symbiote-runtime-{label}-{pid}-{seq}"));
+                match fs::create_dir(&owned_parent) {
+                    Ok(()) => {
+                        let session_path = owned_parent.join("session");
+                        return Ok(Self { owned_parent, session_path });
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "failed to create exclusive temp session dir under `{}` after {max_attempts} attempts",
+                    base.display()
+                ),
+            ))
         }
 
         fn path(&self) -> &Path {
-            &self.path
+            &self.session_path
+        }
+
+        fn parent_path(&self) -> &Path {
+            &self.owned_parent
         }
     }
 
     impl Drop for TempSessionDir {
         fn drop(&mut self) {
-            drop(fs::remove_dir_all(&self.path));
+            drop(fs::remove_dir_all(&self.owned_parent));
         }
     }
 
@@ -1444,8 +1475,8 @@ mod tests {
 
         #[test]
         fn opens_creates_persists_detects_duplicates_and_replays_across_reopen() {
-            let dir = TempSessionDir::new("event-log-roundtrip");
             let checked = (|| -> Option<()> {
+                let dir = TempSessionDir::new("event-log-roundtrip").ok()?;
                 let (ev1, ev2) = sample_two_accepted()?;
                 let rej_id = EventId::try_new(2, 1).ok()?;
 
@@ -1492,7 +1523,7 @@ mod tests {
                 );
 
                 // Rejecting an already-rejected ID on a separate store rejects subsequent accepted ID.
-                let dir2 = TempSessionDir::new("event-log-rej-first");
+                let dir2 = TempSessionDir::new("event-log-rej-first").ok()?;
                 let mut conflict_store = FileEventLogStore::open(dir2.path()).ok()?;
                 let ev_conflict = sample_two_accepted()?.0;
                 assert_eq!(
@@ -1521,14 +1552,14 @@ mod tests {
                 assert!(matches!(FileEventLogStore::open(""), Err(StoreError::Backend(_))));
 
                 // Non-directory session path fails closed.
-                let file_as_dir = TempSessionDir::new("file-as-dir");
+                let file_as_dir = TempSessionDir::new("file-as-dir").ok()?;
                 fs::create_dir_all(file_as_dir.path()).ok()?;
                 let blocker = file_as_dir.path().join("not_a_dir");
                 fs::write(&blocker, b"file").ok()?;
                 assert!(matches!(FileEventLogStore::open(&blocker), Err(StoreError::Backend(_))));
 
                 // Directory in place of event_log.jsonl fails open/read.
-                let dir_as_log = TempSessionDir::new("dir-as-log");
+                let dir_as_log = TempSessionDir::new("dir-as-log").ok()?;
                 fs::create_dir_all(dir_as_log.path().join(EVENT_LOG_FILE_NAME)).ok()?;
                 assert!(matches!(
                     FileEventLogStore::open(dir_as_log.path()),
@@ -1536,7 +1567,7 @@ mod tests {
                 ));
 
                 // Second concurrent writer on the same session directory fails closed on OS lock.
-                let lock_dir = TempSessionDir::new("exclusive-lock");
+                let lock_dir = TempSessionDir::new("exclusive-lock").ok()?;
                 let locked = FileEventLogStore::open(lock_dir.path()).ok()?;
                 assert!(matches!(
                     FileEventLogStore::open(lock_dir.path()),
@@ -1569,7 +1600,7 @@ mod tests {
                 ));
                 assert!(matches!(encode_jsonl_line(&"0123456789", 4), Err(StoreError::Backend(_))));
 
-                let ro_dir = TempSessionDir::new("ro-append");
+                let ro_dir = TempSessionDir::new("ro-append").ok()?;
                 fs::create_dir_all(ro_dir.path()).ok()?;
                 let ro_path = ro_dir.path().join(EVENT_LOG_FILE_NAME);
                 fs::write(&ro_path, b"").ok()?;
@@ -1617,7 +1648,7 @@ mod tests {
 
                 // Failed write + failed rollback (read-only handle) poisons the store permanently
                 // so all subsequent mutations fail closed even before duplicate checks.
-                let poison_dir = TempSessionDir::new("poison-store");
+                let poison_dir = TempSessionDir::new("poison-store").ok()?;
                 let mut poison_store = FileEventLogStore::open(poison_dir.path()).ok()?;
                 let poison_path = poison_dir.path().join(EVENT_LOG_FILE_NAME);
                 poison_store.file = LockedFile(File::open(&poison_path).ok()?);
@@ -1789,7 +1820,7 @@ mod tests {
                 ));
 
                 // Live persist_rejected enforces both caps before writing to disk.
-                let dir = TempSessionDir::new("rejected-caps");
+                let dir = TempSessionDir::new("rejected-caps").ok()?;
                 let mut store = FileEventLogStore::open(dir.path()).ok()?;
                 store.max_rejected_events = 1;
                 assert_eq!(store.persist_rejected(r1, "abcd"), Ok(()));
@@ -1882,7 +1913,7 @@ mod tests {
                         },
                     ))
                     .ok()?;
-                let deep_dir = TempSessionDir::new("max-composite-depth");
+                let deep_dir = TempSessionDir::new("max-composite-depth").ok()?;
                 let mut store = FileEventLogStore::open(deep_dir.path()).ok()?;
                 assert_eq!(store.persist_accepted(&accepted), Ok(()));
                 drop(store);
@@ -1891,7 +1922,7 @@ mod tests {
                 drop(reopened);
 
                 // Misspelling optional `proposed_expansion` in event_log.jsonl fails closed on reopen.
-                let typo_dir = TempSessionDir::new("misspelled-fact-field");
+                let typo_dir = TempSessionDir::new("misspelled-fact-field").ok()?;
                 fs::create_dir_all(typo_dir.path()).ok()?;
                 fs::write(
                     typo_dir.path().join(EVENT_LOG_FILE_NAME),
@@ -1913,8 +1944,8 @@ mod tests {
         #[cfg(unix)]
         #[test]
         fn releases_exclusive_lock_on_drop_even_with_duplicated_descriptor() {
-            let dir = TempSessionDir::new("event-log-dup-fd-unlock");
             let checked = (|| -> Option<()> {
+                let dir = TempSessionDir::new("event-log-dup-fd-unlock").ok()?;
                 let store = FileEventLogStore::open(dir.path()).ok()?;
                 let dup_fd = store.file.as_file().try_clone().ok()?;
                 drop(store);
@@ -1943,10 +1974,10 @@ mod tests {
                 }
             }
 
-            let dir = TempSessionDir::new("flock-fork-reopen");
-            let corrupt_dir = TempSessionDir::new("flock-fork-corrupt");
-            let spawn_dir = TempSessionDir::new("flock-fork-cwd");
             let checked = (|| -> Option<()> {
+                let dir = TempSessionDir::new("flock-fork-reopen").ok()?;
+                let corrupt_dir = TempSessionDir::new("flock-fork-corrupt").ok()?;
+                let spawn_dir = TempSessionDir::new("flock-fork-cwd").ok()?;
                 fs::create_dir_all(dir.path()).ok()?;
                 fs::create_dir_all(corrupt_dir.path()).ok()?;
                 fs::create_dir_all(spawn_dir.path()).ok()?;
@@ -2009,9 +2040,9 @@ mod tests {
 
         #[test]
         fn saves_atomically_overwrites_cleanly_and_preserves_exact_ids_and_watermark() {
-            let dir = TempSessionDir::new("contexts-roundtrip");
-            let path = dir.path().join(CONTEXTS_FILE_NAME);
             let checked = (|| -> Option<()> {
+                let dir = TempSessionDir::new("contexts-roundtrip").ok()?;
+                let path = dir.path().join(CONTEXTS_FILE_NAME);
                 // Missing snapshot loads cleanly as empty ContextStore.
                 let missing: ContextStore<String> = load_context_store(&path).ok()?;
                 assert!(missing.is_empty());
@@ -2057,8 +2088,8 @@ mod tests {
 
         #[test]
         fn fails_closed_on_invalid_paths_corrupt_truncated_duplicate_and_oversized_snapshots() {
-            let dir = TempSessionDir::new("contexts-errors");
             let checked = (|| -> Option<()> {
+                let dir = TempSessionDir::new("contexts-errors").ok()?;
                 fs::create_dir_all(dir.path()).ok()?;
                 let empty_store = ContextStore::<String>::new();
 
@@ -2164,9 +2195,9 @@ mod tests {
 
         #[test]
         fn persists_100_sequential_4kib_steps_without_hitting_16_mib_wall() {
-            let dir = TempSessionDir::new("contexts-100-steps");
-            let path = dir.path().join(CONTEXTS_FILE_NAME);
             let checked = (|| -> Option<()> {
+                let dir = TempSessionDir::new("contexts-100-steps").ok()?;
+                let path = dir.path().join(CONTEXTS_FILE_NAME);
                 let mut store = ContextStore::<String>::new();
                 let mut current = Context::<String>::empty();
                 let chunk = "x".repeat(4096);
@@ -2191,8 +2222,8 @@ mod tests {
 
         #[test]
         fn manages_event_log_and_context_store_in_one_directory() {
-            let dir = TempSessionDir::new("session-bundle");
             let checked = (|| -> Option<()> {
+                let dir = TempSessionDir::new("session-bundle").ok()?;
                 assert!(matches!(SessionPersistence::open(""), Err(StoreError::Backend(_))));
 
                 let bundle = SessionPersistence::open(dir.path()).ok()?;
@@ -2241,8 +2272,8 @@ mod tests {
 
         #[test]
         fn appends_entries_preserves_watermarks_and_scales_past_100_4kib_steps() {
-            let dir = TempSessionDir::new("context-log-roundtrip");
             let checked = (|| -> Option<()> {
+                let dir = TempSessionDir::new("context-log-roundtrip").ok()?;
                 let (mut log, store) = FileContextLog::open::<String>(dir.path()).ok()?;
                 assert_ne!(format!("{log:?}"), "");
                 assert_eq!(log.dir(), dir.path());
@@ -2287,9 +2318,9 @@ mod tests {
         #[test]
         fn enforces_lock_caps_rollback_poisoning_and_corrupt_replay_checks() {
             let checked = (|| -> Option<()> {
-                let dir = TempSessionDir::new("context-log-errors");
+                let dir = TempSessionDir::new("context-log-errors").ok()?;
                 assert!(matches!(FileContextLog::open::<String>(""), Err(StoreError::Backend(_))));
-                let dir_as_file = TempSessionDir::new("context-log-dir-blocker");
+                let dir_as_file = TempSessionDir::new("context-log-dir-blocker").ok()?;
                 fs::create_dir_all(dir_as_file.path().join(CONTEXT_LOG_FILE_NAME)).ok()?;
                 assert!(matches!(
                     FileContextLog::open::<String>(dir_as_file.path()),
@@ -2379,7 +2410,7 @@ mod tests {
         fn enforces_replay_caps_and_watermark_edge_cases() {
             let checked = (|| -> Option<()> {
                 // Corrupt contexts.jsonl fails FileContextLog::open closed.
-                let corrupt_dir = TempSessionDir::new("context-log-corrupt-open");
+                let corrupt_dir = TempSessionDir::new("context-log-corrupt-open").ok()?;
                 fs::create_dir_all(corrupt_dir.path()).ok()?;
                 fs::write(corrupt_dir.path().join(CONTEXT_LOG_FILE_NAME), b"{corrupt\n").ok()?;
                 assert!(matches!(
@@ -2476,7 +2507,7 @@ mod tests {
         #[test]
         fn enforces_write_side_context_bijection_and_reopen_parity() {
             let checked = (|| -> Option<()> {
-                let dir = TempSessionDir::new("context-log-write-bijection");
+                let dir = TempSessionDir::new("context-log-write-bijection").ok()?;
                 let (mut log, _) = FileContextLog::open::<String>(dir.path()).ok()?;
 
                 let c1 = Context::try_new(vec!["alpha".to_owned(), "beta".to_owned()]).ok()?;
@@ -2538,7 +2569,7 @@ mod tests {
                 drop(reopened_log);
 
                 // Non-canonical whitespace on disk still canonicalizes on open and rejects duplicates.
-                let spaced_dir = TempSessionDir::new("context-log-spaced-bijection");
+                let spaced_dir = TempSessionDir::new("context-log-spaced-bijection").ok()?;
                 fs::create_dir_all(spaced_dir.path()).ok()?;
                 fs::write(
                     spaced_dir.path().join(CONTEXT_LOG_FILE_NAME),
@@ -2566,8 +2597,8 @@ mod tests {
         #[cfg(unix)]
         #[test]
         fn releases_exclusive_lock_on_drop_even_with_duplicated_descriptor() {
-            let dir = TempSessionDir::new("context-log-dup-fd-unlock");
             let checked = (|| -> Option<()> {
+                let dir = TempSessionDir::new("context-log-dup-fd-unlock").ok()?;
                 let (log, _store) = FileContextLog::open::<String>(dir.path()).ok()?;
                 let dup_fd = log.file.as_file().try_clone().ok()?;
                 drop(log);
@@ -2588,8 +2619,8 @@ mod tests {
 
         #[test]
         fn inspects_live_locked_session_and_ignores_incomplete_trailing_line() {
-            let dir = TempSessionDir::new("readonly-live");
             let checked = (|| -> Option<()> {
+                let dir = TempSessionDir::new("readonly-live").ok()?;
                 let (ev1, ev2) = sample_two_accepted()?;
                 let rej_id = EventId::try_new(2, 1).ok()?;
                 let persistence = SessionPersistence::open(dir.path()).ok()?;
@@ -2648,7 +2679,7 @@ mod tests {
                     SessionPersistence::open_readonly(""),
                     Err(StoreError::Backend(_))
                 ));
-                let missing = TempSessionDir::new("readonly-missing");
+                let missing = TempSessionDir::new("readonly-missing").ok()?;
                 assert!(matches!(
                     SessionPersistence::open_readonly(missing.path()),
                     Err(StoreError::Backend(_))
@@ -2658,7 +2689,7 @@ mod tests {
                 // Existing directory without event_log.jsonl fails event log read-only load,
                 // returns empty ContextStore for FileContextLog::load_readonly, and loads
                 // contexts.json fallback via SessionPersistence::load_readonly_contexts.
-                let dir = TempSessionDir::new("readonly-fallback");
+                let dir = TempSessionDir::new("readonly-fallback").ok()?;
                 let persistence = SessionPersistence::open(dir.path()).ok()?;
                 let ro = SessionPersistence::open_readonly(dir.path()).ok()?;
                 assert!(matches!(
@@ -2678,7 +2709,7 @@ mod tests {
                 assert_eq!(fallback.get(id), Some(&ctx));
 
                 // Directory in place of contexts.jsonl fails closed on open.
-                let bad_ctx_dir = TempSessionDir::new("readonly-bad-ctx");
+                let bad_ctx_dir = TempSessionDir::new("readonly-bad-ctx").ok()?;
                 fs::create_dir_all(bad_ctx_dir.path().join(CONTEXT_LOG_FILE_NAME)).ok()?;
                 assert!(matches!(
                     FileContextLog::load_readonly::<String>(bad_ctx_dir.path()),
@@ -2693,13 +2724,57 @@ mod tests {
             })();
             assert_eq!(checked, Some(()));
         }
+
+        #[test]
+        fn temp_session_dir_preserves_preexisting_marker_on_collision_and_early_error() {
+            let checked = (|| -> Option<()> {
+                let sandbox = TempSessionDir::new("collision-sandbox").ok()?;
+                let base = sandbox.parent_path();
+                let pid = std::process::id();
+                let colliding = base.join(format!("symbiote-runtime-audit-{pid}-0"));
+                let marker = colliding.join("owner");
+                fs::create_dir(&colliding).ok()?;
+                fs::write(&marker, b"previous owner").ok()?;
+
+                // 1. Normal completion: retries past colliding candidate, keeps session child absent,
+                //    cleans only owned parent on drop, and preserves pre-existing marker.
+                let counter_ok = AtomicU64::new(0);
+                let owned = TempSessionDir::create_in(base, "audit", &counter_ok, 4).ok()?;
+                assert!(!owned.path().exists());
+                assert_ne!(owned.parent_path(), colliding);
+                let owned_parent = owned.parent_path().to_path_buf();
+                assert!(SessionPersistence::open_readonly(owned.path()).is_err());
+                drop(owned);
+                assert!(!owned_parent.exists());
+                assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
+
+                // 2. Early-error startup path (exhausted retry budget): Drop is never armed and marker survives.
+                let counter_err = AtomicU64::new(0);
+                assert!(TempSessionDir::create_in(base, "audit", &counter_err, 1).is_err());
+                assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
+
+                // 3. Early-error path after exclusive creation (non-directory blocker inside owned session):
+                let counter_early = AtomicU64::new(0);
+                let owned_early =
+                    TempSessionDir::create_in(base, "audit", &counter_early, 4).ok()?;
+                let early_parent = owned_early.parent_path().to_path_buf();
+                fs::write(owned_early.path(), b"blocker").ok()?;
+                assert!(FileEventLogStore::open(owned_early.path()).is_err());
+                drop(owned_early);
+                assert!(!early_parent.exists());
+                assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
     }
 }
 
 #[cfg(test)]
 mod proptests {
     use std::fs;
-    use std::path::PathBuf;
+    use std::io;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use proptest::prelude::*;
@@ -2710,27 +2785,87 @@ mod proptests {
     use crate::event_store::EventLogStore;
 
     static PROP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+    const MAX_PROP_DIR_ATTEMPTS: usize = 64;
 
-    struct PropTempDir(PathBuf);
+    struct PropTempDir {
+        owned_parent: PathBuf,
+        session_path: PathBuf,
+    }
 
     impl PropTempDir {
-        fn new() -> Self {
-            let seq = PROP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-            Self(
-                std::env::temp_dir()
-                    .join(format!("symbiote-file-store-prop-{}-{seq}", std::process::id())),
-            )
+        fn new() -> io::Result<Self> {
+            Self::create_in(&std::env::temp_dir(), &PROP_DIR_COUNTER, MAX_PROP_DIR_ATTEMPTS)
+        }
+
+        fn create_in(base: &Path, counter: &AtomicU64, max_attempts: usize) -> io::Result<Self> {
+            let pid = std::process::id();
+            for _ in 0..max_attempts {
+                let seq = counter.fetch_add(1, Ordering::Relaxed);
+                let owned_parent = base.join(format!("symbiote-file-store-prop-{pid}-{seq}"));
+                match fs::create_dir(&owned_parent) {
+                    Ok(()) => {
+                        let session_path = owned_parent.join("session");
+                        return Ok(Self { owned_parent, session_path });
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "failed to create exclusive prop temp dir under `{}` after {max_attempts} attempts",
+                    base.display()
+                ),
+            ))
+        }
+
+        fn path(&self) -> &Path {
+            &self.session_path
+        }
+
+        fn parent_path(&self) -> &Path {
+            &self.owned_parent
         }
     }
 
     impl Drop for PropTempDir {
         fn drop(&mut self) {
-            drop(fs::remove_dir_all(&self.0));
+            drop(fs::remove_dir_all(&self.owned_parent));
         }
     }
 
     mod file_event_log_store {
         use super::*;
+
+        #[test]
+        fn prop_temp_dir_preserves_preexisting_marker_on_collision_and_early_error() {
+            let sandbox = PropTempDir::new();
+            assert!(sandbox.is_ok());
+            if let Ok(sandbox) = sandbox {
+                let base = sandbox.parent_path();
+                let pid = std::process::id();
+                let colliding = base.join(format!("symbiote-file-store-prop-{pid}-0"));
+                let marker = colliding.join("owner");
+                assert!(fs::create_dir(&colliding).is_ok());
+                assert!(fs::write(&marker, b"previous owner").is_ok());
+
+                assert!(PropTempDir::create_in(base, &AtomicU64::new(0), 1).is_err());
+                assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
+
+                let owned = PropTempDir::create_in(base, &AtomicU64::new(0), 4);
+                assert!(owned.is_ok());
+                if let Ok(dir) = owned {
+                    let owned_parent = dir.parent_path().to_path_buf();
+                    assert!(!dir.path().exists());
+                    assert!(fs::write(dir.path(), b"blocker").is_ok());
+                    assert!(FileEventLogStore::open(dir.path()).is_err());
+                    drop(dir);
+                    assert!(!owned_parent.exists());
+                }
+                assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
+            }
+        }
 
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(16))]
@@ -2740,28 +2875,31 @@ mod proptests {
                 seqs in prop::collection::vec(1u64..=32, 0..=16)
             ) {
                 let dir = PropTempDir::new();
-                let opened = FileEventLogStore::open(&dir.0);
-                prop_assert!(opened.is_ok());
-                if let Ok(mut store) = opened {
-                    let mut expected = Vec::new();
-                    for seq in seqs {
-                        if let Ok(id) = EventId::try_new(2, seq) {
-                            prop_assert_eq!(store.persist_rejected(id, "refused"), Ok(()));
-                            if !expected.contains(&id) {
-                                expected.push(id);
+                prop_assert!(dir.is_ok());
+                if let Ok(dir) = dir {
+                    let opened = FileEventLogStore::open(dir.path());
+                    prop_assert!(opened.is_ok());
+                    if let Ok(mut store) = opened {
+                        let mut expected = Vec::new();
+                        for seq in seqs {
+                            if let Ok(id) = EventId::try_new(2, seq) {
+                                prop_assert_eq!(store.persist_rejected(id, "refused"), Ok(()));
+                                if !expected.contains(&id) {
+                                    expected.push(id);
+                                }
                             }
                         }
-                    }
-                    drop(store);
+                        drop(store);
 
-                    let reopened = FileEventLogStore::open(&dir.0);
-                    prop_assert!(reopened.is_ok());
-                    if let Ok(after) = reopened {
-                        let snap = after.load_snapshot();
-                        prop_assert!(snap.is_ok());
-                        if let Ok(snapshot) = snap {
-                            prop_assert_eq!(snapshot.rejected, expected);
-                            prop_assert!(snapshot.accepted.is_empty());
+                        let reopened = FileEventLogStore::open(dir.path());
+                        prop_assert!(reopened.is_ok());
+                        if let Ok(after) = reopened {
+                            let snap = after.load_snapshot();
+                            prop_assert!(snap.is_ok());
+                            if let Ok(snapshot) = snap {
+                                prop_assert_eq!(snapshot.rejected, expected);
+                                prop_assert!(snapshot.accepted.is_empty());
+                            }
                         }
                     }
                 }
@@ -2784,30 +2922,33 @@ mod proptests {
                 ),
             ) {
                 let dir = PropTempDir::new();
-                let path = dir.0.join(CONTEXTS_FILE_NAME);
-                let mut entries: Vec<(ContextId, Context<String>)> = Vec::new();
-                for (raw_id, items) in pairs {
-                    if let (Ok(id), Ok(ctx)) = (ContextId::try_new(raw_id), Context::try_new(items))
-                        && !entries.iter().any(|(_, existing)| existing == &ctx)
-                    {
-                        entries.push((id, ctx));
+                prop_assert!(dir.is_ok());
+                if let Ok(dir) = dir {
+                    let path = dir.path().join(CONTEXTS_FILE_NAME);
+                    let mut entries: Vec<(ContextId, Context<String>)> = Vec::new();
+                    for (raw_id, items) in pairs {
+                        if let (Ok(id), Ok(ctx)) = (ContextId::try_new(raw_id), Context::try_new(items))
+                            && !entries.iter().any(|(_, existing)| existing == &ctx)
+                        {
+                            entries.push((id, ctx));
+                        }
                     }
-                }
-                let original = ContextStore::from_entries(entries.clone());
-                prop_assert!(original.is_ok());
-                if let Ok(store) = original {
-                    prop_assert_eq!(save_context_store(&path, &store), Ok(()));
-                    let loaded = load_context_store::<String>(&path);
-                    prop_assert!(loaded.is_ok());
-                    if let Ok(mut restored) = loaded {
-                        prop_assert_eq!(restored.entries(), entries.clone());
-                        let max_id =
-                            entries.iter().map(|(id, _)| id.into_inner()).max().unwrap_or(0);
-                        if let Ok(fresh) = Context::try_new(vec!["fresh-item".to_owned()]) {
-                            prop_assert_eq!(
-                                restored.intern(fresh).map(ContextId::into_inner),
-                                Ok(max_id + 1)
-                            );
+                    let original = ContextStore::from_entries(entries.clone());
+                    prop_assert!(original.is_ok());
+                    if let Ok(store) = original {
+                        prop_assert_eq!(save_context_store(&path, &store), Ok(()));
+                        let loaded = load_context_store::<String>(&path);
+                        prop_assert!(loaded.is_ok());
+                        if let Ok(mut restored) = loaded {
+                            prop_assert_eq!(restored.entries(), entries.clone());
+                            let max_id =
+                                entries.iter().map(|(id, _)| id.into_inner()).max().unwrap_or(0);
+                            if let Ok(fresh) = Context::try_new(vec!["fresh-item".to_owned()]) {
+                                prop_assert_eq!(
+                                    restored.intern(fresh).map(ContextId::into_inner),
+                                    Ok(max_id + 1)
+                                );
+                            }
                         }
                     }
                 }
