@@ -36,8 +36,9 @@ pub const DEFAULT_PLAN_MAX_TICKS: usize = 256;
 /// Default poll interval in milliseconds between `TickKind::Blocked` ticks (`50`).
 pub const DEFAULT_POLL_INTERVAL_MS: u64 = 50;
 
-/// Default consecutive `TickKind::Blocked` poll budget for `run-plan` (`12_000`).
-pub const DEFAULT_MAX_BLOCKED_POLLS: usize = 12_000;
+/// Default consecutive `TickKind::Blocked` poll budget for `run-plan`
+/// (`72_000`: 60 minutes at [`DEFAULT_POLL_INTERVAL_MS`] = `50` ms).
+pub const DEFAULT_MAX_BLOCKED_POLLS: usize = 72_000;
 
 /// Closed set of supported `symbiote` CLI subcommands.
 #[verin::closed_set]
@@ -1110,7 +1111,13 @@ mod tests {
 
             assert_eq!(
                 MaxBlockedPolls::const_new::<DEFAULT_MAX_BLOCKED_POLLS>().into_inner(),
-                12_000
+                72_000
+            );
+            assert_eq!(
+                u64::try_from(DEFAULT_MAX_BLOCKED_POLLS)
+                    .ok()
+                    .map(|polls| polls * DEFAULT_POLL_INTERVAL_MS),
+                Some(3_600_000)
             );
             assert!(MaxBlockedPolls::try_new(0).is_err());
             assert!(MaxBlockedPolls::try_new(1_000_001).is_err());
@@ -1814,6 +1821,25 @@ mod proptests {
                 let flag = RUN_PLAN_VALUE_FLAGS[flag_idx];
                 let res = parse_cli_args(["run-plan", "plan.yaml", flag, next_flag.as_str()]);
                 prop_assert_eq!(res, Err(CliParseError::MissingFlagValue(flag)));
+            }
+
+            #[test]
+            fn parses_run_plan_default_and_custom_max_blocked_polls(
+                override_polls in prop::option::of(1usize..=1_000_000),
+            ) {
+                let mut args = vec!["run-plan".to_owned(), "plan.yaml".to_owned()];
+                if let Some(polls) = override_polls {
+                    args.push("--max-blocked-polls".to_owned());
+                    args.push(polls.to_string());
+                }
+                let parsed = parse_cli_args(&args);
+                let expected = override_polls.unwrap_or(crate::cli::DEFAULT_MAX_BLOCKED_POLLS);
+                let matched = matches!(
+                    parsed,
+                    Ok(CliCommand::RunPlan(opts))
+                        if opts.max_blocked_polls.into_inner() == expected
+                );
+                prop_assert!(matched);
             }
         }
     }
