@@ -77,7 +77,8 @@ pub use crate::nested_terminal_chaos::{
 };
 pub use crate::oracle::{
     ConfluenceReport, InvariantOracle, OracleError, StateFingerprint, check_disjoint_event_ids,
-    check_fingerprint_match, check_step_invariants, check_store_parity, verify_replay_confluence,
+    check_fingerprint_match, check_last_submission_ranked_prefix, check_ranked_prefix,
+    check_step_invariants, check_store_parity, verify_replay_confluence,
 };
 pub use crate::rng::{SimRng, SimSeed};
 pub use crate::scenario::{

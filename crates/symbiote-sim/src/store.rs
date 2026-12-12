@@ -12,7 +12,9 @@ use symbiote_runtime::{
 use symbiote_scheduler::{Capacity, Ranker};
 
 use crate::fault::Percent;
-use crate::oracle::{OracleError, check_step_invariants, check_store_parity};
+use crate::oracle::{
+    OracleError, check_last_submission_ranked_prefix, check_step_invariants, check_store_parity,
+};
 use crate::rng::{SimRng, SimSeed};
 use crate::scenario::SimError;
 
@@ -98,6 +100,12 @@ where
         Ok(outcome) => {
             check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
             check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
+            if let TickOutcome::Progressed(ref accepted) = outcome
+                && matches!(accepted.payload(), Fact::JobSubmitted { .. })
+            {
+                check_last_submission_ranked_prefix(&coord.view(), coord.policy())
+                    .map_err(SimError::Oracle)?;
+            }
             Ok(Some(outcome))
         }
         Err(RuntimeError::Store(_)) => {

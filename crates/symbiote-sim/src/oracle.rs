@@ -11,7 +11,7 @@ use symbiote_kernel::{
 };
 use symbiote_petri::{GuardTag, Marking, WorkflowNet};
 use symbiote_runtime::{EventLogSnapshot, EventLogStore, StoreError};
-use symbiote_scheduler::Capacity;
+use symbiote_scheduler::{Capacity, Ranker, SchedulerPolicy, verify_ranked_prefix};
 
 use crate::rng::{SimRng, SimSeed};
 
@@ -41,6 +41,11 @@ pub enum OracleError {
         /// Description of the differing store-parity surface (`accepted`, `rejected`, or `rejected_duplicates`).
         detail: &'static str,
     },
+    /// Submitted `JobId` batch violated [`symbiote_scheduler::verify_ranked_prefix`].
+    RankedPrefixViolation {
+        /// Submitted `JobId` batch that failed ranked-prefix verification.
+        submitted: Vec<JobId>,
+    },
 }
 
 impl fmt::Display for OracleError {
@@ -61,6 +66,9 @@ impl fmt::Display for OracleError {
             }
             Self::StoreSnapshotMismatch { detail } => {
                 write!(f, "event log store snapshot diverged from live state on `{detail}`")
+            }
+            Self::RankedPrefixViolation { submitted } => {
+                write!(f, "submitted batch {submitted:?} violated ranked-prefix admission contract")
             }
         }
     }
@@ -203,6 +211,37 @@ impl InvariantOracle {
         store: &impl EventLogStore,
     ) -> Result<(), OracleError> {
         check_store_parity(view, store)
+    }
+
+    /// Verify that `submitted_batch` obeys [`symbiote_scheduler::verify_ranked_prefix`]
+    /// against `pre_view` and `policy`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OracleError::RankedPrefixViolation`] if `submitted_batch` exceeds
+    /// remaining capacity or is not an exact prefix of the ranked `Created` queue.
+    pub fn check_ranked_prefix<R: Ranker>(
+        pre_view: &ExecutionView<'_>,
+        policy: &SchedulerPolicy<R>,
+        submitted_batch: &[JobId],
+    ) -> Result<(), OracleError> {
+        check_ranked_prefix(pre_view, policy, submitted_batch)
+    }
+
+    /// Verify that when the latest accepted event in `view` is [`Fact::JobSubmitted`],
+    /// the submitted `JobId` obeyed [`symbiote_scheduler::verify_ranked_prefix`]
+    /// against the immediately preceding event-log state and `policy`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OracleError::ReplayFailed`] if replaying the preceding prefix fails,
+    /// or [`OracleError::RankedPrefixViolation`] if the submission broke rank order
+    /// or capacity bounds.
+    pub fn check_last_submission_ranked_prefix<R: Ranker>(
+        view: &ExecutionView<'_>,
+        policy: &SchedulerPolicy<R>,
+    ) -> Result<(), OracleError> {
+        check_last_submission_ranked_prefix(view, policy)
     }
 
     /// Verify that `trials` random valid causal linearizations of `snapshot.accepted`
@@ -350,6 +389,49 @@ pub fn check_store_parity(
         return Err(OracleError::StoreSnapshotMismatch { detail: "rejected" });
     }
     Ok(())
+}
+
+/// Verify that `submitted_batch` obeys [`symbiote_scheduler::verify_ranked_prefix`]
+/// against `pre_view` and `policy`.
+///
+/// # Errors
+///
+/// Returns [`OracleError::RankedPrefixViolation`] if `submitted_batch` exceeds
+/// remaining admission capacity or is not an exact prefix of the ranked `Created` queue.
+pub fn check_ranked_prefix<R: Ranker>(
+    pre_view: &ExecutionView<'_>,
+    policy: &SchedulerPolicy<R>,
+    submitted_batch: &[JobId],
+) -> Result<(), OracleError> {
+    if verify_ranked_prefix(pre_view, policy, submitted_batch) {
+        Ok(())
+    } else {
+        Err(OracleError::RankedPrefixViolation { submitted: submitted_batch.to_vec() })
+    }
+}
+
+/// Verify that if the latest accepted event in `view` is [`Fact::JobSubmitted`],
+/// the submitted `JobId` formed a valid 1-element ranked prefix of the `Created`
+/// queue immediately prior to that submission.
+///
+/// # Errors
+///
+/// Returns [`OracleError::ReplayFailed`] if replaying the prefix before the last
+/// accepted event fails, or [`OracleError::RankedPrefixViolation`] if the submitted
+/// `JobId` violated [`symbiote_scheduler::verify_ranked_prefix`].
+pub fn check_last_submission_ranked_prefix<R: Ranker>(
+    view: &ExecutionView<'_>,
+    policy: &SchedulerPolicy<R>,
+) -> Result<(), OracleError> {
+    let accepted = view.event_log().accepted();
+    let Some((last, prefix)) = accepted.split_last() else {
+        return Ok(());
+    };
+    let Fact::JobSubmitted { job, .. } = last.payload() else {
+        return Ok(());
+    };
+    let pre_state = ExecutionState::replay(prefix).map_err(OracleError::ReplayFailed)?;
+    check_ranked_prefix(&pre_state.view(), policy, &[*job])
 }
 
 /// Generate `trials` randomized valid causal linearizations of `snapshot.accepted`
@@ -641,11 +723,181 @@ mod tests {
                     OracleError::StateMismatch { field: "admission_count" },
                     OracleError::StoreLoadFailed(StoreError::Backend("io failed".to_owned())),
                     OracleError::StoreSnapshotMismatch { detail: "accepted" },
+                    OracleError::RankedPrefixViolation { submitted: vec![JobId::const_new::<2>()] },
                 ];
                 for err in cases {
                     assert_eq!(err.clone(), err);
                     assert_ne!(format!("{err:?}"), "");
                     assert_ne!(err.to_string(), "");
+                }
+            });
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod check_ranked_prefix {
+        use symbiote_atlas::fan_out_join;
+        use symbiote_scheduler::{CapabilityPriorityRanker, CausalFifoRanker, SchedulerPolicy};
+
+        use super::*;
+        use crate::oracle::{check_last_submission_ranked_prefix, check_ranked_prefix};
+
+        fn two_created_jobs_state() -> Option<ExecutionState> {
+            let wf = fan_out_join(
+                CapabilityId::const_new::<1>(),
+                vec![CapabilityId::const_new::<20>(), CapabilityId::const_new::<10>()],
+                CapabilityId::const_new::<30>(),
+            )
+            .ok()?;
+            let mut state = ExecutionState::new();
+            drop(
+                state
+                    .apply(Proposal::new(
+                        EventId::try_new(1, 1).ok()?,
+                        Command::StartSession {
+                            session: SessionId::const_new::<1>(),
+                            workflow: wf,
+                            initial_context_id: ContextId::const_new::<1>(),
+                            entry_outcome: GuardTag::const_new::<1>(),
+                        },
+                    ))
+                    .ok()?,
+            );
+            let split = state.view().ready_atomic_transitions().first().cloned()?;
+            drop(
+                state
+                    .apply(Proposal::new(
+                        EventId::try_new(1, 2).ok()?,
+                        Command::CreateJob {
+                            job: JobId::const_new::<1>(),
+                            scope: split.scope,
+                            transition: split.transition,
+                            selected_indices: split.selected_indices,
+                        },
+                    ))
+                    .ok()?,
+            );
+            drop(
+                state
+                    .apply(Proposal::new(
+                        EventId::try_new(1, 3).ok()?,
+                        Command::SubmitJob { job: JobId::const_new::<1>() },
+                    ))
+                    .ok()?,
+            );
+            drop(
+                state
+                    .apply(Proposal::new(
+                        EventId::try_new(1, 4).ok()?,
+                        Command::MarkRunning { job: JobId::const_new::<1>() },
+                    ))
+                    .ok()?,
+            );
+            drop(
+                state
+                    .apply(Proposal::new(
+                        EventId::try_new(1, 5).ok()?,
+                        Command::ReportSuccess {
+                            job: JobId::const_new::<1>(),
+                            outcome: GuardTag::const_new::<1>(),
+                            output_context_id: ContextId::const_new::<2>(),
+                            proposed_expansion: None,
+                        },
+                    ))
+                    .ok()?,
+            );
+            let ready = state.view().ready_atomic_transitions();
+            let first = ready.first()?.clone();
+            let second = ready.get(1)?.clone();
+            drop(
+                state
+                    .apply(Proposal::new(
+                        EventId::try_new(1, 6).ok()?,
+                        Command::CreateJob {
+                            job: JobId::const_new::<2>(),
+                            scope: first.scope,
+                            transition: first.transition,
+                            selected_indices: first.selected_indices,
+                        },
+                    ))
+                    .ok()?,
+            );
+            drop(
+                state
+                    .apply(Proposal::new(
+                        EventId::try_new(1, 7).ok()?,
+                        Command::CreateJob {
+                            job: JobId::const_new::<3>(),
+                            scope: second.scope,
+                            transition: second.transition,
+                            selected_indices: second.selected_indices,
+                        },
+                    ))
+                    .ok()?,
+            );
+            Some(state)
+        }
+
+        #[test]
+        fn validates_fifo_and_capability_priority_prefixes_and_rejects_out_of_order_submissions() {
+            let checked = two_created_jobs_state().map(|mut state| {
+                let fifo = SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker);
+                let cap_prio =
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CapabilityPriorityRanker);
+                let cap_one = SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker);
+
+                assert_eq!(
+                    InvariantOracle::check_ranked_prefix(
+                        &state.view(),
+                        &fifo,
+                        &[JobId::const_new::<2>()],
+                    ),
+                    Ok(())
+                );
+                assert_eq!(
+                    check_ranked_prefix(
+                        &state.view(),
+                        &fifo,
+                        &[JobId::const_new::<2>(), JobId::const_new::<3>()],
+                    ),
+                    Ok(())
+                );
+                assert_eq!(
+                    check_ranked_prefix(
+                        &state.view(),
+                        &cap_one,
+                        &[JobId::const_new::<2>(), JobId::const_new::<3>()],
+                    ),
+                    Err(OracleError::RankedPrefixViolation {
+                        submitted: vec![JobId::const_new::<2>(), JobId::const_new::<3>()],
+                    })
+                );
+                // CapabilityPriority ranks Job 3 (Capability 10) ahead of Job 2 (Capability 20).
+                assert_eq!(
+                    check_ranked_prefix(&state.view(), &cap_prio, &[JobId::const_new::<3>()]),
+                    Ok(())
+                );
+                assert!(
+                    check_ranked_prefix(&state.view(), &cap_prio, &[JobId::const_new::<2>()])
+                        .is_err()
+                );
+
+                // Before any submission, check_last_submission_ranked_prefix is a no-op.
+                assert_eq!(
+                    InvariantOracle::check_last_submission_ranked_prefix(&state.view(), &fifo),
+                    Ok(())
+                );
+                if let Ok(eid) = EventId::try_new(1, 8) {
+                    assert!(
+                        state
+                            .apply(Proposal::new(
+                                eid,
+                                Command::SubmitJob { job: JobId::const_new::<2>() },
+                            ))
+                            .is_ok()
+                    );
+                    assert_eq!(check_last_submission_ranked_prefix(&state.view(), &fifo), Ok(()));
+                    assert!(check_last_submission_ranked_prefix(&state.view(), &cap_prio).is_err());
                 }
             });
             assert_eq!(checked, Some(()));
@@ -2555,6 +2807,121 @@ mod proptests {
                     check_store_parity(&state.view(), &store).is_ok(),
                     no_dups && snap_set == live_set
                 );
+            }
+        }
+    }
+
+    mod check_ranked_prefix {
+        use symbiote_scheduler::{
+            CapabilityPriorityRanker, CausalFifoRanker, SchedulerPolicy, SessionDisposition,
+            plan_submissions,
+        };
+
+        use super::*;
+        use crate::oracle::check_ranked_prefix;
+
+        proptest! {
+            #[test]
+            fn planned_selection_always_passes_check_ranked_prefix_for_any_capacity(
+                cap_raw in 1usize..=8,
+                use_cap_ranker in any::<bool>(),
+            ) {
+                let cap = Capacity::try_new(cap_raw).unwrap_or(Capacity::const_new::<1>());
+                if let Ok(wf) = fan_out_join(
+                    CapabilityId::const_new::<1>(),
+                    vec![
+                        CapabilityId::const_new::<40>(),
+                        CapabilityId::const_new::<10>(),
+                        CapabilityId::const_new::<25>(),
+                    ],
+                    CapabilityId::const_new::<50>(),
+                ) {
+                    let mut state = ExecutionState::new();
+                    if let Ok(e1) = EventId::try_new(1, 1) {
+                        drop(state.apply(Proposal::new(
+                            e1,
+                            Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: wf,
+                                initial_context_id: ContextId::const_new::<1>(),
+                                entry_outcome: GuardTag::const_new::<1>(),
+                            },
+                        )));
+                    }
+                    if let Some(split) = state.view().ready_atomic_transitions().first().cloned()
+                        && let (Ok(e2), Ok(e3), Ok(e4), Ok(e5)) = (
+                            EventId::try_new(1, 2),
+                            EventId::try_new(1, 3),
+                            EventId::try_new(1, 4),
+                            EventId::try_new(1, 5),
+                        )
+                    {
+                        drop(state.apply(Proposal::new(
+                            e2,
+                            Command::CreateJob {
+                                job: JobId::const_new::<1>(),
+                                scope: split.scope,
+                                transition: split.transition,
+                                selected_indices: split.selected_indices,
+                            },
+                        )));
+                        drop(state.apply(Proposal::new(
+                            e3,
+                            Command::SubmitJob { job: JobId::const_new::<1>() },
+                        )));
+                        drop(state.apply(Proposal::new(
+                            e4,
+                            Command::MarkRunning { job: JobId::const_new::<1>() },
+                        )));
+                        drop(state.apply(Proposal::new(
+                            e5,
+                            Command::ReportSuccess {
+                                job: JobId::const_new::<1>(),
+                                outcome: GuardTag::const_new::<1>(),
+                                output_context_id: ContextId::const_new::<2>(),
+                                proposed_expansion: None,
+                            },
+                        )));
+                    }
+                    let ready = state.view().ready_atomic_transitions();
+                    for (idx, item) in ready.into_iter().enumerate() {
+                        if let (Ok(eid), Ok(jid)) = (
+                            EventId::try_new(1, 10 + idx as u64),
+                            JobId::try_new(2 + idx as u64),
+                        ) {
+                            drop(state.apply(Proposal::new(
+                                eid,
+                                Command::CreateJob {
+                                    job: jid,
+                                    scope: item.scope,
+                                    transition: item.transition,
+                                    selected_indices: item.selected_indices,
+                                },
+                            )));
+                        }
+                    }
+                    if use_cap_ranker {
+                        let policy = SchedulerPolicy::new(cap, CapabilityPriorityRanker);
+                        if let SessionDisposition::Selected(batch) =
+                            plan_submissions(&state.view(), &policy)
+                        {
+                            prop_assert_eq!(
+                                check_ranked_prefix(&state.view(), &policy, &batch),
+                                Ok(())
+                            );
+                        }
+                    } else {
+                        let policy = SchedulerPolicy::new(cap, CausalFifoRanker);
+                        if let SessionDisposition::Selected(batch) =
+                            plan_submissions(&state.view(), &policy)
+                        {
+                            prop_assert_eq!(
+                                check_ranked_prefix(&state.view(), &policy, &batch),
+                                Ok(())
+                            );
+                        }
+                    }
+                }
             }
         }
     }
