@@ -25,7 +25,7 @@ use symbiote_kernel::{
 };
 use symbiote_petri::{GuardTag, TransitionId, WorkflowNet};
 use symbiote_runtime::{
-    Coordinator, DeterministicEnv, DispatchedJob, InMemoryEventLogStore, TickOutcome, WorkerPort,
+    Coordinator, DeterministicEnv, DispatchedJob, InMemoryEventLogStore, TickOutcome,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
@@ -907,7 +907,7 @@ fn acli_11_concurrent_cli_worker_routes_task_instructions_working_dirs_and_synth
 }
 
 struct FailingKillHandle {
-    fail_first_kill: bool,
+    remaining_kill_failures: usize,
 }
 
 impl SpawnedProcess for FailingKillHandle {
@@ -916,8 +916,8 @@ impl SpawnedProcess for FailingKillHandle {
     }
 
     fn kill(&mut self) -> Result<(), ProcessError> {
-        if self.fail_first_kill {
-            self.fail_first_kill = false;
+        if self.remaining_kill_failures > 0 {
+            self.remaining_kill_failures -= 1;
             return Err(ProcessError::IoFailed("EPERM".to_owned()));
         }
         Ok(())
@@ -930,12 +930,13 @@ impl ProcessSpawner for FailingKillSpawner {
     type Handle = FailingKillHandle;
 
     fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
-        Ok(FailingKillHandle { fail_first_kill: true })
+        Ok(FailingKillHandle { remaining_kill_failures: 2 })
     }
 }
 
 /// Regression test (`audit_cancellation`): failed `SpawnedProcess::kill` keeps
-/// the job tracked and scheduler `admission_count` at 1 until termination succeeds.
+/// the job tracked and scheduler `admission_count` at 1, and retries purely via
+/// `Coordinator::tick()` until termination succeeds.
 #[test]
 fn failed_kill_keeps_scheduler_admission_count_occupied_until_termination() {
     let checked = sequence(vec![CapabilityId::const_new::<1>()]).ok().and_then(|workflow| {
@@ -970,7 +971,7 @@ fn failed_kill_keeps_scheduler_admission_count_occupied_until_termination() {
         assert_eq!(coord.view().admission_count(), 1);
         assert_eq!(coord.view().job(job_id).map(|r| r.phase), Some(JobPhase::Running));
 
-        // First cancel fails kill(): capacity must stay occupied and Job stays Running.
+        // First cancel and first retry tick fail kill(): capacity stays occupied and Job stays Running.
         drop(coord.request_cancel(job_id).ok()?);
         let still_blocked = coord.tick().ok()?;
         assert!(matches!(
@@ -981,8 +982,7 @@ fn failed_kill_keeps_scheduler_admission_count_occupied_until_termination() {
         assert_eq!(coord.view().job(job_id).map(|r| r.phase), Some(JobPhase::Running));
         assert_eq!(coord.worker().in_flight_count(), 1);
 
-        // Retrying cancel now succeeds: capacity frees and Job transitions to Cancelled.
-        coord.worker_mut().send_cancel(job_id);
+        // Subsequent Coordinator::tick() calls retry kill() automatically until termination succeeds.
         let terminal = drive_concurrent_until_terminal(&mut coord, Duration::from_secs(5))?;
         assert_eq!(terminal, TickOutcome::Idle);
         assert_eq!(coord.view().admission_count(), 0);
