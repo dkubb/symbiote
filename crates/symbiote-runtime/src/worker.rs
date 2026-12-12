@@ -7,6 +7,8 @@ use symbiote_context::EffectiveInput;
 use symbiote_kernel::{CapabilityId, FailureKind, JobId, RetrySafetyEvidence, ScopeInstanceId};
 use symbiote_petri::{GuardTag, TransitionId, WorkflowNet};
 
+use crate::domain::WorkerJobOwnership;
+
 /// Worker-proposed dynamic `Splice` expansion resolved either inline or via [`PatternCatalog`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -88,7 +90,7 @@ pub enum WorkerReport<Item> {
         /// Target `JobId`.
         job: JobId,
     },
-    /// Worker or transport marked the submitted `Job` as `InDoubt` (`MarkInDoubt`).
+    /// Worker or transport marked a `Submitted` or `Running` `Job` as `InDoubt` (`MarkInDoubt`).
     InDoubt {
         /// Target `JobId`.
         job: JobId,
@@ -173,6 +175,31 @@ pub trait WorkerPort<Item> {
     /// Poll the next buffered [`WorkerReport`], if any is ready.
     #[must_use]
     fn poll_report(&mut self) -> Option<WorkerReport<Item>>;
+
+    /// Poll the next buffered [`WorkerReport`] without discarding it until
+    /// [`Self::acknowledge_report`] confirms durable persistence or permanent refusal.
+    ///
+    /// Defaults to [`Self::poll_report`] for lightweight mocks that do not retain
+    /// unacknowledged reports across coordinator restarts.
+    #[must_use]
+    fn poll_durable_report(&mut self) -> Option<WorkerReport<Item>> {
+        self.poll_report()
+    }
+
+    /// Acknowledge that the currently delivered [`WorkerReport`] for `job` was
+    /// durably persisted or permanently refused, allowing the worker to retire it.
+    ///
+    /// Unknown or already-acknowledged `JobId`s must be treated as a safe no-op.
+    fn acknowledge_report(&mut self, _job: JobId) {}
+
+    /// Report whether this worker currently holds in-flight execution state or an
+    /// unacknowledged report for `job`.
+    ///
+    /// Defaults to [`WorkerJobOwnership::Unknown`] for stateless or non-retaining workers.
+    #[must_use]
+    fn job_ownership(&self, _job: JobId) -> WorkerJobOwnership {
+        WorkerJobOwnership::Unknown
+    }
 }
 
 #[cfg(test)]
@@ -186,7 +213,8 @@ mod tests {
     };
     use symbiote_petri::{GuardTag, TransitionId};
 
-    use super::{DispatchedJob, ExpansionProposal, WorkerError, WorkerReport};
+    use super::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};
+    use crate::domain::WorkerJobOwnership;
 
     mod expansion_proposal {
         use super::*;
@@ -345,6 +373,42 @@ mod tests {
             );
         }
     }
+
+    mod worker_port {
+        use std::collections::VecDeque;
+
+        use super::*;
+
+        #[derive(Default)]
+        struct MinimalWorker {
+            reports: VecDeque<WorkerReport<u8>>,
+        }
+
+        impl WorkerPort<u8> for MinimalWorker {
+            fn dispatch(&mut self, _job: DispatchedJob<u8>) -> Result<(), WorkerError> {
+                Ok(())
+            }
+
+            fn send_cancel(&mut self, _job: JobId) {}
+
+            fn poll_report(&mut self) -> Option<WorkerReport<u8>> {
+                self.reports.pop_front()
+            }
+        }
+
+        #[test]
+        fn default_methods_delegate_poll_report_and_report_unknown_ownership() {
+            let job = JobId::const_new::<5>();
+            let mut worker = MinimalWorker::default();
+            worker.reports.push_back(WorkerReport::Started { job });
+
+            assert_eq!(worker.job_ownership(job), WorkerJobOwnership::Unknown);
+            assert_eq!(worker.poll_durable_report(), Some(WorkerReport::Started { job }));
+            worker.acknowledge_report(job);
+            assert_eq!(worker.poll_durable_report(), None);
+            assert_eq!(worker.job_ownership(job), WorkerJobOwnership::Unknown);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -356,7 +420,8 @@ mod proptests {
     use symbiote_kernel::{CapabilityId, FailureKind, JobId, RetrySafetyEvidence, RetryWitnessId};
     use symbiote_petri::GuardTag;
 
-    use super::{ExpansionProposal, WorkerReport};
+    use super::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};
+    use crate::domain::WorkerJobOwnership;
 
     mod expansion_proposal {
         use super::*;
@@ -437,6 +502,57 @@ mod proptests {
                         prop_assert_eq!(report.job_id(), job);
                     }
                 }
+            }
+        }
+    }
+
+    mod worker_port {
+        use std::collections::VecDeque;
+
+        use super::*;
+
+        #[derive(Default)]
+        struct PropMinimalWorker {
+            reports: VecDeque<WorkerReport<u8>>,
+        }
+
+        impl WorkerPort<u8> for PropMinimalWorker {
+            fn dispatch(&mut self, _job: DispatchedJob<u8>) -> Result<(), WorkerError> {
+                Ok(())
+            }
+
+            fn send_cancel(&mut self, _job: JobId) {}
+
+            fn poll_report(&mut self) -> Option<WorkerReport<u8>> {
+                self.reports.pop_front()
+            }
+        }
+
+        proptest! {
+            #[test]
+            fn defaults_drain_reports_and_report_unknown_ownership(
+                raw_jobs in prop::collection::vec(1u64..=10_000, 0..=8)
+            ) {
+                let mut worker = PropMinimalWorker::default();
+                let mut expected = Vec::new();
+                for raw in raw_jobs {
+                    if let Ok(job) = JobId::try_new(raw) {
+                        prop_assert_eq!(worker.job_ownership(job), WorkerJobOwnership::Unknown);
+                        let report = WorkerReport::Started { job };
+                        worker.reports.push_back(report.clone());
+                        expected.push(report);
+                    }
+                }
+                for report in expected {
+                    let polled = worker.poll_durable_report();
+                    prop_assert_eq!(polled.as_ref(), Some(&report));
+                    worker.acknowledge_report(report.job_id());
+                    prop_assert_eq!(
+                        worker.job_ownership(report.job_id()),
+                        WorkerJobOwnership::Unknown
+                    );
+                }
+                prop_assert_eq!(worker.poll_durable_report(), None);
             }
         }
     }
