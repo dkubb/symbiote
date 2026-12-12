@@ -1,6 +1,6 @@
 //! Mechanical SDLC ratchet checks invoked by `cargo xtask verify`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -37,6 +37,7 @@ pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
     check_glossary_forbidden_synonyms(repo_root)?;
     check_no_personal_paths(repo_root)?;
     check_tests_before_proptests(repo_root)?;
+    check_verus_feature_forwarding(repo_root)?;
     Ok(())
 }
 
@@ -561,6 +562,291 @@ fn try_skip_char_literal(source: &str, quote_idx: usize) -> Option<usize> {
     }
 }
 
+/// Verify that every crate under `crates/` declaring `[package.metadata.verus] verify = true`
+/// forwards `"<dep>/verus"` in its `[features]` `verus = [...]` list for every normal
+/// workspace `symbiote-*` dependency that also declares `verify = true`.
+pub(crate) fn check_verus_feature_forwarding(repo_root: &Path) -> Result<(), String> {
+    let crates_dir = repo_root.join("crates");
+    if !crates_dir.is_dir() {
+        return Ok(());
+    }
+
+    let mut manifest_paths = Vec::new();
+    let entries = fs::read_dir(&crates_dir)
+        .map_err(|err| format!("failed to read `{}`: {err}", crates_dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("failed to read crate entry: {err}"))?;
+        let manifest = entry.path().join("Cargo.toml");
+        if manifest.is_file() {
+            manifest_paths.push(manifest);
+        }
+    }
+    manifest_paths.sort();
+
+    let mut manifests = Vec::new();
+    let mut verified_crates = BTreeSet::new();
+    for manifest_path in manifest_paths {
+        let content = fs::read_to_string(&manifest_path)
+            .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
+        let parsed = parse_crate_verus_manifest(&content)
+            .map_err(|err| format!("failed to parse `{}`: {err}", manifest_path.display()))?;
+        if parsed.verus_verified {
+            verified_crates.insert(parsed.package_name.clone());
+        }
+        manifests.push((manifest_path, parsed));
+    }
+
+    for (manifest_path, parsed) in manifests {
+        if !parsed.verus_verified {
+            continue;
+        }
+        for (dep_key, dep_pkg) in &parsed.workspace_symbiote_deps {
+            if !verified_crates.contains(dep_pkg) {
+                continue;
+            }
+            let expected = format!("{dep_key}/verus");
+            let expected_optional = format!("{dep_key}?/verus");
+            let forwarded = parsed.verus_feature_entries.as_ref().is_some_and(|entries| {
+                entries.iter().any(|entry| entry == &expected || entry == &expected_optional)
+            });
+            if !forwarded {
+                return Err(format!(
+                    "Verus crate `{}` ({}) depends on Verus-verified `{dep_pkg}` but `[features] verus` does not include `\"{expected}\"`",
+                    parsed.package_name,
+                    manifest_path.display(),
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CrateVerusManifest {
+    package_name: String,
+    verus_verified: bool,
+    workspace_symbiote_deps: Vec<(String, String)>,
+    verus_feature_entries: Option<Vec<String>>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum TomlSection {
+    Other,
+    Package,
+    PackageMetadataVerus,
+    Features,
+    Dependencies,
+    DependencyTable(String),
+}
+
+fn parse_crate_verus_manifest(cargo_toml: &str) -> Result<CrateVerusManifest, String> {
+    let mut section = TomlSection::Other;
+    let mut package_name: Option<String> = None;
+    let mut verus_verified = false;
+    let mut workspace_symbiote_deps: Vec<(String, String)> = Vec::new();
+    let mut verus_feature_entries: Option<Vec<String>> = None;
+    let mut collecting_verus_array = false;
+    let mut verus_array_buf = String::new();
+    let mut dep_table_pkg: Option<String> = None;
+
+    for raw_line in cargo_toml.lines() {
+        let stripped = strip_toml_comment(raw_line).trim();
+        if stripped.is_empty() {
+            continue;
+        }
+
+        if collecting_verus_array {
+            verus_array_buf.push(' ');
+            verus_array_buf.push_str(stripped);
+            if let Some(entries) = try_finish_toml_string_array(&verus_array_buf) {
+                verus_feature_entries = Some(entries);
+                collecting_verus_array = false;
+                verus_array_buf.clear();
+            }
+            continue;
+        }
+
+        if let Some(header) = stripped.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if let TomlSection::DependencyTable(ref dep_key) = section {
+                record_dep_table_if_symbiote(
+                    dep_key,
+                    dep_table_pkg.take(),
+                    &mut workspace_symbiote_deps,
+                );
+            }
+            let header = header.trim();
+            section = classify_toml_section(header);
+            continue;
+        }
+
+        let Some((raw_key, raw_val)) = stripped.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim().trim_matches('"').trim_matches('\'');
+        let val = raw_val.trim();
+
+        match &section {
+            TomlSection::Package if key == "name" => {
+                if let Some(name) = parse_toml_string(val) {
+                    package_name = Some(name);
+                }
+            }
+            TomlSection::PackageMetadataVerus if key == "verify" => {
+                if val == "true" {
+                    verus_verified = true;
+                }
+            }
+            TomlSection::Features if key == "verus" => {
+                if let Some(entries) = try_finish_toml_string_array(val) {
+                    verus_feature_entries = Some(entries);
+                } else if val.starts_with('[') {
+                    collecting_verus_array = true;
+                    verus_array_buf.clear();
+                    verus_array_buf.push_str(val);
+                }
+            }
+            TomlSection::Dependencies => {
+                let pkg = extract_inline_package_name(val).unwrap_or_else(|| key.to_owned());
+                if pkg.starts_with("symbiote-") {
+                    workspace_symbiote_deps.push((key.to_owned(), pkg));
+                }
+            }
+            TomlSection::DependencyTable(_) if key == "package" => {
+                dep_table_pkg = parse_toml_string(val);
+            }
+            _ => {}
+        }
+    }
+
+    if let TomlSection::DependencyTable(ref dep_key) = section {
+        record_dep_table_if_symbiote(dep_key, dep_table_pkg, &mut workspace_symbiote_deps);
+    }
+
+    let package_name =
+        package_name.ok_or_else(|| "missing `[package] name` in manifest".to_owned())?;
+
+    Ok(CrateVerusManifest {
+        package_name,
+        verus_verified,
+        workspace_symbiote_deps,
+        verus_feature_entries,
+    })
+}
+
+fn classify_toml_section(header: &str) -> TomlSection {
+    match header {
+        "package" => TomlSection::Package,
+        "package.metadata.verus" => TomlSection::PackageMetadataVerus,
+        "features" => TomlSection::Features,
+        "dependencies" => TomlSection::Dependencies,
+        other => {
+            if let Some(dep_key) = other.strip_prefix("dependencies.") {
+                let dep_key = dep_key.trim().trim_matches('"').trim_matches('\'');
+                if !dep_key.is_empty() && !dep_key.contains('.') {
+                    return TomlSection::DependencyTable(dep_key.to_owned());
+                }
+            }
+            TomlSection::Other
+        }
+    }
+}
+
+fn record_dep_table_if_symbiote(
+    dep_key: &str,
+    explicit_pkg: Option<String>,
+    out: &mut Vec<(String, String)>,
+) {
+    let pkg = explicit_pkg.unwrap_or_else(|| dep_key.to_owned());
+    if pkg.starts_with("symbiote-") {
+        out.push((dep_key.to_owned(), pkg));
+    }
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_double => {
+                i += 2;
+                continue;
+            }
+            b'"' if !in_single => in_double = !in_double,
+            b'\'' if !in_double => in_single = !in_single,
+            b'#' if !in_double && !in_single => return &line[..i],
+            _ => {}
+        }
+        i += 1;
+    }
+    line
+}
+
+fn parse_toml_string(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return Some(inner.to_owned());
+    }
+    if let Some(inner) = trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return Some(inner.to_owned());
+    }
+    None
+}
+
+fn extract_inline_package_name(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    let inner = trimmed.strip_prefix('{')?.strip_suffix('}')?;
+    for part in inner.split(',') {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        if k.trim() == "package" {
+            return parse_toml_string(v);
+        }
+    }
+    None
+}
+
+fn try_finish_toml_string_array(buf: &str) -> Option<Vec<String>> {
+    let start = buf.find('[')?;
+    let bytes = buf.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut end = None;
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_double => {
+                i += 2;
+                continue;
+            }
+            b'"' if !in_single => in_double = !in_double,
+            b'\'' if !in_double => in_single = !in_single,
+            b']' if !in_double && !in_single => {
+                end = Some(i);
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let end = end?;
+    let inner = &buf[start + 1..end];
+    let mut items = Vec::new();
+    for part in inner.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(s) = parse_toml_string(trimmed) {
+            items.push(s);
+        }
+    }
+    Some(items)
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -570,7 +856,8 @@ mod tests {
     use super::{
         CONTEXT_SENSITIVE_SYNONYMS, check_glossary_forbidden_synonyms, check_no_personal_paths,
         check_tests_before_proptests, check_tests_before_proptests_in_source,
-        extract_rust_doc_comment_line, find_glossary_synonym_in_line, find_personal_path_in_line,
+        check_verus_feature_forwarding, extract_rust_doc_comment_line,
+        find_glossary_synonym_in_line, find_personal_path_in_line, parse_crate_verus_manifest,
         parse_glossary_forbidden_synonyms,
     };
 
@@ -839,6 +1126,99 @@ mod inner {
 
         dir.write("apps/cli/src/main.rs", "mod proptests {}\nmod tests {}\n")?;
         assert!(check_tests_before_proptests(&dir.path).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn parses_single_and_multiline_verus_manifest_features() -> Result<(), String> {
+        let toml = r#"
+[package]
+name = "symbiote-sim"
+
+[package.metadata.verus]
+verify = true # enabled
+
+[features]
+default = []
+verus = [
+    "verin/verus",
+    # forwarded workspace crates
+    "symbiote-petri/verus",
+    "petri_alias?/verus",
+    "dep:vstd",
+]
+
+[dependencies]
+symbiote-petri = { path = "../symbiote-petri", default-features = false }
+petri_alias = { package = "symbiote-atlas", path = "../symbiote-atlas", optional = true }
+
+[dev-dependencies]
+symbiote-kernel = { path = "../symbiote-kernel" }
+"#;
+        let parsed = parse_crate_verus_manifest(toml)?;
+        assert_eq!(parsed.package_name, "symbiote-sim");
+        assert!(parsed.verus_verified);
+        assert_eq!(
+            parsed.workspace_symbiote_deps,
+            vec![
+                ("symbiote-petri".to_owned(), "symbiote-petri".to_owned()),
+                ("petri_alias".to_owned(), "symbiote-atlas".to_owned()),
+            ]
+        );
+        assert_eq!(
+            parsed.verus_feature_entries,
+            Some(vec![
+                "verin/verus".to_owned(),
+                "symbiote-petri/verus".to_owned(),
+                "petri_alias?/verus".to_owned(),
+                "dep:vstd".to_owned(),
+            ])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verus_feature_forwarding_enforces_cross_crate_forwarding() -> Result<(), String> {
+        let dir = TempDir::new("verus-forwarding")?;
+        dir.write(
+            "crates/symbiote-petri/Cargo.toml",
+            "[package]\nname = \"symbiote-petri\"\n[package.metadata.verus]\nverify = true\n[features]\nverus = [\"verin/verus\", \"dep:vstd\"]\n",
+        )?;
+        dir.write(
+            "crates/symbiote-unverified/Cargo.toml",
+            "[package]\nname = \"symbiote-unverified\"\n[dependencies]\nsymbiote-petri = { path = \"../symbiote-petri\" }\n",
+        )?;
+        dir.write(
+            "crates/symbiote-atlas/Cargo.toml",
+            "[package]\nname = \"symbiote-atlas\"\n[package.metadata.verus]\nverify = true\n[features]\nverus = [\n    \"verin/verus\",\n    \"symbiote-petri/verus\",\n    \"dep:vstd\",\n]\n[dependencies]\nsymbiote-petri = { path = \"../symbiote-petri\" }\nsymbiote-unverified = { path = \"../symbiote-unverified\" }\n[dev-dependencies]\nsymbiote-extra = { path = \"../symbiote-extra\" }\n",
+        )?;
+        dir.write(
+            "crates/symbiote-extra/Cargo.toml",
+            "[package]\nname = \"symbiote-extra\"\n[package.metadata.verus]\nverify = true\n[features]\nverus = [\"verin/verus\"]\n",
+        )?;
+        assert_eq!(check_verus_feature_forwarding(&dir.path), Ok(()));
+
+        // Removing `"symbiote-petri/verus"` from a verified downstream crate must fail.
+        dir.write(
+            "crates/symbiote-atlas/Cargo.toml",
+            "[package]\nname = \"symbiote-atlas\"\n[package.metadata.verus]\nverify = true\n[features]\nverus = [\"verin/verus\", \"dep:vstd\"]\n[dependencies]\nsymbiote-petri = { path = \"../symbiote-petri\" }\n",
+        )?;
+        assert!(check_verus_feature_forwarding(&dir.path).is_err());
+
+        // Missing `[features] verus` altogether must also fail.
+        dir.write(
+            "crates/symbiote-atlas/Cargo.toml",
+            "[package]\nname = \"symbiote-atlas\"\n[package.metadata.verus]\nverify = true\n[dependencies]\nsymbiote-petri = { path = \"../symbiote-petri\" }\n",
+        )?;
+        assert!(check_verus_feature_forwarding(&dir.path).is_err());
+
+        // Optional weak forwarding (`?/verus`) and renamed dependencies are accepted when present.
+        dir.write(
+            "crates/symbiote-atlas/Cargo.toml",
+            "[package]\nname = \"symbiote-atlas\"\n[package.metadata.verus]\nverify = true\n[features]\nverus = [\"petri?/verus\"]\n[dependencies]\npetri = { package = \"symbiote-petri\", path = \"../symbiote-petri\", optional = true }\n",
+        )?;
+        assert_eq!(check_verus_feature_forwarding(&dir.path), Ok(()));
 
         Ok(())
     }
