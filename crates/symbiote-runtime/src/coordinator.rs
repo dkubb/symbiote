@@ -214,13 +214,7 @@ where
             ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel).and_then(
                 |mut state| {
                     for &rejected_id in &snapshot.rejected {
-                        let sentinel = Command::ExitComposite {
-                            child_scope: ROOT_SCOPE_ID,
-                            exit_token_index: 0,
-                        };
-                        if let Err(Refusal::RepeatedAcceptedId(_)) =
-                            state.apply(Proposal::new(rejected_id, sentinel))
-                        {
+                        if state.restore_rejected(rejected_id).is_err() {
                             return Err(RuntimeError::SnapshotConflict(rejected_id));
                         }
                     }
