@@ -461,7 +461,7 @@ fn allm_07_credentials_redacted_in_debug_and_isolated_from_curl_argv() {
         );
 
         let spec = &transport.runner().recorded()[0];
-        assert_eq!(spec.program, "curl");
+        assert_eq!(spec.program.as_str(), "curl");
         assert!(spec.args.contains(&"-K".to_owned()));
         assert!(spec.args.contains(&"-".to_owned()));
         assert!(!spec.args.iter().any(|arg| arg.contains("sk-scenario-secret")));

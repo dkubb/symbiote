@@ -2,10 +2,12 @@
 
 #![forbid(unsafe_code)]
 
+use core::str::FromStr;
+
 use symbiote_adapter_cli::{
-    CliProviderConfig, CliWorkerPort, CommandSpec, FakeProcessRunner, ProcessError, ProcessOutput,
-    ProcessRunner, StdProcessRunner, build_command_spec, provider_response_json_schema,
-    render_job_prompt,
+    CliProviderConfig, CliWorkerPort, CommandArgs, CommandSpec, CommandStdin, ExitCode,
+    FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput, ProcessRunner, ProgramName,
+    StdProcessRunner, build_command_spec, provider_response_json_schema, render_job_prompt,
 };
 use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, sequence,
@@ -131,10 +133,10 @@ fn acli_01_coordinator_drives_agy_session_with_pattern_ref_splice() {
         let recorded = coord.worker().runner().recorded();
         assert_eq!(recorded.len(), 2);
         for spec in recorded {
-            assert_eq!(spec.program, "agy");
+            assert_eq!(spec.program.as_str(), "agy");
             assert!(spec.args.iter().any(|arg| arg == "--sandbox"));
             assert!(spec.args.last().is_some_and(|arg| arg.starts_with("--print=")));
-            assert_eq!(spec.stdin, "");
+            assert_eq!(spec.stdin.as_str(), "");
         }
         Some(())
     });
@@ -210,7 +212,7 @@ fn acli_02_coordinator_drives_codex_session_with_inline_workflow_splice() {
         let recorded = coord.worker().runner().recorded();
         assert_eq!(recorded.len(), 2);
         for spec in recorded {
-            assert_eq!(spec.program, "codex");
+            assert_eq!(spec.program.as_str(), "codex");
             assert_eq!(spec.args.first().map(String::as_str), Some("exec"));
             assert!(spec.args.iter().any(|arg| arg == "--json"));
             assert_eq!(spec.args.last().map(String::as_str), Some("-"));
@@ -290,13 +292,13 @@ fn acli_03_malformed_outputs_fail_closed_with_validation_rejected() {
 fn acli_04_nonzero_exit_spawn_failure_and_provider_error_map_to_capability_error() {
     let cases = [
         Ok(ProcessOutput {
-            exit_code: 42,
+            exit: ProcessExit::Exited(ExitCode::const_new::<42>()),
             stdout: String::new(),
             stderr: "cli crashed".to_owned(),
         }),
         Err(ProcessError::SpawnFailed { program: "codex".to_owned(), detail: "ENOENT".to_owned() }),
         Ok(ProcessOutput {
-            exit_code: 0,
+            exit: ProcessExit::SUCCESS,
             stdout: r#"{"type":"turn.failed","error":{"message":"backend error"}}"#.to_owned(),
             stderr: String::new(),
         }),
@@ -393,18 +395,18 @@ fn acli_05_pre_execution_cancel_avoids_spawning_subprocess() {
 #[test]
 fn acli_06_command_spec_uses_path_resolved_binaries_and_safe_prompt_delivery() {
     let agy_spec = build_command_spec(&CliProviderConfig::agy(), "--help should not run");
-    assert_eq!(agy_spec.program, "agy");
+    assert_eq!(agy_spec.program.as_str(), "agy");
     assert_eq!(agy_spec.args.last().map(String::as_str), Some("--print=--help should not run"));
-    assert_eq!(agy_spec.stdin, "");
+    assert_eq!(agy_spec.stdin.as_str(), "");
 
     let codex_spec = build_command_spec(&CliProviderConfig::codex(), "--help should not run");
-    assert_eq!(codex_spec.program, "codex");
+    assert_eq!(codex_spec.program.as_str(), "codex");
     assert_eq!(codex_spec.args.first().map(String::as_str), Some("exec"));
     assert!(codex_spec.args.iter().any(|arg| arg == "--json"));
     assert!(codex_spec.args.iter().any(|arg| arg == "--ephemeral"));
     assert!(codex_spec.args.iter().any(|arg| arg == "read-only"));
     assert_eq!(codex_spec.args.last().map(String::as_str), Some("-"));
-    assert_eq!(codex_spec.stdin, "--help should not run");
+    assert_eq!(codex_spec.stdin.as_str(), "--help should not run");
 }
 
 /// Bound to `spec/features/adapter-cli.feature` (`@ACLI-07`).
@@ -448,37 +450,50 @@ fn acli_07_schema_and_prompt_export_closed_definitions_deterministically() {
 fn acli_08_std_process_runner_handles_stdin_exit_codes_and_spawn_errors() {
     let mut runner = StdProcessRunner::new();
 
-    let echo = runner.run(&CommandSpec {
-        program: "/bin/sh".to_owned(),
-        args: vec!["-c".to_owned(), "cat".to_owned()],
-        stdin: "symbiote-roundtrip".to_owned(),
-        working_dir: None,
-    });
-    assert_eq!(
-        echo,
-        Ok(ProcessOutput {
-            exit_code: 0,
-            stdout: "symbiote-roundtrip".to_owned(),
-            stderr: String::new(),
-        })
-    );
+    let checked = ProgramName::from_str("/bin/sh")
+        .ok()
+        .zip(CommandArgs::try_new(vec!["-c".to_owned(), "cat".to_owned()]).ok())
+        .zip(CommandStdin::from_str("symbiote-roundtrip").ok())
+        .zip(CommandArgs::try_new(vec!["-c".to_owned(), "printf err >&2; exit 5".to_owned()]).ok())
+        .zip(ProgramName::from_str("symbiote-missing-binary-acli-08").ok())
+        .map(|((((sh, cat_args), stdin), fail_args), missing_prog)| {
+            let echo = runner.run(&CommandSpec {
+                program: sh.clone(),
+                args: cat_args,
+                stdin,
+                working_dir: None,
+            });
+            assert_eq!(
+                echo,
+                Ok(ProcessOutput {
+                    exit: ProcessExit::SUCCESS,
+                    stdout: "symbiote-roundtrip".to_owned(),
+                    stderr: String::new(),
+                })
+            );
 
-    let fail = runner.run(&CommandSpec {
-        program: "/bin/sh".to_owned(),
-        args: vec!["-c".to_owned(), "printf err >&2; exit 5".to_owned()],
-        stdin: String::new(),
-        working_dir: None,
-    });
-    assert_eq!(
-        fail,
-        Ok(ProcessOutput { exit_code: 5, stdout: String::new(), stderr: "err".to_owned() })
-    );
+            let fail = runner.run(&CommandSpec {
+                program: sh,
+                args: fail_args,
+                stdin: CommandStdin::empty(),
+                working_dir: None,
+            });
+            assert_eq!(
+                fail,
+                Ok(ProcessOutput {
+                    exit: ProcessExit::Exited(ExitCode::const_new::<5>()),
+                    stdout: String::new(),
+                    stderr: "err".to_owned(),
+                })
+            );
 
-    let missing = runner.run(&CommandSpec {
-        program: "symbiote-missing-binary-acli-08".to_owned(),
-        args: Vec::new(),
-        stdin: String::new(),
-        working_dir: None,
-    });
-    assert!(matches!(missing, Err(ProcessError::SpawnFailed { .. })));
+            let missing = runner.run(&CommandSpec {
+                program: missing_prog,
+                args: CommandArgs::empty(),
+                stdin: CommandStdin::empty(),
+                working_dir: None,
+            });
+            assert!(matches!(missing, Err(ProcessError::SpawnFailed { .. })));
+        });
+    assert_eq!(checked, Some(()));
 }

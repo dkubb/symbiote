@@ -20,6 +20,8 @@ pub use crate::provider::{
     extract_cli_assistant_text,
 };
 pub use crate::runner::{
-    CommandSpec, FakeProcessRunner, ProcessError, ProcessOutput, ProcessRunner, StdProcessRunner,
+    CommandArgs, CommandArgsError, CommandSpec, CommandStdin, CommandStdinError, ExitCode,
+    FakeProcessRunner, MAX_COMMAND_ARGS, MAX_COMMAND_STDIN_BYTES, ProcessError, ProcessExit,
+    ProcessOutput, ProcessRunner, ProgramName, ProgramNameError, StdProcessRunner, WorkingDir,
 };
 pub use crate::worker::CliWorkerPort;

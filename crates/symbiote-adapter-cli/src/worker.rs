@@ -92,7 +92,7 @@ impl<R: ProcessRunner> CliWorkerPort<R> {
             return WorkerReport::Failed { job: job.job_id, reason: FailureKind::CapabilityError };
         };
 
-        if output.exit_code != 0 {
+        if !output.exit.is_success() {
             return WorkerReport::Failed { job: job.job_id, reason: FailureKind::CapabilityError };
         }
 
@@ -170,7 +170,7 @@ mod tests {
 
     use super::CliWorkerPort;
     use crate::provider::{CliProviderConfig, CliProviderKind};
-    use crate::runner::{FakeProcessRunner, ProcessError, ProcessOutput};
+    use crate::runner::{ExitCode, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput};
 
     fn make_job(
         job_id: JobId,
@@ -267,7 +267,7 @@ mod tests {
                 });
                 // Job 2: non-zero exit -> CapabilityError.
                 runner.push_output(ProcessOutput {
-                    exit_code: 1,
+                    exit: ProcessExit::Exited(ExitCode::const_new::<1>()),
                     stdout: String::new(),
                     stderr: "failed".to_owned(),
                 });
@@ -346,7 +346,7 @@ mod proptests {
 
     use super::CliWorkerPort;
     use crate::provider::CliProviderConfig;
-    use crate::runner::{FakeProcessRunner, ProcessOutput};
+    use crate::runner::{ExitCode, FakeProcessRunner, ProcessExit, ProcessOutput};
 
     mod cli_worker_port {
         use super::*;
@@ -407,30 +407,32 @@ mod proptests {
             }
 
             #[test]
-            fn nonzero_exit_always_maps_to_capability_error(exit_code in 1i32..=255) {
-                let mut runner = FakeProcessRunner::new();
-                runner.push_output(ProcessOutput {
-                    exit_code,
-                    stdout: r#"{"outcome":1,"context_delta":[]}"#.to_owned(),
-                    stderr: "nonzero".to_owned(),
-                });
-                let mut port = CliWorkerPort::new(CliProviderConfig::agy(), runner, Vec::new());
-                let job_id = JobId::const_new::<2>();
-                let job = DispatchedJob {
-                    job_id,
-                    scope: ROOT_SCOPE_ID,
-                    transition: TransitionId::const_new::<1>(),
-                    input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
-                };
-                prop_assert_eq!(port.dispatch(job), Ok(()));
-                prop_assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
-                prop_assert_eq!(
-                    port.poll_report(),
-                    Some(WorkerReport::Failed {
-                        job: job_id,
-                        reason: FailureKind::CapabilityError,
-                    })
-                );
+            fn nonzero_exit_always_maps_to_capability_error(raw_code in 1u8..=255) {
+                if let Ok(code) = ExitCode::try_new(raw_code) {
+                    let mut runner = FakeProcessRunner::new();
+                    runner.push_output(ProcessOutput {
+                        exit: ProcessExit::Exited(code),
+                        stdout: r#"{"outcome":1,"context_delta":[]}"#.to_owned(),
+                        stderr: "nonzero".to_owned(),
+                    });
+                    let mut port = CliWorkerPort::new(CliProviderConfig::agy(), runner, Vec::new());
+                    let job_id = JobId::const_new::<2>();
+                    let job = DispatchedJob {
+                        job_id,
+                        scope: ROOT_SCOPE_ID,
+                        transition: TransitionId::const_new::<1>(),
+                        input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+                    };
+                    prop_assert_eq!(port.dispatch(job), Ok(()));
+                    prop_assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+                    prop_assert_eq!(
+                        port.poll_report(),
+                        Some(WorkerReport::Failed {
+                            job: job_id,
+                            reason: FailureKind::CapabilityError,
+                        })
+                    );
+                }
             }
         }
     }

@@ -320,7 +320,9 @@ mod tests {
     use std::collections::BTreeMap;
 
     use serde_json::json;
-    use symbiote_adapter_cli::{CliProviderKind, CliWorkerPort, FakeProcessRunner, ProcessOutput};
+    use symbiote_adapter_cli::{
+        CliProviderKind, CliWorkerPort, ExitCode, FakeProcessRunner, ProcessExit, ProcessOutput,
+    };
     use symbiote_adapter_llm::{FakeHttpTransport, OpenResponsesWorkerPort};
     use symbiote_atlas::{PatternCatalog, PatternId, PatternVersion};
     use symbiote_kernel::{JobId, KernelError, ROOT_SCOPE_ID, RevisionId};
@@ -727,7 +729,7 @@ mod tests {
                 // Non-zero exit fails the Plan job so Session halts in Idle.
                 let mut failing_runner = FakeProcessRunner::new();
                 failing_runner.push_output(ProcessOutput {
-                    exit_code: 1,
+                    exit: ProcessExit::Exited(ExitCode::const_new::<1>()),
                     stdout: String::new(),
                     stderr: "provider failed".to_owned(),
                 });

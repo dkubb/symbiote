@@ -7,8 +7,8 @@ use std::rc::Rc;
 
 use serde_json::json;
 use symbiote_adapter_cli::{
-    CliProviderConfig, CliProviderKind, CliWorkerPort, FakeProcessRunner, ProcessError,
-    ProcessOutput,
+    CliProviderConfig, CliProviderKind, CliWorkerPort, ExitCode, FakeProcessRunner, ProcessError,
+    ProcessExit, ProcessOutput,
 };
 use symbiote_adapter_llm::{
     EndpointUrl, FakeHttpTransport, HttpResponse, ModelName, OpenResponsesConfig,
@@ -673,7 +673,7 @@ fn stage_cli_response(
         1 => {
             // Non-zero exit code -> CapabilityError.
             shared.0.borrow_mut().runner_mut().push_output(ProcessOutput {
-                exit_code: 2,
+                exit: ProcessExit::Exited(ExitCode::const_new::<2>()),
                 stdout: String::new(),
                 stderr: "cli crashed".to_owned(),
             });

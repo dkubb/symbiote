@@ -9,12 +9,14 @@ use core::fmt;
 use core::fmt::Write as _;
 use std::collections::VecDeque;
 
-use symbiote_adapter_cli::{CommandSpec, ProcessRunner};
+use symbiote_adapter_cli::{
+    CommandArgs, CommandSpec, CommandStdin, ExitCode, ProcessExit, ProcessRunner, ProgramName,
+};
 
 use crate::config::TimeoutSecs;
 
 /// Canonical `curl` exit code for operation timeout (`CURLE_OPERATION_TIMEDOUT`).
-const CURL_EXIT_TIMED_OUT: i32 = 28;
+const CURL_EXIT_TIMED_OUT: ExitCode = ExitCode::const_new::<28>();
 
 /// HTTP POST JSON request handed to an [`HttpTransport`] implementation.
 ///
@@ -213,39 +215,36 @@ impl<R> CurlHttpTransport<R> {
 
 impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
     fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
-        let stdin = build_curl_stdin_config(request)?;
-        let spec = CommandSpec {
-            program: self.program.clone(),
-            args: vec![
-                "-q".to_owned(),
-                "-sS".to_owned(),
-                "-X".to_owned(),
-                "POST".to_owned(),
-                "--max-time".to_owned(),
-                request.timeout_secs.into_inner().to_string(),
-                "--write-out".to_owned(),
-                "\n%{http_code}".to_owned(),
-                "-K".to_owned(),
-                "-".to_owned(),
-            ],
-            stdin,
-            working_dir: None,
-        };
+        let stdin_raw = build_curl_stdin_config(request)?;
+        let stdin = CommandStdin::try_new(stdin_raw)
+            .map_err(|err| TransportError::IoFailed(err.to_string()))?;
+        let program = ProgramName::try_new(self.program.clone()).unwrap_or(ProgramName::CURL);
+        let args = CommandArgs::try_new(vec![
+            "-q".to_owned(),
+            "-sS".to_owned(),
+            "-X".to_owned(),
+            "POST".to_owned(),
+            "--max-time".to_owned(),
+            request.timeout_secs.into_inner().to_string(),
+            "--write-out".to_owned(),
+            "\n%{http_code}".to_owned(),
+            "-K".to_owned(),
+            "-".to_owned(),
+        ])
+        .unwrap_or_default();
+        let spec = CommandSpec { program, args, stdin, working_dir: None };
 
         let output =
             self.runner.run(&spec).map_err(|err| TransportError::IoFailed(err.to_string()))?;
 
-        if output.exit_code == CURL_EXIT_TIMED_OUT {
+        if output.exit == ProcessExit::Exited(CURL_EXIT_TIMED_OUT) {
             let detail = stderr_detail(&output.stderr, "curl operation timed out");
             return Err(TransportError::TimedOut(detail));
         }
 
-        if output.exit_code != 0 {
+        if !output.exit.is_success() {
             let detail = stderr_detail(&output.stderr, "curl exited with non-zero status");
-            return Err(TransportError::IoFailed(format!(
-                "curl exit code {}: {detail}",
-                output.exit_code
-            )));
+            return Err(TransportError::IoFailed(format!("curl {}: {detail}", output.exit)));
         }
 
         parse_curl_stdout(&output.stdout)
@@ -329,7 +328,9 @@ fn parse_curl_stdout(stdout: &str) -> Result<HttpResponse, TransportError> {
 
 #[cfg(test)]
 mod tests {
-    use symbiote_adapter_cli::{FakeProcessRunner, ProcessError, ProcessOutput};
+    use symbiote_adapter_cli::{
+        ExitCode, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput,
+    };
 
     use super::{
         CurlHttpTransport, FakeHttpTransport, HttpRequest, HttpResponse, HttpTransport,
@@ -472,7 +473,7 @@ mod tests {
                     let specs = transport.runner().recorded();
                     assert_eq!(specs.len(), 1);
                     let spec = &specs[0];
-                    assert_eq!(spec.program, "curl");
+                    assert_eq!(spec.program.as_str(), "curl");
                     assert!(spec.args.contains(&"-K".to_owned()));
                     assert!(spec.args.contains(&"-".to_owned()));
                     assert!(spec.args.contains(&"--max-time".to_owned()));
@@ -518,22 +519,22 @@ mod tests {
                         detail: "missing".to_owned(),
                     });
                     runner.push_output(ProcessOutput {
-                        exit_code: 28,
+                        exit: ProcessExit::Exited(ExitCode::const_new::<28>()),
                         stdout: String::new(),
                         stderr: "Operation timed out".to_owned(),
                     });
                     runner.push_output(ProcessOutput {
-                        exit_code: 28,
+                        exit: ProcessExit::Exited(ExitCode::const_new::<28>()),
                         stdout: String::new(),
                         stderr: "   ".to_owned(),
                     });
                     runner.push_output(ProcessOutput {
-                        exit_code: 7,
+                        exit: ProcessExit::Exited(ExitCode::const_new::<7>()),
                         stdout: String::new(),
                         stderr: "Failed to connect".to_owned(),
                     });
                     runner.push_output(ProcessOutput {
-                        exit_code: 56,
+                        exit: ProcessExit::Exited(ExitCode::const_new::<56>()),
                         stdout: String::new(),
                         stderr: String::new(),
                     });

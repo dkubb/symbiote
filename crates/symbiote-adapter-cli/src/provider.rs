@@ -8,7 +8,7 @@ use core::fmt;
 
 use serde_json::Value;
 
-use crate::runner::CommandSpec;
+use crate::runner::{CommandArgs, CommandSpec, CommandStdin, ProgramName, WorkingDir};
 
 /// Closed set of supported local agent CLI providers.
 #[verin::closed_set]
@@ -154,11 +154,19 @@ pub fn build_command_spec(config: &CliProviderConfig, prompt: &str) -> CommandSp
         }
     };
 
+    let default_program = match config.provider {
+        CliProviderKind::Agy => ProgramName::AGY,
+        CliProviderKind::Codex => ProgramName::CODEX,
+    };
+    let program = ProgramName::try_new(config.program.clone()).unwrap_or(default_program);
+    let working_dir =
+        config.working_dir.as_ref().and_then(|dir| WorkingDir::try_new(dir.clone()).ok());
+
     CommandSpec {
-        program: config.program.clone(),
-        args,
-        stdin,
-        working_dir: config.working_dir.clone(),
+        program,
+        args: CommandArgs::try_new(args).unwrap_or_default(),
+        stdin: CommandStdin::try_new(stdin).unwrap_or_default(),
+        working_dir,
     }
 }
 
@@ -437,10 +445,10 @@ mod tests {
             agy_cfg.working_dir = Some("/workspace/repo".to_owned());
 
             let agy_spec = build_command_spec(&agy_cfg, "--leading-dash prompt");
-            assert_eq!(agy_spec.program, "agy");
+            assert_eq!(agy_spec.program.as_str(), "agy");
             assert_eq!(
-                agy_spec.args,
-                vec![
+                agy_spec.args.as_slice(),
+                &[
                     "--sandbox",
                     "--output-format",
                     "json",
@@ -453,18 +461,21 @@ mod tests {
                     "--print=--leading-dash prompt",
                 ]
             );
-            assert_eq!(agy_spec.stdin, "");
-            assert_eq!(agy_spec.working_dir.as_deref(), Some("/workspace/repo"));
+            assert_eq!(agy_spec.stdin.as_str(), "");
+            assert_eq!(
+                agy_spec.working_dir.as_ref().map(crate::runner::WorkingDir::as_str),
+                Some("/workspace/repo")
+            );
 
             let mut codex_cfg = CliProviderConfig::codex();
             codex_cfg.model = Some("gpt-5.4".to_owned());
             codex_cfg.extra_args = vec!["--skip-git-repo-check".to_owned()];
 
             let codex_spec = build_command_spec(&codex_cfg, "structured prompt");
-            assert_eq!(codex_spec.program, "codex");
+            assert_eq!(codex_spec.program.as_str(), "codex");
             assert_eq!(
-                codex_spec.args,
-                vec![
+                codex_spec.args.as_slice(),
+                &[
                     "exec",
                     "--json",
                     "--ephemeral",
@@ -478,7 +489,7 @@ mod tests {
                     "-",
                 ]
             );
-            assert_eq!(codex_spec.stdin, "structured prompt");
+            assert_eq!(codex_spec.stdin.as_str(), "structured prompt");
             assert_eq!(codex_spec.working_dir, None);
 
             let minimal_agy = build_command_spec(&CliProviderConfig::agy(), "hi");
@@ -685,16 +696,16 @@ mod proptests {
                 let mut agy_cfg = CliProviderConfig::agy();
                 agy_cfg.model.clone_from(&model);
                 let agy_spec = build_command_spec(&agy_cfg, &prompt);
-                prop_assert_eq!(agy_spec.program, "agy");
-                prop_assert_eq!(agy_spec.stdin, "");
+                prop_assert_eq!(agy_spec.program.as_str(), "agy");
+                prop_assert_eq!(agy_spec.stdin.as_str(), "");
                 let expected_flag = format!("--print={prompt}");
                 prop_assert_eq!(agy_spec.args.last().map(String::as_str), Some(expected_flag.as_str()));
 
                 let mut codex_cfg = CliProviderConfig::codex();
                 codex_cfg.model = model;
                 let codex_spec = build_command_spec(&codex_cfg, &prompt);
-                prop_assert_eq!(codex_spec.program, "codex");
-                prop_assert_eq!(codex_spec.stdin, prompt);
+                prop_assert_eq!(codex_spec.program.as_str(), "codex");
+                prop_assert_eq!(codex_spec.stdin.as_str(), prompt.as_str());
                 prop_assert_eq!(codex_spec.args.first().map(String::as_str), Some("exec"));
                 prop_assert_eq!(codex_spec.args.last().map(String::as_str), Some("-"));
             }
