@@ -30,6 +30,9 @@ pub const MAX_REJECTED_EVENTS: usize = DEFAULT_MAX_EVENTS;
 /// Maximum cumulative byte length of all rejected refusal reasons permitted in one durable event log.
 pub const MAX_REJECTED_REASON_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum permitted JSON container nesting depth for persisted records (safely below `serde_json`'s 128 limit).
+pub const MAX_JSON_NESTING_DEPTH: usize = 100;
+
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(serde::Serialize)]
@@ -441,6 +444,45 @@ fn parse_event_log_reader<R: BufRead>(
     Ok(replayed)
 }
 
+fn json_nesting_depth(bytes: &[u8]) -> usize {
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    let mut max_depth = 0usize;
+    for &byte in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+        } else {
+            match byte {
+                b'"' => in_string = true,
+                b'{' | b'[' => {
+                    depth += 1;
+                    max_depth = max_depth.max(depth);
+                }
+                b'}' | b']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    max_depth
+}
+
+fn check_json_nesting_depth(bytes: &[u8], max_depth: usize) -> Result<(), StoreError> {
+    let depth = json_nesting_depth(bytes);
+    if depth > max_depth {
+        return Err(StoreError::Backend(format!(
+            "serialized JSON nesting depth {depth} exceeds maximum {max_depth}"
+        )));
+    }
+    Ok(())
+}
+
 fn encode_jsonl_line<T: serde::Serialize>(
     value: &T,
     max_line_bytes: usize,
@@ -453,6 +495,7 @@ fn encode_jsonl_line<T: serde::Serialize>(
             "serialized event log line exceeds {max_line_bytes} bytes"
         )));
     }
+    check_json_nesting_depth(&bytes, MAX_JSON_NESTING_DEPTH)?;
     Ok(bytes)
 }
 
@@ -538,6 +581,7 @@ fn encode_context_snapshot<T: serde::Serialize>(
             "serialized context store exceeds {max_bytes} bytes"
         )));
     }
+    check_json_nesting_depth(&bytes, MAX_JSON_NESTING_DEPTH)?;
     Ok(bytes)
 }
 
@@ -1197,6 +1241,105 @@ mod tests {
                     Err(StoreError::Backend(msg)) if msg.contains("rejected reason byte total")
                 ));
                 assert_eq!(store.rejected_reasons().len(), 1);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn enforces_json_nesting_depth_and_rejects_misspelled_fact_fields_on_reopen() {
+            let checked = (|| -> Option<()> {
+                // Deeply nested JSON values (past MAX_JSON_NESTING_DEPTH) fail before disk write.
+                let mut deep = serde_json::Value::Null;
+                for _ in 0..=super::super::MAX_JSON_NESTING_DEPTH {
+                    deep = serde_json::Value::Array(vec![deep]);
+                }
+                assert!(matches!(
+                    encode_jsonl_line(&deep, 64 * 1024),
+                    Err(StoreError::Backend(msg)) if msg.contains("nesting depth")
+                ));
+                assert!(matches!(
+                    encode_context_snapshot(&deep, 64 * 1024),
+                    Err(StoreError::Backend(msg)) if msg.contains("nesting depth")
+                ));
+                // Escaped braces inside strings do not count toward JSON container nesting depth.
+                let escaped_braces = format!("\"\\{{{}}}\"", "[".repeat(120));
+                assert!(encode_jsonl_line(&escaped_braces, 1024).is_ok());
+
+                // MAX_COMPOSITE_DEPTH-deep WorkflowNet persists and reopens cleanly.
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let t1 = TransitionId::const_new::<1>();
+                let mut wf = WorkflowNet::try_new(
+                    PetriNet::try_new(
+                        vec![p1, p2],
+                        vec![
+                            Transition::try_atomic(
+                                t1,
+                                vec![InputPort::dependency(p1, None)],
+                                vec![p2],
+                                CapabilityId::const_new::<1>(),
+                            )
+                            .ok()?,
+                        ],
+                    )
+                    .ok()?,
+                    p1,
+                    p2,
+                    Vec::new(),
+                )
+                .ok()?;
+                for _ in 0..symbiote_petri::MAX_COMPOSITE_DEPTH {
+                    let tr = Transition::try_composite(
+                        t1,
+                        vec![InputPort::dependency(p1, None)],
+                        vec![p2],
+                        wf,
+                    )
+                    .ok()?;
+                    wf = WorkflowNet::try_new(
+                        PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?,
+                        p1,
+                        p2,
+                        Vec::new(),
+                    )
+                    .ok()?;
+                }
+                let mut state = ExecutionState::new();
+                let accepted = state
+                    .apply(Proposal::new(
+                        EventId::try_new(1, 1).ok()?,
+                        Command::StartSession {
+                            session: SessionId::const_new::<1>(),
+                            workflow: wf,
+                            initial_context_id: ContextId::const_new::<1>(),
+                            entry_outcome: GuardTag::const_new::<1>(),
+                        },
+                    ))
+                    .ok()?;
+                let deep_dir = TempSessionDir::new("max-composite-depth");
+                let mut store = FileEventLogStore::open(deep_dir.path()).ok()?;
+                assert_eq!(store.persist_accepted(&accepted), Ok(()));
+                drop(store);
+                let reopened = FileEventLogStore::open(deep_dir.path()).ok()?;
+                assert_eq!(reopened.accepted(), &[accepted]);
+                drop(reopened);
+
+                // Misspelling optional `proposed_expansion` in event_log.jsonl fails closed on reopen.
+                let typo_dir = TempSessionDir::new("misspelled-fact-field");
+                fs::create_dir_all(typo_dir.path()).ok()?;
+                fs::write(
+                    typo_dir.path().join(EVENT_LOG_FILE_NAME),
+                    concat!(
+                        r#"{"kind":"accepted","event":{"id":{"producer":1,"seq":1},"payload":{"JobSucceeded":{"job":1,"outcome":1,"output_context_id":1,"proposed_expansoin":null,"causes":[]}},"depth":0}}"#,
+                        "\n"
+                    ),
+                )
+                .ok()?;
+                assert!(matches!(
+                    FileEventLogStore::open(typo_dir.path()),
+                    Err(StoreError::Backend(_))
+                ));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
