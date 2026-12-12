@@ -25,7 +25,7 @@ use symbiote_petri::{
 use symbiote_runtime::{
     ArtifactDigest, ArtifactLookup, ArtifactStatus, ArtifactStore, ArtifactStoreError, Coordinator,
     DeterministicEnv, DispatchedJob, EventLogStore, InMemoryArtifactStore, InMemoryEventLogStore,
-    TickKind, TickOutcome, WorkerError, WorkerPort, WorkerReport,
+    RuntimeError, TickKind, TickOutcome, WorkerError, WorkerPort, WorkerReport,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
@@ -528,15 +528,23 @@ fn recover_adapter_coord<W: WorkerPort<String>>(
     Ok(recovered)
 }
 
-fn finalize_adapter_report<W: WorkerPort<String>>(
+fn finalize_adapter_report<S: EventLogStore, W: WorkerPort<String>>(
     seed: SimSeed,
     ticks: usize,
     crashes_recovered: usize,
     transport_invocations: usize,
-    coord: &AdapterCoordinator<W>,
+    coord: &Coordinator<
+        String,
+        S,
+        InMemoryPatternCatalog<CapabilityId, GuardTag>,
+        SharedWorker<W>,
+        DeterministicEnv,
+        CausalFifoRanker,
+    >,
     exit_tokens: &[symbiote_kernel::KernelToken],
 ) -> Result<AdapterChaosReport, SimError> {
-    let snapshot = coord.store().load_snapshot().unwrap_or_default();
+    let snapshot =
+        coord.store().load_snapshot().map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
     verify_replay_confluence(&snapshot, seed.as_u64() ^ 0x369d_ea0f_31a5_3f85, 8)
         .map_err(SimError::Oracle)
         .map(|conf| {
@@ -992,6 +1000,62 @@ mod tests {
                 }
             });
             assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn finalize_adapter_report_propagates_snapshot_load_error() {
+            use symbiote_adapter_cli::{CliProviderConfig, CliWorkerPort, FakeProcessRunner};
+            use symbiote_atlas::InMemoryPatternCatalog;
+            use symbiote_context::ContextStore;
+            use symbiote_event_log::{Accepted, EventId};
+            use symbiote_kernel::Fact;
+            use symbiote_runtime::{
+                Coordinator, DeterministicEnv, EventLogSnapshot, EventLogStore, RuntimeError,
+                StoreError,
+            };
+            use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
+
+            use super::super::{SharedWorker, finalize_adapter_report};
+            use crate::rng::SimSeed;
+            use crate::scenario::SimError;
+
+            struct FailingSnapshotStore;
+
+            impl EventLogStore for FailingSnapshotStore {
+                fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+                    Err(StoreError::Backend("adapter snapshot read failed".to_owned()))
+                }
+
+                fn persist_accepted(&mut self, _event: &Accepted<Fact>) -> Result<(), StoreError> {
+                    Ok(())
+                }
+
+                fn persist_rejected(
+                    &mut self,
+                    _id: EventId,
+                    _reason: &str,
+                ) -> Result<(), StoreError> {
+                    Ok(())
+                }
+            }
+
+            let port =
+                CliWorkerPort::new(CliProviderConfig::agy(), FakeProcessRunner::new(), Vec::new());
+            let coord = Coordinator::new(
+                FailingSnapshotStore,
+                InMemoryPatternCatalog::new(),
+                SharedWorker::new(port),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            let res = finalize_adapter_report(SimSeed(1), 1, 0, 0, &coord, &[]);
+            assert_eq!(
+                res,
+                Err(SimError::Runtime(RuntimeError::Store(StoreError::Backend(
+                    "adapter snapshot read failed".to_owned(),
+                ))))
+            );
         }
     }
 }

@@ -12,7 +12,8 @@ use symbiote_petri::{
     GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
 };
 use symbiote_runtime::{
-    Coordinator, DeterministicEnv, EventLogStore, InMemoryEventLogStore, TickKind, TickOutcome,
+    Coordinator, DeterministicEnv, EventLogStore, InMemoryEventLogStore, RuntimeError, TickKind,
+    TickOutcome,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
@@ -459,16 +460,26 @@ impl GuardedBranchingScenario {
         Ok(recovered)
     }
 
-    fn finalize(
+    fn finalize<S: EventLogStore>(
         &self,
         seed: SimSeed,
         selection: BranchSelection,
         ticks: usize,
         crashes_recovered: usize,
-        coord: &GuardedCoordinator,
+        coord: &Coordinator<
+            String,
+            S,
+            InMemoryPatternCatalog<CapabilityId, GuardTag>,
+            SimWorker,
+            DeterministicEnv,
+            CausalFifoRanker,
+        >,
         outcome: GuardedOutcome,
     ) -> Result<GuardedBranchReport, SimError> {
-        let snapshot = coord.store().load_snapshot().unwrap_or_default();
+        let snapshot = coord
+            .store()
+            .load_snapshot()
+            .map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
         verify_replay_confluence(
             &snapshot,
             seed.as_u64() ^ 0x2d35_8dcc_aa6c_78a5,
@@ -668,6 +679,64 @@ mod tests {
             // Tick budget enforcement.
             let budget = scenario.with_max_ticks(2).run(SimSeed(0), FaultProfile::clean());
             assert_eq!(budget, Err(SimError::TickBudgetExceeded { limit: 2 }));
+        }
+
+        #[test]
+        fn finalize_propagates_snapshot_load_error() {
+            use symbiote_atlas::InMemoryPatternCatalog;
+            use symbiote_context::ContextStore;
+            use symbiote_event_log::{Accepted, EventId};
+            use symbiote_kernel::Fact;
+            use symbiote_runtime::{
+                Coordinator, DeterministicEnv, EventLogSnapshot, EventLogStore, RuntimeError,
+                StoreError,
+            };
+            use symbiote_scheduler::{CausalFifoRanker, SchedulerPolicy};
+
+            use crate::worker::SimWorker;
+
+            struct FailingSnapshotStore;
+
+            impl EventLogStore for FailingSnapshotStore {
+                fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+                    Err(StoreError::Backend("guarded snapshot read failed".to_owned()))
+                }
+
+                fn persist_accepted(&mut self, _event: &Accepted<Fact>) -> Result<(), StoreError> {
+                    Ok(())
+                }
+
+                fn persist_rejected(
+                    &mut self,
+                    _id: EventId,
+                    _reason: &str,
+                ) -> Result<(), StoreError> {
+                    Ok(())
+                }
+            }
+
+            let coord = Coordinator::new(
+                FailingSnapshotStore,
+                InMemoryPatternCatalog::new(),
+                SimWorker::new(SimSeed(1), FaultProfile::clean()),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            let res = GuardedBranchingScenario::new().finalize(
+                SimSeed(1),
+                BranchSelection::Alpha,
+                1,
+                0,
+                &coord,
+                GuardedOutcome::Stuck { unmatched: Vec::new() },
+            );
+            assert_eq!(
+                res,
+                Err(SimError::Runtime(RuntimeError::Store(StoreError::Backend(
+                    "guarded snapshot read failed".to_owned(),
+                ))))
+            );
         }
     }
 

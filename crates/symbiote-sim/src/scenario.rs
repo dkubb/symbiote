@@ -445,15 +445,25 @@ impl DemoScenario {
         Ok(recovered)
     }
 
-    fn finalize_report(
+    fn finalize_report<S: EventLogStore>(
         &self,
         seed: SimSeed,
         ticks: usize,
         crashes_recovered: usize,
-        coord: &SimCoordinator,
+        coord: &Coordinator<
+            String,
+            S,
+            InMemoryPatternCatalog<CapabilityId, GuardTag>,
+            SimWorker,
+            DeterministicEnv,
+            CausalFifoRanker,
+        >,
         exit_tokens: &[symbiote_kernel::KernelToken],
     ) -> Result<SimReport, SimError> {
-        let snapshot = coord.store().load_snapshot().unwrap_or_default();
+        let snapshot = coord
+            .store()
+            .load_snapshot()
+            .map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
         verify_replay_confluence(
             &snapshot,
             seed.as_u64() ^ 0x51a7_c0de_cafe_beef,
@@ -669,6 +679,53 @@ mod tests {
                 assert_eq!(res, Err(SimError::SessionDidNotComplete(TickKind::Idle)));
             });
             assert_eq!(checked_idle, Some(()));
+        }
+
+        #[test]
+        fn finalize_report_propagates_snapshot_load_error() {
+            use symbiote_context::ContextStore;
+            use symbiote_event_log::{Accepted, EventId};
+            use symbiote_kernel::Fact;
+            use symbiote_runtime::{
+                Coordinator, DeterministicEnv, EventLogSnapshot, EventLogStore, StoreError,
+            };
+            use symbiote_scheduler::{CausalFifoRanker, SchedulerPolicy};
+
+            struct FailingSnapshotStore;
+
+            impl EventLogStore for FailingSnapshotStore {
+                fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+                    Err(StoreError::Backend("snapshot read failed".to_owned()))
+                }
+
+                fn persist_accepted(&mut self, _event: &Accepted<Fact>) -> Result<(), StoreError> {
+                    Ok(())
+                }
+
+                fn persist_rejected(
+                    &mut self,
+                    _id: EventId,
+                    _reason: &str,
+                ) -> Result<(), StoreError> {
+                    Ok(())
+                }
+            }
+
+            let coord = Coordinator::new(
+                FailingSnapshotStore,
+                InMemoryPatternCatalog::new(),
+                SimWorker::new(SimSeed(1), FaultProfile::clean()),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            let res = DemoScenario::new().finalize_report(SimSeed(1), 1, 0, &coord, &[]);
+            assert_eq!(
+                res,
+                Err(SimError::Runtime(RuntimeError::Store(StoreError::Backend(
+                    "snapshot read failed".to_owned(),
+                ))))
+            );
         }
     }
 

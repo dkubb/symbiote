@@ -8,7 +8,8 @@ use symbiote_event_log::EventId;
 use symbiote_kernel::{CapabilityId, ExecutionView, Fact, JobId, JobPhase, SessionId};
 use symbiote_petri::{GuardTag, WorkflowNet};
 use symbiote_runtime::{
-    Coordinator, DeterministicEnv, EventLogStore, InMemoryEventLogStore, TickKind, TickOutcome,
+    Coordinator, DeterministicEnv, EventLogStore, InMemoryEventLogStore, RuntimeError, TickKind,
+    TickOutcome,
 };
 use symbiote_scheduler::{
     CapabilityPriorityRanker, Capacity, CausalFifoRanker, Ranker, SchedulerPolicy,
@@ -291,16 +292,26 @@ impl SchedulerStressScenario {
         Ok(DifferentialPolicyReport { seed, runs })
     }
 
-    fn finalize_policy_run<R: Ranker>(
+    fn finalize_policy_run<S: EventLogStore, R: Ranker>(
         &self,
         seed: SimSeed,
         capacity: Capacity,
         ranker: RankerKind,
         stats: &PolicyStats,
-        coord: &PolicyCoordinator<R>,
+        coord: &Coordinator<
+            String,
+            S,
+            InMemoryPatternCatalog<CapabilityId, GuardTag>,
+            SimWorker,
+            DeterministicEnv,
+            R,
+        >,
         exit_tokens: &[symbiote_kernel::KernelToken],
     ) -> Result<PolicyRunReport, SimError> {
-        let snapshot = coord.store().load_snapshot().unwrap_or_default();
+        let snapshot = coord
+            .store()
+            .load_snapshot()
+            .map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
         verify_replay_confluence(
             &snapshot,
             seed.as_u64() ^ 0x8ebc_6af0_9c88_c6e3,
@@ -502,6 +513,65 @@ mod tests {
                 RankerKind::CausalFifo,
             );
             assert_eq!(budget, Err(SimError::TickBudgetExceeded { limit: 2 }));
+        }
+
+        #[test]
+        fn finalize_policy_run_propagates_snapshot_load_error() {
+            use symbiote_atlas::InMemoryPatternCatalog;
+            use symbiote_context::ContextStore;
+            use symbiote_event_log::{Accepted, EventId};
+            use symbiote_kernel::Fact;
+            use symbiote_runtime::{
+                Coordinator, DeterministicEnv, EventLogSnapshot, EventLogStore, RuntimeError,
+                StoreError,
+            };
+            use symbiote_scheduler::SchedulerPolicy;
+
+            use super::super::PolicyStats;
+            use crate::worker::SimWorker;
+
+            struct FailingSnapshotStore;
+
+            impl EventLogStore for FailingSnapshotStore {
+                fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+                    Err(StoreError::Backend("scheduler snapshot read failed".to_owned()))
+                }
+
+                fn persist_accepted(&mut self, _event: &Accepted<Fact>) -> Result<(), StoreError> {
+                    Ok(())
+                }
+
+                fn persist_rejected(
+                    &mut self,
+                    _id: EventId,
+                    _reason: &str,
+                ) -> Result<(), StoreError> {
+                    Ok(())
+                }
+            }
+
+            let coord = Coordinator::new(
+                FailingSnapshotStore,
+                InMemoryPatternCatalog::new(),
+                SimWorker::new(SimSeed(1), FaultProfile::clean()),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            let res = SchedulerStressScenario::new().finalize_policy_run(
+                SimSeed(1),
+                Capacity::const_new::<1>(),
+                RankerKind::CausalFifo,
+                &PolicyStats::default(),
+                &coord,
+                &[],
+            );
+            assert_eq!(
+                res,
+                Err(SimError::Runtime(RuntimeError::Store(StoreError::Backend(
+                    "scheduler snapshot read failed".to_owned(),
+                ))))
+            );
         }
     }
 
