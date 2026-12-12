@@ -53,6 +53,28 @@ impl ScopeState {
     }
 }
 
+mod sorted_event_ids {
+    use symbiote_event_log::EventId;
+
+    /// Canonical, duplicate-free `EventId` list maintained in ascending `Ord` order.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub(super) struct SortedEventIds(Vec<EventId>);
+
+    impl SortedEventIds {
+        pub(super) fn insert(&mut self, id: EventId) {
+            if let Err(pos) = self.0.binary_search(&id) {
+                self.0.insert(pos, id);
+            }
+        }
+
+        pub(super) fn as_slice(&self) -> &[EventId] {
+            &self.0
+        }
+    }
+}
+
+use sorted_event_ids::SortedEventIds;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct JobState {
     record: JobRecord,
@@ -61,7 +83,7 @@ struct JobState {
     cancel_requested_event: Option<EventId>,
     cancel_acknowledged_event: Option<EventId>,
     retry_evidence_events: BTreeMap<EventId, RetrySafetyEvidence>,
-    late_notifications: Vec<EventId>,
+    late_notifications: SortedEventIds,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1295,7 +1317,7 @@ impl ExecutionState {
             TransitionEffect::SucceedJob(eff) => self.apply_succeed_job(event_id, eff),
             TransitionEffect::RecordLateNotification { job } => {
                 let _ = self.jobs.entry(job).and_modify(|job_state| {
-                    job_state.late_notifications.push(event_id);
+                    job_state.late_notifications.insert(event_id);
                 });
             }
             TransitionEffect::AdmitSplice(eff) => self.apply_admit_splice(event_id, eff),
@@ -1394,7 +1416,7 @@ impl ExecutionState {
                 cancel_requested_event: None,
                 cancel_acknowledged_event: None,
                 retry_evidence_events: BTreeMap::new(),
-                late_notifications: Vec::new(),
+                late_notifications: SortedEventIds::default(),
             },
         ));
     }
@@ -1697,7 +1719,7 @@ impl<'a> ExecutionView<'a> {
         self.state.scopes.get(&scope).map(|s| &s.marking)
     }
 
-    /// Return the `EventId`s of recorded late notifications for `job`.
+    /// Return the `EventId`s of recorded late notifications for `job` in canonical ascending order.
     #[inline]
     #[must_use]
     pub fn late_notifications(&self, job: JobId) -> &'a [EventId] {
@@ -2504,6 +2526,146 @@ mod tests {
                 assert_eq!(checked, Some(()));
             }
         }
+
+        mod late_notifications {
+            use super::*;
+            use crate::domain::FailureKind;
+
+            fn single_atomic_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let t1 = TransitionId::const_new::<1>();
+                Transition::try_atomic(
+                    t1,
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2],
+                    CapabilityId::const_new::<1>(),
+                )
+                .ok()
+                .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok())
+            }
+
+            #[test]
+            fn sorted_event_ids_orders_ascending_and_deduplicates_idempotently() {
+                let events = EventId::try_new(3, 1)
+                    .ok()
+                    .zip(EventId::try_new(2, 2).ok())
+                    .zip(EventId::try_new(2, 1).ok());
+                let checked = events.map(|((e_hi, e_mid), e_lo)| {
+                    let mut ids = crate::state::SortedEventIds::default();
+                    assert_eq!(ids.as_slice(), &[]);
+                    ids.insert(e_hi);
+                    ids.insert(e_lo);
+                    ids.insert(e_mid);
+                    ids.insert(e_mid);
+                    ids.insert(e_lo);
+                    assert_eq!(ids.as_slice(), &[e_lo, e_mid, e_hi]);
+                });
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn converges_to_canonical_event_id_order_across_arrival_orders() {
+                let ids = EventId::try_new(1, 1)
+                    .ok()
+                    .zip(EventId::try_new(1, 2).ok())
+                    .zip(EventId::try_new(1, 3).ok())
+                    .zip(EventId::try_new(2, 1).ok());
+                let late_ids = EventId::try_new(4, 1)
+                    .ok()
+                    .zip(EventId::try_new(3, 2).ok())
+                    .zip(EventId::try_new(2, 2).ok());
+                let checked = single_atomic_workflow().zip(ids).zip(late_ids).map(
+                    |((wf, (((e1, e2), e3), e4)), ((l_hi, l_mid), l_lo))| {
+                        let job = JobId::const_new::<1>();
+                        let mut state = ExecutionState::new();
+                        assert!(
+                            state
+                                .apply(Proposal::new(
+                                    e1,
+                                    Command::StartSession {
+                                        session: SessionId::const_new::<1>(),
+                                        workflow: wf,
+                                        initial_context_id: ContextId::const_new::<1>(),
+                                        entry_outcome: GuardTag::const_new::<1>(),
+                                    },
+                                ))
+                                .is_ok()
+                        );
+                        assert!(
+                            state
+                                .apply(Proposal::new(
+                                    e2,
+                                    Command::CreateJob {
+                                        scope: ROOT_SCOPE_ID,
+                                        job,
+                                        transition: TransitionId::const_new::<1>(),
+                                        selected_indices: vec![0],
+                                    },
+                                ))
+                                .is_ok()
+                        );
+                        assert!(state.apply(Proposal::new(e3, Command::SubmitJob { job })).is_ok());
+                        assert!(
+                            state
+                                .apply(Proposal::new(
+                                    e4,
+                                    Command::ReportFailure { job, reason: FailureKind::TimedOut },
+                                ))
+                                .is_ok()
+                        );
+                        // Apply concurrent late notifications in descending EventId order.
+                        assert!(
+                            state
+                                .apply(Proposal::new(
+                                    l_hi,
+                                    Command::RecordLateNotification {
+                                        job,
+                                        detail: "late-hi".to_owned(),
+                                    },
+                                ))
+                                .is_ok()
+                        );
+                        assert!(
+                            state
+                                .apply(Proposal::new(
+                                    l_mid,
+                                    Command::RecordLateNotification {
+                                        job,
+                                        detail: "late-mid".to_owned(),
+                                    },
+                                ))
+                                .is_ok()
+                        );
+                        assert!(
+                            state
+                                .apply(Proposal::new(
+                                    l_lo,
+                                    Command::RecordLateNotification {
+                                        job,
+                                        detail: "late-lo".to_owned(),
+                                    },
+                                ))
+                                .is_ok()
+                        );
+
+                        let canonical = [l_lo, l_mid, l_hi];
+                        assert_eq!(state.view().late_notifications(job), &canonical);
+
+                        let mut ascending_log = state.event_log().accepted().to_vec();
+                        let len = ascending_log.len();
+                        ascending_log[len - 3..].reverse();
+                        let replayed = ExecutionState::replay(&ascending_log);
+                        assert_eq!(
+                            replayed.map(|s| s.view().late_notifications(job).to_vec()),
+                            Ok(canonical.to_vec())
+                        );
+                    },
+                );
+                assert_eq!(checked, Some(()));
+            }
+        }
     }
 }
 
@@ -2874,6 +3036,101 @@ mod proptests {
                         );
                         prop_assert_eq!(view.pending_splice_admissibility(other_scope, e5), None);
                         prop_assert_eq!(view.pending_splice_admissibility(ROOT_SCOPE_ID, other_ev), None);
+                    }
+                }
+            }
+        }
+
+        mod late_notifications {
+            use std::collections::BTreeSet;
+
+            use super::*;
+            use crate::domain::FailureKind;
+
+            proptest! {
+                #[test]
+                fn returns_canonical_event_id_order_across_arrival_permutations(
+                    raw_late in prop::collection::vec((3u16..=500, 1u64..=10_000), 2..=6),
+                ) {
+                    // Keep distinct producers in generated arrival order so every
+                    // permutation of the late notifications is causally valid.
+                    let mut seen_producers = BTreeSet::new();
+                    let arrival_ids: Vec<EventId> = raw_late
+                        .into_iter()
+                        .filter(|&(p, _)| seen_producers.insert(p))
+                        .filter_map(|(p, s)| EventId::try_new(p, s).ok())
+                        .collect();
+                    let p1 = PlaceId::const_new::<1>();
+                    let p2 = PlaceId::const_new::<2>();
+                    let t1 = TransitionId::const_new::<1>();
+                    let wf = Transition::try_atomic(
+                        t1,
+                        vec![InputPort::dependency(p1, None)],
+                        vec![p2],
+                        CapabilityId::const_new::<1>(),
+                    )
+                    .ok()
+                    .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                    .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
+                    if let (Some(wf), Ok(e1), Ok(e2), Ok(e3), Ok(e4)) = (
+                        wf,
+                        EventId::try_new(1, 1),
+                        EventId::try_new(1, 2),
+                        EventId::try_new(1, 3),
+                        EventId::try_new(2, 1),
+                    ) {
+                        let job = JobId::const_new::<1>();
+                        let mut state = ExecutionState::new();
+                        let started = state.apply(Proposal::new(
+                            e1,
+                            Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: wf,
+                                initial_context_id: ContextId::const_new::<1>(),
+                                entry_outcome: GuardTag::const_new::<1>(),
+                            },
+                        ));
+                        let created = state.apply(Proposal::new(
+                            e2,
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job,
+                                transition: t1,
+                                selected_indices: vec![0],
+                            },
+                        ));
+                        let submitted = state.apply(Proposal::new(e3, Command::SubmitJob { job }));
+                        let failed = state.apply(Proposal::new(
+                            e4,
+                            Command::ReportFailure { job, reason: FailureKind::TimedOut },
+                        ));
+                        prop_assert!(started.is_ok());
+                        prop_assert!(created.is_ok());
+                        prop_assert!(submitted.is_ok());
+                        prop_assert!(failed.is_ok());
+                        for &late_id in &arrival_ids {
+                            let recorded = state.apply(Proposal::new(
+                                late_id,
+                                Command::RecordLateNotification {
+                                    job,
+                                    detail: "late".to_owned(),
+                                },
+                            ));
+                            prop_assert!(recorded.is_ok());
+                        }
+
+                        let mut expected = arrival_ids;
+                        expected.sort();
+                        prop_assert_eq!(state.view().late_notifications(job), expected.as_slice());
+
+                        let mut reversed = state.event_log().accepted().to_vec();
+                        let tail_start = reversed.len() - expected.len();
+                        reversed[tail_start..].reverse();
+                        let replayed = ExecutionState::replay(&reversed);
+                        prop_assert_eq!(
+                            replayed.map(|s| s.view().late_notifications(job).to_vec()),
+                            Ok(expected)
+                        );
                     }
                 }
             }

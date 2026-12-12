@@ -1194,11 +1194,11 @@ mod tests {
             );
         }
 
-        /// Minimal reproducer for sibling bug 3: concurrent `LateNotificationRecorded`
-        /// facts on the same terminal `Job` both replay cleanly under `Fact::causes()`
-        /// yet diverge in `ExecutionView::late_notifications`.
+        /// Regression test for sibling bug 3: concurrent `LateNotificationRecorded`
+        /// facts on the same terminal `Job` replay cleanly under `Fact::causes()`
+        /// and converge to identical canonical `EventId` order in
+        /// `ExecutionView::late_notifications`.
         #[test]
-        #[ignore = "blocked on concurrent late-notification view confluence"]
         fn concurrent_late_notifications_converge_to_identical_view() {
             let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok();
             let ctx = ContextId::const_new::<1>();
