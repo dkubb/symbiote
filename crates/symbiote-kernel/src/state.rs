@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use symbiote_context::{Context, ContextId, ContextStore, EffectiveInput};
-use symbiote_event_log::{Accepted, CausalDepth, EventId, EventLog, Proposal, Refusal};
+use symbiote_event_log::{
+    Accepted, CausalDepth, DEFAULT_MAX_EVENTS, EventId, EventLog, Proposal, Refusal,
+};
 use symbiote_petri::{
     FireError, GuardTag, GuardedToken, InputPort, Marking, PetriNet, PlaceId, PortKind,
     SplicedWorkflowNet, Transition, TransitionBody, TransitionId, WorkflowNet,
@@ -360,14 +362,29 @@ impl ExecutionState {
         }
     }
 
-    /// Reconstruct an entire [`ExecutionState`] purely from accepted [`Fact`]s.
+    /// Reconstruct an entire [`ExecutionState`] purely from accepted [`Fact`]s
+    /// using [`DEFAULT_MAX_EVENTS`] as the `EventLog` event limit.
     ///
     /// # Errors
     ///
     /// Returns [`KernelError`] when any fact violates kernel transition laws,
     /// causal `EventLog` admission, or recorded `CausalDepth`.
     pub fn replay(events: &[Accepted<Fact>]) -> Result<Self, KernelError> {
-        let mut state = Self::new();
+        Self::replay_with_max_events(events, DEFAULT_MAX_EVENTS)
+    }
+
+    /// Reconstruct an entire [`ExecutionState`] purely from accepted [`Fact`]s
+    /// with an explicit `EventLog` event limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelError`] when any fact violates kernel transition laws,
+    /// causal `EventLog` admission, `max_events` capacity, or recorded `CausalDepth`.
+    pub fn replay_with_max_events(
+        events: &[Accepted<Fact>],
+        max_events: usize,
+    ) -> Result<Self, KernelError> {
+        let mut state = Self::with_max_events(max_events);
         for event in events {
             let event_id = event.id();
             let fact = event.payload();
@@ -2230,35 +2247,54 @@ mod tests {
             .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
         let e1 = EventId::try_new(1, 1).ok();
         let e2 = EventId::try_new(1, 2).ok();
-        let checked =
-            wf.zip(e1.zip(e2)).map(|(wf, (e1, e2))| {
-                let mut state = ExecutionState::with_max_events(1);
-                let cmd = Command::StartSession {
-                    session: SessionId::const_new::<1>(),
-                    workflow: wf,
-                    initial_context_id: ContextId::const_new::<1>(),
-                    entry_outcome: GuardTag::const_new::<1>(),
-                };
-                let witnessed = state.validate_command(e1, cmd.clone()).ok();
-                assert_eq!(witnessed.as_ref().map(super::WitnessedTransition::event_id), Some(e1));
-                assert!(witnessed.as_ref().is_some_and(|w| matches!(
+        let checked = wf.zip(e1.zip(e2)).map(|(wf, (e1, e2))| {
+            let mut state = ExecutionState::with_max_events(1);
+            let cmd = Command::StartSession {
+                session: SessionId::const_new::<1>(),
+                workflow: wf,
+                initial_context_id: ContextId::const_new::<1>(),
+                entry_outcome: GuardTag::const_new::<1>(),
+            };
+            let witnessed = state.validate_command(e1, cmd.clone()).ok();
+            assert_eq!(witnessed.as_ref().map(super::WitnessedTransition::event_id), Some(e1));
+            assert!(
+                witnessed.as_ref().is_some_and(|w| matches!(
                     w.fact(),
                     crate::protocol::Fact::SessionStarted { .. }
-                )));
+                ))
+            );
 
-                assert!(state.apply(Proposal::new(e1, cmd)).is_ok());
-                // Second event exceeds max_events = 1 and is refused without mutating state.
-                let create = Command::CreateJob {
-                    scope: ROOT_SCOPE_ID,
-                    job: JobId::const_new::<1>(),
-                    transition: t1,
-                    selected_indices: vec![0],
-                };
-                assert_eq!(state.apply(Proposal::new(e2, create)), Err(Refusal::CapacityExceeded));
-                assert_eq!(state.view().job(JobId::const_new::<1>()), None);
-                assert_eq!(state.view().scope_revision(ROOT_SCOPE_ID), Some(INITIAL_REVISION_ID));
-                assert!(state.view().scope_marking(ROOT_SCOPE_ID).is_some());
-            });
+            assert!(state.apply(Proposal::new(e1, cmd)).is_ok());
+            // Second event exceeds max_events = 1 and is refused without mutating state.
+            let create = Command::CreateJob {
+                scope: ROOT_SCOPE_ID,
+                job: JobId::const_new::<1>(),
+                transition: t1,
+                selected_indices: vec![0],
+            };
+            assert_eq!(state.apply(Proposal::new(e2, create)), Err(Refusal::CapacityExceeded));
+            assert_eq!(state.view().job(JobId::const_new::<1>()), None);
+            assert_eq!(state.view().scope_revision(ROOT_SCOPE_ID), Some(INITIAL_REVISION_ID));
+            assert!(state.view().scope_marking(ROOT_SCOPE_ID).is_some());
+
+            // Replay with explicit max_events preserves capacity and still refuses e2.
+            let replayed = ExecutionState::replay_with_max_events(state.event_log().accepted(), 1);
+            assert_eq!(replayed.as_ref().map(|s| s.event_log().max_events()), Ok(1));
+            assert_eq!(
+                replayed.map(|mut restored_state| {
+                    restored_state.apply(Proposal::new(
+                        e2,
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: JobId::const_new::<1>(),
+                            transition: t1,
+                            selected_indices: vec![0],
+                        },
+                    ))
+                }),
+                Ok(Err(Refusal::CapacityExceeded))
+            );
+        });
         assert_eq!(checked, Some(()));
     }
 
@@ -3883,6 +3919,65 @@ mod proptests {
                             ExecutionState::replay(&history),
                             Err(KernelError::ReplayLogMismatch(e3))
                         );
+                    }
+                }
+            }
+
+            #[test]
+            fn replay_with_max_events_enforces_and_preserves_capacity(
+                max_events in 0usize..=8,
+                session_raw in 1u64..=1_000,
+            ) {
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let t1 = TransitionId::const_new::<1>();
+                let wf = Transition::try_atomic(
+                    t1,
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2],
+                    CapabilityId::const_new::<1>(),
+                )
+                .ok()
+                .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
+                if let (Some(wf), Ok(session), Ok(e1), Ok(e2), Ok(e3)) = (
+                    wf,
+                    SessionId::try_new(session_raw),
+                    EventId::try_new(1, 1),
+                    EventId::try_new(1, 2),
+                    EventId::try_new(1, 3),
+                ) {
+                    let job = JobId::const_new::<1>();
+                    let mut state = ExecutionState::with_max_events(max_events.max(3));
+                    let s1 = state.apply(Proposal::new(
+                        e1,
+                        Command::StartSession {
+                            session,
+                            workflow: wf,
+                            initial_context_id: ContextId::const_new::<1>(),
+                            entry_outcome: GuardTag::const_new::<1>(),
+                        },
+                    ));
+                    let s2 = state.apply(Proposal::new(
+                        e2,
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job,
+                            transition: t1,
+                            selected_indices: vec![0],
+                        },
+                    ));
+                    let s3 = state.apply(Proposal::new(e3, Command::SubmitJob { job }));
+                    prop_assert!(s1.is_ok() && s2.is_ok() && s3.is_ok());
+
+                    let events = state.event_log().accepted();
+                    let replayed = ExecutionState::replay_with_max_events(events, max_events);
+                    if max_events < events.len() {
+                        let expected_fail_id = events[max_events].id();
+                        prop_assert_eq!(replayed, Err(KernelError::ReplayLogMismatch(expected_fail_id)));
+                    } else {
+                        prop_assert_eq!(replayed.as_ref().map(|s| s.event_log().max_events()), Ok(max_events));
+                        prop_assert_eq!(replayed, Ok(state));
                     }
                 }
             }

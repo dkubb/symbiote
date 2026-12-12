@@ -1945,6 +1945,17 @@ fn kernel_09_replay_rejects_tampered_causal_depth() -> TestResult {
         ExecutionState::replay(&tampered_history),
         Err(KernelError::ReplayLogMismatch(ev(1, 3)?))
     );
+
+    // Custom max_events preserves capacity on replay and rejects logs exceeding the bound.
+    let replayed_exact = ExecutionState::replay_with_max_events(valid_events, 3)?;
+    assert_eq!(replayed_exact.event_log().max_events(), 3);
+    assert_eq!(
+        ExecutionState::replay_with_max_events(valid_events, 2),
+        Err(KernelError::ReplayLogMismatch(ev(1, 3)?))
+    );
+    let large_cap = symbiote_event_log::DEFAULT_MAX_EVENTS + 1;
+    let replayed_large = ExecutionState::replay_with_max_events(valid_events, large_cap)?;
+    assert_eq!(replayed_large.event_log().max_events(), large_cap);
     Ok(())
 }
 
