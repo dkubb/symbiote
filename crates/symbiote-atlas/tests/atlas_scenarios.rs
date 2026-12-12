@@ -2,19 +2,25 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "serde")]
 use core::str::FromStr;
 use std::error::Error;
 
+#[cfg(feature = "serde")]
+use symbiote_atlas::PatternJson;
+#[cfg(feature = "schemars")]
+use symbiote_atlas::pattern_json_schema;
 use symbiote_atlas::{
     CatalogError, CombinatorError, InMemoryPatternCatalog, JoinerMode, MAX_FAN_OUT_BRANCHES,
-    Pattern, PatternCatalog, PatternId, PatternJson, PatternVersion, composite_step, fan_out_join,
-    fan_out_join_place_count, guarded_branch, guarded_branch_place_count, pattern_json_schema,
-    sequence, sequence_place_count, with_terminal_branch,
+    Pattern, PatternCatalog, PatternId, PatternVersion, composite_step, fan_out_join,
+    fan_out_join_place_count, guarded_branch, guarded_branch_place_count, sequence,
+    sequence_place_count, with_terminal_branch,
 };
 use symbiote_petri::{
-    ColoredToken, GuardTag, InputPort, MAX_PLACES, PetriNet, PlaceId, PortKind, Transition,
-    TransitionBody, TransitionId, WorkflowNet,
+    ColoredToken, GuardTag, MAX_PLACES, PlaceId, PortKind, TransitionBody, TransitionId,
 };
+#[cfg(feature = "serde")]
+use symbiote_petri::{InputPort, PetriNet, Transition, WorkflowNet};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -56,6 +62,7 @@ fn atlas_03_pattern_version_bounds_and_next_version() -> TestResult {
 }
 
 /// Scenario `@ATLAS-04`: `Pattern` round-trips through JSON and preserves identity, version, and `WorkflowNet`.
+#[cfg(feature = "serde")]
 #[test]
 fn atlas_04_pattern_json_round_trip() -> TestResult {
     let p1 = PlaceId::const_new::<1>();
@@ -81,6 +88,7 @@ fn atlas_04_pattern_json_round_trip() -> TestResult {
 }
 
 /// Scenario `@ATLAS-05`: `Pattern` JSON deserialization rejects unknown fields and invalid `WorkflowNet` payloads.
+#[cfg(feature = "serde")]
 #[test]
 fn atlas_05_pattern_json_rejects_unknown_fields_and_invalid_workflows() {
     let unknown_field = r#"{
@@ -140,6 +148,7 @@ fn atlas_05_pattern_json_rejects_unknown_fields_and_invalid_workflows() {
 }
 
 /// Scenario `@ATLAS-06`: `pattern_json_schema` exports a closed JSON Schema for `Pattern`.
+#[cfg(feature = "schemars")]
 #[test]
 fn atlas_06_pattern_json_schema_exports_closed_object() {
     let schema = pattern_json_schema::<String, GuardTag>();
@@ -265,8 +274,12 @@ fn atlas_10_composite_step_combinator() -> TestResult {
         PatternVersion::const_new::<1>(),
         outer,
     );
-    let json = PatternJson::try_new(pattern.to_json()?)?;
-    assert_eq!(Pattern::<String>::from_json(&json)?, pattern);
+    assert_eq!(pattern.id().as_str(), "core/nested_review");
+    #[cfg(feature = "serde")]
+    {
+        let json = PatternJson::try_new(pattern.to_json()?)?;
+        assert_eq!(Pattern::<String>::from_json(&json)?, pattern);
+    }
     Ok(())
 }
 

@@ -108,6 +108,11 @@ impl<A, G> Pattern<A, G> {
     )
 )]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schemars", schemars(deny_unknown_fields))]
+#[cfg_attr(
+    not(feature = "serde"),
+    expect(dead_code, reason = "fields exist to derive JsonSchema when serde is disabled")
+)]
 struct RawPattern<A, G = GuardTag> {
     id: PatternId,
     version: PatternVersion,
@@ -170,9 +175,9 @@ mod tests {
     use alloc::vec;
     use core::str::FromStr;
 
-    use symbiote_petri::{
-        GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
-    };
+    #[cfg(feature = "schemars")]
+    use symbiote_petri::GuardTag;
+    use symbiote_petri::{InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet};
 
     #[cfg(feature = "schemars")]
     use super::pattern_json_schema;
@@ -402,14 +407,10 @@ mod tests {
 #[cfg(test)]
 mod proptests {
     use alloc::borrow::ToOwned;
-    use alloc::string::String;
-    use alloc::vec;
 
     use proptest::prelude::*;
-    use symbiote_petri::{InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet};
 
-    use super::{Pattern, PatternJson};
-    use crate::id::{PatternId, PatternVersion};
+    use super::PatternJson;
 
     mod pattern_json {
         use super::*;
@@ -428,11 +429,18 @@ mod proptests {
         }
     }
 
+    #[cfg(feature = "serde")]
     mod pattern {
+        use alloc::string::String;
+        use alloc::vec;
+
+        use symbiote_petri::{InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet};
+
         use super::*;
+        use crate::id::{PatternId, PatternVersion};
+        use crate::pattern::Pattern;
 
         proptest! {
-            #[cfg(feature = "serde")]
             #[test]
             fn json_round_trip_preserves_pattern(
                 raw_id in "[a-z0-9_/-]{1,32}",

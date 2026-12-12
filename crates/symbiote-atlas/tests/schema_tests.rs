@@ -269,3 +269,38 @@ fn mixed_pattern_pairs_generate_distinct_defs_and_validate_both_orders() {
         assert!(serde_json::from_value::<GuardMix>(json!([tag_pat, tag_pat])).is_err());
     }
 }
+
+#[test]
+fn pattern_and_nested_object_schemas_close_additional_properties_without_serde() {
+    let schema = pattern_json_schema::<String, GuardTag>();
+    let root = schema.as_value();
+    assert_eq!(root.get("additionalProperties").and_then(Value::as_bool), Some(false));
+
+    let defs = root.get("$defs").and_then(Value::as_object);
+    for def_name in ["InputPort", "PetriNet", "Transition", "WorkflowNet"] {
+        assert_eq!(
+            defs.and_then(|m| m.get(def_name))
+                .and_then(|s| s.get("additionalProperties"))
+                .and_then(Value::as_bool),
+            Some(false),
+            "expected additionalProperties: false on $defs/{def_name}"
+        );
+    }
+
+    let valid = sample_pattern_json(&json!("work"), &json!(null));
+    assert!(validate_schema(&schema, &valid));
+
+    let mut top_extra = valid.clone();
+    if let Some(obj) = top_extra.as_object_mut() {
+        drop(obj.insert("extra".to_owned(), json!(true)));
+    }
+    assert!(!validate_schema(&schema, &top_extra));
+
+    let mut nested_extra = valid;
+    if let Some(port) = nested_extra.pointer_mut("/workflow/net/transitions/0/inputs/0")
+        && let Some(obj) = port.as_object_mut()
+    {
+        drop(obj.insert("extra".to_owned(), json!(true)));
+    }
+    assert!(!validate_schema(&schema, &nested_extra));
+}
