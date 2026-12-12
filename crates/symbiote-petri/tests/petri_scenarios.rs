@@ -6,9 +6,10 @@ use std::error::Error;
 
 use proptest::prelude::*;
 use symbiote_petri::{
-    ColoredToken, FireError, GuardTag, InputPort, MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, MAX_PLACES,
-    MAX_TRANSITIONS, Marking, PetriNet, PetriNetError, PlaceId, PortKind, SpliceError, Transition,
-    TransitionBody, TransitionError, TransitionId, WorkflowNet, WorkflowNetError,
+    ColoredToken, FireError, GuardTag, InputPort, MAX_COMPOSITE_DEPTH, MAX_INPUT_PORTS,
+    MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS, Marking, PetriNet, PetriNetError, PlaceId,
+    PortKind, SpliceError, Transition, TransitionBody, TransitionError, TransitionId, WorkflowNet,
+    WorkflowNetError,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -1083,6 +1084,40 @@ fn petri_12_splice_rejects_bound_overflows() -> TestResult {
             .to_string()
             .contains("spliced transition count")
     );
+    Ok(())
+}
+
+#[test]
+fn transition_enforces_max_composite_depth() -> TestResult {
+    let mut current: WorkflowNet<u16> = {
+        let tr = Transition::try_atomic(t(1), vec![dep_un(p(1))], vec![p(2)], 1_u16)?;
+        WorkflowNet::try_new(PetriNet::try_new(vec![p(1), p(2)], vec![tr])?, p(1), p(2), vec![])?
+    };
+    assert_eq!(current.composite_depth(), 0);
+
+    for expected_depth in 1..=MAX_COMPOSITE_DEPTH {
+        let tr = Transition::try_composite(t(1), vec![dep_un(p(1))], vec![p(2)], current)?;
+        current = WorkflowNet::try_new(
+            PetriNet::try_new(vec![p(1), p(2)], vec![tr])?,
+            p(1),
+            p(2),
+            vec![],
+        )?;
+        assert_eq!(current.composite_depth(), expected_depth);
+    }
+
+    // Wrapping one level deeper fails closed with CompositeDepthExceeded.
+    let too_deep = Transition::try_composite(t(1), vec![dep_un(p(1))], vec![p(2)], current);
+    assert_eq!(
+        too_deep,
+        Err(TransitionError::CompositeDepthExceeded {
+            depth: MAX_COMPOSITE_DEPTH + 1,
+            max: MAX_COMPOSITE_DEPTH,
+        })
+    );
+    if let Err(err) = too_deep {
+        assert!(err.to_string().contains("composite workflow nesting depth"));
+    }
     Ok(())
 }
 

@@ -6,7 +6,7 @@ use core::fmt;
 
 use crate::id::{GuardTag, PlaceId, TransitionId, WorkflowEndpoints};
 use crate::marking::Marking;
-use crate::net::PetriNet;
+use crate::net::{PetriNet, TransitionBody};
 use crate::proofs::count_place_occurrences;
 
 /// Rejection returned when a `WorkflowNet` violates endpoint, `Terminal`, or reachability rules.
@@ -235,6 +235,20 @@ impl<A, G> WorkflowNet<A, G> {
     #[must_use]
     pub fn is_terminal(&self, place: PlaceId) -> bool {
         self.terminals.contains(&place)
+    }
+
+    /// Return the maximum composite nesting depth contained in this `WorkflowNet`.
+    ///
+    /// A flat `WorkflowNet` with only atomic transitions has depth `0`.
+    #[must_use]
+    pub fn composite_depth(&self) -> usize {
+        let mut max_depth = 0;
+        for transition in self.net.transitions() {
+            if let TransitionBody::Composite(child) = transition.body() {
+                max_depth = max_depth.max(child.composite_depth() + 1);
+            }
+        }
+        max_depth
     }
 
     /// Construct an initial `Marking` holding one `Token` at `entry`.

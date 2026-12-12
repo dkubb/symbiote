@@ -22,6 +22,9 @@ pub const MAX_INPUT_PORTS: usize = 64;
 /// Maximum number of output places permitted on one `Transition`.
 pub const MAX_OUTPUT_PLACES: usize = 64;
 
+/// Maximum composite `WorkflowNet` nesting depth permitted on one `Transition`.
+pub const MAX_COMPOSITE_DEPTH: usize = 16;
+
 /// Rejection returned when a `Transition` violates its structural bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransitionError {
@@ -41,6 +44,13 @@ pub enum TransitionError {
         /// Maximum permitted output places.
         max: usize,
     },
+    /// Composite `WorkflowNet` nesting depth exceeds `MAX_COMPOSITE_DEPTH`.
+    CompositeDepthExceeded {
+        /// Resulting composite nesting depth.
+        depth: usize,
+        /// Maximum permitted composite nesting depth.
+        max: usize,
+    },
 }
 
 impl fmt::Display for TransitionError {
@@ -52,6 +62,9 @@ impl fmt::Display for TransitionError {
             }
             Self::TooManyOutputs { count, max } => {
                 write!(f, "transition output place count {count} exceeds maximum {max}")
+            }
+            Self::CompositeDepthExceeded { depth, max } => {
+                write!(f, "composite workflow nesting depth {depth} exceeds maximum {max}")
             }
         }
     }
@@ -111,6 +124,15 @@ impl<A, G> Transition<A, G> {
                 count: outputs.len(),
                 max: MAX_OUTPUT_PLACES,
             });
+        }
+        if let TransitionBody::Composite(child) = &body {
+            let depth = child.composite_depth() + 1;
+            if depth > MAX_COMPOSITE_DEPTH {
+                return Err(TransitionError::CompositeDepthExceeded {
+                    depth,
+                    max: MAX_COMPOSITE_DEPTH,
+                });
+            }
         }
         Ok(Self { id, inputs, outputs, body })
     }
