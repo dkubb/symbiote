@@ -38,6 +38,7 @@ pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
     check_no_personal_paths(repo_root)?;
     check_tests_before_proptests(repo_root)?;
     check_verus_feature_forwarding(repo_root)?;
+    check_no_load_snapshot_unwrap_or_default(repo_root)?;
     Ok(())
 }
 
@@ -847,6 +848,131 @@ fn try_finish_toml_string_array(buf: &str) -> Option<Vec<String>> {
     Some(items)
 }
 
+/// Ban `.load_snapshot().unwrap_or_default()` across `crates/` and `apps/` so
+/// storage read errors are never silently replaced with an empty snapshot.
+pub(crate) fn check_no_load_snapshot_unwrap_or_default(repo_root: &Path) -> Result<(), String> {
+    for root in ["crates", "apps"] {
+        let mut files = Vec::new();
+        collect_files(&repo_root.join(root), &mut files)?;
+        files.sort();
+        for file in files {
+            if file.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let content = fs::read_to_string(&file)
+                .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
+            if let Some(line_num) = find_load_snapshot_unwrap_or_default(&content) {
+                return Err(format!(
+                    "forbidden `.load_snapshot().unwrap_or_default()` found in `{}:{line_num}`",
+                    file.display(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SimpleToken {
+    Dot,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    Ident(String),
+    Other,
+}
+
+fn tokenize_rust_code(source: &str) -> Vec<(SimpleToken, usize)> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut line = 1usize;
+    let mut tokens = Vec::new();
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            if b == b'\n' {
+                line += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some((next_i, added_lines)) = try_skip_comment(bytes, i) {
+            i = next_i;
+            line += added_lines;
+            continue;
+        }
+        if let Some((next_i, added_lines)) = try_skip_literal_or_raw_ident(source, i) {
+            tokens.push((SimpleToken::Other, line));
+            i = next_i;
+            line += added_lines;
+            continue;
+        }
+        match b {
+            b'.' => {
+                tokens.push((SimpleToken::Dot, line));
+                i += 1;
+            }
+            b'(' => {
+                tokens.push((SimpleToken::LParen, line));
+                i += 1;
+            }
+            b')' => {
+                tokens.push((SimpleToken::RParen, line));
+                i += 1;
+            }
+            b'{' => {
+                tokens.push((SimpleToken::LBrace, line));
+                i += 1;
+            }
+            b'}' => {
+                tokens.push((SimpleToken::RBrace, line));
+                i += 1;
+            }
+            _ if is_ident_start(b) => {
+                let start = i;
+                let ident_line = line;
+                i += 1;
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                tokens.push((SimpleToken::Ident(source[start..i].to_owned()), ident_line));
+            }
+            _ => {
+                tokens.push((SimpleToken::Other, line));
+                i += 1;
+            }
+        }
+    }
+
+    tokens
+}
+
+fn find_load_snapshot_unwrap_or_default(source: &str) -> Option<usize> {
+    let tokens = tokenize_rust_code(source);
+    for window in tokens.windows(8) {
+        let matched = matches!(
+            (&window[0].0, &window[1].0, &window[2].0, &window[3].0, &window[4].0, &window[5].0, &window[6].0, &window[7].0),
+            (
+                SimpleToken::Dot,
+                SimpleToken::Ident(m1),
+                SimpleToken::LParen,
+                SimpleToken::RParen,
+                SimpleToken::Dot,
+                SimpleToken::Ident(m2),
+                SimpleToken::LParen,
+                SimpleToken::RParen,
+            ) if m1 == "load_snapshot" && m2 == "unwrap_or_default"
+        );
+        if matched {
+            return Some(window[1].1);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -854,11 +980,12 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        CONTEXT_SENSITIVE_SYNONYMS, check_glossary_forbidden_synonyms, check_no_personal_paths,
+        CONTEXT_SENSITIVE_SYNONYMS, check_glossary_forbidden_synonyms,
+        check_no_load_snapshot_unwrap_or_default, check_no_personal_paths,
         check_tests_before_proptests, check_tests_before_proptests_in_source,
         check_verus_feature_forwarding, extract_rust_doc_comment_line,
-        find_glossary_synonym_in_line, find_personal_path_in_line, parse_crate_verus_manifest,
-        parse_glossary_forbidden_synonyms,
+        find_glossary_synonym_in_line, find_load_snapshot_unwrap_or_default,
+        find_personal_path_in_line, parse_crate_verus_manifest, parse_glossary_forbidden_synonyms,
     };
 
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1220,6 +1347,44 @@ symbiote-kernel = { path = "../symbiote-kernel" }
         )?;
         assert_eq!(check_verus_feature_forwarding(&dir.path), Ok(()));
 
+        Ok(())
+    }
+
+    #[test]
+    fn load_snapshot_default_detector_catches_single_and_multiline_calls() {
+        assert_eq!(
+            find_load_snapshot_unwrap_or_default(
+                "let s = store.load_snapshot().unwrap_or_default();"
+            ),
+            Some(1)
+        );
+        let multiline =
+            "let s = coord\n    .store()\n    .load_snapshot()\n    .unwrap_or_default();\n";
+        assert_eq!(find_load_snapshot_unwrap_or_default(multiline), Some(3));
+
+        let safe = concat!(
+            "// coord.store().load_snapshot().unwrap_or_default();\n",
+            "let note = \".load_snapshot().unwrap_or_default()\";\n",
+            "let snap = coord.store().load_snapshot()?;\n",
+        );
+        assert_eq!(find_load_snapshot_unwrap_or_default(safe), None);
+    }
+
+    #[test]
+    fn load_snapshot_default_check_scans_crates_and_apps() -> Result<(), String> {
+        let dir = TempDir::new("load-snapshot")?;
+        dir.write(
+            "crates/demo/src/lib.rs",
+            "fn ok(s: &S) -> Result<T, E> { s.load_snapshot() }\n",
+        )?;
+        dir.write("apps/cli/src/main.rs", "fn main() {}\n")?;
+        assert_eq!(check_no_load_snapshot_unwrap_or_default(&dir.path), Ok(()));
+
+        dir.write(
+            "apps/cli/src/main.rs",
+            "fn bad(s: &S) { let _ = s.load_snapshot().unwrap_or_default(); }\n",
+        )?;
+        assert!(check_no_load_snapshot_unwrap_or_default(&dir.path).is_err());
         Ok(())
     }
 }
