@@ -637,11 +637,50 @@ fn poll_stream_slot<T>(
     }
 }
 
-fn take_ready_bytes(slot: &mut Option<StreamSlot<Vec<u8>>>) -> Result<Vec<u8>, ProcessError> {
+fn take_ready_bytes(slot: &mut Option<StreamSlot<Vec<u8>>>) -> Vec<u8> {
     match slot.take() {
-        Some(StreamSlot::Ready(Ok(bytes))) => Ok(bytes),
-        Some(StreamSlot::Ready(Err(err))) => Err(ProcessError::IoFailed(err.to_string())),
-        _ => Ok(Vec::new()),
+        Some(StreamSlot::Ready(Ok(bytes))) => bytes,
+        _ => Vec::new(),
+    }
+}
+
+struct StreamSlots {
+    stdin: Option<StreamSlot<()>>,
+    stdout: Option<StreamSlot<Vec<u8>>>,
+    stderr: Option<StreamSlot<Vec<u8>>>,
+}
+
+impl StreamSlots {
+    fn clear(&mut self) {
+        self.stdin = None;
+        self.stdout = None;
+        self.stderr = None;
+    }
+
+    fn poll_all(&mut self) -> Result<bool, ProcessError> {
+        let stdin_ready = poll_stream_slot(&mut self.stdin, "stdin")?;
+        if let Some(StreamSlot::Ready(Err(err))) = &self.stdin
+            && err.kind() != io::ErrorKind::BrokenPipe
+        {
+            return Err(ProcessError::IoFailed(err.to_string()));
+        }
+
+        let stdout_ready = poll_stream_slot(&mut self.stdout, "stdout")?;
+        if let Some(StreamSlot::Ready(Err(err))) = &self.stdout {
+            return Err(ProcessError::IoFailed(err.to_string()));
+        }
+
+        let stderr_ready = poll_stream_slot(&mut self.stderr, "stderr")?;
+        if let Some(StreamSlot::Ready(Err(err))) = &self.stderr {
+            return Err(ProcessError::IoFailed(err.to_string()));
+        }
+
+        Ok(stdin_ready && stdout_ready && stderr_ready)
+    }
+
+    fn take_ready_outputs(&mut self) -> (Vec<u8>, Vec<u8>) {
+        self.stdin = None;
+        (take_ready_bytes(&mut self.stdout), take_ready_bytes(&mut self.stderr))
     }
 }
 
@@ -665,88 +704,69 @@ impl ManagedChild for Child {
     }
 }
 
-enum ChildLifecycle<C> {
+enum ActiveChild<C> {
     Running(C),
     Exited(ProcessExit),
-    Completed,
 }
 
 struct ManagedProcess<C> {
-    lifecycle: ChildLifecycle<C>,
-    stdin_state: Option<StreamSlot<()>>,
-    stdout_state: Option<StreamSlot<Vec<u8>>>,
-    stderr_state: Option<StreamSlot<Vec<u8>>>,
+    lifecycle: Option<ActiveChild<C>>,
+    streams: StreamSlots,
 }
 
 impl<C> ManagedProcess<C> {
-    fn clear_streams(&mut self) {
-        self.stdin_state = None;
-        self.stdout_state = None;
-        self.stderr_state = None;
-    }
-
     const fn is_active(&self) -> bool {
-        !matches!(self.lifecycle, ChildLifecycle::Completed)
+        self.lifecycle.is_some()
     }
 }
 
 impl<C: ManagedChild> ManagedProcess<C> {
     fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
-        let exit = match &mut self.lifecycle {
-            ChildLifecycle::Completed => {
-                return Err(ProcessError::IoFailed("process handle already completed".to_owned()));
+        let Some(active) = self.lifecycle.as_mut() else {
+            return Err(ProcessError::IoFailed("process handle already completed".to_owned()));
+        };
+
+        let mut streams_ready = match self.streams.poll_all() {
+            Ok(ready) => ready,
+            Err(err) => {
+                if let ActiveChild::Running(child) = active {
+                    kill_and_reap(child);
+                }
+                self.lifecycle = None;
+                self.streams.clear();
+                return Err(err);
             }
-            ChildLifecycle::Exited(exit) => *exit,
-            ChildLifecycle::Running(child) => {
+        };
+
+        let exit = match active {
+            ActiveChild::Running(child) => {
                 let Some(exit) =
                     child.try_wait_exit().map_err(|err| ProcessError::IoFailed(err.to_string()))?
                 else {
                     return Ok(None);
                 };
-                self.lifecycle = ChildLifecycle::Exited(exit);
+                *active = ActiveChild::Exited(exit);
+                if !streams_ready {
+                    streams_ready = match self.streams.poll_all() {
+                        Ok(ready) => ready,
+                        Err(err) => {
+                            self.lifecycle = None;
+                            self.streams.clear();
+                            return Err(err);
+                        }
+                    };
+                }
                 exit
             }
+            ActiveChild::Exited(exit) => *exit,
         };
 
-        let stdin_ready = match poll_stream_slot(&mut self.stdin_state, "stdin") {
-            Ok(ready) => ready,
-            Err(err) => {
-                self.lifecycle = ChildLifecycle::Completed;
-                self.clear_streams();
-                return Err(err);
-            }
-        };
-        let stdout_ready = match poll_stream_slot(&mut self.stdout_state, "stdout") {
-            Ok(ready) => ready,
-            Err(err) => {
-                self.lifecycle = ChildLifecycle::Completed;
-                self.clear_streams();
-                return Err(err);
-            }
-        };
-        let stderr_ready = match poll_stream_slot(&mut self.stderr_state, "stderr") {
-            Ok(ready) => ready,
-            Err(err) => {
-                self.lifecycle = ChildLifecycle::Completed;
-                self.clear_streams();
-                return Err(err);
-            }
-        };
-
-        if !stdin_ready || !stdout_ready || !stderr_ready {
+        if !streams_ready {
             return Ok(None);
         }
 
-        self.lifecycle = ChildLifecycle::Completed;
-        if let Some(StreamSlot::Ready(Err(err))) = self.stdin_state.take()
-            && err.kind() != io::ErrorKind::BrokenPipe
-        {
-            self.clear_streams();
-            return Err(ProcessError::IoFailed(err.to_string()));
-        }
-
-        let stdout_bytes = take_ready_bytes(&mut self.stdout_state)?;
-        let stderr_bytes = take_ready_bytes(&mut self.stderr_state)?;
+        self.lifecycle = None;
+        let (stdout_bytes, stderr_bytes) = self.streams.take_ready_outputs();
 
         Ok(Some(ProcessOutput {
             exit,
@@ -756,24 +776,17 @@ impl<C: ManagedChild> ManagedProcess<C> {
     }
 
     fn kill(&mut self) -> Result<(), ProcessError> {
-        match &mut self.lifecycle {
-            ChildLifecycle::Running(child) => {
-                if let Err(err) = child.send_kill()
-                    && err.kind() != io::ErrorKind::InvalidInput
-                {
-                    return Err(ProcessError::IoFailed(err.to_string()));
-                }
-                drop(child.wait_reap());
-                self.lifecycle = ChildLifecycle::Completed;
-                self.clear_streams();
-                Ok(())
+        if let Some(ActiveChild::Running(child)) = self.lifecycle.as_mut() {
+            if let Err(err) = child.send_kill()
+                && err.kind() != io::ErrorKind::InvalidInput
+            {
+                return Err(ProcessError::IoFailed(err.to_string()));
             }
-            ChildLifecycle::Exited(_) | ChildLifecycle::Completed => {
-                self.lifecycle = ChildLifecycle::Completed;
-                self.clear_streams();
-                Ok(())
-            }
+            drop(child.wait_reap());
         }
+        self.lifecycle = None;
+        self.streams.clear();
+        Ok(())
     }
 }
 
@@ -908,10 +921,12 @@ impl ProcessSpawner for StdProcessRunner {
 
         Ok(StdSpawnedProcess {
             inner: ManagedProcess {
-                lifecycle: ChildLifecycle::Running(child),
-                stdin_state,
-                stdout_state,
-                stderr_state,
+                lifecycle: Some(ActiveChild::Running(child)),
+                streams: StreamSlots {
+                    stdin: stdin_state,
+                    stdout: stdout_state,
+                    stderr: stderr_state,
+                },
             },
         })
     }
@@ -1588,6 +1603,96 @@ mod tests {
                 assert_eq!(checked, Some(()));
             }
 
+            #[test]
+            fn rejects_running_child_stdout_and_stderr_overflow_while_ignoring_sigpipe() {
+                let mut spawner = StdProcessRunner::new();
+                let stdout_spec = sample_spec(
+                    "/bin/sh",
+                    &[
+                        "-c",
+                        "trap '' PIPE; dd if=/dev/zero bs=65536 count=65 2>/dev/null; exec sleep 30",
+                    ],
+                    "",
+                );
+                let stderr_spec = sample_spec(
+                    "/bin/sh",
+                    &[
+                        "-c",
+                        "trap '' PIPE; exec 3>&2; dd if=/dev/zero bs=65536 count=65 2>/dev/null >&3; exec 3>&-; exec sleep 30",
+                    ],
+                    "",
+                );
+                let checked = stdout_spec.zip(stderr_spec).map(|(out_spec, err_spec)| {
+                    for overflow_spec in [out_spec, err_spec] {
+                        let started = Instant::now();
+                        let child_handle = spawner.spawn(&overflow_spec);
+                        assert!(child_handle.is_ok());
+                        if let Ok(mut handle) = child_handle {
+                            let outcome = poll_until_done(&mut handle, Duration::from_secs(5));
+                            assert!(started.elapsed() < Duration::from_secs(5));
+                            assert!(matches!(
+                                outcome,
+                                Err(ProcessError::IoFailed(ref detail)) if detail.contains("byte limit")
+                            ));
+                            assert!(handle.try_wait().is_err());
+                        }
+                    }
+                });
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn preserves_early_stdout_eof_buffered_before_child_exits() {
+                let mut spawner = StdProcessRunner::new();
+                let spec = sample_spec(
+                    "/bin/sh",
+                    &["-c", "printf 'early-eof'; exec 1>&-; sleep 0.15"],
+                    "",
+                );
+                let checked = spec.map(|eof_spec| {
+                    let child_handle = spawner.spawn(&eof_spec);
+                    assert!(child_handle.is_ok());
+                    if let Ok(mut handle) = child_handle {
+                        let mut saw_pending = false;
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        let mut final_output = None;
+                        while Instant::now() < deadline {
+                            match handle.try_wait() {
+                                Ok(None) => {
+                                    saw_pending = true;
+                                    thread::sleep(Duration::from_millis(10));
+                                }
+                                Ok(Some(output)) => {
+                                    final_output = Some(output);
+                                    break;
+                                }
+                                Err(err) => {
+                                    assert_eq!(
+                                        Err::<ProcessOutput, _>(err),
+                                        Ok(ProcessOutput {
+                                            exit: ProcessExit::SUCCESS,
+                                            stdout: String::new(),
+                                            stderr: String::new(),
+                                        })
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                        assert!(saw_pending);
+                        assert_eq!(
+                            final_output,
+                            Some(ProcessOutput {
+                                exit: ProcessExit::SUCCESS,
+                                stdout: "early-eof".to_owned(),
+                                stderr: String::new(),
+                            })
+                        );
+                    }
+                });
+                assert_eq!(checked, Some(()));
+            }
+
             struct FakeManagedChild {
                 try_wait_outcomes: std::collections::VecDeque<std::io::Result<Option<ProcessExit>>>,
                 kill_outcomes: std::collections::VecDeque<std::io::Result<()>>,
@@ -1615,7 +1720,7 @@ mod tests {
                 use std::io;
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
-                use super::super::super::{ChildLifecycle, ManagedProcess, StreamSlot};
+                use super::super::super::{ActiveChild, ManagedProcess, StreamSlot, StreamSlots};
 
                 let wait_calls = Arc::new(AtomicUsize::new(0));
                 let child = FakeManagedChild {
@@ -1627,10 +1732,12 @@ mod tests {
                     wait_calls: Arc::clone(&wait_calls),
                 };
                 let mut managed = ManagedProcess {
-                    lifecycle: ChildLifecycle::Running(child),
-                    stdin_state: None,
-                    stdout_state: Some(StreamSlot::Ready(Ok(b"preserved-stdout".to_vec()))),
-                    stderr_state: Some(StreamSlot::Ready(Ok(b"preserved-stderr".to_vec()))),
+                    lifecycle: Some(ActiveChild::Running(child)),
+                    streams: StreamSlots {
+                        stdin: None,
+                        stdout: Some(StreamSlot::Ready(Ok(b"preserved-stdout".to_vec()))),
+                        stderr: Some(StreamSlot::Ready(Ok(b"preserved-stderr".to_vec()))),
+                    },
                 };
 
                 assert!(matches!(
@@ -1638,16 +1745,16 @@ mod tests {
                     Err(ProcessError::IoFailed(ref detail)) if detail.contains("EPERM")
                 ));
                 assert!(managed.is_active());
-                assert!(managed.stdout_state.is_some());
-                assert!(managed.stderr_state.is_some());
+                assert!(managed.streams.stdout.is_some());
+                assert!(managed.streams.stderr.is_some());
                 assert_eq!(wait_calls.load(Ordering::Acquire), 0);
                 assert_eq!(managed.try_wait(), Ok(None));
 
                 assert_eq!(managed.kill(), Ok(()));
                 assert_eq!(wait_calls.load(Ordering::Acquire), 1);
                 assert!(!managed.is_active());
-                assert!(managed.stdout_state.is_none());
-                assert!(managed.stderr_state.is_none());
+                assert!(managed.streams.stdout.is_none());
+                assert!(managed.streams.stderr.is_none());
                 assert!(managed.try_wait().is_err());
             }
 
@@ -1657,7 +1764,7 @@ mod tests {
                 use std::io;
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
-                use super::super::super::{ChildLifecycle, ManagedProcess, StreamSlot};
+                use super::super::super::{ActiveChild, ManagedProcess, StreamSlot, StreamSlots};
 
                 let wait_calls = Arc::new(AtomicUsize::new(0));
                 let child = FakeManagedChild {
@@ -1669,10 +1776,12 @@ mod tests {
                     wait_calls: Arc::clone(&wait_calls),
                 };
                 let mut managed = ManagedProcess {
-                    lifecycle: ChildLifecycle::Running(child),
-                    stdin_state: None,
-                    stdout_state: Some(StreamSlot::Ready(Ok(b"real-stdout".to_vec()))),
-                    stderr_state: Some(StreamSlot::Ready(Ok(b"real-stderr".to_vec()))),
+                    lifecycle: Some(ActiveChild::Running(child)),
+                    streams: StreamSlots {
+                        stdin: None,
+                        stdout: Some(StreamSlot::Ready(Ok(b"real-stdout".to_vec()))),
+                        stderr: Some(StreamSlot::Ready(Ok(b"real-stderr".to_vec()))),
+                    },
                 };
 
                 assert!(matches!(
@@ -1698,7 +1807,9 @@ mod tests {
                 use std::io;
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
-                use super::super::super::{ChildLifecycle, ManagedProcess, kill_and_reap};
+                use super::super::super::{
+                    ActiveChild, ManagedProcess, StreamSlots, kill_and_reap,
+                };
 
                 let wait_calls = Arc::new(AtomicUsize::new(0));
                 let child = FakeManagedChild {
@@ -1710,10 +1821,8 @@ mod tests {
                     wait_calls: Arc::clone(&wait_calls),
                 };
                 let mut managed = ManagedProcess {
-                    lifecycle: ChildLifecycle::Running(child),
-                    stdin_state: None,
-                    stdout_state: None,
-                    stderr_state: None,
+                    lifecycle: Some(ActiveChild::Running(child)),
+                    streams: StreamSlots { stdin: None, stdout: None, stderr: None },
                 };
 
                 assert_eq!(managed.kill(), Ok(()));
