@@ -2863,6 +2863,7 @@ fn kernel_13_reject_splice_resolves_revision_space_exhaustion_across_scopes() ->
     ));
     assert_eq!(d.state.view().pending_expansions(), Vec::new());
     assert_eq!(d.state.view().scope_revision(child_scope), Some(RevisionId::MAX));
+    assert_eq!(d.state.view().highest_revision(), RevisionId::MAX);
     assert_eq!(d.state.view().scope_revision(ROOT_SCOPE_ID), Some(INITIAL_REVISION_ID));
 
     let accepted = d.state.event_log().accepted();

@@ -1849,6 +1849,13 @@ impl<'a> ExecutionView<'a> {
         self.state.scopes.get(&scope).map(|s| s.active_revision)
     }
 
+    /// Return the highest `RevisionId` assigned across all scopes in this `Session`.
+    #[inline]
+    #[must_use]
+    pub const fn highest_revision(&self) -> RevisionId {
+        self.state.highest_revision
+    }
+
     /// Borrow the current active `WorkflowNet` for `scope`, if it exists.
     #[inline]
     #[must_use]
@@ -2169,6 +2176,7 @@ mod tests {
         assert_eq!(view.root_exit_tokens(), Vec::new());
         assert_eq!(view.job(JobId::const_new::<1>()), None);
         assert_eq!(view.scope_revision(ROOT_SCOPE_ID), None);
+        assert_eq!(view.highest_revision(), INITIAL_REVISION_ID);
         assert_eq!(view.scope_workflow(ROOT_SCOPE_ID), None);
         assert_eq!(view.scope_marking(ROOT_SCOPE_ID), None);
         assert_eq!(view.scope_output_state(ROOT_SCOPE_ID), None);
