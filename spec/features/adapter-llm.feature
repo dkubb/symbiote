@@ -29,7 +29,7 @@ Feature: OpenResponses HTTP provider adapter for Symbiote
     @ALLM-03
     Scenario: Coordinator fails a Job with ValidationRejected when provider output violates wire or domain rules
       Given a Coordinator wired with OpenResponsesWorkerPort over FakeHttpTransport
-      When FakeHttpTransport returns malformed JSON, an out-of-range GuardTag, an invalid inline WorkflowNet, or a ContentPartDto::Refusal
+      When FakeHttpTransport returns malformed JSON, positional JSON arrays, duplicate JSON object keys, a non-assistant or incomplete output message, an out-of-range GuardTag, an invalid inline WorkflowNet, or a ContentPartDto::Refusal
       Then OpenResponsesWorkerPort reports WorkerReport::Failed with FailureKind::ValidationRejected
       And Coordinator admits JobFailed without mutating any downstream Place Marking
 

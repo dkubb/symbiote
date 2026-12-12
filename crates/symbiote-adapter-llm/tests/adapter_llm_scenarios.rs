@@ -227,9 +227,7 @@ fn allm_02_coordinator_drives_open_responses_session_with_inline_workflow_splice
     assert_eq!(checked, Some(()));
 }
 
-/// Bound to `spec/features/adapter-llm.feature` (`@ALLM-03`).
-#[test]
-fn allm_03_malformed_and_refused_outputs_fail_closed_with_validation_rejected() {
+fn malformed_open_responses_bodies() -> Vec<String> {
     let invalid_inline = json!({
         "outcome": 1,
         "context_delta": [],
@@ -254,14 +252,59 @@ fn allm_03_malformed_and_refused_outputs_fail_closed_with_validation_rejected() 
     })
     .to_string();
 
-    let bad_bodies = [
+    let positional_outer = json!([
+        "resp_pos",
+        "completed",
+        [{
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": r#"{"outcome":1,"context_delta":["accepted"]}"#}]
+        }],
+        null
+    ])
+    .to_string();
+    let user_role_body = json!({
+        "id": "resp_user",
+        "status": "completed",
+        "output": [{
+            "type": "message",
+            "role": "user",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": r#"{"outcome":1,"context_delta":["accepted"]}"#}]
+        }]
+    })
+    .to_string();
+    let incomplete_msg_body = json!({
+        "id": "resp_msg_inc",
+        "status": "completed",
+        "output": [{
+            "type": "message",
+            "role": "assistant",
+            "status": "incomplete",
+            "content": [{"type": "output_text", "text": r#"{"outcome":1,"context_delta":["accepted"]}"#}]
+        }]
+    })
+    .to_string();
+    let dup_key_body = r#"{"id":"resp_dup","status":"completed","output":[{"type":"message","role":"user","role":"assistant","status":"completed","content":[{"type":"output_text","text":"{\"outcome\":1,\"context_delta\":[\"accepted\"]}"}]}]}"#.to_owned();
+
+    vec![
         "not-json-at-all".to_owned(),
         completed_response_json(r#"{"outcome":0,"context_delta":[]}"#),
         completed_response_json(&invalid_inline),
         refusal_body,
-    ];
+        positional_outer,
+        completed_response_json(r#"[1,["accepted"],null]"#),
+        user_role_body,
+        incomplete_msg_body,
+        dup_key_body,
+    ]
+}
 
-    for (idx, body) in bad_bodies.into_iter().enumerate() {
+/// Bound to `spec/features/adapter-llm.feature` (`@ALLM-03`).
+#[test]
+fn allm_03_malformed_and_refused_outputs_fail_closed_with_validation_rejected() {
+    for (idx, body) in malformed_open_responses_bodies().into_iter().enumerate() {
         let checked = default_config()
             .zip(single_step_workflow(CapabilityId::const_new::<1>()))
             .and_then(|(cfg, wf)| {
@@ -279,6 +322,7 @@ fn allm_03_malformed_and_refused_outputs_fail_closed_with_validation_rejected() 
                 let terminal = drive_until_quiescent(&mut coord, 16)?;
                 assert_eq!(terminal, TickOutcome::Idle);
                 assert!(!coord.view().is_root_exited());
+                assert_eq!(coord.view().pending_expansions().len(), 0);
                 assert_eq!(
                     coord.view().job(JobId::const_new::<1>()).map(|r| r.phase),
                     Some(JobPhase::Failed)

@@ -68,7 +68,12 @@ fn translate_http_response(job_id: JobId, response: &HttpResponse) -> WorkerRepo
         Err(GatewayError::ApiError { .. } | GatewayError::IncompleteStatus(_)) => {
             return WorkerReport::Failed { job: job_id, reason: FailureKind::CapabilityError };
         }
-        Err(GatewayError::Refusal(_) | GatewayError::MissingOutputText) => {
+        Err(
+            GatewayError::Refusal(_)
+            | GatewayError::MissingOutputText
+            | GatewayError::UnexpectedMessageRole(_)
+            | GatewayError::IncompleteMessageStatus(_),
+        ) => {
             return WorkerReport::Failed { job: job_id, reason: FailureKind::ValidationRejected };
         }
     };

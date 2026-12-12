@@ -5,6 +5,7 @@
 //! internal domain types.
 
 use core::fmt;
+use std::collections::BTreeSet;
 
 use serde_json::{Map, Value};
 use symbiote_adapter_cli::{PromptText, provider_response_json_schema};
@@ -103,7 +104,7 @@ impl TextFormatDto {
 }
 
 /// External 1:1 wire DTO for `POST <base_url>/responses` JSON responses.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ResponsesResponseDto {
     /// Provider-assigned response identifier.
     pub id: String,
@@ -118,22 +119,27 @@ pub struct ResponsesResponseDto {
 }
 
 /// External 1:1 wire DTO for one element of [`ResponsesResponseDto::output`].
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum OutputItemDto {
     /// Assistant message output carrying typed [`ContentPartDto`] entries.
     Message {
+        /// Optional message author role (must be absent or `"assistant"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        /// Optional per-message lifecycle status (must be absent or `"completed"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
         /// Ordered content parts inside the assistant message.
         #[serde(default)]
         content: Vec<ContentPartDto>,
     },
     /// Non-message output entry (such as `"reasoning"`) safely ignored by extraction.
-    #[serde(other)]
     Other,
 }
 
 /// External 1:1 wire DTO for one content fragment inside [`OutputItemDto::Message`].
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentPartDto {
     /// Assistant text fragment (`"type": "output_text"`).
@@ -147,18 +153,307 @@ pub enum ContentPartDto {
         refusal: String,
     },
     /// Unknown non-text content part ignored during text extraction.
-    #[serde(other)]
     Other,
 }
 
 /// External 1:1 wire DTO for [`ResponsesResponseDto::error`].
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ApiErrorDto {
     /// Optional provider error code.
     #[serde(default)]
     pub code: Option<String>,
     /// Diagnostic error message reported by the provider.
     pub message: String,
+}
+
+struct StrictJsonValue(Value);
+
+impl<'de> serde::Deserialize<'de> for StrictJsonValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct StrictJsonVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for StrictJsonVisitor {
+            type Value = StrictJsonValue;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Bool(v)))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Number(v.into())))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Number(v.into())))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                serde_json::Number::from_f64(v)
+                    .map(|n| StrictJsonValue(Value::Number(n)))
+                    .ok_or_else(|| E::custom("non-finite JSON number"))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::String(v.to_owned())))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Null))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element::<StrictJsonValue>()? {
+                    items.push(item.0);
+                }
+                Ok(StrictJsonValue(Value::Array(items)))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut obj = Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if obj.contains_key(&key) {
+                        return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
+                    }
+                    let value = map.next_value::<StrictJsonValue>()?;
+                    drop(obj.insert(key, value.0));
+                }
+                Ok(StrictJsonValue(Value::Object(obj)))
+            }
+        }
+
+        deserializer.deserialize_any(StrictJsonVisitor)
+    }
+}
+
+fn decode_optional_string_field<E: serde::de::Error>(
+    map: &mut Map<String, Value>,
+    field: &'static str,
+) -> Result<Option<String>, E> {
+    match map.remove(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text)),
+        Some(_) => Err(E::custom(format!("expected string or null for `{field}`"))),
+    }
+}
+
+fn decode_required_string_field<E: serde::de::Error>(
+    map: &mut Map<String, Value>,
+    field: &'static str,
+) -> Result<String, E> {
+    match map.remove(field) {
+        Some(Value::String(text)) => Ok(text),
+        None => Err(E::missing_field(field)),
+        Some(_) => Err(E::custom(format!("expected string for `{field}`"))),
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ContentPartDto {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ContentPartVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ContentPartVisitor {
+            type Value = ContentPartDto;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a ContentPartDto JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut obj = Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if obj.contains_key(&key) {
+                        return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
+                    }
+                    let value = map.next_value::<StrictJsonValue>()?;
+                    drop(obj.insert(key, value.0));
+                }
+
+                let part_type = decode_required_string_field(&mut obj, "type")?;
+                match part_type.as_str() {
+                    "output_text" => {
+                        let text = decode_required_string_field(&mut obj, "text")?;
+                        Ok(ContentPartDto::OutputText { text })
+                    }
+                    "refusal" => {
+                        let refusal = decode_required_string_field(&mut obj, "refusal")?;
+                        Ok(ContentPartDto::Refusal { refusal })
+                    }
+                    _ => Ok(ContentPartDto::Other),
+                }
+            }
+        }
+
+        deserializer.deserialize_map(ContentPartVisitor)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for OutputItemDto {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct OutputItemVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for OutputItemVisitor {
+            type Value = OutputItemDto;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an OutputItemDto JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut obj = Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if obj.contains_key(&key) {
+                        return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
+                    }
+                    let value = map.next_value::<StrictJsonValue>()?;
+                    drop(obj.insert(key, value.0));
+                }
+
+                let item_type = decode_required_string_field(&mut obj, "type")?;
+                if item_type != "message" {
+                    return Ok(OutputItemDto::Other);
+                }
+
+                let role = decode_optional_string_field(&mut obj, "role")?;
+                let status = decode_optional_string_field(&mut obj, "status")?;
+                let content = match obj.remove("content") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(raw_content) => serde_json::from_value::<Vec<ContentPartDto>>(raw_content)
+                        .map_err(serde::de::Error::custom)?,
+                };
+
+                Ok(OutputItemDto::Message { role, status, content })
+            }
+        }
+
+        deserializer.deserialize_map(OutputItemVisitor)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ApiErrorDto {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ApiErrorVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ApiErrorVisitor {
+            type Value = ApiErrorDto;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an ApiErrorDto JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut seen = BTreeSet::new();
+                let mut code: Option<Option<String>> = None;
+                let mut message: Option<String> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
+                    }
+                    match key.as_str() {
+                        "code" => code = Some(map.next_value()?),
+                        "message" => message = Some(map.next_value()?),
+                        _ => {
+                            drop(map.next_value::<StrictJsonValue>()?);
+                        }
+                    }
+                }
+
+                let message = message.ok_or_else(|| serde::de::Error::missing_field("message"))?;
+                Ok(ApiErrorDto { code: code.unwrap_or(None), message })
+            }
+        }
+
+        deserializer.deserialize_map(ApiErrorVisitor)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ResponsesResponseDto {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ResponsesResponseVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ResponsesResponseVisitor {
+            type Value = ResponsesResponseDto;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a ResponsesResponseDto JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut seen = BTreeSet::new();
+                let mut id: Option<String> = None;
+                let mut status: Option<String> = None;
+                let mut output: Option<Vec<OutputItemDto>> = None;
+                let mut error: Option<Option<ApiErrorDto>> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
+                    }
+                    match key.as_str() {
+                        "id" => id = Some(map.next_value()?),
+                        "status" => status = Some(map.next_value()?),
+                        "output" => output = Some(map.next_value()?),
+                        "error" => error = Some(map.next_value()?),
+                        _ => {
+                            drop(map.next_value::<StrictJsonValue>()?);
+                        }
+                    }
+                }
+
+                let id = id.ok_or_else(|| serde::de::Error::missing_field("id"))?;
+                let status = status.ok_or_else(|| serde::de::Error::missing_field("status"))?;
+                Ok(ResponsesResponseDto {
+                    id,
+                    status,
+                    output: output.unwrap_or_default(),
+                    error: error.unwrap_or(None),
+                })
+            }
+        }
+
+        deserializer.deserialize_map(ResponsesResponseVisitor)
+    }
 }
 
 /// Typed fail-closed error returned when extracting text from [`ResponsesResponseDto`] fails.
@@ -173,6 +468,10 @@ pub enum GatewayError {
     },
     /// Response reported a `status` other than `"completed"`.
     IncompleteStatus(String),
+    /// An output message declared a `role` other than `"assistant"`.
+    UnexpectedMessageRole(String),
+    /// An output message declared a `status` other than `"completed"`.
+    IncompleteMessageStatus(String),
     /// Assistant message contained a [`ContentPartDto::Refusal`] entry.
     Refusal(String),
     /// Completed response contained no non-empty [`ContentPartDto::OutputText`].
@@ -190,6 +489,12 @@ impl fmt::Display for GatewayError {
             }
             Self::IncompleteStatus(status) => {
                 write!(f, "provider response status `{status}` is not completed")
+            }
+            Self::UnexpectedMessageRole(role) => {
+                write!(f, "provider output message role `{role}` is not assistant")
+            }
+            Self::IncompleteMessageStatus(status) => {
+                write!(f, "provider output message status `{status}` is not completed")
             }
             Self::Refusal(detail) => write!(f, "provider refused request: {detail}"),
             Self::MissingOutputText => {
@@ -248,9 +553,19 @@ pub fn extract_output_text(response: &ResponsesResponseDto) -> Result<String, Ga
 
     let mut combined = String::new();
     for output_entry in &response.output {
-        let OutputItemDto::Message { content } = output_entry else {
+        let OutputItemDto::Message { role, status, content } = output_entry else {
             continue;
         };
+        if let Some(role) = role
+            && role != "assistant"
+        {
+            return Err(GatewayError::UnexpectedMessageRole(role.clone()));
+        }
+        if let Some(status) = status
+            && status != "completed"
+        {
+            return Err(GatewayError::IncompleteMessageStatus(status.clone()));
+        }
         for part in content {
             match part {
                 ContentPartDto::Refusal { refusal } => {
@@ -295,6 +610,8 @@ mod tests {
                 },
                 GatewayError::ApiError { code: None, message: "internal failure".to_owned() },
                 GatewayError::IncompleteStatus("incomplete".to_owned()),
+                GatewayError::UnexpectedMessageRole("user".to_owned()),
+                GatewayError::IncompleteMessageStatus("incomplete".to_owned()),
                 GatewayError::Refusal("policy".to_owned()),
                 GatewayError::MissingOutputText,
             ];
@@ -452,6 +769,8 @@ mod tests {
                 id: "resp_inc".to_owned(),
                 status: "incomplete".to_owned(),
                 output: vec![OutputItemDto::Message {
+                    role: Some("assistant".to_owned()),
+                    status: Some("completed".to_owned()),
                     content: vec![ContentPartDto::OutputText { text: "partial".to_owned() }],
                 }],
                 error: None,
@@ -461,10 +780,42 @@ mod tests {
                 Err(GatewayError::IncompleteStatus("incomplete".to_owned()))
             );
 
+            let user_role_resp = ResponsesResponseDto {
+                id: "resp_user".to_owned(),
+                status: "completed".to_owned(),
+                output: vec![OutputItemDto::Message {
+                    role: Some("user".to_owned()),
+                    status: Some("completed".to_owned()),
+                    content: vec![ContentPartDto::OutputText { text: "spoof".to_owned() }],
+                }],
+                error: None,
+            };
+            assert_eq!(
+                extract_output_text(&user_role_resp),
+                Err(GatewayError::UnexpectedMessageRole("user".to_owned()))
+            );
+
+            let incomplete_msg_resp = ResponsesResponseDto {
+                id: "resp_msg_inc".to_owned(),
+                status: "completed".to_owned(),
+                output: vec![OutputItemDto::Message {
+                    role: Some("assistant".to_owned()),
+                    status: Some("incomplete".to_owned()),
+                    content: vec![ContentPartDto::OutputText { text: "partial".to_owned() }],
+                }],
+                error: None,
+            };
+            assert_eq!(
+                extract_output_text(&incomplete_msg_resp),
+                Err(GatewayError::IncompleteMessageStatus("incomplete".to_owned()))
+            );
+
             let refusal_resp = ResponsesResponseDto {
                 id: "resp_ref".to_owned(),
                 status: "completed".to_owned(),
                 output: vec![OutputItemDto::Message {
+                    role: None,
+                    status: None,
                     content: vec![ContentPartDto::Refusal { refusal: "cannot comply".to_owned() }],
                 }],
                 error: None,
@@ -480,6 +831,8 @@ mod tests {
                 output: vec![
                     OutputItemDto::Other,
                     OutputItemDto::Message {
+                        role: None,
+                        status: None,
                         content: vec![
                             ContentPartDto::Other,
                             ContentPartDto::OutputText { text: "   \n  ".to_owned() },
@@ -489,6 +842,58 @@ mod tests {
                 error: None,
             };
             assert_eq!(extract_output_text(&reasoning_only), Err(GatewayError::MissingOutputText));
+        }
+
+        #[test]
+        fn rejects_positional_arrays_duplicate_keys_and_invalid_item_shapes() {
+            // Positional arrays for ResponsesResponseDto, OutputItemDto, ContentPartDto, ApiErrorDto.
+            for bad_json in [
+                r#"["r","completed",[],null]"#,
+                r#"{"id":"r","status":"completed","output":[["message",[]]]}"#,
+                r#"{"id":"r","status":"completed","output":[{"type":"message","content":[["output_text","hi"]]}]}"#,
+                r#"{"id":"r","status":"failed","error":["code","msg"]}"#,
+                r#"{"id":"r","id":"r2","status":"completed"}"#,
+                r#"{"id":"r","status":"completed","meta":{"a":1,"a":2}}"#,
+                r#"{"id":"r","status":"completed","output":[{"type":"message","role":"user","role":"assistant","content":[]}]}"#,
+                r#"{"id":"r","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"a","text":"b"}]}]}"#,
+                r#"{"id":"r","status":"failed","error":{"message":"a","message":"b"}}"#,
+                r#"{"id":"r","status":"failed","error":{"code":null,"message":"a","extra":{"x":1,"x":2}}}"#,
+                r#"{"id":"r","status":"failed","error":{}}"#,
+                r#"{"status":"completed"}"#,
+                r#"{"id":"r"}"#,
+                r#"{"id":"r","status":"completed","output":[{"content":[]}]}"#,
+                r#"{"id":"r","status":"completed","output":[{"type":123}]}"#,
+                r#"{"id":"r","status":"completed","output":[{"type":"message","role":123}]}"#,
+                r#"{"id":"r","status":"completed","output":[{"type":"message","status":123}]}"#,
+                r#"{"id":"r","status":"completed","output":[{"type":"message","content":"not-array"}]}"#,
+                r#"{"id":"r","status":"completed","output":[{"type":"message","content":[{"text":"missing-type"}]}]}"#,
+                r#"{"id":"r","status":"completed","output":[{"type":"message","content":[{"type":"output_text"}]}]}"#,
+                r#"{"id":"r","status":"completed","output":[{"type":"message","content":[{"type":"refusal","refusal":42}]}]}"#,
+            ] {
+                assert!(
+                    serde_json::from_str::<ResponsesResponseDto>(bad_json).is_err(),
+                    "expected error decoding {bad_json}"
+                );
+            }
+
+            // Explicit assistant/completed metadata round-trips and unknown primitives pass StrictJsonValue.
+            let wire = r#"{"id":"r","status":"completed","meta":{"b":true,"i":-2,"u":5,"f":1.25,"s":"v","n":null,"a":[1]},"output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok"}]}],"error":{"code":"c","message":"m","extra":1}}"#;
+            let decoded = serde_json::from_str::<ResponsesResponseDto>(wire);
+            assert!(decoded.is_ok());
+            if let Ok(dto) = decoded {
+                let encoded = serde_json::to_value(&dto);
+                assert!(encoded.is_ok());
+                if let Ok(val) = encoded {
+                    assert_eq!(
+                        val.pointer("/output/0/role").and_then(serde_json::Value::as_str),
+                        Some("assistant")
+                    );
+                    assert_eq!(
+                        val.pointer("/output/0/status").and_then(serde_json::Value::as_str),
+                        Some("completed")
+                    );
+                }
+            }
         }
     }
 }
@@ -588,6 +993,8 @@ mod proptests {
 
                 let mut output = vec![OutputItemDto::Other; leading_other];
                 output.push(OutputItemDto::Message {
+                    role: Some("assistant".to_owned()),
+                    status: Some("completed".to_owned()),
                     content: parts
                         .into_iter()
                         .map(|text| ContentPartDto::OutputText { text })
@@ -610,6 +1017,8 @@ mod proptests {
                     id: "resp_status".to_owned(),
                     status: status.clone(),
                     output: vec![OutputItemDto::Message {
+                        role: Some("assistant".to_owned()),
+                        status: Some("completed".to_owned()),
                         content: vec![ContentPartDto::OutputText { text: "ok".to_owned() }],
                     }],
                     error: None,
@@ -617,6 +1026,42 @@ mod proptests {
                 prop_assert_eq!(
                     extract_output_text(&response),
                     Err(GatewayError::IncompleteStatus(status))
+                );
+            }
+
+            #[test]
+            fn rejects_any_non_assistant_role_and_non_completed_message_status(
+                role in "[a-z_]{1,16}".prop_filter("must not be assistant", |r| r != "assistant"),
+                msg_status in "[a-z_]{1,16}".prop_filter("must not be completed", |s| s != "completed"),
+            ) {
+                let wrong_role = ResponsesResponseDto {
+                    id: "resp_role".to_owned(),
+                    status: "completed".to_owned(),
+                    output: vec![OutputItemDto::Message {
+                        role: Some(role.clone()),
+                        status: Some("completed".to_owned()),
+                        content: vec![ContentPartDto::OutputText { text: "ok".to_owned() }],
+                    }],
+                    error: None,
+                };
+                prop_assert_eq!(
+                    extract_output_text(&wrong_role),
+                    Err(GatewayError::UnexpectedMessageRole(role))
+                );
+
+                let incomplete_msg = ResponsesResponseDto {
+                    id: "resp_msg_status".to_owned(),
+                    status: "completed".to_owned(),
+                    output: vec![OutputItemDto::Message {
+                        role: Some("assistant".to_owned()),
+                        status: Some(msg_status.clone()),
+                        content: vec![ContentPartDto::OutputText { text: "ok".to_owned() }],
+                    }],
+                    error: None,
+                };
+                prop_assert_eq!(
+                    extract_output_text(&incomplete_msg),
+                    Err(GatewayError::IncompleteMessageStatus(msg_status))
                 );
             }
         }
