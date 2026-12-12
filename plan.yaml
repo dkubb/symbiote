@@ -731,10 +731,14 @@ tasks:
 - id: T-BUG-STORAGE-OWNERSHIP-AND-SIZE
   title: Separate permanent StoreError::RecordTooLarge, validate destination history on append, and make direct_cause_max iterative
   description: 'Astra Deep Audit High #4 + Durable Boundaries + Wide Fan-in + Verin-Comparison Ledger: (1) distinguish permanent StoreError::RecordTooLarge from transient I/O so oversized resolved PatternRef expansions fail cleanly without wedging ticks forever; (2) validate destination causal index/depth/clocks on FileEventLogStore::persist_accepted and reject fresh start_session on non-empty durable logs; (3) enforce value-equality bijection in DurableContextStore/FileContextLog and checked uniqueness/disjointness on EventLogIdSnapshot serde decode; (4) replace recursive direct_cause_max in symbiote-event-log/log.rs with an iterative fold so 61k-cause fan-in never overflows debug stacks; (5) reject duplicate place keys during RawMarking JSON deserialization (symbiote-petri/src/marking.rs:95) while preserving token multiplicity; (6) ensure accepted Atlas Pattern JSON round-trips within MAX_PATTERN_JSON_BYTES (ATLAS-04) by omitting absent guards and using bounded export.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: active
+  assignee: antigravity:worker-storage-ownership
   depends_on:
   - T-DEPS-UPDATE-VERIN
+  git_branch: dkubb/fix/storage-ownership-size
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-storage-ownership
+  git_base_revision: 38ad3614db288268cbe5141b0bdf786bc223f676
+  git_head_revision: 38ad3614db288268cbe5141b0bdf786bc223f676
 - id: T-BUG-TEMP-DIR-OWNERSHIP
   title: Enforce exclusive temp-dir ownership in simulator and all nine test cleanup helpers
   description: 'Astra Verin-Comparison Ledger (/private/tmp/symbiote-verin-ledger.5jVGLcFX): TempSessionDir in crates/symbiote-sim/src/file_store_chaos.rs:41 and nine test cleanup helpers (4 app, 3 runtime including file_store.rs:1357, 2 xtask per gate/ownership.txt) use create_dir_all or drop-remove paths they did not exclusively create, deleting pre-existing files on collision. Switch all 10 sites to exclusive leaf creation (create_dir retry on AlreadyExists or owned temp parent for nonexistent-child tests) and only arm cleanup on successful creation, with regression tests proving pre-existing markers survive both success and early-error exits.'
