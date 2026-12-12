@@ -3,7 +3,10 @@
 
 use symbiote_kernel::{CreatedJobSummary, ExecutionView, JobId, UnmatchedDataToken};
 
-use crate::domain::DispositionKind;
+use crate::domain::{
+    AdmissionCount, AvailableCapacity, CreatedJobCount, CreatedQueueState, DispositionKind,
+    ReadyWorkState, UnmatchedTokenState,
+};
 use crate::policy::{Ranker, SchedulerPolicy};
 use crate::proofs::{classify_disposition, remaining_capacity, selected_count};
 
@@ -76,30 +79,37 @@ pub fn plan_submissions<R: Ranker>(
     policy: &SchedulerPolicy<R>,
 ) -> SessionDisposition {
     let created = view.created_jobs();
-    let admitted = view.admission_count();
-    let available = remaining_capacity(policy.capacity(), admitted);
+    let admitted_raw = view.admission_count();
+    let admitted =
+        AdmissionCount::try_new(admitted_raw).unwrap_or(AdmissionCount::const_new::<65_536>());
+    let created_count =
+        CreatedJobCount::try_new(created.len()).unwrap_or(CreatedJobCount::const_new::<65_536>());
+    let available_raw = remaining_capacity(policy.capacity(), admitted);
+    let available =
+        AvailableCapacity::try_new(available_raw).unwrap_or(AvailableCapacity::const_new::<0>());
     let unmatched = view.unmatched_guarded_tokens();
     let has_ready_work = !view.ready_atomic_transitions().is_empty()
         || !view.ready_composite_entries().is_empty()
         || !view.ready_composite_exits().is_empty()
         || !view.pending_expansions().is_empty();
 
-    match classify_disposition(
-        !created.is_empty(),
-        available,
-        admitted,
-        !unmatched.is_empty(),
-        has_ready_work,
-    ) {
+    let created_queue =
+        if created.is_empty() { CreatedQueueState::Empty } else { CreatedQueueState::NonEmpty };
+    let unmatched_tokens =
+        if unmatched.is_empty() { UnmatchedTokenState::None } else { UnmatchedTokenState::Present };
+    let ready_work = if has_ready_work { ReadyWorkState::Available } else { ReadyWorkState::None };
+
+    match classify_disposition(created_queue, available, admitted, unmatched_tokens, ready_work) {
         DispositionKind::Selected => {
-            let count = selected_count(policy.capacity(), admitted, created.len());
+            let count = selected_count(policy.capacity(), admitted, created_count);
             let mut ranked = rank_created_jobs(&created, policy.ranker());
             ranked.truncate(count);
             SessionDisposition::Selected(ranked)
         }
-        DispositionKind::Blocked => {
-            SessionDisposition::Blocked { admitted_count: admitted, queued_count: created.len() }
-        }
+        DispositionKind::Blocked => SessionDisposition::Blocked {
+            admitted_count: admitted_raw,
+            queued_count: created.len(),
+        },
         DispositionKind::Stuck => SessionDisposition::Stuck(unmatched),
         DispositionKind::Waiting => SessionDisposition::Waiting,
     }
@@ -118,7 +128,11 @@ pub fn verify_ranked_prefix<R: Ranker>(
     submitted_batch: &[JobId],
 ) -> bool {
     let created = view.created_jobs();
-    let max_batch = selected_count(policy.capacity(), view.admission_count(), created.len());
+    let admitted = AdmissionCount::try_new(view.admission_count())
+        .unwrap_or(AdmissionCount::const_new::<65_536>());
+    let created_count =
+        CreatedJobCount::try_new(created.len()).unwrap_or(CreatedJobCount::const_new::<65_536>());
+    let max_batch = selected_count(policy.capacity(), admitted, created_count);
     if submitted_batch.len() > max_batch {
         return false;
     }
@@ -853,7 +867,7 @@ mod proptests {
 
     use super::test_support::{build_parallel_state, build_ready_work_state};
     use super::{SessionDisposition, plan_submissions, rank_created_jobs, verify_ranked_prefix};
-    use crate::domain::{Capacity, DispositionKind};
+    use crate::domain::{AdmissionCount, Capacity, CreatedJobCount, DispositionKind};
     use crate::policy::{CapabilityPriorityRanker, CausalFifoRanker, SchedulerPolicy};
     use crate::proofs::selected_count;
 
@@ -993,7 +1007,13 @@ mod proptests {
                         let view = state.view();
                         let created = view.created_jobs();
                         let admitted = view.admission_count();
-                        let expected_selected = selected_count(cap, admitted, created.len());
+                        let expected_selected = selected_count(
+                            cap,
+                            AdmissionCount::try_new(admitted)
+                                .unwrap_or(AdmissionCount::const_new::<65_536>()),
+                            CreatedJobCount::try_new(created.len())
+                                .unwrap_or(CreatedJobCount::const_new::<65_536>()),
+                        );
 
                         let disp = if use_cap_ranker {
                             let policy = SchedulerPolicy::new(cap, CapabilityPriorityRanker);
@@ -1066,7 +1086,13 @@ mod proptests {
                     .map(|(state, cap)| {
                         let view = state.view();
                         let created = view.created_jobs();
-                        let max_batch = selected_count(cap, view.admission_count(), created.len());
+                        let max_batch = selected_count(
+                            cap,
+                            AdmissionCount::try_new(view.admission_count())
+                                .unwrap_or(AdmissionCount::const_new::<65_536>()),
+                            CreatedJobCount::try_new(created.len())
+                                .unwrap_or(CreatedJobCount::const_new::<65_536>()),
+                        );
                         let check_with = |ranked: Vec<JobId>,
                                           verify: &dyn Fn(&[JobId]) -> bool| {
                             for len in 0..=max_batch {

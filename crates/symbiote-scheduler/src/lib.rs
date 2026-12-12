@@ -11,7 +11,10 @@ mod plan;
 mod policy;
 mod proofs;
 
-pub use crate::domain::{Capacity, DispositionKind};
+pub use crate::domain::{
+    AdmissionCount, AvailableCapacity, Capacity, CreatedJobCount, CreatedQueueState,
+    DispositionKind, ReadyWorkState, TieBreakKey, UnmatchedTokenState,
+};
 pub use crate::plan::{
     SessionDisposition, plan_submissions, rank_created_jobs, verify_ranked_prefix,
 };

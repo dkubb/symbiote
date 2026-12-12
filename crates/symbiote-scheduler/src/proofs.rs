@@ -4,7 +4,10 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{View, int};
 
-use crate::domain::{Capacity, DispositionKind};
+use crate::domain::{
+    AdmissionCount, AvailableCapacity, Capacity, CreatedJobCount, CreatedQueueState,
+    DispositionKind, ReadyWorkState, TieBreakKey, UnmatchedTokenState,
+};
 
 verin::verus! {
 
@@ -17,20 +20,21 @@ verin::verus! {
         }
     }
 
-    /// Compute the verified remaining admission capacity for `capacity` and `admission_count`.
+    /// Compute the verified remaining admission capacity for `capacity` and `admitted`.
     ///
-    /// Returns `capacity - admission_count` when `admission_count <= capacity`,
-    /// or `0` when `admission_count >= capacity`.
+    /// Returns `capacity - admitted` when `admitted <= capacity`,
+    /// or `0` when `admitted >= capacity`.
     #[inline]
     #[must_use]
-    pub const fn remaining_capacity(capacity: Capacity, admission_count: usize) -> (out: usize)
+    pub const fn remaining_capacity(capacity: Capacity, admitted: AdmissionCount) -> (out: usize)
         ensures
-            out == spec_remaining_capacity(capacity@ as int, admission_count as int),
-            admission_count <= capacity@ ==> out == capacity@ - admission_count,
-            admission_count >= capacity@ ==> out == 0,
+            out == spec_remaining_capacity(capacity@ as int, admitted@ as int),
+            admitted@ <= capacity@ ==> out == capacity@ - admitted@,
+            admitted@ >= capacity@ ==> out == 0,
             out <= capacity@,
+            out <= 1024,
     {
-        capacity.as_usize().saturating_sub(admission_count)
+        capacity.as_usize().saturating_sub(admitted.as_usize())
     }
 
     /// Prove that `spec_remaining_capacity` is exact below capacity and zero at or above capacity.
@@ -57,29 +61,30 @@ verin::verus! {
 
     /// Compute the verified number of `Created` `Job`s that fit within remaining capacity.
     ///
-    /// Guarantees `out <= remaining_capacity(capacity, admission_count)`,
-    /// `out <= created_count`, and `out + admission_count <= capacity` whenever
-    /// `admission_count <= capacity`.
+    /// Guarantees `out <= remaining_capacity(capacity, admitted)`,
+    /// `out <= created`, and `out + admitted <= capacity` whenever
+    /// `admitted <= capacity`.
     #[inline]
     #[must_use]
     pub const fn selected_count(
         capacity: Capacity,
-        admission_count: usize,
-        created_count: usize,
+        admitted: AdmissionCount,
+        created: CreatedJobCount,
     ) -> (out: usize)
         ensures
             out == spec_selected_count(
                 capacity@ as int,
-                admission_count as int,
-                created_count as int,
+                admitted@ as int,
+                created@ as int,
             ),
-            out <= spec_remaining_capacity(capacity@ as int, admission_count as int),
-            out <= created_count,
-            admission_count <= capacity@ ==> out + admission_count <= capacity@,
+            out <= spec_remaining_capacity(capacity@ as int, admitted@ as int),
+            out <= created@,
+            admitted@ <= capacity@ ==> out + admitted@ <= capacity@,
     {
-        let available = remaining_capacity(capacity, admission_count);
-        if created_count <= available {
-            created_count
+        let available = remaining_capacity(capacity, admitted);
+        let created_raw = created.as_usize();
+        if created_raw <= available {
+            created_raw
         } else {
             available
         }
@@ -101,17 +106,20 @@ verin::verus! {
 
     /// Specification of four-state `DispositionKind` priority (`Selected` > `Blocked` > `Stuck` > `Waiting`).
     pub open spec fn spec_classify_disposition(
-        has_created: bool,
+        created_queue: CreatedQueueState,
         available_capacity: int,
-        admission_count: int,
-        has_unmatched_tokens: bool,
-        has_ready_work: bool,
+        admitted: int,
+        unmatched_tokens: UnmatchedTokenState,
+        ready_work: ReadyWorkState,
     ) -> DispositionKind {
+        let has_created = created_queue == CreatedQueueState::NonEmpty;
+        let has_unmatched = unmatched_tokens == UnmatchedTokenState::Present;
+        let has_ready = ready_work == ReadyWorkState::Available;
         if has_created && available_capacity > 0 {
             DispositionKind::Selected
-        } else if has_created || admission_count > 0 {
+        } else if has_created || admitted > 0 {
             DispositionKind::Blocked
-        } else if has_unmatched_tokens && !has_ready_work {
+        } else if has_unmatched && !has_ready {
             DispositionKind::Stuck
         } else {
             DispositionKind::Waiting
@@ -121,132 +129,169 @@ verin::verus! {
     /// Classify a `Session` into its four-state [`DispositionKind`] in strict priority order.
     ///
     /// Priority strictly enforces `Selected` > `Blocked` > `Stuck` > `Waiting`:
-    /// - `Selected` iff `has_created && available_capacity > 0`.
-    /// - `Blocked` iff not `Selected` and `(has_created || admission_count > 0)`.
-    /// - `Stuck` iff `!has_created && admission_count == 0 && has_unmatched_tokens && !has_ready_work`.
+    /// - `Selected` iff `created_queue == NonEmpty && available_capacity > 0`.
+    /// - `Blocked` iff not `Selected` and `(created_queue == NonEmpty || admitted > 0)`.
+    /// - `Stuck` iff `created_queue == Empty && admitted == 0 && unmatched_tokens == Present && ready_work == None`.
     /// - `Waiting` otherwise.
     #[inline]
     #[must_use]
     pub const fn classify_disposition(
-        has_created: bool,
-        available_capacity: usize,
-        admission_count: usize,
-        has_unmatched_tokens: bool,
-        has_ready_work: bool,
+        created_queue: CreatedQueueState,
+        available_capacity: AvailableCapacity,
+        admitted: AdmissionCount,
+        unmatched_tokens: UnmatchedTokenState,
+        ready_work: ReadyWorkState,
     ) -> (out: DispositionKind)
         ensures
             out == spec_classify_disposition(
-                has_created,
-                available_capacity as int,
-                admission_count as int,
-                has_unmatched_tokens,
-                has_ready_work,
+                created_queue,
+                available_capacity@ as int,
+                admitted@ as int,
+                unmatched_tokens,
+                ready_work,
             ),
-            (has_created && available_capacity > 0) <==> (out == DispositionKind::Selected),
-            (!(has_created && available_capacity > 0) && (has_created || admission_count > 0))
+            (created_queue == CreatedQueueState::NonEmpty && available_capacity@ > 0)
+                <==> (out == DispositionKind::Selected),
+            (!(created_queue == CreatedQueueState::NonEmpty && available_capacity@ > 0)
+                && (created_queue == CreatedQueueState::NonEmpty || admitted@ > 0))
                 <==> (out == DispositionKind::Blocked),
-            (!has_created && admission_count == 0 && has_unmatched_tokens && !has_ready_work)
+            (created_queue == CreatedQueueState::Empty
+                && admitted@ == 0
+                && unmatched_tokens == UnmatchedTokenState::Present
+                && ready_work == ReadyWorkState::None)
                 <==> (out == DispositionKind::Stuck),
-            (!has_created && admission_count == 0 && (!has_unmatched_tokens || has_ready_work))
+            (created_queue == CreatedQueueState::Empty
+                && admitted@ == 0
+                && (unmatched_tokens == UnmatchedTokenState::None
+                    || ready_work == ReadyWorkState::Available))
                 <==> (out == DispositionKind::Waiting),
     {
-        if has_created && available_capacity > 0 {
-            DispositionKind::Selected
-        } else if has_created || admission_count > 0 {
-            DispositionKind::Blocked
-        } else if has_unmatched_tokens && !has_ready_work {
-            DispositionKind::Stuck
-        } else {
-            DispositionKind::Waiting
+        match created_queue {
+            CreatedQueueState::NonEmpty => {
+                if available_capacity.as_usize() > 0 {
+                    DispositionKind::Selected
+                } else {
+                    DispositionKind::Blocked
+                }
+            }
+            CreatedQueueState::Empty => {
+                if admitted.as_usize() > 0 {
+                    DispositionKind::Blocked
+                } else {
+                    match (unmatched_tokens, ready_work) {
+                        (UnmatchedTokenState::Present, ReadyWorkState::None) => {
+                            DispositionKind::Stuck
+                        }
+                        _ => DispositionKind::Waiting,
+                    }
+                }
+            }
         }
     }
 
     /// Prove that `spec_classify_disposition` enforces exact four-state priority preconditions.
     pub proof fn disposition_priority_exact(
-        has_created: bool,
+        created_queue: CreatedQueueState,
         available_capacity: int,
-        admission_count: int,
-        has_unmatched_tokens: bool,
-        has_ready_work: bool,
+        admitted: int,
+        unmatched_tokens: UnmatchedTokenState,
+        ready_work: ReadyWorkState,
     )
         requires
             0 <= available_capacity,
-            0 <= admission_count,
+            0 <= admitted,
         ensures
-            (has_created && available_capacity > 0) ==> (
+            (created_queue == CreatedQueueState::NonEmpty && available_capacity > 0) ==> (
                 spec_classify_disposition(
-                    has_created,
+                    created_queue,
                     available_capacity,
-                    admission_count,
-                    has_unmatched_tokens,
-                    has_ready_work,
+                    admitted,
+                    unmatched_tokens,
+                    ready_work,
                 ) == DispositionKind::Selected
             ),
-            (!(has_created && available_capacity > 0) && (has_created || admission_count > 0)) ==> (
+            (!(created_queue == CreatedQueueState::NonEmpty && available_capacity > 0)
+                && (created_queue == CreatedQueueState::NonEmpty || admitted > 0)) ==> (
                 spec_classify_disposition(
-                    has_created,
+                    created_queue,
                     available_capacity,
-                    admission_count,
-                    has_unmatched_tokens,
-                    has_ready_work,
+                    admitted,
+                    unmatched_tokens,
+                    ready_work,
                 ) == DispositionKind::Blocked
             ),
-            (!has_created && admission_count == 0 && has_unmatched_tokens && !has_ready_work) ==> (
+            (created_queue == CreatedQueueState::Empty
+                && admitted == 0
+                && unmatched_tokens == UnmatchedTokenState::Present
+                && ready_work == ReadyWorkState::None) ==> (
                 spec_classify_disposition(
-                    has_created,
+                    created_queue,
                     available_capacity,
-                    admission_count,
-                    has_unmatched_tokens,
-                    has_ready_work,
+                    admitted,
+                    unmatched_tokens,
+                    ready_work,
                 ) == DispositionKind::Stuck
             ),
-            (!has_created && admission_count == 0 && (!has_unmatched_tokens || has_ready_work))
+            (created_queue == CreatedQueueState::Empty
+                && admitted == 0
+                && (unmatched_tokens == UnmatchedTokenState::None
+                    || ready_work == ReadyWorkState::Available))
                 ==> (
                     spec_classify_disposition(
-                        has_created,
+                        created_queue,
                         available_capacity,
-                        admission_count,
-                        has_unmatched_tokens,
-                        has_ready_work,
+                        admitted,
+                        unmatched_tokens,
+                        ready_work,
                     ) == DispositionKind::Waiting
                 ),
     {
     }
 
-    /// Specification of strict lexicographic ordering on `(rank_key, causal_depth, job_id)`.
-    pub open spec fn spec_tie_break_lt(lhs: (u64, u64, u64), rhs: (u64, u64, u64)) -> bool {
-        lhs.0 < rhs.0
-            || (lhs.0 == rhs.0 && lhs.1 < rhs.1)
-            || (lhs.0 == rhs.0 && lhs.1 == rhs.1 && lhs.2 < rhs.2)
+    /// Specification of field equality on [`TieBreakKey`].
+    pub open spec fn spec_tie_break_eq(lhs: TieBreakKey, rhs: TieBreakKey) -> bool {
+        lhs.spec_rank_key() == rhs.spec_rank_key()
+            && lhs.spec_causal_depth() == rhs.spec_causal_depth()
+            && lhs.spec_job_id() == rhs.spec_job_id()
     }
 
-    /// Compare two `(rank_key, causal_depth, job_id)` triples in strict lexicographic order.
+    /// Specification of strict lexicographic ordering on [`TieBreakKey`].
+    pub open spec fn spec_tie_break_lt(lhs: TieBreakKey, rhs: TieBreakKey) -> bool {
+        lhs.spec_rank_key() < rhs.spec_rank_key()
+            || (lhs.spec_rank_key() == rhs.spec_rank_key()
+                && lhs.spec_causal_depth() < rhs.spec_causal_depth())
+            || (lhs.spec_rank_key() == rhs.spec_rank_key()
+                && lhs.spec_causal_depth() == rhs.spec_causal_depth()
+                && lhs.spec_job_id() < rhs.spec_job_id())
+    }
+
+    /// Compare two [`TieBreakKey`] values in strict lexicographic `(rank_key, causal_depth, job_id)` order.
     ///
     /// Returns `true` if and only if `lhs` strictly precedes `rhs`.
     #[inline]
     #[must_use]
-    pub const fn compare_tie_break(lhs: (u64, u64, u64), rhs: (u64, u64, u64)) -> (out: bool)
+    pub fn compare_tie_break(lhs: TieBreakKey, rhs: TieBreakKey) -> (out: bool)
         ensures
             out == spec_tie_break_lt(lhs, rhs),
     {
-        if lhs.0 != rhs.0 {
-            lhs.0 < rhs.0
-        } else if lhs.1 != rhs.1 {
-            lhs.1 < rhs.1
+        if lhs.rank_key() != rhs.rank_key() {
+            lhs.rank_key() < rhs.rank_key()
+        } else if lhs.causal_depth() != rhs.causal_depth() {
+            lhs.causal_depth() < rhs.causal_depth()
         } else {
-            lhs.2 < rhs.2
+            lhs.job_id() < rhs.job_id()
         }
     }
 
     /// Prove that `spec_tie_break_lt` is irreflexive.
-    pub proof fn tie_break_irreflexive(triple: (u64, u64, u64))
+    pub proof fn tie_break_irreflexive(key: TieBreakKey)
         ensures
-            !spec_tie_break_lt(triple, triple),
+            !spec_tie_break_lt(key, key),
     {
     }
 
     /// Prove that `spec_tie_break_lt` is asymmetric.
-    pub proof fn tie_break_asymmetric(lhs: (u64, u64, u64), rhs: (u64, u64, u64))
+    pub proof fn tie_break_asymmetric(lhs: TieBreakKey, rhs: TieBreakKey)
         requires
             spec_tie_break_lt(lhs, rhs),
         ensures
@@ -256,9 +301,9 @@ verin::verus! {
 
     /// Prove that `spec_tie_break_lt` is transitive.
     pub proof fn tie_break_transitive(
-        first: (u64, u64, u64),
-        second: (u64, u64, u64),
-        third: (u64, u64, u64),
+        first: TieBreakKey,
+        second: TieBreakKey,
+        third: TieBreakKey,
     )
         requires
             spec_tie_break_lt(first, second),
@@ -268,10 +313,10 @@ verin::verus! {
     {
     }
 
-    /// Prove that `spec_tie_break_lt` strictly orders every pair of distinct triples.
-    pub proof fn tie_break_total(lhs: (u64, u64, u64), rhs: (u64, u64, u64))
+    /// Prove that `spec_tie_break_lt` strictly orders every pair of distinct keys.
+    pub proof fn tie_break_total(lhs: TieBreakKey, rhs: TieBreakKey)
         requires
-            lhs != rhs,
+            !spec_tie_break_eq(lhs, rhs),
         ensures
             spec_tie_break_lt(lhs, rhs) || spec_tie_break_lt(rhs, lhs),
     {
@@ -281,7 +326,10 @@ verin::verus! {
 #[cfg(test)]
 mod tests {
     use super::{classify_disposition, compare_tie_break, remaining_capacity, selected_count};
-    use crate::domain::{Capacity, DispositionKind};
+    use crate::domain::{
+        AdmissionCount, AvailableCapacity, Capacity, CreatedJobCount, CreatedQueueState,
+        DispositionKind, ReadyWorkState, TieBreakKey, UnmatchedTokenState,
+    };
 
     mod remaining_capacity {
         use super::*;
@@ -289,12 +337,12 @@ mod tests {
         #[test]
         fn computes_exact_difference_and_saturates_at_zero() {
             let cap = Capacity::const_new::<4>();
-            assert_eq!(remaining_capacity(cap, 0), 4);
-            assert_eq!(remaining_capacity(cap, 1), 3);
-            assert_eq!(remaining_capacity(cap, 3), 1);
-            assert_eq!(remaining_capacity(cap, 4), 0);
-            assert_eq!(remaining_capacity(cap, 5), 0);
-            assert_eq!(remaining_capacity(cap, usize::MAX), 0);
+            assert_eq!(remaining_capacity(cap, AdmissionCount::const_new::<0>()), 4);
+            assert_eq!(remaining_capacity(cap, AdmissionCount::const_new::<1>()), 3);
+            assert_eq!(remaining_capacity(cap, AdmissionCount::const_new::<3>()), 1);
+            assert_eq!(remaining_capacity(cap, AdmissionCount::const_new::<4>()), 0);
+            assert_eq!(remaining_capacity(cap, AdmissionCount::const_new::<5>()), 0);
+            assert_eq!(remaining_capacity(cap, AdmissionCount::const_new::<65_536>()), 0);
         }
     }
 
@@ -304,13 +352,62 @@ mod tests {
         #[test]
         fn caps_created_count_to_remaining_capacity() {
             let cap = Capacity::const_new::<4>();
-            assert_eq!(selected_count(cap, 0, 0), 0);
-            assert_eq!(selected_count(cap, 0, 2), 2);
-            assert_eq!(selected_count(cap, 0, 4), 4);
-            assert_eq!(selected_count(cap, 0, 9), 4);
-            assert_eq!(selected_count(cap, 3, 5), 1);
-            assert_eq!(selected_count(cap, 4, 5), 0);
-            assert_eq!(selected_count(cap, 7, 5), 0);
+            assert_eq!(
+                selected_count(
+                    cap,
+                    AdmissionCount::const_new::<0>(),
+                    CreatedJobCount::const_new::<0>()
+                ),
+                0
+            );
+            assert_eq!(
+                selected_count(
+                    cap,
+                    AdmissionCount::const_new::<0>(),
+                    CreatedJobCount::const_new::<2>()
+                ),
+                2
+            );
+            assert_eq!(
+                selected_count(
+                    cap,
+                    AdmissionCount::const_new::<0>(),
+                    CreatedJobCount::const_new::<4>()
+                ),
+                4
+            );
+            assert_eq!(
+                selected_count(
+                    cap,
+                    AdmissionCount::const_new::<0>(),
+                    CreatedJobCount::const_new::<9>()
+                ),
+                4
+            );
+            assert_eq!(
+                selected_count(
+                    cap,
+                    AdmissionCount::const_new::<3>(),
+                    CreatedJobCount::const_new::<5>()
+                ),
+                1
+            );
+            assert_eq!(
+                selected_count(
+                    cap,
+                    AdmissionCount::const_new::<4>(),
+                    CreatedJobCount::const_new::<5>()
+                ),
+                0
+            );
+            assert_eq!(
+                selected_count(
+                    cap,
+                    AdmissionCount::const_new::<7>(),
+                    CreatedJobCount::const_new::<5>()
+                ),
+                0
+            );
         }
     }
 
@@ -319,15 +416,96 @@ mod tests {
 
         #[test]
         fn enforces_selected_blocked_stuck_waiting_priority() {
-            assert_eq!(classify_disposition(true, 1, 0, true, false), DispositionKind::Selected);
-            assert_eq!(classify_disposition(true, 2, 3, true, true), DispositionKind::Selected);
-            assert_eq!(classify_disposition(true, 0, 0, true, false), DispositionKind::Blocked);
-            assert_eq!(classify_disposition(true, 0, 2, true, false), DispositionKind::Blocked);
-            assert_eq!(classify_disposition(false, 4, 1, true, false), DispositionKind::Blocked);
-            assert_eq!(classify_disposition(false, 4, 0, true, false), DispositionKind::Stuck);
-            assert_eq!(classify_disposition(false, 4, 0, true, true), DispositionKind::Waiting);
-            assert_eq!(classify_disposition(false, 4, 0, false, false), DispositionKind::Waiting);
-            assert_eq!(classify_disposition(false, 4, 0, false, true), DispositionKind::Waiting);
+            assert_eq!(
+                classify_disposition(
+                    CreatedQueueState::NonEmpty,
+                    AvailableCapacity::const_new::<1>(),
+                    AdmissionCount::const_new::<0>(),
+                    UnmatchedTokenState::Present,
+                    ReadyWorkState::None,
+                ),
+                DispositionKind::Selected
+            );
+            assert_eq!(
+                classify_disposition(
+                    CreatedQueueState::NonEmpty,
+                    AvailableCapacity::const_new::<2>(),
+                    AdmissionCount::const_new::<3>(),
+                    UnmatchedTokenState::Present,
+                    ReadyWorkState::Available,
+                ),
+                DispositionKind::Selected
+            );
+            assert_eq!(
+                classify_disposition(
+                    CreatedQueueState::NonEmpty,
+                    AvailableCapacity::const_new::<0>(),
+                    AdmissionCount::const_new::<0>(),
+                    UnmatchedTokenState::Present,
+                    ReadyWorkState::None,
+                ),
+                DispositionKind::Blocked
+            );
+            assert_eq!(
+                classify_disposition(
+                    CreatedQueueState::NonEmpty,
+                    AvailableCapacity::const_new::<0>(),
+                    AdmissionCount::const_new::<2>(),
+                    UnmatchedTokenState::Present,
+                    ReadyWorkState::None,
+                ),
+                DispositionKind::Blocked
+            );
+            assert_eq!(
+                classify_disposition(
+                    CreatedQueueState::Empty,
+                    AvailableCapacity::const_new::<4>(),
+                    AdmissionCount::const_new::<1>(),
+                    UnmatchedTokenState::Present,
+                    ReadyWorkState::None,
+                ),
+                DispositionKind::Blocked
+            );
+            assert_eq!(
+                classify_disposition(
+                    CreatedQueueState::Empty,
+                    AvailableCapacity::const_new::<4>(),
+                    AdmissionCount::const_new::<0>(),
+                    UnmatchedTokenState::Present,
+                    ReadyWorkState::None,
+                ),
+                DispositionKind::Stuck
+            );
+            assert_eq!(
+                classify_disposition(
+                    CreatedQueueState::Empty,
+                    AvailableCapacity::const_new::<4>(),
+                    AdmissionCount::const_new::<0>(),
+                    UnmatchedTokenState::Present,
+                    ReadyWorkState::Available,
+                ),
+                DispositionKind::Waiting
+            );
+            assert_eq!(
+                classify_disposition(
+                    CreatedQueueState::Empty,
+                    AvailableCapacity::const_new::<4>(),
+                    AdmissionCount::const_new::<0>(),
+                    UnmatchedTokenState::None,
+                    ReadyWorkState::None,
+                ),
+                DispositionKind::Waiting
+            );
+            assert_eq!(
+                classify_disposition(
+                    CreatedQueueState::Empty,
+                    AvailableCapacity::const_new::<4>(),
+                    AdmissionCount::const_new::<0>(),
+                    UnmatchedTokenState::None,
+                    ReadyWorkState::Available,
+                ),
+                DispositionKind::Waiting
+            );
         }
     }
 
@@ -336,13 +514,24 @@ mod tests {
 
         #[test]
         fn orders_by_rank_then_causal_depth_then_job_id() {
-            assert!(compare_tie_break((1, 9, 9), (2, 0, 0)));
-            assert!(!compare_tie_break((2, 0, 0), (1, 9, 9)));
-            assert!(compare_tie_break((1, 2, 9), (1, 3, 0)));
-            assert!(!compare_tie_break((1, 3, 0), (1, 2, 9)));
-            assert!(compare_tie_break((1, 2, 3), (1, 2, 4)));
-            assert!(!compare_tie_break((1, 2, 4), (1, 2, 3)));
-            assert!(!compare_tie_break((1, 2, 3), (1, 2, 3)));
+            let keys = (
+                TieBreakKey::try_new(1, 9, 9).ok(),
+                TieBreakKey::try_new(2, 0, 1).ok(),
+                TieBreakKey::try_new(1, 2, 9).ok(),
+                TieBreakKey::try_new(1, 3, 1).ok(),
+                TieBreakKey::try_new(1, 2, 3).ok(),
+                TieBreakKey::try_new(1, 2, 4).ok(),
+            );
+            assert!(matches!(keys, (Some(_), Some(_), Some(_), Some(_), Some(_), Some(_))));
+            if let (Some(k199), Some(k201), Some(k129), Some(k131), Some(k123), Some(k124)) = keys {
+                assert!(compare_tie_break(k199, k201));
+                assert!(!compare_tie_break(k201, k199));
+                assert!(compare_tie_break(k129, k131));
+                assert!(!compare_tie_break(k131, k129));
+                assert!(compare_tie_break(k123, k124));
+                assert!(!compare_tie_break(k124, k123));
+                assert!(!compare_tie_break(k123, k123));
+            }
         }
     }
 }
@@ -352,7 +541,10 @@ mod proptests {
     use proptest::prelude::*;
 
     use super::{classify_disposition, compare_tie_break, remaining_capacity, selected_count};
-    use crate::domain::{Capacity, DispositionKind};
+    use crate::domain::{
+        AdmissionCount, AvailableCapacity, Capacity, CreatedJobCount, CreatedQueueState,
+        DispositionKind, ReadyWorkState, TieBreakKey, UnmatchedTokenState,
+    };
 
     mod remaining_capacity {
         use super::*;
@@ -361,14 +553,16 @@ mod proptests {
             #[test]
             fn matches_saturating_subtraction_and_bounds(
                 cap_raw in 1usize..=1024,
-                admitted in 0usize..=2048,
+                admitted_raw in 0usize..=2048,
             ) {
-                if let Ok(cap) = Capacity::try_new(cap_raw) {
+                if let (Ok(cap), Ok(admitted)) =
+                    (Capacity::try_new(cap_raw), AdmissionCount::try_new(admitted_raw))
+                {
                     let rem = remaining_capacity(cap, admitted);
-                    prop_assert_eq!(rem, cap_raw.saturating_sub(admitted));
+                    prop_assert_eq!(rem, cap_raw.saturating_sub(admitted_raw));
                     prop_assert!(rem <= cap_raw);
-                    if admitted <= cap_raw {
-                        prop_assert_eq!(rem + admitted, cap_raw);
+                    if admitted_raw <= cap_raw {
+                        prop_assert_eq!(rem + admitted_raw, cap_raw);
                     } else {
                         prop_assert_eq!(rem, 0);
                     }
@@ -384,17 +578,21 @@ mod proptests {
             #[test]
             fn never_exceeds_remaining_capacity_or_created_count(
                 cap_raw in 1usize..=1024,
-                admitted in 0usize..=2048,
-                created in 0usize..=2048,
+                admitted_raw in 0usize..=2048,
+                created_raw in 0usize..=2048,
             ) {
-                if let Ok(cap) = Capacity::try_new(cap_raw) {
+                if let (Ok(cap), Ok(admitted), Ok(created)) = (
+                    Capacity::try_new(cap_raw),
+                    AdmissionCount::try_new(admitted_raw),
+                    CreatedJobCount::try_new(created_raw),
+                ) {
                     let rem = remaining_capacity(cap, admitted);
                     let chosen = selected_count(cap, admitted, created);
-                    prop_assert_eq!(chosen, created.min(rem));
+                    prop_assert_eq!(chosen, created_raw.min(rem));
                     prop_assert!(chosen <= rem);
-                    prop_assert!(chosen <= created);
-                    if admitted <= cap_raw {
-                        prop_assert!(chosen + admitted <= cap_raw);
+                    prop_assert!(chosen <= created_raw);
+                    if admitted_raw <= cap_raw {
+                        prop_assert!(chosen + admitted_raw <= cap_raw);
                     }
                 }
             }
@@ -407,28 +605,42 @@ mod proptests {
         proptest! {
             #[test]
             fn obeys_exact_four_state_priority_biconditionals(
-                has_created in any::<bool>(),
-                available in 0usize..=8,
-                admitted in 0usize..=8,
-                has_unmatched in any::<bool>(),
-                has_ready in any::<bool>(),
+                created_idx in 0usize..2,
+                available_raw in 0usize..=8,
+                admitted_raw in 0usize..=8,
+                unmatched_idx in 0usize..2,
+                ready_idx in 0usize..2,
             ) {
-                let kind = classify_disposition(
-                    has_created,
-                    available,
-                    admitted,
-                    has_unmatched,
-                    has_ready,
-                );
-                let is_selected = has_created && available > 0;
-                let is_blocked = !is_selected && (has_created || admitted > 0);
-                let is_stuck = !has_created && admitted == 0 && has_unmatched && !has_ready;
-                let is_waiting = !has_created && admitted == 0 && (!has_unmatched || has_ready);
+                if let (Ok(available), Ok(admitted)) = (
+                    AvailableCapacity::try_new(available_raw),
+                    AdmissionCount::try_new(admitted_raw),
+                ) {
+                    let created_queue = CreatedQueueState::members()[created_idx];
+                    let unmatched_tokens = UnmatchedTokenState::members()[unmatched_idx];
+                    let ready_work = ReadyWorkState::members()[ready_idx];
 
-                prop_assert_eq!(kind == DispositionKind::Selected, is_selected);
-                prop_assert_eq!(kind == DispositionKind::Blocked, is_blocked);
-                prop_assert_eq!(kind == DispositionKind::Stuck, is_stuck);
-                prop_assert_eq!(kind == DispositionKind::Waiting, is_waiting);
+                    let kind = classify_disposition(
+                        created_queue,
+                        available,
+                        admitted,
+                        unmatched_tokens,
+                        ready_work,
+                    );
+                    let has_created = created_queue == CreatedQueueState::NonEmpty;
+                    let has_unmatched = unmatched_tokens == UnmatchedTokenState::Present;
+                    let has_ready = ready_work == ReadyWorkState::Available;
+
+                    let is_selected = has_created && available_raw > 0;
+                    let is_blocked = !is_selected && (has_created || admitted_raw > 0);
+                    let is_stuck = !has_created && admitted_raw == 0 && has_unmatched && !has_ready;
+                    let is_waiting =
+                        !has_created && admitted_raw == 0 && (!has_unmatched || has_ready);
+
+                    prop_assert_eq!(kind == DispositionKind::Selected, is_selected);
+                    prop_assert_eq!(kind == DispositionKind::Blocked, is_blocked);
+                    prop_assert_eq!(kind == DispositionKind::Stuck, is_stuck);
+                    prop_assert_eq!(kind == DispositionKind::Waiting, is_waiting);
+                }
             }
         }
     }
@@ -439,20 +651,26 @@ mod proptests {
         proptest! {
             #[test]
             fn satisfies_strict_total_order_laws(
-                a in (0u64..=4, 0u64..=4, 0u64..=4),
-                b in (0u64..=4, 0u64..=4, 0u64..=4),
-                c in (0u64..=4, 0u64..=4, 0u64..=4),
+                a_raw in (0u64..=4, 0u32..=4, 1u64..=4),
+                b_raw in (0u64..=4, 0u32..=4, 1u64..=4),
+                c_raw in (0u64..=4, 0u32..=4, 1u64..=4),
             ) {
-                prop_assert_eq!(compare_tie_break(a, b), a < b);
-                prop_assert!(!compare_tie_break(a, a));
-                if compare_tie_break(a, b) {
-                    prop_assert!(!compare_tie_break(b, a));
-                }
-                if compare_tie_break(a, b) && compare_tie_break(b, c) {
-                    prop_assert!(compare_tie_break(a, c));
-                }
-                if a != b {
-                    prop_assert!(compare_tie_break(a, b) ^ compare_tie_break(b, a));
+                if let (Ok(a), Ok(b), Ok(c)) = (
+                    TieBreakKey::try_new(a_raw.0, a_raw.1, a_raw.2),
+                    TieBreakKey::try_new(b_raw.0, b_raw.1, b_raw.2),
+                    TieBreakKey::try_new(c_raw.0, c_raw.1, c_raw.2),
+                ) {
+                    prop_assert_eq!(compare_tie_break(a, b), a_raw < b_raw);
+                    prop_assert!(!compare_tie_break(a, a));
+                    if compare_tie_break(a, b) {
+                        prop_assert!(!compare_tie_break(b, a));
+                    }
+                    if compare_tie_break(a, b) && compare_tie_break(b, c) {
+                        prop_assert!(compare_tie_break(a, c));
+                    }
+                    if a != b {
+                        prop_assert!(compare_tie_break(a, b) ^ compare_tie_break(b, a));
+                    }
                 }
             }
         }
