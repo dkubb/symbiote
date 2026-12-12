@@ -18,6 +18,9 @@ pub const DEFAULT_DST_SEEDS: u64 = 25;
 /// Default maximum `Coordinator::tick` budget for `run` (`128`).
 pub const DEFAULT_MAX_TICKS: usize = 128;
 
+/// Maximum permitted `Coordinator::tick` budget for a live `Session` (`10_000`).
+pub const MAX_SESSION_TICKS: usize = 10_000;
+
 /// Closed set of supported `symbiote` CLI subcommands.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

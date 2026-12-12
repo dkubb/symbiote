@@ -19,7 +19,9 @@ use symbiote_runtime::{
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 use symbiote_sim::SimError;
 
-use crate::cli::{CliParseError, GoalText, MaxTicks, ProviderChoice, RunOptions};
+use crate::cli::{
+    CliParseError, GoalText, MAX_SESSION_TICKS, MaxTicks, ProviderChoice, RunOptions,
+};
 
 /// Capability identifier for the starter `Plan` `Transition`.
 pub const CAP_PLAN: CapabilityId = CapabilityId::const_new::<1>();
@@ -56,8 +58,14 @@ pub const DEFAULT_SESSION_CAPACITY: Capacity = Capacity::const_new::<4>();
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EventCount(usize);
 
-/// Maximum number of [`ScopeRollup`] entries retained in a [`ScopeRollupList`] (`1024`).
-pub const MAX_SCOPE_ROLLUPS: usize = 1024;
+/// Maximum number of [`ScopeRollup`] entries retained in a [`ScopeRollupList`]
+/// (`10_001`: root scope plus at most one `EnterComposite` per tick up to `MaxTicks`).
+pub const MAX_SCOPE_ROLLUPS: usize = MAX_SESSION_TICKS + 1;
+
+const _: () = assert!(
+    *MaxTicks::const_new::<MAX_SESSION_TICKS>().as_inner() + 1 == MAX_SCOPE_ROLLUPS,
+    "MAX_SCOPE_ROLLUPS must fit root scope plus one child scope per tick up to MaxTicks"
+);
 
 /// Error returned when a [`ScopeRollupList`] exceeds [`MAX_SCOPE_ROLLUPS`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,7 +97,7 @@ impl fmt::Display for ScopeRollupListError {
 
 impl core::error::Error for ScopeRollupListError {}
 
-/// Bounded hierarchical [`ScopeRollup`] collection (`0..=1024` entries).
+/// Bounded hierarchical [`ScopeRollup`] collection (`0..=10_001` entries).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScopeRollupList {
     items: Vec<ScopeRollup>,
@@ -627,6 +635,23 @@ mod tests {
                 assert!(!overflow.is_empty());
                 assert!(overflow.to_string().contains("exceeds maximum"));
             }
+        }
+
+        #[test]
+        fn accommodates_maximum_tick_budget_scope_count() {
+            let sample = ScopeRollup {
+                scope_id: ROOT_SCOPE_ID,
+                parent: None,
+                revision: RevisionId::const_new::<1>(),
+                open_jobs: 0,
+                completed_jobs: 0,
+                output_state: symbiote_kernel::ScopeOutputState::Returned,
+                drain_state: symbiote_kernel::ScopeDrainState::Drained,
+            };
+            // A 32x32 composite session produces 1,057 scopes within the 10,000-tick budget,
+            // and the maximum possible scopes over 10,000 ticks plus root is 10,001.
+            assert_eq!(ScopeRollupList::try_new(vec![sample; 1_057]).map(|l| l.len()), Ok(1_057));
+            assert_eq!(ScopeRollupList::try_new(vec![sample; 10_001]).map(|l| l.len()), Ok(10_001));
         }
     }
 
