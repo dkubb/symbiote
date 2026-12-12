@@ -390,6 +390,13 @@ name = "symbiote-sim"
 version = "0.0.0"
 dependencies = [
  "proptest",
+ "symbiote-atlas",
+ "symbiote-context",
+ "symbiote-event-log",
+ "symbiote-kernel",
+ "symbiote-petri",
+ "symbiote-runtime",
+ "symbiote-scheduler",
  "verin",
  "vstd",
 ]

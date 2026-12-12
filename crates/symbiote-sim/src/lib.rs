@@ -8,7 +8,12 @@
 #![forbid(unsafe_code)]
 
 mod fault;
+mod oracle;
 mod rng;
 
 pub use crate::fault::{FaultProfile, Percent, PercentError};
+pub use crate::oracle::{
+    ConfluenceReport, InvariantOracle, OracleError, StateFingerprint, check_disjoint_event_ids,
+    check_fingerprint_match, check_step_invariants, verify_replay_confluence,
+};
 pub use crate::rng::{SimRng, SimSeed};
