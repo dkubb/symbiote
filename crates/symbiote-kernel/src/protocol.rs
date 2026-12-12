@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use symbiote_context::{ContextError, ContextId};
+use symbiote_context::{Context, ContextError, ContextId};
 use symbiote_event_log::{CausalDepth, CausalRecord, EventId};
 use symbiote_petri::{
     FireError, GuardTag, PlaceId, PortKind, SpliceError, TransitionId, WorkflowNet,
@@ -592,6 +592,16 @@ pub struct ReadyTransition {
     pub transition: TransitionId,
     /// Concrete non-FIFO token indices matching each declared input port.
     pub selected_indices: Vec<usize>,
+}
+
+/// Derived child-scope entry `Context` and outcome `GuardTag` for a ready composite `Transition`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CompositeEntryInput<Item> {
+    /// Joined `Context` derived strictly from `PortKind::Dependency` input tokens.
+    pub context: Context<Item>,
+    /// Initial outcome `GuardTag` carried onto the child `WorkflowNet`'s `entry` place.
+    pub outcome: GuardTag,
 }
 
 /// Data `Token` sitting on a `Place` whose outgoing arcs are all guarded and reject its `GuardTag`.

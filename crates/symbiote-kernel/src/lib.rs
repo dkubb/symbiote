@@ -23,7 +23,7 @@ pub use crate::proofs::{
     check_scope_action, check_splice_admissibility,
 };
 pub use crate::protocol::{
-    Command, CreatedJobSummary, Fact, JobRecord, KernelError, ReadyTransition, ScopeRollup,
-    UnmatchedDataToken,
+    Command, CompositeEntryInput, CreatedJobSummary, Fact, JobRecord, KernelError, ReadyTransition,
+    ScopeRollup, UnmatchedDataToken,
 };
 pub use crate::state::{ExecutionState, ExecutionView};

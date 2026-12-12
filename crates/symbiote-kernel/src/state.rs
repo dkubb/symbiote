@@ -22,8 +22,8 @@ use crate::proofs::{
     check_splice_admissibility,
 };
 use crate::protocol::{
-    Command, CreatedJobSummary, Fact, JobRecord, KernelError, ReadyTransition, ScopeRollup,
-    UnmatchedDataToken,
+    Command, CompositeEntryInput, CreatedJobSummary, Fact, JobRecord, KernelError, ReadyTransition,
+    ScopeRollup, UnmatchedDataToken,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -418,7 +418,7 @@ impl ExecutionState {
         self.log.record_rejected(id).map_err(|_| KernelError::EventIdConflict(id))
     }
 
-    /// Derive the content-addressed [`EffectiveInput`] for `job` by joining only
+    /// Derive the structural value-equality [`EffectiveInput`] for `job` by joining only
     /// its `PortKind::Dependency` input tokens in declared port order.
     ///
     /// `PortKind::Control` tokens, runtime `JobId`, and event timing are excluded.
@@ -435,21 +435,7 @@ impl ExecutionState {
         let Some(job_state) = self.jobs.get(&job) else {
             return Err(KernelError::UnknownJob(job));
         };
-        let mut dep_contexts = Vec::new();
-        for (kind, token) in &job_state.record.input_tokens {
-            if *kind == PortKind::Dependency {
-                let ctx_id = *token.data();
-                let Some(ctx) = store.get(ctx_id) else {
-                    return Err(KernelError::MissingContext(ctx_id));
-                };
-                dep_contexts.push(ctx);
-            }
-        }
-        let context = if dep_contexts.is_empty() {
-            Context::empty()
-        } else {
-            Context::join(&dep_contexts).map_err(KernelError::Context)?
-        };
+        let context = join_dependency_contexts(&job_state.record.input_tokens, store)?;
         Ok(EffectiveInput::new(job_state.record.capability, context))
     }
 
@@ -1898,6 +1884,39 @@ impl<'a> ExecutionView<'a> {
         &self.state.log
     }
 
+    /// Derive the child-scope [`CompositeEntryInput`] for a ready composite `Transition`
+    /// by joining only its `PortKind::Dependency` input tokens in declared port order.
+    ///
+    /// `PortKind::Control` tokens contribute guard/synchronization matching only and
+    /// are excluded from the joined `Context`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelError::UnknownScope`], [`KernelError::ExpectedCompositeTransition`],
+    /// [`KernelError::Petri`], [`KernelError::MissingContext`], or [`KernelError::Context`]
+    /// when scope lookup, composite transition validation, token selection, or context
+    /// resolution/join fails.
+    pub fn derive_composite_entry_input<Item: Clone + Eq>(
+        &self,
+        ready: &ReadyTransition,
+        contexts: &ContextStore<Item>,
+    ) -> Result<CompositeEntryInput<Item>, KernelError> {
+        let scope_state = self.state.scope(ready.scope)?;
+        let (transition, _, consumed_pairs) = consume_enabled_inputs(
+            scope_state.active_workflow.net(),
+            &scope_state.marking,
+            ready.transition,
+            &ready.selected_indices,
+        )?;
+        if transition.is_atomic() {
+            return Err(KernelError::ExpectedCompositeTransition(ready.transition));
+        }
+        let context = join_dependency_contexts(&consumed_pairs, contexts)?;
+        let outcome =
+            consumed_pairs.first().map_or(GuardTag::const_new::<1>(), |(_, token)| *token.tag());
+        Ok(CompositeEntryInput { context, outcome })
+    }
+
     fn active_work_scopes(self) -> BTreeSet<ScopeInstanceId> {
         let mut active = BTreeSet::new();
         for job in self.state.jobs.values() {
@@ -1957,6 +1976,27 @@ impl<'a> ExecutionView<'a> {
             }
         }
         ready
+    }
+}
+
+fn join_dependency_contexts<Item: Clone + Eq>(
+    tokens: &[(PortKind, KernelToken)],
+    store: &ContextStore<Item>,
+) -> Result<Context<Item>, KernelError> {
+    let mut dep_contexts = Vec::new();
+    for (kind, token) in tokens {
+        if *kind == PortKind::Dependency {
+            let ctx_id = *token.data();
+            let Some(ctx) = store.get(ctx_id) else {
+                return Err(KernelError::MissingContext(ctx_id));
+            };
+            dep_contexts.push(ctx);
+        }
+    }
+    if dep_contexts.is_empty() {
+        Ok(Context::empty())
+    } else {
+        Context::join(&dep_contexts).map_err(KernelError::Context)
     }
 }
 
@@ -2616,6 +2656,203 @@ mod tests {
     mod execution_view {
         use super::*;
         use crate::domain::{RetrySafetyEvidence, RetryWitnessId, ScopeInstanceId};
+
+        mod derive_composite_entry_input {
+            use symbiote_context::{Context, ContextError, ContextStore, MAX_CONTEXT_ITEMS};
+            use symbiote_petri::{FireError, PortKind};
+
+            use super::*;
+            use crate::protocol::{CompositeEntryInput, KernelError, ReadyTransition};
+            use crate::state::join_dependency_contexts;
+
+            fn composite_join_workflow(
+                control_only: bool,
+            ) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let p3 = PlaceId::const_new::<3>();
+                let p4 = PlaceId::const_new::<4>();
+                let child = Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2],
+                    CapabilityId::const_new::<9>(),
+                )
+                .ok()
+                .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok())?;
+                let comp_inputs = if control_only {
+                    vec![InputPort::control(p2, None), InputPort::control(p3, None)]
+                } else {
+                    vec![InputPort::dependency(p2, None), InputPort::control(p3, None)]
+                };
+                let t1 = Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2, p3],
+                    CapabilityId::const_new::<1>(),
+                )
+                .ok()?;
+                let t2 = Transition::try_composite(
+                    TransitionId::const_new::<2>(),
+                    comp_inputs,
+                    vec![p4],
+                    child,
+                )
+                .ok()?;
+                let net = PetriNet::try_new(vec![p1, p2, p3, p4], vec![t1, t2]).ok()?;
+                WorkflowNet::try_new(net, p1, p4, Vec::new()).ok()
+            }
+
+            fn advance_to_ready_composite(
+                wf: WorkflowNet<CapabilityId, GuardTag>,
+                ctx: ContextId,
+                entry_outcome: GuardTag,
+                job_outcome: GuardTag,
+            ) -> Option<ExecutionState> {
+                let mut state = ExecutionState::new();
+                let job = JobId::const_new::<1>();
+                let cmds = [
+                    Command::StartSession {
+                        session: SessionId::const_new::<1>(),
+                        workflow: wf,
+                        initial_context_id: ctx,
+                        entry_outcome,
+                    },
+                    Command::CreateJob {
+                        scope: ROOT_SCOPE_ID,
+                        job,
+                        transition: TransitionId::const_new::<1>(),
+                        selected_indices: vec![0],
+                    },
+                    Command::SubmitJob { job },
+                    Command::MarkRunning { job },
+                    Command::ReportSuccess {
+                        job,
+                        outcome: job_outcome,
+                        output_context_id: ctx,
+                        proposed_expansion: None,
+                    },
+                ];
+                for (idx, cmd) in cmds.into_iter().enumerate() {
+                    let eid = EventId::try_new(1, (idx as u64) + 1).ok()?;
+                    drop(state.apply(Proposal::new(eid, cmd)).ok()?);
+                }
+                Some(state)
+            }
+
+            #[test]
+            fn joins_dependency_ports_and_returns_typed_errors_for_invalid_inputs() {
+                let g1 = GuardTag::const_new::<1>();
+                let g2 = GuardTag::const_new::<2>();
+                let mut store = ContextStore::<u32>::new();
+                let ctx1 = Context::try_new(vec![10, 20])
+                    .ok()
+                    .and_then(|c| store.intern(c).ok())
+                    .unwrap_or(ContextId::const_new::<1>());
+                let checked = composite_join_workflow(false)
+                    .and_then(|wf| {
+                        let mut unadvanced = ExecutionState::new();
+                        let e1 = EventId::try_new(1, 1).ok()?;
+                        drop(
+                            unadvanced
+                                .apply(Proposal::new(
+                                    e1,
+                                    Command::StartSession {
+                                        session: SessionId::const_new::<1>(),
+                                        workflow: wf.clone(),
+                                        initial_context_id: ctx1,
+                                        entry_outcome: g1,
+                                    },
+                                ))
+                                .ok()?,
+                        );
+                        let advanced = advance_to_ready_composite(wf, ctx1, g1, g2)?;
+                        Some((unadvanced, advanced))
+                    })
+                    .map(|(unadvanced, state)| {
+                        let atomic_ready = unadvanced.view().ready_atomic_transitions()[0].clone();
+                        assert_eq!(
+                            unadvanced.view().derive_composite_entry_input(&atomic_ready, &store),
+                            Err(KernelError::ExpectedCompositeTransition(
+                                TransitionId::const_new::<1>()
+                            ))
+                        );
+
+                        let ready = state.view().ready_composite_entries()[0].clone();
+                        assert_eq!(
+                            state.view().derive_composite_entry_input(&ready, &store),
+                            Context::try_new(vec![10, 20])
+                                .map(|context| CompositeEntryInput { context, outcome: g2 })
+                                .map_err(KernelError::Context)
+                        );
+                        let bad_index =
+                            ReadyTransition { selected_indices: vec![9, 0], ..ready.clone() };
+                        assert_eq!(
+                            state.view().derive_composite_entry_input(&bad_index, &store),
+                            Err(KernelError::Petri(FireError::TokenIndexOutOfBounds {
+                                place: PlaceId::const_new::<2>(),
+                                index: 9,
+                                available: 1,
+                            }))
+                        );
+                        let bad_scope = ReadyTransition {
+                            scope: ScopeInstanceId::const_new::<99>(),
+                            ..ready.clone()
+                        };
+                        assert_eq!(
+                            state.view().derive_composite_entry_input(&bad_scope, &store),
+                            Err(KernelError::UnknownScope(ScopeInstanceId::const_new::<99>()))
+                        );
+                        assert_eq!(
+                            state
+                                .view()
+                                .derive_composite_entry_input(&ready, &ContextStore::<u32>::new()),
+                            Err(KernelError::MissingContext(ctx1))
+                        );
+                    });
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn handles_control_only_composite_and_context_join_overflow() {
+                let g1 = GuardTag::const_new::<1>();
+                let g2 = GuardTag::const_new::<2>();
+                let ctx1 = ContextId::const_new::<1>();
+                let checked = composite_join_workflow(true)
+                    .and_then(|wf| advance_to_ready_composite(wf, ctx1, g1, g2))
+                    .map(|ctrl_state| {
+                        let ctrl_ready = ctrl_state.view().ready_composite_entries()[0].clone();
+                        assert_eq!(
+                            ctrl_state.view().derive_composite_entry_input(
+                                &ctrl_ready,
+                                &ContextStore::<u32>::new()
+                            ),
+                            Ok(CompositeEntryInput { context: Context::empty(), outcome: g2 })
+                        );
+                    });
+                assert_eq!(checked, Some(()));
+
+                let mut store = ContextStore::<usize>::new();
+                let left =
+                    Context::try_new((0..200).collect()).ok().and_then(|c| store.intern(c).ok());
+                let right = Context::try_new((200..(200 + MAX_CONTEXT_ITEMS - 100)).collect())
+                    .ok()
+                    .and_then(|c| store.intern(c).ok());
+                assert_eq!(
+                    left.zip(right).and_then(|(l, r)| {
+                        EventId::try_new(1, 1).ok().map(|e1| {
+                            let tokens = vec![
+                                (PortKind::Dependency, KernelToken::new(e1, l, g1)),
+                                (PortKind::Dependency, KernelToken::new(e1, r, g1)),
+                            ];
+                            join_dependency_contexts(&tokens, &store)
+                        })
+                    }),
+                    Some(Err(KernelError::Context(ContextError::LimitExceeded)))
+                );
+            }
+        }
 
         mod retry_evidence {
             use super::*;
