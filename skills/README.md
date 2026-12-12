@@ -20,7 +20,8 @@ Keep names lowercase and hyphenated.
 ## Authoring Rules
 
 - Compose existing focused skills (`dag-chart`, `daas`, `data-modelling`,
-  `asd-ste100`, `atomic-changes`, `git-review`, `surface-hardening`,
+  `state-space-minimization`, `state-space-minimization-formal`, `asd-ste100`,
+  `atomic-changes`, `git-review`, `trailblazer`, `surface-hardening`,
   `read-back`) rather than duplicating their rules.
 - Keep each `SKILL.md` short and move detailed rules into `references/`.
 - Follow `asd-ste100` **Strict** mode for instructions and `.mado.toml`

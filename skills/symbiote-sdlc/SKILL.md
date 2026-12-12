@@ -92,6 +92,10 @@ Compose these existing skills for their owned methods:
   approval rules.
 - `data-modelling` — domain allowlists, state-space reduction, type-driven
   invariants, execution coverage, and mutation evidence.
+- `state-space-minimization` and `state-space-minimization-formal` — shrinking
+  representable/reachable invalid sets (`S(A)`, `C(A)`, `R(b)`, `I_repr`,
+  `I_reach`) and function domains/codomains (`D(f)`, `K(f)`, `R(f)`, `G(f)`)
+  for data models, smart constructors, and function signatures.
 - `asd-ste100` (<https://github.com/danyuchn/asd-ste100-skill>) — Simplified
   Technical English (ASD-STE100) authoring rules. Use **Strict** mode for
   specs, docstrings, error messages, and inter-agent instructions. Use
@@ -132,8 +136,10 @@ Load these local references when needed:
 
 ### 1. Plan and decompose (Planner session)
 
-- Model the problem first with `data-modelling`: states, transitions,
-  invariants, trust boundaries, and collaborators.
+- Model the problem first with `data-modelling` and `state-space-minimization`
+  (escalating to `state-space-minimization-formal` when invariants resist prose
+  analysis): states, transitions, invariants, trust boundaries, and
+  collaborators.
 - Break work into the smallest coherent, independently verifiable tasks in the
   `dag-chart` YAML plan. Encode only hard dependencies.
 - Give each task a self-contained contract: *what*, *why*, exact inputs,
