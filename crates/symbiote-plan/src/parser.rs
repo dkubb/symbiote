@@ -1010,10 +1010,16 @@ fn parse_block_scalar(
 
     while let Some((line_no, line_text)) = cursor.peek() {
         if line_text.bytes().all(|b| b == b' ') {
-            if content_indent.is_none() {
+            if let Some(ci) = content_indent {
+                if line_text.len() > ci {
+                    raw_lines.push(line_text[ci..].to_owned());
+                } else {
+                    raw_lines.push(String::new());
+                }
+            } else {
                 max_leading_blank_spaces = max_leading_blank_spaces.max(line_text.len());
+                raw_lines.push(String::new());
             }
-            raw_lines.push(String::new());
             cursor.advance();
             continue;
         }
@@ -2501,6 +2507,29 @@ tasks:
             assert_eq!(
                 valid.tasks()[0].description().map(TaskDescription::as_str),
                 Some("Six-space content")
+            );
+            // All-space lines deeper than established `content_indent` carry literal spaces
+            // and are NOT chomped as trailing empty lines (YAML 1.2 §8.1.2-8.1.3).
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-A\n  title: A\n  status: |-\n    pending\n      \n"
+                ),
+                Err(PlanParseError::InvalidFieldValue { line: 4, field: "status", .. })
+            ));
+            let spaced_blocks = TaskGraph::from_str(
+                "tasks:\n- id: T-LIT\n  title: Lit\n  description: |\n    line1\n      \n    line2\n  status: pending\n- id: T-FOLD\n  title: Fold\n  description: >-\n    line1\n      \n    line2\n  status: pending\n",
+            )?;
+            assert_eq!(
+                spaced_blocks
+                    .get(&TaskId::from_str("T-LIT")?)
+                    .and_then(|t| t.description().map(TaskDescription::as_str)),
+                Some("line1\n  \nline2")
+            );
+            assert_eq!(
+                spaced_blocks
+                    .get(&TaskId::from_str("T-FOLD")?)
+                    .and_then(|t| t.description().map(TaskDescription::as_str)),
+                Some("line1\n  \nline2")
             );
             Ok(())
         }
