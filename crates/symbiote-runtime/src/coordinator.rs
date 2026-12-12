@@ -8,7 +8,7 @@ use symbiote_context::{Context, ContextError, ContextId, ContextStore};
 use symbiote_event_log::{Accepted, EventId, ProducerId, Proposal, Refusal};
 use symbiote_kernel::{
     CapabilityId, Command, ExecutionView, Fact, FailureKind, JobId, JobPhase, KernelError,
-    KernelToken, ReadyTransition, SessionId, UnmatchedDataToken,
+    KernelToken, ReadyTransition, RetrySafetyEvidence, SessionId, UnmatchedDataToken,
 };
 use symbiote_petri::{GuardTag, WorkflowNet};
 use symbiote_scheduler::{
@@ -512,6 +512,26 @@ where
         let accepted = self.apply_coordinator_command(Command::MarkInDoubt { job })?;
         let _ = self.recovered_jobs.remove(&job);
         Ok(accepted)
+    }
+
+    /// Record typed [`RetrySafetyEvidence`] authorizing retry of an `InDoubt` `Job`,
+    /// persisting [`Fact::RetryEvidenceRecorded`].
+    ///
+    /// Enables a [`Coordinator`] caller (such as a policy controller attesting an
+    /// idempotent synthetic step) to record retry authorization directly before
+    /// calling [`Self::retry_job`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] if a pending dispatch failure awaits cleanup, ID allocation,
+    /// kernel admission, or persistence fails.
+    pub fn record_retry_evidence(
+        &mut self,
+        job: JobId,
+        evidence: RetrySafetyEvidence,
+    ) -> Result<Accepted<Fact>, RuntimeError> {
+        self.ensure_no_pending_dispatch_failure()?;
+        self.apply_coordinator_command(Command::RecordRetryEvidence { job, evidence })
     }
 
     /// Supersede an `InDoubt` `Job` into `Retried` using an accepted [`Fact::RetryEvidenceRecorded`]
@@ -3950,6 +3970,97 @@ mod tests {
             })();
             assert_eq!(checked, Some(()));
         }
+
+        mod record_retry_evidence {
+            use super::*;
+
+            #[test]
+            fn persists_evidence_for_in_doubt_job_and_enforces_preconditions() {
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let mut coord = Coordinator::new(
+                        FailingStore::new(false, false, false),
+                        InMemoryPatternCatalog::new(),
+                        MockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::new(),
+                    );
+                    drop(
+                        coord
+                            .start_session(
+                                SessionId::const_new::<1>(),
+                                wf,
+                                Context::empty(),
+                                GuardTag::const_new::<1>(),
+                            )
+                            .ok()?,
+                    );
+                    // CreateJob + SubmitJob -> Job 1 is Submitted.
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    let j1 = JobId::const_new::<1>();
+                    let evidence =
+                        RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<11>());
+
+                    // Non-InDoubt job is refused cleanly by the kernel.
+                    assert!(matches!(
+                        coord.record_retry_evidence(j1, evidence),
+                        Err(RuntimeError::Refused { .. })
+                    ));
+
+                    // Mark InDoubt, test store failure rollback, then succeed and retry.
+                    assert!(coord.mark_in_doubt(j1).is_ok());
+                    coord.store_mut().fail_accept = true;
+                    assert!(matches!(
+                        coord.record_retry_evidence(j1, evidence),
+                        Err(RuntimeError::Store(_))
+                    ));
+                    coord.store_mut().fail_accept = false;
+                    let recorded = coord.record_retry_evidence(j1, evidence).ok()?;
+                    assert!(matches!(
+                        recorded.payload(),
+                        Fact::RetryEvidenceRecorded { job, evidence: recorded_ev, .. }
+                            if *job == j1 && *recorded_ev == evidence
+                    ));
+                    assert_eq!(coord.view().retry_evidence(j1, recorded.id()), Some(&evidence));
+                    assert!(coord.retry_job(j1, recorded.id()).is_ok());
+
+                    // Pending dispatch failure blocks record_retry_evidence until flushed.
+                    let failing_worker = MockWorker {
+                        reject_dispatch: Some("offline".to_owned()),
+                        ..MockWorker::default()
+                    };
+                    let mut fail_coord = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::new(),
+                        failing_worker,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::new(),
+                    );
+                    let wf2 = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    drop(
+                        fail_coord
+                            .start_session(
+                                SessionId::const_new::<1>(),
+                                wf2,
+                                Context::empty(),
+                                GuardTag::const_new::<1>(),
+                            )
+                            .ok()?,
+                    );
+                    assert_eq!(fail_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert!(matches!(fail_coord.tick(), Err(RuntimeError::Worker(_))));
+                    assert_eq!(
+                        fail_coord.record_retry_evidence(j1, evidence),
+                        Err(RuntimeError::PendingDispatchFailure(j1))
+                    );
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
     }
 }
 
@@ -4318,6 +4429,55 @@ mod proptests {
                                 .map(|st| st.view().event_log().accepted().to_vec()),
                             Ok(after.view().event_log().accepted().to_vec())
                         );
+                    }
+                }
+            }
+        }
+
+        mod record_retry_evidence {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(32))]
+
+                #[test]
+                fn records_any_valid_witness_and_authorizes_retry(
+                    witness_raw in 1u64..=10_000,
+                    use_explicit in any::<bool>(),
+                ) {
+                    if let (Ok(wf), Ok(witness_id)) = (
+                        sequence(vec![CapabilityId::const_new::<1>()]),
+                        RetryWitnessId::try_new(witness_raw),
+                    ) {
+                        let evidence = if use_explicit {
+                            RetrySafetyEvidence::explicit_policy(witness_id)
+                        } else {
+                            RetrySafetyEvidence::typed_semantics(witness_id)
+                        };
+                        let mut coord = Coordinator::new(
+                            InMemoryEventLogStore::new(),
+                            InMemoryPatternCatalog::new(),
+                            PropDurableWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::new(),
+                        );
+                        prop_assert!(coord.start_session(
+                            SessionId::const_new::<1>(),
+                            wf,
+                            Context::empty(),
+                            GuardTag::const_new::<1>(),
+                        ).is_ok());
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        let j1 = JobId::const_new::<1>();
+                        prop_assert!(coord.mark_in_doubt(j1).is_ok());
+                        let recorded = coord.record_retry_evidence(j1, evidence);
+                        prop_assert!(recorded.is_ok());
+                        if let Ok(acc) = recorded {
+                            prop_assert_eq!(coord.view().retry_evidence(j1, acc.id()), Some(&evidence));
+                            prop_assert!(coord.retry_job(j1, acc.id()).is_ok());
+                        }
                     }
                 }
             }
