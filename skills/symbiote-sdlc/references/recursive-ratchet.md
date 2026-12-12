@@ -100,11 +100,16 @@ into deterministic lints as soon as they earn their cost:
 - **Ratchet Clippy upward to the max**: enable strict workspace lint groups
   (including `pedantic`, `nursery`, and earned `restriction` lints) and turn
   them up incrementally as code complies.
-- **No silent bypasses**: require every local `#[allow(...)]` or
-  `#[expect(...)]` to be narrow and justified by a concrete reason. For
-  substantial inherited debt, keep an explicit finite allow-list while failing
-  all new violations, and remove allow-list entries as soon as they stop
-  firing.
+- **Use `#[expect(..., reason = "...")]` over bare `#[allow(...)]`**: prefer
+  Rust 2024 `#[expect(..., reason = "...")]` with a concrete reason so stale
+  lint suppressions fail automatically once fixed. For substantial inherited
+  debt, keep an explicit finite allow-list while failing all new violations,
+  and remove allow-list entries as soon as they stop firing.
+- **No silent fallback evasion**: never bypass `clippy::unwrap_used` or
+  `expect_used` (especially in tests) with silent `.ok().unwrap_or(dummy)`
+  fallbacks that turn invalid inputs into arbitrary defaults. Return `Result`
+  with `?` or fail loudly, and graduate recurring evasion patterns into
+  `dylint` checks.
 - **Graduate custom preferences into `dylint`**: when a ratified preference or
   domain-specific invariant cannot be expressed cleanly via Rust types or
   built-in Clippy lints, implement it as a custom `dylint` lint.
