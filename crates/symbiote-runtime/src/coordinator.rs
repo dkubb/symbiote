@@ -162,6 +162,8 @@ pub enum RuntimeError {
     IncompleteContextRecovery(ContextId),
     /// `EventLog` reached its maximum event capacity before admitting a new proposal.
     EventLogCapacityExceeded,
+    /// A rejected worker dispatch must be flushed via [`Coordinator::tick`] before issuing direct mutations.
+    PendingDispatchFailure(JobId),
 }
 
 impl fmt::Display for RuntimeError {
@@ -182,6 +184,11 @@ impl fmt::Display for RuntimeError {
                 write!(f, "recovered context store is missing referenced context {id}")
             }
             Self::EventLogCapacityExceeded => write!(f, "event log capacity exceeded"),
+            Self::PendingDispatchFailure(job) => write!(
+                f,
+                "pending dispatch failure for job {} must be flushed via tick before direct commands",
+                job.as_u64()
+            ),
         }
     }
 }
@@ -463,11 +470,13 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`RuntimeError`] if ID allocation, kernel admission, or persistence fails.
+    /// Returns [`RuntimeError`] if a pending dispatch failure awaits cleanup, ID allocation,
+    /// kernel admission, or persistence fails.
     pub fn request_cancel(&mut self, job: JobId) -> Result<Accepted<Fact>, RuntimeError>
     where
         W: WorkerPort<Item>,
     {
+        self.ensure_no_pending_dispatch_failure()?;
         self.apply_coordinator_command(Command::RequestCancel { job })
             .inspect(|_| self.worker.send_cancel(job))
     }
@@ -480,8 +489,10 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`RuntimeError`] if ID allocation, kernel admission, or persistence fails.
+    /// Returns [`RuntimeError`] if a pending dispatch failure awaits cleanup, ID allocation,
+    /// kernel admission, or persistence fails.
     pub fn mark_in_doubt(&mut self, job: JobId) -> Result<Accepted<Fact>, RuntimeError> {
+        self.ensure_no_pending_dispatch_failure()?;
         self.apply_coordinator_command(Command::MarkInDoubt { job })
     }
 
@@ -490,12 +501,14 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`RuntimeError`] if ID allocation, kernel admission, or persistence fails.
+    /// Returns [`RuntimeError`] if a pending dispatch failure awaits cleanup, ID allocation,
+    /// kernel admission, or persistence fails.
     pub fn retry_job(
         &mut self,
         superseded: JobId,
         evidence_event: EventId,
     ) -> Result<Accepted<Fact>, RuntimeError> {
+        self.ensure_no_pending_dispatch_failure()?;
         self.ensure_event_log_capacity()?;
         self.env.next_job_id().map_err(RuntimeError::Env).and_then(|replacement| {
             self.apply_coordinator_command(Command::RetryJob {
@@ -504,6 +517,13 @@ where
                 evidence_event,
             })
         })
+    }
+
+    const fn ensure_no_pending_dispatch_failure(&self) -> Result<(), RuntimeError> {
+        if let Some(job) = self.pending_dispatch_failure {
+            return Err(RuntimeError::PendingDispatchFailure(job));
+        }
+        Ok(())
     }
 
     fn ensure_event_log_capacity(&self) -> Result<(), RuntimeError> {
@@ -996,6 +1016,7 @@ mod tests {
                         symbiote_context::ContextId::const_new::<1>(),
                     ),
                     RuntimeError::EventLogCapacityExceeded,
+                    RuntimeError::PendingDispatchFailure(JobId::const_new::<1>()),
                 ];
                 for err in cases {
                     assert_eq!(err.clone(), err);
@@ -3284,6 +3305,63 @@ mod tests {
                 assert_eq!(comp_coord.tick(), Err(RuntimeError::EventLogCapacityExceeded));
                 assert_eq!(comp_coord.contexts().len(), 1);
                 assert_eq!(comp_coord.env.next_scope_id(), Ok(ScopeInstanceId::const_new::<2>()));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn direct_commands_reject_ahead_of_unflushed_pending_dispatch_failure() {
+            let checked = (|| -> Option<()> {
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+
+                // Capacity 4: StartSession (1), CreateJob (2), SubmitJob (3), plus 1 final slot
+                // reserved for flushing JobFailed(CapabilityError) on the next tick.
+                let mut coord = Coordinator {
+                    persisted: super::super::PersistedState::with_max_events(
+                        InMemoryEventLogStore::new(),
+                        4,
+                    ),
+                    catalog: InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    worker: MockWorker {
+                        reject_dispatch: Some("worker offline".to_owned()),
+                        ..MockWorker::default()
+                    },
+                    env: DeterministicEnv::new(),
+                    policy: SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    contexts: ContextStore::<String>::new(),
+                    context_sink: super::super::NoopContextSink,
+                    pending_report: None,
+                    pending_dispatch_failure: None,
+                };
+                coord.start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag).ok()?;
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(
+                    coord.tick(),
+                    Err(RuntimeError::Worker(WorkerError::DispatchRejected(
+                        "worker offline".to_owned()
+                    )))
+                );
+                assert_eq!(coord.pending_dispatch_failure, Some(j1));
+                assert_eq!(coord.view().event_log().len(), 3);
+
+                // Direct commands fail closed without consuming the last slot or sending cancel.
+                assert_eq!(coord.request_cancel(j1), Err(RuntimeError::PendingDispatchFailure(j1)));
+                assert_eq!(coord.worker().cancelled.len(), 0);
+                assert_eq!(coord.mark_in_doubt(j1), Err(RuntimeError::PendingDispatchFailure(j1)));
+                assert_eq!(
+                    coord.retry_job(j1, EventId::try_new(1, 1).ok()?),
+                    Err(RuntimeError::PendingDispatchFailure(j1))
+                );
+                assert_eq!(coord.view().event_log().len(), 3);
+
+                // Next tick cleanly flushes CapabilityError into the final event slot.
+                let flushed = coord.tick().ok()?;
+                assert_eq!(flushed.kind(), TickKind::Progressed);
+                assert_eq!(coord.pending_dispatch_failure, None);
+                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Failed));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
