@@ -663,14 +663,14 @@ fn kernel_04_composite_enter_exit_and_concurrent_scope_isolation() -> TestResult
         child_scope: scope2,
         transition: t2,
         selected_indices: vec![0],
-        entry_context_id: ctx2,
+        entry_context_id: ctx1,
     })?;
     d.ok(Command::EnterComposite {
         parent_scope: ROOT_SCOPE_ID,
         child_scope: scope3,
         transition: t2,
         selected_indices: vec![0],
-        entry_context_id: ctx3,
+        entry_context_id: ctx1,
     })?;
 
     d.run_atomic(scope2, JobId::const_new::<2>(), t1, vec![0], tag, ctx2)?;
@@ -3424,6 +3424,94 @@ fn kernel_15_enter_composite_derives_entry_outcome_and_rejects_tampered_replay()
     assert_eq!(
         ExecutionState::replay(&[forged_start, forged_enter]),
         Err(KernelError::ReplayLogMismatch(enter_acc.id()))
+    );
+    Ok(())
+}
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-15`).
+#[test]
+fn kernel_15_enter_composite_rejects_forged_single_dependency_context_in_apply_and_replay()
+-> TestResult {
+    let g1 = GuardTag::const_new::<1>();
+    let child_scope = ScopeInstanceId::const_new::<2>();
+    let mut store = ContextStore::<&'static str>::new();
+    let parent_ctx = store.intern(Context::try_new(vec!["parent"])?)?;
+    let unrelated_ctx = store.intern(Context::try_new(vec!["unrelated"])?)?;
+
+    let mut d = Driver::new();
+    let start_acc = d.start(15, guarded_branch_composite_workflow()?, parent_ctx, g1)?;
+    let before = d.state.clone();
+
+    // Passing an unrelated existing ContextId is rejected and leaves semantic state unchanged.
+    assert_eq!(
+        d.reject(Command::EnterComposite {
+            parent_scope: ROOT_SCOPE_ID,
+            child_scope,
+            transition: TransitionId::const_new::<1>(),
+            selected_indices: vec![0],
+            entry_context_id: unrelated_ctx,
+        })?,
+        Refusal::DomainRejected(KernelError::CompositeEntryContextMismatch {
+            expected: Some(parent_ctx),
+            supplied: unrelated_ctx,
+        })
+    );
+    assert_eq!(d.state.view().scope_rollup(), before.view().scope_rollup());
+
+    // Entering with the consumed dependency token's ContextId delivers "parent" to the child Job.
+    let enter_acc = d.ok(Command::EnterComposite {
+        parent_scope: ROOT_SCOPE_ID,
+        child_scope,
+        transition: TransitionId::const_new::<1>(),
+        selected_indices: vec![0],
+        entry_context_id: parent_ctx,
+    })?;
+    let child_job = JobId::const_new::<1>();
+    d.ok(Command::CreateJob {
+        scope: child_scope,
+        job: child_job,
+        transition: TransitionId::const_new::<1>(),
+        selected_indices: vec![0],
+    })?;
+    let effective = d.state.derive_effective_input(child_job, &store)?;
+    assert_eq!(effective.context().items(), &["parent"]);
+
+    // Replay rejects a tampered Fact::CompositeEntered carrying the unrelated ContextId.
+    let mut forged_log = symbiote_event_log::EventLog::new();
+    let forged_start = forged_log
+        .admit(Proposal::new(start_acc.id(), start_acc.payload().clone()), |_, _| {
+            Ok::<(), KernelError>(())
+        })?;
+    let forged_fact = match enter_acc.payload().clone() {
+        Fact::CompositeEntered {
+            parent_scope,
+            child_scope,
+            parent_revision,
+            transition,
+            consumed_tokens,
+            entry_outcome,
+            causes,
+            ..
+        } => Fact::CompositeEntered {
+            parent_scope,
+            child_scope,
+            parent_revision,
+            transition,
+            consumed_tokens,
+            entry_context_id: unrelated_ctx,
+            entry_outcome,
+            causes,
+        },
+        other => other,
+    };
+    let forged_enter = forged_log
+        .admit(Proposal::new(enter_acc.id(), forged_fact), |_, _| Ok::<(), KernelError>(()))?;
+    assert_eq!(
+        ExecutionState::replay(&[forged_start, forged_enter]),
+        Err(KernelError::CompositeEntryContextMismatch {
+            expected: Some(parent_ctx),
+            supplied: unrelated_ctx,
+        })
     );
     Ok(())
 }

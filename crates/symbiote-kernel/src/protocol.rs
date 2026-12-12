@@ -411,6 +411,13 @@ pub enum KernelError {
     ExpectedAtomicTransition(TransitionId),
     /// `EnterComposite` or `RejectCompositeEntry` targeted a non-composite `Transition`.
     ExpectedCompositeTransition(TransitionId),
+    /// `EnterComposite` supplied an `entry_context_id` that does not match the derived `Dependency` `Context`.
+    CompositeEntryContextMismatch {
+        /// Expected `ContextId` derived from consumed `Dependency` input tokens, when already interned.
+        expected: Option<ContextId>,
+        /// Rejected caller-supplied `entry_context_id`.
+        supplied: ContextId,
+    },
     /// Petri enablement or token selection check failed.
     Petri(FireError),
     /// Requested lifecycle action is invalid for the current [`JobPhase`].
@@ -503,6 +510,17 @@ impl fmt::Display for KernelError {
             Self::ExpectedCompositeTransition(id) => {
                 write!(f, "transition {} is not composite", id.as_inner())
             }
+            Self::CompositeEntryContextMismatch { expected: Some(expected), supplied } => write!(
+                f,
+                "composite entry context {} does not match expected context {}",
+                supplied.as_inner(),
+                expected.as_inner()
+            ),
+            Self::CompositeEntryContextMismatch { expected: None, supplied } => write!(
+                f,
+                "composite entry context {} does not match derived dependency context",
+                supplied.as_inner()
+            ),
             Self::Petri(err) => write!(f, "petri firing error: {err}"),
             Self::InvalidPhaseTransition { job, phase } => {
                 write!(f, "invalid lifecycle transition for job {} in phase {phase}", job.as_u64())
@@ -815,6 +833,14 @@ mod tests {
                 KernelError::DuplicateJob(job),
                 KernelError::ExpectedAtomicTransition(t1),
                 KernelError::ExpectedCompositeTransition(t1),
+                KernelError::CompositeEntryContextMismatch {
+                    expected: Some(ContextId::const_new::<1>()),
+                    supplied: ContextId::const_new::<2>(),
+                },
+                KernelError::CompositeEntryContextMismatch {
+                    expected: None,
+                    supplied: ContextId::const_new::<2>(),
+                },
                 KernelError::Petri(FireError::UnknownTransition(t1)),
                 KernelError::InvalidPhaseTransition { job, phase: JobPhase::Created },
                 KernelError::CancelAlreadyRequested(job),

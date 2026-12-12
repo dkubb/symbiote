@@ -632,6 +632,14 @@ impl ExecutionState {
         let TransitionBody::Composite(child_wf) = transition.body() else {
             return Err(KernelError::ExpectedCompositeTransition(transition_id));
         };
+        if let Some(expected) = single_dependency_context_id(&consumed_pairs)
+            && entry_context_id != expected
+        {
+            return Err(KernelError::CompositeEntryContextMismatch {
+                expected: Some(expected),
+                supplied: entry_context_id,
+            });
+        }
         let entry_outcome = derive_composite_entry_outcome(&consumed_pairs);
         let consumed_tokens: Vec<KernelToken> =
             consumed_pairs.into_iter().map(|(_, token)| token).collect();
@@ -1988,6 +1996,15 @@ fn derive_composite_entry_outcome(consumed_pairs: &[(PortKind, KernelToken)]) ->
     consumed_pairs.first().map_or(GuardTag::const_new::<1>(), |(_, token)| *token.tag())
 }
 
+fn single_dependency_context_id(consumed_pairs: &[(PortKind, KernelToken)]) -> Option<ContextId> {
+    let mut dep_ids = consumed_pairs
+        .iter()
+        .filter(|(kind, _)| *kind == PortKind::Dependency)
+        .map(|(_, token)| *token.data());
+    let first = dep_ids.next()?;
+    dep_ids.all(|id| id == first).then_some(first)
+}
+
 fn join_dependency_contexts<Item: Clone + Eq>(
     tokens: &[(PortKind, KernelToken)],
     store: &ContextStore<Item>,
@@ -2368,6 +2385,43 @@ mod tests {
                     ))
                 }),
                 Ok(Err(Refusal::CapacityExceeded))
+            );
+        });
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn single_dependency_context_id_classifies_zero_single_same_and_distinct_ports() {
+        use symbiote_petri::PortKind;
+
+        let checked = EventId::try_new(1, 1).ok().map(|e1| {
+            let c1 = ContextId::const_new::<1>();
+            let c2 = ContextId::const_new::<2>();
+            let g1 = GuardTag::const_new::<1>();
+            let t1 = KernelToken::new(e1, c1, g1);
+            let t2 = KernelToken::new(e1, c2, g1);
+
+            assert_eq!(super::single_dependency_context_id(&[(PortKind::Control, t1)]), None);
+            assert_eq!(
+                super::single_dependency_context_id(&[
+                    (PortKind::Control, t2),
+                    (PortKind::Dependency, t1),
+                ]),
+                Some(c1)
+            );
+            assert_eq!(
+                super::single_dependency_context_id(&[
+                    (PortKind::Dependency, t1),
+                    (PortKind::Dependency, t1),
+                ]),
+                Some(c1)
+            );
+            assert_eq!(
+                super::single_dependency_context_id(&[
+                    (PortKind::Dependency, t1),
+                    (PortKind::Dependency, t2),
+                ]),
+                None
             );
         });
         assert_eq!(checked, Some(()));
