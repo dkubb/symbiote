@@ -482,6 +482,83 @@ fn load_context_store_with_limit<Item: serde::de::DeserializeOwned>(
         })
 }
 
+/// Durable on-disk persistence bundle for one `Session` directory.
+///
+/// Manages `<dir>/event_log.jsonl` (via [`FileEventLogStore`]) alongside
+/// `<dir>/contexts.json` (via [`save_context_store`] and [`load_context_store`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionPersistence {
+    dir: PathBuf,
+}
+
+impl SessionPersistence {
+    /// Validate and initialize (creating if absent) a durable `Session` directory at `dir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Backend`] when `dir` is empty or cannot be created.
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let dir = dir.as_ref().to_path_buf();
+        ensure_session_dir(&dir)?;
+        Ok(Self { dir })
+    }
+
+    /// Borrow the `Session` directory path.
+    #[inline]
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Return the path to `<dir>/event_log.jsonl`.
+    #[inline]
+    #[must_use]
+    pub fn event_log_path(&self) -> PathBuf {
+        self.dir.join(EVENT_LOG_FILE_NAME)
+    }
+
+    /// Return the path to `<dir>/contexts.json`.
+    #[inline]
+    #[must_use]
+    pub fn contexts_path(&self) -> PathBuf {
+        self.dir.join(CONTEXTS_FILE_NAME)
+    }
+
+    /// Open and replay the session's durable [`FileEventLogStore`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the log file cannot be opened or fails validation.
+    pub fn open_event_log(&self) -> Result<FileEventLogStore, StoreError> {
+        FileEventLogStore::open(&self.dir)
+    }
+
+    /// Atomically persist `contexts` to `<dir>/contexts.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when serialization, sync, or atomic rename fails.
+    pub fn save_contexts<Item: Clone + serde::Serialize>(
+        &self,
+        contexts: &ContextStore<Item>,
+    ) -> Result<(), StoreError> {
+        save_context_store(self.contexts_path(), contexts)
+    }
+
+    /// Load the durable [`ContextStore`] snapshot from `<dir>/contexts.json`.
+    ///
+    /// Returns an empty [`ContextStore`] when the file does not yet exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the snapshot fails reading or validation.
+    pub fn load_contexts<Item: serde::de::DeserializeOwned>(
+        &self,
+    ) -> Result<ContextStore<Item>, StoreError> {
+        load_context_store(self.contexts_path())
+    }
+}
+
 fn append_and_sync(file: &mut File, bytes: &[u8], path: &Path) -> Result<(), StoreError> {
     file.write_all(bytes)
         .and_then(|()| file.sync_data())
@@ -505,8 +582,8 @@ mod tests {
     };
 
     use super::{
-        CONTEXTS_FILE_NAME, EVENT_LOG_FILE_NAME, FileEventLogStore, append_and_sync,
-        encode_context_snapshot, encode_jsonl_line, load_context_store,
+        CONTEXTS_FILE_NAME, EVENT_LOG_FILE_NAME, FileEventLogStore, SessionPersistence,
+        append_and_sync, encode_context_snapshot, encode_jsonl_line, load_context_store,
         load_context_store_with_limit, parse_event_log_reader, replay_event_log_file,
         resolve_context_target, save_context_store, write_sync_and_rename, write_temp_and_rename,
     };
@@ -1000,6 +1077,43 @@ mod tests {
                     load_context_store_with_limit::<String>(&bad_file, 16),
                     Err(StoreError::Backend(_))
                 ));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod session_persistence {
+        use super::*;
+
+        #[test]
+        fn manages_event_log_and_context_store_in_one_directory() {
+            let dir = TempSessionDir::new("session-bundle");
+            let checked = (|| -> Option<()> {
+                assert!(matches!(SessionPersistence::open(""), Err(StoreError::Backend(_))));
+
+                let bundle = SessionPersistence::open(dir.path()).ok()?;
+                assert_eq!(bundle.clone(), bundle);
+                assert_ne!(format!("{bundle:?}"), "");
+                assert_eq!(bundle.dir(), dir.path());
+                assert_eq!(bundle.event_log_path(), dir.path().join(EVENT_LOG_FILE_NAME));
+                assert_eq!(bundle.contexts_path(), dir.path().join(CONTEXTS_FILE_NAME));
+
+                let mut log = bundle.open_event_log().ok()?;
+                let (ev1, _) = sample_two_accepted()?;
+                assert_eq!(log.persist_accepted(&ev1), Ok(()));
+                drop(log);
+
+                let mut contexts = ContextStore::<String>::new();
+                let ctx = Context::try_new(vec!["goal".to_owned()]).ok()?;
+                assert_eq!(contexts.intern(ctx), Ok(ContextId::const_new::<1>()));
+                assert_eq!(bundle.save_contexts(&contexts), Ok(()));
+
+                let reopened = SessionPersistence::open(dir.path()).ok()?;
+                let recovered_log = reopened.open_event_log().ok()?;
+                let recovered_contexts: ContextStore<String> = reopened.load_contexts().ok()?;
+                assert_eq!(recovered_log.accepted(), &[ev1]);
+                assert_eq!(recovered_contexts, contexts);
                 Some(())
             })();
             assert_eq!(checked, Some(()));

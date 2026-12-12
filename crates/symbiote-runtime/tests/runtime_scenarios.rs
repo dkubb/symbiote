@@ -1680,3 +1680,270 @@ fn rt_16_dispatch_rejection_releases_admission_capacity_for_queued_siblings() {
     });
     assert_eq!(checked, Some(()));
 }
+
+#[cfg(feature = "serde")]
+mod durable_persistence_scenarios {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use symbiote_atlas::{InMemoryPatternCatalog, sequence};
+    use symbiote_context::{Context, ContextId, ContextStore};
+    use symbiote_kernel::{CapabilityId, ExecutionState, JobId, SessionId};
+    use symbiote_petri::GuardTag;
+    use symbiote_runtime::{
+        Coordinator, DeterministicEnv, EventLogStore, RuntimeError, SessionPersistence, StoreError,
+        TickKind, TickOutcome, WorkerReport,
+    };
+    use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
+
+    use super::{ScriptedWorker, new_coordinator, tick_progressed};
+
+    static SCENARIO_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempSessionDir(PathBuf);
+
+    impl TempSessionDir {
+        fn new(label: &str) -> Self {
+            let seq = SCENARIO_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            Self(
+                std::env::temp_dir()
+                    .join(format!("symbiote-rt17-{label}-{}-{seq}", std::process::id())),
+            )
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempSessionDir {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.0));
+        }
+    }
+
+    fn run_baseline_three_step_context(
+        wf: symbiote_petri::WorkflowNet<CapabilityId, GuardTag>,
+        init_ctx: Context<String>,
+        tag: GuardTag,
+    ) -> Option<Vec<String>> {
+        let mut baseline = new_coordinator(InMemoryPatternCatalog::new(), 2);
+        baseline.start_session(SessionId::const_new::<19>(), wf, init_ctx, tag).ok()?;
+        for (raw_job, delta) in [(1_u64, "phase-1"), (2_u64, "phase-2"), (3_u64, "phase-3")] {
+            let job = JobId::try_new(raw_job).ok()?;
+            tick_progressed(&mut baseline, 2);
+            baseline.worker_mut().reports.push_back(WorkerReport::Started { job });
+            baseline.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                job,
+                outcome: tag,
+                context_delta: vec![delta.to_owned()],
+                expansion: None,
+            });
+            tick_progressed(&mut baseline, 2);
+        }
+        match baseline.tick().ok()? {
+            TickOutcome::Completed(toks) => {
+                Some(baseline.contexts().get(*toks.first()?.data())?.items().to_vec())
+            }
+            _ => None,
+        }
+    }
+
+    /// Bound to `spec/features/runtime.feature` (`@RT-17`).
+    #[test]
+    fn rt_17_session_persistence_recovers_mid_flight_session_with_exact_context_and_replay_parity()
+    {
+        let dir = TempSessionDir::new("midflight");
+        let checked = (|| -> Option<()> {
+            let wf = sequence(vec![
+                CapabilityId::const_new::<1>(),
+                CapabilityId::const_new::<2>(),
+                CapabilityId::const_new::<3>(),
+            ])
+            .ok()?;
+            let init_ctx = Context::try_new(vec!["goal".to_owned()]).ok()?;
+            let tag = GuardTag::const_new::<1>();
+
+            // 1. Uninterrupted baseline Session for canonical Context comparison.
+            let baseline_items =
+                run_baseline_three_step_context(wf.clone(), init_ctx.clone(), tag)?;
+            assert_eq!(
+                baseline_items,
+                vec![
+                    "goal".to_owned(),
+                    "phase-1".to_owned(),
+                    "phase-2".to_owned(),
+                    "phase-3".to_owned(),
+                ]
+            );
+
+            // 2. Durable Session runs Transition 1 + one refused WorkerReport, persists contexts, and crashes.
+            let persistence = SessionPersistence::open(dir.path()).ok()?;
+            let event_store = persistence.open_event_log().ok()?;
+            let contexts: ContextStore<String> = persistence.load_contexts().ok()?;
+            let mut before = Coordinator::new(
+                event_store,
+                InMemoryPatternCatalog::new(),
+                ScriptedWorker::default(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                contexts,
+            );
+            before.start_session(SessionId::const_new::<19>(), wf, init_ctx, tag).ok()?;
+            assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+            let j1 = JobId::const_new::<1>();
+            before.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+            before.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                job: j1,
+                outcome: tag,
+                context_delta: vec!["phase-1".to_owned()],
+                expansion: None,
+            });
+            // Stale duplicate Succeeded report after completion produces a persisted rejection.
+            before.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                job: j1,
+                outcome: tag,
+                context_delta: vec!["stale".to_owned()],
+                expansion: None,
+            });
+            assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+            persistence.save_contexts(before.contexts()).ok()?;
+            drop(before);
+            drop(persistence);
+
+            // 3. Fresh process opens SessionPersistence, recovers Coordinator, and ticks to Completed.
+            let reopened_bundle = SessionPersistence::open(dir.path()).ok()?;
+            let reopened_log = reopened_bundle.open_event_log().ok()?;
+            let reopened_contexts: ContextStore<String> = reopened_bundle.load_contexts().ok()?;
+            let mut after = Coordinator::recover(
+                reopened_log,
+                InMemoryPatternCatalog::new(),
+                ScriptedWorker::default(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                reopened_contexts,
+            )
+            .ok()?;
+            assert_eq!(after.view().event_log().rejected().len(), 1);
+
+            for (raw_job, delta) in [(2_u64, "phase-2"), (3_u64, "phase-3")] {
+                let job = JobId::try_new(raw_job).ok()?;
+                assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                after.worker_mut().reports.push_back(WorkerReport::Started { job });
+                after.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job,
+                    outcome: tag,
+                    context_delta: vec![delta.to_owned()],
+                    expansion: None,
+                });
+                assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                reopened_bundle.save_contexts(after.contexts()).ok()?;
+            }
+
+            let recovered_items = match after.tick().ok()? {
+                TickOutcome::Completed(toks) => {
+                    after.contexts().get(*toks.first()?.data())?.items().to_vec()
+                }
+                _ => return None,
+            };
+            assert_eq!(recovered_items, baseline_items);
+
+            // 4. Re-opening event_log.jsonl from disk replays identically to Coordinator's live EventLog.
+            let final_snapshot = reopened_bundle.open_event_log().ok()?.load_snapshot().ok()?;
+            let replayed = ExecutionState::replay(&final_snapshot.accepted).ok()?;
+            assert_eq!(replayed.view().event_log().accepted(), after.view().event_log().accepted());
+            assert_eq!(final_snapshot.rejected.len(), 1);
+            assert!(replayed.view().is_root_exited());
+            assert!(replayed.view().is_all_scopes_drained());
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    /// Bound to `spec/features/runtime.feature` (`@RT-17`).
+    #[test]
+    fn rt_17_deleted_truncated_or_stale_contexts_json_fails_closed_on_recovery() {
+        let dir = TempSessionDir::new("corrupt-contexts");
+        let checked = (|| -> Option<()> {
+            let wf = sequence(vec![CapabilityId::const_new::<1>(), CapabilityId::const_new::<2>()])
+                .ok()?;
+            let init_ctx = Context::try_new(vec!["goal".to_owned()]).ok()?;
+            let tag = GuardTag::const_new::<1>();
+
+            let bundle = SessionPersistence::open(dir.path()).ok()?;
+            let mut coord = Coordinator::new(
+                bundle.open_event_log().ok()?,
+                InMemoryPatternCatalog::new(),
+                ScriptedWorker::default(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                bundle.load_contexts().ok()?,
+            );
+            coord.start_session(SessionId::const_new::<20>(), wf, init_ctx, tag).ok()?;
+            let stale_contexts = coord.contexts().clone();
+
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            let j1 = JobId::const_new::<1>();
+            coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+            coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                job: j1,
+                outcome: tag,
+                context_delta: vec!["phase-1".to_owned()],
+                expansion: None,
+            });
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            bundle.save_contexts(coord.contexts()).ok()?;
+            drop(coord);
+
+            // 1. Deleting contexts.json fails Coordinator::recover closed with IncompleteContextRecovery(1).
+            fs::remove_file(bundle.contexts_path()).ok()?;
+            let missing_contexts: ContextStore<String> = bundle.load_contexts().ok()?;
+            let rec_missing = Coordinator::recover(
+                bundle.open_event_log().ok()?,
+                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                ScriptedWorker::default(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                missing_contexts,
+            );
+            assert_eq!(
+                rec_missing.err(),
+                Some(RuntimeError::IncompleteContextRecovery(ContextId::const_new::<1>()))
+            );
+
+            // 2. Stale contexts.json missing ContextId(2) fails closed with IncompleteContextRecovery(2).
+            bundle.save_contexts(&stale_contexts).ok()?;
+            let loaded_stale: ContextStore<String> = bundle.load_contexts().ok()?;
+            let rec_stale = Coordinator::recover(
+                bundle.open_event_log().ok()?,
+                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                ScriptedWorker::default(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                loaded_stale,
+            );
+            assert_eq!(
+                rec_stale.err(),
+                Some(RuntimeError::IncompleteContextRecovery(ContextId::const_new::<2>()))
+            );
+
+            // 3. Truncating contexts.json fails load_contexts closed with StoreError::Backend.
+            fs::write(bundle.contexts_path(), b"").ok()?;
+            assert!(matches!(bundle.load_contexts::<String>(), Err(StoreError::Backend(_))));
+
+            fs::write(bundle.contexts_path(), br#"{"entries":["#).ok()?;
+            assert!(matches!(bundle.load_contexts::<String>(), Err(StoreError::Backend(_))));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}

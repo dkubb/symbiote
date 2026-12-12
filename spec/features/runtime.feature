@@ -165,3 +165,13 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       Then Coordinator persists only Fact::JobSubmitted on that tick, records the pending dispatch failure, and returns RuntimeError::Worker
       And the next Coordinator::tick flushes Fact::JobFailed with FailureKind::CapabilityError so admission capacity drops to zero
       And clearing the dispatch rejection lets the queued sibling Job execute to Succeeded
+
+  Rule: Durable on-disk SessionPersistence recovers mid-flight Sessions and fails closed on missing or corrupt Context snapshots
+
+    @RT-17
+    Scenario: SessionPersistence recovers a mid-flight multi-Transition Session and fails closed on deleted or truncated contexts.json
+      Given a SessionPersistence directory holding event_log.jsonl and contexts.json for a three-Transition WorkflowNet Session
+      When Coordinator executes the first Transition, saves contexts.json, drops Coordinator and stores, re-opens FileEventLogStore and ContextStore, and recovers via Coordinator::recover
+      Then ticking the recovered Coordinator to Completed produces the exact same canonical Context and replayable EventLog as an uninterrupted Session
+      And deleting contexts.json or supplying a stale snapshot causes Coordinator::recover to fail closed with RuntimeError::IncompleteContextRecovery
+      And truncating contexts.json causes load_context_store to fail closed with StoreError::Backend
