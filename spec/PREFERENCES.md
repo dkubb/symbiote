@@ -21,24 +21,29 @@ Verus gates over time.
     explicit boundary modules.
 - **Verus constraint completeness (`state-space-minimization`):** Apply
     `state-space-minimization` and `state-space-minimization-formal` to every
-    data model and function signature. Always specify `requires` and `ensures`
-    when a function's accepted input domain or promised output range is more
-    constrained than its Rust type alone enforces, and omit redundant clauses
-    when the contract equals the type (or its type invariant). Always declare a
-    `#[verifier::type_invariant]` whenever a smart constructor constrains inner
-    values more tightly than the raw inner types permit.
-- **Proof-preserving unwrappers and accessors:** Verus carries a return type's
-    own `#[verifier::type_invariant]` automatically, so omit redundant `ensures`
+    data model and function signature. Always specify `requires` when a
+    function's accepted input domain is more constrained than its Rust type,
+    and always specify `ensures` when its promised output range or
+    input-to-output relation (including pure queries and boolean predicates
+    such as `is_success` or `is_timeout`) is stricter than an unconstrained
+    return value. Omit redundant clauses that only restate a type or its type
+    invariant. Always declare a `#[verifier::type_invariant]` whenever a smart
+    constructor constrains inner values more tightly than the raw inner types
+    permit.
+- **Proof-preserving unwrappers and accessors:** Verus verifies `exec`
+    functions modularly and never inherits callee `ensures` through thin
+    wrapper functions. Verus carries a return type's own
+    `#[verifier::type_invariant]` automatically, so omit redundant `ensures`
     when returning a constrained type whose invariant already captures the
     guarantee. Verus does not carry `Self`'s `#[verifier::type_invariant]` onto
-    a raw or wider return type (`u64`, `&str`, `String`, etc.). On every
-    hand-written unwrapper or accessor (`get()`, `as_inner()`, `into_inner()`,
-    `as_str()`, `to_string()`, etc.) that projects to a primitive or wider type,
-    call `proof { use_type_invariant(self); }` and attach `ensures` clauses
-    matching the full set of constraints known from the type's provenance
-    (exact view/value relation and every carried invariant, not a weakened
-    subset). (`#[verin::domain]` already emits this for its generated
-    `as_inner`, `into_inner`, and `as_str` methods.)
+    a raw or wider return type (`u64`, `&str`, `String`, etc.). Prefer calling
+    `#[verin::domain]`'s generated `as_inner`, `into_inner`, and `as_str`
+    methods directly (which already emit full `ensures`), or on any custom
+    unwrapper/wrapper (`as_u16()`, `get()`, `to_string()`, etc.) call
+    `proof { use_type_invariant(self); }` (or delegate to a verified accessor)
+    and declare `ensures` clauses matching the full set of constraints known
+    from the type's provenance (exact view/value relation and every carried
+    invariant, never a weakened subset).
 - **Verus and plain-Rust `cfg`-split trait parity:** Whenever a type is split
     behind `verus_keep_ghost`, keep its public traits and feature-gated impls
     (`serde`, `schemars`, etc.) identical on both branches, verified by the

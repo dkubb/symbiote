@@ -56,23 +56,28 @@ Rules:
        every consumer without repeating `requires`.
     1. Always specify `requires` when a function's accepted input domain `D(f)`
        is stricter than its Rust parameter type (`D(f) ⊊ C(Param)`), and always
-       specify `ensures` when its promised output range `R(f)` or post-state is
-       stricter than its Rust return type (`G(f) = K(f) \ R(f) ≠ ∅`). Omit
+       specify `ensures` when its promised output range `R(f)`
+       (`G(f) = K(f) \ R(f) ≠ ∅`) or its input-to-output relation (including
+       pure queries and boolean predicates such as `is_success` or
+       `is_timeout`) is stricter than an unconstrained return value. Omit
        redundant clauses when the contract equals the type (or its
        `#[verifier::type_invariant]`). If the same `requires` repeats across
        callers or `G(f)` stays wide, tighten the parameter or return type with
        `verin`.
-    1. For accessors and unwrappers (`get()`, `as_inner()`, `into_inner()`,
-       `as_str()`, `to_string()`, etc.): when returning a constrained type that
-       has its own `#[verifier::type_invariant]`, Verus carries that invariant
+    1. For accessors and unwrappers (`as_u16()`, `get()`, `as_inner()`,
+       `into_inner()`, `as_str()`, `to_string()`, etc.): Verus verifies `exec`
+       functions modularly and never inherits callee `ensures` through thin
+       wrappers. When returning a constrained type that has its own
+       `#[verifier::type_invariant]`, Verus carries that invariant
        automatically, so omit redundant `ensures` restating it. When projecting
        to a primitive or wider return type (`u64`, `&str`, `String`, etc.),
-       Verus erases `Self`'s `#[verifier::type_invariant]` (`Erases`), so call
-       `proof { use_type_invariant(self); }` and attach `ensures` clauses
-       matching the full constraints known from the type's provenance (exact
-       view/value relation and every carried invariant, never a weakened
-       subset). (`#[verin::domain]` already emits this for its generated
-       `as_inner`, `into_inner`, and `as_str` methods.)
+       Verus erases `Self`'s `#[verifier::type_invariant]` (`Erases`). Prefer
+       calling `#[verin::domain]`'s generated `as_inner`, `into_inner`, and
+       `as_str` methods directly (which already emit full `ensures`), or on any
+       custom wrapper call `proof { use_type_invariant(self); }` (or delegate
+       to a verified accessor) and declare `ensures` clauses matching the full
+       constraints known from the type's provenance (exact view/value relation
+       and every carried invariant, never a weakened subset).
 - Place constructive and bimodal generators behind each owning crate's
   `proptest` feature surface so unit proptests, RTI, and DST share and
   strengthen one canonical generator family rather than drifting across static
