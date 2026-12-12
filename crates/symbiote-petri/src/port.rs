@@ -11,6 +11,7 @@ use crate::id::{GuardTag, PlaceId, PortKind};
 pub struct InputPort<G = GuardTag> {
     place: PlaceId,
     kind: PortKind,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     guard: Option<G>,
 }
 
