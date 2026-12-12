@@ -11,6 +11,27 @@ use vstd::prelude::View;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Capacity(usize);
 
+/// Closed four-state classification of `SessionDisposition` priority.
+///
+/// Priority strictly follows declaration order: `Selected` outranks `Blocked`,
+/// `Blocked` outranks `Stuck`, and `Stuck` outranks `Waiting`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DispositionKind {
+    /// Ready `Created` `Job`s selected for submission within remaining capacity.
+    #[verin(wire = "selected")]
+    Selected,
+    /// Active admitted `Job`s or exhausted capacity block new submissions.
+    #[verin(wire = "blocked")]
+    Blocked,
+    /// Unmatched guarded `Token`s exist with zero ready transitions or pending expansions.
+    #[verin(wire = "stuck")]
+    Stuck,
+    /// Quiescent `Session` awaiting materialization, expansion, or continuation.
+    #[verin(wire = "waiting")]
+    Waiting,
+}
+
 verin::verus! {
     impl Capacity {
         /// Return the underlying raw `usize` capacity bound in `1..=1024`.
@@ -30,7 +51,9 @@ verin::verus! {
 mod tests {
     use core::str::FromStr;
 
-    use super::Capacity;
+    use verin::ClosedSet;
+
+    use super::{Capacity, DispositionKind};
 
     mod capacity {
         use super::*;
@@ -76,13 +99,63 @@ mod tests {
             }
         }
     }
+
+    mod disposition_kind {
+        use super::*;
+
+        #[test]
+        fn enforces_four_state_closed_set_and_priority_order() {
+            assert_eq!(
+                DispositionKind::members(),
+                &[
+                    DispositionKind::Selected,
+                    DispositionKind::Blocked,
+                    DispositionKind::Stuck,
+                    DispositionKind::Waiting,
+                ]
+            );
+            for (idx, &kind) in DispositionKind::members().iter().enumerate() {
+                assert_eq!(kind.index(), idx);
+                assert_eq!(*kind.refined_index().as_inner(), idx);
+                assert_eq!(DispositionKind::verus_from_index(idx), Some(kind));
+                assert_eq!(DispositionKind::parse(kind.as_str()), Ok(kind));
+                assert_eq!(DispositionKind::from_str(kind.as_str()), Ok(kind));
+                assert_eq!(
+                    DispositionKind::verus_parse_bytes(kind.as_str().as_bytes()),
+                    Some(kind)
+                );
+                assert_eq!(kind.to_string(), kind.as_str());
+            }
+            assert_eq!(DispositionKind::verus_from_index(4), None);
+            assert_eq!(DispositionKind::verus_parse_bytes(b"unknown"), None);
+            assert!(DispositionKind::parse("unknown").is_err());
+            assert!(DispositionKind::from_str("unknown").is_err());
+            assert!(DispositionKind::Selected < DispositionKind::Blocked);
+            assert!(DispositionKind::Blocked < DispositionKind::Stuck);
+            assert!(DispositionKind::Stuck < DispositionKind::Waiting);
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn round_trips_json_and_rejects_unknown_wire_values() {
+            for &kind in DispositionKind::members() {
+                let encoded = serde_json::to_string(&kind);
+                assert!(encoded.is_ok());
+                if let Ok(json) = encoded {
+                    assert_eq!(serde_json::from_str::<DispositionKind>(&json).ok(), Some(kind));
+                }
+            }
+            assert!(serde_json::from_str::<DispositionKind>("\"unknown\"").is_err());
+        }
+    }
 }
 
 #[cfg(test)]
 mod proptests {
     use proptest::prelude::*;
+    use verin::ClosedSet;
 
-    use super::Capacity;
+    use super::{Capacity, DispositionKind};
 
     mod capacity {
         use super::*;
@@ -108,6 +181,21 @@ mod proptests {
                     let cap = Capacity::try_new(raw);
                     prop_assert_eq!(cap.map(Capacity::as_usize), Ok(raw));
                 }
+            }
+        }
+    }
+
+    mod disposition_kind {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn index_and_wire_representation_round_trip(idx in 0usize..4) {
+                let kind = DispositionKind::members()[idx];
+                prop_assert_eq!(kind.index(), idx);
+                prop_assert_eq!(DispositionKind::verus_from_index(idx), Some(kind));
+                prop_assert_eq!(DispositionKind::parse(kind.as_str()), Ok(kind));
+                prop_assert_eq!(DispositionKind::verus_parse_bytes(kind.as_str().as_bytes()), Some(kind));
             }
         }
     }

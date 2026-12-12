@@ -8,4 +8,4 @@
 
 mod domain;
 
-pub use crate::domain::Capacity;
+pub use crate::domain::{Capacity, DispositionKind};
