@@ -7,9 +7,14 @@
 
 #![forbid(unsafe_code)]
 
+mod artifact_store;
 mod domain;
 mod event_store;
 
+pub use crate::artifact_store::{
+    ArtifactLookup, ArtifactStore, ArtifactStoreError, DEFAULT_MAX_ARTIFACT_BYTES,
+    InMemoryArtifactStore,
+};
 pub use crate::domain::{
     ArtifactDigest, ArtifactDigestError, ArtifactStatus, TickKind, fnv1a_128_hex,
 };
