@@ -14,7 +14,7 @@ serde            = { version = "1.0", default-features = false, features = ["all
 serde_json       = { version = "1.0", default-features = false, features = ["alloc"] }
 symbiote-atlas   = { path = "../symbiote-atlas", features = ["serde", "schemars"] }
 symbiote-context = { path = "../symbiote-context", features = ["serde"] }
-symbiote-kernel  = { path = "../symbiote-kernel", features = ["serde"] }
+symbiote-kernel  = { path = "../symbiote-kernel", features = ["serde", "schemars"] }
 symbiote-petri   = { path = "../symbiote-petri", features = ["serde", "schemars"] }
 symbiote-runtime = { path = "../symbiote-runtime", features = ["serde"] }
 verin            = { path = "../../../symbiote-2026-dec/.tools/verin-pin", default-features = false, features = ["serde", "schemars"] }
