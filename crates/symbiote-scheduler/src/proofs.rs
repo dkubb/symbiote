@@ -4,7 +4,7 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{View, int};
 
-use crate::domain::Capacity;
+use crate::domain::{Capacity, DispositionKind};
 
 verin::verus! {
 
@@ -98,12 +98,126 @@ verin::verus! {
             admitted >= cap ==> spec_selected_count(cap, admitted, created) == 0,
     {
     }
+
+    /// Specification of four-state `DispositionKind` priority (`Selected` > `Blocked` > `Stuck` > `Waiting`).
+    pub open spec fn spec_classify_disposition(
+        has_created: bool,
+        available_capacity: int,
+        admission_count: int,
+        has_unmatched_tokens: bool,
+        has_ready_work: bool,
+    ) -> DispositionKind {
+        if has_created && available_capacity > 0 {
+            DispositionKind::Selected
+        } else if has_created || admission_count > 0 {
+            DispositionKind::Blocked
+        } else if has_unmatched_tokens && !has_ready_work {
+            DispositionKind::Stuck
+        } else {
+            DispositionKind::Waiting
+        }
+    }
+
+    /// Classify a `Session` into its four-state [`DispositionKind`] in strict priority order.
+    ///
+    /// Priority strictly enforces `Selected` > `Blocked` > `Stuck` > `Waiting`:
+    /// - `Selected` iff `has_created && available_capacity > 0`.
+    /// - `Blocked` iff not `Selected` and `(has_created || admission_count > 0)`.
+    /// - `Stuck` iff `!has_created && admission_count == 0 && has_unmatched_tokens && !has_ready_work`.
+    /// - `Waiting` otherwise.
+    #[inline]
+    #[must_use]
+    pub const fn classify_disposition(
+        has_created: bool,
+        available_capacity: usize,
+        admission_count: usize,
+        has_unmatched_tokens: bool,
+        has_ready_work: bool,
+    ) -> (out: DispositionKind)
+        ensures
+            out == spec_classify_disposition(
+                has_created,
+                available_capacity as int,
+                admission_count as int,
+                has_unmatched_tokens,
+                has_ready_work,
+            ),
+            (has_created && available_capacity > 0) <==> (out == DispositionKind::Selected),
+            (!(has_created && available_capacity > 0) && (has_created || admission_count > 0))
+                <==> (out == DispositionKind::Blocked),
+            (!has_created && admission_count == 0 && has_unmatched_tokens && !has_ready_work)
+                <==> (out == DispositionKind::Stuck),
+            (!has_created && admission_count == 0 && (!has_unmatched_tokens || has_ready_work))
+                <==> (out == DispositionKind::Waiting),
+    {
+        if has_created && available_capacity > 0 {
+            DispositionKind::Selected
+        } else if has_created || admission_count > 0 {
+            DispositionKind::Blocked
+        } else if has_unmatched_tokens && !has_ready_work {
+            DispositionKind::Stuck
+        } else {
+            DispositionKind::Waiting
+        }
+    }
+
+    /// Prove that `spec_classify_disposition` enforces exact four-state priority preconditions.
+    pub proof fn disposition_priority_exact(
+        has_created: bool,
+        available_capacity: int,
+        admission_count: int,
+        has_unmatched_tokens: bool,
+        has_ready_work: bool,
+    )
+        requires
+            0 <= available_capacity,
+            0 <= admission_count,
+        ensures
+            (has_created && available_capacity > 0) ==> (
+                spec_classify_disposition(
+                    has_created,
+                    available_capacity,
+                    admission_count,
+                    has_unmatched_tokens,
+                    has_ready_work,
+                ) == DispositionKind::Selected
+            ),
+            (!(has_created && available_capacity > 0) && (has_created || admission_count > 0)) ==> (
+                spec_classify_disposition(
+                    has_created,
+                    available_capacity,
+                    admission_count,
+                    has_unmatched_tokens,
+                    has_ready_work,
+                ) == DispositionKind::Blocked
+            ),
+            (!has_created && admission_count == 0 && has_unmatched_tokens && !has_ready_work) ==> (
+                spec_classify_disposition(
+                    has_created,
+                    available_capacity,
+                    admission_count,
+                    has_unmatched_tokens,
+                    has_ready_work,
+                ) == DispositionKind::Stuck
+            ),
+            (!has_created && admission_count == 0 && (!has_unmatched_tokens || has_ready_work))
+                ==> (
+                    spec_classify_disposition(
+                        has_created,
+                        available_capacity,
+                        admission_count,
+                        has_unmatched_tokens,
+                        has_ready_work,
+                    ) == DispositionKind::Waiting
+                ),
+    {
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{remaining_capacity, selected_count};
-    use crate::domain::Capacity;
+    use super::{classify_disposition, remaining_capacity, selected_count};
+    use crate::domain::{Capacity, DispositionKind};
 
     mod remaining_capacity {
         use super::*;
@@ -135,14 +249,31 @@ mod tests {
             assert_eq!(selected_count(cap, 7, 5), 0);
         }
     }
+
+    mod classify_disposition {
+        use super::*;
+
+        #[test]
+        fn enforces_selected_blocked_stuck_waiting_priority() {
+            assert_eq!(classify_disposition(true, 1, 0, true, false), DispositionKind::Selected);
+            assert_eq!(classify_disposition(true, 2, 3, true, true), DispositionKind::Selected);
+            assert_eq!(classify_disposition(true, 0, 0, true, false), DispositionKind::Blocked);
+            assert_eq!(classify_disposition(true, 0, 2, true, false), DispositionKind::Blocked);
+            assert_eq!(classify_disposition(false, 4, 1, true, false), DispositionKind::Blocked);
+            assert_eq!(classify_disposition(false, 4, 0, true, false), DispositionKind::Stuck);
+            assert_eq!(classify_disposition(false, 4, 0, true, true), DispositionKind::Waiting);
+            assert_eq!(classify_disposition(false, 4, 0, false, false), DispositionKind::Waiting);
+            assert_eq!(classify_disposition(false, 4, 0, false, true), DispositionKind::Waiting);
+        }
+    }
 }
 
 #[cfg(test)]
 mod proptests {
     use proptest::prelude::*;
 
-    use super::{remaining_capacity, selected_count};
-    use crate::domain::Capacity;
+    use super::{classify_disposition, remaining_capacity, selected_count};
+    use crate::domain::{Capacity, DispositionKind};
 
     mod remaining_capacity {
         use super::*;
@@ -187,6 +318,38 @@ mod proptests {
                         prop_assert!(chosen + admitted <= cap_raw);
                     }
                 }
+            }
+        }
+    }
+
+    mod classify_disposition {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn obeys_exact_four_state_priority_biconditionals(
+                has_created in any::<bool>(),
+                available in 0usize..=8,
+                admitted in 0usize..=8,
+                has_unmatched in any::<bool>(),
+                has_ready in any::<bool>(),
+            ) {
+                let kind = classify_disposition(
+                    has_created,
+                    available,
+                    admitted,
+                    has_unmatched,
+                    has_ready,
+                );
+                let is_selected = has_created && available > 0;
+                let is_blocked = !is_selected && (has_created || admitted > 0);
+                let is_stuck = !has_created && admitted == 0 && has_unmatched && !has_ready;
+                let is_waiting = !has_created && admitted == 0 && (!has_unmatched || has_ready);
+
+                prop_assert_eq!(kind == DispositionKind::Selected, is_selected);
+                prop_assert_eq!(kind == DispositionKind::Blocked, is_blocked);
+                prop_assert_eq!(kind == DispositionKind::Stuck, is_stuck);
+                prop_assert_eq!(kind == DispositionKind::Waiting, is_waiting);
             }
         }
     }
