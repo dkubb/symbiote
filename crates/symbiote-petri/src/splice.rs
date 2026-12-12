@@ -8,10 +8,10 @@ use core::fmt;
 use crate::id::{GuardTag, PlaceId, TransitionId};
 use crate::net::{MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS, PetriNet, Transition};
 use crate::port::InputPort;
-use crate::proofs::{allocate_fresh_u16_ids, count_place_occurrences};
+use crate::proofs::{
+    allocate_fresh_place_ids, allocate_fresh_transition_ids, count_place_occurrences,
+};
 use crate::workflow::WorkflowNet;
-
-const MAX_DOMAIN_ID: u16 = 4096;
 
 /// Rejection returned when a `WorkflowNet::splice` operation would violate structural bounds or invariants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,25 +223,13 @@ impl<A, G> WorkflowNet<A, G> {
 
         let existing_places_raw: Vec<u16> =
             self.net().places().iter().map(|p| *p.as_inner()).collect();
-        let fresh_place_raws = allocate_fresh_u16_ids(
-            &existing_places_raw,
-            child_non_exit_places.len(),
-            MAX_DOMAIN_ID,
-        );
-        let fresh_places: Vec<PlaceId> =
-            fresh_place_raws.into_iter().filter_map(|raw| PlaceId::try_new(raw).ok()).collect();
+        let fresh_places =
+            allocate_fresh_place_ids(&existing_places_raw, child_non_exit_places.len());
 
         let existing_trans_raw: Vec<u16> =
             self.net().transitions().iter().map(|tr| *tr.id().as_inner()).collect();
-        let fresh_trans_raws = allocate_fresh_u16_ids(
-            &existing_trans_raw,
-            child.net().transitions().len(),
-            MAX_DOMAIN_ID,
-        );
-        let fresh_trans_ids: Vec<TransitionId> = fresh_trans_raws
-            .into_iter()
-            .filter_map(|raw| TransitionId::try_new(raw).ok())
-            .collect();
+        let fresh_trans_ids =
+            allocate_fresh_transition_ids(&existing_trans_raw, child.net().transitions().len());
 
         let mut place_map = PlaceMap::new();
         for (&old_p, &new_p) in child_non_exit_places.iter().zip(fresh_places.iter()) {
@@ -253,7 +241,7 @@ impl<A, G> WorkflowNet<A, G> {
             let _ = transition_map.insert(child_tr.id(), new_t);
         }
 
-        let spliced_entry = place_map.get(&child.entry()).copied().unwrap_or(child.entry());
+        let spliced_entry = place_map[&child.entry()];
 
         let mut new_places = self.net().places().to_vec();
         new_places.extend(fresh_places);
@@ -273,13 +261,12 @@ impl<A, G> WorkflowNet<A, G> {
         }
 
         for child_tr in child.net().transitions() {
-            let mapped_id = transition_map.get(&child_tr.id()).copied().unwrap_or(child_tr.id());
+            let mapped_id = transition_map[&child_tr.id()];
             let mapped_inputs: Vec<InputPort<G>> = child_tr
                 .inputs()
                 .iter()
                 .map(|port| {
-                    let mapped_place =
-                        place_map.get(&port.place()).copied().unwrap_or(port.place());
+                    let mapped_place = place_map[&port.place()];
                     InputPort::new(mapped_place, port.kind(), port.guard().cloned())
                 })
                 .collect();
@@ -288,8 +275,7 @@ impl<A, G> WorkflowNet<A, G> {
                 if out_place == child.exit() {
                     mapped_outputs.extend_from_slice(target_outputs);
                 } else {
-                    let mapped_place = place_map.get(&out_place).copied().unwrap_or(out_place);
-                    mapped_outputs.push(mapped_place);
+                    mapped_outputs.push(place_map[&out_place]);
                 }
             }
             new_transitions.push(Transition::from_spliced_parts(
@@ -302,8 +288,7 @@ impl<A, G> WorkflowNet<A, G> {
 
         let mut new_terminals = self.terminals().to_vec();
         for &child_term in child.terminals() {
-            let mapped_term = place_map.get(&child_term).copied().unwrap_or(child_term);
-            new_terminals.push(mapped_term);
+            new_terminals.push(place_map[&child_term]);
         }
 
         let new_net = PetriNet::from_spliced_parts(new_places, new_transitions);

@@ -4,6 +4,8 @@ use alloc::vec::Vec;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{Map, Seq, int, nat, old};
 
+use crate::id::{PlaceId, TransitionId};
+
 /// Flattened input-arc tuple `(transition_idx, place_raw, guard_class)` for Verus checking.
 pub(crate) type RawInputArc = (usize, u16, Option<usize>);
 
@@ -455,6 +457,134 @@ verin::verus! {
                 ==> (#[trigger] ids[k]) != (#[trigger] existing[e]))
     }
 
+    /// Count how many integer values in `[lo..=hi]` do not appear in `existing`.
+    pub open spec fn spec_fresh_count_in_range(existing: Seq<u16>, lo: int, hi: int) -> nat
+        decreases if lo <= hi { hi - lo + 1 } else { 0 },
+    {
+        if lo > hi {
+            0
+        } else {
+            let tail = spec_fresh_count_in_range(existing, lo + 1, hi);
+            if exists|i: int| 0 <= i < existing.len() && (#[trigger] existing[i]) as int == lo {
+                tail
+            } else {
+                tail + 1
+            }
+        }
+    }
+
+    /// Prove that `spec_fresh_count_in_range` splits additively across `[lo..=mid]` and `[mid+1..=hi]`.
+    proof fn lemma_fresh_count_split(existing: Seq<u16>, lo: int, mid: int, hi: int)
+        requires
+            lo <= mid < hi,
+        ensures
+            spec_fresh_count_in_range(existing, lo, hi)
+                == spec_fresh_count_in_range(existing, lo, mid)
+                    + spec_fresh_count_in_range(existing, mid + 1, hi),
+        decreases mid - lo,
+    {
+        if lo < mid {
+            lemma_fresh_count_split(existing, lo + 1, mid, hi);
+        } else {
+            assert(spec_fresh_count_in_range(existing, lo + 1, mid) == 0);
+        }
+    }
+
+    /// Prove that every integer in `[lo..=hi]` is fresh when `existing` is empty.
+    proof fn lemma_fresh_count_empty(lo: int, hi: int)
+        requires
+            lo <= hi + 1,
+        ensures
+            spec_fresh_count_in_range(Seq::empty(), lo, hi) == (hi - lo + 1) as nat,
+        decreases if lo <= hi { hi - lo + 1 } else { 0 },
+    {
+        if lo <= hi {
+            lemma_fresh_count_empty(lo + 1, hi);
+        }
+    }
+
+    /// Prove that appending a value strictly below `lo` does not change freshness in `[lo..=hi]`.
+    proof fn lemma_fresh_count_push_below(prefix: Seq<u16>, val: u16, lo: int, hi: int)
+        requires
+            (val as int) < lo,
+            lo <= hi + 1,
+        ensures
+            spec_fresh_count_in_range(prefix.push(val), lo, hi)
+                == spec_fresh_count_in_range(prefix, lo, hi),
+        decreases if lo <= hi { hi - lo + 1 } else { 0 },
+    {
+        if lo <= hi {
+            let pushed = prefix.push(val);
+            assert((exists|i: int| 0 <= i < pushed.len() && (#[trigger] pushed[i]) as int == lo)
+                <==> (exists|i: int| 0 <= i < prefix.len() && (#[trigger] prefix[i]) as int == lo))
+            by {
+                if exists|i: int| 0 <= i < pushed.len() && (#[trigger] pushed[i]) as int == lo {
+                    let i = choose|i: int| 0 <= i < pushed.len() && (#[trigger] pushed[i]) as int == lo;
+                    assert(i < prefix.len());
+                    assert(prefix[i] == pushed[i]);
+                }
+                if exists|i: int| 0 <= i < prefix.len() && (#[trigger] prefix[i]) as int == lo {
+                    let i = choose|i: int| 0 <= i < prefix.len() && (#[trigger] prefix[i]) as int == lo;
+                    assert(pushed[i] == prefix[i]);
+                }
+            };
+            lemma_fresh_count_push_below(prefix, val, lo + 1, hi);
+        }
+    }
+
+    /// Prove that appending one element reduces `spec_fresh_count_in_range` by at most 1.
+    proof fn lemma_fresh_count_push_at_most_one(prefix: Seq<u16>, val: u16, lo: int, hi: int)
+        requires
+            lo <= hi + 1,
+        ensures
+            spec_fresh_count_in_range(prefix.push(val), lo, hi) + 1
+                >= spec_fresh_count_in_range(prefix, lo, hi),
+        decreases if lo <= hi { hi - lo + 1 } else { 0 },
+    {
+        if lo <= hi {
+            let pushed = prefix.push(val);
+            if (val as int) == lo {
+                lemma_fresh_count_push_below(prefix, val, lo + 1, hi);
+            } else {
+                assert((exists|i: int| 0 <= i < pushed.len() && (#[trigger] pushed[i]) as int == lo)
+                    <==> (exists|i: int| 0 <= i < prefix.len() && (#[trigger] prefix[i]) as int == lo))
+                by {
+                    if exists|i: int| 0 <= i < pushed.len() && (#[trigger] pushed[i]) as int == lo {
+                        let i = choose|i: int| 0 <= i < pushed.len() && (#[trigger] pushed[i]) as int == lo;
+                        assert(i < prefix.len());
+                        assert(prefix[i] == pushed[i]);
+                    }
+                    if exists|i: int| 0 <= i < prefix.len() && (#[trigger] prefix[i]) as int == lo {
+                        let i = choose|i: int| 0 <= i < prefix.len() && (#[trigger] prefix[i]) as int == lo;
+                        assert(pushed[i] == prefix[i]);
+                    }
+                };
+                lemma_fresh_count_push_at_most_one(prefix, val, lo + 1, hi);
+            }
+        }
+    }
+
+    /// Prove the pigeonhole lower bound: at least `(hi - lo + 1) - existing.len()` values
+    /// in `[lo..=hi]` are disjoint from `existing`.
+    proof fn lemma_fresh_count_lower_bound(existing: Seq<u16>, lo: int, hi: int)
+        requires
+            lo <= hi + 1,
+        ensures
+            spec_fresh_count_in_range(existing, lo, hi) + existing.len() >= (hi - lo + 1) as nat,
+        decreases existing.len(),
+    {
+        if existing.len() == 0 {
+            assert(existing =~= Seq::empty());
+            lemma_fresh_count_empty(lo, hi);
+        } else {
+            let prefix = existing.drop_last();
+            let last = existing.last();
+            assert(existing =~= prefix.push(last));
+            lemma_fresh_count_lower_bound(prefix, lo, hi);
+            lemma_fresh_count_push_at_most_one(prefix, last, lo, hi);
+        }
+    }
+
     /// Collect up to `target_count` fresh `u16` IDs from `[lo..=hi]` disjoint from `existing`.
     fn collect_fresh_u16_in_range(
         existing: &[u16],
@@ -472,6 +602,11 @@ verin::verus! {
         ensures
             final(out)@.len() <= target_count,
             final(out)@.len() >= old(out)@.len(),
+            final(out)@.len() == if old(out)@.len() + spec_fresh_count_in_range(existing@, lo as int, hi as int) <= target_count as nat {
+                old(out)@.len() + spec_fresh_count_in_range(existing@, lo as int, hi as int)
+            } else {
+                target_count as nat
+            },
             spec_fresh_ids(final(out)@, existing@, max_id),
             forall|k: int| 0 <= k < final(out)@.len() ==> (#[trigger] final(out)@[k]) <= hi,
         decreases hi - lo,
@@ -480,17 +615,24 @@ verin::verus! {
             return;
         }
         if lo == hi {
+            proof {
+                assert(spec_fresh_count_in_range(existing@, lo as int + 1, hi as int) == 0);
+            }
             if !slice_contains_u16(existing, lo) {
                 out.push(lo);
             }
             return;
         }
         let mid = lo + (hi - lo) / 2;
+        proof {
+            lemma_fresh_count_split(existing@, lo as int, mid as int, hi as int);
+        }
         collect_fresh_u16_in_range(existing, lo, mid, target_count, max_id, out);
         collect_fresh_u16_in_range(existing, mid + 1, hi, target_count, max_id, out);
     }
 
-    /// Allocate up to `count` fresh strictly increasing IDs in `1..=max_id` disjoint from `existing`.
+    /// Allocate up to `count` fresh strictly increasing IDs in `1..=max_id` disjoint from `existing`,
+    /// returning exactly `count` IDs whenever `existing.len() + count <= max_id`.
     pub(crate) fn allocate_fresh_u16_ids(
         existing: &[u16],
         count: usize,
@@ -500,11 +642,101 @@ verin::verus! {
             max_id >= 1,
         ensures
             out@.len() <= count,
+            existing@.len() + count <= max_id as int ==> out@.len() == count,
             spec_fresh_ids(out@, existing@, max_id),
     {
         let mut fresh = Vec::with_capacity(count);
         collect_fresh_u16_in_range(existing, 1, max_id, count, max_id, &mut fresh);
+        proof {
+            lemma_fresh_count_lower_bound(existing@, 1, max_id as int);
+        }
         fresh
+    }
+
+    /// Convert raw `1..=4096` values into `PlaceId`s preserving exact length and values.
+    fn collect_place_ids_from_raw(raws: &[u16], idx: usize, out: &mut Vec<PlaceId>)
+        requires
+            idx <= raws@.len(),
+            old(out)@.len() == idx,
+            forall|k: int| 0 <= k < raws@.len() ==> 1 <= (#[trigger] raws@[k]) <= 4096,
+            forall|k: int| 0 <= k < idx ==> (#[trigger] old(out)@[k])@ == raws@[k],
+        ensures
+            final(out)@.len() == raws@.len(),
+            forall|k: int| 0 <= k < raws@.len() ==> (#[trigger] final(out)@[k])@ == raws@[k],
+        decreases raws@.len() - idx,
+    {
+        if idx == raws.len() {
+            return;
+        }
+        if let Ok(id) = PlaceId::try_new(raws[idx]) {
+            out.push(id);
+        }
+        collect_place_ids_from_raw(raws, idx + 1, out);
+    }
+
+    /// Convert raw `1..=4096` values into `TransitionId`s preserving exact length and values.
+    fn collect_transition_ids_from_raw(raws: &[u16], idx: usize, out: &mut Vec<TransitionId>)
+        requires
+            idx <= raws@.len(),
+            old(out)@.len() == idx,
+            forall|k: int| 0 <= k < raws@.len() ==> 1 <= (#[trigger] raws@[k]) <= 4096,
+            forall|k: int| 0 <= k < idx ==> (#[trigger] old(out)@[k])@ == raws@[k],
+        ensures
+            final(out)@.len() == raws@.len(),
+            forall|k: int| 0 <= k < raws@.len() ==> (#[trigger] final(out)@[k])@ == raws@[k],
+        decreases raws@.len() - idx,
+    {
+        if idx == raws.len() {
+            return;
+        }
+        if let Ok(id) = TransitionId::try_new(raws[idx]) {
+            out.push(id);
+        }
+        collect_transition_ids_from_raw(raws, idx + 1, out);
+    }
+
+    /// Allocate `count` fresh strictly increasing `PlaceId`s disjoint from `existing_raw`.
+    ///
+    /// Guarantees exact length `out.len() == count` whenever `existing_raw.len() + count <= 4096`.
+    pub(crate) fn allocate_fresh_place_ids(
+        existing_raw: &[u16],
+        count: usize,
+    ) -> (out: Vec<PlaceId>)
+        ensures
+            out@.len() <= count,
+            existing_raw@.len() + count <= 4096 ==> out@.len() == count,
+            forall|a: int, b: int|
+                0 <= a < b < out@.len() ==> (#[trigger] out@[a])@ < (#[trigger] out@[b])@,
+            forall|k: int, e: int|
+                0 <= k < out@.len() && 0 <= e < existing_raw@.len()
+                ==> (#[trigger] out@[k])@ != (#[trigger] existing_raw@[e]),
+    {
+        let raws = allocate_fresh_u16_ids(existing_raw, count, 4096);
+        let mut out = Vec::with_capacity(raws.len());
+        collect_place_ids_from_raw(&raws, 0, &mut out);
+        out
+    }
+
+    /// Allocate `count` fresh strictly increasing `TransitionId`s disjoint from `existing_raw`.
+    ///
+    /// Guarantees exact length `out.len() == count` whenever `existing_raw.len() + count <= 4096`.
+    pub(crate) fn allocate_fresh_transition_ids(
+        existing_raw: &[u16],
+        count: usize,
+    ) -> (out: Vec<TransitionId>)
+        ensures
+            out@.len() <= count,
+            existing_raw@.len() + count <= 4096 ==> out@.len() == count,
+            forall|a: int, b: int|
+                0 <= a < b < out@.len() ==> (#[trigger] out@[a])@ < (#[trigger] out@[b])@,
+            forall|k: int, e: int|
+                0 <= k < out@.len() && 0 <= e < existing_raw@.len()
+                ==> (#[trigger] out@[k])@ != (#[trigger] existing_raw@[e]),
+    {
+        let raws = allocate_fresh_u16_ids(existing_raw, count, 4096);
+        let mut out = Vec::with_capacity(raws.len());
+        collect_transition_ids_from_raw(&raws, 0, &mut out);
+        out
     }
 
     /// Remap a child input arc through injective `place_map` and `trans_map`.
@@ -604,5 +836,39 @@ verin::verus! {
                 assert(place_map[child_arcs[ci].1] != parent_arcs[j].1);
             }
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{allocate_fresh_place_ids, allocate_fresh_transition_ids, allocate_fresh_u16_ids};
+    use crate::id::{PlaceId, TransitionId};
+
+    #[test]
+    fn fresh_id_allocators_return_exact_cardinality_and_disjoint_ascending_ids() {
+        let existing = [1u16, 2, 4, 4096];
+        let fresh_places = allocate_fresh_place_ids(&existing, 3);
+        assert_eq!(
+            fresh_places,
+            alloc::vec![
+                PlaceId::const_new::<3>(),
+                PlaceId::const_new::<5>(),
+                PlaceId::const_new::<6>(),
+            ]
+        );
+
+        let fresh_transitions = allocate_fresh_transition_ids(&existing, 3);
+        assert_eq!(
+            fresh_transitions,
+            alloc::vec![
+                TransitionId::const_new::<3>(),
+                TransitionId::const_new::<5>(),
+                TransitionId::const_new::<6>(),
+            ]
+        );
+
+        // When capacity is exhausted in a small domain, allocator returns all remaining fresh IDs.
+        let saturated = allocate_fresh_u16_ids(&[1, 3], 5, 4);
+        assert_eq!(saturated, alloc::vec![2, 4]);
     }
 }
