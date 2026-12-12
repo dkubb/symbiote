@@ -3,7 +3,7 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{SpecNeg, View, int};
 
-use crate::domain::{FailureKind, JobPhase, RevisionId};
+use crate::domain::{FailureKind, JobPhase, RevisionId, ScopeOutputState};
 
 #[cfg(not(all(feature = "verus", verus_keep_ghost)))]
 /// Closed transition input for a materialized `Job` lifecycle check.
@@ -39,12 +39,58 @@ pub struct TransitionOutcome {
     pub admission_delta: i8,
 }
 
+#[cfg(not(all(feature = "verus", verus_keep_ghost)))]
+/// Closed structural role of a `ScopeInstance` for scope validation checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScopeRole {
+    /// Root `ScopeInstance` installed by `StartSession`.
+    Root,
+    /// Child `ScopeInstance` opened by `EnterComposite`.
+    Child,
+}
+
+#[cfg(not(all(feature = "verus", verus_keep_ghost)))]
+/// Closed kernel operation targeting a `ScopeInstance`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScopeAction {
+    /// Materialize an atomic `Transition` into a `Created` `Job`.
+    CreateJob,
+    /// Enter a composite `Transition` to open a nested child `ScopeInstance`.
+    EnterComposite,
+    /// Admit a pending dynamic `Splice` expansion into the scope's `WorkflowNet`.
+    AdmitSplice,
+    /// Return a child `ScopeInstance`'s `exit` `Token` to its parent scope.
+    ExitComposite,
+}
+
 #[cfg(all(feature = "verus", verus_keep_ghost))]
 #[allow(missing_docs)]
 mod verus_types {
     use crate::domain::{FailureKind, JobPhase};
 
     vstd::prelude::verus! {
+        /// Closed structural role of a `ScopeInstance` for scope validation checks.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum ScopeRole {
+            /// Root `ScopeInstance` installed by `StartSession`.
+            Root,
+            /// Child `ScopeInstance` opened by `EnterComposite`.
+            Child,
+        }
+
+        /// Closed kernel operation targeting a `ScopeInstance`.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum ScopeAction {
+            /// Materialize an atomic `Transition` into a `Created` `Job`.
+            CreateJob,
+            /// Enter a composite `Transition` to open a nested child `ScopeInstance`.
+            EnterComposite,
+            /// Admit a pending dynamic `Splice` expansion into the scope's `WorkflowNet`.
+            AdmitSplice,
+            /// Return a child `ScopeInstance`'s `exit` `Token` to its parent scope.
+            ExitComposite,
+        }
+
         /// Closed transition input for a materialized `Job` lifecycle check.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum LifecycleAction {
@@ -80,7 +126,7 @@ mod verus_types {
 }
 
 #[cfg(all(feature = "verus", verus_keep_ghost))]
-pub use self::verus_types::{LifecycleAction, TransitionOutcome};
+pub use self::verus_types::{LifecycleAction, ScopeAction, ScopeRole, TransitionOutcome};
 
 verin::verus! {
 
@@ -362,6 +408,87 @@ verin::verus! {
     {
     }
 
+    /// Canonical specification of valid `ScopeInstance` operations by role and output-return state.
+    ///
+    /// Only `ExitComposite` requires `ScopeRole::Child` and `ScopeOutputState::Pending`,
+    /// enforcing at-most-once output return for child scopes. All remaining operations
+    /// (`CreateJob`, `EnterComposite`, `AdmitSplice`) remain valid after output return
+    /// so nested `Terminal` side-branches and concurrent sibling branches execute
+    /// identically to the root `WorkflowNet`.
+    pub open spec fn spec_valid_scope_action(
+        output_state: ScopeOutputState,
+        role: ScopeRole,
+        action: ScopeAction,
+    ) -> Option<ScopeOutputState> {
+        match action {
+            ScopeAction::CreateJob
+            | ScopeAction::EnterComposite
+            | ScopeAction::AdmitSplice => Some(output_state),
+            ScopeAction::ExitComposite => match (role, output_state) {
+                (ScopeRole::Child, ScopeOutputState::Pending) => Some(ScopeOutputState::Returned),
+                _ => None,
+            },
+        }
+    }
+
+    /// Check one `ScopeInstance` operation and return the next [`ScopeOutputState`] if valid.
+    #[inline]
+    #[must_use]
+    pub const fn check_scope_action(
+        output_state: ScopeOutputState,
+        role: ScopeRole,
+        action: ScopeAction,
+    ) -> (out: Option<ScopeOutputState>)
+        ensures
+            out == spec_valid_scope_action(output_state, role, action),
+            (action == ScopeAction::ExitComposite && role == ScopeRole::Root) ==> out is None,
+            (action == ScopeAction::ExitComposite && output_state == ScopeOutputState::Returned)
+                ==> out is None,
+            (action != ScopeAction::ExitComposite) ==> out == Some(output_state),
+    {
+        match action {
+            ScopeAction::CreateJob
+            | ScopeAction::EnterComposite
+            | ScopeAction::AdmitSplice => Some(output_state),
+            ScopeAction::ExitComposite => match (role, output_state) {
+                (ScopeRole::Child, ScopeOutputState::Pending) => Some(ScopeOutputState::Returned),
+                _ => None,
+            },
+        }
+    }
+
+    /// Prove that `ExitComposite` succeeds at most once per `ScopeInstance`.
+    pub proof fn scope_output_return_at_most_once(role: ScopeRole)
+        ensures
+            spec_valid_scope_action(
+                ScopeOutputState::Returned,
+                role,
+                ScopeAction::ExitComposite,
+            ) is None,
+    {
+    }
+
+    /// Prove that `ExitComposite` is always forbidden on the root `ScopeInstance`.
+    pub proof fn root_scope_forbids_exit_composite(output_state: ScopeOutputState)
+        ensures
+            spec_valid_scope_action(output_state, ScopeRole::Root, ScopeAction::ExitComposite)
+                is None,
+    {
+    }
+
+    /// Prove that returning composite output never blocks remaining transitions or splices.
+    pub proof fn returned_output_preserves_remaining_work(
+        output_state: ScopeOutputState,
+        role: ScopeRole,
+        action: ScopeAction,
+    )
+        requires
+            action != ScopeAction::ExitComposite,
+        ensures
+            spec_valid_scope_action(output_state, role, action) == Some(output_state),
+    {
+    }
+
     /// Prove that strictly increasing revisions are irreflexive and transitive.
     pub proof fn revision_strictly_increasing(
         first: RevisionId,
@@ -383,10 +510,10 @@ verin::verus! {
 #[cfg(test)]
 mod tests {
     use super::{
-        LifecycleAction, TransitionOutcome, check_phase_transition,
-        check_revision_strictly_increasing,
+        LifecycleAction, ScopeAction, ScopeRole, TransitionOutcome, check_phase_transition,
+        check_revision_strictly_increasing, check_scope_action,
     };
-    use crate::domain::{FailureKind, JobPhase, RevisionId};
+    use crate::domain::{FailureKind, JobPhase, RevisionId, ScopeOutputState};
 
     #[test]
     fn check_phase_transition_enforces_all_lifecycle_laws() {
@@ -600,14 +727,70 @@ mod tests {
         assert!(!check_revision_strictly_increasing(r1, r1));
         assert!(!check_revision_strictly_increasing(r2, r1));
     }
+
+    #[test]
+    fn check_scope_action_separates_output_return_from_remaining_work() {
+        for role in [ScopeRole::Root, ScopeRole::Child] {
+            for state in [ScopeOutputState::Pending, ScopeOutputState::Returned] {
+                for action in
+                    [ScopeAction::CreateJob, ScopeAction::EnterComposite, ScopeAction::AdmitSplice]
+                {
+                    assert_eq!(check_scope_action(state, role, action), Some(state));
+                }
+            }
+        }
+        assert_eq!(
+            check_scope_action(
+                ScopeOutputState::Pending,
+                ScopeRole::Child,
+                ScopeAction::ExitComposite
+            ),
+            Some(ScopeOutputState::Returned)
+        );
+        assert_eq!(
+            check_scope_action(
+                ScopeOutputState::Returned,
+                ScopeRole::Child,
+                ScopeAction::ExitComposite
+            ),
+            None
+        );
+        assert_eq!(
+            check_scope_action(
+                ScopeOutputState::Pending,
+                ScopeRole::Root,
+                ScopeAction::ExitComposite
+            ),
+            None
+        );
+        assert_eq!(
+            check_scope_action(
+                ScopeOutputState::Returned,
+                ScopeRole::Root,
+                ScopeAction::ExitComposite
+            ),
+            None
+        );
+    }
 }
 
 #[cfg(test)]
 mod proptests {
     use proptest::prelude::*;
 
-    use super::{LifecycleAction, check_phase_transition, check_revision_strictly_increasing};
-    use crate::domain::{FailureKind, JobPhase, RevisionId};
+    use super::{
+        LifecycleAction, ScopeAction, ScopeRole, check_phase_transition,
+        check_revision_strictly_increasing, check_scope_action,
+    };
+    use crate::domain::{FailureKind, JobPhase, RevisionId, ScopeOutputState};
+
+    const ALL_SCOPE_ROLES: [ScopeRole; 2] = [ScopeRole::Root, ScopeRole::Child];
+    const ALL_SCOPE_ACTIONS: [ScopeAction; 4] = [
+        ScopeAction::CreateJob,
+        ScopeAction::EnterComposite,
+        ScopeAction::AdmitSplice,
+        ScopeAction::ExitComposite,
+    ];
 
     const ALL_ACTIONS: [LifecycleAction; 11] = [
         LifecycleAction::Submit,
@@ -663,6 +846,28 @@ mod proptests {
             let rb = RevisionId::try_new(b).ok();
             if let (Some(curr), Some(next)) = (ra, rb) {
                 prop_assert_eq!(check_revision_strictly_increasing(curr, next), b > a);
+            }
+        }
+
+        #[test]
+        fn scope_action_preserves_work_after_output_return_and_limits_exit(
+            state_idx in 0usize..2,
+            role_idx in 0usize..2,
+            action_idx in 0usize..4,
+        ) {
+            let output_state = ScopeOutputState::members()[state_idx];
+            let role = ALL_SCOPE_ROLES[role_idx];
+            let action = ALL_SCOPE_ACTIONS[action_idx];
+            let res = check_scope_action(output_state, role, action);
+            if action == ScopeAction::ExitComposite {
+                let expected = if role == ScopeRole::Child && !output_state.is_returned() {
+                    Some(ScopeOutputState::Returned)
+                } else {
+                    None
+                };
+                prop_assert_eq!(res, expected);
+            } else {
+                prop_assert_eq!(res, Some(output_state));
             }
         }
     }

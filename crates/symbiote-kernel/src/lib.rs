@@ -17,7 +17,8 @@ pub use crate::domain::{
     ScopeOutputState, SessionId,
 };
 pub use crate::proofs::{
-    LifecycleAction, TransitionOutcome, check_phase_transition, check_revision_strictly_increasing,
+    LifecycleAction, ScopeAction, ScopeRole, TransitionOutcome, check_phase_transition,
+    check_revision_strictly_increasing, check_scope_action,
 };
 pub use crate::protocol::{
     Command, CreatedJobSummary, Fact, JobRecord, KernelError, ReadyTransition, ScopeRollup,
