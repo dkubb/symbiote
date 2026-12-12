@@ -7,5 +7,7 @@
 #![forbid(unsafe_code)]
 
 mod domain;
+mod proofs;
 
 pub use crate::domain::{Capacity, DispositionKind};
+pub use crate::proofs::remaining_capacity;
