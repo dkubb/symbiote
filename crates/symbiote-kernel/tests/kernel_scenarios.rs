@@ -878,18 +878,22 @@ fn kernel_05_dynamic_splice_with_open_job_transport() -> TestResult {
 
     let j1 = JobId::const_new::<2>();
     let j2 = JobId::const_new::<3>();
-    d.ok(Command::CreateJob {
-        scope: ROOT_SCOPE_ID,
-        job: j1,
-        transition: TransitionId::const_new::<2>(),
-        selected_indices: vec![0],
-    })?;
-    d.ok(Command::CreateJob {
-        scope: ROOT_SCOPE_ID,
-        job: j2,
-        transition: TransitionId::const_new::<3>(),
-        selected_indices: vec![0],
-    })?;
+    let j1_created = d
+        .ok(Command::CreateJob {
+            scope: ROOT_SCOPE_ID,
+            job: j1,
+            transition: TransitionId::const_new::<2>(),
+            selected_indices: vec![0],
+        })?
+        .id();
+    let j2_created = d
+        .ok(Command::CreateJob {
+            scope: ROOT_SCOPE_ID,
+            job: j2,
+            transition: TransitionId::const_new::<3>(),
+            selected_indices: vec![0],
+        })?
+        .id();
     d.ok(Command::SubmitJob { job: j1 })?;
     d.ok(Command::MarkRunning { job: j1 })?;
     d.ok(Command::SubmitJob { job: j2 })?;
@@ -937,6 +941,8 @@ fn kernel_05_dynamic_splice_with_open_job_transport() -> TestResult {
         new_revision: RevisionId::const_new::<2>(),
     })?;
     assert!(spliced.payload().causes().contains(&result_ev));
+    assert!(spliced.payload().causes().contains(&j1_created));
+    assert!(spliced.payload().causes().contains(&j2_created));
     assert_eq!(d.state.view().pending_expansions(), Vec::new());
     assert_eq!(d.state.view().scope_revision(ROOT_SCOPE_ID), Some(RevisionId::const_new::<2>()));
 
@@ -1115,23 +1121,27 @@ fn kernel_05_cross_scope_splice_cites_prior_splice_revision_event() -> TestResul
     )?;
 
     let sc2 = ScopeInstanceId::const_new::<2>();
-    md.ok(Command::EnterComposite {
-        parent_scope: ROOT_SCOPE_ID,
-        child_scope: sc2,
-        transition: TransitionId::const_new::<2>(),
-        selected_indices: vec![0],
-        entry_context_id: ctx1,
-        entry_outcome: g1,
-    })?;
+    let enter_sc2_ev = md
+        .ok(Command::EnterComposite {
+            parent_scope: ROOT_SCOPE_ID,
+            child_scope: sc2,
+            transition: TransitionId::const_new::<2>(),
+            selected_indices: vec![0],
+            entry_context_id: ctx1,
+            entry_outcome: g1,
+        })?
+        .id();
 
     // Splice 1 inside child scope sc2 advances session highest_revision to 2.
     let j_child = JobId::const_new::<2>();
-    md.ok(Command::CreateJob {
-        scope: sc2,
-        job: j_child,
-        transition: TransitionId::const_new::<1>(),
-        selected_indices: vec![0],
-    })?;
+    let j_child_created = md
+        .ok(Command::CreateJob {
+            scope: sc2,
+            job: j_child,
+            transition: TransitionId::const_new::<1>(),
+            selected_indices: vec![0],
+        })?
+        .id();
     md.ok(Command::SubmitJob { job: j_child })?;
     md.ok(Command::MarkRunning { job: j_child })?;
     let child_res_ev = md
@@ -1142,22 +1152,25 @@ fn kernel_05_cross_scope_splice_cites_prior_splice_revision_event() -> TestResul
             proposed_expansion: Some(child_exp),
         })?
         .id();
-    let child_splice_ev = md
-        .ok(Command::AdmitSplice {
-            scope: sc2,
-            source_result_event: child_res_ev,
-            new_revision: RevisionId::const_new::<2>(),
+    let child_splice = md.ok(Command::AdmitSplice {
+        scope: sc2,
+        source_result_event: child_res_ev,
+        new_revision: RevisionId::const_new::<2>(),
+    })?;
+    let child_splice_ev = child_splice.id();
+    assert!(child_splice.payload().causes().contains(&j_child_created));
+
+    // Splice 2 inside root scope advances session highest_revision to 3 and must cite
+    // child_splice_ev as well as root's pre-splice CompositeEntered and JobCreated readers.
+    let j_root = JobId::const_new::<3>();
+    let j_root_created = md
+        .ok(Command::CreateJob {
+            scope: ROOT_SCOPE_ID,
+            job: j_root,
+            transition: TransitionId::const_new::<3>(),
+            selected_indices: vec![0],
         })?
         .id();
-
-    // Splice 2 inside root scope advances session highest_revision to 3 and must cite child_splice_ev.
-    let j_root = JobId::const_new::<3>();
-    md.ok(Command::CreateJob {
-        scope: ROOT_SCOPE_ID,
-        job: j_root,
-        transition: TransitionId::const_new::<3>(),
-        selected_indices: vec![0],
-    })?;
     md.ok(Command::SubmitJob { job: j_root })?;
     md.ok(Command::MarkRunning { job: j_root })?;
     let root_res_ev = md
@@ -1174,8 +1187,103 @@ fn kernel_05_cross_scope_splice_cites_prior_splice_revision_event() -> TestResul
         new_revision: RevisionId::const_new::<3>(),
     })?;
     assert!(root_splice.payload().causes().contains(&child_splice_ev));
+    assert!(root_splice.payload().causes().contains(&enter_sc2_ev));
+    assert!(root_splice.payload().causes().contains(&j_root_created));
     assert_eq!(md.state.view().scope_revision(sc2), Some(RevisionId::const_new::<2>()));
     assert_eq!(md.state.view().scope_revision(ROOT_SCOPE_ID), Some(RevisionId::const_new::<3>()));
+    assert_eq!(ExecutionState::replay(md.state.event_log().accepted()), Ok(md.state));
+    Ok(())
+}
+
+#[test]
+fn kernel_05_splice_clears_prior_revision_structural_readers_after_advance() -> TestResult {
+    let g1 = GuardTag::const_new::<1>();
+    let ctx1 = ContextId::const_new::<1>();
+    let exp_1 = single_atomic_workflow(CapabilityId::const_new::<89>(), None)?;
+    let exp_2 = single_atomic_workflow(CapabilityId::const_new::<90>(), None)?;
+    let mut md = Driver::new();
+    md.start(5, full_scenario_workflow()?, ctx1, g1)?;
+    md.run_atomic(
+        ROOT_SCOPE_ID,
+        JobId::const_new::<1>(),
+        TransitionId::const_new::<1>(),
+        vec![0],
+        g1,
+        ctx1,
+    )?;
+
+    let enter_ev = md
+        .ok(Command::EnterComposite {
+            parent_scope: ROOT_SCOPE_ID,
+            child_scope: ScopeInstanceId::const_new::<2>(),
+            transition: TransitionId::const_new::<2>(),
+            selected_indices: vec![0],
+            entry_context_id: ctx1,
+            entry_outcome: g1,
+        })?
+        .id();
+    let j_rev1 = JobId::const_new::<2>();
+    let j_rev1_created = md
+        .ok(Command::CreateJob {
+            scope: ROOT_SCOPE_ID,
+            job: j_rev1,
+            transition: TransitionId::const_new::<3>(),
+            selected_indices: vec![0],
+        })?
+        .id();
+    md.ok(Command::SubmitJob { job: j_rev1 })?;
+    md.ok(Command::MarkRunning { job: j_rev1 })?;
+    let res_1 = md
+        .ok(Command::ReportSuccess {
+            job: j_rev1,
+            outcome: g1,
+            output_context_id: ctx1,
+            proposed_expansion: Some(exp_1),
+        })?
+        .id();
+    let splice_1 = md.ok(Command::AdmitSplice {
+        scope: ROOT_SCOPE_ID,
+        source_result_event: res_1,
+        new_revision: RevisionId::const_new::<2>(),
+    })?;
+    assert!(splice_1.payload().causes().contains(&enter_ev));
+    assert!(splice_1.payload().causes().contains(&j_rev1_created));
+
+    let root_ready = md
+        .state
+        .view()
+        .ready_atomic_transitions()
+        .into_iter()
+        .find(|r| r.scope == ROOT_SCOPE_ID)
+        .ok_or("expected ready spliced atomic transition in root scope")?;
+    let j_rev2 = JobId::const_new::<3>();
+    let j_rev2_created = md
+        .ok(Command::CreateJob {
+            scope: ROOT_SCOPE_ID,
+            job: j_rev2,
+            transition: root_ready.transition,
+            selected_indices: root_ready.selected_indices,
+        })?
+        .id();
+    md.ok(Command::SubmitJob { job: j_rev2 })?;
+    md.ok(Command::MarkRunning { job: j_rev2 })?;
+    let res_2 = md
+        .ok(Command::ReportSuccess {
+            job: j_rev2,
+            outcome: g1,
+            output_context_id: ctx1,
+            proposed_expansion: Some(exp_2),
+        })?
+        .id();
+    let splice_2 = md.ok(Command::AdmitSplice {
+        scope: ROOT_SCOPE_ID,
+        source_result_event: res_2,
+        new_revision: RevisionId::const_new::<3>(),
+    })?;
+    assert!(splice_2.payload().causes().contains(&splice_1.id()));
+    assert!(splice_2.payload().causes().contains(&j_rev2_created));
+    assert!(!splice_2.payload().causes().contains(&enter_ev));
+    assert!(!splice_2.payload().causes().contains(&j_rev1_created));
     assert_eq!(ExecutionState::replay(md.state.event_log().accepted()), Ok(md.state));
     Ok(())
 }

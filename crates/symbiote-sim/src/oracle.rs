@@ -1007,14 +1007,15 @@ mod tests {
             assert!(matches!(checked, Some(Ok(ref rep)) if rep.trials_passed == 16));
         }
 
-        /// Minimal reproducer for sibling bug 2: pre-splice `JobCreated` and
-        /// same-scope `SpliceAdmitted` are concurrent under `Fact::causes()`,
-        /// so replaying the valid causal order `[..., SpliceAdmitted, JobCreated]`
-        /// fails with `KernelError::ReplayLogMismatch` (currently masked in
-        /// `verify_replay_confluence` by synthetic Section 2 precedence edges).
+        /// Regression test for sibling bug 2 (`JobCreated`): same-scope
+        /// `SpliceAdmitted` cites every pre-splice `JobCreated` structural reader
+        /// at the superseded revision, so pure `Fact::causes()` forbids stale
+        /// post-splice ordering while preserving concurrency among same-revision
+        /// readers.
         #[test]
-        #[ignore = "blocked on pre-splice JobCreated vs Fact::causes replay confluence"]
         fn pre_splice_job_created_replays_confluently_under_pure_fact_causes() {
+            use symbiote_event_log::CausalRecord;
+
             let wf = build_fork_with_side_terminal(None);
             let exp_wf = sequence(vec![CapabilityId::const_new::<9>()]).ok();
             let ctx = ContextId::const_new::<1>();
@@ -1047,31 +1048,178 @@ mod tests {
                         (2, 1, Command::MarkRunning { job: j1 }),
                         (2, 2, succeed_cmd(j1, ctx, tag, None)),
                         (
+                            3,
                             1,
-                            4,
                             create_cmd(ROOT_SCOPE_ID, j2, TransitionId::const_new::<2>(), vec![0]),
                         ),
-                        (1, 5, Command::SubmitJob { job: j2 }),
+                        (1, 4, Command::SubmitJob { job: j2 }),
                         (2, 3, Command::MarkRunning { job: j2 }),
                         (2, 4, succeed_cmd(j2, ctx, tag, Some(exp))),
                         (
+                            4,
                             1,
-                            6,
                             create_cmd(ROOT_SCOPE_ID, j3, TransitionId::const_new::<3>(), vec![0]),
                         ),
-                        (1, 7, splice_cmd(ROOT_SCOPE_ID, succ_j2, RevisionId::const_new::<2>())),
+                        (1, 5, splice_cmd(ROOT_SCOPE_ID, succ_j2, RevisionId::const_new::<2>())),
                     ])
                 })
                 .map(|st| {
-                    let mut reordered = st.view().event_log().accepted().to_vec();
-                    let len = reordered.len();
-                    reordered.swap(len - 2, len - 1);
-                    let ids: Vec<EventId> =
-                        reordered.iter().map(symbiote_event_log::Accepted::id).collect();
-                    assert!(st.event_log().is_valid_causal_order(&ids));
-                    ExecutionState::replay(&reordered)
+                    let accepted = st.view().event_log().accepted().to_vec();
+                    let len = accepted.len();
+                    let j2_created_id = accepted[5].id();
+                    let j3_created_id = accepted[len - 2].id();
+                    let splice_causes = accepted[len - 1].payload().causes();
+                    assert!(splice_causes.contains(&j2_created_id));
+                    assert!(splice_causes.contains(&j3_created_id));
+
+                    // Swapping pre-splice JobCreated across same-scope SpliceAdmitted
+                    // is causally forbidden under pure Fact::causes().
+                    let mut invalid = accepted.clone();
+                    invalid.swap(len - 2, len - 1);
+                    let invalid_ids: Vec<EventId> =
+                        invalid.iter().map(symbiote_event_log::Accepted::id).collect();
+                    assert!(!st.event_log().is_valid_causal_order(&invalid_ids));
+
+                    // Moving concurrent pre-splice JobCreated(j3) ahead of JobCreated(j2)
+                    // remains a valid causal order and replays identically.
+                    let mut concurrent = accepted.clone();
+                    let j3_ev = concurrent.remove(len - 2);
+                    concurrent.insert(5, j3_ev);
+                    let concurrent_ids: Vec<EventId> =
+                        concurrent.iter().map(symbiote_event_log::Accepted::id).collect();
+                    assert!(st.event_log().is_valid_causal_order(&concurrent_ids));
+                    let replayed = ExecutionState::replay(&concurrent);
+                    assert!(replayed.is_ok());
+                    if let Ok(replayed_st) = replayed {
+                        assert_eq!(
+                            StateFingerprint::from_view(&replayed_st.view()),
+                            StateFingerprint::from_view(&st.view())
+                        );
+                    }
+
+                    let snapshot = EventLogSnapshot { accepted, rejected: Vec::new() };
+                    verify_replay_confluence(&snapshot, 19, 24)
                 });
-            assert!(matches!(checked, Some(Ok(_))));
+            assert!(
+                matches!(
+                    checked,
+                    Some(Ok(ref rep))
+                        if rep.trials_passed == 24 && rep.distinct_linearizations >= 2
+                ),
+                "got {checked:?}"
+            );
+        }
+
+        /// Regression test for sibling bug 2 (`CompositeEntered`): same-scope
+        /// `SpliceAdmitted` cites every pre-splice `CompositeEntered` structural
+        /// reader at the superseded revision, so pure `Fact::causes()` forbids
+        /// stale post-splice ordering while preserving concurrency among
+        /// same-revision readers.
+        #[test]
+        fn pre_splice_composite_entered_replays_confluently_under_pure_fact_causes() {
+            use symbiote_event_log::CausalRecord;
+
+            let wf = sequence(vec![CapabilityId::const_new::<8>()])
+                .ok()
+                .and_then(|child| build_fork_with_side_terminal(Some(child)));
+            let exp_wf = sequence(vec![CapabilityId::const_new::<9>()]).ok();
+            let ctx = ContextId::const_new::<1>();
+            let tag = GuardTag::const_new::<1>();
+            let c_scope = ScopeInstanceId::const_new::<2>();
+            let j1 = JobId::const_new::<1>();
+            let j2 = JobId::const_new::<2>();
+            let succ_j2 = EventId::try_new(2, 4).ok();
+            let checked = wf
+                .zip(exp_wf)
+                .zip(succ_j2)
+                .and_then(|((wf, exp), succ_j2)| {
+                    apply_seq(vec![
+                        (
+                            1,
+                            1,
+                            Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: wf,
+                                initial_context_id: ctx,
+                                entry_outcome: tag,
+                            },
+                        ),
+                        (
+                            1,
+                            2,
+                            create_cmd(ROOT_SCOPE_ID, j1, TransitionId::const_new::<1>(), vec![0]),
+                        ),
+                        (1, 3, Command::SubmitJob { job: j1 }),
+                        (2, 1, Command::MarkRunning { job: j1 }),
+                        (2, 2, succeed_cmd(j1, ctx, tag, None)),
+                        (
+                            3,
+                            1,
+                            create_cmd(ROOT_SCOPE_ID, j2, TransitionId::const_new::<2>(), vec![0]),
+                        ),
+                        (1, 4, Command::SubmitJob { job: j2 }),
+                        (2, 3, Command::MarkRunning { job: j2 }),
+                        (2, 4, succeed_cmd(j2, ctx, tag, Some(exp))),
+                        (
+                            4,
+                            1,
+                            Command::EnterComposite {
+                                parent_scope: ROOT_SCOPE_ID,
+                                child_scope: c_scope,
+                                transition: TransitionId::const_new::<3>(),
+                                selected_indices: vec![0],
+                                entry_context_id: ctx,
+                                entry_outcome: tag,
+                            },
+                        ),
+                        (1, 5, splice_cmd(ROOT_SCOPE_ID, succ_j2, RevisionId::const_new::<2>())),
+                    ])
+                })
+                .map(|st| {
+                    let accepted = st.view().event_log().accepted().to_vec();
+                    let len = accepted.len();
+                    let j2_created_id = accepted[5].id();
+                    let enter_id = accepted[len - 2].id();
+                    let splice_causes = accepted[len - 1].payload().causes();
+                    assert!(splice_causes.contains(&j2_created_id));
+                    assert!(splice_causes.contains(&enter_id));
+
+                    // Swapping pre-splice CompositeEntered across same-scope SpliceAdmitted
+                    // is causally forbidden under pure Fact::causes().
+                    let mut invalid = accepted.clone();
+                    invalid.swap(len - 2, len - 1);
+                    let invalid_ids: Vec<EventId> =
+                        invalid.iter().map(symbiote_event_log::Accepted::id).collect();
+                    assert!(!st.event_log().is_valid_causal_order(&invalid_ids));
+
+                    // Moving concurrent pre-splice CompositeEntered ahead of JobCreated(j2)
+                    // remains a valid causal order and replays identically.
+                    let mut concurrent = accepted.clone();
+                    let enter_ev = concurrent.remove(len - 2);
+                    concurrent.insert(5, enter_ev);
+                    let concurrent_ids: Vec<EventId> =
+                        concurrent.iter().map(symbiote_event_log::Accepted::id).collect();
+                    assert!(st.event_log().is_valid_causal_order(&concurrent_ids));
+                    let replayed = ExecutionState::replay(&concurrent);
+                    assert!(replayed.is_ok());
+                    if let Ok(replayed_st) = replayed {
+                        assert_eq!(
+                            StateFingerprint::from_view(&replayed_st.view()),
+                            StateFingerprint::from_view(&st.view())
+                        );
+                    }
+
+                    let snapshot = EventLogSnapshot { accepted, rejected: Vec::new() };
+                    verify_replay_confluence(&snapshot, 29, 24)
+                });
+            assert!(
+                matches!(
+                    checked,
+                    Some(Ok(ref rep))
+                        if rep.trials_passed == 24 && rep.distinct_linearizations >= 2
+                ),
+                "got {checked:?}"
+            );
         }
 
         /// Minimal reproducer for sibling bug 3: concurrent `LateNotificationRecorded`

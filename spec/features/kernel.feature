@@ -67,6 +67,7 @@ Feature: Lowered Petri execution authority and replayable kernel state
       And the held result Token appears on spliced_entry so the spliced child Transition executes
       And the open sibling Job on T2 finishes cleanly under its transported revision
       And the spliced child exit forwards onto T1's original output Place
+      And SpliceAdmitted cites prior same-scope JobCreated and CompositeEntered structural readers at the superseded RevisionId
       And a subsequent SpliceAdmitted in another ScopeInstance cites the prior SpliceAdmitted EventId
 
   Rule: Cooperative cancellation enforces ObservedNoSuccess and strict failure reasons

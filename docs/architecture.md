@@ -155,9 +155,10 @@ vocabulary, enforced mechanically by `cargo xtask verify`.
     `RejectSplice` fail-closed (`KernelError::SpliceStillAdmissible`), while
     inadmissible proposals clear from `pending_expansions` with zero data
     tokens emitted and no revision mutation. Same-scope `SpliceAdmitted` cites
-    prior `SpliceRejected` facts at the superseded revision so single,
-    concurrent-overflow, and pre-splice rejections replay confluently under
-    pure `Fact::causes()`. `Coordinator::tick` inspects
+    all prior structural readers at the superseded revision (`JobCreated`,
+    `CompositeEntered`, and `SpliceRejected`) in canonical `EventId` order so
+    every valid causal linearization under pure `Fact::causes()` replays
+    confluently. `Coordinator::tick` inspects
     `ExecutionView::pending_splice_admissibility` before allocating a
     `RevisionId` and emits `Command::RejectSplice` for inadmissible pending
     expansions so runtime ticks resolve every proposal once without looping.

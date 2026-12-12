@@ -39,7 +39,7 @@ struct ScopeState {
     prior_workflows: BTreeMap<RevisionId, WorkflowNet<CapabilityId, GuardTag>>,
     marking: Marking<KernelToken>,
     latest_structural_event: EventId,
-    rejected_splices_at_current_revision: BTreeSet<EventId>,
+    structural_readers_at_current_revision: BTreeSet<EventId>,
     output_state: ScopeOutputState,
 }
 
@@ -1009,7 +1009,7 @@ impl ExecutionState {
             KernelToken::new(source_result_event, pending.output_context_id, pending.outcome);
         let mut raw_causes = vec![source_result_event, scope_state.latest_structural_event];
         raw_causes.extend(self.latest_revision_event);
-        raw_causes.extend(scope_state.rejected_splices_at_current_revision.iter().copied());
+        raw_causes.extend(scope_state.structural_readers_at_current_revision.iter().copied());
         let causes = dedup_causes(&raw_causes);
         let fact = Fact::SpliceAdmitted { scope, source_result_event, new_revision, causes };
         Ok(WitnessedTransition {
@@ -1325,7 +1325,7 @@ impl ExecutionState {
                 prior_workflows: BTreeMap::new(),
                 marking,
                 latest_structural_event: event_id,
-                rejected_splices_at_current_revision: BTreeSet::new(),
+                structural_readers_at_current_revision: BTreeSet::new(),
                 output_state: ScopeOutputState::Pending,
             },
         ));
@@ -1337,7 +1337,10 @@ impl ExecutionState {
         eff: CreateJobEffect,
         causal_depth: CausalDepth,
     ) {
-        let _ = self.scopes.entry(eff.scope).and_modify(|s| s.marking = eff.next_marking);
+        let _ = self.scopes.entry(eff.scope).and_modify(|s| {
+            s.marking = eff.next_marking;
+            let _ = s.structural_readers_at_current_revision.insert(event_id);
+        });
         self.insert_fresh_job(
             event_id,
             JobRecord {
@@ -1357,6 +1360,7 @@ impl ExecutionState {
     fn apply_enter_composite(&mut self, event_id: EventId, eff: EnterCompositeEffect) {
         let _ = self.scopes.entry(eff.parent_scope).and_modify(|parent_state| {
             parent_state.marking = eff.next_parent_marking;
+            let _ = parent_state.structural_readers_at_current_revision.insert(event_id);
         });
         let child_marking = eff.child_workflow.initial_marking(eff.entry_token);
         drop(self.scopes.insert(
@@ -1373,7 +1377,7 @@ impl ExecutionState {
                 prior_workflows: BTreeMap::new(),
                 marking: child_marking,
                 latest_structural_event: event_id,
-                rejected_splices_at_current_revision: BTreeSet::new(),
+                structural_readers_at_current_revision: BTreeSet::new(),
                 output_state: ScopeOutputState::Pending,
             },
         ));
@@ -1433,7 +1437,7 @@ impl ExecutionState {
             drop(scope_state.prior_workflows.insert(prev_rev, prev_wf));
             scope_state.active_revision = eff.new_revision;
             scope_state.latest_structural_event = event_id;
-            scope_state.rejected_splices_at_current_revision.clear();
+            scope_state.structural_readers_at_current_revision.clear();
             scope_state.marking.push(spliced_entry, eff.forwarded_token);
         });
     }
@@ -1446,7 +1450,7 @@ impl ExecutionState {
     ) {
         drop(self.pending_expansions.remove(&source_result_event));
         let _ = self.scopes.entry(scope).and_modify(|scope_state| {
-            let _ = scope_state.rejected_splices_at_current_revision.insert(event_id);
+            let _ = scope_state.structural_readers_at_current_revision.insert(event_id);
         });
     }
 }
