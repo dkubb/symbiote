@@ -225,6 +225,7 @@ pub struct Coordinator<Item, S, P, W, E, R = CausalFifoRanker> {
     env: E,
     policy: SchedulerPolicy<R>,
     contexts: ContextStore<Item>,
+    pending_report: Option<WorkerReport<Item>>,
 }
 
 impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R> {
@@ -239,7 +240,15 @@ impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R> {
         policy: SchedulerPolicy<R>,
         contexts: ContextStore<Item>,
     ) -> Self {
-        Self { persisted: PersistedState::new(store), catalog, worker, env, policy, contexts }
+        Self {
+            persisted: PersistedState::new(store),
+            catalog,
+            worker,
+            env,
+            policy,
+            contexts,
+            pending_report: None,
+        }
     }
 
     /// Return a read-only [`ExecutionView`] over the kernel's current state.
@@ -317,7 +326,7 @@ where
     ) -> Result<Self, RuntimeError> {
         PersistedState::recover(store).map(|persisted| {
             env.advance_past_state(&persisted.view());
-            Self { persisted, catalog, worker, env, policy, contexts }
+            Self { persisted, catalog, worker, env, policy, contexts, pending_report: None }
         })
     }
 
@@ -428,8 +437,13 @@ where
     /// Returns [`RuntimeError`] when persistence, identifier allocation, context
     /// derivation, or worker dispatch fails.
     pub fn tick(&mut self) -> Result<TickOutcome, RuntimeError> {
-        if let Some(report) = self.worker.poll_report() {
-            return self.handle_worker_report(report);
+        if self.pending_report.is_none() {
+            self.pending_report = self.worker.poll_report();
+        }
+        if let Some(report) = self.pending_report.as_ref() {
+            let command =
+                translate_worker_report(&self.persisted, &self.catalog, &mut self.contexts, report);
+            return self.admit_pending_worker_command(command);
         }
 
         if let Some((scope, source_result_event)) =
@@ -485,77 +499,23 @@ where
         self.schedule_or_diagnose()
     }
 
-    fn handle_worker_report(
+    fn admit_pending_worker_command(
         &mut self,
-        report: WorkerReport<Item>,
+        command: Command,
     ) -> Result<TickOutcome, RuntimeError> {
-        let command = self.translate_worker_report(report);
         self.env.next_event_id(WORKER_PRODUCER).map_err(RuntimeError::Env).and_then(|event_id| {
             let proposal =
                 Proposal::with_diagnostic(event_id, command, self.env.diagnostic_timestamp());
-            self.persisted.apply_and_persist(proposal).map(|outcome| match outcome {
-                PersistedOutcome::Accepted(accepted) => TickOutcome::Progressed(accepted),
-                PersistedOutcome::Refused { id, refusal } => {
-                    TickOutcome::ReportRefused { id, reason: refusal.to_string() }
+            self.persisted.apply_and_persist(proposal).map(|outcome| {
+                self.pending_report = None;
+                match outcome {
+                    PersistedOutcome::Accepted(accepted) => TickOutcome::Progressed(accepted),
+                    PersistedOutcome::Refused { id, refusal } => {
+                        TickOutcome::ReportRefused { id, reason: refusal.to_string() }
+                    }
                 }
             })
         })
-    }
-
-    fn translate_worker_report(&mut self, report: WorkerReport<Item>) -> Command {
-        match report {
-            WorkerReport::Started { job } => Command::MarkRunning { job },
-            WorkerReport::InDoubt { job } => Command::MarkInDoubt { job },
-            WorkerReport::Reconciled { job } => Command::ReconcileRunning { job },
-            WorkerReport::RetryEvidence { job, evidence } => {
-                Command::RecordRetryEvidence { job, evidence }
-            }
-            WorkerReport::CancelAcknowledged { job } => Command::AcknowledgeCancel { job },
-            WorkerReport::Failed { job, reason } => Command::ReportFailure { job, reason },
-            WorkerReport::LateNotification { job, detail } => {
-                Command::RecordLateNotification { job, detail }
-            }
-            WorkerReport::Succeeded { job, outcome, context_delta, expansion } => {
-                self.translate_worker_success(job, outcome, &context_delta, expansion)
-            }
-        }
-    }
-
-    fn translate_worker_success(
-        &mut self,
-        job: JobId,
-        outcome: GuardTag,
-        context_delta: &[Item],
-        expansion: Option<ExpansionProposal>,
-    ) -> Command {
-        if self.persisted.view().job(job).is_none() {
-            return Command::ReportSuccess {
-                job,
-                outcome,
-                output_context_id: ContextId::const_new::<1>(),
-                proposed_expansion: None,
-            };
-        }
-
-        let resolved_expansion = match expansion {
-            None => Some(None),
-            Some(proposal) => proposal.resolve(&self.catalog).map(Some),
-        };
-        let Some(proposed_expansion) = resolved_expansion else {
-            return Command::ReportFailure { job, reason: FailureKind::ValidationRejected };
-        };
-
-        let output_context = self
-            .persisted
-            .derive_effective_input(job, &self.contexts)
-            .ok()
-            .and_then(|input| input.context().extend(context_delta).ok())
-            .and_then(|extended| self.contexts.intern(extended).ok());
-        let Some(output_context_id) = output_context else {
-            return Command::ReportFailure { job, reason: FailureKind::ValidationRejected };
-        };
-
-        Command::ReportSuccess { job, outcome, output_context_id, proposed_expansion }
     }
 
     fn enter_ready_composite(
@@ -629,6 +589,86 @@ where
                 })
         })
     }
+}
+
+fn translate_worker_report<Item, S, P>(
+    persisted: &PersistedState<S>,
+    catalog: &P,
+    contexts: &mut ContextStore<Item>,
+    report: &WorkerReport<Item>,
+) -> Command
+where
+    Item: Clone + Eq,
+    P: PatternCatalog<CapabilityId, GuardTag>,
+{
+    match report {
+        WorkerReport::Started { job } => Command::MarkRunning { job: *job },
+        WorkerReport::InDoubt { job } => Command::MarkInDoubt { job: *job },
+        WorkerReport::Reconciled { job } => Command::ReconcileRunning { job: *job },
+        WorkerReport::RetryEvidence { job, evidence } => {
+            Command::RecordRetryEvidence { job: *job, evidence: *evidence }
+        }
+        WorkerReport::CancelAcknowledged { job } => Command::AcknowledgeCancel { job: *job },
+        WorkerReport::Failed { job, reason } => {
+            Command::ReportFailure { job: *job, reason: *reason }
+        }
+        WorkerReport::LateNotification { job, detail } => {
+            Command::RecordLateNotification { job: *job, detail: detail.clone() }
+        }
+        WorkerReport::Succeeded { job, outcome, context_delta, expansion } => {
+            translate_worker_success(
+                persisted,
+                catalog,
+                contexts,
+                *job,
+                *outcome,
+                context_delta,
+                expansion.as_ref(),
+            )
+        }
+    }
+}
+
+fn translate_worker_success<Item, S, P>(
+    persisted: &PersistedState<S>,
+    catalog: &P,
+    contexts: &mut ContextStore<Item>,
+    job: JobId,
+    outcome: GuardTag,
+    context_delta: &[Item],
+    expansion: Option<&ExpansionProposal>,
+) -> Command
+where
+    Item: Clone + Eq,
+    P: PatternCatalog<CapabilityId, GuardTag>,
+{
+    if persisted.view().job(job).is_none() {
+        return Command::ReportSuccess {
+            job,
+            outcome,
+            output_context_id: ContextId::const_new::<1>(),
+            proposed_expansion: None,
+        };
+    }
+
+    let resolved_expansion = match expansion {
+        None => Some(None),
+        Some(proposal) => proposal.resolve(catalog).map(Some),
+    };
+    let Some(proposed_expansion) = resolved_expansion else {
+        return Command::ReportFailure { job, reason: FailureKind::ValidationRejected };
+    };
+
+    let output_context = persisted
+        .derive_effective_input(job, contexts)
+        .ok()
+        .and_then(|input| input.context().extend(context_delta).ok())
+        .and_then(|extended| contexts.intern(extended).ok());
+    let Some(output_context_id) = output_context else {
+        return Command::ReportFailure { job, reason: FailureKind::ValidationRejected };
+    };
+
+    Command::ReportSuccess { job, outcome, output_context_id, proposed_expansion }
 }
 
 fn derive_composite_entry_input<Item: Clone + Eq>(
@@ -1531,6 +1571,14 @@ mod tests {
                     w_coord.view().job(JobId::const_new::<1>()).map(|r| r.phase),
                     Some(JobPhase::Submitted)
                 );
+                // Clearing the transient store fault replays the retained Started report.
+                w_coord.store_mut().fail_accept = false;
+                assert_eq!(w_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(
+                    w_coord.view().job(JobId::const_new::<1>()).map(|r| r.phase),
+                    Some(JobPhase::Running)
+                );
+
                 w_coord.store_mut().fail_reject = true;
                 w_coord
                     .worker_mut()
@@ -1541,6 +1589,10 @@ mod tests {
                     Err(RuntimeError::Store(StoreError::Backend("reject failed".to_owned())))
                 );
                 assert!(w_coord.view().event_log().rejected().is_empty());
+                // Clearing the transient store fault replays the retained refused report.
+                w_coord.store_mut().fail_reject = false;
+                assert_eq!(w_coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                assert_eq!(w_coord.view().event_log().rejected().len(), 1);
             });
             assert_eq!(checked, Some(()));
         }
@@ -1953,7 +2005,7 @@ mod proptests {
             fn transient_persist_failures_preserve_store_replay_parity(
                 caps in prop::collection::vec(1u16..=64, 1..=4),
                 fail_start in any::<bool>(),
-                fail_step in 0usize..6,
+                fail_step in 0usize..16,
             ) {
                 let cap_ids: Vec<CapabilityId> = caps
                     .iter()
@@ -2002,17 +2054,25 @@ mod proptests {
                         prop_assert!(start.is_ok());
                     }
 
-                    for step in 0..8 {
+                    let mut completed_tokens = None;
+                    for step in 0..32 {
                         if step == fail_step {
                             coord.store_mut().fail_next = true;
                         }
                         let accepted_before = coord.view().event_log().accepted().len();
                         let res = coord.tick();
-                        if res.is_err() {
-                            prop_assert_eq!(
-                                coord.view().event_log().accepted().len(),
-                                accepted_before
-                            );
+                        match res {
+                            Err(_) => {
+                                prop_assert_eq!(
+                                    coord.view().event_log().accepted().len(),
+                                    accepted_before
+                                );
+                            }
+                            Ok(TickOutcome::Completed(toks)) => {
+                                completed_tokens = Some(toks);
+                                break;
+                            }
+                            Ok(_) => {}
                         }
                         let replayed = ExecutionState::replay(coord.store().inner.accepted());
                         prop_assert!(replayed.is_ok());
@@ -2023,6 +2083,19 @@ mod proptests {
                             );
                         }
                     }
+
+                    let final_items = completed_tokens
+                        .as_ref()
+                        .and_then(|toks| toks.first())
+                        .and_then(|t| coord.contexts().get(*t.data()))
+                        .map(|ctx| ctx.items().to_vec());
+                    prop_assert_eq!(completed_tokens.map(|t| t.len()), Some(1));
+                    prop_assert_eq!(final_items, Some(caps));
+                    let replayed = ExecutionState::replay(coord.store().inner.accepted());
+                    prop_assert_eq!(
+                        replayed.map(|st| st.view().event_log().accepted().to_vec()),
+                        Ok(coord.view().event_log().accepted().to_vec())
+                    );
                 }
             }
         }

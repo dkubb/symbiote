@@ -91,6 +91,7 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       Given a Coordinator wired with an EventLogStore that fails persist_accepted or persist_rejected
       When start_session, tick, request_cancel, or retry_job encounters a StoreError
       Then Coordinator returns RuntimeError::Store without mutating ExecutionState or dispatching unpersisted Jobs
+      And a polled WorkerReport remains buffered across transient EventLogStore failures until admission persists
       And subsequent ticks after a failed start_session stay Idle and keep the persisted EventLog replayable
       And retrying after the EventLogStore recovers completes the Session with replay parity
 
