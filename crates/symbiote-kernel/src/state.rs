@@ -74,6 +74,17 @@ struct PendingExpansion {
 }
 
 #[derive(Debug, Clone)]
+struct CreateJobEffect {
+    scope: ScopeInstanceId,
+    revision: RevisionId,
+    job: JobId,
+    transition: TransitionId,
+    capability: CapabilityId,
+    next_marking: Marking<KernelToken>,
+    input_tokens: Vec<(PortKind, KernelToken)>,
+}
+
+#[derive(Debug, Clone)]
 struct EnterCompositeEffect {
     parent_scope: ScopeInstanceId,
     child_scope: ScopeInstanceId,
@@ -111,15 +122,7 @@ enum TransitionEffect {
         workflow: WorkflowNet<CapabilityId, GuardTag>,
         entry_token: KernelToken,
     },
-    CreateJob {
-        scope: ScopeInstanceId,
-        revision: RevisionId,
-        job: JobId,
-        transition: TransitionId,
-        capability: CapabilityId,
-        next_marking: Marking<KernelToken>,
-        input_tokens: Vec<(PortKind, KernelToken)>,
-    },
+    CreateJob(CreateJobEffect),
     EnterComposite(EnterCompositeEffect),
     ExitComposite {
         parent_scope: ScopeInstanceId,
@@ -550,7 +553,7 @@ impl ExecutionState {
         Ok(WitnessedTransition {
             event_id,
             fact,
-            effect: TransitionEffect::CreateJob {
+            effect: TransitionEffect::CreateJob(CreateJobEffect {
                 scope,
                 revision: scope_state.active_revision,
                 job,
@@ -558,7 +561,7 @@ impl ExecutionState {
                 capability,
                 next_marking,
                 input_tokens,
-            },
+            }),
         })
     }
 
@@ -1228,30 +1231,8 @@ impl ExecutionState {
             TransitionEffect::StartSession { session, workflow, entry_token } => {
                 self.apply_start_session(event_id, session, workflow, entry_token);
             }
-            TransitionEffect::CreateJob {
-                scope,
-                revision,
-                job,
-                transition,
-                capability,
-                next_marking,
-                input_tokens,
-            } => {
-                let _ = self.scopes.entry(scope).and_modify(|s| s.marking = next_marking);
-                self.insert_fresh_job(
-                    event_id,
-                    JobRecord {
-                        job_id: job,
-                        scope,
-                        revision,
-                        transition,
-                        capability,
-                        phase: JobPhase::Created,
-                        cancel_requested: false,
-                        input_tokens,
-                        causal_depth,
-                    },
-                );
+            TransitionEffect::CreateJob(eff) => {
+                self.apply_create_job(event_id, eff, causal_depth);
             }
             TransitionEffect::EnterComposite(eff) => self.apply_enter_composite(event_id, eff),
             TransitionEffect::ExitComposite {
@@ -1348,6 +1329,29 @@ impl ExecutionState {
                 output_state: ScopeOutputState::Pending,
             },
         ));
+    }
+
+    fn apply_create_job(
+        &mut self,
+        event_id: EventId,
+        eff: CreateJobEffect,
+        causal_depth: CausalDepth,
+    ) {
+        let _ = self.scopes.entry(eff.scope).and_modify(|s| s.marking = eff.next_marking);
+        self.insert_fresh_job(
+            event_id,
+            JobRecord {
+                job_id: eff.job,
+                scope: eff.scope,
+                revision: eff.revision,
+                transition: eff.transition,
+                capability: eff.capability,
+                phase: JobPhase::Created,
+                cancel_requested: false,
+                input_tokens: eff.input_tokens,
+                causal_depth,
+            },
+        );
     }
 
     fn apply_enter_composite(&mut self, event_id: EventId, eff: EnterCompositeEffect) {
