@@ -39,6 +39,17 @@ Rules:
 - Never mirror every Rust function in Lean. Keep day-to-day invariants in
   `verin` and Verus proofs close to the code, and add sparing Lean only when a
   cross-cutting law genuinely outgrows local Verus proofs.
+- Enforce **Verus constraint completeness** (pre-context during authoring and
+  post-context during trailing audits):
+    1. Always specify `requires` when a function's accepted input is more
+       constrained than its Rust parameter type, and always specify `ensures`
+       when its output or post-state is more constrained than its Rust return
+       type. Omit redundant clauses when the contract equals the type (or its
+       `#[verifier::type_invariant]`). If the same `requires` repeats across
+       callers, tighten the parameter type with `verin` instead.
+    1. Always declare a `#[verifier::type_invariant]` whenever a smart
+       constructor constrains a type's inner values more tightly than the raw
+       inner field types permit.
 - Place constructive and bimodal generators behind each owning crate's
   `proptest` feature surface so unit proptests, RTI, and DST share and
   strengthen one canonical generator family rather than drifting across static

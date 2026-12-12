@@ -10,6 +10,12 @@ Verus gates over time.
     `#[verin::closed_set]`, `#[verin::model]`, `verin::verus!`) across the
     board so domain bounds and cross-field invariants are verified by Verus and
     cannot drift during design evolution.
+- **Verus constraint completeness:** Always specify `requires` and `ensures`
+    when a function's accepted input or promised output is more constrained
+    than its Rust type alone enforces, and omit redundant clauses when the
+    contract equals the type (or its type invariant). Always declare a
+    `#[verifier::type_invariant]` whenever a smart constructor constrains inner
+    values more tightly than the raw inner types permit.
 - **Verus and plain-Rust `cfg`-split trait parity:** Whenever a type is split
     behind `verus_keep_ghost`, keep its public traits and feature-gated impls
     (`serde`, `schemars`, etc.) identical on both branches, verified by the
