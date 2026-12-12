@@ -2726,28 +2726,60 @@ fn kernel_13_reject_splice_checks_wrong_scope_and_drains_returned_child_scope() 
     Ok(())
 }
 
+fn cross_scope_splice_workflow() -> TestResult<WorkflowNet<CapabilityId, GuardTag>> {
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let p3 = PlaceId::const_new::<3>();
+    let p4 = PlaceId::const_new::<4>();
+    let p5 = PlaceId::const_new::<5>();
+    let p6 = PlaceId::const_new::<6>();
+    let child_wf = single_atomic_workflow(CapabilityId::const_new::<2>(), None)?;
+    let net = PetriNet::try_new(
+        vec![p1, p2, p3, p4, p5, p6],
+        vec![
+            Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, None)],
+                vec![p2, p3],
+                CapabilityId::const_new::<1>(),
+            )?,
+            Transition::try_composite(
+                TransitionId::const_new::<2>(),
+                vec![InputPort::dependency(p2, None)],
+                vec![p4],
+                child_wf,
+            )?,
+            Transition::try_atomic(
+                TransitionId::const_new::<3>(),
+                vec![InputPort::dependency(p3, None)],
+                vec![p5],
+                CapabilityId::const_new::<3>(),
+            )?,
+            Transition::try_atomic(
+                TransitionId::const_new::<4>(),
+                vec![InputPort::dependency(p4, None), InputPort::dependency(p5, None)],
+                vec![p6],
+                CapabilityId::const_new::<4>(),
+            )?,
+        ],
+    )?;
+    Ok(WorkflowNet::try_new(net, p1, p6, Vec::new())?)
+}
+
 /// Bound to `spec/features/kernel.feature` (`@KERNEL-13`).
 #[test]
 fn kernel_13_reject_splice_resolves_revision_space_exhaustion_across_scopes() -> TestResult {
     let ctx = ContextId::const_new::<1>();
     let tag = GuardTag::const_new::<1>();
-    let parent_wf = composite_with_terminal_branch_workflow()?;
+    let parent_wf = cross_scope_splice_workflow()?;
     let small_expansion = single_atomic_workflow(CapabilityId::const_new::<9>(), None)?;
 
     let mut d = Driver::new();
     d.start(4, parent_wf, ctx, tag)?;
-    let child_scope = ScopeInstanceId::const_new::<2>();
-    d.ok(Command::EnterComposite {
-        parent_scope: ROOT_SCOPE_ID,
-        child_scope,
-        transition: TransitionId::const_new::<1>(),
-        selected_indices: vec![0],
-        entry_context_id: ctx,
-        entry_outcome: tag,
-    })?;
-    // Fork inside child_scope so T2 (to exit) and T3 (to terminal) can both propose splices.
+    // Fork in ROOT_SCOPE_ID so composite child_scope (Scope A) and ROOT_SCOPE_ID (Scope B)
+    // run distinct pending expansions concurrently.
     d.run_atomic(
-        child_scope,
+        ROOT_SCOPE_ID,
         JobId::const_new::<1>(),
         TransitionId::const_new::<1>(),
         vec![0],
@@ -2755,52 +2787,45 @@ fn kernel_13_reject_splice_resolves_revision_space_exhaustion_across_scopes() ->
         ctx,
     )?;
 
-    let j_a = JobId::const_new::<2>();
-    let j_b = JobId::const_new::<3>();
-    d.ok(Command::CreateJob {
-        scope: child_scope,
-        job: j_a,
+    let child_scope = ScopeInstanceId::const_new::<2>();
+    d.ok(Command::EnterComposite {
+        parent_scope: ROOT_SCOPE_ID,
+        child_scope,
         transition: TransitionId::const_new::<2>(),
         selected_indices: vec![0],
+        entry_context_id: ctx,
+        entry_outcome: tag,
     })?;
-    d.ok(Command::CreateJob {
-        scope: child_scope,
-        job: j_b,
-        transition: TransitionId::const_new::<3>(),
-        selected_indices: vec![0],
-    })?;
-    d.ok(Command::SubmitJob { job: j_a })?;
-    d.ok(Command::MarkRunning { job: j_a })?;
-    let ev_a = d
-        .ok(Command::ReportSuccess {
-            job: j_a,
-            outcome: tag,
-            output_context_id: ctx,
-            proposed_expansion: Some(small_expansion.clone()),
-        })?
-        .id();
-    d.ok(Command::SubmitJob { job: j_b })?;
-    d.ok(Command::MarkRunning { job: j_b })?;
-    let ev_b = d
-        .ok(Command::ReportSuccess {
-            job: j_b,
-            outcome: tag,
-            output_context_id: ctx,
-            proposed_expansion: Some(small_expansion),
-        })?
-        .id();
 
-    // Before RevisionId::MAX, both pending expansions are admissible.
+    let mut propose_splice =
+        |scope: ScopeInstanceId, job: JobId, transition: TransitionId| -> TestResult<EventId> {
+            d.ok(Command::CreateJob { scope, job, transition, selected_indices: vec![0] })?;
+            d.ok(Command::SubmitJob { job })?;
+            d.ok(Command::MarkRunning { job })?;
+            Ok(d.ok(Command::ReportSuccess {
+                job,
+                outcome: tag,
+                output_context_id: ctx,
+                proposed_expansion: Some(small_expansion.clone()),
+            })?
+            .id())
+        };
+    let ev_a =
+        propose_splice(child_scope, JobId::const_new::<2>(), TransitionId::const_new::<1>())?;
+    let ev_b =
+        propose_splice(ROOT_SCOPE_ID, JobId::const_new::<3>(), TransitionId::const_new::<3>())?;
+
+    // Before RevisionId::MAX, both pending expansions in distinct scopes are admissible.
     assert_eq!(
         d.state.view().pending_splice_admissibility(child_scope, ev_a),
         Some(SpliceAdmissibility::Admissible)
     );
     assert_eq!(
-        d.state.view().pending_splice_admissibility(child_scope, ev_b),
+        d.state.view().pending_splice_admissibility(ROOT_SCOPE_ID, ev_b),
         Some(SpliceAdmissibility::Admissible)
     );
 
-    // Admit ev_a at RevisionId::MAX, exhausting revision space globally.
+    // Admit ev_a in child_scope (Scope A) at RevisionId::MAX, exhausting revision space globally.
     let admit_max_ev = d
         .ok(Command::AdmitSplice {
             scope: child_scope,
@@ -2809,12 +2834,14 @@ fn kernel_13_reject_splice_resolves_revision_space_exhaustion_across_scopes() ->
         })?
         .id();
 
-    // Structurally valid ev_b must now report Inadmissible and resolve via RejectSplice.
+    // Structurally valid ev_b in distinct ROOT_SCOPE_ID (Scope B) must report Inadmissible
+    // and cite admit_max_ev from Scope A via self.latest_revision_event.
     assert_eq!(
-        d.state.view().pending_splice_admissibility(child_scope, ev_b),
+        d.state.view().pending_splice_admissibility(ROOT_SCOPE_ID, ev_b),
         Some(SpliceAdmissibility::Inadmissible)
     );
-    let rej_fact = d.ok(Command::RejectSplice { scope: child_scope, source_result_event: ev_b })?;
+    let rej_fact =
+        d.ok(Command::RejectSplice { scope: ROOT_SCOPE_ID, source_result_event: ev_b })?;
     assert!(matches!(
         rej_fact.payload(),
         Fact::SpliceRejected {
@@ -2822,15 +2849,24 @@ fn kernel_13_reject_splice_resolves_revision_space_exhaustion_across_scopes() ->
             source_result_event,
             reason: SpliceRejectionReason::RevisionSpaceExhausted,
             causes,
-        } if *scope == child_scope
+        } if *scope == ROOT_SCOPE_ID
             && *source_result_event == ev_b
             && causes.contains(&admit_max_ev)
     ));
     assert_eq!(d.state.view().pending_expansions(), Vec::new());
     assert_eq!(d.state.view().scope_revision(child_scope), Some(RevisionId::MAX));
+    assert_eq!(d.state.view().scope_revision(ROOT_SCOPE_ID), Some(INITIAL_REVISION_ID));
 
-    let replayed = ExecutionState::replay(d.state.event_log().accepted())?;
+    let accepted = d.state.event_log().accepted();
+    let replayed = ExecutionState::replay(accepted)?;
     assert_eq!(replayed, d.state);
+
+    // Replaying Scope B's RejectSplice before Scope A's RevisionId::MAX AdmitSplice must fail.
+    let n = accepted.len();
+    let mut swapped = accepted[..n - 2].to_vec();
+    swapped.push(accepted[n - 1].clone());
+    swapped.push(accepted[n - 2].clone());
+    assert!(ExecutionState::replay(&swapped).is_err());
     Ok(())
 }
 
