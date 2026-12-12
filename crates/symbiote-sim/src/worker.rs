@@ -104,9 +104,11 @@ pub struct SimWorker {
     cancel_race_mode: CancelRaceMode,
     behaviors: BTreeMap<CapabilityId, CapabilityBehavior>,
     context_outcomes: BTreeMap<CapabilityId, Vec<(String, GuardTag)>>,
+    scope_expansions: BTreeMap<CapabilityId, ExpansionProposal>,
     in_flight: Vec<InFlightJob>,
     ready_reports: VecDeque<WorkerReport<String>>,
     expanded_capabilities: BTreeSet<CapabilityId>,
+    expanded_scopes: BTreeSet<(ScopeInstanceId, CapabilityId)>,
     retry_attempts: BTreeMap<(ScopeInstanceId, TransitionId), usize>,
     dispatched_count: usize,
     reorder_events: usize,
@@ -125,9 +127,11 @@ impl SimWorker {
             cancel_race_mode: CancelRaceMode::Randomized,
             behaviors: BTreeMap::new(),
             context_outcomes: BTreeMap::new(),
+            scope_expansions: BTreeMap::new(),
             in_flight: Vec::new(),
             ready_reports: VecDeque::new(),
             expanded_capabilities: BTreeSet::new(),
+            expanded_scopes: BTreeSet::new(),
             retry_attempts: BTreeMap::new(),
             dispatched_count: 0,
             reorder_events: 0,
@@ -169,6 +173,18 @@ impl SimWorker {
         outcome: GuardTag,
     ) -> &mut Self {
         self.context_outcomes.entry(capability).or_default().push((marker.into(), outcome));
+        self
+    }
+
+    /// Register a dynamic `Splice` [`ExpansionProposal`] emitted at most once per
+    /// `(ScopeInstanceId, CapabilityId)` pair so concurrent `ScopeInstance`s can
+    /// each splice independently.
+    pub fn register_scope_expansion(
+        &mut self,
+        capability: CapabilityId,
+        expansion: ExpansionProposal,
+    ) -> &mut Self {
+        drop(self.scope_expansions.insert(capability, expansion));
         self
     }
 
@@ -339,6 +355,12 @@ impl SimWorker {
             PatternId::try_new("missing/unregistered".to_owned())
                 .ok()
                 .map(|id| ExpansionProposal::PatternRef { id, version: None })
+        } else if let Some(scope_exp) = self.scope_expansions.get(&cap) {
+            if self.expanded_scopes.insert((dispatched.scope, cap)) {
+                Some(scope_exp.clone())
+            } else {
+                None
+            }
         } else {
             behavior
                 .expansion
@@ -675,6 +697,88 @@ mod tests {
                 }
             }
         }
+
+        mod register_scope_expansion {
+            use symbiote_kernel::ScopeInstanceId;
+
+            use super::*;
+
+            #[test]
+            fn expands_once_per_scope_instance_independently() {
+                let wf = sequence(vec![CapabilityId::const_new::<9>()]).ok();
+                let checked = wf.map(|wf| {
+                    let cap = CapabilityId::const_new::<6>();
+                    let mut worker = SimWorker::new(SimSeed(4), FaultProfile::clean());
+                    let _ = worker
+                        .register_capability(cap, CapabilityBehavior::ok("inner"))
+                        .register_scope_expansion(cap, ExpansionProposal::Inline(wf.clone()));
+
+                    let make = |job_id: JobId, scope: ScopeInstanceId| DispatchedJob {
+                        job_id,
+                        scope,
+                        transition: TransitionId::const_new::<1>(),
+                        input: EffectiveInput::new(cap, Context::empty()),
+                    };
+
+                    assert_eq!(
+                        worker.dispatch(make(
+                            JobId::const_new::<1>(),
+                            ScopeInstanceId::const_new::<2>()
+                        )),
+                        Ok(())
+                    );
+                    assert_eq!(
+                        worker.dispatch(make(
+                            JobId::const_new::<2>(),
+                            ScopeInstanceId::const_new::<2>()
+                        )),
+                        Ok(())
+                    );
+                    assert_eq!(
+                        worker.dispatch(make(
+                            JobId::const_new::<3>(),
+                            ScopeInstanceId::const_new::<3>()
+                        )),
+                        Ok(())
+                    );
+
+                    assert_eq!(worker.step_delivery(), 3);
+                    for _ in 0..3 {
+                        drop(worker.poll_report());
+                    }
+                    assert_eq!(worker.step_delivery(), 3);
+
+                    assert_eq!(
+                        worker.poll_report(),
+                        Some(WorkerReport::Succeeded {
+                            job: JobId::const_new::<1>(),
+                            outcome: GuardTag::const_new::<1>(),
+                            context_delta: vec!["inner".to_owned()],
+                            expansion: Some(ExpansionProposal::Inline(wf.clone())),
+                        })
+                    );
+                    assert_eq!(
+                        worker.poll_report(),
+                        Some(WorkerReport::Succeeded {
+                            job: JobId::const_new::<2>(),
+                            outcome: GuardTag::const_new::<1>(),
+                            context_delta: vec!["inner".to_owned()],
+                            expansion: None,
+                        })
+                    );
+                    assert_eq!(
+                        worker.poll_report(),
+                        Some(WorkerReport::Succeeded {
+                            job: JobId::const_new::<3>(),
+                            outcome: GuardTag::const_new::<1>(),
+                            context_delta: vec!["inner".to_owned()],
+                            expansion: Some(ExpansionProposal::Inline(wf)),
+                        })
+                    );
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
     }
 }
 
@@ -748,6 +852,66 @@ mod proptests {
                                 expansion: None,
                             })
                         );
+                    }
+                }
+            }
+        }
+
+        mod register_scope_expansion {
+            use symbiote_atlas::sequence;
+            use symbiote_kernel::ScopeInstanceId;
+            use symbiote_runtime::ExpansionProposal;
+
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn emits_expansion_for_each_distinct_scope_exactly_once(
+                    scope_a_raw in 1u64..=100,
+                    scope_b_raw in 1u64..=100,
+                ) {
+                    if let (Ok(scope_a), Ok(scope_b), Ok(wf)) = (
+                        ScopeInstanceId::try_new(scope_a_raw),
+                        ScopeInstanceId::try_new(scope_b_raw),
+                        sequence(vec![CapabilityId::const_new::<9>()]),
+                    ) {
+                        let cap = CapabilityId::const_new::<6>();
+                        let mut worker = SimWorker::new(SimSeed(5), FaultProfile::clean());
+                        let _ = worker
+                            .register_capability(cap, CapabilityBehavior::ok("inner"))
+                            .register_scope_expansion(cap, ExpansionProposal::Inline(wf.clone()));
+
+                        let first = DispatchedJob {
+                            job_id: JobId::const_new::<1>(),
+                            scope: scope_a,
+                            transition: TransitionId::const_new::<1>(),
+                            input: EffectiveInput::new(cap, Context::empty()),
+                        };
+                        let second = DispatchedJob {
+                            job_id: JobId::const_new::<2>(),
+                            scope: scope_b,
+                            transition: TransitionId::const_new::<1>(),
+                            input: EffectiveInput::new(cap, Context::empty()),
+                        };
+                        prop_assert_eq!(worker.dispatch(first), Ok(()));
+                        prop_assert_eq!(worker.dispatch(second), Ok(()));
+                        let _ = worker.step_delivery();
+                        drop(worker.poll_report());
+                        drop(worker.poll_report());
+                        let _ = worker.step_delivery();
+
+                        let first_rep = worker.poll_report();
+                        let second_rep = worker.poll_report();
+                        let first_expanded = matches!(
+                            first_rep,
+                            Some(WorkerReport::Succeeded { expansion: Some(_), .. })
+                        );
+                        let second_expanded = matches!(
+                            second_rep,
+                            Some(WorkerReport::Succeeded { expansion: Some(_), .. })
+                        );
+                        prop_assert!(first_expanded);
+                        prop_assert_eq!(second_expanded, scope_a != scope_b);
                     }
                 }
             }
