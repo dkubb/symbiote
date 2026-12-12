@@ -127,6 +127,11 @@ vocabulary, enforced mechanically by `cargo xtask verify`.
     a `Terminal` has exactly one direct predecessor, cannot be a prerequisite
     or `exit` contributor, and does not gate `exit`. Failure or cancellation on
     a `Terminal` side-branch is isolated to that branch.
+- **Admitted `Job` phases and `InDoubt` reconciliation:** `ExecutionView::admission_count`
+    counts `{Submitted, Running, InDoubt, CancelObserved}` (every post-`SubmitJob`,
+    pre-terminal phase holds one admission unit so `RetryJob` genuinely frees a
+    capacity unit). `ReportSuccess` requires `JobPhase::Running`; an `InDoubt`
+    `Job` must pass through `ReconcileRunning` first.
 - **Verus primary, Lean sparing:** Core domain types, bounds, and state-machine
     laws are proved directly in Rust via `verin` and Verus; sparing Lean models
     are reserved for cross-cutting edge laws where needed.
