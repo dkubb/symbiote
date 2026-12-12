@@ -195,15 +195,15 @@ tasks:
   depends_on: [T-ROOT]
   git_prerequisites:
   - id: T-ROOT
-    revision: 1234567
-    first_consumer: 1234567
+    revision: 1234567890abcdef1234567890abcdef12345678
+    first_consumer: 1234567890abcdef1234567890abcdef12345678
 - id: T-FAILED
   title: Failed sibling task
   status: error
   error: \"failed gate\"
   evidence: 'gate exited with 1'
-  git_base_revision: 1111111
-  git_head_revision: 2222222
+  git_base_revision: 1111111111111111111111111111111111111111
+  git_head_revision: 2222222222222222222222222222222222222222
 ...
 "
         .to_owned(),

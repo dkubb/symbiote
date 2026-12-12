@@ -639,9 +639,7 @@ fn parse_task_field(
         }
         "git_base_revision" | "git_head_revision" => {
             let val = parse_scalar(cursor, line_no, raw_val, field_indent)?;
-            let _validated = TaskBranch::try_new(val).map_err(|err| {
-                PlanParseError::InvalidFieldValue { line: line_no, field, detail: err.to_string() }
-            })?;
+            validate_git_object_id(&val, line_no, field)?;
         }
         _ => {
             // `git_prerequisites`: strictly validate nested prerequisite mappings.
@@ -1389,6 +1387,24 @@ fn parse_inline_depends_on(
     parse_inline_depends_item(&trimmed[start..], line_no, out)
 }
 
+fn validate_git_object_id(
+    value: &str,
+    line_no: usize,
+    field: &'static str,
+) -> Result<(), PlanParseError> {
+    let bytes = value.as_bytes();
+    let valid_len = matches!(bytes.len(), 40 | 64);
+    let valid_hex = bytes.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if !(valid_len && valid_hex) {
+        return Err(PlanParseError::InvalidFieldValue {
+            line: line_no,
+            field,
+            detail: "must be a full 40- or 64-character lowercase hex Git object ID".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 fn parse_git_prerequisites(
     cursor: &mut LineCursor<'_>,
     line_no: usize,
@@ -1407,6 +1423,7 @@ fn parse_git_prerequisites(
     }
 
     let mut seq_indent: Option<usize> = None;
+    let mut seen_prereq_ids: BTreeSet<TaskId> = BTreeSet::new();
     let mut count = 0usize;
 
     loop {
@@ -1460,7 +1477,13 @@ fn parse_git_prerequisites(
         }
         count += 1;
         cursor.advance();
-        parse_git_prerequisite_entry(cursor, item_line, after_dash, expected_indent)?;
+        parse_git_prerequisite_entry(
+            cursor,
+            item_line,
+            after_dash,
+            expected_indent,
+            &mut seen_prereq_ids,
+        )?;
     }
 
     Ok(())
@@ -1471,6 +1494,7 @@ fn parse_git_prerequisite_entry(
     start_line: usize,
     after_dash: &str,
     seq_indent: usize,
+    seen_prereq_ids: &mut BTreeSet<TaskId>,
 ) -> Result<(), PlanParseError> {
     let mut seen_keys: BTreeSet<&'static str> = BTreeSet::new();
     let mut entry_indent: Option<usize> = None;
@@ -1485,6 +1509,7 @@ fn parse_git_prerequisite_entry(
             first_inline,
             inline_indent,
             &mut seen_keys,
+            seen_prereq_ids,
         )?;
     }
 
@@ -1514,15 +1539,24 @@ fn parse_git_prerequisite_entry(
             });
         }
         cursor.advance();
-        parse_git_prerequisite_field(cursor, line_no, content, expected_indent, &mut seen_keys)?;
+        parse_git_prerequisite_field(
+            cursor,
+            line_no,
+            content,
+            expected_indent,
+            &mut seen_keys,
+            seen_prereq_ids,
+        )?;
     }
 
-    if !seen_keys.contains("id") {
-        return Err(PlanParseError::InvalidFieldValue {
-            line: start_line,
-            field: "git_prerequisites",
-            detail: "prerequisite entry is missing required field `id`".to_owned(),
-        });
+    for required in ["id", "revision", "first_consumer"] {
+        if !seen_keys.contains(required) {
+            return Err(PlanParseError::InvalidFieldValue {
+                line: start_line,
+                field: "git_prerequisites",
+                detail: alloc::format!("prerequisite entry is missing required field `{required}`"),
+            });
+        }
     }
 
     Ok(())
@@ -1534,6 +1568,7 @@ fn parse_git_prerequisite_field(
     content: &str,
     entry_indent: usize,
     seen_keys: &mut BTreeSet<&'static str>,
+    seen_prereq_ids: &mut BTreeSet<TaskId>,
 ) -> Result<(), PlanParseError> {
     let (raw_key, raw_val) = split_key_value(content, line_no)?;
     let key = match raw_key {
@@ -1558,17 +1593,20 @@ fn parse_git_prerequisite_field(
 
     let val = parse_scalar(cursor, line_no, raw_val, entry_indent)?;
     if key == "id" {
-        let _id = TaskId::try_new(val).map_err(|err| PlanParseError::InvalidFieldValue {
+        let id = TaskId::try_new(val).map_err(|err| PlanParseError::InvalidFieldValue {
             line: line_no,
             field: "git_prerequisites",
             detail: err.to_string(),
         })?;
+        if !seen_prereq_ids.insert(id) {
+            return Err(PlanParseError::InvalidFieldValue {
+                line: line_no,
+                field: "git_prerequisites",
+                detail: "duplicate prerequisite `id` within task".to_owned(),
+            });
+        }
     } else {
-        let _rev = TaskBranch::try_new(val).map_err(|err| PlanParseError::InvalidFieldValue {
-            line: line_no,
-            field: "git_prerequisites",
-            detail: err.to_string(),
-        })?;
+        validate_git_object_id(&val, line_no, "git_prerequisites")?;
     }
     Ok(())
 }
@@ -1593,6 +1631,10 @@ mod tests {
     use super::{PlanParseError, parse_plan_yaml};
 
     type TestResult = Result<(), Box<dyn Error>>;
+
+    const SHA1_A: &str = "1111111111111111111111111111111111111111";
+    const SHA1_B: &str = "2222222222222222222222222222222222222222";
+    const SHA256_A: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     mod error_display {
         use super::*;
@@ -1641,8 +1683,8 @@ tasks:
   evidence: \"line1\\tcol2\\r\\nline2\"
   git_branch: dkubb/add/root
   git_worktree_path: worktrees/root
-  git_base_revision: 1111111
-  git_head_revision: 2222222
+  git_base_revision: 1111111111111111111111111111111111111111
+  git_head_revision: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
   git_prerequisites: []
 -
   id: T-B
@@ -1657,8 +1699,8 @@ tasks:
   - T-A
   git_prerequisites:
   - id: T-A
-    revision: 2222222
-    first_consumer: 2222222
+    revision: 2222222222222222222222222222222222222222
+    first_consumer: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 - id: T-C
   title: Inline deps child
   description: |+
@@ -1752,7 +1794,8 @@ tasks:
   status: pending
   git_prerequisites:
   - id: T-0
-    revision: 1111
+    revision: 1111111111111111111111111111111111111111
+    first_consumer: 2222222222222222222222222222222222222222
 ";
             assert_eq!(TaskGraph::from_str(prereqs_eof)?.len(), 1);
 
@@ -1807,21 +1850,24 @@ tasks:
 
         #[test]
         fn parses_valid_git_prerequisites_variants() -> TestResult {
-            let bare_dash_and_dots = "\
+            let bare_dash_and_dots = format!(
+                "\
 tasks:
 - id: T-1
   title: Prereqs bare dash and dots
   status: pending
   git_prerequisites:
   - id: T-0
-    revision: 1111
+    revision: {SHA1_A}
+    first_consumer: {SHA1_B}
   -
     id: T-2
-    revision: 2222
-    first_consumer: 2222
+    revision: {SHA256_A}
+    first_consumer: {SHA1_B}
 ...
-";
-            assert_eq!(TaskGraph::from_str(bare_dash_and_dots)?.len(), 1);
+"
+            );
+            assert_eq!(TaskGraph::from_str(&bare_dash_and_dots)?.len(), 1);
 
             let empty_before_dots = "\
 tasks:
@@ -1833,16 +1879,19 @@ tasks:
 ";
             assert_eq!(TaskGraph::from_str(empty_before_dots)?.len(), 1);
 
-            let indented_prereqs_followed_by_field = "\
+            let indented_prereqs_followed_by_field = format!(
+                "\
 tasks:
 - id: T-1
   title: Indented prereqs followed by status
   git_prerequisites:
     - id: T-0
-      revision: 1111
+      revision: {SHA1_A}
+      first_consumer: {SHA1_B}
   status: pending
-";
-            assert_eq!(TaskGraph::from_str(indented_prereqs_followed_by_field)?.len(), 1);
+"
+            );
+            assert_eq!(TaskGraph::from_str(&indented_prereqs_followed_by_field)?.len(), 1);
             Ok(())
         }
 
@@ -2057,8 +2106,8 @@ tasks:
       -   T-A
     git_prerequisites:
       -   id: T-A
-          revision: 1111
-          first_consumer: 2222
+          revision: 1111111111111111111111111111111111111111
+          first_consumer: 2222222222222222222222222222222222222222
   - id: T-C
     title: Tab after dash in depends_on scalar
     status: pending
@@ -2467,23 +2516,23 @@ tasks:
             ));
             // Non-dash line after a valid prerequisite item at sequence indent.
             assert!(matches!(
-                TaskGraph::from_str(
-                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_prerequisites:\n    - id: T-0\n    depends_on: [T-0]\n"
-                ),
-                Err(PlanParseError::YamlSyntax { line: 7, .. })
+                TaskGraph::from_str(&format!(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_prerequisites:\n    - id: T-0\n      revision: {SHA1_A}\n      first_consumer: {SHA1_B}\n    depends_on: [T-0]\n"
+                )),
+                Err(PlanParseError::YamlSyntax { line: 9, .. })
             ));
             // Inconsistent indentation between prerequisite sequence items.
             assert!(matches!(
-                TaskGraph::from_str(
-                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_prerequisites:\n    - id: T-0\n   - id: T-2\n"
-                ),
-                Err(PlanParseError::YamlSyntax { line: 7, .. })
+                TaskGraph::from_str(&format!(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_prerequisites:\n    - id: T-0\n      revision: {SHA1_A}\n      first_consumer: {SHA1_B}\n   - id: T-2\n"
+                )),
+                Err(PlanParseError::YamlSyntax { line: 9, .. })
             ));
             // Inconsistent indentation inside one prerequisite mapping.
             assert!(matches!(
-                TaskGraph::from_str(
-                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_prerequisites:\n  - id: 'T-0'\n     revision: 1111\n"
-                ),
+                TaskGraph::from_str(&format!(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_prerequisites:\n  - id: 'T-0'\n     revision: {SHA1_A}\n"
+                )),
                 Err(PlanParseError::YamlSyntax { line: 7, .. })
             ));
             // Scalar entry instead of mapping.
@@ -2507,9 +2556,9 @@ tasks:
                 Err(PlanParseError::InvalidFieldValue { line: 7, field: "git_prerequisites", .. })
             ));
             assert!(matches!(
-                TaskGraph::from_str(
-                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_prerequisites:\n  - revision: 1111\n"
-                ),
+                TaskGraph::from_str(&format!(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_prerequisites:\n  - revision: {SHA1_A}\n    first_consumer: {SHA1_B}\n"
+                )),
                 Err(PlanParseError::InvalidFieldValue { line: 6, field: "git_prerequisites", .. })
             ));
             assert!(matches!(
@@ -2529,11 +2578,103 @@ tasks:
                 "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_prerequisites:\n",
             );
             for i in 0..=MAX_DEPENDS_PER_TASK {
-                let _ = writeln!(too_many, "  - id: P-{i}\n    revision: 1111");
+                let _ = writeln!(
+                    too_many,
+                    "  - id: P-{i}\n    revision: {SHA1_A}\n    first_consumer: {SHA1_B}"
+                );
             }
             assert!(matches!(
                 TaskGraph::from_str(&too_many),
                 Err(PlanParseError::InvalidFieldValue { field: "git_prerequisites", .. })
+            ));
+        }
+
+        #[test]
+        fn rejects_invalid_git_revisions_and_incomplete_or_duplicate_prerequisites() {
+            let uppercase_sha1 = "A".repeat(40);
+            let bad_hex_sha1 = format!("{}g", "a".repeat(39));
+            let short_sha1 = "1111111".to_string();
+            let len_39 = "a".repeat(39);
+            let len_41 = "a".repeat(41);
+            let len_63 = "a".repeat(63);
+            let len_65 = "a".repeat(65);
+            let trailing_space = format!("\"{SHA1_A} \"");
+
+            for bad_oid in [
+                short_sha1.as_str(),
+                uppercase_sha1.as_str(),
+                bad_hex_sha1.as_str(),
+                len_39.as_str(),
+                len_41.as_str(),
+                len_63.as_str(),
+                len_65.as_str(),
+                trailing_space.as_str(),
+            ] {
+                let base_doc = format!(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_base_revision: {bad_oid}\n"
+                );
+                assert!(matches!(
+                    TaskGraph::from_str(&base_doc),
+                    Err(PlanParseError::InvalidFieldValue {
+                        line: 5,
+                        field: "git_base_revision",
+                        ..
+                    })
+                ));
+                let head_doc = format!(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_head_revision: {bad_oid}\n"
+                );
+                assert!(matches!(
+                    TaskGraph::from_str(&head_doc),
+                    Err(PlanParseError::InvalidFieldValue {
+                        line: 5,
+                        field: "git_head_revision",
+                        ..
+                    })
+                ));
+                let prereq_rev_doc = format!(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_prerequisites:\n  - id: T-0\n    revision: {bad_oid}\n    first_consumer: {SHA1_B}\n"
+                );
+                assert!(matches!(
+                    TaskGraph::from_str(&prereq_rev_doc),
+                    Err(PlanParseError::InvalidFieldValue {
+                        line: 7,
+                        field: "git_prerequisites",
+                        ..
+                    })
+                ));
+                let prereq_fc_doc = format!(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_prerequisites:\n  - id: T-0\n    revision: {SHA1_A}\n    first_consumer: {bad_oid}\n"
+                );
+                assert!(matches!(
+                    TaskGraph::from_str(&prereq_fc_doc),
+                    Err(PlanParseError::InvalidFieldValue {
+                        line: 8,
+                        field: "git_prerequisites",
+                        ..
+                    })
+                ));
+            }
+
+            // Missing required `revision` or `first_consumer` on prerequisite entry.
+            assert!(matches!(
+                TaskGraph::from_str(&format!(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_prerequisites:\n  - id: T-0\n    first_consumer: {SHA1_B}\n"
+                )),
+                Err(PlanParseError::InvalidFieldValue { line: 6, field: "git_prerequisites", .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(&format!(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_prerequisites:\n  - id: T-0\n    revision: {SHA1_A}\n"
+                )),
+                Err(PlanParseError::InvalidFieldValue { line: 6, field: "git_prerequisites", .. })
+            ));
+            // Duplicate prerequisite `id` within the same task.
+            assert!(matches!(
+                TaskGraph::from_str(&format!(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_prerequisites:\n  - id: T-0\n    revision: {SHA1_A}\n    first_consumer: {SHA1_B}\n  - id: T-0\n    revision: {SHA1_B}\n    first_consumer: {SHA1_A}\n"
+                )),
+                Err(PlanParseError::InvalidFieldValue { line: 9, field: "git_prerequisites", .. })
             ));
         }
 
