@@ -170,7 +170,7 @@ pub use crate::plan_runner::{
     InDoubtJobSummary, MAX_COMPILED_STEPS, MAX_TOTAL_BLOCKED_POLLS, PlanDryRunSummary,
     PlanExecutionOutput, PlanRunSummary, SyntheticStepPresence, TaskDependencyList,
     build_plan_router, execute_plan_with_spawner, format_fact_progress_ndjson,
-    load_and_compile_plan,
+    format_fact_progress_ndjson_with_diagnostic, load_and_compile_plan,
 };
 pub use crate::session::{
     AppError, CAP_CODE, CAP_DRAFT, CAP_INTEGRATE, CAP_PLAN, CAP_REMEDIATE, CAP_TESTS, CAP_VERIFY,

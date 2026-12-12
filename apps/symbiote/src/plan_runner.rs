@@ -13,14 +13,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 use symbiote_adapter_cli::{
-    CapabilityTaskRouter, CliExecutionMode, CliTaskRoute, ConcurrentCliWorkerPort, ProcessSpawner,
-    PromptText, SyntheticOutcome, TaskRoute, TaskRouteKey, WorkingDir,
+    CapabilityTaskRouter, CliExecutionMode, CliFailureDiagnostic, CliTaskRoute,
+    ConcurrentCliWorkerPort, ExitCode, ProcessExit, ProcessSpawner, PromptText, SyntheticOutcome,
+    TaskRoute, TaskRouteKey, WorkingDir,
 };
 use symbiote_context::{Context, ContextStore};
 use symbiote_event_log::{Accepted, DEFAULT_MAX_EVENTS, EventId};
 use symbiote_kernel::{
-    CapabilityId, Fact, JobId, JobPhase, ROOT_SCOPE_ID, RetrySafetyEvidence, RetryWitnessId,
-    ScopeInstanceId, SessionId,
+    CapabilityId, Fact, FailureKind, JobId, JobPhase, ROOT_SCOPE_ID, RetrySafetyEvidence,
+    RetryWitnessId, ScopeInstanceId, SessionId,
 };
 use symbiote_petri::{GuardTag, TransitionId};
 use symbiote_plan::{
@@ -576,11 +577,21 @@ pub fn compiled_binding_for_job(
         .filter(|binding| capability.is_none_or(|cap| binding.capability_id() == cap))
 }
 
+const fn default_failure_summary(reason: FailureKind) -> &'static str {
+    match reason {
+        FailureKind::CapabilityError => "target capability returned a runtime error",
+        FailureKind::ValidationRejected => "output failed validation rules",
+        FailureKind::TimedOut => "execution exceeded timeout bound",
+        FailureKind::Cancelled => "execution terminated due to cancellation",
+    }
+}
+
 fn job_fact_progress_json(
     fact: &Fact,
     compiled: &CompiledPlan,
     event_id: &str,
     depth: u32,
+    failure_diagnostic: Option<&CliFailureDiagnostic>,
 ) -> Option<Value> {
     let val = match fact {
         Fact::JobCreated { scope, revision, job, transition, .. } => {
@@ -608,10 +619,21 @@ fn job_fact_progress_json(
             "output_context_id": output_context_id.into_inner(),
             "has_expansion": proposed_expansion.is_some(),
         }),
-        Fact::JobFailed { job, reason, .. } => json!({
-            "event": "job_failed", "event_id": event_id, "depth": depth,
-            "job_id": job.as_u64(), "reason": reason.as_str(),
-        }),
+        Fact::JobFailed { job, reason, .. } => {
+            let failure_class = failure_diagnostic.map_or(reason.as_str(), |d| d.class().as_str());
+            let diagnostic = failure_diagnostic
+                .map_or(default_failure_summary(*reason), CliFailureDiagnostic::summary);
+            let exit_code = failure_diagnostic
+                .and_then(CliFailureDiagnostic::exit)
+                .and_then(ProcessExit::exit_code)
+                .map(ExitCode::as_u8);
+            json!({
+                "event": "job_failed", "event_id": event_id, "depth": depth,
+                "job_id": job.as_u64(), "reason": reason.as_str(),
+                "failure_class": failure_class, "diagnostic": diagnostic,
+                "exit_code": exit_code,
+            })
+        }
         Fact::JobCancelled { job, .. } => json!({
             "event": "job_cancelled", "event_id": event_id, "depth": depth, "job_id": job.as_u64(),
         }),
@@ -640,12 +662,19 @@ fn job_fact_progress_json(
     Some(val)
 }
 
-/// Format one `Accepted` [`Fact`] as a single-line NDJSON progress notification.
+/// Format one `Accepted` [`Fact`] as a single-line NDJSON progress notification,
+/// attaching optional [`CliFailureDiagnostic`] detail for `Fact::JobFailed`.
 #[must_use]
-pub fn format_fact_progress_ndjson(accepted: &Accepted<Fact>, compiled: &CompiledPlan) -> String {
+pub fn format_fact_progress_ndjson_with_diagnostic(
+    accepted: &Accepted<Fact>,
+    compiled: &CompiledPlan,
+    failure_diagnostic: Option<&CliFailureDiagnostic>,
+) -> String {
     let event_id = accepted.id().to_string();
     let depth = accepted.depth().as_u32();
-    if let Some(job_json) = job_fact_progress_json(accepted.payload(), compiled, &event_id, depth) {
+    if let Some(job_json) =
+        job_fact_progress_json(accepted.payload(), compiled, &event_id, depth, failure_diagnostic)
+    {
         return job_json.to_string();
     }
     let payload: Value = match accepted.payload() {
@@ -678,6 +707,12 @@ pub fn format_fact_progress_ndjson(accepted: &Accepted<Fact>, compiled: &Compile
         _ => json!({ "event": "fact_accepted", "event_id": event_id, "depth": depth }),
     };
     payload.to_string()
+}
+
+/// Format one `Accepted` [`Fact`] as a single-line NDJSON progress notification.
+#[must_use]
+pub fn format_fact_progress_ndjson(accepted: &Accepted<Fact>, compiled: &CompiledPlan) -> String {
+    format_fact_progress_ndjson_with_diagnostic(accepted, compiled, None)
 }
 
 fn format_report_refused_ndjson(id: EventId, reason: &str) -> String {
@@ -902,12 +937,12 @@ where
     Ok(Some(accepted))
 }
 
-fn drive_plan_coordinator<S, C, W, P, O>(
+fn drive_plan_coordinator<S, C, SP, P, O>(
     coord: &mut Coordinator<
         String,
         S,
         symbiote_atlas::InMemoryPatternCatalog<CapabilityId, GuardTag>,
-        W,
+        ConcurrentCliWorkerPort<SP>,
         DeterministicEnv,
         CausalFifoRanker,
         C,
@@ -919,7 +954,7 @@ fn drive_plan_coordinator<S, C, W, P, O>(
 where
     S: EventLogStore,
     C: ContextStoreSink<String>,
-    W: symbiote_runtime::WorkerPort<String>,
+    SP: ProcessSpawner,
     P: FnMut(Duration),
     O: FnMut(&str),
 {
@@ -972,7 +1007,15 @@ where
             TickOutcome::Progressed(accepted) => {
                 progress_ticks += 1;
                 consecutive_blocked = 0;
-                progress(&format_fact_progress_ndjson(&accepted, params.compiled));
+                let failure_diagnostic = match accepted.payload() {
+                    Fact::JobFailed { job, .. } => coord.worker().failure_diagnostic(*job),
+                    _ => None,
+                };
+                progress(&format_fact_progress_ndjson_with_diagnostic(
+                    &accepted,
+                    params.compiled,
+                    failure_diagnostic,
+                ));
             }
             TickOutcome::ReportRefused { id, reason } => {
                 progress_ticks += 1;
@@ -1465,7 +1508,7 @@ mod tests {
         MAX_COMPILED_STEPS, MAX_TOTAL_BLOCKED_POLLS, PlanExecutionOutput, PlanLoopParams,
         SyntheticStepPresence, TaskDependencyList, build_plan_router, compiled_binding_for_job,
         execute_plan_with_spawner, finalize_plan_summary, format_fact_progress_ndjson,
-        load_and_compile_plan,
+        format_fact_progress_ndjson_with_diagnostic, load_and_compile_plan,
     };
     use crate::cli::{
         CliProviderChoice, ExecutionMode, MaxBlockedPolls, MaxTicks, OutputFormat, PlanFilterMode,
@@ -1899,6 +1942,105 @@ tasks:
                 assert_eq!(child_t2_json["transition_id"], 2);
                 assert_eq!(child_t2_json["step_kind"], Value::Null);
                 assert_eq!(child_t2_json["task_id"], Value::Null);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod format_fact_progress_ndjson_with_diagnostic {
+        use symbiote_adapter_cli::{
+            CliFailureClass, CliFailureDiagnostic, CliFailureSummary, ExitCode,
+        };
+        use symbiote_kernel::FailureKind;
+
+        use super::*;
+
+        #[test]
+        fn formats_job_failed_with_defaults_and_structured_cli_diagnostics() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("ndjson-fail-diag").ok()?;
+                let plan_path = tmp.write_plan("diamond.yaml", DIAMOND_PLAN_YAML)?;
+                let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+                let mut log = symbiote_event_log::EventLog::new();
+
+                // Every FailureKind emits fallback failure_class, diagnostic, and null exit_code.
+                for (seq, reason) in [
+                    (1u64, FailureKind::CapabilityError),
+                    (2u64, FailureKind::ValidationRejected),
+                    (3u64, FailureKind::TimedOut),
+                    (4u64, FailureKind::Cancelled),
+                ] {
+                    let id = symbiote_event_log::EventId::try_new(1, seq).ok()?;
+                    let accepted = log
+                        .restore_accepted(
+                            id,
+                            symbiote_kernel::Fact::JobFailed {
+                                job: symbiote_kernel::JobId::const_new::<1>(),
+                                reason,
+                                causes: vec![],
+                            },
+                        )
+                        .ok()?;
+                    let val: Value = serde_json::from_str(
+                        &format_fact_progress_ndjson_with_diagnostic(&accepted, &compiled, None),
+                    )
+                    .ok()?;
+                    assert_eq!(val["event"], "job_failed");
+                    assert_eq!(val["reason"], reason.as_str());
+                    assert_eq!(val["failure_class"], reason.as_str());
+                    assert!(val["diagnostic"].as_str().is_some_and(|s| !s.is_empty()));
+                    assert_eq!(val["exit_code"], Value::Null);
+                }
+
+                // Attached ProcessExit diagnostic surfaces failure_class, summary, and exit_code.
+                let e5 = symbiote_event_log::EventId::try_new(1, 5).ok()?;
+                let failed = log
+                    .restore_accepted(
+                        e5,
+                        symbiote_kernel::Fact::JobFailed {
+                            job: symbiote_kernel::JobId::const_new::<9>(),
+                            reason: FailureKind::CapabilityError,
+                            causes: vec![],
+                        },
+                    )
+                    .ok()?;
+                let detail = CliFailureSummary::try_new("exit code 2: bad flag".to_owned()).ok()?;
+                let exit_diag = CliFailureDiagnostic::new(
+                    CliFailureClass::ProcessExit,
+                    Some(ProcessExit::Exited(ExitCode::const_new::<2>())),
+                    Some(detail),
+                );
+                let exit_val: Value =
+                    serde_json::from_str(&format_fact_progress_ndjson_with_diagnostic(
+                        &failed,
+                        &compiled,
+                        Some(&exit_diag),
+                    ))
+                    .ok()?;
+                assert_eq!(exit_val["event"], "job_failed");
+                assert_eq!(exit_val["job_id"], 9);
+                assert_eq!(exit_val["reason"], "capability_error");
+                assert_eq!(exit_val["failure_class"], "process_exit");
+                assert_eq!(exit_val["diagnostic"], "exit code 2: bad flag");
+                assert_eq!(exit_val["exit_code"], 2);
+
+                // Signaled process exit emits null exit_code with signaled summary.
+                let sig_diag = CliFailureDiagnostic::new(
+                    CliFailureClass::ProcessExit,
+                    Some(ProcessExit::Signaled),
+                    None,
+                );
+                let sig_val: Value =
+                    serde_json::from_str(&format_fact_progress_ndjson_with_diagnostic(
+                        &failed,
+                        &compiled,
+                        Some(&sig_diag),
+                    ))
+                    .ok()?;
+                assert_eq!(sig_val["failure_class"], "process_exit");
+                assert_eq!(sig_val["exit_code"], Value::Null);
+                assert_eq!(sig_val["diagnostic"], CliFailureClass::ProcessExit.default_summary());
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -2903,7 +3045,7 @@ mod proptests {
     use super::{
         BlockedPollCount, MAX_TOTAL_BLOCKED_POLLS, PlanExecutionOutput, build_plan_router,
         compiled_binding_for_job, execute_plan_with_spawner, format_fact_progress_ndjson,
-        load_and_compile_plan,
+        format_fact_progress_ndjson_with_diagnostic, load_and_compile_plan,
     };
     use crate::cli::{
         CliProviderChoice, ExecutionMode, MaxBlockedPolls, MaxTicks, OutputFormat, PlanFilterMode,
@@ -3098,6 +3240,88 @@ tasks:
                                         .and_then(symbiote_plan::TaskBinding::task_id)
                                         .map(symbiote_plan::TaskId::as_str)
                                 );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod format_fact_progress_ndjson_with_diagnostic {
+        use symbiote_adapter_cli::{
+            CliFailureClass, CliFailureDiagnostic, CliFailureSummary, ExitCode, ProcessExit,
+        };
+        use symbiote_kernel::FailureKind;
+
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            #[test]
+            fn emits_structured_failure_fields_for_all_reasons_and_diagnostics(
+                reason_idx in 0usize..4,
+                class_idx in prop::option::of(0usize..10),
+                exit_raw in prop::option::of(1u8..=255),
+                detail_raw in prop::option::of("[a-zA-Z0-9 _.:/-]{1,40}"),
+            ) {
+                let tmp = PropPlanDir::new();
+                prop_assert!(tmp.is_ok());
+                if let Ok(tmp) = tmp {
+                    let file_path = tmp.0.join("single.yaml");
+                    let yaml = "tasks:\n- id: T-1\n  title: Task 1\n  status: pending\n";
+                    prop_assert!(fs::write(&file_path, yaml).is_ok());
+                    if let (Some(raw), Ok(e1)) =
+                        (file_path.to_str(), symbiote_event_log::EventId::try_new(1, 1))
+                        && let Ok(plan_path) = PlanPath::try_new(raw.to_owned())
+                        && let Ok(compiled) =
+                            load_and_compile_plan(&plan_path, PlanFilterMode::Runnable)
+                    {
+                        let reason = FailureKind::members()[reason_idx];
+                        let diag = class_idx.map(|idx| {
+                            let class = CliFailureClass::members()[idx];
+                            let exit = exit_raw
+                                .and_then(|c| ExitCode::try_new(c).ok())
+                                .map(ProcessExit::Exited);
+                            let detail = detail_raw
+                                .as_ref()
+                                .and_then(|s| CliFailureSummary::try_new(s.clone()).ok());
+                            CliFailureDiagnostic::new(class, exit, detail)
+                        });
+                        let mut log = symbiote_event_log::EventLog::new();
+                        if let Ok(accepted) = log.restore_accepted(
+                            e1,
+                            symbiote_kernel::Fact::JobFailed {
+                                job: symbiote_kernel::JobId::const_new::<1>(),
+                                reason,
+                                causes: vec![],
+                            },
+                        ) {
+                            let line = format_fact_progress_ndjson_with_diagnostic(
+                                &accepted,
+                                &compiled,
+                                diag.as_ref(),
+                            );
+                            prop_assert!(!line.contains('\n'));
+                            let parsed = serde_json::from_str::<serde_json::Value>(&line);
+                            prop_assert!(parsed.is_ok());
+                            if let Ok(val) = parsed {
+                                prop_assert_eq!(val["event"].as_str(), Some("job_failed"));
+                                prop_assert_eq!(val["reason"].as_str(), Some(reason.as_str()));
+                                let expected_class =
+                                    diag.as_ref().map_or(reason.as_str(), |d| d.class().as_str());
+                                prop_assert_eq!(val["failure_class"].as_str(), Some(expected_class));
+                                let expected_exit = diag
+                                    .as_ref()
+                                    .and_then(CliFailureDiagnostic::exit)
+                                    .and_then(ProcessExit::exit_code)
+                                    .map(|c| u64::from(c.as_u8()));
+                                prop_assert_eq!(val["exit_code"].as_u64(), expected_exit);
+                                prop_assert!(val["diagnostic"].as_str().is_some_and(|s| !s.is_empty()));
+                                if let Some(d) = diag.as_ref() {
+                                    prop_assert_eq!(val["diagnostic"].as_str(), Some(d.summary()));
+                                }
                             }
                         }
                     }

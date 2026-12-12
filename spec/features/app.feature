@@ -130,3 +130,12 @@ Feature: Symbiote thin composition root CLI binary
       When a PlanTask admits a composite InlineWorkflow Splice whose child ScopeInstance interrupts an external Job at TransitionId 1 or 2 and resumes with --resume
       Then JobCreated NDJSON omits root PlanStepKind and TaskId metadata for child ScopeInstance Jobs
       And --resume halts fail-closed with AppError::JobsInDoubt carrying ScopeInstanceId without forging RetrySafetyEvidence or spawning subprocesses
+
+  Rule: Live run-plan NDJSON progress surfaces structured JobFailed diagnostics
+
+    @APP-15
+    Scenario: Live run-plan stderr NDJSON reports failure_class, diagnostic summary, and exit_code on JobFailed
+      Given a plan.yaml executed through execute_plan_with_spawner with a failing CLI subprocess
+      When a PlanTask fails with a non-zero exit code or schema validation rejection
+      Then the live job_failed NDJSON line includes reason, failure_class, diagnostic, and exit_code
+      And operators can identify the exact failure cause without inspecting raw EventLog files

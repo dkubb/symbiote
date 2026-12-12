@@ -1494,3 +1494,94 @@ fn scenario_temp_dir_preserves_preexisting_marker_on_collision_and_early_error()
     })();
     assert_eq!(checked, Some(()));
 }
+
+/// Bound to `spec/features/app.feature` (`@APP-15`).
+#[test]
+fn app_15_run_plan_progress_ndjson_surfaces_job_failed_diagnostics() {
+    let checked = (|| -> Option<()> {
+        let dir = ScenarioTempDir::new("app15-fail-diag").ok()?;
+        let plan_file = dir.0.join("single.yaml");
+        assert!(
+            fs::write(
+                &plan_file,
+                "tasks:\n- id: T-FAIL\n  title: Failing task\n  status: pending\n"
+            )
+            .is_ok()
+        );
+        let plan_path = PlanPath::from_str(plan_file.to_str()?).ok()?;
+        let opts = RunPlanOptions {
+            plan_path,
+            provider: CliProviderChoice::Agy,
+            worker_mode: CliExecutionMode::ReadOnly,
+            model: None,
+            capacity: Capacity::const_new::<1>(),
+            filter: PlanFilterMode::Runnable,
+            state_dir: None,
+            resume: ResumeMode::Fresh,
+            execution_mode: ExecutionMode::Execute,
+            max_ticks: MaxTicks::const_new::<32>(),
+            poll_ms: PollIntervalMs::const_new::<1>(),
+            max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
+            format: OutputFormat::Json,
+        };
+
+        // 1. Non-zero exit code surfaces failure_class=process_exit, exit_code=2, and stderr summary.
+        let mut exit_runner = FakeProcessRunner::new();
+        exit_runner.push_output(ProcessOutput {
+            exit: ProcessExit::Exited(symbiote_adapter_cli::ExitCode::const_new::<2>()),
+            stdout: String::new(),
+            stderr: "unknown flag --bad\ntry --help".to_owned(),
+        });
+        let mut exit_lines = Vec::new();
+        let exit_res = execute_plan_with_spawner(
+            &opts,
+            ThreadedProcessSpawner::new(exit_runner),
+            std::thread::sleep,
+            |line| exit_lines.push(line.to_owned()),
+        );
+        assert_eq!(exit_res, Err(AppError::SessionHalted(HaltKind::Idle)));
+        let exit_failed = exit_lines
+            .iter()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|val| val["event"] == "job_failed")?;
+        assert_eq!(exit_failed["reason"], "capability_error");
+        assert_eq!(exit_failed["failure_class"], "process_exit");
+        assert_eq!(exit_failed["exit_code"], 2);
+        assert!(
+            exit_failed["diagnostic"]
+                .as_str()
+                .is_some_and(|s| s.contains("exit code 2") && s.contains("unknown flag --bad"))
+        );
+
+        // 2. Prose response violating ProviderResponseDto surfaces validation_rejected + output excerpt.
+        let mut val_runner = FakeProcessRunner::new();
+        val_runner.push_stdout(
+            json!({
+                "status": "SUCCESS",
+                "response": "All tasks completed successfully without JSON."
+            })
+            .to_string(),
+        );
+        let mut val_lines = Vec::new();
+        let val_res = execute_plan_with_spawner(
+            &opts,
+            ThreadedProcessSpawner::new(val_runner),
+            std::thread::sleep,
+            |line| val_lines.push(line.to_owned()),
+        );
+        assert_eq!(val_res, Err(AppError::SessionHalted(HaltKind::Idle)));
+        let val_failed = val_lines
+            .iter()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|val| val["event"] == "job_failed")?;
+        assert_eq!(val_failed["reason"], "validation_rejected");
+        assert_eq!(val_failed["failure_class"], "validation_rejected");
+        assert_eq!(val_failed["exit_code"], Value::Null);
+        assert!(val_failed["diagnostic"].as_str().is_some_and(|s| {
+            s.contains("invalid provider response json")
+                && s.contains("All tasks completed successfully without JSON.")
+        }));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
