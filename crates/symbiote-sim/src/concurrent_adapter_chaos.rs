@@ -12,11 +12,11 @@ use std::rc::Rc;
 
 use serde_json::json;
 use symbiote_adapter_cli::{
-    CapabilityTaskRouter, CliProviderConfig, CliProviderKind, CliTaskRoute, CommandArgs,
-    CommandSpec, CommandStdin, ConcurrentCliWorkerPort, ExitCode, FakeProcessRunner, ProcessError,
-    ProcessExit, ProcessOutput, ProcessRunner, ProcessSpawner, ProgramName, PromptText,
-    SpawnedProcess, StdProcessRunner, SyntheticOutcome, TaskRoute, ThreadedProcessSpawner,
-    WorkingDir,
+    CapabilityTaskRouter, CliExecutionMode, CliProviderConfig, CliProviderKind, CliTaskRoute,
+    CommandArgs, CommandSpec, CommandStdin, ConcurrentCliWorkerPort, ExitCode, FakeProcessRunner,
+    ProcessError, ProcessExit, ProcessOutput, ProcessRunner, ProcessSpawner, ProgramName,
+    PromptText, SpawnedProcess, StdProcessRunner, SyntheticOutcome, TaskRoute,
+    ThreadedProcessSpawner, WorkingDir,
 };
 use symbiote_adapter_llm::{
     BearerToken, ConcurrentOpenResponsesWorkerPort, CurlHttpTransport, EndpointUrl,
@@ -1175,8 +1175,13 @@ pub fn run_concurrent_cli_adapter_chaos(
         .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
     let catalog_ids: Vec<PatternId> =
         PatternId::try_new("adapter/post-plan".to_owned()).into_iter().collect();
+    let exec_mode = if seed.is_multiple_of(2) {
+        CliExecutionMode::WorkspaceWrite
+    } else {
+        CliExecutionMode::ReadOnly
+    };
     let port = ConcurrentCliWorkerPort::new(
-        CliProviderConfig::new(provider),
+        CliProviderConfig::new(provider).with_execution_mode(exec_mode),
         ChaosProcessSpawner::default(),
         catalog_ids,
     )
