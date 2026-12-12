@@ -1,0 +1,8 @@
+target/
+*.profraw
+*.profdata
+/mutants.out*
+**/fuzz/corpus
+**/fuzz/artifacts
+/.tools
+plan.yaml.lock

@@ -1,0 +1,50 @@
+# `symbiote` Repository Rules
+
+## Commits & Pull Requests
+
+- When creating, reviewing, or updating commits, follow
+    [atomic-changes](https://github.com/dkubb/skills/blob/main/skills/atomic-changes/SKILL.md)
+    and
+    [git-review](https://github.com/dkubb/skills/blob/main/skills/git-review/SKILL.md).
+- Follow [skills/symbiote-sdlc/SKILL.md](skills/symbiote-sdlc/SKILL.md) for all
+    task planning, lockstep specification (`spec/GLOSSARY.md`,
+    `spec/PREFERENCES.md`, `spec/features/*.feature`, Verus/sparing Lean, and
+    Rust), handoffs, and SDLC ratcheting.
+- Keep product commits and SDLC/SOP commits strictly separate.
+- When creating, reviewing, or updating pull requests, follow
+    [`.github/CONTRIBUTING.md`](.github/CONTRIBUTING.md).
+
+## Tiered Verification Commands
+
+All commands run via `cargo xtask <cmd>` (with thin `just <cmd>` wrappers
+locally; CI runs `cargo xtask` directly without `just`):
+
+- **Fast dev loop:** `cargo xtask check`, `cargo xtask fmt-check`,
+    `cargo xtask lint`, `cargo xtask test`, `cargo xtask docs`,
+    `cargo xtask verify`.
+- **PR / milestone gates:** `cargo xtask ci`, `cargo xtask verus`,
+    `cargo xtask coverage`, `cargo xtask doc-build`, `cargo xtask deny`.
+- **Opt-in / scheduled deep checks:** `cargo xtask dst`,
+    `cargo xtask mutants`. Never wire heavy fuzzing or mutation sweeps into
+    `cargo xtask ci`.
+
+## Non-Negotiable Repository Invariants
+
+- **No unsafe code:** Keep `#![forbid(unsafe_code)]` across every workspace
+    crate and `xtask`.
+- **No Python:** Keep `symbiote-2026-dec` free of Python scripts; use the
+    self-hosted `xtask` crate (using `verin`) or minimal strict POSIX/bash
+    wrappers.
+- **Verin & Verus across the board:** Model bounded domain types, closed sets,
+    and cross-field invariants with `verin` (`#[verin::domain]`,
+    `#[verin::closed_set]`, `#[verin::model]`, `verin::verus!`). Prove core
+    invariants with `cargo xtask verus` with zero `admit`/`assume`/`assume_`/
+    `uninterp`/`fndecl`/`verus_verify`/`exec_spec_unverified`/`inline_air_stmt`
+    escapes and zero auto-chosen trigger notes.
+- **Layer & vocabulary isolation:** Keep Tier 0 libraries (`symbiote-petri`,
+    `symbiote-event-log`, `symbiote-context`) mutually independent and free of
+    harness vocabulary, audited mechanically by `cargo xtask verify`.
+- **Coverage:** Target 100.00% 4-axis coverage (0 missed regions, functions,
+    lines, and branches) with zero `#[coverage(off)]` annotations anywhere.
+- **CI pinning:** Pin GitHub Actions by full commit SHA with version comments,
+    and never use `latest` runner or tool tags.

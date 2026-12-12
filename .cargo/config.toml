@@ -1,0 +1,5 @@
+[alias]
+xtask = "run --manifest-path xtask/Cargo.toml --quiet --"
+
+[env]
+CLIPPY_CONF_DIR = { value = ".cargo", relative = true }
