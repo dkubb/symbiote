@@ -470,7 +470,6 @@ impl ExecutionState {
                 transition,
                 selected_indices,
                 entry_context_id,
-                entry_outcome,
             } => self.validate_enter_composite(
                 event_id,
                 parent_scope,
@@ -478,7 +477,6 @@ impl ExecutionState {
                 transition,
                 &selected_indices,
                 entry_context_id,
-                entry_outcome,
             ),
             Command::RejectCompositeEntry {
                 parent_scope,
@@ -612,7 +610,6 @@ impl ExecutionState {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn validate_enter_composite(
         &self,
         event_id: EventId,
@@ -621,7 +618,6 @@ impl ExecutionState {
         transition_id: TransitionId,
         selected_indices: &[usize],
         entry_context_id: ContextId,
-        entry_outcome: GuardTag,
     ) -> Result<WitnessedTransition, KernelError> {
         let parent_state = self.scope(parent_scope)?;
         if self.scopes.contains_key(&child_scope) {
@@ -636,6 +632,7 @@ impl ExecutionState {
         let TransitionBody::Composite(child_wf) = transition.body() else {
             return Err(KernelError::ExpectedCompositeTransition(transition_id));
         };
+        let entry_outcome = derive_composite_entry_outcome(&consumed_pairs);
         let consumed_tokens: Vec<KernelToken> =
             consumed_pairs.into_iter().map(|(_, token)| token).collect();
         let mut raw_causes: Vec<EventId> =
@@ -1181,7 +1178,6 @@ impl ExecutionState {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn composite_entered_command(
         &self,
         event_id: EventId,
@@ -1190,7 +1186,6 @@ impl ExecutionState {
         transition: TransitionId,
         consumed_tokens: &[KernelToken],
         entry_context_id: ContextId,
-        entry_outcome: GuardTag,
     ) -> Result<Command, KernelError> {
         let selected_indices =
             self.find_replay_indices(event_id, parent_scope, transition, consumed_tokens)?;
@@ -1200,7 +1195,6 @@ impl ExecutionState {
             transition,
             selected_indices,
             entry_context_id,
-            entry_outcome,
         })
     }
 
@@ -1244,7 +1238,6 @@ impl ExecutionState {
                 transition,
                 consumed_tokens,
                 entry_context_id,
-                entry_outcome,
                 ..
             } => self.composite_entered_command(
                 event_id,
@@ -1253,7 +1246,6 @@ impl ExecutionState {
                 *transition,
                 consumed_tokens,
                 *entry_context_id,
-                *entry_outcome,
             ),
             Fact::CompositeEntryRejected {
                 parent_scope,
@@ -1926,8 +1918,7 @@ impl<'a> ExecutionView<'a> {
             return Err(KernelError::ExpectedCompositeTransition(ready.transition));
         }
         let context = join_dependency_contexts(&consumed_pairs, contexts)?;
-        let outcome =
-            consumed_pairs.first().map_or(GuardTag::const_new::<1>(), |(_, token)| *token.tag());
+        let outcome = derive_composite_entry_outcome(&consumed_pairs);
         Ok(CompositeEntryInput { context, outcome })
     }
 
@@ -1991,6 +1982,10 @@ impl<'a> ExecutionView<'a> {
         }
         ready
     }
+}
+
+fn derive_composite_entry_outcome(consumed_pairs: &[(PortKind, KernelToken)]) -> GuardTag {
+    consumed_pairs.first().map_or(GuardTag::const_new::<1>(), |(_, token)| *token.tag())
 }
 
 fn join_dependency_contexts<Item: Clone + Eq>(
@@ -3081,7 +3076,6 @@ mod tests {
                                         transition: t1,
                                         selected_indices: vec![0],
                                         entry_context_id: ContextId::const_new::<1>(),
-                                        entry_outcome: GuardTag::const_new::<1>(),
                                     },
                                 ))
                                 .is_ok()
@@ -3584,7 +3578,6 @@ mod tests {
                         transition: TransitionId::const_new::<1>(),
                         selected_indices: vec![0],
                         entry_context_id: ctx,
-                        entry_outcome: tag,
                     },
                 )?;
                 let fork_ok = run_child_job(

@@ -53,8 +53,6 @@ pub enum Command {
         selected_indices: Vec<usize>,
         /// Initial `ContextId` placed on the child `WorkflowNet` entry place.
         entry_context_id: ContextId,
-        /// Initial outcome `GuardTag` placed on the child `WorkflowNet` entry place.
-        entry_outcome: GuardTag,
     },
     /// Reject entering a composite `Transition`, consuming matched outer tokens without opening a child `ScopeInstance`.
     RejectCompositeEntry {

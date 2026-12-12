@@ -701,7 +701,6 @@ where
                         transition: ready.transition,
                         selected_indices: ready.selected_indices,
                         entry_context_id,
-                        entry_outcome: entry.outcome,
                     })
                     .map(TickOutcome::Progressed)
                 }),

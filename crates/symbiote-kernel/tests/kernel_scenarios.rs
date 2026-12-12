@@ -664,7 +664,6 @@ fn kernel_04_composite_enter_exit_and_concurrent_scope_isolation() -> TestResult
         transition: t2,
         selected_indices: vec![0],
         entry_context_id: ctx2,
-        entry_outcome: tag,
     })?;
     d.ok(Command::EnterComposite {
         parent_scope: ROOT_SCOPE_ID,
@@ -672,7 +671,6 @@ fn kernel_04_composite_enter_exit_and_concurrent_scope_isolation() -> TestResult
         transition: t2,
         selected_indices: vec![0],
         entry_context_id: ctx3,
-        entry_outcome: tag,
     })?;
 
     d.run_atomic(scope2, JobId::const_new::<2>(), t1, vec![0], tag, ctx2)?;
@@ -736,7 +734,6 @@ fn kernel_04_composite_enter_rejections() -> TestResult {
             transition: t1,
             selected_indices: vec![0],
             entry_context_id: ctx1,
-            entry_outcome: tag,
         })?,
         Refusal::DomainRejected(KernelError::ExpectedCompositeTransition(t1))
     );
@@ -758,7 +755,6 @@ fn kernel_04_composite_enter_rejections() -> TestResult {
         transition: t2,
         selected_indices: vec![0],
         entry_context_id: ctx1,
-        entry_outcome: tag,
     })?;
     assert_eq!(d.state.view().ready_composite_exits(), Vec::new());
     assert_eq!(
@@ -768,7 +764,6 @@ fn kernel_04_composite_enter_rejections() -> TestResult {
             transition: t2,
             selected_indices: vec![0],
             entry_context_id: ctx1,
-            entry_outcome: tag,
         })?,
         Refusal::DomainRejected(KernelError::UnknownScope(ScopeInstanceId::const_new::<99>()))
     );
@@ -779,7 +774,6 @@ fn kernel_04_composite_enter_rejections() -> TestResult {
             transition: t2,
             selected_indices: vec![9],
             entry_context_id: ctx1,
-            entry_outcome: tag,
         })?,
         Refusal::DomainRejected(KernelError::Petri(FireError::TokenIndexOutOfBounds {
             place: PlaceId::const_new::<2>(),
@@ -794,7 +788,6 @@ fn kernel_04_composite_enter_rejections() -> TestResult {
             transition: t2,
             selected_indices: vec![0],
             entry_context_id: ctx1,
-            entry_outcome: tag,
         })?,
         Refusal::DomainRejected(KernelError::ScopeAlreadyExists(scope2))
     );
@@ -818,7 +811,6 @@ fn kernel_04_composite_exit_rejections() -> TestResult {
         transition: t2,
         selected_indices: vec![0],
         entry_context_id: ctx1,
-        entry_outcome: tag,
     })?;
     assert_eq!(
         d.reject(Command::ExitComposite { child_scope: scope2, exit_token_index: 0 })?,
@@ -1067,7 +1059,6 @@ fn kernel_05_splice_rejects_wrong_scope_pending_expansion() -> TestResult {
         transition: TransitionId::const_new::<2>(),
         selected_indices: vec![0],
         entry_context_id: ctx1,
-        entry_outcome: g1,
     })?;
     let j1 = JobId::const_new::<2>();
     md.ok(Command::CreateJob {
@@ -1133,7 +1124,6 @@ fn kernel_05_cross_scope_splice_cites_prior_splice_revision_event() -> TestResul
             transition: TransitionId::const_new::<2>(),
             selected_indices: vec![0],
             entry_context_id: ctx1,
-            entry_outcome: g1,
         })?
         .id();
 
@@ -1224,7 +1214,6 @@ fn kernel_05_splice_clears_prior_revision_structural_readers_after_advance() -> 
             transition: TransitionId::const_new::<2>(),
             selected_indices: vec![0],
             entry_context_id: ctx1,
-            entry_outcome: g1,
         })?
         .id();
     let j_rev1 = JobId::const_new::<2>();
@@ -1732,7 +1721,6 @@ fn kernel_09_full_replay_equivalence() -> TestResult {
         transition: TransitionId::const_new::<2>(),
         selected_indices: vec![0],
         entry_context_id: ctx,
-        entry_outcome: tag,
     })?;
     d.run_atomic(sc2, JobId::const_new::<2>(), TransitionId::const_new::<1>(), vec![0], tag, ctx)?;
     d.ok(Command::ExitComposite { child_scope: sc2, exit_token_index: 0 })?;
@@ -2172,7 +2160,6 @@ fn kernel_11_scope_workflow_exposes_active_root_child_and_spliced_nets() -> Test
         transition: TransitionId::const_new::<2>(),
         selected_indices: vec![0],
         entry_context_id: ctx1,
-        entry_outcome: g1,
     })?;
     let expected_child = single_atomic_workflow(CapabilityId::const_new::<20>(), None)?;
     assert_eq!(d.state.view().scope_workflow(child_scope), Some(&expected_child));
@@ -2290,7 +2277,6 @@ fn kernel_12_child_scope_continues_remaining_work_after_output_return() -> TestR
         transition: TransitionId::const_new::<1>(),
         selected_indices: vec![0],
         entry_context_id: ctx1,
-        entry_outcome: g1,
     })?;
     d.run_atomic(
         child_scope,
@@ -2354,7 +2340,6 @@ fn kernel_12_child_scope_continues_remaining_work_after_output_return() -> TestR
         transition: TransitionId::const_new::<3>(),
         selected_indices: vec![0],
         entry_context_id: ctx1,
-        entry_outcome: g1,
     })?;
     d.run_atomic(
         grandchild_scope,
@@ -2667,7 +2652,6 @@ fn kernel_13_reject_splice_checks_wrong_scope_and_drains_returned_child_scope() 
         transition: TransitionId::const_new::<1>(),
         selected_indices: vec![0],
         entry_context_id: ctx1,
-        entry_outcome: tag,
     })?;
     d.run_atomic(
         child_scope,
@@ -2802,7 +2786,6 @@ fn kernel_13_reject_splice_resolves_revision_space_exhaustion_across_scopes() ->
         transition: TransitionId::const_new::<2>(),
         selected_indices: vec![0],
         entry_context_id: ctx,
-        entry_outcome: tag,
     })?;
 
     let mut propose_splice =
@@ -3143,7 +3126,6 @@ fn kernel_14_reject_composite_entry_in_returned_child_scope_and_splice_confluenc
             transition: TransitionId::const_new::<1>(),
             selected_indices: vec![0],
             entry_context_id: ctx,
-            entry_outcome: tag,
         },
     ))?;
 
@@ -3274,7 +3256,6 @@ fn kernel_12_child_scope_forwards_multiple_exit_tokens_confluently() -> TestResu
         transition: TransitionId::const_new::<1>(),
         selected_indices: vec![0],
         entry_context_id: ctx1,
-        entry_outcome: tag,
     })?;
     d.run_atomic(
         child_scope,
@@ -3333,6 +3314,116 @@ fn kernel_12_child_scope_forwards_multiple_exit_tokens_confluently() -> TestResu
     assert_eq!(
         replayed_swapped.view().scope_marking(child_scope),
         d.state.view().scope_marking(child_scope)
+    );
+    Ok(())
+}
+
+fn guarded_branch_composite_workflow() -> TestResult<WorkflowNet<CapabilityId, GuardTag>> {
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let g1 = GuardTag::const_new::<1>();
+    let g2 = GuardTag::const_new::<2>();
+    let child_wf = WorkflowNet::try_new(
+        PetriNet::try_new(
+            vec![p1, p2],
+            vec![
+                Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, Some(g1))],
+                    vec![p2],
+                    CapabilityId::const_new::<11>(),
+                )?,
+                Transition::try_atomic(
+                    TransitionId::const_new::<2>(),
+                    vec![InputPort::dependency(p1, Some(g2))],
+                    vec![p2],
+                    CapabilityId::const_new::<12>(),
+                )?,
+            ],
+        )?,
+        p1,
+        p2,
+        Vec::new(),
+    )?;
+    let parent_wf = WorkflowNet::try_new(
+        PetriNet::try_new(
+            vec![p1, p2],
+            vec![Transition::try_composite(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, None)],
+                vec![p2],
+                child_wf,
+            )?],
+        )?,
+        p1,
+        p2,
+        Vec::new(),
+    )?;
+    Ok(parent_wf)
+}
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-15`).
+#[test]
+fn kernel_15_enter_composite_derives_entry_outcome_and_rejects_tampered_replay() -> TestResult {
+    let g1 = GuardTag::const_new::<1>();
+    let g2 = GuardTag::const_new::<2>();
+    let ctx1 = ContextId::const_new::<1>();
+    let child_scope = ScopeInstanceId::const_new::<2>();
+
+    let mut d = Driver::new();
+    let start_acc = d.start(15, guarded_branch_composite_workflow()?, ctx1, g1)?;
+    let enter_acc = d.ok(Command::EnterComposite {
+        parent_scope: ROOT_SCOPE_ID,
+        child_scope,
+        transition: TransitionId::const_new::<1>(),
+        selected_indices: vec![0],
+        entry_context_id: ctx1,
+    })?;
+
+    // Derived entry_outcome matches parent token tag g1 and enables only child branch 1.
+    assert!(matches!(
+        enter_acc.payload(),
+        Fact::CompositeEntered { entry_outcome, .. } if *entry_outcome == g1
+    ));
+    let ready_atomic = d.state.view().ready_atomic_transitions();
+    assert_eq!(ready_atomic.len(), 1);
+    assert_eq!(ready_atomic[0].scope, child_scope);
+    assert_eq!(ready_atomic[0].transition, TransitionId::const_new::<1>());
+    assert_eq!(ExecutionState::replay(d.state.event_log().accepted())?, d.state);
+
+    // Replay rejects a tampered Fact::CompositeEntered that replaces entry_outcome g1 with g2.
+    let mut forged_log = symbiote_event_log::EventLog::new();
+    let forged_start = forged_log
+        .admit(Proposal::new(start_acc.id(), start_acc.payload().clone()), |_, _| {
+            Ok::<(), KernelError>(())
+        })?;
+    let forged_fact = match enter_acc.payload().clone() {
+        Fact::CompositeEntered {
+            parent_scope,
+            child_scope,
+            parent_revision,
+            transition,
+            consumed_tokens,
+            entry_context_id,
+            causes,
+            ..
+        } => Fact::CompositeEntered {
+            parent_scope,
+            child_scope,
+            parent_revision,
+            transition,
+            consumed_tokens,
+            entry_context_id,
+            entry_outcome: g2,
+            causes,
+        },
+        other => other,
+    };
+    let forged_enter = forged_log
+        .admit(Proposal::new(enter_acc.id(), forged_fact), |_, _| Ok::<(), KernelError>(()))?;
+    assert_eq!(
+        ExecutionState::replay(&[forged_start, forged_enter]),
+        Err(KernelError::ReplayLogMismatch(enter_acc.id()))
     );
     Ok(())
 }

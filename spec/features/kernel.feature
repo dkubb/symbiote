@@ -179,3 +179,13 @@ Feature: Lowered Petri execution authority and replayable kernel state
       Then Fact::CompositeEntryRejected records the consumed Tokens, active RevisionId, and CompositeEntryRejectionReason
       And the matched Tokens are removed without creating a child ScopeInstance, advancing RevisionId, or emitting output Tokens
       And a subsequent same-scope SpliceAdmitted cites the CompositeEntryRejected EventId so all valid causal linearizations with CompositeExited replay confluently
+
+  Rule: EnterComposite derives entry_outcome authoritatively and verifies entry_context_id
+
+    @KERNEL-15
+    Scenario: EnterComposite derives entry_outcome from consumed parent Tokens and rejects tampered replay
+      Given a parent WorkflowNet with a Composite Transition whose child WorkflowNet branches on GuardTag 1 and GuardTag 2
+      And a parent Token with GuardTag 1 enables the Composite Transition
+      When EnterComposite opens the child ScopeInstance
+      Then Fact::CompositeEntered records derived entry_outcome GuardTag 1 and enables only child branch 1
+      And ExecutionState::replay rejects a tampered Fact::CompositeEntered carrying forged entry_outcome GuardTag 2

@@ -315,7 +315,6 @@ mod tests {
                     transition: TransitionId::const_new::<1>(),
                     selected_indices: vec![0],
                     entry_context_id: ctx,
-                    entry_outcome: tag,
                 },
             ),
             (

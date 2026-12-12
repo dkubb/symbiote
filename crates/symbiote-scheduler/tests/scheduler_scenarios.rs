@@ -400,7 +400,6 @@ fn sched_06_plan_submissions_waiting_when_quiescent_exited_or_ready_work_exists(
         transition: TransitionId::const_new::<3>(),
         selected_indices: vec![0],
         entry_context_id: ctx,
-        entry_outcome: tag,
     })?;
     let _ = comp.ok(Command::CreateJob {
         scope: child_scope,
