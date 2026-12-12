@@ -450,8 +450,12 @@ where
             self.pending_report = self.worker.poll_report();
         }
         if let Some(report) = self.pending_report.as_ref() {
-            let command =
-                translate_worker_report(&self.persisted, &self.catalog, &mut self.contexts, report);
+            let command = translate_worker_report(
+                &self.persisted,
+                &self.catalog,
+                &mut self.contexts,
+                report,
+            )?;
             return self.admit_pending_worker_command(command);
         }
 
@@ -667,24 +671,24 @@ fn translate_worker_report<Item, S, P>(
     catalog: &P,
     contexts: &mut ContextStore<Item>,
     report: &WorkerReport<Item>,
-) -> Command
+) -> Result<Command, RuntimeError>
 where
     Item: Clone + Eq,
     P: PatternCatalog<CapabilityId, GuardTag>,
 {
     match report {
-        WorkerReport::Started { job } => Command::MarkRunning { job: *job },
-        WorkerReport::InDoubt { job } => Command::MarkInDoubt { job: *job },
-        WorkerReport::Reconciled { job } => Command::ReconcileRunning { job: *job },
+        WorkerReport::Started { job } => Ok(Command::MarkRunning { job: *job }),
+        WorkerReport::InDoubt { job } => Ok(Command::MarkInDoubt { job: *job }),
+        WorkerReport::Reconciled { job } => Ok(Command::ReconcileRunning { job: *job }),
         WorkerReport::RetryEvidence { job, evidence } => {
-            Command::RecordRetryEvidence { job: *job, evidence: *evidence }
+            Ok(Command::RecordRetryEvidence { job: *job, evidence: *evidence })
         }
-        WorkerReport::CancelAcknowledged { job } => Command::AcknowledgeCancel { job: *job },
+        WorkerReport::CancelAcknowledged { job } => Ok(Command::AcknowledgeCancel { job: *job }),
         WorkerReport::Failed { job, reason } => {
-            Command::ReportFailure { job: *job, reason: *reason }
+            Ok(Command::ReportFailure { job: *job, reason: *reason })
         }
         WorkerReport::LateNotification { job, detail } => {
-            Command::RecordLateNotification { job: *job, detail: detail.clone() }
+            Ok(Command::RecordLateNotification { job: *job, detail: detail.clone() })
         }
         WorkerReport::Succeeded { job, outcome, context_delta, expansion } => {
             translate_worker_success(
@@ -708,18 +712,18 @@ fn translate_worker_success<Item, S, P>(
     outcome: GuardTag,
     context_delta: &[Item],
     expansion: Option<&ExpansionProposal>,
-) -> Command
+) -> Result<Command, RuntimeError>
 where
     Item: Clone + Eq,
     P: PatternCatalog<CapabilityId, GuardTag>,
 {
     if persisted.view().job(job).is_none_or(|rec| rec.phase != JobPhase::Running) {
-        return Command::ReportSuccess {
+        return Ok(Command::ReportSuccess {
             job,
             outcome,
             output_context_id: ContextId::const_new::<1>(),
             proposed_expansion: None,
-        };
+        });
     }
 
     let resolved_expansion = match expansion {
@@ -727,19 +731,16 @@ where
         Some(proposal) => proposal.resolve(catalog).map(Some),
     };
     let Some(proposed_expansion) = resolved_expansion else {
-        return Command::ReportFailure { job, reason: FailureKind::ValidationRejected };
+        return Ok(Command::ReportFailure { job, reason: FailureKind::ValidationRejected });
     };
 
-    let output_context = persisted
-        .derive_effective_input(job, contexts)
-        .ok()
-        .and_then(|input| input.context().extend(context_delta).ok())
-        .and_then(|extended| contexts.intern(extended).ok());
-    let Some(output_context_id) = output_context else {
-        return Command::ReportFailure { job, reason: FailureKind::ValidationRejected };
+    let input = persisted.derive_effective_input(job, contexts).map_err(RuntimeError::Kernel)?;
+    let Ok(extended) = input.context().extend(context_delta) else {
+        return Ok(Command::ReportFailure { job, reason: FailureKind::ValidationRejected });
     };
+    let output_context_id = contexts.intern(extended).map_err(RuntimeError::Context)?;
 
-    Command::ReportSuccess { job, outcome, output_context_id, proposed_expansion }
+    Ok(Command::ReportSuccess { job, outcome, output_context_id, proposed_expansion })
 }
 
 fn derive_composite_entry_input<Item: Clone + Eq>(
@@ -2478,6 +2479,88 @@ mod tests {
                 );
             });
             assert_eq!(checked_comp, Some(()));
+        }
+
+        #[test]
+        fn preserves_running_job_and_pending_report_on_missing_context_or_store_exhaustion() {
+            let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok();
+            let init = Context::try_new(vec!["goal".to_owned()]).ok();
+            let checked = wf.zip(init).map(|(wf, init_ctx)| {
+                let mut coord = make_coordinator(2);
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                assert!(
+                    coord
+                        .start_session(SessionId::const_new::<1>(), wf.clone(), init_ctx, tag)
+                        .is_ok()
+                );
+                // CreateJob(1), SubmitJob(1), Started(1) -> Running.
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+
+                // MissingContext during Succeeded must fail closed without killing Running job
+                // and retain pending_report until context is restored.
+                let saved_contexts = coord.contexts().clone();
+                coord.contexts = ContextStore::new();
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: vec!["done".to_owned()],
+                    expansion: None,
+                });
+                assert_eq!(
+                    coord.tick(),
+                    Err(RuntimeError::Kernel(KernelError::MissingContext(
+                        symbiote_context::ContextId::const_new::<1>()
+                    )))
+                );
+                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                assert!(coord.pending_report.is_some());
+
+                // Restoring ContextStore replays the retained Succeeded report to completion.
+                coord.contexts = saved_contexts;
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+
+                // ContextStore ID exhaustion during Succeeded also propagates RuntimeError::Context
+                // and retains pending_report without turning success into ValidationRejected.
+                let max_ctx_id =
+                    symbiote_context::ContextId::const_new::<9_223_372_036_854_775_807>();
+                let mut exhausted = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    ContextStore::<String>::with_start_id(max_ctx_id),
+                );
+                assert!(
+                    exhausted
+                        .start_session(SessionId::const_new::<2>(), wf, Context::empty(), tag)
+                        .is_ok()
+                );
+                assert_eq!(exhausted.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(exhausted.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                exhausted.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                assert_eq!(exhausted.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                exhausted.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: vec!["needs-new-id".to_owned()],
+                    expansion: None,
+                });
+                assert_eq!(
+                    exhausted.tick(),
+                    Err(RuntimeError::Context(ContextError::LimitExceeded))
+                );
+                assert_eq!(exhausted.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                assert!(exhausted.pending_report.is_some());
+            });
+            assert_eq!(checked, Some(()));
         }
     }
 }
