@@ -604,15 +604,28 @@ struct PlanLoopParams<'a> {
     max_blocked_polls: MaxBlockedPolls,
 }
 
-fn is_view_completed(view: symbiote_kernel::ExecutionView<'_>) -> bool {
-    view.is_root_exited()
-        && view.is_all_scopes_drained()
-        && view.pending_expansions().is_empty()
-        && view.ready_atomic_transitions().is_empty()
-        && view.ready_composite_entries().is_empty()
-        && view.ready_composite_exits().is_empty()
-        && view.created_jobs().is_empty()
-        && view.admission_count() == 0
+enum TerminalViewOutcome {
+    Completed,
+    Halted(HaltKind),
+}
+
+fn classify_terminal_view(view: symbiote_kernel::ExecutionView<'_>) -> Option<TerminalViewOutcome> {
+    let has_active_or_pending = view.admission_count() > 0
+        || !view.created_jobs().is_empty()
+        || !view.ready_atomic_transitions().is_empty()
+        || !view.ready_composite_entries().is_empty()
+        || !view.ready_composite_exits().is_empty()
+        || !view.pending_expansions().is_empty();
+    if has_active_or_pending {
+        return None;
+    }
+    if !view.unmatched_guarded_tokens().is_empty() {
+        Some(TerminalViewOutcome::Halted(HaltKind::Stuck))
+    } else if view.is_root_exited() && view.is_all_scopes_drained() {
+        Some(TerminalViewOutcome::Completed)
+    } else {
+        Some(TerminalViewOutcome::Halted(HaltKind::Idle))
+    }
 }
 
 fn drive_plan_coordinator<S, C, W, P, O>(
@@ -646,18 +659,24 @@ where
     loop {
         if progress_ticks >= tick_limit {
             let view = coord.view();
-            if is_view_completed(view) {
-                let exit_tokens = view.root_exit_tokens();
-                return finalize_plan_summary(
-                    params,
-                    coord,
-                    progress_ticks,
-                    total_blocked_polls,
-                    &exit_tokens,
-                    progress,
-                );
+            match classify_terminal_view(view) {
+                Some(TerminalViewOutcome::Completed) => {
+                    let exit_tokens = view.root_exit_tokens();
+                    return finalize_plan_summary(
+                        params,
+                        coord,
+                        progress_ticks,
+                        total_blocked_polls,
+                        &exit_tokens,
+                        progress,
+                    );
+                }
+                Some(TerminalViewOutcome::Halted(kind)) => {
+                    progress(&format_halted_ndjson(kind));
+                    return Err(AppError::SessionHalted(kind));
+                }
+                None => return Err(AppError::TickBudgetExceeded { limit: params.max_ticks }),
             }
-            return Err(AppError::TickBudgetExceeded { limit: params.max_ticks });
         }
 
         match coord.tick()? {
@@ -1484,6 +1503,86 @@ tasks:
                 assert!(halt_lines.iter().any(|l| l.contains("\"event\":\"halted\"")));
                 fail_opts.provider = CliProviderChoice::Codex;
                 assert_eq!(fail_opts.provider, CliProviderChoice::Codex);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn reports_terminal_idle_and_stuck_consistently_on_exact_last_tick() {
+            let tmp = TempPlanDir::new("exact-last-tick");
+            let checked = (|| -> Option<()> {
+                let plan_path = tmp.write_plan(
+                    "single.yaml",
+                    "tasks:\n- id: T-SINGLE\n  title: Single task\n  status: pending\n",
+                )?;
+
+                // A single-task failure takes 4 progress ticks (Create, Submit, Running, Failed).
+                // Both max_ticks = 4 (exact last tick) and max_ticks = 5 must report HaltKind::Idle.
+                for limit in [MaxTicks::const_new::<4>(), MaxTicks::const_new::<5>()] {
+                    let mut opts = base_options(plan_path.clone());
+                    opts.max_ticks = limit;
+                    let mut runner = FakeProcessRunner::new();
+                    runner.push_error(ProcessError::NoScriptedResponse);
+                    let mut events = Vec::new();
+                    let res = execute_plan_with_spawner(
+                        &opts,
+                        ThreadedProcessSpawner::new(runner),
+                        std::thread::sleep,
+                        |line| events.push(line.to_owned()),
+                    );
+                    assert_eq!(res, Err(AppError::SessionHalted(HaltKind::Idle)));
+                    assert!(
+                        events.iter().any(|l| l.contains("\"halt_kind\":\"idle\"")),
+                        "expected idle halt event for limit={limit:?}, got {events:?}"
+                    );
+                }
+
+                // Inline splice whose entry requires GuardTag(2) while outcome is GuardTag(1)
+                // leaves an unmatched guarded token (Stuck) after 5 progress ticks
+                // (Create, Submit, Running, Succeeded, SpliceAdmitted).
+                let guarded_inline = json!({
+                    "status": "SUCCESS",
+                    "structured_output": {
+                        "outcome": 1,
+                        "context_delta": ["spliced"],
+                        "expansion": {
+                            "InlineWorkflow": {
+                                "net": {
+                                    "places": [10, 11],
+                                    "transitions": [{
+                                        "id": 10,
+                                        "inputs": [{ "place": 10, "kind": "dependency", "guard": 2 }],
+                                        "outputs": [11],
+                                        "body": { "Atomic": 99 }
+                                    }]
+                                },
+                                "entry": 10,
+                                "exit": 11,
+                                "terminals": []
+                            }
+                        }
+                    }
+                })
+                .to_string();
+                for limit in [MaxTicks::const_new::<5>(), MaxTicks::const_new::<6>()] {
+                    let mut opts = base_options(plan_path.clone());
+                    opts.max_ticks = limit;
+                    let mut runner = FakeProcessRunner::new();
+                    runner.push_stdout(guarded_inline.clone());
+                    let mut events = Vec::new();
+                    let res = execute_plan_with_spawner(
+                        &opts,
+                        ThreadedProcessSpawner::new(runner),
+                        std::thread::sleep,
+                        |line| events.push(line.to_owned()),
+                    );
+                    assert_eq!(res, Err(AppError::SessionHalted(HaltKind::Stuck)));
+                    assert!(
+                        events.iter().any(|l| l.contains("\"halt_kind\":\"stuck\"")),
+                        "expected stuck halt event for limit={limit:?}, got {events:?}"
+                    );
+                }
                 Some(())
             })();
             assert_eq!(checked, Some(()));
