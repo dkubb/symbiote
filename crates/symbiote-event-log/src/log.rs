@@ -84,40 +84,6 @@ impl EventLogIdSnapshot {
 }
 
 verin::verus! {
-    /// Scan `cause_depths[idx..]` for the maximum [`CausalDepth`].
-    #[must_use]
-    fn max_depth_from(
-        cause_depths: &[CausalDepth],
-        idx: usize,
-        best: CausalDepth,
-    ) -> (out: CausalDepth)
-        requires
-            1 <= idx <= cause_depths@.len(),
-            forall|j: int| 0 <= j < idx ==> (#[trigger] cause_depths@[j])@ <= best@,
-            exists|j: int| 0 <= j < idx && (#[trigger] cause_depths@[j])@ == best@,
-        ensures
-            forall|j: int| 0 <= j < cause_depths@.len() ==> (#[trigger] cause_depths@[j])@ <= out@,
-            exists|j: int| 0 <= j < cause_depths@.len() && (#[trigger] cause_depths@[j])@ == out@,
-        decreases cause_depths@.len() - idx,
-    {
-        if idx == cause_depths.len() {
-            best
-        } else {
-            let candidate = cause_depths[idx];
-            let next_best = if candidate.as_u32() > best.as_u32() { candidate } else { best };
-            proof {
-                if candidate@ > best@ {
-                    assert(cause_depths@[idx as int]@ == next_best@);
-                } else {
-                    let w = choose|j: int|
-                        0 <= j < idx && (#[trigger] cause_depths@[j])@ == best@;
-                    assert(0 <= w < idx + 1 && cause_depths@[w]@ == next_best@);
-                }
-            }
-            max_depth_from(cause_depths, idx + 1, next_best)
-        }
-    }
-
     /// Compute the next [`CausalDepth`] from direct cause depths.
     ///
     /// Returns `Some(CausalDepth::ZERO)` when `cause_depths` is empty,
@@ -142,12 +108,36 @@ verin::verus! {
             return Some(CausalDepth::const_new::<0>());
         }
 
-        let first = cause_depths[0];
+        let mut best = cause_depths[0];
+        let mut idx: usize = 1;
         proof {
-            assert(cause_depths@[0]@ == first@);
+            assert(cause_depths@[0]@ == best@);
         }
-        let max_depth = max_depth_from(cause_depths, 1, first);
-        max_depth.increment()
+
+        while idx < cause_depths.len()
+            invariant
+                1 <= idx <= cause_depths@.len(),
+                forall|j: int| 0 <= j < idx ==> (#[trigger] cause_depths@[j])@ <= best@,
+                exists|j: int| 0 <= j < idx && (#[trigger] cause_depths@[j])@ == best@,
+            decreases cause_depths@.len() - idx,
+        {
+            let candidate = cause_depths[idx];
+            if candidate.as_u32() > best.as_u32() {
+                best = candidate;
+                proof {
+                    assert(cause_depths@[idx as int]@ == best@);
+                }
+            } else {
+                proof {
+                    let w = choose|j: int|
+                        0 <= j < idx && (#[trigger] cause_depths@[j])@ == best@;
+                    assert(0 <= w < idx + 1 && cause_depths@[w]@ == best@);
+                }
+            }
+            idx += 1;
+        }
+
+        best.increment()
     }
 }
 
@@ -265,7 +255,7 @@ impl<E> EventLog<E> {
             let Some(&idx) = self.accepted_index.get(&id) else {
                 return false;
             };
-            if !seen.insert(id) {
+            if seen.contains(&id) {
                 return false;
             }
             for &cause in self.accepted[idx].payload().causes() {
@@ -273,6 +263,7 @@ impl<E> EventLog<E> {
                     return false;
                 }
             }
+            let _ = seen.insert(id);
         }
         true
     }
@@ -514,5 +505,15 @@ mod tests {
         assert_eq!(compute_next_depth(&[D1, D2]), Some(D3));
         assert_eq!(compute_next_depth(&[D2, D1]), Some(D3));
         assert_eq!(compute_next_depth(&[D1, CausalDepth::MAX]), None);
+    }
+
+    #[test]
+    fn compute_next_depth_handles_wide_fan_in_without_stack_overflow() {
+        let mut wide = vec![CausalDepth::const_new::<2>(); 62_000];
+        wide[31_000] = CausalDepth::const_new::<42>();
+        assert_eq!(compute_next_depth(&wide), Some(CausalDepth::const_new::<43>()));
+
+        wide[61_999] = CausalDepth::MAX;
+        assert_eq!(compute_next_depth(&wide), None);
     }
 }

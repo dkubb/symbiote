@@ -540,6 +540,42 @@ fn accepted_serializes_without_diagnostic_metadata() -> Result<(), Box<dyn std::
     Ok(())
 }
 
+#[test]
+fn wide_fan_in_admission_and_restore_succeed_without_stack_overflow()
+-> Result<(), Box<dyn std::error::Error>> {
+    const FAN_IN: u64 = 61_500;
+    let mut log = EventLog::<TestFact>::new();
+    let mut causes = Vec::with_capacity(usize::try_from(FAN_IN)?);
+
+    let root_id = EventId::try_new(1, 1)?;
+    log.admit(Proposal::new(root_id, TestFact::root("root")), accept_all())?;
+    causes.push(root_id);
+
+    for seq in 2..=FAN_IN {
+        let id = EventId::try_new(1, seq)?;
+        log.admit(Proposal::new(id, TestFact::with_causes("branch", vec![root_id])), accept_all())?;
+        causes.push(id);
+    }
+
+    let join_id = EventId::try_new(2, 1)?;
+    let joined = log.admit(
+        Proposal::new(join_id, TestFact::with_causes("join", causes.clone())),
+        accept_all(),
+    )?;
+    assert_eq!(joined.depth(), CausalDepth::const_new::<2>());
+
+    let mut restored_log = EventLog::<TestFact>::new();
+    restored_log.restore_accepted(root_id, TestFact::root("root"))?;
+    for seq in 2..=FAN_IN {
+        let id = EventId::try_new(1, seq)?;
+        restored_log.restore_accepted(id, TestFact::with_causes("branch", vec![root_id]))?;
+    }
+    let restored_join =
+        restored_log.restore_accepted(join_id, TestFact::with_causes("join", causes))?;
+    assert_eq!(restored_join.depth(), CausalDepth::const_new::<2>());
+    Ok(())
+}
+
 proptest! {
     #[test]
     fn prop_admit_preserves_disjointness_and_depth_stability(
