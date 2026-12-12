@@ -3,7 +3,7 @@
 
 use core::fmt;
 
-use symbiote_adapter_cli::{CliProviderConfig, CliProviderKind};
+use symbiote_adapter_cli::{CliExecutionMode, CliProviderConfig, CliProviderKind};
 use symbiote_adapter_llm::{BearerToken, EndpointUrl, ModelName, OpenResponsesConfig};
 use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, fan_out_join,
@@ -358,13 +358,15 @@ pub fn starter_catalog_ids() -> Vec<PatternId> {
         .collect()
 }
 
-/// Build a [`CliProviderConfig`] for `agy` or `codex` with an optional validated [`ModelName`].
+/// Build a [`CliProviderConfig`] for `agy` or `codex` with an optional validated
+/// [`ModelName`] and sandbox [`CliExecutionMode`].
 #[must_use]
 pub fn build_cli_provider_config(
     provider: CliProviderKind,
     model: Option<ModelName>,
+    execution_mode: CliExecutionMode,
 ) -> CliProviderConfig {
-    let mut config = CliProviderConfig::new(provider);
+    let mut config = CliProviderConfig::new(provider).with_execution_mode(execution_mode);
     config.model = model;
     config
 }
@@ -575,8 +577,8 @@ mod tests {
 
     use serde_json::json;
     use symbiote_adapter_cli::{
-        CliProviderKind, CliWorkerPort, ExitCode, FakeProcessRunner, ModelName, ProcessExit,
-        ProcessOutput,
+        CliExecutionMode, CliProviderKind, CliWorkerPort, ExitCode, FakeProcessRunner, ModelName,
+        ProcessExit, ProcessOutput,
     };
     use symbiote_adapter_llm::{
         BearerToken, EndpointUrl, FakeHttpTransport, OpenResponsesWorkerPort,
@@ -623,6 +625,7 @@ mod tests {
             goal,
             model,
             base_url,
+            worker_mode: CliExecutionMode::ReadOnly,
             max_ticks: MaxTicks::const_new::<64>(),
             format: OutputFormat::Text,
         })
@@ -821,14 +824,21 @@ mod tests {
         fn builds_agy_and_codex_configs_with_optional_model() {
             let model = ModelName::try_new("gemini-3.1-pro".to_owned()).ok();
             assert!(model.is_some());
-            let agy = build_cli_provider_config(CliProviderKind::Agy, model);
+            let agy = build_cli_provider_config(
+                CliProviderKind::Agy,
+                model,
+                CliExecutionMode::WorkspaceWrite,
+            );
             assert_eq!(agy.provider, CliProviderKind::Agy);
             assert_eq!(agy.program.as_str(), "agy");
+            assert_eq!(agy.execution_mode, CliExecutionMode::WorkspaceWrite);
             assert_eq!(agy.model.as_ref().map(ModelName::as_str), Some("gemini-3.1-pro"));
 
-            let codex = build_cli_provider_config(CliProviderKind::Codex, None);
+            let codex =
+                build_cli_provider_config(CliProviderKind::Codex, None, CliExecutionMode::ReadOnly);
             assert_eq!(codex.provider, CliProviderKind::Codex);
             assert_eq!(codex.program.as_str(), "codex");
+            assert_eq!(codex.execution_mode, CliExecutionMode::ReadOnly);
             assert_eq!(codex.model, None);
         }
     }
@@ -1106,6 +1116,7 @@ mod tests {
                     build_cli_provider_config(
                         CliProviderKind::Agy,
                         ModelName::try_new("gemini-3.1-pro".to_owned()).ok(),
+                        CliExecutionMode::ReadOnly,
                     ),
                     agy_runner,
                     starter_catalog_ids(),
@@ -1144,6 +1155,7 @@ mod tests {
                     build_cli_provider_config(
                         CliProviderKind::Codex,
                         ModelName::try_new("gpt-5.4".to_owned()).ok(),
+                        CliExecutionMode::ReadOnly,
                     ),
                     codex_runner,
                     starter_catalog_ids(),
@@ -1218,7 +1230,11 @@ mod tests {
                     "context_delta": ["plan"]
                 })));
                 let worker_budget = CliWorkerPort::new(
-                    build_cli_provider_config(CliProviderKind::Agy, None),
+                    build_cli_provider_config(
+                        CliProviderKind::Agy,
+                        None,
+                        CliExecutionMode::ReadOnly,
+                    ),
                     fast_runner,
                     starter_catalog_ids(),
                 );
@@ -1240,7 +1256,11 @@ mod tests {
                     stderr: "provider failed".to_owned(),
                 });
                 let worker_fail = CliWorkerPort::new(
-                    build_cli_provider_config(CliProviderKind::Agy, None),
+                    build_cli_provider_config(
+                        CliProviderKind::Agy,
+                        None,
+                        CliExecutionMode::ReadOnly,
+                    ),
                     failing_runner,
                     starter_catalog_ids(),
                 );
@@ -1571,7 +1591,9 @@ mod proptests {
 
     use proptest::prelude::*;
     use serde_json::json;
-    use symbiote_adapter_cli::{CliProviderKind, CliWorkerPort, FakeProcessRunner, ModelName};
+    use symbiote_adapter_cli::{
+        CliExecutionMode, CliProviderKind, CliWorkerPort, FakeProcessRunner, ModelName,
+    };
     use symbiote_adapter_llm::EndpointUrl;
     use symbiote_kernel::JobId;
     use symbiote_petri::GuardTag;
@@ -1622,6 +1644,7 @@ mod proptests {
                         goal,
                         model: Some(parsed_model),
                         base_url: Some(parsed_url),
+                        worker_mode: CliExecutionMode::ReadOnly,
                         max_ticks: MaxTicks::const_new::<32>(),
                         format: OutputFormat::Text,
                     };
@@ -1736,7 +1759,11 @@ mod proptests {
                         .to_string(),
                     );
                     let worker = CliWorkerPort::new(
-                        build_cli_provider_config(CliProviderKind::Agy, None),
+                        build_cli_provider_config(
+                        CliProviderKind::Agy,
+                        None,
+                        CliExecutionMode::ReadOnly,
+                    ),
                         runner,
                         starter_catalog_ids(),
                     );

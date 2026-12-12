@@ -6,7 +6,7 @@
 
 use core::fmt;
 
-use symbiote_adapter_cli::CliProviderKind;
+use symbiote_adapter_cli::{CliExecutionMode, CliProviderKind};
 use symbiote_adapter_llm::{EndpointUrl, ModelName};
 use symbiote_plan::PlanFilter;
 use symbiote_scheduler::Capacity;
@@ -274,6 +274,8 @@ pub struct RunOptions {
     pub model: Option<ModelName>,
     /// Optional validated `OpenResponses` endpoint base URL (`openresponses` provider only).
     pub base_url: Option<EndpointUrl>,
+    /// Sandbox execution mode forwarded to local CLI providers (`agy` or `codex`).
+    pub worker_mode: CliExecutionMode,
     /// Maximum `Coordinator::tick` budget before halting with a budget error.
     pub max_ticks: MaxTicks,
     /// Output formatting mode (`Text` or `Json`).
@@ -426,7 +428,7 @@ pub const fn usage_text() -> &'static str {
         "  demo     [--seed <u64>] [--chaos] [--json]\n",
         "  dst      [--start-seed <u64>] [--seeds <1..=100000>] [--json]\n",
         "  schema\n",
-        "  run      --provider <agy|codex|openresponses> --goal <TEXT> [--model <NAME>] [--base-url <URL>] [--max-ticks <1..=10000>] [--json]\n",
+        "  run      --provider <agy|codex|openresponses> --goal <TEXT> [--model <NAME>] [--base-url <URL>] [--worker-mode <read-only|workspace-write>] [--max-ticks <1..=10000>] [--json]\n",
         "  run-plan <plan.yaml> [--provider <agy|codex>] [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=1000000>] [--json]\n",
         "  status   <state-dir> [--json]",
     )
@@ -548,11 +550,20 @@ fn parse_schema_args(args: &[String]) -> Result<CliCommand, CliParseError> {
     Ok(CliCommand::Schema)
 }
 
+fn parse_worker_mode(raw: &str) -> Result<CliExecutionMode, CliParseError> {
+    CliExecutionMode::parse(raw).map_err(|_| CliParseError::InvalidFlagValue {
+        flag: "--worker-mode",
+        value: raw.to_owned(),
+        detail: "expected one of: read-only, workspace-write".to_owned(),
+    })
+}
+
 fn parse_run_args(args: &[String]) -> Result<RunOptions, CliParseError> {
     let mut provider: Option<ProviderChoice> = None;
     let mut goal: Option<GoalText> = None;
     let mut model: Option<ModelName> = None;
     let mut base_url: Option<EndpointUrl> = None;
+    let mut worker_mode: Option<CliExecutionMode> = None;
     let mut max_ticks = MaxTicks::const_new::<DEFAULT_MAX_TICKS>();
     let mut format = OutputFormat::Text;
 
@@ -602,6 +613,10 @@ fn parse_run_args(args: &[String]) -> Result<RunOptions, CliParseError> {
                 })?;
                 base_url = Some(parsed);
             }
+            "--worker-mode" => {
+                let raw = next_flag_value("--worker-mode", &mut iter)?;
+                worker_mode = Some(parse_worker_mode(raw)?);
+            }
             "--max-ticks" => {
                 let raw = next_flag_value("--max-ticks", &mut iter)?;
                 let parsed =
@@ -628,8 +643,19 @@ fn parse_run_args(args: &[String]) -> Result<RunOptions, CliParseError> {
     if base_url.is_some() && provider != ProviderChoice::OpenResponses {
         return Err(CliParseError::UnsupportedFlagForProvider { flag: "--base-url", provider });
     }
+    if worker_mode.is_some() && provider == ProviderChoice::OpenResponses {
+        return Err(CliParseError::UnsupportedFlagForProvider { flag: "--worker-mode", provider });
+    }
 
-    Ok(RunOptions { provider, goal, model, base_url, max_ticks, format })
+    Ok(RunOptions {
+        provider,
+        goal,
+        model,
+        base_url,
+        worker_mode: worker_mode.unwrap_or(CliExecutionMode::ReadOnly),
+        max_ticks,
+        format,
+    })
 }
 
 fn parse_usize_flag(flag: &'static str, raw: &str) -> Result<usize, CliParseError> {
@@ -821,7 +847,7 @@ fn parse_status_args(args: &[String]) -> Result<StatusOptions, CliParseError> {
 mod tests {
     use core::str::FromStr;
 
-    use symbiote_adapter_cli::CliProviderKind;
+    use symbiote_adapter_cli::{CliExecutionMode, CliProviderKind};
     use symbiote_adapter_llm::{EndpointUrl, ModelName};
     use symbiote_plan::PlanFilter;
     use symbiote_scheduler::Capacity;
@@ -1151,12 +1177,87 @@ mod tests {
                             goal: g,
                             model: Some(m),
                             base_url: Some(url),
+                            worker_mode: CliExecutionMode::ReadOnly,
                             max_ticks: MaxTicks::const_new::<64>(),
                             format: OutputFormat::Json,
                         }))
                     );
                 }),
                 Some(())
+            );
+        }
+
+        #[test]
+        fn parses_and_validates_run_worker_mode() {
+            let checked = GoalText::from_str("build feature").ok().map(|g| {
+                assert_eq!(
+                    parse_cli_args([
+                        "run",
+                        "--provider",
+                        "agy",
+                        "--goal",
+                        "build feature",
+                        "--worker-mode",
+                        "workspace-write",
+                    ]),
+                    Ok(CliCommand::Run(RunOptions {
+                        provider: ProviderChoice::Agy,
+                        goal: g.clone(),
+                        model: None,
+                        base_url: None,
+                        worker_mode: CliExecutionMode::WorkspaceWrite,
+                        max_ticks: MaxTicks::const_new::<DEFAULT_MAX_TICKS>(),
+                        format: OutputFormat::Text,
+                    }))
+                );
+                assert_eq!(
+                    parse_cli_args([
+                        "run",
+                        "--provider",
+                        "codex",
+                        "--goal",
+                        "build feature",
+                        "--worker-mode",
+                        "read-only",
+                    ]),
+                    Ok(CliCommand::Run(RunOptions {
+                        provider: ProviderChoice::Codex,
+                        goal: g,
+                        model: None,
+                        base_url: None,
+                        worker_mode: CliExecutionMode::ReadOnly,
+                        max_ticks: MaxTicks::const_new::<DEFAULT_MAX_TICKS>(),
+                        format: OutputFormat::Text,
+                    }))
+                );
+            });
+            assert_eq!(checked, Some(()));
+            assert!(matches!(
+                parse_cli_args([
+                    "run",
+                    "--provider",
+                    "agy",
+                    "--goal",
+                    "x",
+                    "--worker-mode",
+                    "full"
+                ]),
+                Err(CliParseError::InvalidFlagValue { flag: "--worker-mode", .. })
+            ));
+            assert_eq!(
+                parse_cli_args([
+                    "run",
+                    "--provider",
+                    "openresponses",
+                    "--goal",
+                    "x",
+                    "--worker-mode",
+                    "workspace-write",
+                ]),
+                Err(CliParseError::UnsupportedFlagForProvider {
+                    flag: "--worker-mode",
+                    provider: ProviderChoice::OpenResponses,
+                })
             );
         }
 
@@ -1223,7 +1324,9 @@ mod tests {
                 parse_cli_args(["run", "--provider", "agy"]),
                 Err(CliParseError::MissingRequiredFlag("--goal"))
             );
-            for flag in ["--provider", "--goal", "--model", "--base-url", "--max-ticks"] {
+            for flag in
+                ["--provider", "--goal", "--model", "--base-url", "--worker-mode", "--max-ticks"]
+            {
                 assert_eq!(
                     parse_cli_args(["run", flag]),
                     Err(CliParseError::MissingFlagValue(flag))
@@ -1511,7 +1614,9 @@ mod tests {
                     Err(CliParseError::MissingFlagValue(flag))
                 );
             }
-            for flag in ["--provider", "--goal", "--model", "--base-url", "--max-ticks"] {
+            for flag in
+                ["--provider", "--goal", "--model", "--base-url", "--worker-mode", "--max-ticks"]
+            {
                 assert_eq!(
                     parse_cli_args(["run", flag, "--json"]),
                     Err(CliParseError::MissingFlagValue(flag))

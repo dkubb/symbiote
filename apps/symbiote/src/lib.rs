@@ -15,6 +15,7 @@ mod status;
 use core::time::Duration;
 use std::sync::atomic::AtomicBool;
 
+pub use symbiote_adapter_cli::CliExecutionMode;
 use symbiote_adapter_cli::{
     CliProviderKind, CliWorkerPort, CommandSpec, ProcessError, ProcessOutput, ProcessRunner,
     ProcessSpawner, SpawnedProcess, StdProcessRunner,
@@ -100,7 +101,11 @@ where
             let dyn_runner = DynProcessRunner(runner);
             let summary = match opts.provider {
                 ProviderChoice::Agy => {
-                    let cfg = build_cli_provider_config(CliProviderKind::Agy, opts.model.clone());
+                    let cfg = build_cli_provider_config(
+                        CliProviderKind::Agy,
+                        opts.model.clone(),
+                        opts.worker_mode,
+                    );
                     let worker = CliWorkerPort::new(cfg, dyn_runner, catalog_ids);
                     execute_session_with_worker(
                         ProviderChoice::Agy,
@@ -110,7 +115,11 @@ where
                     )?
                 }
                 ProviderChoice::Codex => {
-                    let cfg = build_cli_provider_config(CliProviderKind::Codex, opts.model.clone());
+                    let cfg = build_cli_provider_config(
+                        CliProviderKind::Codex,
+                        opts.model.clone(),
+                        opts.worker_mode,
+                    );
                     let worker = CliWorkerPort::new(cfg, dyn_runner, catalog_ids);
                     execute_session_with_worker(
                         ProviderChoice::Codex,
@@ -388,6 +397,88 @@ mod tests {
                     assert_eq!(
                         parsed.ok().and_then(|v| v["provider"].as_str().map(ToOwned::to_owned)),
                         Some("openresponses".to_owned())
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn forwards_worker_mode_workspace_write_to_agy_and_codex_run_commands() {
+            use std::sync::{Arc, Mutex};
+
+            let mut agy_fake = FakeProcessRunner::new();
+            for note in ["p1", "v1"] {
+                agy_fake.push_stdout(
+                    json!({
+                        "status": "SUCCESS",
+                        "structured_output": { "outcome": 1, "context_delta": [note] }
+                    })
+                    .to_string(),
+                );
+            }
+            let agy_shared = Arc::new(Mutex::new(agy_fake));
+            let agy_cmd = parse_cli_args([
+                "run",
+                "--provider",
+                "agy",
+                "--goal",
+                "edit",
+                "--worker-mode",
+                "workspace-write",
+            ]);
+            assert!(agy_cmd.is_ok());
+            if let Ok(cmd) = agy_cmd {
+                assert!(execute_command_with(&cmd, Arc::clone(&agy_shared), |_| None).is_ok());
+                let recorded = agy_shared.lock().ok().map_or_default(|r| r.recorded().to_vec());
+                assert_eq!(recorded.len(), 2);
+                for spec in recorded {
+                    assert_eq!(
+                        &spec.args.as_slice()[..5],
+                        &["--sandbox", "--output-format", "json", "--mode", "auto"]
+                    );
+                }
+            }
+
+            let mut codex_fake = FakeProcessRunner::new();
+            for note in ["p2", "v2"] {
+                codex_fake.push_stdout(
+                    json!({
+                        "type": "item.completed",
+                        "item": {
+                            "type": "agent_message",
+                            "text": json!({ "outcome": 1, "context_delta": [note] }).to_string()
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+            let codex_shared = Arc::new(Mutex::new(codex_fake));
+            let codex_cmd = parse_cli_args([
+                "run",
+                "--provider",
+                "codex",
+                "--goal",
+                "edit",
+                "--worker-mode",
+                "workspace-write",
+            ]);
+            assert!(codex_cmd.is_ok());
+            if let Ok(cmd) = codex_cmd {
+                assert!(execute_command_with(&cmd, Arc::clone(&codex_shared), |_| None).is_ok());
+                let recorded = codex_shared.lock().ok().map_or_default(|r| r.recorded().to_vec());
+                assert_eq!(recorded.len(), 2);
+                for spec in recorded {
+                    assert_eq!(
+                        &spec.args.as_slice()[..7],
+                        &[
+                            "exec",
+                            "--json",
+                            "--ephemeral",
+                            "--sandbox",
+                            "workspace-write",
+                            "--color",
+                            "never",
+                        ]
                     );
                 }
             }

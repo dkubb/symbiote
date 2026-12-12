@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 use symbiote_adapter_cli::{
-    CapabilityTaskRouter, CliTaskRoute, ConcurrentCliWorkerPort, ProcessSpawner, PromptText,
-    SyntheticOutcome, TaskRoute, WorkingDir,
+    CapabilityTaskRouter, CliExecutionMode, CliTaskRoute, ConcurrentCliWorkerPort, ProcessSpawner,
+    PromptText, SyntheticOutcome, TaskRoute, WorkingDir,
 };
 use symbiote_context::{Context, ContextStore};
 use symbiote_event_log::{Accepted, DEFAULT_MAX_EVENTS, EventId};
@@ -1352,8 +1352,11 @@ where
     }
 
     let persisted_bindings = build_persisted_plan_bindings(&compiled, &steps, options.filter);
-    let provider_config =
-        build_cli_provider_config(options.provider.to_cli_provider_kind(), options.model.clone());
+    let provider_config = build_cli_provider_config(
+        options.provider.to_cli_provider_kind(),
+        options.model.clone(),
+        CliExecutionMode::ReadOnly,
+    );
     let worker =
         ConcurrentCliWorkerPort::new(provider_config, spawner, Vec::new()).with_task_router(router);
     let params = PlanLoopParams {
@@ -2152,6 +2155,7 @@ tasks:
                 let cfg = crate::session::build_cli_provider_config(
                     opts.provider.to_cli_provider_kind(),
                     None,
+                    symbiote_adapter_cli::CliExecutionMode::ReadOnly,
                 );
                 let worker = symbiote_adapter_cli::ConcurrentCliWorkerPort::new(
                     cfg,
