@@ -17,6 +17,12 @@ const _: () = assert!(PLAN_JOIN_CAP_RAW == CAP_PLAN_JOIN.as_u16());
 
 /// Topological counts summarizing a filtered `TaskGraph` prior to `WorkflowNet` compilation.
 #[verin::model]
+#[verin::check(
+    InconsistentTopology,
+    "task topology counts must satisfy acyclic DAG degree invariants",
+    exec = Self::check_consistent,
+    spec = Self::spec_consistent
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlanTopology {
     /// Number of tasks in the filtered subgraph (`0..=1024`).
@@ -79,6 +85,110 @@ verin::verus! {
     /// Local mirror of `FIRST_TASK_CAPABILITY_ID` (`1001`).
     pub const PLAN_FIRST_TASK_CAP: u16 = 1001;
 
+    impl PlanTopology {
+        /// Specification predicate enforcing finite simple DAG structural invariants:
+        ///
+        /// - Empty graphs (`tasks == 0`) have zero edges, roots, leaves, and degrees.
+        /// - Edgeless non-empty graphs (`tasks >= 1 && edges == 0`) have every task as
+        ///   both a root and a leaf (`roots == tasks && leaves == tasks`) with zero
+        ///   in-degree and out-degree.
+        /// - Non-empty graphs with edges (`tasks >= 1 && edges > 0`) have at least one
+        ///   root and one leaf, strictly fewer than `tasks` roots and leaves, positive
+        ///   bounded degrees, and edge counts consistent with non-root/non-leaf counts.
+        pub open spec fn spec_consistent(
+            tasks: usize,
+            edges: usize,
+            roots: usize,
+            leaves: usize,
+            max_in_degree: usize,
+            max_out_degree: usize,
+        ) -> bool {
+            if tasks == 0 {
+                edges == 0
+                    && roots == 0
+                    && leaves == 0
+                    && max_in_degree == 0
+                    && max_out_degree == 0
+            } else if edges == 0 {
+                roots == tasks
+                    && leaves == tasks
+                    && max_in_degree == 0
+                    && max_out_degree == 0
+            } else {
+                roots >= 1
+                    && roots < tasks
+                    && leaves >= 1
+                    && leaves < tasks
+                    && max_in_degree >= 1
+                    && max_in_degree < tasks
+                    && max_in_degree <= edges
+                    && max_out_degree >= 1
+                    && max_out_degree < tasks
+                    && max_out_degree <= edges
+                    && edges >= tasks - roots
+                    && (edges - 1) / (max_in_degree as int) < tasks - roots
+                    && edges >= tasks - leaves
+                    && (edges - 1) / (max_out_degree as int) < tasks - leaves
+            }
+        }
+
+        /// Executable predicate matching [`Self::spec_consistent`].
+        #[inline]
+        const fn check_consistent(
+            tasks: &usize,
+            edges: &usize,
+            roots: &usize,
+            leaves: &usize,
+            max_in_degree: &usize,
+            max_out_degree: &usize,
+        ) -> (out: bool)
+            ensures
+                out == Self::spec_consistent(
+                    *tasks,
+                    *edges,
+                    *roots,
+                    *leaves,
+                    *max_in_degree,
+                    *max_out_degree,
+                ),
+        {
+            let tasks = *tasks;
+            let edges = *edges;
+            let roots = *roots;
+            let leaves = *leaves;
+            let max_in_degree = *max_in_degree;
+            let max_out_degree = *max_out_degree;
+
+            if tasks == 0 {
+                edges == 0
+                    && roots == 0
+                    && leaves == 0
+                    && max_in_degree == 0
+                    && max_out_degree == 0
+            } else if edges == 0 {
+                roots == tasks
+                    && leaves == tasks
+                    && max_in_degree == 0
+                    && max_out_degree == 0
+            } else {
+                roots >= 1
+                    && roots < tasks
+                    && leaves >= 1
+                    && leaves < tasks
+                    && max_in_degree >= 1
+                    && max_in_degree < tasks
+                    && max_in_degree <= edges
+                    && max_out_degree >= 1
+                    && max_out_degree < tasks
+                    && max_out_degree <= edges
+                    && edges >= tasks - roots
+                    && (edges - 1) / max_in_degree < tasks - roots
+                    && edges >= tasks - leaves
+                    && (edges - 1) / max_out_degree < tasks - leaves
+            }
+        }
+    }
+
     impl CompiledBudget {
         /// Return `true` when compilation inserts a synthetic `PlanFork` `Transition`.
         #[inline]
@@ -102,8 +212,8 @@ verin::verus! {
     }
 
     /// Compute the exact `Place` and `Transition` budget for compiling `topology`,
-    /// or `None` when `topology` is empty, structurally inconsistent, or exceeds
-    /// `symbiote_petri` place, transition, or port bounds.
+    /// or `None` when `topology` is empty or exceeds `symbiote_petri` place,
+    /// transition, or port bounds.
     #[inline]
     #[must_use]
     pub fn compiled_net_budget(topology: PlanTopology) -> (out: Option<CompiledBudget>)
@@ -114,6 +224,14 @@ verin::verus! {
                 && topology.spec_leaves() >= 1
                 && topology.spec_roots() <= topology.spec_tasks()
                 && topology.spec_leaves() <= topology.spec_tasks()
+                && (topology.spec_edges() == 0 ==> (
+                    topology.spec_roots() == topology.spec_tasks()
+                    && topology.spec_leaves() == topology.spec_tasks()
+                ))
+                && (topology.spec_edges() > 0 ==> (
+                    topology.spec_roots() < topology.spec_tasks()
+                    && topology.spec_leaves() < topology.spec_tasks()
+                ))
                 && topology.spec_max_in_degree() <= PETRI_MAX_INPUT_PORTS
                 && topology.spec_max_out_degree() <= PETRI_MAX_OUTPUT_PLACES
                 && budget.spec_fork_transitions() == (if topology.spec_roots() > 1 { 1usize } else { 0usize })
@@ -138,10 +256,6 @@ verin::verus! {
         let max_out_degree = *topology.max_out_degree();
 
         if tasks == 0
-            || roots == 0
-            || leaves == 0
-            || roots > tasks
-            || leaves > tasks
             || tasks > PETRI_MAX_TRANSITIONS
             || edges > PETRI_MAX_PLACES
             || max_in_degree > PETRI_MAX_INPUT_PORTS
@@ -281,6 +395,17 @@ mod tests {
         #[test]
         fn validates_bounds_and_exposes_getters() {
             assert_eq!(
+                PlanTopology::try_new(0, 0, 0, 0, 0, 0).map(|t| (
+                    *t.tasks(),
+                    *t.edges(),
+                    *t.roots(),
+                    *t.leaves(),
+                    *t.max_in_degree(),
+                    *t.max_out_degree(),
+                )),
+                Ok((0, 0, 0, 0, 0, 0))
+            );
+            assert_eq!(
                 PlanTopology::try_new(7, 6, 3, 3, 3, 3).map(|t| (
                     *t.tasks(),
                     *t.edges(),
@@ -294,6 +419,45 @@ mod tests {
             assert!(PlanTopology::try_new(1025, 0, 0, 0, 0, 0).is_err());
             assert!(PlanTopology::try_new(1, 65537, 1, 1, 0, 0).is_err());
             assert!(CompiledBudget::try_new(1, 1, 0, 0).is_err());
+        }
+
+        #[test]
+        fn rejects_structurally_inconsistent_dag_topologies_at_construction() {
+            let inconsistent = [
+                // Empty tasks with any non-zero count.
+                (0, 1, 0, 0, 0, 0),
+                (0, 0, 1, 0, 0, 0),
+                (0, 0, 0, 1, 0, 0),
+                (0, 0, 0, 0, 1, 0),
+                (0, 0, 0, 0, 0, 1),
+                // Edgeless non-empty graph must have roots == tasks, leaves == tasks, degrees == 0.
+                (2, 0, 1, 1, 0, 0),
+                (2, 0, 2, 1, 0, 0),
+                (2, 0, 2, 2, 1, 0),
+                (2, 0, 2, 2, 0, 1),
+                // Non-empty graph with edges: root/leaf bounds.
+                (3, 2, 0, 1, 1, 1),
+                (3, 2, 3, 1, 1, 1),
+                (3, 2, 1, 0, 1, 1),
+                (3, 2, 1, 3, 1, 1),
+                // Non-empty graph with edges: degree bounds.
+                (3, 2, 1, 1, 0, 1),
+                (3, 2, 1, 1, 3, 1),
+                (3, 1, 2, 2, 2, 1),
+                (3, 2, 1, 1, 1, 0),
+                (3, 2, 1, 1, 1, 3),
+                (3, 1, 2, 2, 1, 2),
+                // Edge count vs non-root/non-leaf degree capacity.
+                (4, 2, 1, 1, 2, 2),
+                (4, 3, 2, 1, 1, 3),
+                (4, 2, 2, 1, 2, 2),
+                (4, 3, 1, 2, 3, 1),
+            ];
+            for (tasks, edges, roots, leaves, max_in, max_out) in inconsistent {
+                assert!(
+                    PlanTopology::try_new(tasks, edges, roots, leaves, max_in, max_out).is_err()
+                );
+            }
         }
     }
 
@@ -341,24 +505,68 @@ mod tests {
         }
 
         #[test]
-        fn rejects_empty_inconsistent_and_oversized_topologies() {
-            let cases = [
+        fn rejects_empty_and_oversized_topologies() {
+            let valid_but_uncompilable = [
+                // Empty DAG.
                 (0, 0, 0, 0, 0, 0),
-                (1, 0, 0, 1, 0, 0),
-                (1, 0, 1, 0, 0, 0),
-                (1, 0, 2, 1, 0, 0),
-                (1, 0, 1, 2, 0, 0),
-                (PETRI_MAX_TRANSITIONS + 1, 0, 1, 1, 0, 0),
-                (1, PETRI_MAX_PLACES + 1, 1, 1, 0, 0),
-                (2, 0, 1, 1, PETRI_MAX_INPUT_PORTS + 1, 0),
-                (2, 0, 1, 1, 0, PETRI_MAX_OUTPUT_PLACES + 1),
-                (PETRI_MAX_OUTPUT_PLACES + 1, 0, PETRI_MAX_OUTPUT_PLACES + 1, 1, 0, 0),
-                (PETRI_MAX_INPUT_PORTS + 1, 0, 1, PETRI_MAX_INPUT_PORTS + 1, 0, 0),
-                (PETRI_MAX_TRANSITIONS, 0, 2, 1, 0, 0),
-                (10, PETRI_MAX_PLACES - 1, 1, 1, 0, 0),
+                // Tasks exceed PETRI_MAX_TRANSITIONS.
+                (
+                    PETRI_MAX_TRANSITIONS + 1,
+                    0,
+                    PETRI_MAX_TRANSITIONS + 1,
+                    PETRI_MAX_TRANSITIONS + 1,
+                    0,
+                    0,
+                ),
+                // Edges exceed PETRI_MAX_PLACES.
+                (25, PETRI_MAX_PLACES + 1, 1, 1, 24, 24),
+                // max_in_degree exceeds PETRI_MAX_INPUT_PORTS.
+                (
+                    PETRI_MAX_INPUT_PORTS + 2,
+                    PETRI_MAX_INPUT_PORTS + 1,
+                    PETRI_MAX_INPUT_PORTS + 1,
+                    1,
+                    PETRI_MAX_INPUT_PORTS + 1,
+                    1,
+                ),
+                // max_out_degree exceeds PETRI_MAX_OUTPUT_PLACES.
+                (
+                    PETRI_MAX_OUTPUT_PLACES + 2,
+                    PETRI_MAX_OUTPUT_PLACES + 1,
+                    1,
+                    PETRI_MAX_OUTPUT_PLACES + 1,
+                    1,
+                    PETRI_MAX_OUTPUT_PLACES + 1,
+                ),
+                // Synthetic PlanFork output places exceed PETRI_MAX_OUTPUT_PLACES.
+                (
+                    PETRI_MAX_OUTPUT_PLACES + 1,
+                    0,
+                    PETRI_MAX_OUTPUT_PLACES + 1,
+                    PETRI_MAX_OUTPUT_PLACES + 1,
+                    0,
+                    0,
+                ),
+                // Synthetic PlanJoin input ports exceed PETRI_MAX_INPUT_PORTS (with roots <= 64 and degrees <= 64).
+                (
+                    PETRI_MAX_INPUT_PORTS + 3,
+                    PETRI_MAX_INPUT_PORTS + 1,
+                    2,
+                    PETRI_MAX_INPUT_PORTS + 1,
+                    1,
+                    33,
+                ),
+                // Tasks + synthetic fork/join transitions exceed PETRI_MAX_TRANSITIONS.
+                (PETRI_MAX_TRANSITIONS, PETRI_MAX_TRANSITIONS - 2, 2, 2, 1, 1),
+                // 2 + edges exceeds PETRI_MAX_PLACES.
+                (20, PETRI_MAX_PLACES - 1, 1, 1, 19, 19),
             ];
-            for (tasks, edges, roots, leaves, max_in, max_out) in cases {
+            for (tasks, edges, roots, leaves, max_in, max_out) in valid_but_uncompilable {
                 let topo = PlanTopology::try_new(tasks, edges, roots, leaves, max_in, max_out);
+                assert!(
+                    topo.is_ok(),
+                    "expected valid topology for ({tasks}, {edges}, {roots}, {leaves}, {max_in}, {max_out})"
+                );
                 assert_eq!(topo.ok().and_then(compiled_net_budget), None);
             }
         }
@@ -414,15 +622,26 @@ mod proptests {
             max_in in 0usize..=70,
             max_out in 0usize..=70,
         ) {
-            if let Ok(topo) = PlanTopology::try_new(tasks, edges, roots, leaves, max_in, max_out)
-                && let Some(budget) = compiled_net_budget(topo)
-            {
-                prop_assert!(*budget.places() >= 2);
-                prop_assert!(*budget.places() <= PETRI_MAX_PLACES);
-                prop_assert!(*budget.transitions() >= 1);
-                prop_assert!(*budget.transitions() <= PETRI_MAX_TRANSITIONS);
-                prop_assert!(max_in <= PETRI_MAX_INPUT_PORTS);
-                prop_assert!(max_out <= PETRI_MAX_OUTPUT_PLACES);
+            if let Ok(topo) = PlanTopology::try_new(tasks, edges, roots, leaves, max_in, max_out) {
+                if tasks == 0 {
+                    prop_assert_eq!(edges, 0);
+                    prop_assert_eq!(roots, 0);
+                    prop_assert_eq!(leaves, 0);
+                } else if edges == 0 {
+                    prop_assert_eq!(roots, tasks);
+                    prop_assert_eq!(leaves, tasks);
+                } else {
+                    prop_assert!(roots >= 1 && roots < tasks);
+                    prop_assert!(leaves >= 1 && leaves < tasks);
+                }
+                if let Some(budget) = compiled_net_budget(topo) {
+                    prop_assert!(*budget.places() >= 2);
+                    prop_assert!(*budget.places() <= PETRI_MAX_PLACES);
+                    prop_assert!(*budget.transitions() >= 1);
+                    prop_assert!(*budget.transitions() <= PETRI_MAX_TRANSITIONS);
+                    prop_assert!(max_in <= PETRI_MAX_INPUT_PORTS);
+                    prop_assert!(max_out <= PETRI_MAX_OUTPUT_PLACES);
+                }
             }
         }
 
