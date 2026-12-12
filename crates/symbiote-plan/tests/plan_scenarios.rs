@@ -254,6 +254,14 @@ tasks:
         )?),
         Err(PlanParseError::YamlSyntax { line: 6, .. })
     ));
+    // Malformed nested `git_prerequisites` mapping must not swallow `depends_on`.
+    assert!(matches!(
+        parse_plan_yaml(&PlanYaml::try_new(
+            "tasks:\n- id: T-A\n  title: Build\n  status: error\n- id: T-B\n  title: Publish\n  status: pending\n  git_prerequisites:\n    depends_on: [T-A]\n"
+                .to_owned()
+        )?),
+        Err(PlanParseError::YamlSyntax { line: 9, .. })
+    ));
     Ok(())
 }
 

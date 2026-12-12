@@ -573,8 +573,8 @@ fn parse_task_field(
             })?;
         }
         _ => {
-            // `git_prerequisites`: validate block or empty inline sequence and ignore metadata.
-            skip_nested_sequence(cursor, line_no, raw_val, field_indent)?;
+            // `git_prerequisites`: strictly validate nested prerequisite mappings.
+            parse_git_prerequisites(cursor, line_no, raw_val, field_indent)?;
         }
     }
 
@@ -1269,7 +1269,7 @@ fn parse_inline_depends_on(
     parse_inline_depends_item(&trimmed[start..], line_no, out)
 }
 
-fn skip_nested_sequence(
+fn parse_git_prerequisites(
     cursor: &mut LineCursor<'_>,
     line_no: usize,
     raw_val: &str,
@@ -1286,15 +1286,18 @@ fn skip_nested_sequence(
         });
     }
 
+    let mut seq_indent: Option<usize> = None;
+    let mut count = 0usize;
+
     loop {
         cursor.skip_ignorable();
-        let Some((sub_line, line_text)) = cursor.peek() else {
+        let Some((item_line, line_text)) = cursor.peek() else {
             break;
         };
         if line_text.trim() == "..." {
             break;
         }
-        let indent = leading_spaces(line_text, sub_line)?;
+        let indent = leading_spaces(line_text, item_line)?;
         let content = &line_text[indent..];
         if indent < field_indent {
             break;
@@ -1302,7 +1305,151 @@ fn skip_nested_sequence(
         if indent == field_indent && !(content == "-" || content.starts_with("- ")) {
             break;
         }
+        let expected_indent = if let Some(si) = seq_indent {
+            si
+        } else {
+            if !(content == "-" || content.starts_with("- ")) {
+                return Err(PlanParseError::YamlSyntax {
+                    line: item_line,
+                    detail: "expected `- ` sequence entry under `git_prerequisites`".to_owned(),
+                });
+            }
+            seq_indent = Some(indent);
+            indent
+        };
+        if indent != expected_indent {
+            return Err(PlanParseError::YamlSyntax {
+                line: item_line,
+                detail: "inconsistent indentation in `git_prerequisites` sequence".to_owned(),
+            });
+        }
+        if !(content == "-" || content.starts_with("- ")) {
+            return Err(PlanParseError::YamlSyntax {
+                line: item_line,
+                detail: "expected `- ` sequence entry under `git_prerequisites`".to_owned(),
+            });
+        }
+        if count >= MAX_DEPENDS_PER_TASK {
+            return Err(PlanParseError::InvalidFieldValue {
+                line: item_line,
+                field: "git_prerequisites",
+                detail: alloc::format!(
+                    "declared more than maximum {MAX_DEPENDS_PER_TASK} git prerequisites"
+                ),
+            });
+        }
+        count += 1;
         cursor.advance();
+        parse_git_prerequisite_entry(cursor, item_line, line_text, expected_indent)?;
+    }
+
+    Ok(())
+}
+
+fn parse_git_prerequisite_entry(
+    cursor: &mut LineCursor<'_>,
+    start_line: usize,
+    first_line: &str,
+    seq_indent: usize,
+) -> Result<(), PlanParseError> {
+    let after_dash = first_line[seq_indent..].strip_prefix('-').unwrap_or("");
+    let mut seen_keys: BTreeSet<&'static str> = BTreeSet::new();
+    let mut entry_indent: Option<usize> = None;
+
+    let first_inline = after_dash.trim_start();
+    if !first_inline.is_empty() && !first_inline.starts_with('#') {
+        let inline_indent = seq_indent + 2;
+        entry_indent = Some(inline_indent);
+        parse_git_prerequisite_field(
+            cursor,
+            start_line,
+            first_inline,
+            inline_indent,
+            &mut seen_keys,
+        )?;
+    }
+
+    loop {
+        cursor.skip_ignorable();
+        let Some((line_no, line_text)) = cursor.peek() else {
+            break;
+        };
+        if line_text.trim() == "..." {
+            break;
+        }
+        let indent = leading_spaces(line_text, line_no)?;
+        let content = &line_text[indent..];
+        if indent <= seq_indent {
+            break;
+        }
+        let expected_indent = if let Some(ei) = entry_indent {
+            ei
+        } else {
+            entry_indent = Some(indent);
+            indent
+        };
+        if indent != expected_indent {
+            return Err(PlanParseError::YamlSyntax {
+                line: line_no,
+                detail: "inconsistent indentation inside `git_prerequisites` entry".to_owned(),
+            });
+        }
+        cursor.advance();
+        parse_git_prerequisite_field(cursor, line_no, content, expected_indent, &mut seen_keys)?;
+    }
+
+    if !seen_keys.contains("id") {
+        return Err(PlanParseError::InvalidFieldValue {
+            line: start_line,
+            field: "git_prerequisites",
+            detail: "prerequisite entry is missing required field `id`".to_owned(),
+        });
+    }
+
+    Ok(())
+}
+
+fn parse_git_prerequisite_field(
+    cursor: &mut LineCursor<'_>,
+    line_no: usize,
+    content: &str,
+    entry_indent: usize,
+    seen_keys: &mut BTreeSet<&'static str>,
+) -> Result<(), PlanParseError> {
+    let (raw_key, raw_val) = split_key_value(content, line_no)?;
+    let key = match raw_key {
+        "id" => "id",
+        "revision" => "revision",
+        "first_consumer" => "first_consumer",
+        _ => {
+            return Err(PlanParseError::InvalidFieldValue {
+                line: line_no,
+                field: "git_prerequisites",
+                detail: alloc::format!("unknown prerequisite field `{raw_key}`"),
+            });
+        }
+    };
+    if !seen_keys.insert(key) {
+        return Err(PlanParseError::InvalidFieldValue {
+            line: line_no,
+            field: "git_prerequisites",
+            detail: alloc::format!("duplicate prerequisite field `{key}`"),
+        });
+    }
+
+    let val = parse_scalar(cursor, line_no, raw_val, entry_indent)?;
+    if key == "id" {
+        let _id = TaskId::try_new(val).map_err(|err| PlanParseError::InvalidFieldValue {
+            line: line_no,
+            field: "git_prerequisites",
+            detail: err.to_string(),
+        })?;
+    } else {
+        let _rev = TaskBranch::try_new(val).map_err(|err| PlanParseError::InvalidFieldValue {
+            line: line_no,
+            field: "git_prerequisites",
+            detail: err.to_string(),
+        })?;
     }
     Ok(())
 }
@@ -1536,6 +1683,47 @@ tasks:
                     .and_then(|t| t.description().map(TaskDescription::as_str)),
                 Some("alpha beta")
             );
+            Ok(())
+        }
+
+        #[test]
+        fn parses_valid_git_prerequisites_variants() -> TestResult {
+            let bare_dash_and_dots = "\
+tasks:
+- id: T-1
+  title: Prereqs bare dash and dots
+  status: pending
+  git_prerequisites:
+  - id: T-0
+    revision: 1111
+  -
+    id: T-2
+    revision: 2222
+    first_consumer: 2222
+...
+";
+            assert_eq!(TaskGraph::from_str(bare_dash_and_dots)?.len(), 1);
+
+            let empty_before_dots = "\
+tasks:
+- id: T-1
+  title: Empty prereqs before dots
+  status: pending
+  git_prerequisites:
+...
+";
+            assert_eq!(TaskGraph::from_str(empty_before_dots)?.len(), 1);
+
+            let indented_prereqs_followed_by_field = "\
+tasks:
+- id: T-1
+  title: Indented prereqs followed by status
+  git_prerequisites:
+    - id: T-0
+      revision: 1111
+  status: pending
+";
+            assert_eq!(TaskGraph::from_str(indented_prereqs_followed_by_field)?.len(), 1);
             Ok(())
         }
 
@@ -1947,6 +2135,87 @@ tasks:
                     .and_then(|t| t.description().map(|d| d.as_str().to_string()))),
                 Some(String::from("line one\n\tindented tab"))
             );
+        }
+
+        #[test]
+        fn rejects_malformed_nested_git_prerequisites() {
+            // Astra High-severity repro: mapping under `git_prerequisites:` must never swallow `depends_on`.
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-A\n  title: Build\n  status: error\n- id: T-B\n  title: Publish\n  status: pending\n  git_prerequisites:\n    depends_on: [T-A]\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 9, .. })
+            ));
+            // Non-dash line after a valid prerequisite item at sequence indent.
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_prerequisites:\n    - id: T-0\n    depends_on: [T-0]\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 7, .. })
+            ));
+            // Inconsistent indentation between prerequisite sequence items.
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_prerequisites:\n    - id: T-0\n   - id: T-2\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 7, .. })
+            ));
+            // Inconsistent indentation inside one prerequisite mapping.
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_prerequisites:\n  - id: 'T-0'\n     revision: 1111\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 7, .. })
+            ));
+            // Scalar entry instead of mapping.
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_prerequisites:\n  - not_a_mapping\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 6, .. })
+            ));
+            // Unknown field, duplicate field, missing required `id`, invalid `id`, invalid `revision`.
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_prerequisites:\n  - id: T-0\n    depends_on: [T-0]\n"
+                ),
+                Err(PlanParseError::InvalidFieldValue { line: 7, field: "git_prerequisites", .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_prerequisites:\n  - id: T-0\n    id: T-2\n"
+                ),
+                Err(PlanParseError::InvalidFieldValue { line: 7, field: "git_prerequisites", .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_prerequisites:\n  - revision: 1111\n"
+                ),
+                Err(PlanParseError::InvalidFieldValue { line: 6, field: "git_prerequisites", .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_prerequisites:\n  - id: 'bad id'\n"
+                ),
+                Err(PlanParseError::InvalidFieldValue { line: 6, field: "git_prerequisites", .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_prerequisites:\n  - id: T-0\n    revision: ''\n"
+                ),
+                Err(PlanParseError::InvalidFieldValue { line: 7, field: "git_prerequisites", .. })
+            ));
+            // Exceeding MAX_DEPENDS_PER_TASK prerequisite entries fails while streaming.
+            let mut too_many = String::from(
+                "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_prerequisites:\n",
+            );
+            for i in 0..=MAX_DEPENDS_PER_TASK {
+                let _ = writeln!(too_many, "  - id: P-{i}\n    revision: 1111");
+            }
+            assert!(matches!(
+                TaskGraph::from_str(&too_many),
+                Err(PlanParseError::InvalidFieldValue { field: "git_prerequisites", .. })
+            ));
         }
 
         #[test]

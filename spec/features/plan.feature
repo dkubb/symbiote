@@ -32,7 +32,7 @@ Feature: Plan YAML to Validated WorkflowNet Compilation
     @PLAN-04
     Scenario: parse_plan_yaml parses valid dag-chart YAML and fails closed on invalid input
       Given valid YAML containing plain, single-quoted, double-quoted, and block scalars plus depends_on, error, evidence, git revisions, and git_prerequisites
-      And invalid YAML missing tasks or containing unknown fields, duplicate fields, or syntax errors
+      And invalid YAML missing tasks or containing unknown fields, duplicate fields, malformed nested prerequisites, or syntax errors
       When parse_plan_yaml runs on each document
       Then valid YAML produces a topologically ordered TaskGraph preserving all PlanTask execution fields while validating auxiliary dag-chart metadata
       And every malformed or unknown-field YAML document fails closed with PlanParseError
