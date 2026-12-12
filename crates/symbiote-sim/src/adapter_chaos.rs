@@ -25,7 +25,7 @@ use symbiote_petri::{
 use symbiote_runtime::{
     ArtifactDigest, ArtifactLookup, ArtifactStatus, ArtifactStore, ArtifactStoreError, Coordinator,
     DeterministicEnv, DispatchedJob, EventLogStore, InMemoryArtifactStore, RuntimeError, TickKind,
-    TickOutcome, WorkerError, WorkerPort, WorkerReport,
+    TickOutcome, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
@@ -141,6 +141,18 @@ impl<W: WorkerPort<String>> WorkerPort<String> for SharedWorker<W> {
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
         self.0.borrow_mut().poll_report()
     }
+
+    fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+        self.0.borrow_mut().poll_durable_report()
+    }
+
+    fn acknowledge_report(&mut self, job: JobId) {
+        self.0.borrow_mut().acknowledge_report(job);
+    }
+
+    fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+        self.0.borrow().job_ownership(job)
+    }
 }
 
 #[derive(Debug)]
@@ -149,6 +161,7 @@ struct DelayState {
     inject_delays: bool,
     empty_polls_remaining: usize,
     buffered: Option<WorkerReport<String>>,
+    unacked: Option<WorkerReport<String>>,
 }
 
 /// Async empty-poll delay wrapper over [`SharedWorker`] injecting `0..=2`
@@ -175,6 +188,7 @@ impl<W> DelayedSharedWorker<W> {
                 inject_delays,
                 empty_polls_remaining: 0,
                 buffered: None,
+                unacked: None,
             })),
         }
     }
@@ -191,6 +205,9 @@ impl<W: WorkerPort<String>> WorkerPort<String> for DelayedSharedWorker<W> {
 
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
         let mut state = self.delay.borrow_mut();
+        if let Some(report) = state.unacked.take() {
+            return Some(report);
+        }
         if state.buffered.is_some() {
             if state.empty_polls_remaining > 0 {
                 state.empty_polls_remaining -= 1;
@@ -208,6 +225,35 @@ impl<W: WorkerPort<String>> WorkerPort<String> for DelayedSharedWorker<W> {
             }
         }
         Some(report)
+    }
+
+    fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+        if let Some(report) = self.delay.borrow().unacked.as_ref() {
+            return Some(report.clone());
+        }
+        let next = self.poll_report()?;
+        self.delay.borrow_mut().unacked = Some(next.clone());
+        Some(next)
+    }
+
+    fn acknowledge_report(&mut self, job: JobId) {
+        let mut state = self.delay.borrow_mut();
+        if state.unacked.as_ref().is_some_and(|report| report.job_id() == job) {
+            state.unacked = None;
+        }
+        drop(state);
+        self.inner.acknowledge_report(job);
+    }
+
+    fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+        let state = self.delay.borrow();
+        if state.unacked.as_ref().is_some_and(|report| report.job_id() == job)
+            || state.buffered.as_ref().is_some_and(|report| report.job_id() == job)
+        {
+            return WorkerJobOwnership::Owned;
+        }
+        drop(state);
+        self.inner.job_ownership(job)
     }
 }
 

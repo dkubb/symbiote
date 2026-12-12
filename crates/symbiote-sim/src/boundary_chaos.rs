@@ -18,7 +18,7 @@ use symbiote_petri::{
 };
 use symbiote_runtime::{
     Coordinator, DeterministicEnv, DispatchedJob, EventLogStore, ExpansionProposal, RuntimeError,
-    TickKind, TickOutcome, WorkerError, WorkerPort, WorkerReport,
+    TickKind, TickOutcome, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
@@ -2068,6 +2068,7 @@ struct AdversarialLoopWorker {
     profile: FaultProfile,
     in_flight: Vec<LoopInFlight>,
     ready_reports: VecDeque<WorkerReport<String>>,
+    unacked_report: Option<WorkerReport<String>>,
     retry_counts: BTreeMap<(symbiote_kernel::ScopeInstanceId, TransitionId), usize>,
     forced_chain_done: bool,
     child_splices_done: BTreeSet<symbiote_kernel::ScopeInstanceId>,
@@ -2080,6 +2081,7 @@ impl AdversarialLoopWorker {
             profile,
             in_flight: Vec::new(),
             ready_reports: VecDeque::new(),
+            unacked_report: None,
             retry_counts: BTreeMap::new(),
             forced_chain_done: false,
             child_splices_done: BTreeSet::new(),
@@ -2087,7 +2089,9 @@ impl AdversarialLoopWorker {
     }
 
     fn has_pending_work(&self) -> bool {
-        !self.ready_reports.is_empty() || !self.in_flight.is_empty()
+        self.unacked_report.is_some()
+            || !self.ready_reports.is_empty()
+            || !self.in_flight.is_empty()
     }
 
     fn notify_job_retried(&mut self, superseded: JobId) {
@@ -2241,7 +2245,36 @@ impl WorkerPort<String> for AdversarialLoopWorker {
     }
 
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+        if let Some(report) = self.unacked_report.take() {
+            return Some(report);
+        }
         self.ready_reports.pop_front()
+    }
+
+    fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+        if let Some(report) = self.unacked_report.as_ref() {
+            return Some(report.clone());
+        }
+        let next = self.ready_reports.pop_front()?;
+        self.unacked_report = Some(next.clone());
+        Some(next)
+    }
+
+    fn acknowledge_report(&mut self, job: JobId) {
+        if self.unacked_report.as_ref().is_some_and(|report| report.job_id() == job) {
+            self.unacked_report = None;
+        }
+    }
+
+    fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+        if self.unacked_report.as_ref().is_some_and(|report| report.job_id() == job)
+            || self.ready_reports.iter().any(|report| report.job_id() == job)
+            || self.in_flight.iter().any(|entry| entry.job.job_id == job)
+        {
+            WorkerJobOwnership::Owned
+        } else {
+            WorkerJobOwnership::Unknown
+        }
     }
 }
 

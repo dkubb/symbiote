@@ -7,7 +7,9 @@ use symbiote_kernel::{
     CapabilityId, FailureKind, JobId, RetrySafetyEvidence, RetryWitnessId, ScopeInstanceId,
 };
 use symbiote_petri::{GuardTag, MAX_PLACES, TransitionId};
-use symbiote_runtime::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};
+use symbiote_runtime::{
+    DispatchedJob, ExpansionProposal, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
+};
 
 use crate::fault::{FaultProfile, Percent};
 use crate::rng::{SimRng, SimSeed};
@@ -114,6 +116,7 @@ pub struct SimWorker {
     scope_expansions: BTreeMap<CapabilityId, ExpansionProposal>,
     in_flight: Vec<InFlightJob>,
     ready_reports: VecDeque<WorkerReport<String>>,
+    unacked_report: Option<WorkerReport<String>>,
     expanded_capabilities: BTreeSet<CapabilityId>,
     expanded_scopes: BTreeSet<(ScopeInstanceId, CapabilityId)>,
     cancel_requested_jobs: BTreeSet<JobId>,
@@ -143,6 +146,7 @@ impl SimWorker {
             scope_expansions: BTreeMap::new(),
             in_flight: Vec::new(),
             ready_reports: VecDeque::new(),
+            unacked_report: None,
             expanded_capabilities: BTreeSet::new(),
             expanded_scopes: BTreeSet::new(),
             cancel_requested_jobs: BTreeSet::new(),
@@ -291,11 +295,13 @@ impl SimWorker {
         self.explicit_policy_retries
     }
 
-    /// Return `true` when queued reports or in-flight `Job`s remain in this worker.
+    /// Return `true` when unacknowledged reports, queued reports, or in-flight `Job`s remain in this worker.
     #[inline]
     #[must_use]
     pub fn has_pending_work(&self) -> bool {
-        !self.ready_reports.is_empty() || !self.in_flight.is_empty()
+        self.unacked_report.is_some()
+            || !self.ready_reports.is_empty()
+            || !self.in_flight.is_empty()
     }
 
     /// Notify this worker that `superseded` moved to `JobPhase::Retried` and optionally
@@ -668,7 +674,36 @@ impl WorkerPort<String> for SimWorker {
     }
 
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+        if let Some(report) = self.unacked_report.take() {
+            return Some(report);
+        }
         self.ready_reports.pop_front()
+    }
+
+    fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+        if let Some(report) = self.unacked_report.as_ref() {
+            return Some(report.clone());
+        }
+        let next = self.ready_reports.pop_front()?;
+        self.unacked_report = Some(next.clone());
+        Some(next)
+    }
+
+    fn acknowledge_report(&mut self, job: JobId) {
+        if self.unacked_report.as_ref().is_some_and(|report| report.job_id() == job) {
+            self.unacked_report = None;
+        }
+    }
+
+    fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+        if self.unacked_report.as_ref().is_some_and(|report| report.job_id() == job)
+            || self.ready_reports.iter().any(|report| report.job_id() == job)
+            || self.in_flight.iter().any(|entry| entry.job.job_id == job)
+        {
+            WorkerJobOwnership::Owned
+        } else {
+            WorkerJobOwnership::Unknown
+        }
     }
 }
 
@@ -678,7 +713,9 @@ mod tests {
     use symbiote_context::{Context, EffectiveInput};
     use symbiote_kernel::{CapabilityId, FailureKind, JobId, ROOT_SCOPE_ID};
     use symbiote_petri::{GuardTag, TransitionId};
-    use symbiote_runtime::{DispatchedJob, ExpansionProposal, WorkerPort, WorkerReport};
+    use symbiote_runtime::{
+        DispatchedJob, ExpansionProposal, WorkerJobOwnership, WorkerPort, WorkerReport,
+    };
 
     use super::{CancelRaceMode, CapabilityBehavior, SimWorker};
     use crate::fault::{FaultProfile, Percent};
@@ -1257,6 +1294,42 @@ mod tests {
                 }
                 assert!(explicit_total > 0, "expected explicit_policy retry evidence to fire");
             }
+
+            #[test]
+            fn durable_poll_retains_unacknowledged_report_and_tracks_ownership() {
+                let mut worker = SimWorker::new(SimSeed(7), FaultProfile::clean());
+                let j1 = JobId::const_new::<1>();
+                let other = JobId::const_new::<99>();
+
+                assert_eq!(worker.job_ownership(j1), WorkerJobOwnership::Unknown);
+                assert_eq!(worker.poll_durable_report(), None);
+                worker.acknowledge_report(j1);
+
+                assert_eq!(worker.dispatch(dispatched(1, 1, 1)), Ok(()));
+                assert_eq!(worker.job_ownership(j1), WorkerJobOwnership::Owned);
+                assert_eq!(worker.job_ownership(other), WorkerJobOwnership::Unknown);
+                assert_eq!(worker.step_delivery(), 1);
+
+                let started = WorkerReport::Started { job: j1 };
+                assert_eq!(worker.poll_durable_report(), Some(started.clone()));
+                assert_eq!(worker.poll_durable_report(), Some(started.clone()));
+                worker.acknowledge_report(other);
+                assert_eq!(worker.poll_durable_report(), Some(started));
+                worker.acknowledge_report(j1);
+                assert_eq!(worker.step_delivery(), 1);
+
+                let succeeded = worker.poll_durable_report();
+                assert!(
+                    matches!(succeeded, Some(WorkerReport::Succeeded { job, .. }) if job == j1)
+                );
+                assert!(worker.has_pending_work());
+                assert_eq!(worker.job_ownership(j1), WorkerJobOwnership::Owned);
+                assert_eq!(worker.poll_durable_report(), succeeded);
+                assert_eq!(worker.poll_report(), succeeded);
+                assert!(!worker.has_pending_work());
+                assert_eq!(worker.job_ownership(j1), WorkerJobOwnership::Unknown);
+                assert_eq!(worker.poll_durable_report(), None);
+            }
         }
     }
 }
@@ -1267,7 +1340,7 @@ mod proptests {
     use symbiote_context::{Context, EffectiveInput};
     use symbiote_kernel::{CapabilityId, JobId, ROOT_SCOPE_ID};
     use symbiote_petri::{GuardTag, TransitionId};
-    use symbiote_runtime::{DispatchedJob, WorkerPort, WorkerReport};
+    use symbiote_runtime::{DispatchedJob, WorkerJobOwnership, WorkerPort, WorkerReport};
 
     use super::{CapabilityBehavior, SimWorker};
     use crate::fault::FaultProfile;
@@ -1430,6 +1503,39 @@ mod proptests {
                     reports
                 };
                 prop_assert_eq!(run_once(seed), run_once(seed));
+            }
+
+            #[test]
+            fn durable_poll_redelivers_until_acknowledged_for_any_job_id(raw_job in 1u64..=10_000) {
+                if let Ok(job_id) = JobId::try_new(raw_job) {
+                    let mut worker = SimWorker::new(SimSeed(raw_job), FaultProfile::clean());
+                    let job = DispatchedJob {
+                        job_id,
+                        scope: ROOT_SCOPE_ID,
+                        transition: TransitionId::const_new::<1>(),
+                        input: EffectiveInput::new(
+                            CapabilityId::const_new::<1>(),
+                            Context::empty(),
+                        ),
+                    };
+                    prop_assert_eq!(worker.job_ownership(job_id), WorkerJobOwnership::Unknown);
+                    prop_assert_eq!(worker.dispatch(job), Ok(()));
+                    prop_assert_eq!(worker.job_ownership(job_id), WorkerJobOwnership::Owned);
+                    let _ = worker.step_delivery();
+                    let started = worker.poll_durable_report();
+                    prop_assert_eq!(started.clone(), Some(WorkerReport::Started { job: job_id }));
+                    prop_assert_eq!(worker.poll_durable_report(), started);
+                    worker.acknowledge_report(job_id);
+                    let _ = worker.step_delivery();
+                    let terminal = worker.poll_durable_report();
+                    prop_assert!(terminal.is_some());
+                    prop_assert_eq!(worker.poll_durable_report(), terminal);
+                    prop_assert!(worker.has_pending_work());
+                    prop_assert_eq!(worker.job_ownership(job_id), WorkerJobOwnership::Owned);
+                    worker.acknowledge_report(job_id);
+                    prop_assert!(!worker.has_pending_work());
+                    prop_assert_eq!(worker.job_ownership(job_id), WorkerJobOwnership::Unknown);
+                }
             }
         }
     }
