@@ -11,36 +11,279 @@ use symbiote_petri::{GuardTag, WorkflowNet};
 use symbiote_runtime::{DispatchedJob, ExpansionProposal};
 
 /// External 1:1 JSON wire DTO representing a provider's structured `Job` response.
-#[derive(
-    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
-)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub struct ProviderResponseDto {
     /// Raw output tag mapped into [`GuardTag`] (`1..=1024`).
     pub outcome: u16,
     /// Bounded sequence of `Context` items appended to the `Job`'s derived `Context`.
     pub context_delta: Vec<String>,
     /// Optional dynamic `Splice` expansion proposed by the provider.
-    #[serde(default)]
+    #[schemars(default)]
     pub expansion: Option<ExpansionDto>,
 }
 
 /// External 1:1 JSON wire DTO for a provider-proposed dynamic `Splice` expansion.
-#[derive(
-    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
-)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub enum ExpansionDto {
     /// Reference to a named `Pattern` registered in a `PatternCatalog`.
     PatternRef {
         /// Raw `PatternId` string validated through [`PatternId::try_new`].
         id: String,
         /// Optional raw `PatternVersion` validated through [`PatternVersion::try_new`].
-        #[serde(default)]
+        #[schemars(default)]
         version: Option<u16>,
     },
     /// Untrusted inline JSON value validated strictly through [`WorkflowNet::try_new`].
     InlineWorkflow(serde_json::Value),
+}
+
+pub(crate) struct StrictJsonValue(pub(crate) serde_json::Value);
+
+impl<'de> serde::Deserialize<'de> for StrictJsonValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct StrictJsonVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for StrictJsonVisitor {
+            type Value = StrictJsonValue;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(serde_json::Value::Bool(v)))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(serde_json::Value::Number(v.into())))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(serde_json::Value::Number(v.into())))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                serde_json::Number::from_f64(v)
+                    .map(|n| StrictJsonValue(serde_json::Value::Number(n)))
+                    .ok_or_else(|| E::custom("non-finite JSON number"))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(serde_json::Value::String(v.to_owned())))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(serde_json::Value::Null))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element::<StrictJsonValue>()? {
+                    items.push(item.0);
+                }
+                Ok(StrictJsonValue(serde_json::Value::Array(items)))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut obj = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if obj.contains_key(&key) {
+                        return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
+                    }
+                    let value = map.next_value::<StrictJsonValue>()?;
+                    drop(obj.insert(key, value.0));
+                }
+                Ok(StrictJsonValue(serde_json::Value::Object(obj)))
+            }
+        }
+
+        deserializer.deserialize_any(StrictJsonVisitor)
+    }
+}
+
+pub(crate) fn parse_strict_json_value(input: &str) -> Result<serde_json::Value, serde_json::Error> {
+    serde_json::from_str::<StrictJsonValue>(input).map(|strict| strict.0)
+}
+
+impl<'de> serde::Deserialize<'de> for ProviderResponseDto {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ProviderResponseVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ProviderResponseVisitor {
+            type Value = ProviderResponseDto;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a ProviderResponseDto JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                const FIELDS: &[&str] = &["outcome", "context_delta", "expansion"];
+                let mut outcome: Option<u16> = None;
+                let mut context_delta: Option<Vec<String>> = None;
+                let mut expansion: Option<Option<ExpansionDto>> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "outcome" => {
+                            if outcome.is_some() {
+                                return Err(serde::de::Error::duplicate_field("outcome"));
+                            }
+                            outcome = Some(map.next_value()?);
+                        }
+                        "context_delta" => {
+                            if context_delta.is_some() {
+                                return Err(serde::de::Error::duplicate_field("context_delta"));
+                            }
+                            context_delta = Some(map.next_value()?);
+                        }
+                        "expansion" => {
+                            if expansion.is_some() {
+                                return Err(serde::de::Error::duplicate_field("expansion"));
+                            }
+                            expansion = Some(map.next_value()?);
+                        }
+                        other => return Err(serde::de::Error::unknown_field(other, FIELDS)),
+                    }
+                }
+
+                let outcome = outcome.ok_or_else(|| serde::de::Error::missing_field("outcome"))?;
+                let context_delta = context_delta
+                    .ok_or_else(|| serde::de::Error::missing_field("context_delta"))?;
+                Ok(ProviderResponseDto {
+                    outcome,
+                    context_delta,
+                    expansion: expansion.unwrap_or(None),
+                })
+            }
+        }
+
+        deserializer.deserialize_map(ProviderResponseVisitor)
+    }
+}
+
+struct PatternRefObject {
+    id: String,
+    version: Option<u16>,
+}
+
+impl<'de> serde::Deserialize<'de> for PatternRefObject {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct PatternRefVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for PatternRefVisitor {
+            type Value = PatternRefObject;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a PatternRef JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                const FIELDS: &[&str] = &["id", "version"];
+                let mut id: Option<String> = None;
+                let mut version: Option<Option<u16>> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "id" => {
+                            if id.is_some() {
+                                return Err(serde::de::Error::duplicate_field("id"));
+                            }
+                            id = Some(map.next_value()?);
+                        }
+                        "version" => {
+                            if version.is_some() {
+                                return Err(serde::de::Error::duplicate_field("version"));
+                            }
+                            version = Some(map.next_value()?);
+                        }
+                        other => return Err(serde::de::Error::unknown_field(other, FIELDS)),
+                    }
+                }
+
+                let id = id.ok_or_else(|| serde::de::Error::missing_field("id"))?;
+                Ok(PatternRefObject { id, version: version.unwrap_or(None) })
+            }
+        }
+
+        deserializer.deserialize_map(PatternRefVisitor)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ExpansionDto {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ExpansionVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ExpansionVisitor {
+            type Value = ExpansionDto;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an ExpansionDto JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                const VARIANTS: &[&str] = &["PatternRef", "InlineWorkflow"];
+                let Some(key) = map.next_key::<String>()? else {
+                    return Err(serde::de::Error::custom(
+                        "expected externally tagged ExpansionDto object",
+                    ));
+                };
+                let parsed = match key.as_str() {
+                    "PatternRef" => {
+                        let pr = map.next_value::<PatternRefObject>()?;
+                        ExpansionDto::PatternRef { id: pr.id, version: pr.version }
+                    }
+                    "InlineWorkflow" => {
+                        let strict = map.next_value::<StrictJsonValue>()?;
+                        ExpansionDto::InlineWorkflow(strict.0)
+                    }
+                    other => return Err(serde::de::Error::unknown_variant(other, VARIANTS)),
+                };
+                if let Some(extra) = map.next_key::<String>()? {
+                    if extra == key {
+                        return Err(serde::de::Error::custom(format!("duplicate field `{extra}`")));
+                    }
+                    return Err(serde::de::Error::custom(format!(
+                        "unexpected extra variant field `{extra}` in ExpansionDto"
+                    )));
+                }
+                Ok(parsed)
+            }
+        }
+
+        deserializer.deserialize_map(ExpansionVisitor)
+    }
 }
 
 /// Validated internal domain output translated from a [`ProviderResponseDto`].
@@ -172,6 +415,7 @@ pub fn parse_provider_response(raw_text: &str) -> Result<ParsedProviderOutput, P
             Some(ExpansionProposal::PatternRef { id: pattern_id, version: pattern_version })
         }
         Some(ExpansionDto::InlineWorkflow(raw_workflow)) => {
+            validate_workflow_net_object_shapes(&raw_workflow)?;
             let workflow: WorkflowNet<CapabilityId, GuardTag> =
                 serde_json::from_value(raw_workflow)
                     .map_err(|err| ParseError::InvalidInlineWorkflow(err.to_string()))?;
@@ -180,6 +424,51 @@ pub fn parse_provider_response(raw_text: &str) -> Result<ParsedProviderOutput, P
     };
 
     Ok(ParsedProviderOutput { outcome, context_delta, expansion })
+}
+
+fn validate_workflow_net_object_shapes(value: &serde_json::Value) -> Result<(), ParseError> {
+    let Some(wf_obj) = value.as_object() else {
+        return Err(ParseError::InvalidInlineWorkflow(
+            "expected JSON object for WorkflowNet".to_owned(),
+        ));
+    };
+    if let Some(net_val) = wf_obj.get("net") {
+        let Some(net_obj) = net_val.as_object() else {
+            return Err(ParseError::InvalidInlineWorkflow(
+                "expected JSON object for PetriNet".to_owned(),
+            ));
+        };
+        if let Some(transitions) = net_obj.get("transitions").and_then(serde_json::Value::as_array)
+        {
+            for transition in transitions {
+                let Some(tr_obj) = transition.as_object() else {
+                    return Err(ParseError::InvalidInlineWorkflow(
+                        "expected JSON object for Transition".to_owned(),
+                    ));
+                };
+                if let Some(inputs) = tr_obj.get("inputs").and_then(serde_json::Value::as_array) {
+                    for input in inputs {
+                        if !input.is_object() {
+                            return Err(ParseError::InvalidInlineWorkflow(
+                                "expected JSON object for InputPort".to_owned(),
+                            ));
+                        }
+                    }
+                }
+                if let Some(body) = tr_obj.get("body") {
+                    let Some(body_obj) = body.as_object() else {
+                        return Err(ParseError::InvalidInlineWorkflow(
+                            "expected JSON object for TransitionBody".to_owned(),
+                        ));
+                    };
+                    if let Some(composite) = body_obj.get("Composite") {
+                        validate_workflow_net_object_shapes(composite)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Render a deterministic structured instruction string for a [`DispatchedJob`].
@@ -468,6 +757,88 @@ mod tests {
                 parse_provider_response(bad_inline),
                 Err(ParseError::InvalidInlineWorkflow(_))
             ));
+        }
+
+        #[test]
+        fn rejects_positional_arrays_and_duplicate_keys_across_provider_boundaries() {
+            // Positional outer array (raw and fenced).
+            for raw in [
+                r#"[1,["accepted"],null]"#,
+                "```json\n[1,[\"accepted\"],null]\n```",
+                r#"{"outcome":1,"context_delta":[],"expansion":{"PatternRef":["review",1]}}"#,
+                r#"{"outcome":1,"context_delta":[],"expansion":["PatternRef",{"id":"review"}]}"#,
+                r#"{"outcome":1,"context_delta":[],"expansion":{}}"#,
+                r#"{"outcome":1,"context_delta":[],"expansion":{"Unknown":{}}}"#,
+                r#"{"outcome":1,"context_delta":[],"expansion":{"PatternRef":{"id":"review"},"InlineWorkflow":{}}}"#,
+                r#"{"outcome":1,"context_delta":[],"expansion":{"PatternRef":{"id":"review"},"PatternRef":{"id":"review"}}}"#,
+                r#"{"outcome":1,"outcome":2,"context_delta":[]}"#,
+                r#"{"outcome":1,"context_delta":[],"context_delta":["x"]}"#,
+                r#"{"outcome":1,"context_delta":[],"expansion":null,"expansion":null}"#,
+                r#"{"outcome":1,"context_delta":[],"expansion":{"PatternRef":{"id":"a","id":"b"}}}"#,
+                r#"{"outcome":1,"context_delta":[],"expansion":{"PatternRef":{"id":"a","version":1,"version":null}}}"#,
+                r#"{"outcome":1,"context_delta":[],"expansion":{"PatternRef":{"id":"a","extra":1}}}"#,
+                r#"{"outcome":1,"context_delta":[],"expansion":{"PatternRef":{}}}"#,
+                r#"{"context_delta":[]}"#,
+                r#"{"outcome":1}"#,
+            ] {
+                assert!(
+                    matches!(parse_provider_response(raw), Err(ParseError::InvalidJson(_))),
+                    "expected InvalidJson for {raw}"
+                );
+            }
+
+            // Duplicate keys inside InlineWorkflow must be rejected before Value collection.
+            let valid_wf = sequence(vec![CapabilityId::const_new::<7>()]);
+            assert!(valid_wf.is_ok());
+            if let Ok(wf) = valid_wf
+                && let Ok(wf_json) = serde_json::to_string(&wf)
+            {
+                for (first, last) in [(7, 8), (8, 7), (0, 7), (7, 0)] {
+                    let dup_wf = wf_json
+                        .replace(r#""Atomic":7"#, &format!(r#""Atomic":{first},"Atomic":{last}"#));
+                    assert_ne!(dup_wf, wf_json);
+                    let wire = format!(
+                        r#"{{"outcome":1,"context_delta":[],"expansion":{{"InlineWorkflow":{dup_wf}}}}}"#
+                    );
+                    assert!(
+                        matches!(
+                            parse_provider_response(&wire),
+                            Err(ParseError::InvalidJson(ref detail))
+                                if detail.contains("duplicate field `Atomic`")
+                        ),
+                        "expected duplicate-key rejection for [{first},{last}]"
+                    );
+                }
+            }
+
+            // Positional arrays inside InlineWorkflow (WorkflowNet, PetriNet, Transition, InputPort, TransitionBody, Composite).
+            for bad_inline_json in [
+                "false",
+                r#"[[[1,2],[[1,[[1,"dependency",null]],[2],{"Atomic":1}]]],1,2,[]]"#,
+                r#"{"net":[[1,2],[]],"entry":1,"exit":2,"terminals":[]}"#,
+                r#"{"net":{"places":[1,2],"transitions":[[1,[[1,"dependency",null]],[2],{"Atomic":1}]]},"entry":1,"exit":2,"terminals":[]}"#,
+                r#"{"net":{"places":[1,2],"transitions":[{"id":1,"inputs":[[1,"dependency",null]],"outputs":[2],"body":{"Atomic":1}}]},"entry":1,"exit":2,"terminals":[]}"#,
+                r#"{"net":{"places":[1,2],"transitions":[{"id":1,"inputs":[{"place":1,"kind":"dependency","guard":null}],"outputs":[2],"body":["Atomic",1]}]},"entry":1,"exit":2,"terminals":[]}"#,
+                r#"{"net":{"places":[1,2],"transitions":[{"id":1,"inputs":[{"place":1,"kind":"dependency","guard":null}],"outputs":[2],"body":{"Composite":false}}]},"entry":1,"exit":2,"terminals":[]}"#,
+            ] {
+                let wire = format!(
+                    r#"{{"outcome":1,"context_delta":[],"expansion":{{"InlineWorkflow":{bad_inline_json}}}}}"#
+                );
+                assert!(
+                    matches!(
+                        parse_provider_response(&wire),
+                        Err(ParseError::InvalidInlineWorkflow(_))
+                    ),
+                    "expected InvalidInlineWorkflow for {bad_inline_json}"
+                );
+            }
+
+            // Exercise all JSON primitive visitors in StrictJsonValue.
+            let strict_ok = super::super::parse_strict_json_value(
+                r#"{"b":true,"i":-4,"u":7,"f":1.5,"s":"ok","n":null,"a":[1,false]}"#,
+            );
+            assert!(strict_ok.is_ok());
+            assert!(super::super::parse_strict_json_value(r#"{"k":1,"k":2}"#).is_err());
         }
     }
 

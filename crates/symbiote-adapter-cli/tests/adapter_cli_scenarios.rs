@@ -256,10 +256,23 @@ fn acli_03_malformed_outputs_fail_closed_with_validation_rejected() {
     })
     .to_string();
 
+    let dup_version_raw = r#"{"outcome":1,"context_delta":[],"expansion":{"PatternRef":{"id":"review","version":1,"version":null}}}"#;
+    let dup_version_receipt =
+        format!(r#"{{"status":"SUCCESS","structured_output":{dup_version_raw}}}"#);
+    let dup_version_stream = format!(r#"{{"event":"result","result":{dup_version_receipt}}}"#);
+    let positional_pattern_ref =
+        r#"{"outcome":1,"context_delta":[],"expansion":{"PatternRef":["review",1]}}"#;
+    let dup_atomic_inline = r#"{"outcome":1,"context_delta":[],"expansion":{"InlineWorkflow":{"net":{"places":[1,2],"transitions":[{"id":1,"inputs":[{"place":1,"kind":"dependency","guard":null}],"outputs":[2],"body":{"Atomic":7,"Atomic":8}}]},"entry":1,"exit":2,"terminals":[]}}}"#;
+
     let bad_outputs = [
         r#"{"status":"SUCCESS","response":"not-json-at-all"}"#.to_owned(),
         r#"{"status":"SUCCESS","response":"{\"outcome\":0,\"context_delta\":[]}"}"#.to_owned(),
         invalid_inline_receipt,
+        dup_version_raw.to_owned(),
+        dup_version_receipt,
+        dup_version_stream,
+        positional_pattern_ref.to_owned(),
+        dup_atomic_inline.to_owned(),
     ];
 
     for (idx, bad_stdout) in bad_outputs.into_iter().enumerate() {
@@ -282,6 +295,7 @@ fn acli_03_malformed_outputs_fail_closed_with_validation_rejected() {
             let terminal = drive_until_quiescent(&mut coord, 16)?;
             assert_eq!(terminal, TickOutcome::Idle);
             assert!(!coord.view().is_root_exited());
+            assert_eq!(coord.view().pending_expansions().len(), 0);
             assert_eq!(
                 coord.view().job(JobId::const_new::<1>()).map(|r| r.phase),
                 Some(JobPhase::Failed)

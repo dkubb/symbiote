@@ -9,7 +9,7 @@ use core::ops::Deref;
 
 use serde_json::Value;
 
-use crate::envelope::provider_response_json_schema;
+use crate::envelope::{parse_strict_json_value, provider_response_json_schema};
 use crate::runner::{CommandArgs, CommandSpec, CommandStdin, ProgramName, WorkingDir};
 
 /// Maximum number of additional provider-specific CLI arguments permitted in [`ExtraCliArgs`].
@@ -351,7 +351,7 @@ fn extract_agy_stdout(trimmed: &str) -> Result<String, CliGatewayError> {
         return Ok(trimmed.to_owned());
     }
 
-    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+    if let Ok(Value::Object(map)) = parse_strict_json_value(trimmed) {
         if map.contains_key("event") {
             return extract_agy_ndjson(trimmed);
         }
@@ -397,7 +397,7 @@ fn extract_agy_receipt(map: &serde_json::Map<String, Value>) -> Result<String, C
 fn extract_agy_ndjson(trimmed: &str) -> Result<String, CliGatewayError> {
     let mut last_event: Option<serde_json::Map<String, Value>> = None;
     for line in trimmed.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        let value: Value = serde_json::from_str(line)
+        let value = parse_strict_json_value(line)
             .map_err(|err| CliGatewayError::MalformedProviderOutput(err.to_string()))?;
         let Some(obj) = value.as_object() else {
             return Err(CliGatewayError::MalformedProviderOutput(
@@ -428,7 +428,7 @@ fn extract_codex_stdout(trimmed: &str) -> Result<String, CliGatewayError> {
     }
 
     if !trimmed.contains('\n')
-        && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed)
+        && let Ok(Value::Object(map)) = parse_strict_json_value(trimmed)
         && !map.contains_key("type")
     {
         return Ok(trimmed.to_owned());
@@ -436,7 +436,7 @@ fn extract_codex_stdout(trimmed: &str) -> Result<String, CliGatewayError> {
 
     let mut last_text: Option<String> = None;
     for line in trimmed.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        let value: Value = serde_json::from_str(line)
+        let value = parse_strict_json_value(line)
             .map_err(|err| CliGatewayError::MalformedProviderOutput(err.to_string()))?;
         let Some(obj) = value.as_object() else {
             return Err(CliGatewayError::MalformedProviderOutput(
@@ -972,6 +972,17 @@ mod tests {
                 extract_cli_assistant_text(CliProviderKind::Agy, "{\"event\":\"x\"}\n[]"),
                 Err(CliGatewayError::MalformedProviderOutput(_))
             ));
+            // Duplicate keys in agy structured_output receipt and stream-json must fail closed.
+            let dup_receipt = r#"{"status":"SUCCESS","structured_output":{"outcome":1,"context_delta":[],"expansion":{"PatternRef":{"id":"review","version":1,"version":null}}}}"#;
+            assert!(matches!(
+                extract_cli_assistant_text(CliProviderKind::Agy, dup_receipt),
+                Err(CliGatewayError::MalformedProviderOutput(_))
+            ));
+            let dup_stream = format!(r#"{{"event":"result","result":{dup_receipt}}}"#);
+            assert!(matches!(
+                extract_cli_assistant_text(CliProviderKind::Agy, &dup_stream),
+                Err(CliGatewayError::MalformedProviderOutput(_))
+            ));
         }
 
         #[test]
@@ -1055,6 +1066,13 @@ mod tests {
                 extract_cli_assistant_text(
                     CliProviderKind::Codex,
                     "{\"type\":\"thread.started\"}\n[]"
+                ),
+                Err(CliGatewayError::MalformedProviderOutput(_))
+            ));
+            assert!(matches!(
+                extract_cli_assistant_text(
+                    CliProviderKind::Codex,
+                    r#"{"type":"item.completed","item":{"type":"agent_message","text":"a","text":"b"}}"#
                 ),
                 Err(CliGatewayError::MalformedProviderOutput(_))
             ));

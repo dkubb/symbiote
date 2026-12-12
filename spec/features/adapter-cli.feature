@@ -29,9 +29,9 @@ Feature: Local CLI provider adapter for agy and codex
     @ACLI-03
     Scenario: Coordinator fails a Job with ValidationRejected when CLI output violates wire or domain rules
       Given a Coordinator wired with CliWorkerPort over FakeProcessRunner
-      When FakeProcessRunner returns malformed JSON, an out-of-range GuardTag, or an invalid inline WorkflowNet
+      When FakeProcessRunner returns malformed JSON, positional JSON arrays, duplicate JSON object keys, an out-of-range GuardTag, or an invalid inline WorkflowNet
       Then CliWorkerPort reports WorkerReport::Failed with FailureKind::ValidationRejected
-      And Coordinator admits JobFailed without mutating any downstream Place Marking
+      And Coordinator admits JobFailed without mutating any downstream Place Marking or admitting a Splice
 
   Rule: CliWorkerPort maps subprocess and provider operational errors to CapabilityError
 
