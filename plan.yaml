@@ -591,6 +591,17 @@ tasks:
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-store-durable-codex
   git_base_revision: 30dd786718d1acc2a9309fb084ce7853f7e42fb5
   git_head_revision: fbb5cf34c40d9ce1ebc588c0297653b0e9a85422
+- id: T-BUG-FLOCK-FORK-UNLOCK
+  title: Fix spurious flock EWOULDBLOCK across fork/exec via RAII LockedFile unlock on Drop
+  description: 'Confirmed production bug from Continuous DST Hunter Wave 6 (surface-hardening, 137/2000 empirical EWOULDBLOCK failures vs 0/2000 with explicit unlock): FileEventLogStore and FileContextLog acquire flock(2) via File::try_lock() without unlocking on Drop. On Unix/macOS, concurrent Command::spawn() with .current_dir(...) (StdProcessRunner) forks a child that temporarily holds a duplicate fd reference to the kernel open file description until execve(), keeping flock(2) held after parent close() and causing immediate Coordinator::recover / reopen to fail spuriously with EWOULDBLOCK. Fix by construction: introduce private RAII LockedFile(File) newtype in crates/symbiote-runtime/src/file_store.rs whose constructor acquires try_lock() and whose Drop calls file.unlock() unconditionally (covering both normal Drop and early ? error returns in FileEventLogStore::open and FileContextLog::open); add concurrent fork+reopen regression test; sweep all try_lock() call sites across the workspace.'
+  status: active
+  assignee: antigravity:worker-bug-flock-fork-unlock
+  depends_on:
+  - T-BUG-STORE-DURABLE-CODEX
+  git_branch: dkubb/fix/flock-fork-unlock
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-flock-fork-unlock
+  git_base_revision: 5a4c1a8d2b0c15716b2c7bb97f0ffaf4871e6cd3
+  git_head_revision: 5a4c1a8d2b0c15716b2c7bb97f0ffaf4871e6cd3
 - id: T-BUG-REPORT-ACK-RECOVERY
   title: Fix stranded completed jobs after failed terminal write and restart
   description: 'Astra High-priority audit finding #1 (surface-hardening): (1) allow Verus-verified Running -> InDoubt transition in symbiote-kernel check_phase_transition (admission_delta=0, no token emission, still requires RetrySafetyEvidence before retry); (2) add WorkerPort::acknowledge(job) and WorkerPort::job_ownership(job) -> WorkerJobOwnership (verin closed_set, no bare bool) so Coordinator acknowledges reports only AFTER EventLogStore::persist_accepted succeeds and real/sim workers retain unacknowledged terminal reports across Coordinator::recover; (3) track pre-existing Submitted/Running jobs on Coordinator::recover so when poll_report returns None and worker.job_ownership(job) is Unknown, Coordinator emits MarkInDoubt instead of stranding the slot in permanent Blocked; (4) add in-memory and SessionPersistence disk-store crash-recovery regressions (@RT-18) plus failed-terminal-append-then-crash DST coverage in symbiote-sim.'
