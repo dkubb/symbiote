@@ -10,8 +10,12 @@ use core::hash::{Hash, Hasher};
 use core::ops::Deref;
 use core::str::FromStr;
 use std::collections::VecDeque;
-use std::io::Write as _;
-use std::process::{Command, Stdio};
+use std::io::{self, Write as _};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::mpsc::{self, TryRecvError};
+use std::thread::{self, JoinHandle};
 
 /// Maximum number of command-line arguments permitted in [`CommandArgs`].
 pub const MAX_COMMAND_ARGS: usize = 128;
@@ -442,7 +446,7 @@ impl fmt::Display for ProcessError {
 
 impl core::error::Error for ProcessError {}
 
-/// Injectable seam for executing local CLI commands.
+/// Injectable seam for executing local CLI commands synchronously.
 pub trait ProcessRunner {
     /// Execute `spec` synchronously and return its captured [`ProcessOutput`].
     ///
@@ -452,7 +456,84 @@ pub trait ProcessRunner {
     fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError>;
 }
 
-/// Production [`ProcessRunner`] backed by [`std::process::Command`].
+/// Injectable handle to a running child process supporting non-blocking
+/// completion polling and real termination on cooperative cancellation.
+pub trait SpawnedProcess: Send {
+    /// Poll whether the child process has terminated without blocking.
+    ///
+    /// Returns `Ok(None)` while the process is still executing, or
+    /// `Ok(Some(output))` once it has exited and its captured streams are ready.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessError`] if polling the exit status or draining streams fails.
+    fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError>;
+
+    /// Terminate the executing child process (idempotent once terminated).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessError`] if terminating the child fails unexpectedly.
+    fn kill(&mut self) -> Result<(), ProcessError>;
+}
+
+/// Injectable non-blocking seam for spawning concurrent local CLI processes.
+pub trait ProcessSpawner {
+    /// Concrete [`SpawnedProcess`] handle returned for each spawned command.
+    type Handle: SpawnedProcess;
+
+    /// Spawn `spec` without blocking on process completion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessError`] if spawning the executable or setting up pipes fails.
+    fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError>;
+}
+
+fn build_std_command(spec: &CommandSpec) -> Command {
+    let mut command = Command::new(spec.program.as_str());
+    let _ = command
+        .args(spec.args.as_slice())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dir) = &spec.working_dir {
+        let _ = command.current_dir(dir.as_str());
+    }
+    command
+}
+
+fn status_to_process_exit(status: ExitStatus) -> ProcessExit {
+    status
+        .code()
+        .and_then(|raw| u8::try_from(raw).ok())
+        .and_then(|byte| ExitCode::try_new(byte).ok())
+        .map_or(ProcessExit::Signaled, ProcessExit::Exited)
+}
+
+fn spawn_pipe_reader<R: io::Read + Send + 'static>(
+    mut pipe: R,
+) -> io::Result<JoinHandle<io::Result<Vec<u8>>>> {
+    thread::Builder::new().spawn(move || {
+        let mut buf = Vec::new();
+        pipe.read_to_end(&mut buf).map(|_| buf)
+    })
+}
+
+fn join_pipe_reader(
+    reader: Option<JoinHandle<io::Result<Vec<u8>>>>,
+    stream_name: &str,
+) -> Result<Vec<u8>, ProcessError> {
+    let Some(handle) = reader else {
+        return Ok(Vec::new());
+    };
+    handle
+        .join()
+        .map_err(|_| ProcessError::IoFailed(format!("{stream_name} reader thread panicked")))?
+        .map_err(|err| ProcessError::IoFailed(err.to_string()))
+}
+
+/// Production [`ProcessRunner`] and [`ProcessSpawner`] backed by [`std::process::Command`].
 ///
 /// Pipes `stdin`, captures `stdout` and `stderr`, and closes `stdin` before
 /// waiting so headless CLIs never hang reading terminal input.
@@ -470,16 +551,7 @@ impl StdProcessRunner {
 
 impl ProcessRunner for StdProcessRunner {
     fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
-        let mut command = Command::new(spec.program.as_str());
-        let _ = command
-            .args(spec.args.as_slice())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if let Some(dir) = &spec.working_dir {
-            let _ = command.current_dir(dir.as_str());
-        }
-
+        let mut command = build_std_command(spec);
         let mut child = command.spawn().map_err(|err| ProcessError::SpawnFailed {
             program: spec.program.as_str().to_owned(),
             detail: err.to_string(),
@@ -496,18 +568,242 @@ impl ProcessRunner for StdProcessRunner {
         let output =
             child.wait_with_output().map_err(|err| ProcessError::IoFailed(err.to_string()))?;
 
-        let exit = output
-            .status
-            .code()
-            .and_then(|raw| u8::try_from(raw).ok())
-            .and_then(|byte| ExitCode::try_new(byte).ok())
-            .map_or(ProcessExit::Signaled, ProcessExit::Exited);
-
         Ok(ProcessOutput {
-            exit,
+            exit: status_to_process_exit(output.status),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         })
+    }
+}
+
+/// Live OS child process handle returned by [`StdProcessRunner::spawn`].
+///
+/// Drains `stdout` and `stderr` on background threads to prevent OS pipe-buffer
+/// deadlocks, polls exit status without blocking via [`Child::try_wait`], and
+/// terminates plus reaps the child process on [`SpawnedProcess::kill`] or drop.
+pub struct StdSpawnedProcess {
+    child: Option<Child>,
+    stdin_writer: Option<JoinHandle<io::Result<()>>>,
+    stdout_reader: Option<JoinHandle<io::Result<Vec<u8>>>>,
+    stderr_reader: Option<JoinHandle<io::Result<Vec<u8>>>>,
+}
+
+impl fmt::Debug for StdSpawnedProcess {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StdSpawnedProcess")
+            .field("active", &self.child.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+fn kill_and_reap(child: &mut Child) {
+    drop(child.kill());
+    drop(child.wait());
+}
+
+impl SpawnedProcess for StdSpawnedProcess {
+    fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+        let Some(child) = self.child.as_mut() else {
+            return Err(ProcessError::IoFailed("process handle already completed".to_owned()));
+        };
+        let Some(status) =
+            child.try_wait().map_err(|err| ProcessError::IoFailed(err.to_string()))?
+        else {
+            return Ok(None);
+        };
+        self.child = None;
+
+        if let Some(writer) = self.stdin_writer.take() {
+            let write_result = writer
+                .join()
+                .map_err(|_| ProcessError::IoFailed("stdin writer thread panicked".to_owned()))?;
+            if let Err(err) = write_result
+                && err.kind() != io::ErrorKind::BrokenPipe
+            {
+                return Err(ProcessError::IoFailed(err.to_string()));
+            }
+        }
+
+        let stdout_bytes = join_pipe_reader(self.stdout_reader.take(), "stdout")?;
+        let stderr_bytes = join_pipe_reader(self.stderr_reader.take(), "stderr")?;
+
+        Ok(Some(ProcessOutput {
+            exit: status_to_process_exit(status),
+            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        }))
+    }
+
+    fn kill(&mut self) -> Result<(), ProcessError> {
+        if let Some(mut child) = self.child.take() {
+            if let Err(err) = child.kill()
+                && err.kind() != io::ErrorKind::InvalidInput
+            {
+                drop(child.wait());
+                return Err(ProcessError::IoFailed(err.to_string()));
+            }
+            drop(child.wait());
+        }
+        self.stdin_writer = None;
+        self.stdout_reader = None;
+        self.stderr_reader = None;
+        Ok(())
+    }
+}
+
+impl Drop for StdSpawnedProcess {
+    fn drop(&mut self) {
+        drop(self.kill());
+    }
+}
+
+impl ProcessSpawner for StdProcessRunner {
+    type Handle = StdSpawnedProcess;
+
+    fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+        let mut command = build_std_command(spec);
+        let mut child = command.spawn().map_err(|err| ProcessError::SpawnFailed {
+            program: spec.program.as_str().to_owned(),
+            detail: err.to_string(),
+        })?;
+
+        let stdin_writer = match child.stdin.take() {
+            Some(mut stdin_pipe) if !spec.stdin.is_empty() => {
+                let payload = spec.stdin.as_bytes().to_vec();
+                let handle = thread::Builder::new()
+                    .spawn(move || stdin_pipe.write_all(&payload))
+                    .map_err(|err| {
+                    kill_and_reap(&mut child);
+                    ProcessError::IoFailed(err.to_string())
+                })?;
+                Some(handle)
+            }
+            other => {
+                drop(other);
+                None
+            }
+        };
+
+        let stdout_reader = match child.stdout.take() {
+            Some(pipe) => Some(spawn_pipe_reader(pipe).map_err(|err| {
+                kill_and_reap(&mut child);
+                ProcessError::IoFailed(err.to_string())
+            })?),
+            None => None,
+        };
+
+        let stderr_reader = match child.stderr.take() {
+            Some(pipe) => Some(spawn_pipe_reader(pipe).map_err(|err| {
+                kill_and_reap(&mut child);
+                ProcessError::IoFailed(err.to_string())
+            })?),
+            None => None,
+        };
+
+        Ok(StdSpawnedProcess { child: Some(child), stdin_writer, stdout_reader, stderr_reader })
+    }
+}
+
+/// Non-blocking [`SpawnedProcess`] handle backed by a background thread executing a [`ProcessRunner`].
+#[derive(Debug)]
+pub struct ThreadedProcessHandle {
+    receiver: Option<mpsc::Receiver<Result<ProcessOutput, ProcessError>>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl ThreadedProcessHandle {
+    /// Return `true` if [`SpawnedProcess::kill`] has marked this handle cancelled.
+    #[inline]
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(AtomicOrdering::Acquire)
+    }
+}
+
+impl SpawnedProcess for ThreadedProcessHandle {
+    fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+        let Some(receiver) = self.receiver.as_ref() else {
+            return Err(ProcessError::IoFailed("process handle already completed".to_owned()));
+        };
+        match receiver.try_recv() {
+            Ok(result) => {
+                self.receiver = None;
+                result.map(Some)
+            }
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => {
+                self.receiver = None;
+                Err(ProcessError::IoFailed("worker thread exited without output".to_owned()))
+            }
+        }
+    }
+
+    fn kill(&mut self) -> Result<(), ProcessError> {
+        self.cancelled.store(true, AtomicOrdering::Release);
+        self.receiver = None;
+        Ok(())
+    }
+}
+
+impl Drop for ThreadedProcessHandle {
+    fn drop(&mut self) {
+        self.cancelled.store(true, AtomicOrdering::Release);
+    }
+}
+
+/// Concurrent [`ProcessSpawner`] executing each command on a background thread
+/// via a cloned [`ProcessRunner`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadedProcessSpawner<R> {
+    runner: R,
+}
+
+impl<R> ThreadedProcessSpawner<R> {
+    /// Wrap a cloneable [`ProcessRunner`] for concurrent background execution.
+    #[inline]
+    #[must_use]
+    pub const fn new(runner: R) -> Self {
+        Self { runner }
+    }
+
+    /// Borrow the underlying [`ProcessRunner`].
+    #[inline]
+    #[must_use]
+    pub const fn runner(&self) -> &R {
+        &self.runner
+    }
+
+    /// Mutably borrow the underlying [`ProcessRunner`].
+    #[inline]
+    #[must_use]
+    pub const fn runner_mut(&mut self) -> &mut R {
+        &mut self.runner
+    }
+}
+
+impl<R: ProcessRunner + Clone + Send + 'static> ProcessSpawner for ThreadedProcessSpawner<R> {
+    type Handle = ThreadedProcessHandle;
+
+    fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+        let mut runner = self.runner.clone();
+        let owned_spec = spec.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_worker = Arc::clone(&cancelled);
+        let (tx, rx) = mpsc::sync_channel::<Result<ProcessOutput, ProcessError>>(1);
+
+        let _handle = thread::Builder::new()
+            .spawn(move || {
+                let result = runner.run(&owned_spec);
+                if !cancelled_worker.load(AtomicOrdering::Acquire) {
+                    drop(tx.send(result));
+                }
+            })
+            .map_err(|err| ProcessError::SpawnFailed {
+                program: spec.program.as_str().to_owned(),
+                detail: err.to_string(),
+            })?;
+
+        Ok(ThreadedProcessHandle { receiver: Some(rx), cancelled })
     }
 }
 
@@ -583,12 +879,34 @@ impl ProcessRunner for FakeProcessRunner {
 mod tests {
     use core::str::FromStr;
     use std::collections::BTreeSet;
+    use std::sync::{Arc, Barrier, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use super::{
         CommandArgs, CommandSpec, CommandStdin, ExitCode, FakeProcessRunner, MAX_COMMAND_ARGS,
         MAX_COMMAND_STDIN_BYTES, ProcessError, ProcessExit, ProcessOutput, ProcessRunner,
-        ProgramName, StdProcessRunner, WorkingDir,
+        ProcessSpawner, ProgramName, SpawnedProcess, StdProcessRunner, ThreadedProcessSpawner,
+        WorkingDir,
     };
+
+    fn poll_until_done<H: SpawnedProcess>(
+        handle: &mut H,
+        timeout: Duration,
+    ) -> Result<ProcessOutput, ProcessError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(output) = handle.try_wait()? {
+                return Ok(output);
+            }
+            if Instant::now() >= deadline {
+                return Err(ProcessError::IoFailed(
+                    "timed out waiting for spawned process".to_owned(),
+                ));
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     fn sample_spec(program: &str, args: &[&str], stdin: &str) -> Option<CommandSpec> {
         let program = ProgramName::from_str(program).ok()?;
@@ -833,6 +1151,185 @@ mod tests {
                     assert_eq!(checked, Some(()));
                 }
             }
+        }
+
+        mod process_spawner {
+            use super::*;
+
+            #[test]
+            fn spawns_non_blocking_children_captures_streams_and_kills_running_process() {
+                let mut spawner = StdProcessRunner::new();
+
+                let setup = sample_spec("/bin/sh", &["-c", "cat"], "spawn-stdin-payload")
+                    .zip(sample_spec("/bin/sh", &["-c", "printf err >&2; exit 9"], ""))
+                    .zip(sample_spec("/bin/sh", &["-c", "exec sleep 30"], ""))
+                    .zip(sample_spec("symbiote-nonexistent-spawn-999999", &[], ""))
+                    .zip(
+                        ProgramName::from_str("/bin/sh")
+                            .ok()
+                            .zip(CommandArgs::try_new(vec!["-c".to_owned(), "pwd".to_owned()]).ok())
+                            .zip(
+                                WorkingDir::try_new(
+                                    std::env::temp_dir().to_string_lossy().into_owned(),
+                                )
+                                .ok(),
+                            ),
+                    );
+
+                let checked = setup.map(
+                    |(
+                        (((echo_spec, fail_spec), sleep_spec), missing_spec),
+                        ((sh, pwd_args), dir),
+                    )| {
+                        let echo_handle = spawner.spawn(&echo_spec);
+                        assert!(echo_handle.is_ok());
+                        if let Ok(mut handle) = echo_handle {
+                            assert!(format!("{handle:?}").contains("active: true"));
+                            let out = poll_until_done(&mut handle, Duration::from_secs(5));
+                            assert_eq!(
+                                out,
+                                Ok(ProcessOutput {
+                                    exit: ProcessExit::SUCCESS,
+                                    stdout: "spawn-stdin-payload".to_owned(),
+                                    stderr: String::new(),
+                                })
+                            );
+                            assert!(format!("{handle:?}").contains("active: false"));
+                            assert!(handle.try_wait().is_err());
+                            assert_eq!(handle.kill(), Ok(()));
+                        }
+
+                        let fail_handle = spawner.spawn(&fail_spec);
+                        assert!(fail_handle.is_ok());
+                        if let Ok(mut handle) = fail_handle {
+                            let out = poll_until_done(&mut handle, Duration::from_secs(5));
+                            assert_eq!(
+                                out,
+                                Ok(ProcessOutput {
+                                    exit: ProcessExit::Exited(ExitCode::const_new::<9>()),
+                                    stdout: String::new(),
+                                    stderr: "err".to_owned(),
+                                })
+                            );
+                        }
+
+                        let dir_spec = CommandSpec {
+                            program: sh,
+                            args: pwd_args,
+                            stdin: CommandStdin::empty(),
+                            working_dir: Some(dir),
+                        };
+                        if let Ok(mut handle) = spawner.spawn(&dir_spec) {
+                            let out = poll_until_done(&mut handle, Duration::from_secs(5));
+                            assert!(out.is_ok_and(|o| o.exit.is_success() && !o.stdout.is_empty()));
+                        }
+
+                        // Real OS child stays non-blocking on try_wait and terminates promptly on kill.
+                        let started = Instant::now();
+                        let sleep_handle = spawner.spawn(&sleep_spec);
+                        assert!(sleep_handle.is_ok());
+                        if let Ok(mut handle) = sleep_handle {
+                            assert_eq!(handle.try_wait(), Ok(None));
+                            assert_eq!(handle.kill(), Ok(()));
+                            assert!(started.elapsed() < Duration::from_secs(5));
+                            assert!(handle.try_wait().is_err());
+                        }
+
+                        // Dropping an active handle reaps the child without hanging.
+                        if let Ok(handle) = spawner.spawn(&sleep_spec) {
+                            drop(handle);
+                        }
+
+                        assert!(matches!(
+                            spawner.spawn(&missing_spec),
+                            Err(ProcessError::SpawnFailed { ref program, .. })
+                                if program == "symbiote-nonexistent-spawn-999999"
+                        ));
+                    },
+                );
+                assert_eq!(checked, Some(()));
+            }
+        }
+    }
+
+    mod threaded_process_spawner {
+        use super::*;
+
+        #[derive(Clone)]
+        struct BarrierRunner {
+            barrier: Arc<Barrier>,
+            gate_rx: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+            recorded: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl ProcessRunner for BarrierRunner {
+            fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                if let Ok(mut guard) = self.recorded.lock() {
+                    guard.push(spec.program.as_str().to_owned());
+                }
+                let _ = self.barrier.wait();
+                if let Ok(guard) = self.gate_rx.lock()
+                    && let Some(rx) = guard.as_ref()
+                {
+                    let _ = rx.recv();
+                }
+                Ok(ProcessOutput {
+                    exit: ProcessExit::SUCCESS,
+                    stdout: spec.stdin.as_str().to_owned(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        #[test]
+        fn runs_two_commands_concurrently_stays_non_blocking_and_supports_kill() {
+            let barrier = Arc::new(Barrier::new(2));
+            let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+            let recorded = Arc::new(Mutex::new(Vec::new()));
+            let runner = BarrierRunner {
+                barrier,
+                gate_rx: Arc::new(Mutex::new(Some(gate_rx))),
+                recorded: Arc::clone(&recorded),
+            };
+
+            let mut spawner = ThreadedProcessSpawner::new(runner);
+            let _ = spawner.runner();
+            let _ = spawner.runner_mut();
+
+            let checked = sample_spec("cli-a", &[], "payload-a")
+                .zip(sample_spec("cli-b", &[], "payload-b"))
+                .map(|(spec_a, spec_b)| {
+                    let h1 = spawner.spawn(&spec_a);
+                    let h2 = spawner.spawn(&spec_b);
+                    assert!(h1.is_ok());
+                    assert!(h2.is_ok());
+
+                    if let (Ok(mut handle_a), Ok(mut handle_b)) = (h1, h2) {
+                        assert!(!handle_a.is_cancelled());
+                        // Both threads are still gated until we release gate_tx.
+                        assert_eq!(handle_a.try_wait(), Ok(None));
+                        assert_eq!(handle_b.try_wait(), Ok(None));
+
+                        // Release the gate so both threads can complete after passing the barrier.
+                        drop(gate_tx);
+
+                        let out_a = poll_until_done(&mut handle_a, Duration::from_secs(5));
+                        let out_b = poll_until_done(&mut handle_b, Duration::from_secs(5));
+                        assert_eq!(out_a.as_ref().map(|o| o.stdout.as_str()), Ok("payload-a"));
+                        assert_eq!(out_b.as_ref().map(|o| o.stdout.as_str()), Ok("payload-b"));
+                        assert!(handle_a.try_wait().is_err());
+                    }
+
+                    // Verify kill marks handle cancelled and rejects subsequent polls.
+                    let mut single_spawner = ThreadedProcessSpawner::new(FakeProcessRunner::new());
+                    if let Ok(mut handle) = single_spawner.spawn(&spec_a) {
+                        assert_eq!(handle.kill(), Ok(()));
+                        assert!(handle.is_cancelled());
+                        assert!(handle.try_wait().is_err());
+                    }
+                });
+            assert_eq!(checked, Some(()));
+            assert_eq!(recorded.lock().map(|g| g.len()).ok(), Some(2));
         }
     }
 
