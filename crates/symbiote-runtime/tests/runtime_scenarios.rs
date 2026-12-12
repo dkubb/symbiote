@@ -1220,8 +1220,18 @@ fn rt_13_premature_succeeded_with_invalid_payload_refuses_without_killing_active
             coord.start_session(SessionId::const_new::<14>(), wf, Context::empty(), tag).is_ok()
         );
 
-        // Created + Submitted -> premature Succeeded with missing PatternRef is refused.
-        tick_progressed(&mut coord, 2);
+        // Created -> premature Failed is refused without killing undispatched work.
+        tick_progressed(&mut coord, 1);
+        assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Created));
+        coord
+            .worker_mut()
+            .reports
+            .push_back(WorkerReport::Failed { job: j1, reason: FailureKind::CapabilityError });
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+        assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Created));
+
+        // Submitted -> premature Succeeded with missing PatternRef is refused.
+        tick_progressed(&mut coord, 1);
         assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Submitted));
         let ctx_before = coord.contexts().len();
         coord.worker_mut().reports.push_back(WorkerReport::Succeeded {

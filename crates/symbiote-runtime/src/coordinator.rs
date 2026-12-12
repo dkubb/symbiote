@@ -713,7 +713,14 @@ where
         }
         WorkerReport::CancelAcknowledged { job } => Ok(Command::AcknowledgeCancel { job: *job }),
         WorkerReport::Failed { job, reason } => {
-            Ok(Command::ReportFailure { job: *job, reason: *reason })
+            if persisted.view().job(*job).is_some_and(|rec| rec.phase == JobPhase::Created) {
+                // Workers only observe admitted Jobs; route premature Created failures
+                // to a kernel-refused transition so EventId rejection persists cleanly
+                // without killing undispatched work.
+                Ok(Command::MarkRunning { job: *job })
+            } else {
+                Ok(Command::ReportFailure { job: *job, reason: *reason })
+            }
         }
         WorkerReport::LateNotification { job, detail } => {
             Ok(Command::RecordLateNotification { job: *job, detail: detail.clone() })
@@ -2739,6 +2746,45 @@ mod tests {
                 assert_eq!(coord.pending_dispatch_failure, None);
                 assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Failed));
                 assert_eq!(coord.view().admission_count(), 0);
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn refuses_premature_worker_failed_on_created_job() {
+            let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok();
+            let checked = wf.map(|wf| {
+                let mut coord = make_coordinator(2);
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                assert!(
+                    coord
+                        .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                        .is_ok()
+                );
+
+                // CreateJob(1) only; job 1 has never been submitted or dispatched to a worker.
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Created));
+
+                for reason in [FailureKind::CapabilityError, FailureKind::Cancelled] {
+                    coord.worker_mut().reports.push_back(WorkerReport::Failed { job: j1, reason });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                    assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Created));
+                }
+
+                // Undispatched job can still submit, execute, and complete cleanly.
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: vec!["ok".to_owned()],
+                    expansion: None,
+                });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Completed));
             });
             assert_eq!(checked, Some(()));
         }

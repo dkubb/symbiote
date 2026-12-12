@@ -127,14 +127,14 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       And subsequent ticks return TickOutcome::Idle without dispatching the Job or looping
       And when Coordinator::recover receives a ContextStore missing a referenced ContextId, recovery fails closed with RuntimeError::IncompleteContextRecovery
 
-  Rule: Coordinator refuses premature Succeeded reports on non-Running Jobs without failing them
+  Rule: Coordinator refuses premature Succeeded and Failed reports without killing active Jobs
 
     @RT-13
-    Scenario: Premature Succeeded with invalid expansion or context leaves Submitted and InDoubt Jobs intact
+    Scenario: Premature Succeeded or Created Failed reports leave active Jobs intact
       Given a Session with an active Job in Created, Submitted, or InDoubt phase
-      When WorkerPort emits WorkerReport::Succeeded carrying a missing PatternRef or overflowing Context delta
+      When WorkerPort emits WorkerReport::Failed on a Created Job or WorkerReport::Succeeded carrying a missing PatternRef or overflowing Context delta on a non-Running Job
       Then Coordinator returns TickOutcome::ReportRefused without mutating ContextStore
-      And the active Job keeps its pre-report JobPhase until it reconciles to Running and completes the Session
+      And the active Job keeps its pre-report JobPhase until it submits, reconciles to Running, and completes the Session
 
   Rule: Coordinator rejects overflowing composite joins once via RejectCompositeEntry without starving healthy paths
 
