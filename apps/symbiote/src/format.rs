@@ -638,7 +638,7 @@ mod tests {
                     state_dir: Some(state_dir),
                     session_id: SessionId::const_new::<1>(),
                     ticks: EventCount::const_new::<6>(),
-                    blocked_polls: EventCount::const_new::<2>(),
+                    blocked_polls: crate::plan_runner::BlockedPollCount::const_new::<2>(),
                     accepted_events: EventCount::const_new::<7>(),
                     rejected_events: EventCount::const_new::<0>(),
                     splices_admitted: EventCount::const_new::<0>(),

@@ -41,6 +41,28 @@ use crate::session::{
 /// (`MAX_PLAN_TASKS` real tasks plus optional synthetic `PlanFork` and `PlanJoin`).
 pub const MAX_COMPILED_STEPS: usize = MAX_PLAN_TASKS + 2;
 
+/// Maximum total `TickKind::Blocked` polls tracked across all waits (`10_000_000_000`).
+pub const MAX_TOTAL_BLOCKED_POLLS: u64 = 10_000_000_000;
+
+/// Bounded total count of `TickKind::Blocked` wait polls across a `run-plan` invocation
+/// (`0..=10_000_000_000`), accommodating up to `MaxTicks` (`10_000`) consecutive
+/// `MaxBlockedPolls` (`1_000_000`) waits without overflowing [`EventCount`].
+#[verin::domain(0..=10_000_000_000)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BlockedPollCount(u64);
+
+impl BlockedPollCount {
+    /// Construct a [`BlockedPollCount`], saturating at [`MAX_TOTAL_BLOCKED_POLLS`].
+    #[inline]
+    #[must_use]
+    pub const fn saturating_new(raw: u64) -> Self {
+        match Self::try_new(raw) {
+            Ok(val) => val,
+            Err(_) => Self::const_new::<MAX_TOTAL_BLOCKED_POLLS>(),
+        }
+    }
+}
+
 /// Closed presence classification for synthetic `PlanFork` or `PlanJoin` transitions.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -247,7 +269,7 @@ pub struct PlanRunSummary {
     /// Number of kernel-transition ticks executed in this invocation.
     pub ticks: EventCount,
     /// Total `TickKind::Blocked` wait polls executed in this invocation.
-    pub blocked_polls: EventCount,
+    pub blocked_polls: BlockedPollCount,
     /// Total `Accepted` `Fact`s persisted in `EventLogStore`.
     pub accepted_events: EventCount,
     /// Total permanently consumed rejected `EventId`s persisted in `EventLogStore`.
@@ -575,7 +597,7 @@ fn format_session_recovered_ndjson(session_id: SessionId, accepted_events: usize
 fn format_completed_ndjson(
     session_id: SessionId,
     ticks: usize,
-    blocked_polls: usize,
+    blocked_polls: u64,
     accepted_events: usize,
 ) -> String {
     json!({
@@ -654,7 +676,7 @@ where
     let poll_duration = Duration::from_millis(params.poll_ms.into_inner());
     let mut progress_ticks: usize = 0;
     let mut consecutive_blocked: usize = 0;
-    let mut total_blocked_polls: usize = 0;
+    let mut total_blocked_polls: u64 = 0;
 
     loop {
         if progress_ticks >= tick_limit {
@@ -692,7 +714,7 @@ where
             }
             TickOutcome::Blocked(_) => {
                 consecutive_blocked += 1;
-                total_blocked_polls += 1;
+                total_blocked_polls = total_blocked_polls.saturating_add(1);
                 if consecutive_blocked >= blocked_limit {
                     return Err(AppError::BlockedPollBudgetExceeded {
                         limit: params.max_blocked_polls,
@@ -734,7 +756,7 @@ fn finalize_plan_summary<S, C, W, O>(
         C,
     >,
     progress_ticks: usize,
-    total_blocked_polls: usize,
+    total_blocked_polls: u64,
     exit_tokens: &[symbiote_kernel::KernelToken],
     progress: &mut O,
 ) -> Result<PlanRunSummary, AppError>
@@ -751,17 +773,23 @@ where
         .filter(|accepted| matches!(accepted.payload(), Fact::SpliceAdmitted { .. }))
         .count();
 
-    progress(&format_completed_ndjson(
-        session_id,
-        progress_ticks,
-        total_blocked_polls,
-        snapshot.accepted.len(),
-    ));
-
     let final_context = derive_final_context(coord.contexts(), exit_tokens)?;
     let scope_rollup = ScopeRollupList::try_new(view.scope_rollup()).map_err(|err| {
         AppError::InvalidConfig { field: "scope_rollup", detail: err.to_string() }
     })?;
+    let ticks = checked_event_count("ticks", progress_ticks)?;
+    let blocked_polls = BlockedPollCount::saturating_new(total_blocked_polls);
+    let accepted_events = checked_event_count("accepted_events", snapshot.accepted.len())?;
+    let rejected_events = checked_event_count("rejected_events", snapshot.rejected.len())?;
+    let splices_admitted = checked_event_count("splices_admitted", splices_admitted)?;
+    let task_count = checked_event_count("task_count", params.compiled.task_order().len())?;
+
+    progress(&format_completed_ndjson(
+        session_id,
+        progress_ticks,
+        blocked_polls.into_inner(),
+        snapshot.accepted.len(),
+    ));
 
     Ok(PlanRunSummary {
         plan_path: params.options.plan_path.clone(),
@@ -771,12 +799,12 @@ where
         resume: params.options.resume,
         state_dir: params.options.state_dir.clone(),
         session_id,
-        ticks: checked_event_count("ticks", progress_ticks)?,
-        blocked_polls: checked_event_count("blocked_polls", total_blocked_polls)?,
-        accepted_events: checked_event_count("accepted_events", snapshot.accepted.len())?,
-        rejected_events: checked_event_count("rejected_events", snapshot.rejected.len())?,
-        splices_admitted: checked_event_count("splices_admitted", splices_admitted)?,
-        task_count: checked_event_count("task_count", params.compiled.task_order().len())?,
+        ticks,
+        blocked_polls,
+        accepted_events,
+        rejected_events,
+        splices_admitted,
+        task_count,
         final_context,
         scope_rollup,
     })
@@ -988,8 +1016,9 @@ mod tests {
     use symbiote_scheduler::Capacity;
 
     use super::{
-        BoundedListError, CompiledStepList, MAX_COMPILED_STEPS, PlanExecutionOutput,
-        SyntheticStepPresence, TaskDependencyList, build_plan_router, execute_plan_with_spawner,
+        BlockedPollCount, BoundedListError, CompiledStepList, MAX_COMPILED_STEPS,
+        MAX_TOTAL_BLOCKED_POLLS, PlanExecutionOutput, PlanLoopParams, SyntheticStepPresence,
+        TaskDependencyList, build_plan_router, execute_plan_with_spawner, finalize_plan_summary,
         format_fact_progress_ndjson, load_and_compile_plan,
     };
     use crate::cli::{
@@ -1131,6 +1160,32 @@ tasks:
 
         fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
             Ok(HangingHandle)
+        }
+    }
+
+    mod blocked_poll_count {
+        use super::*;
+
+        mod saturating_new {
+            use super::*;
+
+            #[test]
+            fn preserves_counts_above_event_count_max_and_saturates_at_domain_cap() {
+                assert_eq!(BlockedPollCount::saturating_new(0).into_inner(), 0);
+                assert_eq!(BlockedPollCount::saturating_new(1_000_002).into_inner(), 1_000_002);
+                assert_eq!(
+                    BlockedPollCount::saturating_new(MAX_TOTAL_BLOCKED_POLLS).into_inner(),
+                    MAX_TOTAL_BLOCKED_POLLS
+                );
+                assert_eq!(
+                    BlockedPollCount::saturating_new(MAX_TOTAL_BLOCKED_POLLS + 1).into_inner(),
+                    MAX_TOTAL_BLOCKED_POLLS
+                );
+                assert_eq!(
+                    BlockedPollCount::saturating_new(u64::MAX).into_inner(),
+                    MAX_TOTAL_BLOCKED_POLLS
+                );
+            }
         }
     }
 
@@ -1588,6 +1643,70 @@ tasks:
             assert_eq!(checked, Some(()));
         }
 
+        #[test]
+        fn finalizes_summary_when_total_blocked_polls_exceeds_one_million() {
+            let tmp = TempPlanDir::new("wide-blocked-polls");
+            let checked = (|| -> Option<()> {
+                let plan_path = tmp.write_plan(
+                    "single.yaml",
+                    "tasks:\n- id: T-WAIT\n  title: Waited task\n  status: pending\n",
+                )?;
+                let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+                let (router, _) =
+                    build_plan_router(&plan_path, &compiled, ExecutionMode::Execute).ok()?;
+                let opts = base_options(plan_path);
+                let cfg = crate::session::build_cli_provider_config(
+                    opts.provider.to_cli_provider_kind(),
+                    None,
+                );
+                let worker = symbiote_adapter_cli::ConcurrentCliWorkerPort::new(
+                    cfg,
+                    ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                    Vec::new(),
+                )
+                .with_task_router(router);
+                let mut coord = symbiote_runtime::Coordinator::with_context_sink(
+                    symbiote_runtime::InMemoryEventLogStore::new(),
+                    symbiote_atlas::InMemoryPatternCatalog::new(),
+                    worker,
+                    symbiote_runtime::DeterministicEnv::new(),
+                    symbiote_scheduler::SchedulerPolicy::new(
+                        opts.capacity,
+                        symbiote_scheduler::CausalFifoRanker,
+                    ),
+                    symbiote_context::ContextStore::new(),
+                    symbiote_runtime::NoopContextSink,
+                );
+                drop(
+                    coord
+                        .start_session(
+                            symbiote_kernel::SessionId::const_new::<1>(),
+                            compiled.workflow().clone(),
+                            symbiote_context::Context::empty(),
+                            symbiote_petri::GuardTag::const_new::<1>(),
+                        )
+                        .ok()?,
+                );
+                let params = PlanLoopParams {
+                    options: &opts,
+                    compiled: &compiled,
+                    max_ticks: opts.max_ticks,
+                    poll_ms: opts.poll_ms,
+                    max_blocked_polls: opts.max_blocked_polls,
+                };
+                let mut events = Vec::new();
+                let summary =
+                    finalize_plan_summary(&params, &coord, 8, 1_000_002, &[], &mut |line| {
+                        events.push(line.to_owned());
+                    })
+                    .ok()?;
+                assert_eq!(summary.blocked_polls.into_inner(), 1_000_002);
+                assert!(events.iter().any(|l| l.contains("\"blocked_polls\":1000002")));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
         fn sample_all_facts(
             wf: &symbiote_petri::WorkflowNet<
                 symbiote_kernel::CapabilityId,
@@ -1735,7 +1854,8 @@ mod proptests {
     use symbiote_scheduler::Capacity;
 
     use super::{
-        PlanExecutionOutput, build_plan_router, execute_plan_with_spawner, load_and_compile_plan,
+        BlockedPollCount, MAX_TOTAL_BLOCKED_POLLS, PlanExecutionOutput, build_plan_router,
+        execute_plan_with_spawner, load_and_compile_plan,
     };
     use crate::cli::{
         CliProviderChoice, ExecutionMode, MaxBlockedPolls, MaxTicks, OutputFormat, PlanFilterMode,
@@ -1759,6 +1879,22 @@ mod proptests {
     impl Drop for PropPlanDir {
         fn drop(&mut self) {
             drop(fs::remove_dir_all(&self.0));
+        }
+    }
+
+    mod blocked_poll_count {
+        use super::*;
+
+        mod saturating_new {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_min_with_domain_cap(raw in any::<u64>()) {
+                    let count = BlockedPollCount::saturating_new(raw);
+                    prop_assert_eq!(count.into_inner(), raw.min(MAX_TOTAL_BLOCKED_POLLS));
+                }
+            }
         }
     }
 
