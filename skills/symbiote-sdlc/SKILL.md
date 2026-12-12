@@ -1,0 +1,211 @@
+---
+name: symbiote-sdlc
+description: >-
+  Standard operating procedure for developing Symbiote alongside a recursive
+  self-improving SDLC aligned with daas. Coordinates dag-chart task execution,
+  lockstep Glossary/Gherkin/sparing-Lean/Rust specification, cross-surface
+  ambiguity resolution, reasoning provenance, and ratcheted SDLC improvement.
+  Trigger when planning or implementing any Symbiote component, task, spec, or
+  SDLC update.
+compatibility: Unified agent skills CLI
+metadata:
+  author: dkubb
+  version: "2026-12-v1"
+triggers:
+  - "symbiote sdlc"
+  - "symbiote sop"
+  - "harness sop"
+  - "lockstep sdlc"
+  - "develop harness task"
+  - "recursive sdlc"
+---
+
+# Symbiote SDLC (`symbiote-sdlc`)
+
+Standard operating procedure for building the Symbiote harness while evolving
+its SDLC recursively from real execution evidence. Composes existing focused
+skills rather than duplicating them.
+
+## Authority Order
+
+Resolve conflicts using this rank order, and escalate contradictions to Dan
+instead of choosing silently:
+
+1. Dan's newest explicit intent, ratified policy decisions, and recorded
+   preferences (`spec/PREFERENCES.md`).
+1. Living behavioral specs (`spec/GLOSSARY.md` and Gherkin `.feature` specs).
+1. Formal boundary laws (sparing Lean models where adopted).
+1. Rust implementation, types, tests, and recorded execution evidence.
+
+## When to Activate
+
+- Planning Symbiote architecture, components, interfaces, or `dag-chart` tasks.
+- Executing a bounded Symbiote task as a fresh subagent in a task worktree.
+- Writing or updating specs, glossary entries, sparing Lean laws, or Rust code
+  for a Symbiote component.
+- Reviewing task output, integrating branches, or proposing an SDLC ratchet
+  from observed task friction.
+
+## When Not to Use
+
+- Ad-hoc one-off experiments explicitly outside the Symbiote repository.
+- Pure skill authoring unrelated to Symbiote's development workflow (use
+  `skill-writing`).
+- Standalone Git history surgery unrelated to a Symbiote task (use
+  `atomic-changes` or `git-review`).
+
+## Inputs
+
+- Assigned `dag-chart` plan path, task ID, dedicated Git worktree, and branch.
+- Task contract: what, why, explicit dependencies, invariants, and declared
+  maturity (`provisional` experiment vs. `publishable` change).
+- Relevant repo artifacts: `spec/GLOSSARY.md`, `spec/PREFERENCES.md`, affected
+  `.feature` specs, applicable Lean modules, target Rust modules, and project
+  gate commands.
+
+## Outputs
+
+Report task handoffs in this exact order:
+
+1. **Identity & Maturity**: task ID, branch, exact commit OIDs, and declared
+   maturity (`provisional` or `publishable`).
+1. **Contract & Spec Delta**: glossary additions/updates, Gherkin scenarios
+   added/changed, sparing Lean laws added/checked (or explicit `N/A` reason),
+   and Rust public surfaces changed.
+1. **Verification Evidence**: exact commands run, pass/fail status, scope, and
+   any unavailable or deferred checks.
+1. **Ambiguities & Parent Q&A**: every clarifying question asked, its answer,
+   and where the missing invariant or decision was folded into durable docs.
+1. **SDLC Friction, Preferences & Lint Candidates**: observed process/tooling
+   friction, newly exposed engineering preferences, and candidate Clippy or
+   `dylint` lints (never self-applied to policy mid-task).
+
+## Utilities
+
+Compose these existing skills for their owned methods:
+
+- `dag-chart` — task DAG management, `claim`, 1:1 task worktree binding,
+  re-observation loop, question tasks, and Git reconciliation.
+- `daas` — governing engineering principles, trade-off discipline, and audit
+  approval rules.
+- `data-modelling` — domain allowlists, state-space reduction, type-driven
+  invariants, execution coverage, and mutation evidence.
+- `asd-ste100` (<https://github.com/danyuchn/asd-ste100-skill>) — Simplified
+  Technical English (ASD-STE100) authoring rules. Use **Strict** mode for
+  specs, docstrings, error messages, and inter-agent instructions. Use
+  **STE-flavored** mode for READMEs and PR prose. Do not use the older local
+  `simplified-english` skill until it is refreshed. Keep `symbiote-2026-dec`
+  free of Python scripts (implement any in-repo STE/glossary checker in
+  `xtask`).
+- `atomic-changes` and `git-review` — single-purpose atomic commits with clear
+  *what* and *why* messages and valid intermediate states.
+- `surface-hardening` — turning bugs and process escapes into durable guards.
+- `read-back` — verifying that a spec, task contract, or SOP revision actually
+  communicates its intent to a fresh lower-power agent.
+
+Load these local references when needed:
+
+- [`references/repo-baseline.md`](references/repo-baseline.md) — `vs-next`
+  (`verin`) reference conventions: `cargo xtask` router, no-Python rule,
+  `#![forbid(unsafe_code)]`, Clippy baseline, `mado` Markdown lint, 100%
+  4-axis coverage, tiered verification gates, and CI SHA pinning.
+- [`references/triad-and-glossary.md`](references/triad-and-glossary.md) —
+  lockstep rules for Glossary, Gherkin (STE), sparing Lean, Rust docstrings,
+  tiering by maturity, and cross-surface disagreement handling.
+- [`references/recursive-ratchet.md`](references/recursive-ratchet.md) —
+  product-vs-policy separation, parent Q&A folding, provenance hygiene,
+  cross-branch visibility, recorded preferences, Clippy/`dylint` ratcheting,
+  and the SDLC improvement loop.
+
+## Process
+
+### 1. Plan and decompose (Planner session)
+
+- Model the problem first with `data-modelling`: states, transitions,
+  invariants, trust boundaries, and collaborators.
+- Break work into the smallest coherent, independently verifiable tasks in the
+  `dag-chart` YAML plan. Encode only hard dependencies.
+- Give each task a self-contained contract: *what*, *why*, exact inputs,
+  boundary invariants, acceptance criteria, and maturity (`provisional` or
+  `publishable`).
+- Publish active interfaces and assumptions in the plan so parallel or
+  sequential tasks expose overlap early.
+- Dispatch one bounded task per fresh subagent with no hidden parent chat
+  history.
+
+### 2. Claim and orient (Fresh subagent)
+
+- Follow `dag-chart` startup: inspect the task, claim ownership, and bind to
+  its 1:1 worktree and branch.
+- Read only node-scoped context: this SOP, `spec/GLOSSARY.md`,
+  `spec/PREFERENCES.md`, referenced `.feature` specs, relevant Lean/Rust files,
+  and exact project gates.
+- Preflight dependencies: if a prerequisite is missing or a hard dependency is
+  unnecessary, stop and surface it before coding.
+
+### 3. Develop in lockstep (Glossary + Gherkin + Sparing Lean + Rust)
+
+Load [`references/triad-and-glossary.md`](references/triad-and-glossary.md)
+and apply the triad according to task maturity and boundary criticality:
+
+- **Glossary first**: use only approved terms from `spec/GLOSSARY.md`. Propose
+  and define any new domain term explicitly. Never introduce silent synonyms.
+- **Gherkin in STE at behavioral boundaries**: express observable behavior,
+  rejections, and edge cases as concise `Given / When / Then` scenarios using
+  approved glossary terms and lintable STE prose.
+- **Sparing Lean at core invariants**: model only load-bearing state machines,
+  invariants, and composition seams once semantics are concrete. Skip Lean for
+  trivial glue, formatting, or disposable spikes (record the explicit reason).
+- **Rust implementation + STE docstrings**: encode invariants in types per
+  `data-modelling`, document public types and functions in clear STE using
+  glossary words, and bind Gherkin scenarios to executable tests.
+- **Treat disagreement as signal**: if Gherkin, Lean, and Rust disagree, do not
+  silently bend one to match another. Capture the exact ambiguity and escalate
+  it as a question task or planner query.
+
+### 4. Verify and shape history
+
+- Run fast local `cargo xtask` checks during iteration, then run all required
+  maturity gates before handoff (see
+  [`references/repo-baseline.md`](references/repo-baseline.md)). `provisional`
+  checkpoints must pass their declared checkpoint checks. `publishable` work
+  must pass `cargo xtask ci`, 100.00% 4-axis coverage, and applicable formal
+  or opt-in deep checks.
+- Never weaken gates, skip required checks, or redefine acceptance criteria to
+  force a pass.
+- Shape commits with `atomic-changes`: each commit changes one coherent thing,
+  passes applicable gates independently, keeps spec deltas in lockstep with
+  code deltas, and states *what*, *why*, and provenance links in its message.
+- Keep product commits and SDLC/SOP commits strictly separate.
+
+### 5. Hand off, integrate, and ratchet
+
+Load [`references/recursive-ratchet.md`](references/recursive-ratchet.md):
+
+- Return the structured handoff in the exact order defined under `## Outputs`.
+- If the subagent asked the planner any clarifying question, fold the missing
+  invariant or decision into durable repo docs before closing the task.
+- Planner verifies gates first, then reviews intent alignment and cross-branch
+  interface overlap (explicit converge-or-diverge decision).
+- Promote recurring friction and preferences offline through the recursive SDLC
+  ratchet: record ratified preferences in `spec/PREFERENCES.md`, automate
+  mechanical rules by ratcheting Clippy to the max and graduating custom checks
+  into `dylint` (with machine-applicable auto-fixes wherever safe, otherwise a
+  clear lint failure), backtest candidate rules against real failures where
+  feasible, obtain Dan's explicit adoption, land each promotion in its own
+  atomic commit, and bump this skill's `metadata.version` whenever governing
+  meaning changes.
+
+## Validation Checklist
+
+- Task ran in its dedicated `dag-chart` 1:1 worktree with verified claim and
+  explicit maturity level (`provisional` or `publishable`).
+- All public specs, Gherkin scenarios, and Rust docstrings use approved
+  `spec/GLOSSARY.md` terms with no silent synonyms and follow `asd-ste100`
+  **Strict** mode without weakening precision or modality.
+- Gherkin, sparing Lean (where applicable), and Rust agree on observable
+  behavior, or any disagreement was surfaced explicitly as a decision.
+- Every claim matches executed verification evidence and exact commit OIDs.
+- Parent Q&A gaps were folded back into durable specs or task docs.
+- Product changes and SDLC/SOP changes stayed separate. No worker self-approved
+  a policy or gate relaxation.

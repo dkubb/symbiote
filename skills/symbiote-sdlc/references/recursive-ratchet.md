@@ -1,0 +1,149 @@
+# Recursive SDLC Ratchet and Provenance
+
+This reference governs how task execution feeds back into better tools, specs,
+and SDLC rules without self-grading, gate erosion, or process bloat.
+
+## 1. Product vs. SDLC separation (anti-self-grading)
+
+- A task subagent executing a product task has authority over its assigned code,
+  tests, and component specs — **not** over repository policy, SOP rules, or
+  required verification gates.
+- Keep product changes and SDLC/SOP/tooling changes in separate atomic commits.
+- A worker must never silently relax a lint, skip a test, edit this SOP, or
+  narrow a task's acceptance criteria to make a task appear green.
+- If a gate or SOP rule is genuinely broken or blocks valid work, stop, record
+  the exact reproduction and evidence, and escalate to the planner/Dan.
+
+## 2. Parent Q&A as a durable-context sensor
+
+Fresh subagents start with only the task contract and durable repository
+artifacts. They may ask the planner clarifying questions when blocked, with two
+mandatory consequences:
+
+1. **Unblock**: the planner answers concisely with the governing rule or
+   decision.
+1. **Fold back**: before the task closes, the missing invariant, glossary term,
+   or design rationale must be written into the appropriate durable artifact
+   (task contract, `spec/GLOSSARY.md`, `.feature` spec, Rust docstring, or
+   architecture doc) so the next fresh worker does not hit the same gap.
+
+## 3. Reasoning provenance ("git blame for reasoning")
+
+Keep three things independently inspectable and never conflate them:
+
+1. **Intended behavior**: the current `spec/GLOSSARY.md`, Gherkin specs, and
+   adopted Lean laws.
+1. **Implemented behavior**: current Rust code, types, tests, and gate receipts.
+1. **Recorded provenance**: why a change was made when it was made.
+
+Rules for provenance:
+
+- Every atomic commit message states **what** changed, **why** it changed, and
+  references the owning `dag-chart` task ID and (when available) recorded
+  session/decision artifact ID.
+- **Distinguish recorded reasoning from retrospective inference.** When
+  investigating older code whose rationale was not recorded, label any
+  reconstructed explanation explicitly as `inferred` alongside the evidence used
+  (commits, tests, code), never as original intent.
+- Prefer current-state specs for daily work. Use Git history and provenance
+  links for directed archaeology.
+
+## 4. Cross-branch visibility (lightweight message board)
+
+Before the harness automates a message board, the `dag-chart` plan and task
+handoffs serve as the shared visibility surface:
+
+- Each active task publishes its owned interfaces, new glossary terms, and key
+  assumptions in its task metadata/handoff.
+- At integration or review, the planner checks active/recent tasks for duplicate
+  helpers, conflicting assumptions, or shared-concept drift.
+- When overlap appears, make an explicit **converge or diverge** decision and
+  record the reason rather than letting near-duplicate abstractions silently
+  fork.
+
+## 5. Recording engineering preferences (`spec/PREFERENCES.md`)
+
+Make engineering judgments explicit and teachable instead of leaving them buried
+in chat history:
+
+- When a design or review choice reveals a recurring preference, capture a
+  candidate entry in the handoff with:
+    1. **Name and rule** — clear statement in `asd-ste100` Strict mode.
+    1. **Distinction and expected outcome** — what bad pattern it prevents or
+       what good property it preserves.
+    1. **What evidence could change it** — conditions that would justify
+       revising or retiring the preference.
+    1. **Enforcement owner** — `prose/rubric`, `clippy`, `dylint`, `type`, or
+       `test/proof`.
+- Dan explicitly ratifies candidate preferences before they enter
+  `spec/PREFERENCES.md` as active policy. Usually observe a judgment recur
+  before generalizing a single incident into a standing rule.
+- Treat personal preference as the final tiebreaker only after stating
+  alternatives, criteria, and evidence.
+
+## 6. Automating lints: Clippy to the max and `dylint`
+
+Move mechanical preferences and recurring review corrections out of prompt text
+into deterministic lints as soon as they earn their cost:
+
+- **Ratchet Clippy upward to the max**: enable strict workspace lint groups
+  (including `pedantic`, `nursery`, and earned `restriction` lints) and turn
+  them up incrementally as code complies.
+- **No silent bypasses**: require every local `#[allow(...)]` or
+  `#[expect(...)]` to be narrow and justified by a concrete reason. For
+  substantial inherited debt, keep an explicit finite allow-list while failing
+  all new violations, and remove allow-list entries as soon as they stop
+  firing.
+- **Graduate custom preferences into `dylint`**: when a ratified preference or
+  domain-specific invariant cannot be expressed cleanly via Rust types or
+  built-in Clippy lints, implement it as a custom `dylint` lint.
+- **Auto-fix before failing**: whenever a `dylint` or Clippy lint has a safe,
+  semantics-preserving repair, implement it with a machine-applicable
+  suggestion (`Applicability::MachineApplicable` for `cargo dylint --fix` /
+  `cargo clippy --fix`) and run auto-fix deterministically before escalating to
+  the model. Verify the auto-fixed diff through normal gates. When a safe
+  auto-fix is not possible, fail the lint with a clear diagnostic explaining
+  the violated rule and expected fix.
+- **Staged adoption (for every new Clippy or `dylint` lint)**:
+    1. Run the candidate lint in **advisory** mode across the whole codebase to
+       calibrate false positives and true boundaries.
+    1. Backtest it against the historical defective or unwanted code state where
+       feasible to prove it catches the target pattern.
+    1. Fix existing violations (or record an explicit finite allow-list).
+    1. Enable the lint as **blocking** across the whole codebase in its own
+       atomic commit, separate from product feature work.
+- **Keep verification tiered and pinned**: pin explicit Rust and `dylint`
+  toolchain/crate versions (never `latest`), keep the everyday dev check loop
+  fast, and wire heavier custom lint builds cleanly into bounded verification
+  gates.
+
+## 7. The recursive SDLC improvement ratchet
+
+Treat every friction point, repeated correction, or escaped defect as empirical
+input to the SDLC itself:
+
+1. **Capture during work (non-blocking)**: workers log friction, exposed
+   preferences, and candidate Clippy/`dylint` rules in section 5 of their
+   handoff without stopping bounded product work (unless a verification failure
+   triggers stop-the-line).
+1. **Evaluate offline**: aggregate recurring friction across tasks. Do not
+   generalize a one-off annoyance into a permanent rule unless the consequence
+   is severe.
+1. **Validate with an external witness**: where feasible (especially for bug
+   escapes, per `surface-hardening`), backtest the proposed check or rule
+   against the historical defective state before the fix and confirm it catches
+   the failure.
+1. **Promote to the narrowest durable owner** (strongest practical layer first):
+    1. Compiler/type constraint, built-in Clippy lint, or custom `dylint` lint
+       (moves mechanical checking out of prompt text).
+    1. Automated test, property test, mutation ratchet, or Lean invariant.
+    1. Focused method skill (`data-modelling`, `atomic-changes`, etc.) or
+       `spec/PREFERENCES.md` when judgment remains.
+    1. This SOP (`SKILL.md` / `references/`) only for cross-skill composition.
+1. **Ratify and version**: Dan explicitly approves new policy rules before they
+   become blocking. When governing meaning, ranking, or assurance changes, bump
+   `metadata.version` in `SKILL.md` and run `read-back` on the updated SOP to
+   confirm a fresh agent interprets it faithfully.
+1. **Prune what stops paying rent**: remove or simplify any SOP rule, lint, or
+   process step whose maintenance and context cost exceeds the errors it
+   prevents.
