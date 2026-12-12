@@ -432,14 +432,14 @@ tasks:
 - id: T-BUG-ADAPTER-ASYNC-HARDEN
   title: Harden async adapter pipe polling, cancel failures, context framing, and BlockedCounts
   description: 'Confirmed findings from Codex Pass #4 review of T-ADAPTER-ASYNC and T-DDD-SEMANTIC-AUDIT: (1) deliver stdout/stderr pipe buffers over non-blocking channels in StdSpawnedProcess::try_wait so inherited grandchild FDs never block poll_report(); (2) surface kill()/cancel() errors honestly in ConcurrentCliWorkerPort and ConcurrentOpenResponsesWorkerPort instead of fabricating CancelAcknowledged+Cancelled on failure; (3) wrap untrusted upstream context items as structured JSON data inside render_job_prompt / render_routed_job_prompt rather than verbatim raw lines; (4) document/share runner state in ThreadedProcessSpawner / ThreadedHttpTransportSpawner; (5) avoid silent 65536 truncation in BlockedCounts / plan_submissions for enlarged custom EventLogs.'
-  status: active
+  status: completed
   assignee: antigravity:worker-bug-adapter-async-harden
   depends_on:
   - T-ADAPTER-ASYNC
   git_branch: dkubb/fix/adapter-async-harden
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-adapter-async-harden
   git_base_revision: a51741b37df42b8998dcd80329858cacac6cf01b
-  git_head_revision: a51741b37df42b8998dcd80329858cacac6cf01b
+  git_head_revision: 0cfc07da0712c34c0ad1f96caba3b44728c7dffc
 - id: T-DDD-SEMANTIC-AUDIT
   title: Tighten core DDD abstractions and simplify public interfaces
   description: 'Post-bugfix DDD semantic tightening and API simplification: review WitnessedTransition, RetrySafetyEvidence, EffectiveInput, ScopeInstance (including multi-token child exit parity/fail-closed contract from scope-retirement sweep), and SessionDisposition (including explicit all_scopes_drained gate in Coordinator::schedule_or_diagnose, BlockedCounts hardening with symbiote-runtime, and residual pre-split wording cleanup in app.feature/docstrings). Simplify public APIs where semantics are clearer and verify with Verus + cargo xtask ci.'
