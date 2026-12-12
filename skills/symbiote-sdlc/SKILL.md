@@ -104,6 +104,8 @@ Compose these existing skills for their owned methods:
 - `surface-hardening` — turning bugs and process escapes into durable guards.
 - `read-back` — verifying that a spec, task contract, or SOP revision actually
   communicates its intent to a fresh lower-power agent.
+- `codex-coordination` — delegating bounded tasks or read-only trailing code
+  reviews to `codex` CLI subagents in the background.
 
 Load these local references when needed:
 
@@ -206,7 +208,10 @@ Load [`references/recursive-ratchet.md`](references/recursive-ratchet.md):
 - If the subagent asked the planner any clarifying question, fold the missing
   invariant or decision into durable repo docs before closing the task.
 - Planner verifies gates first, then reviews intent alignment and cross-branch
-  interface overlap (explicit converge-or-diverge decision).
+  interface overlap (explicit converge-or-diverge decision). Launch 1–2
+  read-only trailing code reviews in the background via `codex` CLI as
+  foreground work advances to the next task, and triage all findings before
+  push or milestone closeout.
 - Schedule an explicit **SDLC Ratchet** task in `plan.yaml` after every
   milestone or vertical-slice wave so recorded friction and preferences
   actually graduate into `spec/GLOSSARY.md`, `spec/PREFERENCES.md`,

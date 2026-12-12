@@ -72,7 +72,38 @@ handoffs serve as the shared visibility surface:
   record the reason rather than letting near-duplicate abstractions silently
   fork.
 
-## 5. Recording engineering preferences (`spec/PREFERENCES.md`)
+## 5. Trailing background code reviews (`codex` CLI)
+
+Pair fast foreground progress with independent cross-model review in the
+background (`daas`: seek perspectives that challenge shared assumptions):
+
+- **Authorized subagent delegation**: agents are permitted to invoke `codex`
+  via the `codex` CLI (or `codex-coordination`) as a subagent, including
+  running 1–2 instances in the background using **Astra 6.3 xhigh on fast**
+  for trailing code reviews while the foreground session advances to the next
+  task.
+- **Read-only, revision-pinned isolation**: give each trailing reviewer an
+  exact commit range (`<base>..<head>`) and keep it strictly read-only. Never
+  let a background reviewer edit files or run `rti --mutate` inside an active
+  worker checkout.
+- **Review focus**: center the review on the diff against `daas`,
+  `data-modelling`, Gherkin/Verus contracts, `spec/GLOSSARY.md`, and
+  `spec/PREFERENCES.md`, widening to surrounding invariants when a seam could
+  be affected.
+- **Advisory output and pre-publication barrier**: reviewers return prioritized,
+  evidence-backed findings, counterexamples, and questions rather than silently
+  changing code or taking control of `plan.yaml`. Triage every finding before
+  pushing or closing the milestone:
+    1. **Unshared branch defect**: reproduce, fold the fix into the commit that
+       introduced it during rebase/atomic normalization, and re-run diff-scoped
+       RTI and `HEAD` gates.
+    1. **Defect already on `main`**: record a tracked `Fix` task in `plan.yaml`
+       and repair it in its own atomic commit.
+    1. **Recurring pattern or taste distinction**: log it as a candidate
+       preference, `xtask verify` check, or `dylint` lint for the next
+       `T-RATCHET-*` task.
+
+## 6. Recording engineering preferences (`spec/PREFERENCES.md`)
 
 Make engineering judgments explicit and teachable instead of leaving them buried
 in chat history:
@@ -92,7 +123,7 @@ in chat history:
 - Treat personal preference as the final tiebreaker only after stating
   alternatives, criteria, and evidence.
 
-## 6. Automating lints: Clippy to the max and `dylint`
+## 7. Automating lints: Clippy to the max and `dylint`
 
 Move mechanical preferences and recurring review corrections out of prompt text
 into deterministic lints as soon as they earn their cost:
@@ -133,7 +164,7 @@ into deterministic lints as soon as they earn their cost:
   fast, and wire heavier custom lint builds cleanly into bounded verification
   gates.
 
-## 7. Verify every artifact class
+## 8. Verify every artifact class
 
 Apply the same verification mindset to non-code artifacts as to Rust code.
 Whenever you add or change an artifact class (skills, specs, glossary,
@@ -173,7 +204,7 @@ deterministically?"**
   the fast dev loop (`cargo xtask verify`) so drift fails immediately in
   milliseconds.
 
-## 8. The recursive SDLC improvement ratchet
+## 9. The recursive SDLC improvement ratchet
 
 Treat every friction point, repeated correction, or escaped defect as empirical
 input to the SDLC itself:
