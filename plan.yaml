@@ -400,6 +400,10 @@ tasks:
   assignee: antigravity:worker-bug-kernel-codex
   depends_on:
   - T-BUG-COMPOSITE-JOIN-OVERFLOW
+  git_branch: dkubb/fix/kernel-codex
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-kernel-codex
+  git_base_revision: c4b27cf5eb4b9b72c9369f4e6f11e2e4051dac2a
+  git_head_revision: c4b27cf5eb4b9b72c9369f4e6f11e2e4051dac2a
 - id: T-BUG-RUNTIME-CODEX
   title: 'Fix Codex runtime/adapter/app findings: recovery context check, dispatch leak, report guards, bounds'
   description: 'Confirmed High/Medium/Low findings from Codex (gpt-6.3-astra) trailing review: (1) verify all EventLog-referenced ContextIds exist in ContextStore during Coordinator::recover (fail closed before interning); (2) make translate_worker_success fallible so MissingContext propagates while retaining pending_report; (3) emit terminal FailureKind::CapabilityError on definite WorkerError::DispatchRejected so Submitted admission capacity cannot leak; (4) guard worker-originated WorkerReport::Failed to admitted phases only (never killing Created jobs); (5) treat EventLog CapacityExceeded as terminal RuntimeError preserving pending_report; (6) align CommandStdin vs HttpBody curl framing bound, validate responses_url() eagerly in OpenResponsesConfig, and raise ScopeRollupList bound / handle multiple exit tokens in apps/symbiote.'
@@ -407,6 +411,10 @@ tasks:
   assignee: antigravity:worker-bug-runtime-codex
   depends_on:
   - T-BUG-COMPOSITE-JOIN-OVERFLOW
+  git_branch: dkubb/fix/runtime-codex
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-runtime-codex
+  git_base_revision: c4b27cf5eb4b9b72c9369f4e6f11e2e4051dac2a
+  git_head_revision: c4b27cf5eb4b9b72c9369f4e6f11e2e4051dac2a
 - id: T-DDD-SEMANTIC-AUDIT
   title: Tighten core DDD abstractions and simplify public interfaces
   description: 'Post-bugfix DDD semantic tightening and API simplification: review WitnessedTransition, RetrySafetyEvidence, EffectiveInput, ScopeInstance (including multi-token child exit parity/fail-closed contract from scope-retirement sweep), and SessionDisposition (including explicit all_scopes_drained gate in Coordinator::schedule_or_diagnose, BlockedCounts hardening with symbiote-runtime, and residual pre-split wording cleanup in app.feature/docstrings). Simplify public APIs where semantics are clearer and verify with Verus + cargo xtask ci.'
@@ -456,11 +464,15 @@ tasks:
   evidence: 'HEAD 95e1165f745c0167c2ba9dbb12fc5abccb0b0953: 8 atomic commits adding check_store_parity across all DST worlds, replacing all 5 silent load_snapshot().unwrap_or_default(), adding FaultyEventLogStore (70723 transient store faults recovered across 6500 sessions), fixing adapter_chaos TickOutcome::Blocked + async empty polls (50275 blocked ticks), and adding oversized-inline + concurrent-overflow SpliceRejected chaos (705 rejections, 32000 15-field confluence trials); apps/symbiote stays at 0 primitive-audit findings; cargo xtask ci + deny PASS.'
 - id: T-DST-GEN-VARIANCE
   title: Upgrade DST generators via coverage-guided audit and add opt-in cargo xtask dst-cov
-  description: 'Coverage-guided DST audit proved hard plateau at 70.13% production line coverage (+500 seeds = 0 new lines) due to static topologies and single-point FaultProfile. Add: (1) random parametric WorkflowNet & dynamic splice generator (gen.rs) covering multi-port same-place backtracking, Control-only atomic/Composite transitions, and spliced top-level Terminals/OutputPortLimitExceeded; (2) bimodal corner-biased FaultProfile::sample_bimodal + (Capacity, Ranker) matrix; (3) variable-latency per-job + protocol-hostile SimWorker; (4) verify_ranked_prefix in InvariantOracle + multi-version PatternRef { version: None }; (5) expanded CLI/LLM adapter chaos grammar; (6) opt-in cargo xtask dst-cov reporting per-crate DST-only coverage.'
-  status: pending
-  assignee: https://github.com/dkubb
+  description: 'Coverage-guided DST audit proved hard plateau at 70.13% production line coverage (+500 seeds = 0 new lines) due to static topologies and single-point FaultProfile. Upgrade DST generators (and fold reusable bimodal/constructive generators into shared proptest strategies so proptest and DST improve each other): (1) random parametric WorkflowNet & dynamic splice generator (gen.rs) covering multi-port same-place backtracking, Control-only atomic/Composite transitions, and spliced top-level Terminals/OutputPortLimitExceeded; (2) bimodal corner-biased FaultProfile::sample_bimodal + (Capacity, Ranker) matrix; (3) variable-latency per-job + protocol-hostile SimWorker; (4) verify_ranked_prefix in InvariantOracle + multi-version PatternRef { version: None }; (5) expanded CLI/LLM adapter chaos grammar; (6) opt-in cargo xtask dst-cov reporting per-crate DST-only coverage.'
+  status: active
+  assignee: antigravity:continuous-dst-hunter
   depends_on:
   - T-SIM-STORE-FAULTS
+  git_branch: dkubb/add/continuous-dst-hunter
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-dst-hunter
+  git_base_revision: f593e4b52630519f8b37146f7665c37e401e661d
+  git_head_revision: f593e4b52630519f8b37146f7665c37e401e661d
 - id: T-VERIFY-RATCHET
   title: Add SDLC mechanical checks to xtask verify and fix cargo-deny
   description: 'Maturity: publishable. Promote overnight SDLC ratchet candidates into xtask verify: glossary forbidden-synonym check parsed from spec/GLOSSARY.md, OSS hardcoded personal-path check (/Users/, /home/), Verus cross-crate feature-forwarding check, mod-tests-before-proptests check, and fix .cargo/deny.toml so cargo xtask deny passes green.'
