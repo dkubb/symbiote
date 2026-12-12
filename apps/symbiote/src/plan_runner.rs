@@ -1445,7 +1445,8 @@ where
 mod tests {
     use core::str::FromStr;
     use std::fs;
-    use std::path::PathBuf;
+    use std::io;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Barrier, Mutex};
 
@@ -1471,18 +1472,40 @@ mod tests {
     use crate::session::{AppError, HaltKind};
 
     static PLAN_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+    const MAX_PLAN_DIR_ATTEMPTS: usize = 64;
 
     struct TempPlanDir {
         path: PathBuf,
     }
 
     impl TempPlanDir {
-        fn new(label: &str) -> Self {
-            let seq = PLAN_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("symbiote-app-plan-{label}-{}-{seq}", std::process::id()));
-            drop(fs::create_dir_all(&path));
-            Self { path }
+        fn new(label: &str) -> io::Result<Self> {
+            Self::create_in(&std::env::temp_dir(), label, &PLAN_TEST_COUNTER, MAX_PLAN_DIR_ATTEMPTS)
+        }
+
+        fn create_in(
+            base: &Path,
+            label: &str,
+            counter: &AtomicU64,
+            max_attempts: usize,
+        ) -> io::Result<Self> {
+            let pid = std::process::id();
+            for _ in 0..max_attempts {
+                let seq = counter.fetch_add(1, Ordering::Relaxed);
+                let path = base.join(format!("symbiote-app-plan-{label}-{pid}-{seq}"));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Ok(Self { path }),
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "failed to create exclusive temp plan dir under `{}` after {max_attempts} attempts",
+                    base.display()
+                ),
+            ))
         }
 
         fn write_plan(&self, name: &str, content: &str) -> Option<PlanPath> {
@@ -1699,8 +1722,8 @@ tasks:
 
         #[test]
         fn requires_root_scope_and_matching_capability() {
-            let tmp = TempPlanDir::new("scope-binding");
             let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("scope-binding").ok()?;
                 let plan_path = tmp.write_plan("diamond.yaml", DIAMOND_PLAN_YAML)?;
                 let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
                 let root = symbiote_kernel::ROOT_SCOPE_ID;
@@ -1780,8 +1803,8 @@ tasks:
 
         #[test]
         fn attributes_root_job_created_and_omits_binding_for_child_scope() {
-            let tmp = TempPlanDir::new("ndjson-scope");
             let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("ndjson-scope").ok()?;
                 let plan_path = tmp.write_plan("diamond.yaml", DIAMOND_PLAN_YAML)?;
                 let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
                 let e1 = symbiote_event_log::EventId::try_new(1, 1).ok()?;
@@ -1885,8 +1908,8 @@ tasks:
 
         #[test]
         fn resolves_relative_git_worktree_path_against_plan_directory() {
-            let tmp = TempPlanDir::new("rel-worktree");
             let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("rel-worktree").ok()?;
                 let nested = tmp.path.join("a");
                 let rel_wt = nested.join("wt-1");
                 fs::create_dir_all(&rel_wt).ok()?;
@@ -1941,8 +1964,8 @@ tasks:
 
         #[test]
         fn executes_diamond_plan_with_true_parallelism_and_synthetic_fork() {
-            let tmp = TempPlanDir::new("diamond");
             let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("diamond").ok()?;
                 let plan_path = tmp.write_plan("plan.yaml", DIAMOND_PLAN_YAML)?;
                 let mut opts = base_options(plan_path);
                 opts.execution_mode = ExecutionMode::DryRun;
@@ -2013,8 +2036,8 @@ tasks:
 
         #[test]
         fn persists_state_dir_and_resumes_after_tick_budget_interruption() {
-            let tmp = TempPlanDir::new("resume");
             let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("resume").ok()?;
                 let seq_yaml = "\
 tasks:
 - id: T-ONE
@@ -2106,8 +2129,8 @@ tasks:
             const REPLACED: &str = "tasks:\n- id: T-ONE\n  title: First\n  description: Desc 1\n  status: pending\n- id: T-REPLACED\n  title: Replaced\n  description: Different\n  status: pending\n  depends_on:\n  - T-ONE\n";
             const EXPANDED: &str = "tasks:\n- id: T-ONE\n  title: First\n  description: Desc 1\n  status: pending\n- id: T-TWO\n  title: Second\n  description: Desc 2\n  status: pending\n  depends_on:\n  - T-ONE\n- id: T-THREE\n  title: Third\n  status: pending\n  depends_on:\n  - T-TWO\n";
 
-            let tmp = TempPlanDir::new("resume-drift");
             let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("resume-drift").ok()?;
                 let plan_path = tmp.write_plan("seq.yaml", ORIG)?;
                 let state_dir = tmp.state_dir("state")?;
                 let mut first_opts = base_options(plan_path);
@@ -2187,8 +2210,8 @@ tasks:
 
         #[test]
         fn fails_closed_on_missing_worktree_blocked_budget_and_invalid_resume() {
-            let tmp = TempPlanDir::new("errors");
             let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("errors").ok()?;
                 let wt_dir = tmp.path.join("existing-wt");
                 fs::create_dir_all(&wt_dir).ok()?;
                 let good_yaml = format!(
@@ -2297,8 +2320,8 @@ tasks:
 
         #[test]
         fn reports_terminal_idle_and_stuck_consistently_on_exact_last_tick() {
-            let tmp = TempPlanDir::new("exact-last-tick");
             let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("exact-last-tick").ok()?;
                 let plan_path = tmp.write_plan(
                     "single.yaml",
                     "tasks:\n- id: T-SINGLE\n  title: Single task\n  status: pending\n",
@@ -2377,8 +2400,8 @@ tasks:
 
         #[test]
         fn finalizes_summary_when_total_blocked_polls_exceeds_one_million() {
-            let tmp = TempPlanDir::new("wide-blocked-polls");
             let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("wide-blocked-polls").ok()?;
                 let plan_path = tmp.write_plan(
                     "single.yaml",
                     "tasks:\n- id: T-WAIT\n  title: Waited task\n  status: pending\n",
@@ -2550,8 +2573,8 @@ tasks:
 
         #[test]
         fn formats_all_fact_variants_as_valid_ndjson() {
-            let tmp = TempPlanDir::new("ndjson");
             let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("ndjson").ok()?;
                 let plan_path = tmp.write_plan("diamond.yaml", DIAMOND_PLAN_YAML)?;
                 let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
                 let e1 = symbiote_event_log::EventId::try_new(1, 1).ok()?;
@@ -2575,8 +2598,8 @@ tasks:
 
         #[test]
         fn forwards_worker_mode_to_agy_codex_and_enforces_resume_consistency() {
-            let tmp = TempPlanDir::new("worker-mode");
             let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("worker-mode").ok()?;
                 let plan_path = tmp.write_plan(
                     "two.yaml",
                     "tasks:\n- id: T-A\n  title: First\n  status: pending\n- id: T-B\n  title: Second\n  status: pending\n  depends_on:\n  - T-A\n",
@@ -2678,8 +2701,8 @@ tasks:
 
         #[test]
         fn forwards_worker_mode_workspace_write_to_codex() {
-            let tmp = TempPlanDir::new("worker-mode-codex");
             let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("worker-mode-codex").ok()?;
                 let plan_path = tmp.write_plan(
                     "two.yaml",
                     "tasks:\n- id: T-A\n  title: First\n  status: pending\n- id: T-B\n  title: Second\n  status: pending\n  depends_on:\n  - T-A\n",
@@ -2737,8 +2760,8 @@ tasks:
 
         #[test]
         fn legacy_plan_bindings_without_worker_mode_defaults_to_read_only() {
-            let tmp = TempPlanDir::new("legacy-bindings");
             let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("legacy-bindings").ok()?;
                 let plan_path = tmp.write_plan(
                     "two.yaml",
                     "tasks:\n- id: T-A\n  title: First\n  status: pending\n- id: T-B\n  title: Second\n  status: pending\n  depends_on:\n  - T-A\n",
@@ -2803,6 +2826,47 @@ tasks:
             })();
             assert_eq!(checked, Some(()));
         }
+
+        #[test]
+        fn temp_plan_dir_preserves_preexisting_marker_on_collision_and_early_error() {
+            let checked = (|| -> Option<()> {
+                let sandbox = TempPlanDir::new("collision-sandbox").ok()?;
+                let pid = std::process::id();
+                let colliding = sandbox.path.join(format!("symbiote-app-plan-audit-{pid}-0"));
+                let marker = colliding.join("owner");
+                fs::create_dir(&colliding).ok()?;
+                fs::write(&marker, b"previous owner").ok()?;
+
+                // 1. Early-error startup (exhausted retry budget): Drop is never armed.
+                assert!(
+                    TempPlanDir::create_in(&sandbox.path, "audit", &AtomicU64::new(0), 1).is_err()
+                );
+                assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
+
+                // 2. Normal completion: skips colliding candidate, removes owned dir only.
+                let owned =
+                    TempPlanDir::create_in(&sandbox.path, "audit", &AtomicU64::new(0), 4).ok()?;
+                let owned_path = owned.path.clone();
+                assert_ne!(owned_path, colliding);
+                let plan_path = owned.write_plan("diamond.yaml", DIAMOND_PLAN_YAML)?;
+                assert!(load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).is_ok());
+                drop(owned);
+                assert!(!owned_path.exists());
+                assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
+
+                // 3. Early-error exit after exclusive creation (invalid YAML fails load):
+                let owned_err =
+                    TempPlanDir::create_in(&sandbox.path, "audit", &AtomicU64::new(0), 4).ok()?;
+                let err_path = owned_err.path.clone();
+                let bad_plan = owned_err.write_plan("bad.yaml", "not: [valid")?;
+                assert!(load_and_compile_plan(&bad_plan, PlanFilterMode::Runnable).is_err());
+                drop(owned_err);
+                assert!(!err_path.exists());
+                assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
     }
 }
 
@@ -2810,7 +2874,8 @@ tasks:
 mod proptests {
     use core::fmt::Write as _;
     use std::fs;
-    use std::path::PathBuf;
+    use std::io;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use proptest::prelude::*;
@@ -2828,16 +2893,33 @@ mod proptests {
     };
 
     static PROP_PLAN_COUNTER: AtomicU64 = AtomicU64::new(0);
+    const MAX_PROP_PLAN_ATTEMPTS: usize = 64;
 
     struct PropPlanDir(PathBuf);
 
     impl PropPlanDir {
-        fn new() -> Self {
-            let seq = PROP_PLAN_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("symbiote-plan-prop-{}-{seq}", std::process::id()));
-            drop(fs::create_dir_all(&path));
-            Self(path)
+        fn new() -> io::Result<Self> {
+            Self::create_in(&std::env::temp_dir(), &PROP_PLAN_COUNTER, MAX_PROP_PLAN_ATTEMPTS)
+        }
+
+        fn create_in(base: &Path, counter: &AtomicU64, max_attempts: usize) -> io::Result<Self> {
+            let pid = std::process::id();
+            for _ in 0..max_attempts {
+                let seq = counter.fetch_add(1, Ordering::Relaxed);
+                let path = base.join(format!("symbiote-plan-prop-{pid}-{seq}"));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Ok(Self(path)),
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "failed to create exclusive prop plan dir under `{}` after {max_attempts} attempts",
+                    base.display()
+                ),
+            ))
         }
     }
 
@@ -2881,8 +2963,10 @@ mod proptests {
                 ]),
             ) {
                 let tmp = PropPlanDir::new();
-                let file_path = tmp.0.join("diamond.yaml");
-                let yaml = "\
+                prop_assert!(tmp.is_ok());
+                if let Ok(tmp) = tmp {
+                    let file_path = tmp.0.join("diamond.yaml");
+                    let yaml = "\
 tasks:
 - id: T-A
   title: Branch A
@@ -2897,23 +2981,26 @@ tasks:
   - T-A
   - T-B
 ";
-                prop_assert!(fs::write(&file_path, yaml).is_ok());
-                if let (Some(raw), Ok(scope), Ok(tr)) = (
-                    file_path.to_str(),
-                    symbiote_kernel::ScopeInstanceId::try_new(scope_raw),
-                    symbiote_petri::TransitionId::try_new(tr_raw),
-                ) && let Ok(plan_path) = PlanPath::try_new(raw.to_owned())
-                    && let Ok(compiled) = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable)
-                {
-                    let cap = cap_raw.and_then(|c| symbiote_kernel::CapabilityId::try_new(c).ok());
-                    let actual = compiled_binding_for_job(&compiled, scope, tr, cap);
-                    if scope == symbiote_kernel::ROOT_SCOPE_ID {
-                        let expected = compiled
-                            .binding_for_transition(tr)
-                            .filter(|b| cap.is_none_or(|c| b.capability_id() == c));
-                        prop_assert_eq!(actual, expected);
-                    } else {
-                        prop_assert_eq!(actual, None);
+                    prop_assert!(fs::write(&file_path, yaml).is_ok());
+                    if let (Some(raw), Ok(scope), Ok(tr)) = (
+                        file_path.to_str(),
+                        symbiote_kernel::ScopeInstanceId::try_new(scope_raw),
+                        symbiote_petri::TransitionId::try_new(tr_raw),
+                    ) && let Ok(plan_path) = PlanPath::try_new(raw.to_owned())
+                        && let Ok(compiled) =
+                            load_and_compile_plan(&plan_path, PlanFilterMode::Runnable)
+                    {
+                        let cap =
+                            cap_raw.and_then(|c| symbiote_kernel::CapabilityId::try_new(c).ok());
+                        let actual = compiled_binding_for_job(&compiled, scope, tr, cap);
+                        if scope == symbiote_kernel::ROOT_SCOPE_ID {
+                            let expected = compiled
+                                .binding_for_transition(tr)
+                                .filter(|b| cap.is_none_or(|c| b.capability_id() == c));
+                            prop_assert_eq!(actual, expected);
+                        } else {
+                            prop_assert_eq!(actual, None);
+                        }
                     }
                 }
             }
@@ -2932,8 +3019,10 @@ tasks:
                 tr_raw in 1u16..=6,
             ) {
                 let tmp = PropPlanDir::new();
-                let file_path = tmp.0.join("diamond.yaml");
-                let yaml = "\
+                prop_assert!(tmp.is_ok());
+                if let Ok(tmp) = tmp {
+                    let file_path = tmp.0.join("diamond.yaml");
+                    let yaml = "\
 tasks:
 - id: T-A
   title: Branch A
@@ -2942,50 +3031,56 @@ tasks:
   title: Branch B
   status: pending
 ";
-                prop_assert!(fs::write(&file_path, yaml).is_ok());
-                if let (Some(raw), Ok(scope), Ok(tr), Ok(e1)) = (
-                    file_path.to_str(),
-                    symbiote_kernel::ScopeInstanceId::try_new(scope_raw),
-                    symbiote_petri::TransitionId::try_new(tr_raw),
-                    symbiote_event_log::EventId::try_new(1, 1),
-                ) && let Ok(plan_path) = PlanPath::try_new(raw.to_owned())
-                    && let Ok(compiled) = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable)
-                {
-                    let tok = symbiote_kernel::KernelToken::new(
-                        e1,
-                        symbiote_context::ContextId::const_new::<1>(),
-                        symbiote_petri::GuardTag::const_new::<1>(),
-                    );
-                    let mut log = symbiote_event_log::EventLog::new();
-                    if let Ok(accepted) = log.restore_accepted(
-                        e1,
-                        symbiote_kernel::Fact::JobCreated {
-                            scope,
-                            revision: symbiote_kernel::INITIAL_REVISION_ID,
-                            job: symbiote_kernel::JobId::const_new::<1>(),
-                            transition: tr,
-                            input_tokens: vec![(symbiote_petri::PortKind::Dependency, tok)],
-                            causes: vec![],
-                        },
-                    ) {
-                        let line = format_fact_progress_ndjson(&accepted, &compiled);
-                        prop_assert!(!line.contains('\n'));
-                        let parsed = serde_json::from_str::<serde_json::Value>(&line);
-                        prop_assert!(parsed.is_ok());
-                        if let Ok(val) = parsed {
-                            prop_assert_eq!(val["scope_id"].as_u64(), Some(scope_raw));
-                            prop_assert_eq!(val["transition_id"].as_u64(), Some(u64::from(tr_raw)));
-                            let expected = compiled_binding_for_job(&compiled, scope, tr, None);
-                            prop_assert_eq!(
-                                val["step_kind"].as_str(),
-                                expected.map(|b| b.kind().as_str())
-                            );
-                            prop_assert_eq!(
-                                val["task_id"].as_str(),
-                                expected
-                                    .and_then(symbiote_plan::TaskBinding::task_id)
-                                    .map(symbiote_plan::TaskId::as_str)
-                            );
+                    prop_assert!(fs::write(&file_path, yaml).is_ok());
+                    if let (Some(raw), Ok(scope), Ok(tr), Ok(e1)) = (
+                        file_path.to_str(),
+                        symbiote_kernel::ScopeInstanceId::try_new(scope_raw),
+                        symbiote_petri::TransitionId::try_new(tr_raw),
+                        symbiote_event_log::EventId::try_new(1, 1),
+                    ) && let Ok(plan_path) = PlanPath::try_new(raw.to_owned())
+                        && let Ok(compiled) =
+                            load_and_compile_plan(&plan_path, PlanFilterMode::Runnable)
+                    {
+                        let tok = symbiote_kernel::KernelToken::new(
+                            e1,
+                            symbiote_context::ContextId::const_new::<1>(),
+                            symbiote_petri::GuardTag::const_new::<1>(),
+                        );
+                        let mut log = symbiote_event_log::EventLog::new();
+                        if let Ok(accepted) = log.restore_accepted(
+                            e1,
+                            symbiote_kernel::Fact::JobCreated {
+                                scope,
+                                revision: symbiote_kernel::INITIAL_REVISION_ID,
+                                job: symbiote_kernel::JobId::const_new::<1>(),
+                                transition: tr,
+                                input_tokens: vec![(symbiote_petri::PortKind::Dependency, tok)],
+                                causes: vec![],
+                            },
+                        ) {
+                            let line = format_fact_progress_ndjson(&accepted, &compiled);
+                            prop_assert!(!line.contains('\n'));
+                            let parsed = serde_json::from_str::<serde_json::Value>(&line);
+                            prop_assert!(parsed.is_ok());
+                            if let Ok(val) = parsed {
+                                prop_assert_eq!(val["scope_id"].as_u64(), Some(scope_raw));
+                                prop_assert_eq!(
+                                    val["transition_id"].as_u64(),
+                                    Some(u64::from(tr_raw))
+                                );
+                                let expected =
+                                    compiled_binding_for_job(&compiled, scope, tr, None);
+                                prop_assert_eq!(
+                                    val["step_kind"].as_str(),
+                                    expected.map(|b| b.kind().as_str())
+                                );
+                                prop_assert_eq!(
+                                    val["task_id"].as_str(),
+                                    expected
+                                        .and_then(symbiote_plan::TaskBinding::task_id)
+                                        .map(symbiote_plan::TaskId::as_str)
+                                );
+                            }
                         }
                     }
                 }
@@ -3004,25 +3099,32 @@ tasks:
                 wt_name in "wt-[a-z0-9]{1,12}",
             ) {
                 let tmp = PropPlanDir::new();
-                let plan_dir = tmp.0.join("nested");
-                prop_assert!(fs::create_dir_all(&plan_dir).is_ok());
-                let file_path = plan_dir.join("plan.yaml");
-                let yaml = format!(
-                    "tasks:\n- id: T-1\n  title: Task 1\n  status: pending\n  git_worktree_path: {wt_name}\n"
-                );
-                prop_assert!(fs::write(&file_path, yaml).is_ok());
-                if let Some(raw) = file_path.to_str()
-                    && let Ok(plan_path) = PlanPath::try_new(raw.to_owned())
-                    && let Ok(compiled) = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable)
-                {
-                    let res = build_plan_router(&plan_path, &compiled, ExecutionMode::DryRun);
-                    prop_assert!(res.is_ok());
-                    if let Ok((_, steps)) = res {
-                        let expected = plan_dir.join(&wt_name);
-                        prop_assert_eq!(
-                            steps[0].working_dir.as_ref().map(symbiote_adapter_cli::WorkingDir::as_str),
-                            expected.to_str()
-                        );
+                prop_assert!(tmp.is_ok());
+                if let Ok(tmp) = tmp {
+                    let plan_dir = tmp.0.join("nested");
+                    prop_assert!(fs::create_dir_all(&plan_dir).is_ok());
+                    let file_path = plan_dir.join("plan.yaml");
+                    let yaml = format!(
+                        "tasks:\n- id: T-1\n  title: Task 1\n  status: pending\n  git_worktree_path: {wt_name}\n"
+                    );
+                    prop_assert!(fs::write(&file_path, yaml).is_ok());
+                    if let Some(raw) = file_path.to_str()
+                        && let Ok(plan_path) = PlanPath::try_new(raw.to_owned())
+                        && let Ok(compiled) =
+                            load_and_compile_plan(&plan_path, PlanFilterMode::Runnable)
+                    {
+                        let res = build_plan_router(&plan_path, &compiled, ExecutionMode::DryRun);
+                        prop_assert!(res.is_ok());
+                        if let Ok((_, steps)) = res {
+                            let expected = plan_dir.join(&wt_name);
+                            prop_assert_eq!(
+                                steps[0]
+                                    .working_dir
+                                    .as_ref()
+                                    .map(symbiote_adapter_cli::WorkingDir::as_str),
+                                expected.to_str()
+                            );
+                        }
                     }
                 }
             }
@@ -3031,6 +3133,40 @@ tasks:
 
     mod execute_plan_with_spawner {
         use super::*;
+
+        #[test]
+        fn prop_plan_dir_preserves_preexisting_marker_on_collision_and_early_error() {
+            let sandbox = PropPlanDir::new();
+            assert!(sandbox.is_ok());
+            if let Ok(sandbox) = sandbox {
+                let pid = std::process::id();
+                let colliding = sandbox.0.join(format!("symbiote-plan-prop-{pid}-0"));
+                let marker = colliding.join("owner");
+                assert!(fs::create_dir(&colliding).is_ok());
+                assert!(fs::write(&marker, b"previous owner").is_ok());
+
+                assert!(PropPlanDir::create_in(&sandbox.0, &AtomicU64::new(0), 1).is_err());
+                assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
+
+                let owned = PropPlanDir::create_in(&sandbox.0, &AtomicU64::new(0), 4);
+                assert!(owned.is_ok());
+                if let Ok(dir) = owned {
+                    let owned_path = dir.0.clone();
+                    let bad_file = owned_path.join("bad.yaml");
+                    assert!(fs::write(&bad_file, "not: [valid").is_ok());
+                    if let Some(raw) = bad_file.to_str()
+                        && let Ok(plan_path) = PlanPath::try_new(raw.to_owned())
+                    {
+                        assert!(
+                            load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).is_err()
+                        );
+                    }
+                    drop(dir);
+                    assert!(!owned_path.exists());
+                }
+                assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
+            }
+        }
 
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(12))]
@@ -3041,43 +3177,46 @@ tasks:
                 cap in 1usize..=8,
             ) {
                 let tmp = PropPlanDir::new();
-                let mut yaml = String::from("tasks:\n");
-                for idx in 1..=count {
-                    let _ = writeln!(yaml, "- id: T-{idx}\n  title: Task {idx}\n  status: pending");
-                }
-                let file_path = tmp.0.join("plan.yaml");
-                prop_assert!(fs::write(&file_path, yaml).is_ok());
-                if let (Some(raw), Ok(capacity)) = (file_path.to_str(), Capacity::try_new(cap))
-                    && let Ok(plan_path) = PlanPath::try_new(raw.to_owned())
-                {
-                    let opts = RunPlanOptions {
-                        plan_path,
-                        provider: CliProviderChoice::Agy,
-                        worker_mode: symbiote_adapter_cli::CliExecutionMode::ReadOnly,
-                        model: None,
-                        capacity,
-                        filter: PlanFilterMode::Runnable,
-                        state_dir: None,
-                        resume: ResumeMode::Fresh,
-                        execution_mode: ExecutionMode::DryRun,
-                        max_ticks: MaxTicks::const_new::<256>(),
-                        poll_ms: PollIntervalMs::const_new::<1>(),
-                        max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
-                        format: OutputFormat::Json,
-                    };
-                    let out = execute_plan_with_spawner(
-                        &opts,
-                        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
-                        |_| {},
-                        |_| {},
-                    );
-                    prop_assert!(out.is_ok());
-                    if let Ok(PlanExecutionOutput::DryRun(dry)) = out {
-                        prop_assert_eq!(dry.task_count.into_inner(), count);
-                        let expected_synthetic = usize::from(count > 1) * 2;
-                        prop_assert_eq!(dry.transition_count.into_inner(), count + expected_synthetic);
-                        prop_assert_eq!(dry.has_plan_fork.is_present(), count > 1);
-                        prop_assert_eq!(dry.has_plan_join.is_present(), count > 1);
+                prop_assert!(tmp.is_ok());
+                if let Ok(tmp) = tmp {
+                    let mut yaml = String::from("tasks:\n");
+                    for idx in 1..=count {
+                        let _ = writeln!(yaml, "- id: T-{idx}\n  title: Task {idx}\n  status: pending");
+                    }
+                    let file_path = tmp.0.join("plan.yaml");
+                    prop_assert!(fs::write(&file_path, yaml).is_ok());
+                    if let (Some(raw), Ok(capacity)) = (file_path.to_str(), Capacity::try_new(cap))
+                        && let Ok(plan_path) = PlanPath::try_new(raw.to_owned())
+                    {
+                        let opts = RunPlanOptions {
+                            plan_path,
+                            provider: CliProviderChoice::Agy,
+                            worker_mode: symbiote_adapter_cli::CliExecutionMode::ReadOnly,
+                            model: None,
+                            capacity,
+                            filter: PlanFilterMode::Runnable,
+                            state_dir: None,
+                            resume: ResumeMode::Fresh,
+                            execution_mode: ExecutionMode::DryRun,
+                            max_ticks: MaxTicks::const_new::<256>(),
+                            poll_ms: PollIntervalMs::const_new::<1>(),
+                            max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+                            format: OutputFormat::Json,
+                        };
+                        let out = execute_plan_with_spawner(
+                            &opts,
+                            ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                            |_| {},
+                            |_| {},
+                        );
+                        prop_assert!(out.is_ok());
+                        if let Ok(PlanExecutionOutput::DryRun(dry)) = out {
+                            prop_assert_eq!(dry.task_count.into_inner(), count);
+                            let expected_synthetic = usize::from(count > 1) * 2;
+                            prop_assert_eq!(dry.transition_count.into_inner(), count + expected_synthetic);
+                            prop_assert_eq!(dry.has_plan_fork.is_present(), count > 1);
+                            prop_assert_eq!(dry.has_plan_join.is_present(), count > 1);
+                        }
                     }
                 }
             }
