@@ -2,11 +2,12 @@
 
 #![forbid(unsafe_code)]
 
+use core::str::FromStr;
 use std::error::Error;
 
 use symbiote_atlas::{
     CatalogError, CombinatorError, InMemoryPatternCatalog, JoinerMode, MAX_FAN_OUT_BRANCHES,
-    Pattern, PatternCatalog, PatternId, PatternVersion, composite_step, fan_out_join,
+    Pattern, PatternCatalog, PatternId, PatternJson, PatternVersion, composite_step, fan_out_join,
     fan_out_join_place_count, guarded_branch, guarded_branch_place_count, pattern_json_schema,
     sequence, sequence_place_count, with_terminal_branch,
 };
@@ -73,7 +74,7 @@ fn atlas_04_pattern_json_round_trip() -> TestResult {
         wf,
     );
 
-    let json = pattern.to_json()?;
+    let json = PatternJson::try_new(pattern.to_json()?)?;
     let decoded = Pattern::<String>::from_json(&json)?;
     assert_eq!(decoded, pattern);
     Ok(())
@@ -101,7 +102,10 @@ fn atlas_05_pattern_json_rejects_unknown_fields_and_invalid_workflows() {
             "terminals": []
         }
     }"#;
-    assert!(Pattern::<String>::from_json(unknown_field).is_err());
+    assert!(
+        PatternJson::from_str(unknown_field)
+            .is_ok_and(|pj| Pattern::<String>::from_json(&pj).is_err())
+    );
 
     let unguarded_conflict = r#"{
         "id": "core/conflict",
@@ -129,7 +133,10 @@ fn atlas_05_pattern_json_rejects_unknown_fields_and_invalid_workflows() {
             "terminals": []
         }
     }"#;
-    assert!(Pattern::<String>::from_json(unguarded_conflict).is_err());
+    assert!(
+        PatternJson::from_str(unguarded_conflict)
+            .is_ok_and(|pj| Pattern::<String>::from_json(&pj).is_err())
+    );
 }
 
 /// Scenario `@ATLAS-06`: `pattern_json_schema` exports a closed JSON Schema for `Pattern`.
@@ -258,7 +265,7 @@ fn atlas_10_composite_step_combinator() -> TestResult {
         PatternVersion::const_new::<1>(),
         outer,
     );
-    let json = pattern.to_json()?;
+    let json = PatternJson::try_new(pattern.to_json()?)?;
     assert_eq!(Pattern::<String>::from_json(&json)?, pattern);
     Ok(())
 }

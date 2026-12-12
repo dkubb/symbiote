@@ -1,11 +1,18 @@
 //! Named, versioned, validated externalized `WorkflowNet` `Pattern` wrapper and JSON Schema export.
 
-#[cfg(feature = "serde")]
 use alloc::string::String;
 
 use symbiote_petri::{GuardTag, WorkflowNet};
 
 use crate::id::{PatternId, PatternVersion};
+
+/// Bounded UTF-8 JSON document string representing a serialized [`Pattern`].
+///
+/// Trims leading and trailing ASCII whitespace on construction and enforces a
+/// `2..=1_048_576` byte bound (`1 MiB` cap) before JSON parsing.
+#[verin::domain(normalize(trim_ascii), bytes(2..=1_048_576))]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PatternJson(String);
 
 /// Named, versioned, validated externalized `WorkflowNet` stored in a `PatternCatalog`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,7 +80,7 @@ impl<A, G> Pattern<A, G> {
         serde_json::to_string(self)
     }
 
-    /// Deserialize and validate a `Pattern` from a JSON string.
+    /// Deserialize and validate a `Pattern` from a bounded [`PatternJson`] payload.
     ///
     /// Rejects unknown fields, invalid `PatternId` or `PatternVersion` values,
     /// and any `WorkflowNet` or `PetriNet` invariant violation.
@@ -82,12 +89,12 @@ impl<A, G> Pattern<A, G> {
     ///
     /// Returns [`serde_json::Error`] when JSON parsing or domain validation fails.
     #[cfg(feature = "serde")]
-    pub fn from_json(json: &str) -> Result<Self, serde_json::Error>
+    pub fn from_json(json: &PatternJson) -> Result<Self, serde_json::Error>
     where
         A: serde::de::DeserializeOwned,
         G: serde::de::DeserializeOwned + Eq,
     {
-        serde_json::from_str(json)
+        serde_json::from_str(json.as_str())
     }
 }
 
@@ -155,17 +162,54 @@ where
 #[cfg(test)]
 mod tests {
     use alloc::borrow::ToOwned;
-    use alloc::string::String;
+    use alloc::string::{String, ToString};
     use alloc::vec;
+    use core::str::FromStr;
 
     use symbiote_petri::{
         GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
     };
 
-    use super::Pattern;
     #[cfg(feature = "schemars")]
     use super::pattern_json_schema;
+    use super::{Pattern, PatternJson};
     use crate::id::{PatternId, PatternVersion};
+
+    mod pattern_json {
+        use super::*;
+
+        #[test]
+        fn trims_and_enforces_byte_bounds() {
+            let valid = PatternJson::try_new("  {}  ".to_owned());
+            assert_eq!(valid.as_ref().map(PatternJson::as_str), Ok("{}"));
+            assert_eq!(valid.as_ref().map(ToString::to_string).as_deref(), Ok("{}"));
+            assert_eq!(PatternJson::from_str("{}").as_ref().map(PatternJson::as_str), Ok("{}"));
+            assert_eq!(PatternJson::try_from("{}").as_ref().map(PatternJson::as_str), Ok("{}"));
+            assert!(PatternJson::try_new(String::new()).is_err());
+            assert!(PatternJson::try_new("a".to_owned()).is_err());
+            assert!(PatternJson::try_new(" ".repeat(8)).is_err());
+            assert!(PatternJson::try_new("a".repeat(1_048_577)).is_err());
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn round_trips_json_and_rejects_oversized() {
+            let payload = PatternJson::try_new("{}".to_owned());
+            let encoded = payload.as_ref().ok().and_then(|p| serde_json::to_string(p).ok());
+            assert_eq!(encoded.as_deref(), Some("\"{}\""));
+            assert_eq!(
+                encoded.as_deref().and_then(|s| serde_json::from_str::<PatternJson>(s).ok()),
+                payload.ok()
+            );
+            assert!(serde_json::from_str::<PatternJson>("\"x\"").is_err());
+        }
+
+        #[cfg(feature = "schemars")]
+        #[test]
+        fn exports_json_schema() {
+            assert!(schemars::schema_for!(PatternJson).as_object().is_some());
+        }
+    }
 
     fn sample_workflow(action: &str) -> Option<WorkflowNet<String>> {
         let p1 = PlaceId::const_new::<1>();
@@ -217,11 +261,18 @@ mod tests {
                 let pattern = Pattern::new(pid, version, workflow);
                 let json = pattern.to_json();
                 assert!(json.is_ok());
-                let decoded = json.ok().and_then(|s| Pattern::<String>::from_json(&s).ok());
+                let decoded = json
+                    .ok()
+                    .and_then(|s| PatternJson::try_new(s).ok())
+                    .and_then(|pj| Pattern::<String>::from_json(&pj).ok());
                 assert_eq!(decoded, Some(pattern));
             });
             assert_eq!(round_trip, Some(()));
+        }
 
+        #[cfg(feature = "serde")]
+        #[test]
+        fn json_deserialization_rejects_unknown_fields_and_invalid_values() {
             // Unknown top-level field must be rejected.
             let unknown_field = r#"{
                 "id": "core/review-1",
@@ -242,7 +293,10 @@ mod tests {
                     "terminals": []
                 }
             }"#;
-            assert!(Pattern::<String>::from_json(unknown_field).is_err());
+            assert!(
+                PatternJson::from_str(unknown_field)
+                    .is_ok_and(|pj| Pattern::<String>::from_json(&pj).is_err())
+            );
 
             // Invalid WorkflowNet (entry == exit) must fail validation through try_new.
             let invalid_workflow = r#"{
@@ -263,7 +317,10 @@ mod tests {
                     "terminals": []
                 }
             }"#;
-            assert!(Pattern::<String>::from_json(invalid_workflow).is_err());
+            assert!(
+                PatternJson::from_str(invalid_workflow)
+                    .is_ok_and(|pj| Pattern::<String>::from_json(&pj).is_err())
+            );
 
             // Invalid PatternId must be rejected.
             let invalid_id = r#"{
@@ -284,7 +341,10 @@ mod tests {
                     "terminals": []
                 }
             }"#;
-            assert!(Pattern::<String>::from_json(invalid_id).is_err());
+            assert!(
+                PatternJson::from_str(invalid_id)
+                    .is_ok_and(|pj| Pattern::<String>::from_json(&pj).is_err())
+            );
 
             // Invalid PatternVersion (0) must be rejected.
             let invalid_version = r#"{
@@ -305,7 +365,10 @@ mod tests {
                     "terminals": []
                 }
             }"#;
-            assert!(Pattern::<String>::from_json(invalid_version).is_err());
+            assert!(
+                PatternJson::from_str(invalid_version)
+                    .is_ok_and(|pj| Pattern::<String>::from_json(&pj).is_err())
+            );
         }
     }
 
@@ -334,14 +397,32 @@ mod tests {
 
 #[cfg(test)]
 mod proptests {
+    use alloc::borrow::ToOwned;
     use alloc::string::String;
     use alloc::vec;
 
     use proptest::prelude::*;
     use symbiote_petri::{InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet};
 
-    use super::Pattern;
+    use super::{Pattern, PatternJson};
     use crate::id::{PatternId, PatternVersion};
+
+    mod pattern_json {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn trims_and_matches_byte_bounds(raw in "[a-z0-9{}\" :]{0,32}") {
+                let trimmed = raw.trim_ascii().to_owned();
+                let expected_ok = (2..=1_048_576).contains(&trimmed.len());
+                let parsed = PatternJson::try_new(raw);
+                prop_assert_eq!(parsed.is_ok(), expected_ok);
+                if let Ok(pj) = parsed {
+                    prop_assert_eq!(pj.as_str(), trimmed.as_str());
+                }
+            }
+        }
+    }
 
     mod pattern {
         use super::*;
@@ -371,8 +452,10 @@ mod proptests {
                     let pattern = Pattern::new(id, ver, wf);
                     let encoded = pattern.to_json();
                     prop_assert!(encoded.is_ok());
-                    if let Ok(json) = encoded {
-                        let decoded = Pattern::<String>::from_json(&json);
+                    if let Ok(json) = encoded
+                        && let Ok(pj) = PatternJson::try_new(json)
+                    {
+                        let decoded = Pattern::<String>::from_json(&pj);
                         prop_assert_eq!(decoded.ok(), Some(pattern));
                     }
                 }
