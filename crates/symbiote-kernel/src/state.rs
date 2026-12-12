@@ -307,6 +307,18 @@ impl ExecutionState {
         Ok(state)
     }
 
+    /// Permanently record a rejected [`EventId`] during durable recovery.
+    ///
+    /// Recording an already rejected [`EventId`] is idempotent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelError::EventIdConflict`] when `id` already exists in the
+    /// accepted history of the [`EventLog`].
+    pub fn restore_rejected(&mut self, id: EventId) -> Result<(), KernelError> {
+        self.log.record_rejected(id).map_err(|_| KernelError::EventIdConflict(id))
+    }
+
     /// Derive the content-addressed [`EffectiveInput`] for `job` by joining only
     /// its `PortKind::Dependency` input tokens in declared port order.
     ///
@@ -1761,20 +1773,81 @@ mod tests {
             });
         assert_eq!(checked, Some(()));
     }
+
+    mod execution_state {
+        use super::*;
+        use crate::protocol::KernelError;
+
+        mod restore_rejected {
+            use super::*;
+
+            #[test]
+            fn records_fresh_idempotently_and_rejects_accepted_conflict() {
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let t1 = TransitionId::const_new::<1>();
+                let cap = CapabilityId::const_new::<1>();
+                let wf = Transition::try_atomic(
+                    t1,
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2],
+                    cap,
+                )
+                .ok()
+                .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
+                let events = EventId::try_new(1, 1).ok().zip(EventId::try_new(1, 2).ok());
+                let checked = wf.zip(events).map(|(wf, (accepted_id, rejected_id))| {
+                    let mut state = ExecutionState::new();
+                    assert!(
+                        state
+                            .apply(Proposal::new(
+                                accepted_id,
+                                Command::StartSession {
+                                    session: SessionId::const_new::<1>(),
+                                    workflow: wf,
+                                    initial_context_id: ContextId::const_new::<1>(),
+                                    entry_outcome: GuardTag::const_new::<1>(),
+                                },
+                            ))
+                            .is_ok()
+                    );
+
+                    assert_eq!(state.restore_rejected(rejected_id), Ok(()));
+                    assert_eq!(state.restore_rejected(rejected_id), Ok(()));
+                    assert!(state.event_log().contains_rejected(rejected_id));
+                    assert_eq!(
+                        state.apply(Proposal::new(
+                            rejected_id,
+                            Command::SubmitJob { job: JobId::const_new::<1>() },
+                        )),
+                        Err(Refusal::RepeatedRejectedId(rejected_id))
+                    );
+
+                    assert_eq!(
+                        state.restore_rejected(accepted_id),
+                        Err(KernelError::EventIdConflict(accepted_id))
+                    );
+                    assert!(!state.event_log().contains_rejected(accepted_id));
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod proptests {
     use proptest::prelude::*;
     use symbiote_context::ContextId;
-    use symbiote_event_log::{EventId, Proposal};
+    use symbiote_event_log::{EventId, Proposal, Refusal};
     use symbiote_petri::{
         GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
     };
 
     use super::ExecutionState;
     use crate::domain::{CapabilityId, JobId, ROOT_SCOPE_ID, SessionId};
-    use crate::protocol::Command;
+    use crate::protocol::{Command, KernelError};
 
     fn check_replay_round_trip(session_raw: u64, job_raw: u64, ctx_raw: u64, tag_raw: u16) {
         let p1 = PlaceId::const_new::<1>();
@@ -1859,6 +1932,73 @@ mod proptests {
             tag_raw in 1u16..=1024,
         ) {
             check_replay_round_trip(session_raw, job_raw, ctx_raw, tag_raw);
+        }
+    }
+
+    mod execution_state {
+        use super::*;
+
+        mod restore_rejected {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn restores_disjoint_ids_and_rejects_accepted_conflicts(
+                    accepted_seq in 1u64..=10_000,
+                    conflict in any::<bool>(),
+                    offset in 1u64..=10_000,
+                ) {
+                    let candidate_seq = if conflict { accepted_seq } else { accepted_seq + offset };
+                    let p1 = PlaceId::const_new::<1>();
+                    let p2 = PlaceId::const_new::<2>();
+                    let t1 = TransitionId::const_new::<1>();
+                    let cap = CapabilityId::const_new::<1>();
+                    let wf = Transition::try_atomic(
+                        t1,
+                        vec![InputPort::dependency(p1, None)],
+                        vec![p2],
+                        cap,
+                    )
+                    .ok()
+                    .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                    .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
+                    if let (Some(wf), Ok(acc_id), Ok(cand_id)) = (
+                        wf,
+                        EventId::try_new(1, accepted_seq),
+                        EventId::try_new(1, candidate_seq),
+                    ) {
+                        let mut state = ExecutionState::new();
+                        let started = state.apply(Proposal::new(
+                            acc_id,
+                            Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: wf,
+                                initial_context_id: ContextId::const_new::<1>(),
+                                entry_outcome: GuardTag::const_new::<1>(),
+                            },
+                        ));
+                        prop_assert!(started.is_ok());
+                        if acc_id == cand_id {
+                            prop_assert_eq!(
+                                state.restore_rejected(cand_id),
+                                Err(KernelError::EventIdConflict(cand_id))
+                            );
+                            prop_assert!(!state.event_log().contains_rejected(cand_id));
+                        } else {
+                            prop_assert_eq!(state.restore_rejected(cand_id), Ok(()));
+                            prop_assert_eq!(state.restore_rejected(cand_id), Ok(()));
+                            prop_assert!(state.event_log().contains_rejected(cand_id));
+                            prop_assert_eq!(
+                                state.apply(Proposal::new(
+                                    cand_id,
+                                    Command::SubmitJob { job: JobId::const_new::<1>() },
+                                )),
+                                Err(Refusal::RepeatedRejectedId(cand_id))
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

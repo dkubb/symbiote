@@ -122,3 +122,11 @@ Feature: Lowered Petri execution authority and replayable kernel state
       When ExecutionState::replay executes over event_log().accepted()
       Then the replayed ExecutionState matches every scope, Marking, Job, admission_count, and view
       And ExecutionState::replay rejects missing or causally invalid Fact slices
+
+    @KERNEL-10
+    Scenario: Restore permanently rejected EventIds fail-closed during recovery
+      Given a replayed ExecutionState with an accepted SessionStarted EventId 1:1
+      When ExecutionState::restore_rejected records fresh EventId 1:2 twice
+      Then both calls succeed idempotently and resubmitting EventId 1:2 returns Refusal::RepeatedRejectedId
+      When ExecutionState::restore_rejected is called with accepted EventId 1:1
+      Then it returns KernelError::EventIdConflict without marking EventId 1:1 rejected

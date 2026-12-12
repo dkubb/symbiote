@@ -1911,3 +1911,31 @@ fn kernel_09_replay_rejects_unknown_scope_bad_composite_and_duplicate_ids() -> T
     assert_eq!(ExecutionState::replay(&dup_events), Err(KernelError::ReplayLogMismatch(ev(1, 4)?)));
     Ok(())
 }
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-10`).
+#[test]
+fn kernel_10_restore_rejected_enforces_idempotency_and_event_id_conflict() -> TestResult {
+    let wf = single_atomic_workflow(CapabilityId::const_new::<1>(), None)?;
+    let mut d = Driver::new();
+    let accepted_id = d.start(1, wf, ContextId::const_new::<1>(), GuardTag::const_new::<1>())?.id();
+
+    let mut replayed = ExecutionState::replay(d.state.event_log().accepted())?;
+    let rejected_id = ev(1, 2)?;
+    assert_eq!(replayed.restore_rejected(rejected_id), Ok(()));
+    assert_eq!(replayed.restore_rejected(rejected_id), Ok(()));
+    assert!(replayed.event_log().contains_rejected(rejected_id));
+    assert_eq!(
+        replayed
+            .apply(
+                Proposal::new(rejected_id, Command::SubmitJob { job: JobId::const_new::<1>() },)
+            ),
+        Err(Refusal::RepeatedRejectedId(rejected_id))
+    );
+
+    assert_eq!(
+        replayed.restore_rejected(accepted_id),
+        Err(KernelError::EventIdConflict(accepted_id))
+    );
+    assert!(!replayed.event_log().contains_rejected(accepted_id));
+    Ok(())
+}

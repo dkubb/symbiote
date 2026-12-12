@@ -424,6 +424,8 @@ pub enum KernelError {
     Context(ContextError),
     /// Replay encountered a fact that failed causal `EventLog` verification or depth matching.
     ReplayLogMismatch(EventId),
+    /// Rejected `EventId` conflicts with an already accepted event in the `EventLog`.
+    EventIdConflict(EventId),
 }
 
 impl fmt::Display for KernelError {
@@ -496,6 +498,9 @@ impl fmt::Display for KernelError {
             Self::Context(err) => write!(f, "context error: {err}"),
             Self::ReplayLogMismatch(id) => {
                 write!(f, "replay event {id} failed causal event log verification")
+            }
+            Self::EventIdConflict(id) => {
+                write!(f, "event {id} conflicts with an already accepted event")
             }
         }
     }
@@ -744,6 +749,7 @@ mod tests {
                 KernelError::MissingContext(ContextId::const_new::<1>()),
                 KernelError::Context(ContextError::LimitExceeded),
                 KernelError::ReplayLogMismatch(e1),
+                KernelError::EventIdConflict(e1),
             ];
 
             for err in errors {
