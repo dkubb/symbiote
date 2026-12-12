@@ -379,6 +379,9 @@ impl ExecutionState {
                 .log
                 .restore_accepted(event_id, fact.clone())
                 .map_err(|_| KernelError::ReplayLogMismatch(event_id))?;
+            if restored != *event {
+                return Err(KernelError::ReplayLogMismatch(event_id));
+            }
             state.apply_witnessed(witnessed, restored.depth());
         }
         Ok(state)
@@ -3760,6 +3763,114 @@ mod proptests {
                         find_matching_indices(&inputs, &marking),
                         brute_force_matching_indices(&inputs, &marking)
                     );
+                }
+            }
+        }
+    }
+
+    mod replay_depth {
+        use symbiote_event_log::EventLog;
+
+        use super::*;
+        use crate::protocol::{Fact, KernelError};
+
+        proptest! {
+            #[test]
+            fn rejects_substituted_accepted_event_with_inflated_causal_depth(
+                extra_hops in 1usize..=5,
+                session_raw in 1u64..=1_000,
+            ) {
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let t1 = TransitionId::const_new::<1>();
+                let wf = Transition::try_atomic(
+                    t1,
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2],
+                    CapabilityId::const_new::<1>(),
+                )
+                .ok()
+                .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
+                if let (Some(wf), Ok(session), Ok(e1), Ok(e2), Ok(e3)) = (
+                    wf,
+                    SessionId::try_new(session_raw),
+                    EventId::try_new(1, 1),
+                    EventId::try_new(1, 2),
+                    EventId::try_new(1, 3),
+                ) {
+                    let job = JobId::const_new::<1>();
+                    let mut state = ExecutionState::new();
+                    let s1 = state.apply(Proposal::new(
+                        e1,
+                        Command::StartSession {
+                            session,
+                            workflow: wf,
+                            initial_context_id: ContextId::const_new::<1>(),
+                            entry_outcome: GuardTag::const_new::<1>(),
+                        },
+                    ));
+                    let s2 = state.apply(Proposal::new(
+                        e2,
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job,
+                            transition: t1,
+                            selected_indices: vec![0],
+                        },
+                    ));
+                    let s3 = state.apply(Proposal::new(e3, Command::SubmitJob { job }));
+                    prop_assert!(s1.is_ok() && s2.is_ok() && s3.is_ok());
+
+                    let valid = state.event_log().accepted();
+                    let mut alt: EventLog<Fact> = EventLog::new();
+                    let a1 = alt.admit(
+                        Proposal::new(e1, valid[0].payload().clone()),
+                        |_, _| Ok::<(), ()>(()),
+                    );
+                    prop_assert!(a1.is_ok());
+                    let mut prev = e1;
+                    for hop in 0..extra_hops {
+                        if let Ok(hop_id) = EventId::try_new(2, (hop + 1) as u64) {
+                            let admitted = alt.admit(
+                                Proposal::new(
+                                    hop_id,
+                                    Fact::LateNotificationRecorded {
+                                        job,
+                                        detail: "hop".to_owned(),
+                                        causes: vec![prev],
+                                    },
+                                ),
+                                |_, _| Ok::<(), ()>(()),
+                            );
+                            prop_assert!(admitted.is_ok());
+                            prev = hop_id;
+                        }
+                    }
+                    let a2 = alt.admit(
+                        Proposal::new(
+                            e2,
+                            Fact::LateNotificationRecorded {
+                                job,
+                                detail: "deep-create".to_owned(),
+                                causes: vec![prev],
+                            },
+                        ),
+                        |_, _| Ok::<(), ()>(()),
+                    );
+                    prop_assert!(a2.is_ok());
+                    let tampered = alt.admit(
+                        Proposal::new(e3, valid[2].payload().clone()),
+                        |_, _| Ok::<(), ()>(()),
+                    );
+                    if let Ok(tampered_submit) = tampered {
+                        prop_assert_ne!(tampered_submit.depth(), valid[2].depth());
+                        let history = [valid[0].clone(), valid[1].clone(), tampered_submit];
+                        prop_assert_eq!(
+                            ExecutionState::replay(&history),
+                            Err(KernelError::ReplayLogMismatch(e3))
+                        );
+                    }
                 }
             }
         }

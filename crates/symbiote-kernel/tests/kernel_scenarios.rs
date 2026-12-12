@@ -1881,6 +1881,73 @@ fn kernel_09_replay_handles_cancel_and_rejects_tampered_facts() -> TestResult {
     Ok(())
 }
 
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-09`).
+#[test]
+fn kernel_09_replay_rejects_tampered_causal_depth() -> TestResult {
+    let wf = single_atomic_workflow(CapabilityId::const_new::<1>(), None)?;
+    let ctx = ContextId::const_new::<1>();
+    let tag = GuardTag::const_new::<1>();
+    let j1 = JobId::const_new::<1>();
+
+    // Substitute an otherwise identical JobSubmitted Accepted<Fact> whose recorded
+    // CausalDepth is inflated by an extra ancestor chain in another EventLog.
+    let mut valid_d = Driver::new();
+    valid_d.start(1, wf, ctx, tag)?;
+    valid_d.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: j1,
+        transition: TransitionId::const_new::<1>(),
+        selected_indices: vec![0],
+    })?;
+    valid_d.ok(Command::SubmitJob { job: j1 })?;
+    let valid_events = valid_d.state.event_log().accepted();
+    assert_eq!(valid_events.len(), 3);
+
+    let mut alt_log: EventLog<Fact> = EventLog::new();
+    let alt_root = alt_log
+        .admit(Proposal::new(ev(1, 1)?, valid_events[0].payload().clone()), |_, _| Ok::<(), ()>(()))
+        .map_err(|e| format!("{e:?}"))?;
+    let alt_bridge = alt_log
+        .admit(
+            Proposal::new(
+                ev(2, 1)?,
+                Fact::LateNotificationRecorded {
+                    job: j1,
+                    detail: "bridge".to_owned(),
+                    causes: vec![alt_root.id()],
+                },
+            ),
+            |_, _| Ok::<(), ()>(()),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+    let _alt_create = alt_log
+        .admit(
+            Proposal::new(
+                ev(1, 2)?,
+                Fact::LateNotificationRecorded {
+                    job: j1,
+                    detail: "deep-create".to_owned(),
+                    causes: vec![alt_bridge.id()],
+                },
+            ),
+            |_, _| Ok::<(), ()>(()),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+    let tampered_submit = alt_log
+        .admit(Proposal::new(ev(1, 3)?, valid_events[2].payload().clone()), |_, _| Ok::<(), ()>(()))
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(tampered_submit.id(), valid_events[2].id());
+    assert_eq!(tampered_submit.payload(), valid_events[2].payload());
+    assert_ne!(tampered_submit.depth(), valid_events[2].depth());
+
+    let tampered_history = [valid_events[0].clone(), valid_events[1].clone(), tampered_submit];
+    assert_eq!(
+        ExecutionState::replay(&tampered_history),
+        Err(KernelError::ReplayLogMismatch(ev(1, 3)?))
+    );
+    Ok(())
+}
+
 fn forged_start_event(
     wf: &WorkflowNet<CapabilityId, GuardTag>,
     ctx: ContextId,

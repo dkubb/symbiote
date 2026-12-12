@@ -123,7 +123,7 @@ Feature: Lowered Petri execution authority and replayable kernel state
       Given an ExecutionState with composite scopes, a Splice, a cancellation, a retry, and a late notification
       When ExecutionState::replay executes over event_log().accepted()
       Then the replayed ExecutionState matches every scope, Marking, Job, admission_count, and view
-      And ExecutionState::replay rejects missing or causally invalid Fact slices
+      And ExecutionState::replay rejects missing, causally invalid, or tampered-CausalDepth Fact slices
 
     @KERNEL-10
     Scenario: Restore permanently rejected EventIds fail-closed during recovery
