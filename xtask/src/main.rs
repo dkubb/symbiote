@@ -263,16 +263,6 @@ fn check_tcb_manifest(repo_root: &Path) -> Result<(), String> {
 }
 
 fn check_rust_hygiene(repo_root: &Path) -> Result<(), String> {
-    const FORBIDDEN_PATTERNS: &[&str] = &[
-        "#[coverage(off)]",
-        "admit(",
-        "assume(",
-        "assume_",
-        "exec_spec_unverified",
-        "inline_air_stmt",
-        "#[verifier::external_body]",
-    ];
-
     for root in ["crates", "apps"] {
         let mut files = Vec::new();
         collect_files(&repo_root.join(root), &mut files)?;
@@ -282,17 +272,49 @@ fn check_rust_hygiene(repo_root: &Path) -> Result<(), String> {
             }
             let content = fs::read_to_string(&file)
                 .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
-            for pattern in FORBIDDEN_PATTERNS {
-                if content.contains(pattern) {
-                    return Err(format!(
-                        "forbidden pattern `{pattern}` found in `{}`",
-                        file.display()
-                    ));
-                }
+            if let Some(pattern) = find_forbidden_rust_pattern(&content) {
+                return Err(format!("forbidden pattern `{pattern}` found in `{}`", file.display()));
             }
         }
     }
     Ok(())
+}
+
+fn find_forbidden_rust_pattern(content: &str) -> Option<&'static str> {
+    const ALWAYS_FORBIDDEN: &[&str] = &[
+        "#[coverage(off)]",
+        "assume_",
+        "exec_spec_unverified",
+        "inline_air_stmt",
+        "#[verifier::external_body]",
+        "pervasive::admit(",
+        "pervasive::assume(",
+    ];
+
+    for &pattern in ALWAYS_FORBIDDEN {
+        if content.contains(pattern) {
+            return Some(pattern);
+        }
+    }
+
+    ["admit(", "assume("].into_iter().find(|&call| contains_free_verus_call(content, call))
+}
+
+fn contains_free_verus_call(content: &str, call: &str) -> bool {
+    let bytes = content.as_bytes();
+    for (idx, _) in content.match_indices(call) {
+        let prefix = content[..idx].trim_end();
+        // Skip method calls (`.admit(`), qualified non-pervasive paths (`EventLog::admit(`),
+        // definitions (`fn admit(`), or identifiers ending with `admit` (`re_admit(`).
+        if idx > 0 && is_ident_char(bytes[idx - 1]) {
+            continue;
+        }
+        if prefix.ends_with('.') || prefix.ends_with("::") || prefix.ends_with("fn") {
+            continue;
+        }
+        return true;
+    }
+    false
 }
 
 fn check_tier0_isolation(repo_root: &Path) -> Result<(), String> {
@@ -489,7 +511,9 @@ fn run_verus(repo_root: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{TaskCommand, contains_identifier_word, parse_package_name};
+    use super::{
+        TaskCommand, contains_identifier_word, find_forbidden_rust_pattern, parse_package_name,
+    };
 
     #[test]
     fn command_wire_round_trip() {
@@ -509,5 +533,18 @@ mod tests {
     fn parses_package_name_from_manifest() {
         let toml = "[package]\nname = \"symbiote-petri\"\nversion = \"0.0.0\"\n";
         assert_eq!(parse_package_name(toml).as_deref(), Some("symbiote-petri"));
+    }
+
+    #[test]
+    fn hygiene_catches_verus_escapes_without_blocking_event_log_admit() {
+        assert_eq!(find_forbidden_rust_pattern("proof { admit(); }"), Some("admit("));
+        assert_eq!(find_forbidden_rust_pattern("proof { assume(x > 0); }"), Some("assume("));
+        assert_eq!(
+            find_forbidden_rust_pattern("proof { vstd::pervasive::admit(); }"),
+            Some("pervasive::admit(")
+        );
+        assert_eq!(find_forbidden_rust_pattern("pub fn admit(&mut self) {}"), None);
+        assert_eq!(find_forbidden_rust_pattern("let r = log.admit(p, check);"), None);
+        assert_eq!(find_forbidden_rust_pattern("EventLog::admit(&mut log, p)"), None);
     }
 }
