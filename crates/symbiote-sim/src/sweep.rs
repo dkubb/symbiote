@@ -1,11 +1,20 @@
 //! Continuous multi-scenario DST sweep aggregating all simulation worlds and invariant oracles.
 
+use symbiote_context::MAX_CONTEXT_ITEMS;
+use symbiote_petri::MAX_TRANSITIONS;
+
+use crate::boundary_chaos::{
+    BoundaryCompositeOverflowScenario, BoundaryContextJoinScenario,
+    BoundaryLoopAndRetryChaosScenario, BoundarySpliceRaceScenario,
+    EXPECTED_COMPOSITE_OVERFLOW_CONTEXT, SpliceCeilingKind,
+};
 use crate::deep_hierarchy::{DeepHierarchyScenario, EXPECTED_DEEP_HIERARCHY_CONTEXT};
 use crate::fault::FaultProfile;
 use crate::guarded_branching::{
     BranchSelection, EXPECTED_GUARDED_CONTEXT, GuardedBranchingScenario, GuardedOutcome,
     TAG_CONTROL_DENY, TAG_PATH_UNMATCHED,
 };
+use crate::nested_terminal_chaos::{EXPECTED_NESTED_TERMINAL_CONTEXT, NestedTerminalChaosScenario};
 use crate::oracle::OracleError;
 use crate::rng::SimSeed;
 use crate::scenario::{
@@ -40,6 +49,8 @@ pub struct ContinuousSweepMetrics {
     pub total_splices_admitted: usize,
     /// Total inadmissible `SpliceRejected` facts recorded.
     pub total_splices_rejected: usize,
+    /// Total inadmissible `CompositeEntryRejected` facts recorded.
+    pub total_composite_entry_rejections: usize,
     /// Total `JobRetried` facts executed after accepted `RetrySafetyEvidence`.
     pub total_retries_executed: usize,
     /// Total cooperative cancellation races initiated.
@@ -74,6 +85,7 @@ impl ContinuousSweepMetrics {
             total_store_faults_recovered: 0,
             total_splices_admitted: 0,
             total_splices_rejected: 0,
+            total_composite_entry_rejections: 0,
             total_retries_executed: 0,
             total_cancel_races: 0,
             total_stuck_diagnosed: 0,
@@ -90,8 +102,11 @@ impl ContinuousSweepMetrics {
 
 /// Execute every DST scenario across `seed_count` consecutive seeds starting at `start_seed`.
 ///
-/// Covers `DemoScenario`, `DeepHierarchyScenario`, `GuardedBranchingScenario`,
-/// `SchedulerStressScenario` (all six capacity/ranker combinations), and (when
+/// Covers `DemoScenario`, `DeepHierarchyScenario`, concurrent splice overflow,
+/// `GuardedBranchingScenario`, `SchedulerStressScenario` (all six capacity/ranker
+/// combinations), `NestedTerminalChaosScenario`, `BoundarySpliceRaceScenario`
+/// (`MAX_PLACES` and `MAX_TRANSITIONS`), `BoundaryLoopAndRetryChaosScenario`,
+/// `BoundaryContextJoinScenario`, `BoundaryCompositeOverflowScenario`, and (when
 /// `adapters` is enabled) `ArtifactStore`, `CliWorkerPort` (`agy` and `codex`),
 /// and `OpenResponsesWorkerPort` chaos worlds.
 ///
@@ -129,15 +144,7 @@ pub fn run_continuous_sweep(
         if demo_rep.final_context_items != expected_demo || demo_rep.splices_admitted != 2 {
             return Err(SimError::Oracle(OracleError::StateMismatch { field: "demo_context" }));
         }
-        metrics.total_sessions += 1;
-        metrics.total_ticks += demo_rep.ticks;
-        metrics.total_crashes_recovered += demo_rep.crashes_recovered;
-        metrics.total_store_faults_recovered += demo_rep.store_faults_recovered;
-        metrics.total_splices_admitted += demo_rep.splices_admitted;
-        metrics.total_splices_rejected += demo_rep.splices_rejected;
-        metrics.total_retries_executed += demo_rep.retries_executed;
-        metrics.total_cancel_races += demo_rep.cancel_races_tested;
-        metrics.total_confluence_trials_passed += demo_rep.confluence_trials_passed;
+        record_sim_report(&demo_rep, &mut metrics);
 
         let deep_rep = deep.run(seed, profile)?;
         if deep_rep.final_context_items != expected_deep
@@ -146,15 +153,7 @@ pub fn run_continuous_sweep(
         {
             return Err(SimError::Oracle(OracleError::StateMismatch { field: "deep_hierarchy" }));
         }
-        metrics.total_sessions += 1;
-        metrics.total_ticks += deep_rep.ticks;
-        metrics.total_crashes_recovered += deep_rep.crashes_recovered;
-        metrics.total_store_faults_recovered += deep_rep.store_faults_recovered;
-        metrics.total_splices_admitted += deep_rep.splices_admitted;
-        metrics.total_splices_rejected += deep_rep.splices_rejected;
-        metrics.total_retries_executed += deep_rep.retries_executed;
-        metrics.total_cancel_races += deep_rep.cancel_races_tested;
-        metrics.total_confluence_trials_passed += deep_rep.confluence_trials_passed;
+        record_sim_report(&deep_rep, &mut metrics);
 
         let overflow_rep =
             run_concurrent_splice_overflow_with_trials(raw_seed, profile, confluence_trials)?;
@@ -163,15 +162,7 @@ pub fn run_continuous_sweep(
                 field: "concurrent_splice_overflow",
             }));
         }
-        metrics.total_sessions += 1;
-        metrics.total_ticks += overflow_rep.ticks;
-        metrics.total_crashes_recovered += overflow_rep.crashes_recovered;
-        metrics.total_store_faults_recovered += overflow_rep.store_faults_recovered;
-        metrics.total_splices_admitted += overflow_rep.splices_admitted;
-        metrics.total_splices_rejected += overflow_rep.splices_rejected;
-        metrics.total_retries_executed += overflow_rep.retries_executed;
-        metrics.total_cancel_races += overflow_rep.cancel_races_tested;
-        metrics.total_confluence_trials_passed += overflow_rep.confluence_trials_passed;
+        record_sim_report(&overflow_rep, &mut metrics);
 
         let guard_rep = guarded.run(seed, profile)?;
         verify_guarded_report(&guard_rep, &expected_guarded)?;
@@ -201,11 +192,131 @@ pub fn run_continuous_sweep(
             metrics.total_confluence_trials_passed += run.confluence_trials_passed;
         }
 
+        run_expanded_chaos_tracks(seed, confluence_trials, profile, &mut metrics)?;
+
         #[cfg(feature = "adapters")]
         run_adapter_tracks(raw_seed, profile, &mut metrics)?;
     }
 
     Ok(metrics)
+}
+
+const fn record_sim_report(rep: &crate::scenario::SimReport, metrics: &mut ContinuousSweepMetrics) {
+    metrics.total_sessions += 1;
+    metrics.total_ticks += rep.ticks;
+    metrics.total_crashes_recovered += rep.crashes_recovered;
+    metrics.total_store_faults_recovered += rep.store_faults_recovered;
+    metrics.total_splices_admitted += rep.splices_admitted;
+    metrics.total_splices_rejected += rep.splices_rejected;
+    metrics.total_retries_executed += rep.retries_executed;
+    metrics.total_cancel_races += rep.cancel_races_tested;
+    metrics.total_confluence_trials_passed += rep.confluence_trials_passed;
+}
+
+fn run_expanded_chaos_tracks(
+    seed: SimSeed,
+    confluence_trials: usize,
+    profile: FaultProfile,
+    metrics: &mut ContinuousSweepMetrics,
+) -> Result<(), SimError> {
+    let expected_nt: Vec<String> =
+        EXPECTED_NESTED_TERMINAL_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
+    let expected_ovf: Vec<String> =
+        EXPECTED_COMPOSITE_OVERFLOW_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
+
+    let nt_rep = NestedTerminalChaosScenario::new()
+        .with_confluence_trials(confluence_trials)
+        .run(seed, profile)?;
+    if nt_rep.final_context_items != expected_nt
+        || nt_rep.splices_admitted != 4
+        || nt_rep.scope_rollup.len() != 6
+    {
+        return Err(SimError::Oracle(OracleError::StateMismatch {
+            field: "nested_terminal_chaos",
+        }));
+    }
+    metrics.total_sessions += 1;
+    metrics.total_ticks += nt_rep.ticks;
+    metrics.total_crashes_recovered += nt_rep.crashes_recovered;
+    metrics.total_store_faults_recovered += nt_rep.store_faults_recovered;
+    metrics.total_splices_admitted += nt_rep.splices_admitted;
+    metrics.total_splices_rejected += nt_rep.splices_rejected;
+    metrics.total_retries_executed += nt_rep.retries_executed;
+    metrics.total_cancel_races += nt_rep.cancel_races_tested;
+    metrics.total_confluence_trials_passed += nt_rep.confluence_trials_passed;
+
+    let splice = BoundarySpliceRaceScenario::new().with_confluence_trials(confluence_trials);
+    for ceiling in [SpliceCeilingKind::MaxPlaces, SpliceCeilingKind::MaxTransitions] {
+        let sp_rep = splice.run(ceiling, seed, profile)?;
+        if sp_rep.splices_admitted != 2
+            || sp_rep.splices_rejected != 1
+            || (ceiling == SpliceCeilingKind::MaxTransitions
+                && sp_rep.final_transition_count != MAX_TRANSITIONS)
+        {
+            return Err(SimError::Oracle(OracleError::StateMismatch {
+                field: "boundary_splice_race",
+            }));
+        }
+        metrics.total_sessions += 1;
+        metrics.total_ticks += sp_rep.ticks;
+        metrics.total_crashes_recovered += sp_rep.crashes_recovered;
+        metrics.total_store_faults_recovered += sp_rep.store_faults_recovered;
+        metrics.total_splices_admitted += sp_rep.splices_admitted;
+        metrics.total_splices_rejected += sp_rep.splices_rejected;
+        metrics.total_confluence_trials_passed += sp_rep.confluence_trials_passed;
+    }
+
+    let loop_rep = BoundaryLoopAndRetryChaosScenario::new()
+        .with_confluence_trials(confluence_trials)
+        .run(seed, profile)?;
+    if loop_rep.loop_iterations != 4
+        || loop_rep.splices_admitted != 4
+        || !loop_rep.cancel_observed_timeout_verified
+    {
+        return Err(SimError::Oracle(OracleError::StateMismatch { field: "boundary_loop_retry" }));
+    }
+    metrics.total_sessions += 1;
+    metrics.total_ticks += loop_rep.ticks;
+    metrics.total_crashes_recovered += loop_rep.crashes_recovered;
+    metrics.total_store_faults_recovered += loop_rep.store_faults_recovered;
+    metrics.total_splices_admitted += loop_rep.splices_admitted;
+    metrics.total_retries_executed += loop_rep.retries_executed;
+    metrics.total_confluence_trials_passed += loop_rep.confluence_trials_passed;
+
+    let ctx_rep = BoundaryContextJoinScenario::new()
+        .with_confluence_trials(confluence_trials)
+        .run(seed, profile)?;
+    if ctx_rep.final_context_len != MAX_CONTEXT_ITEMS {
+        return Err(SimError::Oracle(OracleError::StateMismatch {
+            field: "boundary_context_join",
+        }));
+    }
+    metrics.total_sessions += 1;
+    metrics.total_ticks += ctx_rep.ticks;
+    metrics.total_crashes_recovered += ctx_rep.crashes_recovered;
+    metrics.total_store_faults_recovered += ctx_rep.store_faults_recovered;
+    metrics.total_confluence_trials_passed += ctx_rep.confluence_trials_passed;
+
+    let ovf_rep = BoundaryCompositeOverflowScenario::new()
+        .with_confluence_trials(confluence_trials)
+        .run(seed, profile)?;
+    if ovf_rep.composite_entry_rejections != 2
+        || ovf_rep.atomic_join_overflow_rejections != 1
+        || ovf_rep.splices_admitted != 2
+        || ovf_rep.final_context_items != expected_ovf
+    {
+        return Err(SimError::Oracle(OracleError::StateMismatch {
+            field: "boundary_composite_overflow",
+        }));
+    }
+    metrics.total_sessions += 1;
+    metrics.total_ticks += ovf_rep.ticks;
+    metrics.total_crashes_recovered += ovf_rep.crashes_recovered;
+    metrics.total_store_faults_recovered += ovf_rep.store_faults_recovered;
+    metrics.total_splices_admitted += ovf_rep.splices_admitted;
+    metrics.total_composite_entry_rejections += ovf_rep.composite_entry_rejections;
+    metrics.total_confluence_trials_passed += ovf_rep.confluence_trials_passed;
+    Ok(())
 }
 
 fn verify_guarded_report(
@@ -308,13 +419,15 @@ mod tests {
                     assert_eq!(m.start_seed, SimSeed(1));
                     assert_eq!(m.seed_count, 10);
                     assert_eq!(m.confluence_trials_per_run, 4);
-                    // Per seed: 1 demo + 1 deep + 1 overflow + 1 guarded + 6 scheduler + 3 adapters = 13 sessions.
-                    assert_eq!(m.total_sessions, 130);
+                    // Per seed: 1 demo + 1 deep + 1 overflow + 1 guarded + 6 scheduler + 1 nested-terminal
+                    // + 5 boundary tracks + 3 adapters = 19 sessions.
+                    assert_eq!(m.total_sessions, 190);
                     assert!(m.total_ticks > 1000);
                     assert!(m.total_crashes_recovered > 0);
                     assert!(m.total_store_faults_recovered > 0);
-                    assert_eq!(m.total_splices_admitted, 80);
-                    assert!(m.total_splices_rejected >= 10);
+                    assert_eq!(m.total_splices_admitted, 220);
+                    assert!(m.total_splices_rejected >= 30);
+                    assert_eq!(m.total_composite_entry_rejections, 20);
                     assert!(m.total_retries_executed > 0);
                     assert!(m.total_cancel_races > 0);
                     assert_eq!(m.total_stuck_diagnosed, 4);
@@ -324,7 +437,7 @@ mod tests {
                     assert!(m.total_adapter_timeout_failures > 0);
                     assert!(m.total_adapter_cancelled_jobs > 0);
                     assert_eq!(m.total_artifact_faults_verified, 500);
-                    assert!(m.total_confluence_trials_passed >= 520);
+                    assert!(m.total_confluence_trials_passed >= 760);
                 }),
                 Ok(())
             );

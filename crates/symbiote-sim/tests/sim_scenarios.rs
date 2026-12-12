@@ -553,9 +553,10 @@ fn sim_13_continuous_multi_scenario_sweep_verifies_all_worlds_under_chaos() {
     assert_eq!(
         result.map(|m| {
             assert_eq!(m.seed_count, 10);
-            assert_eq!(m.total_sessions, 130);
-            assert_eq!(m.total_splices_admitted, 80);
-            assert!(m.total_splices_rejected >= 10);
+            assert_eq!(m.total_sessions, 190);
+            assert_eq!(m.total_splices_admitted, 220);
+            assert!(m.total_splices_rejected >= 30);
+            assert_eq!(m.total_composite_entry_rejections, 20);
             assert_eq!(m.total_stuck_diagnosed, 4);
             assert!(m.total_crashes_recovered > 0);
             assert!(m.total_store_faults_recovered > 0);
@@ -567,7 +568,7 @@ fn sim_13_continuous_multi_scenario_sweep_verifies_all_worlds_under_chaos() {
             assert!(m.total_adapter_timeout_failures > 0);
             assert!(m.total_adapter_cancelled_jobs > 0);
             assert_eq!(m.total_artifact_faults_verified, 500);
-            assert!(m.total_confluence_trials_passed >= 520);
+            assert!(m.total_confluence_trials_passed >= 760);
         }),
         Ok(())
     );
@@ -591,6 +592,7 @@ fn stress_500_seeds_all_scenarios() {
             println!("total_store_faults_recov:   {}", m.total_store_faults_recovered);
             println!("total_splices_admitted:     {}", m.total_splices_admitted);
             println!("total_splices_rejected:     {}", m.total_splices_rejected);
+            println!("composite_entry_rejects:    {}", m.total_composite_entry_rejections);
             println!("total_retries_executed:     {}", m.total_retries_executed);
             println!("total_cancel_races:         {}", m.total_cancel_races);
             println!("total_stuck_diagnosed:      {}", m.total_stuck_diagnosed);
@@ -601,9 +603,10 @@ fn stress_500_seeds_all_scenarios() {
             println!("adapter_cancelled_jobs:     {}", m.total_adapter_cancelled_jobs);
             println!("artifact_faults_verified:   {}", m.total_artifact_faults_verified);
             println!("confluence_trials_passed:   {}", m.total_confluence_trials_passed);
-            assert_eq!(m.total_sessions, 6500);
-            assert_eq!(m.total_splices_admitted, 4000);
-            assert!(m.total_splices_rejected >= 500);
+            assert_eq!(m.total_sessions, 9500);
+            assert_eq!(m.total_splices_admitted, 11_000);
+            assert!(m.total_splices_rejected >= 1500);
+            assert_eq!(m.total_composite_entry_rejections, 1000);
             assert_eq!(m.total_stuck_diagnosed, 200);
             assert_eq!(m.total_artifact_faults_verified, 25_000);
             assert!(m.total_crashes_recovered > 0);
@@ -615,7 +618,7 @@ fn stress_500_seeds_all_scenarios() {
             assert!(m.total_adapter_capability_failures > 0);
             assert!(m.total_adapter_timeout_failures > 0);
             assert!(m.total_adapter_cancelled_jobs > 0);
-            assert!(m.total_confluence_trials_passed >= 26_000);
+            assert!(m.total_confluence_trials_passed >= 38_000);
         }),
         Ok(())
     );
