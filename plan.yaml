@@ -594,7 +594,7 @@ tasks:
 - id: T-BUG-REPORT-ACK-RECOVERY
   title: Fix stranded completed jobs after failed terminal write and restart
   description: 'Astra High-priority audit finding #1 (surface-hardening): (1) allow Verus-verified Running -> InDoubt transition in symbiote-kernel check_phase_transition (admission_delta=0, no token emission, still requires RetrySafetyEvidence before retry); (2) add WorkerPort::acknowledge(job) and WorkerPort::job_ownership(job) -> WorkerJobOwnership (verin closed_set, no bare bool) so Coordinator acknowledges reports only AFTER EventLogStore::persist_accepted succeeds and real/sim workers retain unacknowledged terminal reports across Coordinator::recover; (3) track pre-existing Submitted/Running jobs on Coordinator::recover so when poll_report returns None and worker.job_ownership(job) is Unknown, Coordinator emits MarkInDoubt instead of stranding the slot in permanent Blocked; (4) add in-memory and SessionPersistence disk-store crash-recovery regressions (@RT-18) plus failed-terminal-append-then-crash DST coverage in symbiote-sim.'
-  status: active
+  status: completed
   assignee: antigravity:worker-bug-report-ack-recovery
   depends_on:
   - T-STORE-DURABLE
@@ -604,15 +604,19 @@ tasks:
   git_branch: dkubb/fix/report-ack-recovery
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-report-ack-recovery
   git_base_revision: 8e5325d23ee11df50b277f6aa8d3c4e55ccecb23
-  git_head_revision: 8e5325d23ee11df50b277f6aa8d3c4e55ccecb23
+  git_head_revision: 65c5f4b4cde4483be4829a68efc9c1906a20558e
 - id: T-BUG-CONTEXT-MONOTONE-CODEX
   title: Enforce monotonic output context prefix, FileContextLog bijection, and checked oracle replay
   description: 'Trailing Codex Pass #9 follow-ups on T-BUG-COMPOSITE-ENTRY-AUTH (surface-hardening): (1) require derived job input context to be a prefix of output_context_id in ExecutionState::apply_with_contexts and replay_with_contexts (monotonic append-only context invariant); (2) reject duplicate serialized Context values before appending in FileContextLog::persist_context so write-side matches reopen bijection; (3) tighten ContextStore::from_entries / from_entries_with_next_id / find_id bounds from PartialEq to Eq; (4) fix symbiote-sim oracle CompositeEntryRejected confluence fixture to use divergent branches exceeding 256 joined items with replay_with_contexts; (5) add Verus proof for composite entry outcome derivation consistency.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: active
+  assignee: antigravity:worker-bug-context-monotone-codex
   depends_on:
   - T-BUG-COMPOSITE-ENTRY-AUTH
   - T-BUG-REPORT-ACK-RECOVERY
+  git_branch: dkubb/fix/context-monotone-codex
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-context-monotone-codex
+  git_base_revision: 65c5f4b4cde4483be4829a68efc9c1906a20558e
+  git_head_revision: 65c5f4b4cde4483be4829a68efc9c1906a20558e
 - id: T-RUN-PLAN-CLI
   title: Add symbiote run-plan and status CLI commands for self-hosted agy DAG execution
   description: 'Maturity: publishable. Wire symbiote-plan, durable FileEventLogStore/FileContextStore, and non-blocking CliWorkerPort into apps/symbiote (symbiote run-plan <plan.yaml> [--provider agy|codex] [--capacity N] [--state-dir DIR] [--dry-run] [--json], plus symbiote status <state-dir>) with live structured NDJSON tick/event monitoring so a coordinator can observe, steer, and dogfood Symbiote driving agy CLI workers on real plan.yaml tasks.'
