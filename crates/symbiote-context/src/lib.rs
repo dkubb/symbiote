@@ -194,6 +194,26 @@ impl<Item: Clone> Context<Item> {
     }
 }
 
+/// Computes the length of the longest common prefix across all `inputs`.
+///
+/// Returns `0` when `inputs` is empty.
+#[must_use]
+pub fn common_prefix_len<Item: Eq>(inputs: &[&[Item]]) -> usize {
+    let Some((first, rest)) = inputs.split_first() else {
+        return 0;
+    };
+    let mut prefix_len = first.len();
+    for other in rest {
+        let limit = prefix_len.min(other.len());
+        let mut matched = 0;
+        while matched < limit && first[matched] == other[matched] {
+            matched += 1;
+        }
+        prefix_len = matched;
+    }
+    prefix_len
+}
+
 #[cfg(feature = "serde")]
 impl<Item: serde::Serialize> serde::Serialize for Context<Item> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -264,7 +284,7 @@ mod tests {
 
     use proptest::prelude::*;
 
-    use super::{Context, ContextError, ContextId, MAX_CONTEXT_ITEMS};
+    use super::{Context, ContextError, ContextId, MAX_CONTEXT_ITEMS, common_prefix_len};
 
     /// Bound to `spec/features/context.feature` (`@CTX-001`).
     #[test]
@@ -361,6 +381,17 @@ mod tests {
         );
     }
 
+    /// Bound to `spec/features/context.feature` (`@CTX-008`).
+    #[test]
+    fn ctx_008_common_prefix_len_finds_maximal_shared_prefix() {
+        let empty: &[&[u64]] = &[];
+        assert_eq!(common_prefix_len(empty), 0);
+        assert_eq!(common_prefix_len(&[&[1_u64, 2, 3][..]]), 3);
+        assert_eq!(common_prefix_len(&[&[1_u64, 2, 3][..], &[1, 2, 4][..], &[1, 2, 5, 6][..]]), 2);
+        assert_eq!(common_prefix_len(&[&[1_u64, 2, 3][..], &[1, 2][..]]), 2);
+        assert_eq!(common_prefix_len(&[&[1_u64, 2][..], &[3, 4][..]]), 0);
+    }
+
     #[cfg(feature = "serde")]
     #[test]
     fn context_and_id_serde_round_trip_and_dos_cap() {
@@ -423,6 +454,23 @@ mod tests {
             } else {
                 prop_assert_eq!(res, Err(ContextError::LimitExceeded));
             }
+        }
+
+        #[test]
+        fn prop_common_prefix_len_is_common_and_maximal(
+            inputs in prop::collection::vec(prop::collection::vec(0_u8..4, 0..16), 1..8),
+        ) {
+            let slices: Vec<&[u8]> = inputs.iter().map(Vec::as_slice).collect();
+            let prefix = common_prefix_len(&slices);
+            for slice in &slices {
+                prop_assert!(prefix <= slice.len());
+                prop_assert_eq!(&slice[..prefix], &slices[0][..prefix]);
+            }
+            let at_shortest = slices.iter().any(|slice| slice.len() == prefix);
+            let differs_at_prefix = slices
+                .iter()
+                .any(|slice| slice.len() > prefix && slices[0].len() > prefix && slice[prefix] != slices[0][prefix]);
+            prop_assert!(at_shortest || differs_at_prefix);
         }
     }
 }
