@@ -784,7 +784,7 @@ fn sim_18_durable_file_store_chaos_matches_memory_and_rejects_corruptions() {
             assert!(r.in_memory_parity_verified);
             assert!(r.contexts_snapshot_round_trip_verified);
             assert_eq!(r.splices_admitted, 2);
-            assert_eq!(r.corruption_probes_rejected, 23);
+            assert_eq!(r.corruption_probes_rejected, 29);
             assert_eq!(r.confluence_trials_passed, 8);
             assert_eq!(r.final_context_items, expected);
             total_reopens += r.disk_reopens;

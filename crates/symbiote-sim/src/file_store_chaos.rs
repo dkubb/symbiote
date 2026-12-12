@@ -10,12 +10,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use symbiote_atlas::InMemoryPatternCatalog;
 use symbiote_context::{Context, ContextId, ContextStore};
-use symbiote_kernel::{CapabilityId, Fact, SessionId};
+use symbiote_kernel::{CapabilityId, ExecutionState, Fact, SessionId};
 use symbiote_petri::GuardTag;
 use symbiote_runtime::{
-    Coordinator, DeterministicEnv, EventLogSnapshot, EventLogStore, FileContextLog,
-    FileEventLogStore, InMemoryEventLogStore, RuntimeError, SessionPersistence, TickKind,
-    TickOutcome, load_context_store,
+    ContextStoreSink, Coordinator, DeterministicEnv, EventLogSnapshot, EventLogStore,
+    FileContextLog, FileEventLogStore, InMemoryEventLogStore, RuntimeError, SessionPersistence,
+    TickKind, TickOutcome, load_context_store,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
@@ -132,6 +132,28 @@ struct DiskRunResult {
     final_context_items: Vec<String>,
 }
 
+fn verify_readonly_live_observability(
+    persistence: &SessionPersistence,
+    expected_accepted_len: usize,
+) -> Result<(), SimError> {
+    let ro = SessionPersistence::open_readonly(persistence.dir())
+        .map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
+    let ro_snap = ro
+        .load_readonly_event_log_snapshot()
+        .map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
+    let ro_ctx = ro
+        .load_readonly_contexts::<String>()
+        .map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
+    if ro_snap.accepted.len() != expected_accepted_len
+        || ExecutionState::replay_with_contexts(&ro_snap.accepted, &ro_ctx).is_err()
+    {
+        return Err(SimError::Oracle(OracleError::StoreSnapshotMismatch {
+            detail: "readonly_live_observability",
+        }));
+    }
+    Ok(())
+}
+
 fn run_disk_backed_demo(
     persistence: &SessionPersistence,
     seed: u64,
@@ -179,6 +201,13 @@ fn run_disk_backed_demo(
         check_step_invariants_with_contexts(&coord.view(), coord.contexts(), capacity)
             .map_err(SimError::Oracle)?;
         check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
+
+        if ticks % 16 == 1 {
+            verify_readonly_live_observability(
+                persistence,
+                coord.view().event_log().accepted().len(),
+            )?;
+        }
 
         match outcome {
             TickOutcome::Completed(exit_tokens) => {
@@ -394,32 +423,30 @@ fn probe_disk_corruptions(base_dir: &Path, good_event_log: &Path, good_ctx_log: 
         }
     }
 
-    // 3. Context log corruption probes: torn line, unknown field, duplicate ID, duplicate value, stale watermark.
-    let ctx_corruptions: [(&str, &[u8]); 5] = [
-        ("ctx-torn", b"{\"kind\":\"entry\",\"id\":9000"),
-        (
-            "ctx-unknown",
-            b"{\"kind\":\"watermark\",\"next_id\":9001,\"bogus\":true}\n",
-        ),
-        (
-            "ctx-dup-id",
-            b"{\"kind\":\"entry\",\"id\":1,\"context\":{\"items\":[\"dup\"]}}\n",
-        ),
+    // 3. Context log corruption probes: torn line, unknown field, duplicate ID, duplicate value, oversized items.
+    let oversized_items = vec!["\"x\""; 257].join(",");
+    let ctx_corruptions: [(&str, String); 5] = [
+        ("ctx-torn", "{\"kind\":\"entry\",\"id\":9000".to_owned()),
+        ("ctx-unknown", "{\"kind\":\"watermark\",\"next_id\":9001,\"bogus\":true}\n".to_owned()),
+        ("ctx-dup-id", "{\"kind\":\"entry\",\"id\":1,\"context\":[\"dup\"]}\n".to_owned()),
         (
             "ctx-dup-val",
-            b"{\"kind\":\"entry\",\"id\":9100,\"context\":{\"items\":[\"unique-x\"]}}\n{\"kind\":\"entry\",\"id\":9101,\"context\":{\"items\":[\"unique-x\"]}}\n",
+            "{\"kind\":\"entry\",\"id\":9100,\"context\":[\"unique-x\"]}\n{\"kind\":\"entry\",\"id\":9101,\"context\":[\"unique-x\"]}\n"
+                .to_owned(),
         ),
         (
-            "ctx-bad-wm",
-            b"{\"kind\":\"entry\",\"id\":9200,\"context\":{\"items\":[\"wm-x\"]}}\n{\"kind\":\"watermark\",\"next_id\":1}\n",
+            "ctx-oversized",
+            format!("{{\"kind\":\"entry\",\"id\":9200,\"context\":[{oversized_items}]}}\n"),
         ),
     ];
-    for (name, suffix) in ctx_corruptions {
+    for (name, suffix) in &ctx_corruptions {
         let dir = base_dir.join(name);
         if fs::create_dir_all(&dir).is_ok() {
             let target = dir.join(symbiote_runtime::CONTEXT_LOG_FILE_NAME);
             drop(fs::copy(good_ctx_log, &target));
-            if append_raw_bytes(&target, suffix) && FileContextLog::open::<String>(&dir).is_err() {
+            if append_raw_bytes(&target, suffix.as_bytes())
+                && FileContextLog::open::<String>(&dir).is_err()
+            {
                 rejected += 1;
             }
         }
@@ -428,11 +455,7 @@ fn probe_disk_corruptions(base_dir: &Path, good_event_log: &Path, good_ctx_log: 
     // 4. contexts.json snapshot corruption probes: unknown field, duplicate context, excessive nesting.
     let snap_corruptions: [(&str, String); 3] = [
         ("snap-unknown.json", "{\"entries\":[],\"next_id\":1,\"unexpected\":true}".to_owned()),
-        (
-            "snap-dup-val.json",
-            "{\"entries\":[[1,{\"items\":[\"a\"]}],[2,{\"items\":[\"a\"]}]],\"next_id\":3}"
-                .to_owned(),
-        ),
+        ("snap-dup-val.json", "{\"entries\":[[1,[\"a\"]],[2,[\"a\"]]],\"next_id\":3}".to_owned()),
         ("snap-deep.json", format!("{}{}", "[".repeat(120), "]".repeat(120))),
     ];
     for (file_name, body) in snap_corruptions {
@@ -444,7 +467,64 @@ fn probe_disk_corruptions(base_dir: &Path, good_event_log: &Path, good_ctx_log: 
     }
 
     rejected += probe_event_log_tamper_and_duplicates(base_dir, good_event_log);
+    rejected += probe_readonly_and_context_bijection(base_dir, good_ctx_log);
     rejected
+}
+
+fn probe_readonly_and_context_bijection(base_dir: &Path, good_ctx_log: &Path) -> usize {
+    let mut verified = 0usize;
+
+    // 8. Lock-free read-only ignores torn trailing lines while writer open fails closed.
+    let ev_torn_dir = base_dir.join("ev-torn");
+    if FileEventLogStore::load_snapshot_readonly(&ev_torn_dir).is_ok() {
+        verified += 1;
+    }
+    let ctx_torn_dir = base_dir.join("ctx-torn");
+    if FileContextLog::load_readonly::<String>(&ctx_torn_dir).is_ok() {
+        verified += 1;
+    }
+    if SessionPersistence::open_readonly(base_dir.join("missing-dir-does-not-exist")).is_err() {
+        verified += 1;
+    }
+
+    // 9. Stale watermark clamps upward safely on reopen without failing.
+    let wm_dir = base_dir.join("ctx-wm-clamp");
+    if fs::create_dir_all(&wm_dir).is_ok() {
+        let target = wm_dir.join(symbiote_runtime::CONTEXT_LOG_FILE_NAME);
+        drop(fs::copy(good_ctx_log, &target));
+        let suffix = b"{\"kind\":\"entry\",\"id\":9200,\"context\":[\"wm-x\"]}\n{\"kind\":\"watermark\",\"next_id\":1}\n";
+        if append_raw_bytes(&target, suffix)
+            && let Ok((log, store)) = FileContextLog::open::<String>(&wm_dir)
+            && store.next_id() == Some(ContextId::const_new::<9201>())
+            && log.dir() == wm_dir
+            && log.path() == target
+            && !log.is_empty()
+            && !log.is_poisoned()
+            && log.len() == store.len()
+        {
+            verified += 1;
+        }
+    }
+
+    // 10. Live FileContextLog write-side bijection rejects duplicate IDs and duplicate values.
+    let bio_dir = base_dir.join("ctx-write-bijection");
+    if fs::create_dir_all(&bio_dir).is_ok() {
+        let target = bio_dir.join(symbiote_runtime::CONTEXT_LOG_FILE_NAME);
+        drop(fs::copy(good_ctx_log, &target));
+        if let Ok((mut log, store)) = FileContextLog::open::<String>(&bio_dir)
+            && let Some((existing_id, existing_ctx)) = store.entries().first().cloned()
+            && let Ok(fresh_ctx) = Context::try_new(vec!["fresh-unique-val".to_owned()])
+        {
+            if log.persist_context(existing_id, &fresh_ctx).is_err() {
+                verified += 1;
+            }
+            if log.persist_context(ContextId::const_new::<9500>(), &existing_ctx).is_err() {
+                verified += 1;
+            }
+        }
+    }
+
+    verified
 }
 
 fn probe_event_log_tamper_and_duplicates(base_dir: &Path, good_event_log: &Path) -> usize {
@@ -648,7 +728,7 @@ mod tests {
                     assert!(rep.in_memory_parity_verified);
                     assert!(rep.contexts_snapshot_round_trip_verified);
                     assert_eq!(rep.splices_admitted, 2);
-                    assert_eq!(rep.corruption_probes_rejected, 23);
+                    assert_eq!(rep.corruption_probes_rejected, 29);
                     assert_eq!(rep.confluence_trials_passed, 8);
                     assert_eq!(rep.final_context_items, expected);
                     total_reopens += rep.disk_reopens;
