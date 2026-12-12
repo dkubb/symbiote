@@ -27,12 +27,17 @@ Verus gates over time.
     when the contract equals the type (or its type invariant). Always declare a
     `#[verifier::type_invariant]` whenever a smart constructor constrains inner
     values more tightly than the raw inner types permit.
-- **Proof-preserving unwrappers and accessors:** Whenever an accessor or
-    unwrapper (`get()`, `as_inner()`, `into_inner()`, `as_str()`, `to_string()`,
-    etc.) projects a constrained domain type to a raw or less-constrained type
-    that does not carry the type invariant, attach explicit Verus `ensures`
-    clauses carrying that invariant onto the returned value so downstream proofs
-    never lose the witness.
+- **Proof-preserving unwrappers and accessors:** Verus carries a return type's
+    own `#[verifier::type_invariant]` automatically, so omit redundant `ensures`
+    when returning a constrained type whose invariant already captures the
+    guarantee. Verus does not carry `Self`'s `#[verifier::type_invariant]` onto
+    a raw or wider return type (`u64`, `&str`, `String`, etc.). On every
+    hand-written unwrapper or accessor (`get()`, `as_inner()`, `into_inner()`,
+    `as_str()`, `to_string()`, etc.) that projects to a primitive or wider type,
+    call `proof { use_type_invariant(self); }` and attach explicit `ensures`
+    clauses carrying the invariant onto the return value (`#[verin::domain]`
+    already emits this for its generated `as_inner`, `into_inner`, and `as_str`
+    methods).
 - **Verus and plain-Rust `cfg`-split trait parity:** Whenever a type is split
     behind `verus_keep_ghost`, keep its public traits and feature-gated impls
     (`serde`, `schemars`, etc.) identical on both branches, verified by the

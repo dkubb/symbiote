@@ -62,12 +62,16 @@ Rules:
        `#[verifier::type_invariant]`). If the same `requires` repeats across
        callers or `G(f)` stays wide, tighten the parameter or return type with
        `verin`.
-    1. For every unwrapper or accessor (`get()`, `as_inner()`, `into_inner()`,
-       `as_str()`, `to_string()`, etc.) that projects a constrained type to a
-       primitive or less-constrained return type, confirm whether the return
-       type carries the invariant. If it erases the invariant (`Erases`), add
-       explicit Verus `ensures` clauses that preserve the type invariant on the
-       returned value.
+    1. For accessors and unwrappers (`get()`, `as_inner()`, `into_inner()`,
+       `as_str()`, `to_string()`, etc.): when returning a constrained type that
+       has its own `#[verifier::type_invariant]`, Verus carries that invariant
+       automatically, so omit redundant `ensures` restating it. When projecting
+       to a primitive or wider return type (`u64`, `&str`, `String`, etc.),
+       Verus erases `Self`'s `#[verifier::type_invariant]` (`Erases`), so call
+       `proof { use_type_invariant(self); }` and attach explicit `ensures`
+       clauses preserving the invariant on the returned value (`#[verin::domain]`
+       already emits this for its generated `as_inner`, `into_inner`, and
+       `as_str` methods).
 - Place constructive and bimodal generators behind each owning crate's
   `proptest` feature surface so unit proptests, RTI, and DST share and
   strengthen one canonical generator family rather than drifting across static
