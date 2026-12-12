@@ -1819,6 +1819,13 @@ impl<'a> ExecutionView<'a> {
         !self.root_exit_tokens().is_empty()
     }
 
+    /// Return `true` when every `ScopeInstance` has zero open `Job`s, ready
+    /// transitions or exits, pending `Splice`s, or unmatched guarded `Token`s.
+    #[must_use]
+    pub fn is_all_scopes_drained(&self) -> bool {
+        self.active_work_scopes().is_empty()
+    }
+
     /// Return all `Token`s currently residing on the root `WorkflowNet`'s `exit` place.
     #[must_use]
     pub fn root_exit_tokens(&self) -> Vec<KernelToken> {
@@ -2158,6 +2165,7 @@ mod tests {
         assert_eq!(view.unmatched_guarded_tokens(), Vec::new());
         assert_eq!(view.scope_rollup(), Vec::new());
         assert!(!view.is_root_exited());
+        assert!(view.is_all_scopes_drained());
         assert_eq!(view.root_exit_tokens(), Vec::new());
         assert_eq!(view.job(JobId::const_new::<1>()), None);
         assert_eq!(view.scope_revision(ROOT_SCOPE_ID), None);
@@ -2851,6 +2859,83 @@ mod tests {
                     }),
                     Some(Err(KernelError::Context(ContextError::LimitExceeded)))
                 );
+            }
+        }
+
+        mod is_all_scopes_drained {
+            use super::*;
+
+            #[test]
+            fn returns_false_while_any_scope_has_work_and_true_once_drained() {
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let t1 = TransitionId::const_new::<1>();
+                let wf = Transition::try_atomic(
+                    t1,
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2],
+                    CapabilityId::const_new::<1>(),
+                )
+                .ok()
+                .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
+                let events = EventId::try_new(1, 1)
+                    .ok()
+                    .zip(EventId::try_new(1, 2).ok())
+                    .zip(EventId::try_new(1, 3).ok())
+                    .zip(EventId::try_new(1, 4).ok())
+                    .zip(EventId::try_new(1, 5).ok());
+                let checked = wf.zip(events).map(|(wf, ((((e1, e2), e3), e4), e5))| {
+                    let mut state = ExecutionState::new();
+                    let job = JobId::const_new::<1>();
+                    assert!(state.view().is_all_scopes_drained());
+                    assert!(
+                        state
+                            .apply(Proposal::new(
+                                e1,
+                                Command::StartSession {
+                                    session: SessionId::const_new::<1>(),
+                                    workflow: wf,
+                                    initial_context_id: ContextId::const_new::<1>(),
+                                    entry_outcome: GuardTag::const_new::<1>(),
+                                },
+                            ))
+                            .is_ok()
+                    );
+                    assert!(!state.view().is_all_scopes_drained());
+                    assert!(
+                        state
+                            .apply(Proposal::new(
+                                e2,
+                                Command::CreateJob {
+                                    scope: ROOT_SCOPE_ID,
+                                    job,
+                                    transition: t1,
+                                    selected_indices: vec![0],
+                                },
+                            ))
+                            .is_ok()
+                    );
+                    assert!(!state.view().is_all_scopes_drained());
+                    assert!(state.apply(Proposal::new(e3, Command::SubmitJob { job })).is_ok());
+                    assert!(state.apply(Proposal::new(e4, Command::MarkRunning { job })).is_ok());
+                    assert!(
+                        state
+                            .apply(Proposal::new(
+                                e5,
+                                Command::ReportSuccess {
+                                    job,
+                                    outcome: GuardTag::const_new::<1>(),
+                                    output_context_id: ContextId::const_new::<1>(),
+                                    proposed_expansion: None,
+                                },
+                            ))
+                            .is_ok()
+                    );
+                    assert!(state.view().is_root_exited());
+                    assert!(state.view().is_all_scopes_drained());
+                });
+                assert_eq!(checked, Some(()));
             }
         }
 
