@@ -27,6 +27,7 @@ vstd            = { version = "=0.0.0-2026-12-06-0432", default-features = false
 [dev-dependencies]
 proptest           = { version = "1.6", default-features = false, features = ["std"] }
 serde_json         = "1.0"
+symbiote-context   = { path = "../symbiote-context", default-features = false }
 symbiote-event-log = { path = "../symbiote-event-log", default-features = false }
 symbiote-petri     = { path = "../symbiote-petri", default-features = false }
 
