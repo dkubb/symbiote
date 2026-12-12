@@ -1,11 +1,12 @@
 //! Pure `WorkflowNet` combinators with Verus-verified capacity bounds.
 
+use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
 use symbiote_petri::{
-    InputPort, MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS, PetriNet,
+    GuardTag, InputPort, MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS, PetriNet,
     PetriNetError, PlaceId, Transition, TransitionError, TransitionId, WorkflowNet,
     WorkflowNetError,
 };
@@ -82,6 +83,36 @@ verin::verus! {
         }
         Some(2 * branch_count + 2)
     }
+
+    /// Compute the exact `Place` count needed for [`guarded_branch`], or `None` when
+    /// `branch_count` is zero or exceeds `PetriNet` transition capacity.
+    #[inline]
+    #[must_use]
+    pub fn guarded_branch_place_count(branch_count: usize, has_joiner: bool) -> (out: Option<usize>)
+        ensures
+            out matches Some(places) ==> (
+                branch_count >= 1
+                && places == (if has_joiner { 4usize } else { 3usize })
+                && places <= PETRI_MAX_PLACES
+                && (if has_joiner { branch_count + 2 } else { branch_count + 1 })
+                    <= PETRI_MAX_TRANSITIONS
+            ),
+            out.is_none() ==> (
+                branch_count == 0
+                || (if has_joiner { branch_count + 2 } else { branch_count + 1 })
+                    > PETRI_MAX_TRANSITIONS
+            ),
+    {
+        let (places, max_branches): (usize, usize) = if has_joiner {
+            (4, PETRI_MAX_TRANSITIONS - 2)
+        } else {
+            (3, PETRI_MAX_TRANSITIONS - 1)
+        };
+        if branch_count == 0 || branch_count > max_branches {
+            return None;
+        }
+        Some(places)
+    }
 }
 
 /// Rejection returned when a pure `WorkflowNet` combinator receives invalid input or exceeds bounds.
@@ -89,7 +120,7 @@ verin::verus! {
 pub enum CombinatorError {
     /// `sequence` received an empty action list.
     EmptySteps,
-    /// `fan_out_join` received an empty branch list.
+    /// `fan_out_join` or `guarded_branch` received an empty branch list.
     EmptyBranches,
     /// Combinator requires more than `MAX_PLACES` places.
     PlaceLimitExceeded {
@@ -105,6 +136,8 @@ pub enum CombinatorError {
         /// Maximum permitted branch count.
         max: usize,
     },
+    /// `guarded_branch` received duplicate `GuardTag` values across branches.
+    DuplicateGuard(GuardTag),
     /// Underlying `Transition` construction rejected a generated transition.
     Transition(TransitionError),
     /// Underlying `PetriNet` construction rejected the generated net.
@@ -123,6 +156,9 @@ impl fmt::Display for CombinatorError {
             }
             Self::BranchLimitExceeded { count, max } => {
                 write!(f, "combinator branch count {count} exceeds maximum {max}")
+            }
+            Self::DuplicateGuard(guard) => {
+                write!(f, "guarded_branch received duplicate guard tag {}", guard.as_inner())
             }
             Self::Transition(err) => write!(f, "transition validation failed: {err}"),
             Self::PetriNet(err) => write!(f, "petri net validation failed: {err}"),
@@ -268,6 +304,95 @@ pub fn fan_out_join<A>(
         .and_then(|transitions| build_workflow(places, transitions, entry, exit, Vec::new()))
 }
 
+/// Construct a conflict-resolved guarded decision `WorkflowNet`.
+///
+/// `router` emits to a shared decision `Place` read by `branches` under
+/// pairwise distinct `GuardTag`s (guaranteeing `ConflictsResolved`). When
+/// `joiner` is `Some`, every branch writes to a shared merge `Place` read by
+/// `joiner -> exit`; when `joiner` is `None`, every branch writes directly to
+/// `exit`.
+///
+/// # Errors
+///
+/// Returns [`CombinatorError::EmptyBranches`] when `branches` is empty,
+/// [`CombinatorError::BranchLimitExceeded`] when the total transitions exceed
+/// `MAX_TRANSITIONS`, or [`CombinatorError::DuplicateGuard`] when two branches
+/// share a `GuardTag`.
+pub fn guarded_branch<A>(
+    router: A,
+    branches: Vec<(GuardTag, A)>,
+    joiner: Option<A>,
+) -> Result<WorkflowNet<A>, CombinatorError> {
+    if branches.is_empty() {
+        return Err(CombinatorError::EmptyBranches);
+    }
+    let has_joiner = joiner.is_some();
+    let branch_count = branches.len();
+    let Some(place_count) = guarded_branch_place_count(branch_count, has_joiner) else {
+        let max = if has_joiner { MAX_TRANSITIONS - 2 } else { MAX_TRANSITIONS - 1 };
+        return Err(CombinatorError::BranchLimitExceeded { count: branch_count, max });
+    };
+
+    let mut seen_guards = BTreeSet::new();
+    for &(guard, _) in &branches {
+        if !seen_guards.insert(guard) {
+            return Err(CombinatorError::DuplicateGuard(guard));
+        }
+    }
+
+    let places: Vec<PlaceId> = (1..=place_count).map(place_id).collect();
+    let entry = place_id(1);
+    let decision = place_id(2);
+    let branch_target = place_id(3);
+    let exit = place_id(place_count);
+
+    let router_res = Transition::try_atomic(
+        transition_id(1),
+        vec![InputPort::dependency(entry, None)],
+        vec![decision],
+        router,
+    );
+    let branch_res: Result<Vec<Transition<A>>, TransitionError> = branches
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (guard, action))| {
+            Transition::try_atomic(
+                transition_id(2 + idx),
+                vec![InputPort::dependency(decision, Some(guard))],
+                vec![branch_target],
+                action,
+            )
+        })
+        .collect();
+    let joiner_res: Result<Option<Transition<A>>, TransitionError> = match joiner {
+        Some(action) => Transition::try_atomic(
+            transition_id(2 + branch_count),
+            vec![InputPort::dependency(branch_target, None)],
+            vec![exit],
+            action,
+        )
+        .map(Some),
+        None => Ok(None),
+    };
+
+    router_res
+        .and_then(|router_tr| {
+            branch_res.and_then(|branch_trs| {
+                joiner_res.map(|join_opt| {
+                    let mut transitions = Vec::with_capacity(branch_count + 2);
+                    transitions.push(router_tr);
+                    transitions.extend(branch_trs);
+                    if let Some(join_tr) = join_opt {
+                        transitions.push(join_tr);
+                    }
+                    transitions
+                })
+            })
+        })
+        .map_err(CombinatorError::Transition)
+        .and_then(|transitions| build_workflow(places, transitions, entry, exit, Vec::new()))
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::string::ToString;
@@ -275,13 +400,13 @@ mod tests {
     use alloc::vec::Vec;
 
     use symbiote_petri::{
-        ColoredToken, GuardTag, MAX_PLACES, PetriNetError, PlaceId, PortKind, TransitionBody,
-        TransitionError, TransitionId, WorkflowNetError,
+        ColoredToken, GuardTag, MAX_PLACES, MAX_TRANSITIONS, PetriNetError, PlaceId, PortKind,
+        TransitionBody, TransitionError, TransitionId, WorkflowNetError,
     };
 
     use super::{
-        CombinatorError, MAX_FAN_OUT_BRANCHES, fan_out_join, fan_out_join_place_count, sequence,
-        sequence_place_count,
+        CombinatorError, MAX_FAN_OUT_BRANCHES, fan_out_join, fan_out_join_place_count,
+        guarded_branch, guarded_branch_place_count, sequence, sequence_place_count,
     };
 
     mod combinator_error {
@@ -290,6 +415,7 @@ mod tests {
         #[test]
         fn formats_every_variant_clearly() {
             let p1 = PlaceId::const_new::<1>();
+            let g1 = GuardTag::const_new::<3>();
             assert!(CombinatorError::EmptySteps.to_string().contains("at least one"));
             assert!(CombinatorError::EmptyBranches.to_string().contains("at least one branch"));
             assert!(
@@ -302,6 +428,7 @@ mod tests {
                     .to_string()
                     .contains("65")
             );
+            assert!(CombinatorError::DuplicateGuard(g1).to_string().contains('3'));
             assert!(
                 CombinatorError::Transition(TransitionError::EmptyInputs)
                     .to_string()
@@ -500,6 +627,132 @@ mod tests {
             );
         }
     }
+
+    mod guarded_branch_place_count {
+        use super::*;
+
+        #[test]
+        fn computes_places_with_and_without_joiner() {
+            assert_eq!(guarded_branch_place_count(0, false), None);
+            assert_eq!(guarded_branch_place_count(0, true), None);
+            assert_eq!(guarded_branch_place_count(2, false), Some(3));
+            assert_eq!(guarded_branch_place_count(2, true), Some(4));
+            assert_eq!(guarded_branch_place_count(MAX_TRANSITIONS - 1, false), Some(3));
+            assert_eq!(guarded_branch_place_count(MAX_TRANSITIONS, false), None);
+            assert_eq!(guarded_branch_place_count(MAX_TRANSITIONS - 2, true), Some(4));
+            assert_eq!(guarded_branch_place_count(MAX_TRANSITIONS - 1, true), None);
+        }
+    }
+
+    mod guarded_branch {
+        use super::*;
+
+        #[test]
+        fn routes_directly_to_exit_when_joiner_is_none() {
+            let g_ok = GuardTag::const_new::<1>();
+            let g_retry = GuardTag::const_new::<2>();
+            let checked = guarded_branch(
+                "classify",
+                vec![(g_ok, "finish"), (g_retry, "rework")],
+                None,
+            )
+            .map(|wf| {
+                assert_eq!(wf.net().places().len(), 3);
+                assert_eq!(wf.net().transitions().len(), 3);
+                assert_eq!(wf.entry(), PlaceId::const_new::<1>());
+                assert_eq!(wf.exit(), PlaceId::const_new::<3>());
+                assert_eq!(wf.terminals(), []);
+
+                let entry_tok = ColoredToken::new(1u64, 1u64, g_ok);
+                let decision_tok = ColoredToken::new(2u64, 2u64, g_retry);
+                let done_tok = ColoredToken::new(3u64, 3u64, g_retry);
+
+                let m0 = wf.initial_marking(entry_tok);
+                let routed = wf.fire(&m0, TransitionId::const_new::<1>(), &[0], &decision_tok);
+                let after_route = routed.map(|r| {
+                    assert!(!wf.is_enabled(r.marking(), TransitionId::const_new::<2>(), &[0]));
+                    assert!(wf.is_enabled(r.marking(), TransitionId::const_new::<3>(), &[0]));
+                    wf.fire(r.marking(), TransitionId::const_new::<3>(), &[0], &done_tok)
+                        .map(|fin| fin.marking().count_at(wf.exit()))
+                });
+                assert_eq!(after_route, Ok(Ok(1)));
+            });
+            assert_eq!(checked, Ok(()));
+        }
+
+        #[test]
+        fn routes_through_merge_and_joiner_when_joiner_is_some() {
+            let g_a = GuardTag::const_new::<10>();
+            let g_b = GuardTag::const_new::<20>();
+            let checked = guarded_branch(
+                "route",
+                vec![(g_a, "branch_a"), (g_b, "branch_b")],
+                Some("summarize"),
+            )
+            .map(|wf| {
+                assert_eq!(wf.net().places().len(), 4);
+                assert_eq!(wf.net().transitions().len(), 4);
+                assert_eq!(wf.entry(), PlaceId::const_new::<1>());
+                assert_eq!(wf.exit(), PlaceId::const_new::<4>());
+
+                let tok_a = ColoredToken::new(1u64, 10u64, g_a);
+                let m0 = wf.initial_marking(tok_a);
+                let res = wf
+                    .fire(&m0, TransitionId::const_new::<1>(), &[0], &tok_a)
+                    .and_then(|r| {
+                        wf.fire(r.marking(), TransitionId::const_new::<2>(), &[0], &tok_a)
+                    })
+                    .and_then(|r| {
+                        wf.fire(r.marking(), TransitionId::const_new::<4>(), &[0], &tok_a)
+                    });
+                assert_eq!(res.map(|r| r.marking().count_at(wf.exit())), Ok(1));
+            });
+            assert_eq!(checked, Ok(()));
+        }
+
+        #[test]
+        fn rejects_empty_duplicate_guard_and_oversized_branches() {
+            let g1 = GuardTag::const_new::<1>();
+            assert_eq!(
+                guarded_branch("router", Vec::<(GuardTag, &str)>::new(), None),
+                Err(CombinatorError::EmptyBranches)
+            );
+            assert_eq!(
+                guarded_branch("router", vec![(g1, "a"), (g1, "b")], None),
+                Err(CombinatorError::DuplicateGuard(g1))
+            );
+            assert_eq!(
+                guarded_branch(0usize, vec![(g1, 1usize), (g1, 2usize)], None),
+                Err(CombinatorError::DuplicateGuard(g1))
+            );
+
+            let too_many_no_join: Vec<(GuardTag, usize)> = (1..=MAX_TRANSITIONS)
+                .filter_map(|n| u16::try_from(n).ok().and_then(|v| GuardTag::try_new(v).ok()))
+                .enumerate()
+                .map(|(idx, tag)| (tag, idx))
+                .collect();
+            assert_eq!(
+                guarded_branch(0usize, too_many_no_join, None),
+                Err(CombinatorError::BranchLimitExceeded {
+                    count: MAX_TRANSITIONS,
+                    max: MAX_TRANSITIONS - 1,
+                })
+            );
+
+            let too_many_with_join: Vec<(GuardTag, usize)> = (1..MAX_TRANSITIONS)
+                .filter_map(|n| u16::try_from(n).ok().and_then(|v| GuardTag::try_new(v).ok()))
+                .enumerate()
+                .map(|(idx, tag)| (tag, idx))
+                .collect();
+            assert_eq!(
+                guarded_branch(0usize, too_many_with_join, Some(999usize)),
+                Err(CombinatorError::BranchLimitExceeded {
+                    count: MAX_TRANSITIONS - 1,
+                    max: MAX_TRANSITIONS - 2,
+                })
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -507,11 +760,11 @@ mod proptests {
     use alloc::vec::Vec;
 
     use proptest::prelude::*;
-    use symbiote_petri::{MAX_PLACES, PortKind};
+    use symbiote_petri::{GuardTag, MAX_PLACES, MAX_TRANSITIONS, PortKind};
 
     use super::{
-        CombinatorError, MAX_FAN_OUT_BRANCHES, fan_out_join, fan_out_join_place_count, sequence,
-        sequence_place_count,
+        CombinatorError, MAX_FAN_OUT_BRANCHES, fan_out_join, fan_out_join_place_count,
+        guarded_branch, guarded_branch_place_count, sequence, sequence_place_count,
     };
 
     mod sequence_place_count {
@@ -611,6 +864,51 @@ mod proptests {
                         )
                     });
                     prop_assert_eq!(summary, Ok((2 * len + 2, len + 2, len, true, true)));
+                }
+            }
+        }
+    }
+
+    mod guarded_branch_place_count {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_exact_transition_limits(count in 0usize..=270, has_joiner in any::<bool>()) {
+                let max = if has_joiner { MAX_TRANSITIONS - 2 } else { MAX_TRANSITIONS - 1 };
+                let expected = (1..=max).contains(&count).then_some(if has_joiner { 4 } else { 3 });
+                prop_assert_eq!(guarded_branch_place_count(count, has_joiner), expected);
+            }
+        }
+    }
+
+    mod guarded_branch {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn accepts_distinct_guards_and_rejects_empty_or_overflow(
+                len in prop_oneof![Just(0usize), 1usize..=20usize, (MAX_TRANSITIONS - 1)..=260usize],
+                has_joiner in any::<bool>(),
+            ) {
+                let branches: Vec<(GuardTag, usize)> = (1..=len)
+                    .filter_map(|n| u16::try_from(n).ok().and_then(|v| GuardTag::try_new(v).ok()))
+                    .enumerate()
+                    .map(|(idx, tag)| (tag, idx))
+                    .collect();
+                let joiner = has_joiner.then_some(usize::MAX);
+                let result = guarded_branch(0usize, branches, joiner);
+                let max = if has_joiner { MAX_TRANSITIONS - 2 } else { MAX_TRANSITIONS - 1 };
+                if len == 0 {
+                    prop_assert_eq!(result, Err(CombinatorError::EmptyBranches));
+                } else if len > max {
+                    prop_assert_eq!(result, Err(CombinatorError::BranchLimitExceeded { count: len, max }));
+                } else {
+                    let expected_places = if has_joiner { 4 } else { 3 };
+                    let expected_transitions = if has_joiner { len + 2 } else { len + 1 };
+                    let summary =
+                        result.map(|wf| (wf.net().places().len(), wf.net().transitions().len()));
+                    prop_assert_eq!(summary, Ok((expected_places, expected_transitions)));
                 }
             }
         }

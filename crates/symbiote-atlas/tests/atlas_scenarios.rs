@@ -6,7 +6,8 @@ use std::error::Error;
 
 use symbiote_atlas::{
     CombinatorError, MAX_FAN_OUT_BRANCHES, Pattern, PatternId, PatternVersion, fan_out_join,
-    fan_out_join_place_count, pattern_json_schema, sequence, sequence_place_count,
+    fan_out_join_place_count, guarded_branch, guarded_branch_place_count, pattern_json_schema,
+    sequence, sequence_place_count,
 };
 use symbiote_petri::{
     ColoredToken, GuardTag, InputPort, MAX_PLACES, PetriNet, PlaceId, PortKind, Transition,
@@ -202,5 +203,40 @@ fn atlas_08_fan_out_join_combinator_and_order() -> TestResult {
     let m5 = wf.fire(m4.marking(), TransitionId::const_new::<5>(), &[0, 0, 0], &tout)?;
     assert_eq!(m5.consumed(), &[ta, tb, tc]);
     assert_eq!(m5.marking().count_at(wf.exit()), 1);
+    Ok(())
+}
+
+/// Scenario `@ATLAS-09`: `guarded_branch` builds conflict-resolved decisions with or without a joiner.
+#[test]
+fn atlas_09_guarded_branch_combinator() -> TestResult {
+    let g1 = GuardTag::const_new::<1>();
+    let g2 = GuardTag::const_new::<2>();
+    assert_eq!(guarded_branch_place_count(2, false), Some(3));
+    assert_eq!(guarded_branch_place_count(2, true), Some(4));
+
+    assert_eq!(
+        guarded_branch("router", Vec::<(GuardTag, &str)>::new(), None),
+        Err(CombinatorError::EmptyBranches)
+    );
+    assert_eq!(
+        guarded_branch("router", vec![(g1, "a"), (g1, "b")], None),
+        Err(CombinatorError::DuplicateGuard(g1))
+    );
+
+    let direct = guarded_branch("router", vec![(g1, "pass"), (g2, "fail")], None)?;
+    assert_eq!(direct.net().places().len(), 3);
+    assert_eq!(direct.net().transitions().len(), 3);
+
+    let joined = guarded_branch("router", vec![(g1, "pass"), (g2, "fail")], Some("report"))?;
+    assert_eq!(joined.net().places().len(), 4);
+    assert_eq!(joined.net().transitions().len(), 4);
+
+    let tok = ColoredToken::new(1u64, 10u64, g2);
+    let m1 =
+        joined.fire(&joined.initial_marking(tok), TransitionId::const_new::<1>(), &[0], &tok)?;
+    assert!(!joined.is_enabled(m1.marking(), TransitionId::const_new::<2>(), &[0]));
+    let m2 = joined.fire(m1.marking(), TransitionId::const_new::<3>(), &[0], &tok)?;
+    let m3 = joined.fire(m2.marking(), TransitionId::const_new::<4>(), &[0], &tok)?;
+    assert_eq!(m3.marking().count_at(joined.exit()), 1);
     Ok(())
 }

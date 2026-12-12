@@ -59,3 +59,11 @@ Feature: Externalized WorkflowNet Pattern Catalog and Combinators
       When fan_out_join builds the WorkflowNet and branches fire out of order
       Then the joiner consumes Dependency tokens in declared branch order
       And empty or oversized branch lists fail with EmptyBranches or BranchLimitExceeded
+
+    @ATLAS-09
+    Scenario: guarded_branch builds conflict-resolved decisions with or without a joiner
+      Given a router action and branches paired with distinct GuardTag values
+      When guarded_branch builds WorkflowNets without a joiner and with a joiner
+      Then both WorkflowNets enforce ConflictsResolved on the shared decision Place
+      And duplicate GuardTag values fail with DuplicateGuard
+      And empty or oversized branch lists fail with EmptyBranches or BranchLimitExceeded
