@@ -126,3 +126,12 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       And Coordinator admits Fact::JobFailed with FailureKind::ValidationRejected from Created with zero leaked admission capacity
       And subsequent ticks return TickOutcome::Idle without dispatching the Job or looping
       And when a recovered Coordinator lacks a referenced ContextId, tick returns RuntimeError::Kernel while keeping the Job in Created
+
+  Rule: Coordinator refuses premature Succeeded reports on non-Running Jobs without failing them
+
+    @RT-13
+    Scenario: Premature Succeeded with invalid expansion or context leaves Submitted and InDoubt Jobs intact
+      Given a Session with an active Job in Created, Submitted, or InDoubt phase
+      When WorkerPort emits WorkerReport::Succeeded carrying a missing PatternRef or overflowing Context delta
+      Then Coordinator returns TickOutcome::ReportRefused without mutating ContextStore
+      And the active Job keeps its pre-report JobPhase until it reconciles to Running and completes the Session

@@ -6,8 +6,8 @@ use symbiote_atlas::PatternCatalog;
 use symbiote_context::{Context, ContextError, ContextId, ContextStore};
 use symbiote_event_log::{Accepted, EventId, ProducerId, Proposal, Refusal};
 use symbiote_kernel::{
-    CapabilityId, Command, ExecutionView, Fact, FailureKind, JobId, KernelError, KernelToken,
-    ReadyTransition, SessionId, SpliceAdmissibility, UnmatchedDataToken,
+    CapabilityId, Command, ExecutionView, Fact, FailureKind, JobId, JobPhase, KernelError,
+    KernelToken, ReadyTransition, SessionId, SpliceAdmissibility, UnmatchedDataToken,
 };
 use symbiote_petri::{GuardTag, PortKind, WorkflowNet};
 use symbiote_scheduler::{
@@ -650,7 +650,7 @@ where
     Item: Clone + Eq,
     P: PatternCatalog<CapabilityId, GuardTag>,
 {
-    if persisted.view().job(job).is_none() {
+    if persisted.view().job(job).is_none_or(|rec| rec.phase != JobPhase::Running) {
         return Command::ReportSuccess {
             job,
             outcome,
@@ -2015,6 +2015,97 @@ mod tests {
                 assert_eq!(checked_rec, Some(()));
             });
             assert_eq!(checked_missing, Some(()));
+        }
+
+        #[test]
+        fn refuses_premature_succeeded_without_killing_non_running_job() {
+            let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok();
+            let missing_id = PatternId::try_new("core/absent".to_owned()).ok();
+            let checked = wf.zip(missing_id).map(|(wf, missing_id)| {
+                let mut coord = make_coordinator(2);
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                assert!(
+                    coord
+                        .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                        .is_ok()
+                );
+
+                // Phase Created: premature Succeeded with invalid expansion, overflowing delta,
+                // or valid delta must be refused without failing the job or interning context.
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Created));
+                let ctx_count = coord.contexts().len();
+                for report in [
+                    WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: tag,
+                        context_delta: Vec::new(),
+                        expansion: Some(ExpansionProposal::PatternRef {
+                            id: missing_id.clone(),
+                            version: None,
+                        }),
+                    },
+                    WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: tag,
+                        context_delta: vec!["x".to_owned(); MAX_CONTEXT_ITEMS + 1],
+                        expansion: None,
+                    },
+                    WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: tag,
+                        context_delta: vec!["premature".to_owned()],
+                        expansion: None,
+                    },
+                ] {
+                    coord.worker_mut().reports.push_back(report);
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                    assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Created));
+                    assert_eq!(coord.contexts().len(), ctx_count);
+                }
+
+                // Phase Submitted: premature Succeeded with invalid payload stays Submitted.
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Submitted));
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: Vec::new(),
+                    expansion: Some(ExpansionProposal::PatternRef {
+                        id: missing_id.clone(),
+                        version: None,
+                    }),
+                });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Submitted));
+
+                // Phase InDoubt: premature Succeeded with overflowing delta stays InDoubt.
+                coord.worker_mut().reports.push_back(WorkerReport::InDoubt { job: j1 });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: vec!["x".to_owned(); MAX_CONTEXT_ITEMS + 1],
+                    expansion: None,
+                });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+
+                // Job can still reconcile to Running and complete the Session cleanly.
+                coord.worker_mut().reports.push_back(WorkerReport::Reconciled { job: j1 });
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: vec!["ok".to_owned()],
+                    expansion: None,
+                });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+            });
+            assert_eq!(checked, Some(()));
         }
     }
 }
