@@ -156,6 +156,26 @@ pub fn parse_plan_yaml(yaml: &PlanYaml) -> Result<TaskGraph, PlanParseError> {
     parse_plan_yaml_str(yaml.as_str())
 }
 
+#[inline]
+const fn is_yaml_ws_byte(b: u8) -> bool {
+    b == b' ' || b == b'\t'
+}
+
+#[inline]
+fn trim_yaml_ws_start(s: &str) -> &str {
+    s.trim_start_matches([' ', '\t'])
+}
+
+#[inline]
+fn trim_yaml_ws_end(s: &str) -> &str {
+    s.trim_end_matches([' ', '\t'])
+}
+
+#[inline]
+fn trim_yaml_ws(s: &str) -> &str {
+    trim_yaml_ws_end(trim_yaml_ws_start(s))
+}
+
 fn split_yaml_lines(raw: &str) -> Vec<&str> {
     let mut lines = Vec::new();
     let bytes = raw.as_bytes();
@@ -194,7 +214,7 @@ fn parse_plan_yaml_str(raw: &str) -> Result<TaskGraph, PlanParseError> {
 
     cursor.skip_ignorable();
     if let Some((line_no, text)) = cursor.peek()
-        && text.trim() == "---"
+        && trim_yaml_ws(text) == "---"
     {
         let _ = line_no;
         cursor.advance();
@@ -223,7 +243,7 @@ fn parse_plan_yaml_str(raw: &str) -> Result<TaskGraph, PlanParseError> {
 
     cursor.skip_ignorable();
     if let Some((end_line, text)) = cursor.peek() {
-        if text.trim() == "..." {
+        if trim_yaml_ws(text) == "..." {
             cursor.advance();
             cursor.skip_ignorable();
         } else {
@@ -265,7 +285,7 @@ impl<'a> LineCursor<'a> {
 
     fn skip_ignorable(&mut self) {
         while let Some((_, line)) = self.peek() {
-            let trimmed = line.trim();
+            let trimmed = trim_yaml_ws(line);
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 self.advance();
             } else {
@@ -299,7 +319,7 @@ fn split_key_value(content: &str, line_no: usize) -> Result<(&str, &str), PlanPa
             detail: "expected `key: value` mapping entry".to_owned(),
         });
     };
-    let key = content[..colon_idx].trim();
+    let key = trim_yaml_ws(&content[..colon_idx]);
     if key.is_empty() {
         return Err(PlanParseError::YamlSyntax {
             line: line_no,
@@ -313,7 +333,7 @@ fn split_key_value(content: &str, line_no: usize) -> Result<(&str, &str), PlanPa
             detail: "expected whitespace after `:`".to_owned(),
         });
     }
-    Ok((key, after_colon.trim_start()))
+    Ok((key, trim_yaml_ws_start(after_colon)))
 }
 
 fn parse_tasks_body(
@@ -336,7 +356,7 @@ fn parse_tasks_body(
     let Some((first_item_line, first_item_text)) = cursor.peek() else {
         return Ok(Vec::new());
     };
-    if first_item_text.trim() == "..." {
+    if trim_yaml_ws(first_item_text) == "..." {
         return Ok(Vec::new());
     }
 
@@ -358,7 +378,7 @@ fn parse_tasks_body(
 
     let mut tasks = Vec::new();
     while let Some((line_no, line_text)) = cursor.peek() {
-        if line_text.trim() == "..." {
+        if trim_yaml_ws(line_text) == "..." {
             break;
         }
         let indent = leading_spaces(line_text, line_no)?;
@@ -410,7 +430,7 @@ fn parse_single_task(
     let mut seen_fields: BTreeSet<&'static str> = BTreeSet::new();
     let mut field_indent: Option<usize> = None;
 
-    let first_inline = after_dash.trim_start();
+    let first_inline = trim_yaml_ws_start(after_dash);
     if !first_inline.is_empty() && !first_inline.starts_with('#') {
         let inline_field_indent = list_indent + 2;
         field_indent = Some(inline_field_indent);
@@ -429,7 +449,7 @@ fn parse_single_task(
         let Some((line_no, line_text)) = cursor.peek() else {
             break;
         };
-        if line_text.trim() == "..." {
+        if trim_yaml_ws(line_text) == "..." {
             break;
         }
         let indent = leading_spaces(line_text, line_no)?;
@@ -551,7 +571,7 @@ fn parse_task_field(
         }
         "status" => {
             let val = parse_scalar(cursor, line_no, raw_val, field_indent)?;
-            builder.status = Some(TaskStatus::from_str(val.trim()).map_err(|err| {
+            builder.status = Some(TaskStatus::from_str(&val).map_err(|err| {
                 PlanParseError::InvalidFieldValue {
                     line: line_no,
                     field: "status",
@@ -659,7 +679,7 @@ fn parse_depends_on_field(
         let Some((item_line, line_text)) = cursor.peek() else {
             break;
         };
-        if line_text.trim() == "..." {
+        if trim_yaml_ws(line_text) == "..." {
             break;
         }
         let indent = leading_spaces(line_text, item_line)?;
@@ -710,7 +730,7 @@ fn validate_plain_scalar_start(segment: &str, line_no: usize) -> Result<(), Plan
             first,
             b'[' | b']' | b'{' | b'}' | b',' | b'&' | b'*' | b'!' | b'%' | b'@' | b'`'
         ) || (matches!(first, b'-' | b'?' | b':')
-            && bytes.get(1).is_none_or(u8::is_ascii_whitespace));
+            && bytes.get(1).is_none_or(|&b| is_yaml_ws_byte(b)));
         if forbidden_start {
             return Err(PlanParseError::YamlSyntax {
                 line: line_no,
@@ -724,7 +744,7 @@ fn validate_plain_scalar_start(segment: &str, line_no: usize) -> Result<(), Plan
 fn validate_plain_scalar_body(segment: &str, line_no: usize) -> Result<(), PlanParseError> {
     let bytes = segment.as_bytes();
     for (idx, &b) in bytes.iter().enumerate() {
-        if b == b':' && bytes.get(idx + 1).is_none_or(u8::is_ascii_whitespace) {
+        if b == b':' && bytes.get(idx + 1).is_none_or(|&next| is_yaml_ws_byte(next)) {
             return Err(PlanParseError::YamlSyntax {
                 line: line_no,
                 detail: "plain scalar cannot contain `: ` or trailing `:`".to_owned(),
@@ -762,7 +782,7 @@ fn parse_plain_scalar(
         let saved_pos = cursor.pos;
         let mut blanks = 0usize;
         while let Some((_, line_text)) = cursor.peek() {
-            if line_text.trim().is_empty() {
+            if trim_yaml_ws(line_text).is_empty() {
                 blanks += 1;
                 cursor.advance();
             } else {
@@ -773,7 +793,7 @@ fn parse_plain_scalar(
             cursor.pos = saved_pos;
             break;
         };
-        let stripped = line_text.trim();
+        let stripped = trim_yaml_ws(line_text);
         if stripped == "..." || stripped == "---" || stripped.starts_with('#') {
             cursor.pos = saved_pos;
             break;
@@ -783,7 +803,8 @@ fn parse_plain_scalar(
             cursor.pos = saved_pos;
             break;
         }
-        let (segment, seg_comment) = strip_inline_comment_flagged(line_text[indent..].trim_end());
+        let (segment, seg_comment) =
+            strip_inline_comment_flagged(trim_yaml_ws_end(&line_text[indent..]));
         validate_plain_scalar_body(segment, cont_line)?;
         cursor.advance();
         push_flow_line_break(&mut out, blanks);
@@ -802,14 +823,14 @@ fn parse_scalar(
     raw_val: &str,
     field_indent: usize,
 ) -> Result<String, PlanParseError> {
-    let start_trimmed = raw_val.trim_start();
+    let start_trimmed = trim_yaml_ws_start(raw_val);
     if start_trimmed.starts_with('\'') {
         return parse_single_quoted(cursor, start_trimmed, line_no, field_indent);
     }
     if start_trimmed.starts_with('"') {
         return parse_double_quoted(cursor, start_trimmed, line_no, field_indent);
     }
-    let trimmed = start_trimmed.trim_end();
+    let trimmed = trim_yaml_ws_end(start_trimmed);
     if let Some(style) = parse_block_scalar_header(trimmed, line_no)? {
         return parse_block_scalar(cursor, field_indent, style);
     }
@@ -1017,7 +1038,7 @@ fn next_quoted_continuation<'a>(
 ) -> Result<(usize, usize, &'a str), PlanParseError> {
     let mut blanks = 0usize;
     while let Some((_, line_text)) = cursor.peek() {
-        if line_text.trim().is_empty() {
+        if trim_yaml_ws(line_text).is_empty() {
             blanks += 1;
             cursor.advance();
         } else {
@@ -1030,7 +1051,7 @@ fn next_quoted_continuation<'a>(
             detail: unterminated_detail.to_owned(),
         });
     };
-    let trimmed = line_text.trim();
+    let trimmed = trim_yaml_ws(line_text);
     if trimmed == "..." || trimmed == "---" {
         return Err(PlanParseError::YamlSyntax {
             line: start_line,
@@ -1046,6 +1067,20 @@ fn next_quoted_continuation<'a>(
     }
     cursor.advance();
     Ok((next_line, blanks, &line_text[indent..]))
+}
+
+fn validate_quoted_trailing(
+    after_quote: &str,
+    line_no: usize,
+    detail: &str,
+) -> Result<(), PlanParseError> {
+    let trailing = trim_yaml_ws(after_quote);
+    let valid_comment = trailing.starts_with('#')
+        && after_quote.as_bytes().first().is_some_and(|&b| is_yaml_ws_byte(b));
+    if !trailing.is_empty() && !valid_comment {
+        return Err(PlanParseError::YamlSyntax { line: line_no, detail: detail.to_owned() });
+    }
+    Ok(())
 }
 
 fn parse_single_quoted(
@@ -1067,14 +1102,11 @@ fn parse_single_quoted(
                     out.push('\'');
                     continue;
                 }
-                let trailing = current[rel_idx + 1..].trim();
-                if !trailing.is_empty() && !trailing.starts_with('#') {
-                    return Err(PlanParseError::YamlSyntax {
-                        line: current_line,
-                        detail: "unexpected trailing characters after single-quoted scalar"
-                            .to_owned(),
-                    });
-                }
+                validate_quoted_trailing(
+                    &current[rel_idx + 1..],
+                    current_line,
+                    "unexpected trailing characters after single-quoted scalar",
+                )?;
                 return Ok(out);
             }
             out.push(ch);
@@ -1140,14 +1172,11 @@ fn parse_double_quoted(
         while let Some((rel_idx, ch)) = chars.next() {
             match ch {
                 '"' => {
-                    let trailing = current[rel_idx + 1..].trim();
-                    if !trailing.is_empty() && !trailing.starts_with('#') {
-                        return Err(PlanParseError::YamlSyntax {
-                            line: current_line,
-                            detail: "unexpected trailing characters after double-quoted scalar"
-                                .to_owned(),
-                        });
-                    }
+                    validate_quoted_trailing(
+                        &current[rel_idx + 1..],
+                        current_line,
+                        "unexpected trailing characters after double-quoted scalar",
+                    )?;
                     return Ok(out);
                 }
                 '\\' => {
@@ -1216,11 +1245,11 @@ fn parse_double_quoted(
 fn strip_inline_comment_flagged(input: &str) -> (&str, bool) {
     let bytes = input.as_bytes();
     for (idx, &b) in bytes.iter().enumerate() {
-        if b == b'#' && (idx == 0 || bytes[idx - 1].is_ascii_whitespace()) {
-            return (input[..idx].trim_end(), true);
+        if b == b'#' && (idx == 0 || is_yaml_ws_byte(bytes[idx - 1])) {
+            return (trim_yaml_ws_end(&input[..idx]), true);
         }
     }
-    (input.trim_end(), false)
+    (trim_yaml_ws_end(input), false)
 }
 
 fn strip_inline_comment(input: &str) -> &str {
@@ -1232,7 +1261,7 @@ fn parse_inline_depends_item(
     line_no: usize,
     out: &mut Vec<TaskId>,
 ) -> Result<(), PlanParseError> {
-    let part = raw_part.trim();
+    let part = trim_yaml_ws(raw_part);
     if part.is_empty() {
         return Err(PlanParseError::YamlSyntax {
             line: line_no,
@@ -1270,7 +1299,7 @@ fn parse_inline_depends_on(
             detail: "expected inline `[...]` sequence or block sequence".to_owned(),
         });
     };
-    let trimmed = inner.trim();
+    let trimmed = trim_yaml_ws(inner);
     if trimmed.is_empty() {
         return Ok(());
     }
@@ -1340,7 +1369,7 @@ fn parse_git_prerequisites(
         let Some((item_line, line_text)) = cursor.peek() else {
             break;
         };
-        if line_text.trim() == "..." {
+        if trim_yaml_ws(line_text) == "..." {
             break;
         }
         let indent = leading_spaces(line_text, item_line)?;
@@ -1402,7 +1431,7 @@ fn parse_git_prerequisite_entry(
     let mut seen_keys: BTreeSet<&'static str> = BTreeSet::new();
     let mut entry_indent: Option<usize> = None;
 
-    let first_inline = after_dash.trim_start();
+    let first_inline = trim_yaml_ws_start(after_dash);
     if !first_inline.is_empty() && !first_inline.starts_with('#') {
         let inline_indent = seq_indent + 2;
         entry_indent = Some(inline_indent);
@@ -1420,7 +1449,7 @@ fn parse_git_prerequisite_entry(
         let Some((line_no, line_text)) = cursor.peek() else {
             break;
         };
-        if line_text.trim() == "..." {
+        if trim_yaml_ws(line_text) == "..." {
             break;
         }
         let indent = leading_spaces(line_text, line_no)?;
@@ -2343,6 +2372,72 @@ tasks:
                 TaskGraph::from_str(&too_many),
                 Err(PlanParseError::InvalidFieldValue { field: "git_prerequisites", .. })
             ));
+        }
+
+        #[test]
+        fn rejects_unicode_and_quoted_whitespace_in_status_id_and_syntax() {
+            // Regression: decoded Unicode whitespace like U+00A0 NBSP or U+2003 EM SPACE
+            // must NEVER be trimmed into valid `TaskStatus::Completed` or `TaskId`.
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-A\n  title: A\n  status: \"completed\\u00A0\"\n"
+                ),
+                Err(PlanParseError::InvalidFieldValue { line: 4, field: "status", .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-A\n  title: A\n  status: \"completed\\u2003\"\n"
+                ),
+                Err(PlanParseError::InvalidFieldValue { line: 4, field: "status", .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str("tasks:\n- id: T-A\n  title: A\n  status: \"completed \"\n"),
+                Err(PlanParseError::InvalidFieldValue { line: 4, field: "status", .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str("tasks:\n- id: T-A\n  title: A\n  status: completed\u{00A0}\n"),
+                Err(PlanParseError::InvalidFieldValue { line: 4, field: "status", .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: \"T-A\\u00A0\"\n  title: A\n  status: pending\n"
+                ),
+                Err(PlanParseError::InvalidFieldValue { line: 2, field: "id", .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str("tasks:\n- id: T-A\u{00A0}\n  title: A\n  status: pending\n"),
+                Err(PlanParseError::InvalidFieldValue { line: 2, field: "id", .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-A\n  title: A\n  status: pending\n  depends_on: [\"T-A\\u00A0\"]\n"
+                ),
+                Err(PlanParseError::InvalidFieldValue { line: 5, field: "depends_on", .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-A\n  title: A\n  status: pending\n  depends_on: [T-A\u{00A0}]\n"
+                ),
+                Err(PlanParseError::InvalidFieldValue { line: 5, field: "depends_on", .. })
+            ));
+            // Trailing comment after a quoted scalar requires YAML whitespace before `#`.
+            assert!(matches!(
+                TaskGraph::from_str("tasks:\n- id: T-A\n  title: 'ok'#bad\n  status: pending\n"),
+                Err(PlanParseError::YamlSyntax { line: 3, .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-A\n  title: \"ok\"\u{00A0}#bad\n  status: pending\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 3, .. })
+            ));
+            // Valid quoted scalar followed by YAML space and `# comment` remains valid.
+            assert!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-A\n  title: 'ok' # valid comment\n  status: \"completed\" # done\n"
+                )
+                .is_ok()
+            );
         }
 
         #[test]
