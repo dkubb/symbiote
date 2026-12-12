@@ -12,6 +12,8 @@ mod adapter_chaos;
 mod boundary_chaos;
 mod deep_hierarchy;
 mod fault;
+#[cfg(feature = "file-store")]
+mod file_store_chaos;
 mod generator;
 mod guarded_branching;
 mod nested_terminal_chaos;
@@ -60,6 +62,8 @@ pub use crate::deep_hierarchy::{
 pub use crate::fault::{FaultProfile, Percent, PercentError};
 #[cfg(any(test, feature = "proptest"))]
 pub use crate::fault::{arb_fault_profile_bimodal, arb_percent_bimodal};
+#[cfg(feature = "file-store")]
+pub use crate::file_store_chaos::{FileStoreChaosReport, run_file_store_chaos};
 pub use crate::generator::{
     GEN_CAPACITIES, GEN_DIRECT_EXIT_PATTERN, GEN_TERMINAL_SPLICE_PATTERN, GeneratedChaosReport,
     GeneratedWorld, compose_serial, generate_world, run_generated_workflow_chaos,
