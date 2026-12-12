@@ -9,6 +9,7 @@
 
 mod deep_hierarchy;
 mod fault;
+mod guarded_branching;
 mod oracle;
 mod rng;
 mod scenario;
@@ -21,8 +22,14 @@ pub use crate::deep_hierarchy::{
     DeepHierarchyScenario, EXPECTED_DEEP_HIERARCHY_CONTEXT, TAG_DEEP_BRANCH_A, TAG_DEEP_BRANCH_B,
     run_deep_hierarchy_scenario,
 };
-
 pub use crate::fault::{FaultProfile, Percent, PercentError};
+pub use crate::guarded_branching::{
+    BranchSelection, CAP_GUARD_DEP_WORK, CAP_GUARD_ENTRY, CAP_GUARD_MERGE, CAP_GUARD_PATH_ALPHA,
+    CAP_GUARD_PATH_BETA, CAP_GUARD_PATH_GAMMA, CAP_GUARD_ROUTER, CAP_GUARD_SINK,
+    EXPECTED_GUARDED_CONTEXT, GuardedBranchReport, GuardedBranchingScenario, GuardedOutcome,
+    TAG_CONTROL_ALLOW, TAG_CONTROL_DENY, TAG_PATH_ALPHA, TAG_PATH_BETA, TAG_PATH_GAMMA,
+    TAG_PATH_UNMATCHED, run_guarded_branching_scenario,
+};
 pub use crate::oracle::{
     ConfluenceReport, InvariantOracle, OracleError, StateFingerprint, check_disjoint_event_ids,
     check_fingerprint_match, check_step_invariants, verify_replay_confluence,

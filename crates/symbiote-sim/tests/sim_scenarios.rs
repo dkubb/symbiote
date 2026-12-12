@@ -13,10 +13,11 @@ use symbiote_runtime::{
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 use symbiote_sim::{
-    CAP_PLAN, CancelRaceMode, CapabilityBehavior, DemoScenario, EXPECTED_DEEP_HIERARCHY_CONTEXT,
-    EXPECTED_DEMO_CONTEXT, FaultProfile, InvariantOracle, Percent, SimSeed, SimWorker,
-    run_deep_hierarchy_scenario, run_hierarchical_splice_demo, run_seed_sweep,
-    verify_replay_confluence,
+    BranchSelection, CAP_PLAN, CancelRaceMode, CapabilityBehavior, DemoScenario,
+    EXPECTED_DEEP_HIERARCHY_CONTEXT, EXPECTED_DEMO_CONTEXT, EXPECTED_GUARDED_CONTEXT, FaultProfile,
+    GuardedOutcome, InvariantOracle, Percent, SimSeed, SimWorker, TAG_CONTROL_DENY,
+    TAG_PATH_UNMATCHED, run_deep_hierarchy_scenario, run_guarded_branching_scenario,
+    run_hierarchical_splice_demo, run_seed_sweep, verify_replay_confluence,
 };
 
 fn canonical_context() -> Vec<String> {
@@ -355,4 +356,43 @@ fn sim_08_deep_three_level_concurrent_composite_isolates_scopes_and_child_splice
     }
     assert!(total_crashes > 0);
     assert!(total_retries > 0);
+}
+
+/// Bound to `spec/features/sim.feature` (`@SIM-09`).
+#[test]
+fn sim_09_guarded_branching_isolates_control_ports_and_diagnoses_stuck_cleanly() {
+    let expected: Vec<String> = EXPECTED_GUARDED_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
+    for seed in 0u64..20 {
+        let report = run_guarded_branching_scenario(seed, FaultProfile::chaos());
+        assert_eq!(
+            report.map(|rep| match rep.selection {
+                BranchSelection::Alpha | BranchSelection::Beta | BranchSelection::Gamma => {
+                    let expected_cap = rep.selection.expected_branch_capability();
+                    assert!(matches!(
+                        &rep.outcome,
+                        GuardedOutcome::Completed { executed_branches, final_context_items }
+                            if *final_context_items == expected
+                                && expected_cap.is_some_and(|cap| executed_branches == &[cap])
+                    ));
+                }
+                BranchSelection::UnmatchedRouter => {
+                    assert!(matches!(
+                        &rep.outcome,
+                        GuardedOutcome::Stuck { unmatched }
+                            if unmatched.len() == 1
+                                && *unmatched[0].token.tag() == TAG_PATH_UNMATCHED
+                    ));
+                }
+                BranchSelection::UnmatchedControl => {
+                    assert!(matches!(
+                        &rep.outcome,
+                        GuardedOutcome::Stuck { unmatched }
+                            if unmatched.len() == 1
+                                && *unmatched[0].token.tag() == TAG_CONTROL_DENY
+                    ));
+                }
+            }),
+            Ok(())
+        );
+    }
 }

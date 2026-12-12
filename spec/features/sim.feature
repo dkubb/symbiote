@@ -81,3 +81,13 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       Then Runtime creates five isolated ScopeInstances and admits one child-scope Splice inside each Level2 ScopeInstance
       And zero cross-scope Token contamination occurs across interleaved executions and mid-flight Coordinator recoveries
       And the root WorkflowNet exits with the exact canonical twenty-one-item Context and passes causal replay confluence
+
+  Rule: Guarded conflict branching isolates Control ports and diagnoses unmatched tokens as Stuck
+
+    @SIM-09
+    Scenario: Dynamic guarded branching executes matched paths with zero Control payload leak and reports Stuck on unmatched GuardTags
+      Given a GuardedBranchingScenario embedding a three-path guarded_branch composite behind a downstream PortKind::Control gate and a parallel PortKind::Dependency lane
+      When a seeded SimWorker dynamically selects Alpha, Beta, Gamma, an unmatched router GuardTag, or an unmatched Control GuardTag under FaultProfile::chaos
+      Then each matched path executes only its single selected branch Transition without conflict and exits with only Dependency Context items
+      And each unmatched GuardTag halts cleanly in TickOutcome::Stuck with the exact unmatched Token rather than hanging in Idle
+      And both completed and Stuck EventLogSnapshots pass causal replay confluence
