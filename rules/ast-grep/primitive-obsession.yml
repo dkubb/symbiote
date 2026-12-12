@@ -1,0 +1,595 @@
+id: pub-struct-bare-string-field
+language: rust
+severity: warning
+message: Public struct field uses bare `String` or `Option<String>`; prefer a bounded `#[verin::domain]` wrapper or `#[verin::closed_set]`.
+ignores:
+  - "**/tests/**"
+  - "target/**"
+rule:
+  all:
+    - kind: field_declaration
+    - has:
+        kind: visibility_modifier
+        regex: "^pub$"
+    - has:
+        field: type
+        any:
+          - kind: type_identifier
+            regex: "^String$"
+          - all:
+              - kind: generic_type
+              - has:
+                  field: type
+                  kind: type_identifier
+                  regex: "^Option$"
+              - has:
+                  field: type_arguments
+                  has:
+                    kind: type_identifier
+                    regex: "^String$"
+    - inside:
+        kind: struct_item
+        stopBy:
+          not:
+            kind: field_declaration_list
+        has:
+          kind: visibility_modifier
+          regex: "^pub$"
+        not:
+          follows:
+            kind: attribute_item
+            regex: "verin::(domain|model)"
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+    - not:
+        inside:
+          kind: mod_item
+          stopBy: end
+          follows:
+            kind: attribute_item
+            regex: "cfg\\(test\\)"
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+---
+id: pub-struct-bare-bool-field
+language: rust
+severity: warning
+message: Public struct field uses bare `bool`; replace boolean blindness with a `#[verin::closed_set]` or domain state enum.
+ignores:
+  - "**/tests/**"
+  - "target/**"
+rule:
+  all:
+    - kind: field_declaration
+    - has:
+        kind: visibility_modifier
+        regex: "^pub$"
+    - has:
+        field: type
+        any:
+          - kind: primitive_type
+            regex: "^bool$"
+          - all:
+              - kind: generic_type
+              - has:
+                  field: type
+                  kind: type_identifier
+                  regex: "^Option$"
+              - has:
+                  field: type_arguments
+                  has:
+                    kind: primitive_type
+                    regex: "^bool$"
+    - inside:
+        kind: struct_item
+        stopBy:
+          not:
+            kind: field_declaration_list
+        has:
+          kind: visibility_modifier
+          regex: "^pub$"
+        not:
+          follows:
+            kind: attribute_item
+            regex: "verin::(domain|model)"
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+    - not:
+        inside:
+          kind: mod_item
+          stopBy: end
+          follows:
+            kind: attribute_item
+            regex: "cfg\\(test\\)"
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+---
+id: pub-struct-bare-int-field
+language: rust
+severity: warning
+message: Public struct field uses a bare integer primitive; prefer a bounded `#[verin::domain]` newtype with explicit domain bounds.
+ignores:
+  - "**/tests/**"
+  - "target/**"
+rule:
+  all:
+    - kind: field_declaration
+    - has:
+        kind: visibility_modifier
+        regex: "^pub$"
+    - has:
+        field: type
+        any:
+          - kind: primitive_type
+            regex: "^(u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize)$"
+          - all:
+              - kind: generic_type
+              - has:
+                  field: type
+                  kind: type_identifier
+                  regex: "^Option$"
+              - has:
+                  field: type_arguments
+                  has:
+                    kind: primitive_type
+                    regex: "^(u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize)$"
+    - inside:
+        kind: struct_item
+        stopBy:
+          not:
+            kind: field_declaration_list
+        has:
+          kind: visibility_modifier
+          regex: "^pub$"
+        not:
+          follows:
+            kind: attribute_item
+            regex: "verin::(domain|model)"
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+    - not:
+        inside:
+          kind: mod_item
+          stopBy: end
+          follows:
+            kind: attribute_item
+            regex: "cfg\\(test\\)"
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+---
+id: pub-struct-unbounded-collection-field
+language: rust
+severity: warning
+message: Public struct field exposes an unbounded collection (`Vec`/`HashMap`/`BTreeMap`/`HashSet`/`BTreeSet`/`VecDeque`); prefer a bounded `verin` wrapper.
+ignores:
+  - "**/tests/**"
+  - "target/**"
+rule:
+  all:
+    - kind: field_declaration
+    - has:
+        kind: visibility_modifier
+        regex: "^pub$"
+    - has:
+        field: type
+        kind: generic_type
+        has:
+          field: type
+          kind: type_identifier
+          regex: "^(Vec|HashMap|BTreeMap|HashSet|BTreeSet|VecDeque)$"
+    - inside:
+        kind: struct_item
+        stopBy:
+          not:
+            kind: field_declaration_list
+        has:
+          kind: visibility_modifier
+          regex: "^pub$"
+        not:
+          follows:
+            kind: attribute_item
+            regex: "verin::(domain|model)"
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+    - not:
+        inside:
+          kind: mod_item
+          stopBy: end
+          follows:
+            kind: attribute_item
+            regex: "cfg\\(test\\)"
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+---
+id: pub-tuple-struct-bare-primitive
+language: rust
+severity: warning
+message: Public tuple struct exposes a public primitive inner field; seal the field behind a `#[verin::domain]` or private constructor.
+ignores:
+  - "**/tests/**"
+  - "target/**"
+rule:
+  all:
+    - kind: ordered_field_declaration_list
+    - has:
+        kind: visibility_modifier
+        regex: "^pub$"
+    - has:
+        any:
+          - kind: primitive_type
+            regex: "^(bool|u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize)$"
+          - kind: type_identifier
+            regex: "^String$"
+    - inside:
+        kind: struct_item
+        has:
+          kind: visibility_modifier
+          regex: "^pub$"
+        not:
+          follows:
+            kind: attribute_item
+            regex: "verin::(domain|model)"
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+    - not:
+        inside:
+          kind: mod_item
+          stopBy: end
+          follows:
+            kind: attribute_item
+            regex: "cfg\\(test\\)"
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+---
+id: pub-enum-domain-primitive-field
+language: rust
+severity: warning
+message: Public domain enum variant field uses a bare primitive (`String`, `bool`, or integer); prefer a bounded `#[verin::domain]` or `#[verin::closed_set]`.
+ignores:
+  - "**/tests/**"
+  - "target/**"
+rule:
+  all:
+    - kind: field_declaration
+    - has:
+        field: type
+        any:
+          - kind: type_identifier
+            regex: "^String$"
+          - all:
+              - kind: generic_type
+              - has:
+                  field: type
+                  kind: type_identifier
+                  regex: "^Option$"
+              - has:
+                  field: type_arguments
+                  has:
+                    kind: type_identifier
+                    regex: "^String$"
+          - kind: primitive_type
+            regex: "^(bool|u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize)$"
+          - all:
+              - kind: generic_type
+              - has:
+                  field: type
+                  kind: type_identifier
+                  regex: "^Option$"
+              - has:
+                  field: type_arguments
+                  has:
+                    kind: primitive_type
+                    regex: "^(bool|u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize)$"
+    - inside:
+        kind: enum_item
+        stopBy: end
+        has:
+          kind: visibility_modifier
+          regex: "^pub$"
+        not:
+          has:
+            field: name
+            kind: type_identifier
+            regex: "Error$"
+    - not:
+        inside:
+          kind: mod_item
+          stopBy: end
+          follows:
+            kind: attribute_item
+            regex: "cfg\\(test\\)"
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+---
+id: pub-fn-bool-param
+language: rust
+severity: warning
+message: Public function or trait method takes bare `bool` parameter (boolean blindness); prefer a `#[verin::closed_set]` mode enum.
+ignores:
+  - "**/tests/**"
+  - "target/**"
+rule:
+  all:
+    - kind: parameter
+    - has:
+        field: type
+        any:
+          - kind: primitive_type
+            regex: "^bool$"
+          - all:
+              - kind: generic_type
+              - has:
+                  field: type
+                  kind: type_identifier
+                  regex: "^Option$"
+              - has:
+                  field: type_arguments
+                  has:
+                    kind: primitive_type
+                    regex: "^bool$"
+    - inside:
+        kind: parameters
+        inside:
+          any:
+            - kind: function_item
+              has:
+                kind: visibility_modifier
+                regex: "^pub$"
+            - kind: function_signature_item
+              inside:
+                kind: trait_item
+                stopBy:
+                  not:
+                    kind: declaration_list
+                has:
+                  kind: visibility_modifier
+                  regex: "^pub$"
+    - not:
+        inside:
+          kind: mod_item
+          stopBy: end
+          follows:
+            kind: attribute_item
+            regex: "cfg\\(test\\)"
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+---
+id: pub-fn-bare-string-param
+language: rust
+severity: warning
+message: Public function or trait method takes bare `String` or `&str` parameter; parse into a `#[verin::domain]` type at the earliest boundary.
+ignores:
+  - "**/tests/**"
+  - "target/**"
+rule:
+  all:
+    - kind: parameter
+    - has:
+        field: type
+        any:
+          - kind: type_identifier
+            regex: "^String$"
+          - all:
+              - kind: reference_type
+              - has:
+                  field: type
+                  kind: primitive_type
+                  regex: "^str$"
+          - all:
+              - kind: generic_type
+              - has:
+                  field: type
+                  kind: type_identifier
+                  regex: "^Option$"
+              - has:
+                  field: type_arguments
+                  has:
+                    any:
+                      - kind: type_identifier
+                        regex: "^String$"
+                      - all:
+                          - kind: reference_type
+                          - has:
+                              field: type
+                              kind: primitive_type
+                              regex: "^str$"
+    - inside:
+        kind: parameters
+        inside:
+          any:
+            - kind: function_item
+              has:
+                kind: visibility_modifier
+                regex: "^pub$"
+              not:
+                inside:
+                  kind: impl_item
+                  stopBy:
+                    not:
+                      kind: declaration_list
+                  has:
+                    field: trait
+                    regex: "(FromStr|TryFrom|From|Display|Debug|Serialize|Deserialize|Predicate)"
+            - kind: function_signature_item
+              inside:
+                kind: trait_item
+                stopBy:
+                  not:
+                    kind: declaration_list
+                has:
+                  kind: visibility_modifier
+                  regex: "^pub$"
+    - not:
+        inside:
+          kind: mod_item
+          stopBy: end
+          follows:
+            kind: attribute_item
+            regex: "cfg\\(test\\)"
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+---
+id: pub-fn-duplicate-int-params
+language: rust
+severity: warning
+message: Public function takes multiple parameters of the same bare integer primitive type (argument-swap hazard); wrap each parameter in a distinct `#[verin::domain]` newtype.
+ignores:
+  - "**/tests/**"
+  - "target/**"
+rule:
+  all:
+    - kind: parameters
+    - has:
+        kind: parameter
+        all:
+          - has:
+              field: type
+              kind: primitive_type
+              regex: "^(u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize)$"
+              pattern: $INT_TYPE
+          - precedes:
+              kind: parameter
+              has:
+                field: type
+                kind: primitive_type
+                pattern: $INT_TYPE
+              stopBy: end
+    - inside:
+        any:
+          - kind: function_item
+            has:
+              kind: visibility_modifier
+              regex: "^pub$"
+          - kind: function_signature_item
+            inside:
+              kind: trait_item
+              stopBy:
+                not:
+                  kind: declaration_list
+              has:
+                kind: visibility_modifier
+                regex: "^pub$"
+    - not:
+        inside:
+          kind: mod_item
+          stopBy: end
+          follows:
+            kind: attribute_item
+            regex: "cfg\\(test\\)"
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+---
+id: secret-field-unredacted
+language: rust
+severity: error
+message: Secret or credential field uses a bare `String` or resides in a struct deriving `Debug`; wrap in a dedicated redacted `SecretString` / `BearerToken` type.
+ignores:
+  - "**/tests/**"
+  - "target/**"
+rule:
+  all:
+    - kind: field_declaration
+    - has:
+        field: name
+        kind: field_identifier
+        regex: "(?i)(bearer_token|access_token|refresh_token|auth_token|api_token|id_token|secret|password|passwd|api_key|private_key|signing_key|credential)"
+    - any:
+        - has:
+            field: type
+            any:
+              - kind: type_identifier
+                regex: "^String$"
+              - all:
+                  - kind: generic_type
+                  - has:
+                      field: type
+                      kind: type_identifier
+                      regex: "^Option$"
+                  - has:
+                      field: type_arguments
+                      has:
+                        kind: type_identifier
+                        regex: "^String$"
+        - inside:
+            kind: struct_item
+            stopBy:
+              not:
+                kind: field_declaration_list
+            follows:
+              kind: attribute_item
+              regex: "derive\\([^)]*\\bDebug\\b"
+              stopBy:
+                not:
+                  any:
+                    - kind: attribute_item
+                    - kind: line_comment
+                    - kind: block_comment
+    - not:
+        inside:
+          kind: mod_item
+          stopBy: end
+          follows:
+            kind: attribute_item
+            regex: "cfg\\(test\\)"
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
