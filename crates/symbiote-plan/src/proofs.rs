@@ -287,6 +287,19 @@ verin::verus! {
     #[must_use]
     pub fn compiled_net_budget(topology: PlanTopology) -> (out: Option<CompiledBudget>)
         ensures
+            out.is_some() <==> (
+                topology.spec_tasks() > 0
+                && topology.spec_max_in_degree() <= PETRI_MAX_INPUT_PORTS
+                && topology.spec_max_out_degree() <= PETRI_MAX_OUTPUT_PLACES
+                && (topology.spec_roots() <= 1 || topology.spec_roots() <= PETRI_MAX_OUTPUT_PLACES)
+                && (topology.spec_leaves() <= 1 || topology.spec_leaves() <= PETRI_MAX_INPUT_PORTS)
+                && topology.spec_tasks() + (if topology.spec_roots() > 1 { 1int } else { 0int })
+                    + (if topology.spec_leaves() > 1 { 1int } else { 0int }) <= PETRI_MAX_TRANSITIONS
+                && 2 + topology.spec_edges()
+                    + (if topology.spec_roots() > 1 { topology.spec_roots() } else { 0usize })
+                    + (if topology.spec_leaves() > 1 { topology.spec_leaves() } else { 0usize })
+                    <= PETRI_MAX_PLACES
+            ),
             out matches Some(budget) ==> (
                 topology.spec_tasks() >= 1
                 && topology.spec_roots() >= 1
