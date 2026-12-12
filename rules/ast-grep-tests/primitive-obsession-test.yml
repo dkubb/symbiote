@@ -63,6 +63,11 @@ valid:
         count: usize,
     }
   - |
+    pub struct BoundsError {
+        pub actual: usize,
+        pub max: usize,
+    }
+  - |
     #[cfg(test)]
     mod tests {
         pub struct Helper {

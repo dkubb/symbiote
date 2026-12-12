@@ -154,19 +154,25 @@ rule:
         stopBy:
           not:
             kind: field_declaration_list
-        has:
-          kind: visibility_modifier
-          regex: "^pub$"
-        not:
-          follows:
-            kind: attribute_item
-            regex: "verin::(domain|model)"
-            stopBy:
-              not:
-                any:
-                  - kind: attribute_item
-                  - kind: line_comment
-                  - kind: block_comment
+        all:
+          - has:
+              kind: visibility_modifier
+              regex: "^pub$"
+          - not:
+              has:
+                field: name
+                kind: type_identifier
+                regex: "Error$"
+          - not:
+              follows:
+                kind: attribute_item
+                regex: "verin::(domain|model)"
+                stopBy:
+                  not:
+                    any:
+                      - kind: attribute_item
+                      - kind: line_comment
+                      - kind: block_comment
     - not:
         inside:
           kind: mod_item
