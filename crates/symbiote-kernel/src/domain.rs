@@ -453,6 +453,15 @@ mod tests {
         assert_eq!(serde_json::from_str::<JobPhase>(&phase_json)?, phase);
         Ok(())
     }
+
+    #[cfg(feature = "schemars")]
+    #[test]
+    fn domain_types_expose_json_schema() {
+        let cap_schema = schemars::schema_for!(CapabilityId);
+        assert!(cap_schema.as_object().is_some());
+        let wf_schema = schemars::schema_for!(symbiote_petri::WorkflowNet<CapabilityId, symbiote_petri::GuardTag>);
+        assert!(wf_schema.as_object().is_some());
+    }
 }
 
 #[cfg(test)]
