@@ -7,11 +7,20 @@
 
 #![forbid(unsafe_code)]
 
+mod deep_hierarchy;
 mod fault;
 mod oracle;
 mod rng;
 mod scenario;
 mod worker;
+
+pub use crate::deep_hierarchy::{
+    CAP_DEEP_AUDIT, CAP_DEEP_BRANCH_A, CAP_DEEP_BRANCH_B, CAP_DEEP_COLLECT_A, CAP_DEEP_COLLECT_B,
+    CAP_DEEP_JOIN, CAP_DEEP_SPLIT, CAP_L1_FINISH, CAP_L1_START, CAP_L2_JOIN, CAP_L2_LEFT,
+    CAP_L2_RIGHT, CAP_L2_SPLICE_CHECK, CAP_L2_START, DEEP_CHILD_SPLICE_PATTERN,
+    DeepHierarchyScenario, EXPECTED_DEEP_HIERARCHY_CONTEXT, TAG_DEEP_BRANCH_A, TAG_DEEP_BRANCH_B,
+    run_deep_hierarchy_scenario,
+};
 
 pub use crate::fault::{FaultProfile, Percent, PercentError};
 pub use crate::oracle::{

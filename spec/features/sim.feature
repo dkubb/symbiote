@@ -71,3 +71,13 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       Then every seed completes with the exact canonical Context and both dynamic Splices admitted
       And the sweep triggers completion reordering, InDoubt retries, cancellation races, malformed PatternRef failures, and mid-flight crash recoveries
       And every randomized Kahn causal linearization replays to an identical admission_count, is_root_exited, root_exit_tokens, and scope_rollup
+
+  Rule: Deep nested composite ScopeInstances isolate concurrent invocations and child Splices
+
+    @SIM-08
+    Scenario: Three-level nested composite WorkflowNet runs two concurrent same-composite invocations under chaos
+      Given a DeepHierarchyScenario with Root, Composite Level1, and Composite Level2 containing fan-out, fan-in, and a child-scope PatternRef Splice
+      When two parallel branches feed distinct ContextId values into the same Composite Level1 Transition under FaultProfile::chaos
+      Then Runtime creates five isolated ScopeInstances and admits one child-scope Splice inside each Level2 ScopeInstance
+      And zero cross-scope Token contamination occurs across interleaved executions and mid-flight Coordinator recoveries
+      And the root WorkflowNet exits with the exact canonical twenty-one-item Context and passes causal replay confluence

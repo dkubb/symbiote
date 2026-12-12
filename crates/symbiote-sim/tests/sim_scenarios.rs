@@ -13,9 +13,10 @@ use symbiote_runtime::{
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 use symbiote_sim::{
-    CAP_PLAN, CancelRaceMode, CapabilityBehavior, DemoScenario, EXPECTED_DEMO_CONTEXT,
-    FaultProfile, InvariantOracle, Percent, SimSeed, SimWorker, run_hierarchical_splice_demo,
-    run_seed_sweep, verify_replay_confluence,
+    CAP_PLAN, CancelRaceMode, CapabilityBehavior, DemoScenario, EXPECTED_DEEP_HIERARCHY_CONTEXT,
+    EXPECTED_DEMO_CONTEXT, FaultProfile, InvariantOracle, Percent, SimSeed, SimWorker,
+    run_deep_hierarchy_scenario, run_hierarchical_splice_demo, run_seed_sweep,
+    verify_replay_confluence,
 };
 
 fn canonical_context() -> Vec<String> {
@@ -328,4 +329,30 @@ fn sim_07_sixty_seed_chaos_sweep_exercises_all_fault_classes_and_passes_replay_c
         }),
         Ok(())
     );
+}
+
+/// Bound to `spec/features/sim.feature` (`@SIM-08`).
+#[test]
+fn sim_08_deep_three_level_concurrent_composite_isolates_scopes_and_child_splices() {
+    let expected: Vec<String> =
+        EXPECTED_DEEP_HIERARCHY_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
+    let mut total_crashes = 0usize;
+    let mut total_retries = 0usize;
+    for seed in 1u64..=16 {
+        let report = run_deep_hierarchy_scenario(seed, FaultProfile::chaos());
+        assert_eq!(
+            report.map(|rep| {
+                assert_eq!(rep.splices_admitted, 2);
+                assert_eq!(rep.scope_rollup.len(), 5);
+                assert!(rep.scope_rollup.iter().all(|s| s.exited && s.open_jobs == 0));
+                assert_eq!(rep.final_context_items, expected);
+                assert_eq!(rep.confluence_trials_passed, 10);
+                total_crashes += rep.crashes_recovered;
+                total_retries += rep.retries_executed;
+            }),
+            Ok(())
+        );
+    }
+    assert!(total_crashes > 0);
+    assert!(total_retries > 0);
 }
