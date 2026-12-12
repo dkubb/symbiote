@@ -407,10 +407,15 @@ const fn is_ident_char(byte: u8) -> bool {
 }
 
 fn find_verus_dir(repo_root: &Path) -> Option<PathBuf> {
+    if let Ok(custom) = env::var("VERUS_BIN_DIR") {
+        let dir = PathBuf::from(custom);
+        if dir.join("cargo-verus").is_file() {
+            return Some(dir);
+        }
+    }
     let candidates = [
         repo_root.join(".tools/verus-arm64-macos"),
         repo_root.join("../vs-next/.tools/verus-arm64-macos"),
-        PathBuf::from("/Users/dkubb/workspace/dkubb/vs-next/.tools/verus-arm64-macos"),
     ];
     candidates.into_iter().find(|p| p.join("cargo-verus").is_file())
 }
