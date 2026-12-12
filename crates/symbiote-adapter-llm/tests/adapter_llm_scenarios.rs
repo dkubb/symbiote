@@ -1,0 +1,494 @@
+//! Executable integration scenarios bound 1:1 to `spec/features/adapter-llm.feature`.
+
+#![forbid(unsafe_code)]
+
+use core::str::FromStr;
+
+use serde_json::json;
+use symbiote_adapter_cli::FakeProcessRunner;
+use symbiote_adapter_llm::{
+    CurlHttpTransport, EndpointUrl, FakeHttpTransport, HttpRequest, HttpResponse, HttpTransport,
+    ModelName, OpenResponsesConfig, OpenResponsesWorkerPort, PROVIDER_RESPONSE_SCHEMA_NAME,
+    TimeoutSecs, TransportError,
+};
+use symbiote_atlas::{
+    InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, sequence,
+};
+use symbiote_context::{Context, ContextStore};
+use symbiote_kernel::{CapabilityId, Fact, FailureKind, JobId, JobPhase, RevisionId, SessionId};
+use symbiote_petri::{GuardTag, WorkflowNet};
+use symbiote_runtime::{Coordinator, DeterministicEnv, InMemoryEventLogStore, TickOutcome};
+use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
+
+type LlmCoordinator = Coordinator<
+    String,
+    InMemoryEventLogStore,
+    InMemoryPatternCatalog<CapabilityId, GuardTag>,
+    OpenResponsesWorkerPort<FakeHttpTransport>,
+    DeterministicEnv,
+    CausalFifoRanker,
+>;
+
+fn default_config() -> Option<OpenResponsesConfig> {
+    EndpointUrl::from_str("https://api.example.com/v1/")
+        .ok()
+        .zip(ModelName::from_str("gpt-5.4").ok())
+        .map(|(url, model)| {
+            OpenResponsesConfig::new(url, model)
+                .with_bearer_token("sk-scenario-secret")
+                .with_instructions("Return strict Symbiote JSON.")
+        })
+}
+
+fn build_coordinator(
+    config: OpenResponsesConfig,
+    transport: FakeHttpTransport,
+    catalog: InMemoryPatternCatalog<CapabilityId, GuardTag>,
+    catalog_ids: Vec<PatternId>,
+) -> LlmCoordinator {
+    let worker = OpenResponsesWorkerPort::new(config, transport, catalog_ids);
+    Coordinator::new(
+        InMemoryEventLogStore::new(),
+        catalog,
+        worker,
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+        ContextStore::new(),
+    )
+}
+
+fn drive_until_quiescent(coord: &mut LlmCoordinator, max_ticks: usize) -> Option<TickOutcome> {
+    for _ in 0..max_ticks {
+        let outcome = coord.tick().ok()?;
+        match outcome {
+            TickOutcome::Progressed(_) | TickOutcome::ReportRefused { .. } => {}
+            terminal => return Some(terminal),
+        }
+    }
+    None
+}
+
+fn single_step_workflow(cap: CapabilityId) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+    sequence(vec![cap]).ok()
+}
+
+fn completed_response_json(output_text: &str) -> String {
+    json!({
+        "id": "resp_scenario",
+        "object": "response",
+        "status": "completed",
+        "output": [
+            {
+                "id": "rs_1",
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "chain of thought"}]
+            },
+            {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    {"type": "output_text", "text": output_text}
+                ]
+            }
+        ]
+    })
+    .to_string()
+}
+
+/// Bound to `spec/features/adapter-llm.feature` (`@ALLM-01`).
+#[test]
+fn allm_01_coordinator_drives_open_responses_session_with_pattern_ref_splice() {
+    let setup = default_config()
+        .zip(PatternId::try_new("core/review".to_owned()).ok())
+        .zip(single_step_workflow(CapabilityId::const_new::<1>()))
+        .zip(single_step_workflow(CapabilityId::const_new::<2>()))
+        .zip(Context::try_new(vec!["goal:audit".to_owned()]).ok());
+
+    let checked = setup.and_then(|((((cfg, pattern_id), root_wf), child_wf), initial_ctx)| {
+        let mut catalog = InMemoryPatternCatalog::new();
+        catalog
+            .register(Pattern::new(pattern_id.clone(), PatternVersion::const_new::<1>(), child_wf))
+            .ok()?;
+
+        let mut transport = FakeHttpTransport::new();
+        transport.push_json_ok(completed_response_json(
+            r#"{"outcome":1,"context_delta":["planned"],"expansion":{"PatternRef":{"id":"core/review","version":1}}}"#,
+        ));
+        transport.push_json_ok(completed_response_json(
+            r#"{"outcome":1,"context_delta":["reviewed"],"expansion":null}"#,
+        ));
+
+        let mut coord = build_coordinator(cfg, transport, catalog, vec![pattern_id]);
+        drop(
+            coord
+                .start_session(
+                    SessionId::const_new::<1>(),
+                    root_wf,
+                    initial_ctx,
+                    GuardTag::const_new::<1>(),
+                )
+                .ok()?,
+        );
+
+        let final_outcome = drive_until_quiescent(&mut coord, 32)?;
+        let TickOutcome::Completed(exit_tokens) = final_outcome else {
+            return None;
+        };
+        assert_eq!(exit_tokens.len(), 1);
+        let final_ctx = coord.contexts().get(*exit_tokens[0].data())?;
+        assert_eq!(final_ctx.items(), &["goal:audit", "planned", "reviewed"]);
+
+        let splice_admitted = coord.view().event_log().accepted().iter().any(|accepted| {
+            matches!(
+                accepted.payload(),
+                Fact::SpliceAdmitted { new_revision, .. } if *new_revision > RevisionId::const_new::<1>()
+            )
+        });
+        assert!(splice_admitted);
+
+        let recorded = coord.worker().transport().recorded();
+        assert_eq!(recorded.len(), 2);
+        for req in recorded {
+            assert_eq!(req.url, "https://api.example.com/v1/responses");
+            let wire: serde_json::Value = serde_json::from_str(&req.body).ok()?;
+            assert_eq!(
+                wire.pointer("/text/format/type").and_then(serde_json::Value::as_str),
+                Some("json_schema")
+            );
+            assert_eq!(
+                wire.pointer("/text/format/name").and_then(serde_json::Value::as_str),
+                Some(PROVIDER_RESPONSE_SCHEMA_NAME)
+            );
+            assert_eq!(
+                wire.pointer("/text/format/strict").and_then(serde_json::Value::as_bool),
+                Some(true)
+            );
+            assert!(wire.pointer("/text/format/schema/$defs/WorkflowNet").is_some());
+        }
+        Some(())
+    });
+    assert_eq!(checked, Some(()));
+}
+
+/// Bound to `spec/features/adapter-llm.feature` (`@ALLM-02`).
+#[test]
+fn allm_02_coordinator_drives_open_responses_session_with_inline_workflow_splice() {
+    let setup = default_config()
+        .zip(single_step_workflow(CapabilityId::const_new::<10>()))
+        .zip(single_step_workflow(CapabilityId::const_new::<20>()))
+        .zip(Context::try_new(vec!["goal:build".to_owned()]).ok());
+
+    let checked = setup.and_then(|(((cfg, root_wf), inline_wf), initial_ctx)| {
+        let inline_json = serde_json::to_value(&inline_wf).ok()?;
+        let first_payload = json!({
+            "outcome": 1,
+            "context_delta": ["drafted"],
+            "expansion": { "InlineWorkflow": inline_json }
+        });
+
+        let mut transport = FakeHttpTransport::new();
+        transport.push_json_ok(completed_response_json(&first_payload.to_string()));
+        transport
+            .push_json_ok(completed_response_json(r#"{"outcome":1,"context_delta":["verified"]}"#));
+
+        let mut coord =
+            build_coordinator(cfg, transport, InMemoryPatternCatalog::new(), Vec::new());
+        drop(
+            coord
+                .start_session(
+                    SessionId::const_new::<2>(),
+                    root_wf,
+                    initial_ctx,
+                    GuardTag::const_new::<1>(),
+                )
+                .ok()?,
+        );
+
+        let final_outcome = drive_until_quiescent(&mut coord, 32)?;
+        let TickOutcome::Completed(exit_tokens) = final_outcome else {
+            return None;
+        };
+        assert_eq!(exit_tokens.len(), 1);
+        let final_ctx = coord.contexts().get(*exit_tokens[0].data())?;
+        assert_eq!(final_ctx.items(), &["goal:build", "drafted", "verified"]);
+        assert_eq!(coord.worker().transport().recorded().len(), 2);
+        Some(())
+    });
+    assert_eq!(checked, Some(()));
+}
+
+/// Bound to `spec/features/adapter-llm.feature` (`@ALLM-03`).
+#[test]
+fn allm_03_malformed_and_refused_outputs_fail_closed_with_validation_rejected() {
+    let invalid_inline = json!({
+        "outcome": 1,
+        "context_delta": [],
+        "expansion": {
+            "InlineWorkflow": {
+                "net": { "places": [1, 2], "transitions": [] },
+                "entry": 1,
+                "exit": 1,
+                "terminals": []
+            }
+        }
+    })
+    .to_string();
+
+    let refusal_body = json!({
+        "id": "resp_refusal",
+        "status": "completed",
+        "output": [{
+            "type": "message",
+            "content": [{"type": "refusal", "refusal": "disallowed request"}]
+        }]
+    })
+    .to_string();
+
+    let bad_bodies = [
+        "not-json-at-all".to_owned(),
+        completed_response_json(r#"{"outcome":0,"context_delta":[]}"#),
+        completed_response_json(&invalid_inline),
+        refusal_body,
+    ];
+
+    for (idx, body) in bad_bodies.into_iter().enumerate() {
+        let checked = default_config()
+            .zip(single_step_workflow(CapabilityId::const_new::<1>()))
+            .and_then(|(cfg, wf)| {
+                let mut transport = FakeHttpTransport::new();
+                transport.push_json_ok(body);
+                let mut coord =
+                    build_coordinator(cfg, transport, InMemoryPatternCatalog::new(), Vec::new());
+                let session_id = SessionId::try_new((idx as u64) + 10).ok()?;
+                drop(
+                    coord
+                        .start_session(session_id, wf, Context::empty(), GuardTag::const_new::<1>())
+                        .ok()?,
+                );
+
+                let terminal = drive_until_quiescent(&mut coord, 16)?;
+                assert_eq!(terminal, TickOutcome::Idle);
+                assert!(!coord.view().is_root_exited());
+                assert_eq!(
+                    coord.view().job(JobId::const_new::<1>()).map(|r| r.phase),
+                    Some(JobPhase::Failed)
+                );
+
+                let rejected = coord.view().event_log().accepted().iter().any(|accepted| {
+                    matches!(
+                        accepted.payload(),
+                        Fact::JobFailed { reason: FailureKind::ValidationRejected, .. }
+                    )
+                });
+                assert!(rejected);
+                Some(())
+            });
+        assert_eq!(checked, Some(()));
+    }
+}
+
+/// Bound to `spec/features/adapter-llm.feature` (`@ALLM-04`).
+#[test]
+fn allm_04_rate_limit_server_transport_and_api_errors_map_to_capability_error() {
+    let cases = [
+        Ok(HttpResponse { status_code: 429, body: "rate limited".to_owned() }),
+        Ok(HttpResponse { status_code: 500, body: "internal error".to_owned() }),
+        Err(TransportError::IoFailed("connection refused".to_owned())),
+        Ok(HttpResponse {
+            status_code: 200,
+            body: json!({
+                "id": "resp_err",
+                "status": "failed",
+                "error": {"code": "server_error", "message": "upstream overloaded"}
+            })
+            .to_string(),
+        }),
+    ];
+
+    for (idx, scripted) in cases.into_iter().enumerate() {
+        let checked = default_config()
+            .zip(single_step_workflow(CapabilityId::const_new::<1>()))
+            .and_then(|(cfg, wf)| {
+                let transport = FakeHttpTransport::with_responses([scripted]);
+                let mut coord =
+                    build_coordinator(cfg, transport, InMemoryPatternCatalog::new(), Vec::new());
+                let session_id = SessionId::try_new((idx as u64) + 20).ok()?;
+                drop(
+                    coord
+                        .start_session(session_id, wf, Context::empty(), GuardTag::const_new::<1>())
+                        .ok()?,
+                );
+
+                let terminal = drive_until_quiescent(&mut coord, 16)?;
+                assert_eq!(terminal, TickOutcome::Idle);
+                assert_eq!(coord.view().admission_count(), 0);
+                assert_eq!(
+                    coord.view().job(JobId::const_new::<1>()).map(|r| r.phase),
+                    Some(JobPhase::Failed)
+                );
+
+                let cap_err = coord.view().event_log().accepted().iter().any(|accepted| {
+                    matches!(
+                        accepted.payload(),
+                        Fact::JobFailed { reason: FailureKind::CapabilityError, .. }
+                    )
+                });
+                assert!(cap_err);
+                Some(())
+            });
+        assert_eq!(checked, Some(()));
+    }
+}
+
+/// Bound to `spec/features/adapter-llm.feature` (`@ALLM-05`).
+#[test]
+fn allm_05_http_408_and_transport_timeout_map_to_timed_out() {
+    let cases = [
+        Ok(HttpResponse { status_code: 408, body: "request timeout".to_owned() }),
+        Err(TransportError::TimedOut("deadline exceeded".to_owned())),
+    ];
+
+    for (idx, scripted) in cases.into_iter().enumerate() {
+        let checked = default_config()
+            .zip(single_step_workflow(CapabilityId::const_new::<1>()))
+            .and_then(|(cfg, wf)| {
+                let transport = FakeHttpTransport::with_responses([scripted]);
+                let mut coord =
+                    build_coordinator(cfg, transport, InMemoryPatternCatalog::new(), Vec::new());
+                let session_id = SessionId::try_new((idx as u64) + 30).ok()?;
+                drop(
+                    coord
+                        .start_session(session_id, wf, Context::empty(), GuardTag::const_new::<1>())
+                        .ok()?,
+                );
+
+                let terminal = drive_until_quiescent(&mut coord, 16)?;
+                assert_eq!(terminal, TickOutcome::Idle);
+                assert_eq!(coord.view().admission_count(), 0);
+                assert_eq!(
+                    coord.view().job(JobId::const_new::<1>()).map(|r| r.phase),
+                    Some(JobPhase::Failed)
+                );
+
+                let timed_out = coord.view().event_log().accepted().iter().any(|accepted| {
+                    matches!(
+                        accepted.payload(),
+                        Fact::JobFailed { reason: FailureKind::TimedOut, .. }
+                    )
+                });
+                assert!(timed_out);
+                Some(())
+            });
+        assert_eq!(checked, Some(()));
+    }
+}
+
+/// Bound to `spec/features/adapter-llm.feature` (`@ALLM-06`).
+#[test]
+fn allm_06_pre_execution_cancel_avoids_sending_http_request() {
+    let checked = default_config()
+        .zip(single_step_workflow(CapabilityId::const_new::<1>()))
+        .and_then(|(cfg, wf)| {
+            let mut transport = FakeHttpTransport::new();
+            transport.push_json_ok(completed_response_json(r#"{"outcome":1,"context_delta":[]}"#));
+            let mut coord =
+                build_coordinator(cfg, transport, InMemoryPatternCatalog::new(), Vec::new());
+            drop(
+                coord
+                    .start_session(
+                        SessionId::const_new::<40>(),
+                        wf,
+                        Context::empty(),
+                        GuardTag::const_new::<1>(),
+                    )
+                    .ok()?,
+            );
+
+            // Tick 1: CreateJob. Tick 2: SubmitJob + dispatch (queues Started + pending job).
+            drop(coord.tick().ok()?);
+            drop(coord.tick().ok()?);
+            assert_eq!(
+                coord.view().job(JobId::const_new::<1>()).map(|r| r.phase),
+                Some(JobPhase::Submitted)
+            );
+
+            drop(coord.request_cancel(JobId::const_new::<1>()).ok()?);
+
+            let terminal = drive_until_quiescent(&mut coord, 16)?;
+            assert_eq!(terminal, TickOutcome::Idle);
+            assert_eq!(
+                coord.view().job(JobId::const_new::<1>()).map(|r| r.phase),
+                Some(JobPhase::Cancelled)
+            );
+            assert_eq!(coord.worker().transport().recorded(), []);
+            assert_eq!(coord.worker().transport().remaining(), 1);
+            Some(())
+        });
+    assert_eq!(checked, Some(()));
+}
+
+/// Bound to `spec/features/adapter-llm.feature` (`@ALLM-07`).
+#[test]
+fn allm_07_credentials_redacted_in_debug_and_isolated_from_curl_argv() {
+    let checked = default_config().map(|cfg| {
+        let cfg_debug = format!("{cfg:?}");
+        assert!(cfg_debug.contains("<redacted>"));
+        assert!(!cfg_debug.contains("sk-scenario-secret"));
+
+        let req = HttpRequest {
+            url: cfg.base_url.responses_url(),
+            headers: vec![
+                ("Content-Type".to_owned(), "application/json".to_owned()),
+                ("Authorization".to_owned(), "Bearer sk-scenario-secret".to_owned()),
+            ],
+            body: r#"{"model":"gpt-5.4","input":"hello"}"#.to_owned(),
+            timeout_secs: cfg.timeout_secs,
+        };
+        let req_debug = format!("{req:?}");
+        assert!(req_debug.contains("<redacted>"));
+        assert!(!req_debug.contains("sk-scenario-secret"));
+
+        let mut runner = FakeProcessRunner::new();
+        runner.push_stdout("{\"id\":\"r1\",\"status\":\"completed\"}\n200");
+        let mut transport = CurlHttpTransport::new(runner);
+        assert_eq!(
+            transport.post_json(&req),
+            Ok(HttpResponse {
+                status_code: 200,
+                body: "{\"id\":\"r1\",\"status\":\"completed\"}".to_owned(),
+            })
+        );
+
+        let spec = &transport.runner().recorded()[0];
+        assert_eq!(spec.program, "curl");
+        assert!(spec.args.contains(&"-K".to_owned()));
+        assert!(spec.args.contains(&"-".to_owned()));
+        assert!(!spec.args.iter().any(|arg| arg.contains("sk-scenario-secret")));
+        assert!(!spec.args.iter().any(|arg| arg.contains("Authorization")));
+        assert!(spec.stdin.contains("header = \"Authorization: Bearer sk-scenario-secret\""));
+    });
+    assert_eq!(checked, Some(()));
+}
+
+/// Bound to `spec/features/adapter-llm.feature` (`@ALLM-08`).
+#[test]
+fn allm_08_validated_config_types_enforce_bounds_and_normalize_responses_url() {
+    let url = EndpointUrl::try_new("  http://127.0.0.1:8080/v1///  ".to_owned());
+    assert_eq!(
+        url.as_ref().map(EndpointUrl::responses_url).as_deref(),
+        Ok("http://127.0.0.1:8080/v1/responses")
+    );
+    assert!(EndpointUrl::try_new("ftp://127.0.0.1:8080".to_owned()).is_err());
+    assert!(EndpointUrl::try_new("https://example.com/bad space".to_owned()).is_err());
+
+    let model = ModelName::try_new("  openai/gpt-5.4:2026_12-01  ".to_owned());
+    assert_eq!(model.as_ref().map(ModelName::as_str), Ok("openai/gpt-5.4:2026_12-01"));
+    assert!(ModelName::try_new("   ".to_owned()).is_err());
+    assert!(ModelName::try_new("bad model!".to_owned()).is_err());
+
+    assert_eq!(TimeoutSecs::try_new(1).map(TimeoutSecs::into_inner), Ok(1));
+    assert_eq!(TimeoutSecs::try_new(600).map(TimeoutSecs::into_inner), Ok(600));
+    assert!(TimeoutSecs::try_new(0).is_err());
+    assert!(TimeoutSecs::try_new(601).is_err());
+}

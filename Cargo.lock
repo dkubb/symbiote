@@ -325,6 +325,7 @@ dependencies = [
  "symbiote-kernel",
  "symbiote-petri",
  "symbiote-runtime",
+ "symbiote-scheduler",
  "verin",
 ]
 
