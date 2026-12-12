@@ -12,9 +12,9 @@ use core::hash::{Hash, Hasher};
 use core::ops::Deref;
 use core::str::FromStr;
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use symbiote_adapter_cli::{
@@ -634,6 +634,15 @@ impl HttpTransport for FakeHttpTransport {
     }
 }
 
+impl<T: HttpTransport> HttpTransport for Arc<Mutex<T>> {
+    fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        let mut guard = self.lock().map_err(|_| {
+            TransportError::IoFailed("shared HTTP transport lock poisoned".to_owned())
+        })?;
+        guard.post_json(request)
+    }
+}
+
 /// Production [`HttpTransport`] delegating to `curl` via an injectable [`ProcessRunner`].
 ///
 /// Passes the URL, headers (including any `Authorization: Bearer ...` header),
@@ -755,6 +764,12 @@ impl<S: ProcessSpawner> HttpTransportSpawner for CurlHttpTransport<S> {
 }
 
 /// Non-blocking [`SpawnedHttpRequest`] handle backed by a background thread executing an [`HttpTransport`].
+///
+/// [`SpawnedHttpRequest::cancel`] marks the handle cancelled and drops the
+/// result receiver so any eventual response is discarded, but cannot forcibly
+/// interrupt a blocking synchronous [`HttpTransport::post_json`] call. Prefer
+/// [`CurlHttpTransport`] over [`symbiote_adapter_cli::StdProcessRunner`]
+/// (`HttpTransportSpawner`) when real OS process termination is required.
 #[derive(Debug)]
 pub struct ThreadedHttpHandle {
     receiver: Option<mpsc::Receiver<Result<HttpResponse, TransportError>>>,
@@ -810,7 +825,10 @@ impl Drop for ThreadedHttpHandle {
 /// worker via [`HttpTransport::prepare_threaded`] so barrier-synchronized and
 /// stateless transports execute concurrently without holding a shared lock
 /// across blocking I/O, while [`FakeHttpTransport`] records every request and
-/// advances through its scripted response queue in order.
+/// advances through its scripted response queue in order. For custom stateful
+/// transports that do not override `prepare_threaded`, wrap them in
+/// `Arc<Mutex<T>>` (which implements [`HttpTransport`]) or use interior
+/// synchronization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadedHttpTransportSpawner<T> {
     transport: T,
@@ -1669,6 +1687,63 @@ mod tests {
                         Ok(r#"{"value":"B"}"#)
                     );
                 });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn shares_scripted_queue_and_recorded_requests_through_arc_mutex() {
+            let mut fake = FakeHttpTransport::new();
+            fake.push_json_ok(r#"{"id":"first"}"#);
+            fake.push_json_ok(r#"{"id":"second"}"#);
+            let shared = Arc::new(Mutex::new(fake));
+            let mut spawner = ThreadedHttpTransportSpawner::new(Arc::clone(&shared));
+
+            let checked = sample_request(Vec::new(), r#"{"req":1}"#)
+                .zip(sample_request(Vec::new(), r#"{"req":2}"#))
+                .map(|(req_1, req_2)| {
+                    let h1 = spawner.spawn_post_json(&req_1);
+                    let h2 = spawner.spawn_post_json(&req_2);
+                    assert!(h1.is_ok());
+                    assert!(h2.is_ok());
+                    if let (Ok(mut handle_1), Ok(mut handle_2)) = (h1, h2) {
+                        let resp_1 = poll_http_until_done(&mut handle_1, Duration::from_secs(5));
+                        let resp_2 = poll_http_until_done(&mut handle_2, Duration::from_secs(5));
+                        let mut bodies = vec![
+                            resp_1.map_or_default(|r| r.body),
+                            resp_2.map_or_default(|r| r.body),
+                        ];
+                        bodies.sort();
+                        assert_eq!(
+                            bodies,
+                            vec![r#"{"id":"first"}"#.to_owned(), r#"{"id":"second"}"#.to_owned()]
+                        );
+                    }
+                });
+            assert_eq!(checked, Some(()));
+            assert_eq!(shared.lock().map(|guard| guard.remaining()).ok(), Some(0));
+            assert_eq!(shared.lock().map(|guard| guard.recorded().len()).ok(), Some(2));
+        }
+
+        #[test]
+        fn returns_io_failed_when_shared_transport_lock_is_poisoned() {
+            let shared = Arc::new(Mutex::new(FakeHttpTransport::new()));
+            let poison_ref = Arc::clone(&shared);
+            drop(
+                thread::spawn(move || {
+                    if let Ok(guard) = poison_ref.lock() {
+                        assert_eq!(guard.remaining(), usize::MAX);
+                    }
+                })
+                .join(),
+            );
+
+            let mut shared_transport = shared;
+            let checked = sample_request(Vec::new(), r#"{"poison":true}"#).map(|req| {
+                assert!(matches!(
+                    shared_transport.post_json(&req),
+                    Err(TransportError::IoFailed(ref detail)) if detail.contains("poisoned")
+                ));
+            });
             assert_eq!(checked, Some(()));
         }
     }
