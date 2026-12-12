@@ -8,13 +8,15 @@
 
 mod cli;
 mod format;
+mod plan_runner;
 mod session;
 
+use core::time::Duration;
 use std::sync::atomic::AtomicBool;
 
 use symbiote_adapter_cli::{
     CliProviderKind, CliWorkerPort, CommandSpec, ProcessError, ProcessOutput, ProcessRunner,
-    StdProcessRunner,
+    ProcessSpawner, SpawnedProcess, StdProcessRunner,
 };
 use symbiote_adapter_llm::{CurlHttpTransport, OpenResponsesWorkerPort};
 use symbiote_sim::{FaultProfile, run_hierarchical_splice_demo, run_seed_sweep};
@@ -35,11 +37,45 @@ impl ProcessRunner for DynProcessRunner<'_> {
     }
 }
 
-fn execute_command_dyn(
+struct ReadyProcessHandle(Option<ProcessOutput>);
+
+impl SpawnedProcess for ReadyProcessHandle {
+    fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+        self.0
+            .take()
+            .map(Some)
+            .ok_or_else(|| ProcessError::IoFailed("process handle already completed".to_owned()))
+    }
+
+    fn kill(&mut self) -> Result<(), ProcessError> {
+        self.0 = None;
+        Ok(())
+    }
+}
+
+struct SyncRunnerSpawner<'a>(&'a mut dyn ProcessRunner);
+
+impl ProcessSpawner for SyncRunnerSpawner<'_> {
+    type Handle = ReadyProcessHandle;
+
+    fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+        self.0.run(spec).map(|output| ReadyProcessHandle(Some(output)))
+    }
+}
+
+fn execute_command_dyn<S, P, O>(
     command: &CliCommand,
     runner: &mut dyn ProcessRunner,
+    spawner: S,
     env_get: &dyn Fn(&str) -> Option<String>,
-) -> Result<String, AppError> {
+    sleep: P,
+    progress: O,
+) -> Result<String, AppError>
+where
+    S: ProcessSpawner,
+    P: FnMut(Duration),
+    O: FnMut(&str),
+{
     match command {
         CliCommand::Demo(opts) => {
             let profile = match opts.mode {
@@ -96,16 +132,30 @@ fn execute_command_dyn(
             };
             Ok(format_session_summary(&summary, opts.format))
         }
+        CliCommand::RunPlan(opts) => {
+            let output = execute_plan_with_spawner(opts, spawner, sleep, progress)?;
+            Ok(format_plan_execution_output(&output, opts.format))
+        }
     }
 }
 
 pub use crate::cli::{
-    AppCommand, CliCommand, CliParseError, DEFAULT_DST_SEEDS, DEFAULT_MAX_TICKS, DEFAULT_SEED,
-    DemoMode, DemoOptions, DstOptions, GoalText, MaxTicks, OutputFormat, ProviderChoice,
-    RunOptions, SeedCount, parse_cli_args, usage_text,
+    AppCommand, CliCommand, CliParseError, CliProviderChoice, DEFAULT_DST_SEEDS,
+    DEFAULT_MAX_BLOCKED_POLLS, DEFAULT_MAX_TICKS, DEFAULT_PLAN_CAPACITY, DEFAULT_PLAN_MAX_TICKS,
+    DEFAULT_POLL_INTERVAL_MS, DEFAULT_SEED, DemoMode, DemoOptions, DstOptions, ExecutionMode,
+    GoalText, MAX_PLAN_CAPACITY, MaxBlockedPolls, MaxTicks, OutputFormat, PlanFilterMode, PlanPath,
+    PollIntervalMs, ProviderChoice, ResumeMode, RunOptions, RunPlanOptions, SeedCount,
+    StateDirPath, parse_cli_args, usage_text,
 };
 pub use crate::format::{
-    format_demo_report, format_dst_reports, format_provider_schema, format_session_summary,
+    format_demo_report, format_dst_reports, format_plan_dry_run, format_plan_execution_output,
+    format_plan_run_summary, format_provider_schema, format_session_summary,
+};
+pub use crate::plan_runner::{
+    BoundedListError, CompiledStepList, CompiledStepSummary, MAX_COMPILED_STEPS, PlanDryRunSummary,
+    PlanExecutionOutput, PlanRunSummary, SyntheticStepPresence, TaskDependencyList,
+    build_plan_router, execute_plan_with_spawner, format_fact_progress_ndjson,
+    load_and_compile_plan,
 };
 pub use crate::session::{
     AppError, CAP_CODE, CAP_DRAFT, CAP_INTEGRATE, CAP_PLAN, CAP_REMEDIATE, CAP_TESTS, CAP_VERIFY,
@@ -131,7 +181,47 @@ where
     R: ProcessRunner,
     F: Fn(&str) -> Option<String>,
 {
-    execute_command_dyn(command, &mut runner, &env_get)
+    match command {
+        CliCommand::RunPlan(opts) => {
+            let spawner = SyncRunnerSpawner(&mut runner);
+            let output = execute_plan_with_spawner(opts, spawner, |_| {}, |_| {})?;
+            Ok(format_plan_execution_output(&output, opts.format))
+        }
+        _ => execute_command_dyn(
+            command,
+            &mut runner,
+            StdProcessRunner::new(),
+            &env_get,
+            |_| {},
+            |_| {},
+        ),
+    }
+}
+
+/// Parse CLI arguments and execute the selected [`AppCommand`] with production
+/// [`StdProcessRunner`] (both `ProcessRunner` and concurrent `ProcessSpawner`),
+/// process environment lookup, and an injectable live NDJSON progress callback.
+///
+/// # Errors
+///
+/// Returns [`AppError`] if argument parsing, configuration validation,
+/// simulation, plan execution, or provider `Session` execution fails.
+pub fn run_cli_with_progress<I, S, O>(args: I, progress: O) -> Result<String, AppError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+    O: FnMut(&str),
+{
+    let command = parse_cli_args(args)?;
+    let mut runner = StdProcessRunner::new();
+    execute_command_dyn(
+        &command,
+        &mut runner,
+        StdProcessRunner::new(),
+        &|key| std::env::var(key).ok(),
+        std::thread::sleep,
+        progress,
+    )
 }
 
 /// Parse CLI arguments and execute the selected [`AppCommand`] with production
@@ -140,14 +230,13 @@ where
 /// # Errors
 ///
 /// Returns [`AppError`] if argument parsing, configuration validation,
-/// simulation, or provider `Session` execution fails.
+/// simulation, plan execution, or provider `Session` execution fails.
 pub fn run_cli<I, S>(args: I) -> Result<String, AppError>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let command = parse_cli_args(args)?;
-    execute_command_with(&command, StdProcessRunner::new(), |key| std::env::var(key).ok())
+    run_cli_with_progress(args, |_| {})
 }
 
 #[cfg(test)]
@@ -367,6 +456,89 @@ mod tests {
                     stderr: String::new(),
                 }))
             );
+        }
+
+        #[test]
+        fn sync_runner_spawner_executes_and_handles_completed_or_killed_handles() {
+            use symbiote_adapter_cli::{ProcessSpawner, SpawnedProcess};
+
+            let mut fake = FakeProcessRunner::new();
+            fake.push_stdout("done");
+            fake.push_stdout("kill-me");
+            let spec = CommandSpec {
+                program: ProgramName::AGY,
+                args: CommandArgs::empty(),
+                stdin: CommandStdin::empty(),
+                working_dir: None,
+            };
+
+            let mut spawner = super::super::SyncRunnerSpawner(&mut fake);
+            let h1 = spawner.spawn(&spec);
+            assert!(h1.is_ok());
+            if let Ok(mut handle) = h1 {
+                assert!(matches!(handle.try_wait(), Ok(Some(out)) if out.stdout == "done"));
+                assert!(handle.try_wait().is_err());
+            }
+            let h2 = spawner.spawn(&spec);
+            assert!(h2.is_ok());
+            if let Ok(mut handle) = h2 {
+                assert_eq!(handle.kill(), Ok(()));
+                assert!(handle.try_wait().is_err());
+            }
+        }
+    }
+
+    mod execute_run_plan_command {
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use super::*;
+
+        static CMD_PLAN_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        #[test]
+        fn dispatches_run_plan_dry_run_and_execute_via_execute_command_with() {
+            let seq = CMD_PLAN_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("symbiote-lib-run-plan-{}-{seq}", std::process::id()));
+            assert!(fs::create_dir_all(&dir).is_ok());
+            let plan_file = dir.join("plan.yaml");
+            assert!(
+                fs::write(&plan_file, "tasks:\n- id: T-1\n  title: First\n  status: pending\n",)
+                    .is_ok()
+            );
+            if let Some(path_str) = plan_file.to_str() {
+                let dry_cmd = parse_cli_args(["run-plan", path_str, "--dry-run", "--json"]);
+                assert!(dry_cmd.is_ok());
+                if let Ok(cmd) = dry_cmd {
+                    let dry_out = execute_command_with(&cmd, FakeProcessRunner::new(), |_| None);
+                    assert!(dry_out.is_ok());
+                    if let Ok(raw) = dry_out {
+                        let parsed = serde_json::from_str::<Value>(&raw);
+                        assert_eq!(parsed.ok().map(|v| v["mode"].clone()), Some(json!("dry-run")));
+                    }
+                }
+
+                let mut runner = FakeProcessRunner::new();
+                runner.push_stdout(
+                    json!({
+                        "status": "SUCCESS",
+                        "structured_output": { "outcome": 1, "context_delta": ["t1-ok"] }
+                    })
+                    .to_string(),
+                );
+                let exec_cmd = parse_cli_args(["run-plan", path_str, "--json"]);
+                assert!(exec_cmd.is_ok());
+                if let Ok(cmd) = exec_cmd {
+                    let exec_out = execute_command_with(&cmd, runner, |_| None);
+                    assert!(exec_out.is_ok());
+                    if let Ok(raw) = exec_out {
+                        let parsed = serde_json::from_str::<Value>(&raw);
+                        assert_eq!(parsed.ok().map(|v| v["mode"].clone()), Some(json!("execute")));
+                    }
+                }
+            }
+            drop(fs::remove_dir_all(&dir));
         }
     }
 }

@@ -1,4 +1,4 @@
-//! Human-readable and JSON formatters for `demo`, `dst`, `schema`, and `run` outputs.
+//! Human-readable and JSON formatters for `demo`, `dst`, `schema`, `run`, and `run-plan` outputs.
 
 use core::fmt::Write as _;
 
@@ -8,6 +8,9 @@ use symbiote_kernel::ScopeRollup;
 use symbiote_sim::{SimReport, SimSeed};
 
 use crate::cli::OutputFormat;
+use crate::plan_runner::{
+    CompiledStepSummary, PlanDryRunSummary, PlanExecutionOutput, PlanRunSummary,
+};
 use crate::session::SessionSummary;
 
 fn scope_rollup_json(rollup: &[ScopeRollup]) -> Vec<Value> {
@@ -181,6 +184,131 @@ pub fn format_provider_schema() -> String {
     format!("{schema:#}")
 }
 
+fn compiled_steps_json(steps: &[CompiledStepSummary]) -> Vec<Value> {
+    steps
+        .iter()
+        .map(|s| {
+            let deps: Vec<&str> = s.depends_on.iter().map(symbiote_plan::TaskId::as_str).collect();
+            json!({
+                "capability_id": *s.capability_id.as_inner(),
+                "transition_id": *s.transition_id.as_inner(),
+                "kind": s.kind.as_str(),
+                "task_id": s.task_id.as_ref().map(symbiote_plan::TaskId::as_str),
+                "title": s.title.as_ref().map(symbiote_plan::TaskTitle::as_str),
+                "status": s.status.map(symbiote_plan::TaskStatus::as_str),
+                "depends_on": deps,
+                "git_branch": s.git_branch.as_ref().map(symbiote_plan::TaskBranch::as_str),
+                "working_dir": s.working_dir.as_ref().map(symbiote_adapter_cli::WorkingDir::as_str),
+            })
+        })
+        .collect()
+}
+
+/// Format a `run-plan --dry-run` [`PlanDryRunSummary`] according to [`OutputFormat`].
+#[must_use]
+pub fn format_plan_dry_run(summary: &PlanDryRunSummary, format: OutputFormat) -> String {
+    if format == OutputFormat::Json {
+        let value = json!({
+            "mode": "dry-run",
+            "plan_path": summary.plan_path.as_str(),
+            "filter": summary.filter.as_str(),
+            "provider": summary.provider.as_str(),
+            "capacity": summary.capacity.into_inner(),
+            "task_count": summary.task_count.into_inner(),
+            "transition_count": summary.transition_count.into_inner(),
+            "place_count": summary.place_count.into_inner(),
+            "has_plan_fork": summary.has_plan_fork.is_present(),
+            "has_plan_join": summary.has_plan_join.is_present(),
+            "steps": compiled_steps_json(summary.steps.as_slice()),
+        });
+        return format!("{value:#}");
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Symbiote Compiled Plan (Dry Run)");
+    let _ = writeln!(out, "plan_path: {}", summary.plan_path.as_str());
+    let _ = writeln!(out, "filter: {}", summary.filter.as_str());
+    let _ = writeln!(out, "provider: {}", summary.provider.as_str());
+    let _ = writeln!(out, "capacity: {}", summary.capacity.into_inner());
+    let _ = writeln!(out, "task_count: {}", summary.task_count.into_inner());
+    let _ = writeln!(out, "transition_count: {}", summary.transition_count.into_inner());
+    let _ = writeln!(out, "place_count: {}", summary.place_count.into_inner());
+    let _ = writeln!(out, "has_plan_fork: {}", summary.has_plan_fork.as_str());
+    let _ = writeln!(out, "has_plan_join: {}", summary.has_plan_join.as_str());
+    let _ = writeln!(out, "steps:");
+    for (idx, step) in summary.steps.iter().enumerate() {
+        let label = step.task_id.as_ref().map_or(step.kind.as_str(), symbiote_plan::TaskId::as_str);
+        let dir = step.working_dir.as_ref().map_or("synthetic", |d| d.as_str());
+        let suffix = if idx + 1 == summary.steps.len() { "" } else { "\n" };
+        let _ = write!(
+            out,
+            "  - cap={} tr={} kind={} label={} working_dir={}{suffix}",
+            *step.capability_id.as_inner(),
+            *step.transition_id.as_inner(),
+            step.kind.as_str(),
+            label,
+            dir,
+        );
+    }
+    out
+}
+
+/// Format a completed `run-plan` [`PlanRunSummary`] according to [`OutputFormat`].
+#[must_use]
+pub fn format_plan_run_summary(summary: &PlanRunSummary, format: OutputFormat) -> String {
+    if format == OutputFormat::Json {
+        let value = json!({
+            "mode": "execute",
+            "plan_path": summary.plan_path.as_str(),
+            "provider": summary.provider.as_str(),
+            "filter": summary.filter.as_str(),
+            "capacity": summary.capacity.into_inner(),
+            "resume": summary.resume.as_str(),
+            "state_dir": summary.state_dir.as_ref().map(crate::cli::StateDirPath::as_str),
+            "session_id": summary.session_id.as_u64(),
+            "ticks": summary.ticks.into_inner(),
+            "blocked_polls": summary.blocked_polls.into_inner(),
+            "accepted_events": summary.accepted_events.into_inner(),
+            "rejected_events": summary.rejected_events.into_inner(),
+            "splices_admitted": summary.splices_admitted.into_inner(),
+            "task_count": summary.task_count.into_inner(),
+            "scope_rollup": scope_rollup_json(summary.scope_rollup.as_slice()),
+            "final_context": summary.final_context.items(),
+        });
+        return format!("{value:#}");
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Symbiote Plan Execution Summary");
+    let _ = writeln!(out, "plan_path: {}", summary.plan_path.as_str());
+    let _ = writeln!(out, "provider: {}", summary.provider.as_str());
+    let _ = writeln!(out, "filter: {}", summary.filter.as_str());
+    let _ = writeln!(out, "capacity: {}", summary.capacity.into_inner());
+    let _ = writeln!(out, "resume: {}", summary.resume.as_str());
+    if let Some(dir) = &summary.state_dir {
+        let _ = writeln!(out, "state_dir: {}", dir.as_str());
+    }
+    let _ = writeln!(out, "session_id: {}", summary.session_id.as_u64());
+    let _ = writeln!(out, "ticks: {}", summary.ticks.into_inner());
+    let _ = writeln!(out, "blocked_polls: {}", summary.blocked_polls.into_inner());
+    let _ = writeln!(out, "accepted_events: {}", summary.accepted_events.into_inner());
+    let _ = writeln!(out, "rejected_events: {}", summary.rejected_events.into_inner());
+    let _ = writeln!(out, "splices_admitted: {}", summary.splices_admitted.into_inner());
+    let _ = writeln!(out, "task_count: {}", summary.task_count.into_inner());
+    append_scope_rollup_lines(&mut out, summary.scope_rollup.as_slice());
+    let _ = write!(out, "final_context: [{}]", summary.final_context.items().join(", "));
+    out
+}
+
+/// Format either branch of [`PlanExecutionOutput`] according to [`OutputFormat`].
+#[must_use]
+pub fn format_plan_execution_output(output: &PlanExecutionOutput, format: OutputFormat) -> String {
+    match output {
+        PlanExecutionOutput::DryRun(dry) => format_plan_dry_run(dry, format),
+        PlanExecutionOutput::Executed(summary) => format_plan_run_summary(summary, format),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::Value;
@@ -342,6 +470,124 @@ mod tests {
                 assert!(val["properties"]["context_delta"].is_object());
                 assert!(val["$defs"].is_object());
             }
+        }
+    }
+
+    mod format_plan_output {
+        use core::str::FromStr;
+
+        use symbiote_adapter_cli::WorkingDir;
+        use symbiote_kernel::{CapabilityId, SessionId};
+        use symbiote_petri::TransitionId;
+        use symbiote_plan::{PlanStepKind, TaskBranch, TaskId, TaskStatus, TaskTitle};
+        use symbiote_scheduler::Capacity;
+
+        use super::*;
+        use crate::cli::{CliProviderChoice, PlanFilterMode, PlanPath, ResumeMode, StateDirPath};
+        use crate::plan_runner::{
+            CompiledStepList, CompiledStepSummary, PlanDryRunSummary, PlanExecutionOutput,
+            PlanRunSummary, SyntheticStepPresence, TaskDependencyList,
+        };
+
+        #[test]
+        fn formats_dry_run_and_executed_plan_outputs_in_text_and_json() {
+            let checked = (|| -> Option<()> {
+                let plan_path = PlanPath::from_str("plan.yaml").ok()?;
+                let state_dir = StateDirPath::from_str(".symbiote/s1").ok()?;
+                let t_id = TaskId::from_str("T-1").ok()?;
+                let t_title = TaskTitle::from_str("Build feature").ok()?;
+                let t_branch = TaskBranch::from_str("dkubb/add/t1").ok()?;
+                let wdir = WorkingDir::from_str(".").ok()?;
+                let steps = CompiledStepList::try_new(vec![
+                    CompiledStepSummary {
+                        capability_id: CapabilityId::const_new::<1>(),
+                        transition_id: TransitionId::const_new::<1>(),
+                        kind: PlanStepKind::PlanFork,
+                        task_id: None,
+                        title: None,
+                        status: None,
+                        depends_on: TaskDependencyList::default(),
+                        git_branch: None,
+                        working_dir: None,
+                    },
+                    CompiledStepSummary {
+                        capability_id: CapabilityId::const_new::<1001>(),
+                        transition_id: TransitionId::const_new::<2>(),
+                        kind: PlanStepKind::Task,
+                        task_id: Some(t_id),
+                        title: Some(t_title),
+                        status: Some(TaskStatus::Pending),
+                        depends_on: TaskDependencyList::default(),
+                        git_branch: Some(t_branch),
+                        working_dir: Some(wdir),
+                    },
+                ])
+                .ok()?;
+
+                let dry = PlanExecutionOutput::DryRun(PlanDryRunSummary {
+                    plan_path: plan_path.clone(),
+                    filter: PlanFilterMode::Runnable,
+                    provider: CliProviderChoice::Agy,
+                    capacity: Capacity::const_new::<2>(),
+                    task_count: EventCount::const_new::<1>(),
+                    transition_count: EventCount::const_new::<2>(),
+                    place_count: EventCount::const_new::<3>(),
+                    has_plan_fork: SyntheticStepPresence::Present,
+                    has_plan_join: SyntheticStepPresence::Absent,
+                    steps,
+                });
+
+                let dry_text = super::super::format_plan_execution_output(&dry, OutputFormat::Text);
+                assert!(dry_text.contains("Symbiote Compiled Plan (Dry Run)"));
+                assert!(dry_text.contains("label=T-1"));
+                let dry_json = super::super::format_plan_execution_output(&dry, OutputFormat::Json);
+                let dry_val = serde_json::from_str::<Value>(&dry_json).ok()?;
+                assert_eq!(dry_val["mode"], "dry-run");
+                assert_eq!(dry_val["has_plan_fork"], true);
+                assert_eq!(dry_val["steps"].as_array().map(Vec::len), Some(2));
+
+                let final_context = Context::try_new(vec!["done".to_owned()]).ok()?;
+                let scope_rollup = ScopeRollupList::try_new(vec![ScopeRollup {
+                    scope_id: ROOT_SCOPE_ID,
+                    parent: None,
+                    revision: RevisionId::const_new::<1>(),
+                    open_jobs: 0,
+                    completed_jobs: 1,
+                    output_state: ScopeOutputState::Returned,
+                    drain_state: ScopeDrainState::Drained,
+                }])
+                .ok()?;
+                let executed = PlanExecutionOutput::Executed(PlanRunSummary {
+                    plan_path,
+                    provider: CliProviderChoice::Codex,
+                    filter: PlanFilterMode::All,
+                    capacity: Capacity::const_new::<4>(),
+                    resume: ResumeMode::Resume,
+                    state_dir: Some(state_dir),
+                    session_id: SessionId::const_new::<1>(),
+                    ticks: EventCount::const_new::<6>(),
+                    blocked_polls: EventCount::const_new::<2>(),
+                    accepted_events: EventCount::const_new::<7>(),
+                    rejected_events: EventCount::const_new::<0>(),
+                    splices_admitted: EventCount::const_new::<0>(),
+                    task_count: EventCount::const_new::<1>(),
+                    final_context,
+                    scope_rollup,
+                });
+
+                let exec_text =
+                    super::super::format_plan_execution_output(&executed, OutputFormat::Text);
+                assert!(exec_text.contains("Symbiote Plan Execution Summary"));
+                assert!(exec_text.contains("state_dir: .symbiote/s1"));
+                let exec_json =
+                    super::super::format_plan_execution_output(&executed, OutputFormat::Json);
+                let exec_val = serde_json::from_str::<Value>(&exec_json).ok()?;
+                assert_eq!(exec_val["mode"], "execute");
+                assert_eq!(exec_val["resume"], "resume");
+                assert_eq!(exec_val["blocked_polls"], 2);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
         }
     }
 }

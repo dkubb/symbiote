@@ -6,7 +6,10 @@
 
 use core::fmt;
 
+use symbiote_adapter_cli::CliProviderKind;
 use symbiote_adapter_llm::{EndpointUrl, ModelName};
+use symbiote_plan::PlanFilter;
+use symbiote_scheduler::Capacity;
 use symbiote_sim::SimSeed;
 
 /// Default initial seed for the `demo` and `dst` subcommands (`1`).
@@ -20,6 +23,21 @@ pub const DEFAULT_MAX_TICKS: usize = 128;
 
 /// Maximum permitted `Coordinator::tick` budget for a live `Session` (`10_000`).
 pub const MAX_SESSION_TICKS: usize = 10_000;
+
+/// Default concurrent `Job` admission capacity for `run-plan` (`2`).
+pub const DEFAULT_PLAN_CAPACITY: usize = 2;
+
+/// Maximum permitted concurrent `Job` admission capacity for `run-plan` (`64`).
+pub const MAX_PLAN_CAPACITY: usize = 64;
+
+/// Default maximum kernel-transition tick budget for `run-plan` (`256`).
+pub const DEFAULT_PLAN_MAX_TICKS: usize = 256;
+
+/// Default poll interval in milliseconds between `TickKind::Blocked` ticks (`50`).
+pub const DEFAULT_POLL_INTERVAL_MS: u64 = 50;
+
+/// Default consecutive `TickKind::Blocked` poll budget for `run-plan` (`12_000`).
+pub const DEFAULT_MAX_BLOCKED_POLLS: usize = 12_000;
 
 /// Closed set of supported `symbiote` CLI subcommands.
 #[verin::closed_set]
@@ -37,6 +55,9 @@ pub enum AppCommand {
     /// Execute a live provider `Session` wired through `Coordinator`.
     #[verin(wire = "run")]
     Run,
+    /// Compile and execute a `dag-chart` `plan.yaml` through concurrent CLI workers.
+    #[verin(wire = "run-plan")]
+    RunPlan,
 }
 
 /// Closed set of supported provider backends for the `run` subcommand.
@@ -53,6 +74,112 @@ pub enum ProviderChoice {
     #[verin(wire = "openresponses")]
     OpenResponses,
 }
+
+/// Closed set of local CLI provider backends supported by `run-plan`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CliProviderChoice {
+    /// Local Antigravity CLI (`agy`) via `ConcurrentCliWorkerPort`.
+    #[verin(wire = "agy")]
+    Agy,
+    /// Local Codex CLI (`codex`) via `ConcurrentCliWorkerPort`.
+    #[verin(wire = "codex")]
+    Codex,
+}
+
+impl CliProviderChoice {
+    /// Map this CLI provider selection into [`CliProviderKind`].
+    #[inline]
+    #[must_use]
+    pub const fn to_cli_provider_kind(self) -> CliProviderKind {
+        match self {
+            Self::Agy => CliProviderKind::Agy,
+            Self::Codex => CliProviderKind::Codex,
+        }
+    }
+
+    /// Map this CLI provider selection into [`ProviderChoice`].
+    #[inline]
+    #[must_use]
+    pub const fn to_provider_choice(self) -> ProviderChoice {
+        match self {
+            Self::Agy => ProviderChoice::Agy,
+            Self::Codex => ProviderChoice::Codex,
+        }
+    }
+}
+
+/// Validated non-empty path to a `dag-chart` `plan.yaml` file (`1..=4096` printable bytes).
+#[verin::domain(normalize(trim_ascii), bytes(1..=4096), printable_line)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PlanPath(String);
+
+/// Validated non-empty path to a durable `Session` state directory (`1..=4096` printable bytes).
+#[verin::domain(normalize(trim_ascii), bytes(1..=4096), printable_line)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StateDirPath(String);
+
+/// Closed set selecting which `PlanTask` subset `run-plan` compiles.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PlanFilterMode {
+    /// Include `Active` and `Pending` tasks whose external prerequisites are `Completed`.
+    #[verin(wire = "runnable")]
+    Runnable,
+    /// Include every `PlanTask` in the `TaskGraph` regardless of status.
+    #[verin(wire = "all")]
+    All,
+    /// Include `Pending` tasks whose external prerequisites are `Completed`.
+    #[verin(wire = "pending")]
+    Pending,
+}
+
+impl PlanFilterMode {
+    /// Convert this CLI filter mode 1:1 into [`PlanFilter`].
+    #[inline]
+    #[must_use]
+    pub const fn to_plan_filter(self) -> PlanFilter {
+        match self {
+            Self::Runnable => PlanFilter::Runnable,
+            Self::All => PlanFilter::All,
+            Self::Pending => PlanFilter::PendingOnly,
+        }
+    }
+}
+
+/// Closed set choosing between a fresh `Session` start and crash recovery.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ResumeMode {
+    /// Initialize a fresh `Session` from the compiled `WorkflowNet`.
+    #[verin(wire = "fresh")]
+    Fresh,
+    /// Reopen an existing `--state-dir` and recover via `Coordinator::recover_with_context_sink`.
+    #[verin(wire = "resume")]
+    Resume,
+}
+
+/// Closed set choosing between live worker execution and dry-run plan compilation.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ExecutionMode {
+    /// Execute compiled `PlanTask` `Transition`s through `ConcurrentCliWorkerPort`.
+    #[verin(wire = "execute")]
+    Execute,
+    /// Parse, filter, compile, and validate task bindings without spawning workers or writing files.
+    #[verin(wire = "dry-run")]
+    DryRun,
+}
+
+/// Bounded sleep duration in milliseconds between `TickKind::Blocked` polls (`1..=60_000`).
+#[verin::domain(1..=60_000)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PollIntervalMs(u64);
+
+/// Bounded consecutive `TickKind::Blocked` poll budget before timing out (`1..=1_000_000`).
+#[verin::domain(1..=1_000_000)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MaxBlockedPolls(usize);
 
 /// Bounded count of consecutive seeds executed by `dst` (`1..=100_000`).
 #[verin::domain(1..=100_000)]
@@ -150,6 +277,35 @@ pub struct RunOptions {
     pub format: OutputFormat,
 }
 
+/// Validated options for the `run-plan` subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunPlanOptions {
+    /// Path to the `dag-chart` `plan.yaml` file.
+    pub plan_path: PlanPath,
+    /// Selected local CLI provider backend (`agy` or `codex`).
+    pub provider: CliProviderChoice,
+    /// Optional validated model identifier forwarded to the CLI adapter.
+    pub model: Option<ModelName>,
+    /// Concurrent `Job` admission capacity (`1..=64`).
+    pub capacity: Capacity,
+    /// Subgraph selection filter applied before compilation.
+    pub filter: PlanFilterMode,
+    /// Optional durable `Session` state directory path.
+    pub state_dir: Option<StateDirPath>,
+    /// Fresh `Session` start or durable crash recovery.
+    pub resume: ResumeMode,
+    /// Live worker execution or compilation-only dry run.
+    pub execution_mode: ExecutionMode,
+    /// Maximum kernel-transition tick budget (`Progressed` and `ReportRefused`).
+    pub max_ticks: MaxTicks,
+    /// Sleep duration in milliseconds between `TickKind::Blocked` polls.
+    pub poll_ms: PollIntervalMs,
+    /// Maximum consecutive `TickKind::Blocked` polls before timing out.
+    pub max_blocked_polls: MaxBlockedPolls,
+    /// Output formatting mode (`Text` or `Json`).
+    pub format: OutputFormat,
+}
+
 /// Fully parsed, validated CLI invocation ready for dispatch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
@@ -161,6 +317,8 @@ pub enum CliCommand {
     Schema,
     /// Execute a live provider `Session`.
     Run(RunOptions),
+    /// Compile and execute a `dag-chart` `plan.yaml` through concurrent CLI workers.
+    RunPlan(RunPlanOptions),
 }
 
 /// Typed fail-closed error returned when CLI arguments violate grammar or bounds.
@@ -170,6 +328,8 @@ pub enum CliParseError {
     MissingSubcommand,
     /// Leading subcommand argument is outside [`AppCommand`].
     UnknownSubcommand(String),
+    /// A required positional argument was omitted.
+    MissingPositionalArgument(&'static str),
     /// A subcommand received an unexpected argument or extra token.
     UnexpectedArgument(String),
     /// A subcommand received an unrecognized flag.
@@ -189,6 +349,13 @@ pub enum CliParseError {
     },
     /// A required flag was omitted from the invocation.
     MissingRequiredFlag(&'static str),
+    /// Two mutually incompatible flags were supplied together.
+    ConflictingFlags {
+        /// First conflicting flag name.
+        first: &'static str,
+        /// Second conflicting flag name.
+        second: &'static str,
+    },
     /// A flag is invalid for the selected [`ProviderChoice`].
     UnsupportedFlagForProvider {
         /// Unsupported flag name.
@@ -207,6 +374,9 @@ impl fmt::Display for CliParseError {
             Self::UnknownSubcommand(raw) => {
                 write!(f, "unknown subcommand `{raw}`\n\n{}", usage_text())
             }
+            Self::MissingPositionalArgument(arg) => {
+                write!(f, "missing required argument `{arg}`")
+            }
             Self::UnexpectedArgument(arg) => {
                 write!(f, "unexpected argument `{arg}`")
             }
@@ -220,6 +390,9 @@ impl fmt::Display for CliParseError {
                 write!(f, "invalid value `{value}` for `{flag}`: {detail}")
             }
             Self::MissingRequiredFlag(flag) => write!(f, "missing required flag `{flag}`"),
+            Self::ConflictingFlags { first, second } => {
+                write!(f, "flags `{first}` and `{second}` cannot be combined")
+            }
             Self::UnsupportedFlagForProvider { flag, provider } => {
                 write!(f, "flag `{flag}` is not supported for provider `{}`", provider.as_str())
             }
@@ -236,10 +409,11 @@ pub const fn usage_text() -> &'static str {
     concat!(
         "Usage: symbiote <command> [options]\n",
         "Commands:\n",
-        "  demo   [--seed <u64>] [--chaos] [--json]\n",
-        "  dst    [--start-seed <u64>] [--seeds <1..=100000>] [--json]\n",
+        "  demo     [--seed <u64>] [--chaos] [--json]\n",
+        "  dst      [--start-seed <u64>] [--seeds <1..=100000>] [--json]\n",
         "  schema\n",
-        "  run    --provider <agy|codex|openresponses> --goal <TEXT> [--model <NAME>] [--base-url <URL>] [--max-ticks <1..=10000>] [--json]",
+        "  run      --provider <agy|codex|openresponses> --goal <TEXT> [--model <NAME>] [--base-url <URL>] [--max-ticks <1..=10000>] [--json]\n",
+        "  run-plan <plan.yaml> [--provider <agy|codex>] [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=1000000>] [--json]",
     )
 }
 
@@ -268,6 +442,7 @@ where
         AppCommand::Dst => parse_dst_args(rest).map(CliCommand::Dst),
         AppCommand::Schema => parse_schema_args(rest),
         AppCommand::Run => parse_run_args(rest).map(CliCommand::Run),
+        AppCommand::RunPlan => parse_run_plan_args(rest).map(CliCommand::RunPlan),
     }
 }
 
@@ -437,18 +612,184 @@ fn parse_run_args(args: &[String]) -> Result<RunOptions, CliParseError> {
     Ok(RunOptions { provider, goal, model, base_url, max_ticks, format })
 }
 
+fn parse_usize_flag(flag: &'static str, raw: &str) -> Result<usize, CliParseError> {
+    raw.parse::<usize>().map_err(|err| CliParseError::InvalidFlagValue {
+        flag,
+        value: raw.to_owned(),
+        detail: err.to_string(),
+    })
+}
+
+fn parse_plan_capacity(raw: &str) -> Result<Capacity, CliParseError> {
+    let parsed = parse_usize_flag("--capacity", raw)?;
+    if parsed == 0 || parsed > MAX_PLAN_CAPACITY {
+        return Err(CliParseError::InvalidFlagValue {
+            flag: "--capacity",
+            value: raw.to_owned(),
+            detail: format!("expected integer in 1..={MAX_PLAN_CAPACITY}"),
+        });
+    }
+    Capacity::try_new(parsed).map_err(|err| CliParseError::InvalidFlagValue {
+        flag: "--capacity",
+        value: raw.to_owned(),
+        detail: err.to_string(),
+    })
+}
+
+fn parse_max_ticks_value(raw: &str) -> Result<MaxTicks, CliParseError> {
+    let parsed = parse_usize_flag("--max-ticks", raw)?;
+    MaxTicks::try_new(parsed).map_err(|err| CliParseError::InvalidFlagValue {
+        flag: "--max-ticks",
+        value: raw.to_owned(),
+        detail: err.to_string(),
+    })
+}
+
+fn parse_poll_ms_value(raw: &str) -> Result<PollIntervalMs, CliParseError> {
+    let parsed = parse_u64_flag("--poll-ms", raw)?;
+    PollIntervalMs::try_new(parsed).map_err(|err| CliParseError::InvalidFlagValue {
+        flag: "--poll-ms",
+        value: raw.to_owned(),
+        detail: err.to_string(),
+    })
+}
+
+fn parse_max_blocked_polls_value(raw: &str) -> Result<MaxBlockedPolls, CliParseError> {
+    let parsed = parse_usize_flag("--max-blocked-polls", raw)?;
+    MaxBlockedPolls::try_new(parsed).map_err(|err| CliParseError::InvalidFlagValue {
+        flag: "--max-blocked-polls",
+        value: raw.to_owned(),
+        detail: err.to_string(),
+    })
+}
+
+fn parse_domain_string_flag<T, E: fmt::Display>(
+    flag: &'static str,
+    raw: &str,
+    ctor: impl FnOnce(String) -> Result<T, E>,
+) -> Result<T, CliParseError> {
+    ctor(raw.to_owned()).map_err(|err| CliParseError::InvalidFlagValue {
+        flag,
+        value: raw.to_owned(),
+        detail: err.to_string(),
+    })
+}
+
+fn parse_run_plan_args(args: &[String]) -> Result<RunPlanOptions, CliParseError> {
+    let mut plan_path: Option<PlanPath> = None;
+    let mut provider = CliProviderChoice::Agy;
+    let mut model: Option<ModelName> = None;
+    let mut capacity = Capacity::const_new::<DEFAULT_PLAN_CAPACITY>();
+    let mut filter = PlanFilterMode::Runnable;
+    let mut state_dir: Option<StateDirPath> = None;
+    let mut resume = ResumeMode::Fresh;
+    let mut execution_mode = ExecutionMode::Execute;
+    let mut max_ticks = MaxTicks::const_new::<DEFAULT_PLAN_MAX_TICKS>();
+    let mut poll_ms = PollIntervalMs::const_new::<DEFAULT_POLL_INTERVAL_MS>();
+    let mut max_blocked_polls = MaxBlockedPolls::const_new::<DEFAULT_MAX_BLOCKED_POLLS>();
+    let mut format = OutputFormat::Text;
+
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--provider" => {
+                let raw = next_flag_value("--provider", &mut iter)?;
+                provider =
+                    CliProviderChoice::parse(raw).map_err(|_| CliParseError::InvalidFlagValue {
+                        flag: "--provider",
+                        value: raw.to_owned(),
+                        detail: "expected one of: agy, codex".to_owned(),
+                    })?;
+            }
+            "--model" => {
+                let raw = next_flag_value("--model", &mut iter)?;
+                model = Some(parse_domain_string_flag("--model", raw, ModelName::try_new)?);
+            }
+            "--capacity" => {
+                capacity = parse_plan_capacity(next_flag_value("--capacity", &mut iter)?)?;
+            }
+            "--filter" => {
+                let raw = next_flag_value("--filter", &mut iter)?;
+                filter =
+                    PlanFilterMode::parse(raw).map_err(|_| CliParseError::InvalidFlagValue {
+                        flag: "--filter",
+                        value: raw.to_owned(),
+                        detail: "expected one of: runnable, all, pending".to_owned(),
+                    })?;
+            }
+            "--state-dir" => {
+                let raw = next_flag_value("--state-dir", &mut iter)?;
+                state_dir =
+                    Some(parse_domain_string_flag("--state-dir", raw, StateDirPath::try_new)?);
+            }
+            "--resume" => resume = ResumeMode::Resume,
+            "--dry-run" => execution_mode = ExecutionMode::DryRun,
+            "--max-ticks" => {
+                max_ticks = parse_max_ticks_value(next_flag_value("--max-ticks", &mut iter)?)?;
+            }
+            "--poll-ms" => {
+                poll_ms = parse_poll_ms_value(next_flag_value("--poll-ms", &mut iter)?)?;
+            }
+            "--max-blocked-polls" => {
+                max_blocked_polls = parse_max_blocked_polls_value(next_flag_value(
+                    "--max-blocked-polls",
+                    &mut iter,
+                )?)?;
+            }
+            "--json" => format = OutputFormat::Json,
+            other if other.starts_with('-') => return Err(reject_unrecognized(other)),
+            positional => {
+                if plan_path.is_some() {
+                    return Err(CliParseError::UnexpectedArgument(positional.to_owned()));
+                }
+                plan_path =
+                    Some(parse_domain_string_flag("<plan.yaml>", positional, PlanPath::try_new)?);
+            }
+        }
+    }
+
+    let plan_path = plan_path.ok_or(CliParseError::MissingPositionalArgument("<plan.yaml>"))?;
+    if resume == ResumeMode::Resume && execution_mode == ExecutionMode::DryRun {
+        return Err(CliParseError::ConflictingFlags { first: "--resume", second: "--dry-run" });
+    }
+    if resume == ResumeMode::Resume && state_dir.is_none() {
+        return Err(CliParseError::MissingRequiredFlag("--state-dir"));
+    }
+
+    Ok(RunPlanOptions {
+        plan_path,
+        provider,
+        model,
+        capacity,
+        filter,
+        state_dir,
+        resume,
+        execution_mode,
+        max_ticks,
+        poll_ms,
+        max_blocked_polls,
+        format,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use core::str::FromStr;
 
+    use symbiote_adapter_cli::CliProviderKind;
     use symbiote_adapter_llm::{EndpointUrl, ModelName};
+    use symbiote_plan::PlanFilter;
+    use symbiote_scheduler::Capacity;
     use symbiote_sim::SimSeed;
     use verin::ClosedSet;
 
     use super::{
-        AppCommand, CliCommand, CliParseError, DEFAULT_DST_SEEDS, DEFAULT_MAX_TICKS, DEFAULT_SEED,
-        DemoMode, DemoOptions, DstOptions, GoalText, MaxTicks, OutputFormat, ProviderChoice,
-        RunOptions, SeedCount, parse_cli_args, usage_text,
+        AppCommand, CliCommand, CliParseError, CliProviderChoice, DEFAULT_DST_SEEDS,
+        DEFAULT_MAX_BLOCKED_POLLS, DEFAULT_MAX_TICKS, DEFAULT_PLAN_CAPACITY,
+        DEFAULT_PLAN_MAX_TICKS, DEFAULT_POLL_INTERVAL_MS, DEFAULT_SEED, DemoMode, DemoOptions,
+        DstOptions, ExecutionMode, GoalText, MaxBlockedPolls, MaxTicks, OutputFormat,
+        PlanFilterMode, PlanPath, PollIntervalMs, ProviderChoice, ResumeMode, RunOptions,
+        RunPlanOptions, SeedCount, StateDirPath, parse_cli_args, usage_text,
     };
 
     mod output_format_and_demo_mode {
@@ -483,7 +824,13 @@ mod tests {
         fn round_trips_closed_set_wire_values() {
             assert_eq!(
                 AppCommand::members(),
-                &[AppCommand::Demo, AppCommand::Dst, AppCommand::Schema, AppCommand::Run]
+                &[
+                    AppCommand::Demo,
+                    AppCommand::Dst,
+                    AppCommand::Schema,
+                    AppCommand::Run,
+                    AppCommand::RunPlan,
+                ]
             );
             for (idx, &cmd) in AppCommand::members().iter().enumerate() {
                 assert_eq!(cmd.index(), idx);
@@ -494,7 +841,7 @@ mod tests {
                 assert_eq!(AppCommand::from_str(cmd.as_str()), Ok(cmd));
                 assert_eq!(cmd.to_string(), cmd.as_str());
             }
-            assert_eq!(AppCommand::verus_from_index(4), None);
+            assert_eq!(AppCommand::verus_from_index(5), None);
             assert_eq!(AppCommand::verus_parse_bytes(b"unknown"), None);
             assert!(AppCommand::parse("unknown").is_err());
             assert!(AppCommand::from_str("unknown").is_err());
@@ -583,6 +930,7 @@ mod tests {
             let cases = [
                 CliParseError::MissingSubcommand,
                 CliParseError::UnknownSubcommand("bogus".to_owned()),
+                CliParseError::MissingPositionalArgument("<plan.yaml>"),
                 CliParseError::UnexpectedArgument("extra".to_owned()),
                 CliParseError::UnknownFlag("--bogus".to_owned()),
                 CliParseError::SecretFlagForbidden("--api-key".to_owned()),
@@ -593,6 +941,7 @@ mod tests {
                     detail: "invalid digit".to_owned(),
                 },
                 CliParseError::MissingRequiredFlag("--goal"),
+                CliParseError::ConflictingFlags { first: "--resume", second: "--dry-run" },
                 CliParseError::UnsupportedFlagForProvider {
                     flag: "--base-url",
                     provider: ProviderChoice::Agy,
@@ -616,6 +965,75 @@ mod tests {
             assert!(text.contains("dst"));
             assert!(text.contains("schema"));
             assert!(text.contains("run"));
+            assert!(text.contains("run-plan"));
+        }
+    }
+
+    mod run_plan_types {
+        use super::*;
+
+        #[test]
+        fn round_trips_closed_sets_and_enforces_domain_bounds() {
+            assert_eq!(
+                CliProviderChoice::members(),
+                &[CliProviderChoice::Agy, CliProviderChoice::Codex]
+            );
+            assert_eq!(CliProviderChoice::Agy.to_cli_provider_kind(), CliProviderKind::Agy);
+            assert_eq!(CliProviderChoice::Codex.to_cli_provider_kind(), CliProviderKind::Codex);
+            assert_eq!(CliProviderChoice::Agy.to_provider_choice(), ProviderChoice::Agy);
+            assert_eq!(CliProviderChoice::Codex.to_provider_choice(), ProviderChoice::Codex);
+            for (idx, &choice) in CliProviderChoice::members().iter().enumerate() {
+                assert_eq!(choice.index(), idx);
+                assert_eq!(CliProviderChoice::parse(choice.as_str()), Ok(choice));
+            }
+
+            assert_eq!(
+                PlanFilterMode::members(),
+                &[PlanFilterMode::Runnable, PlanFilterMode::All, PlanFilterMode::Pending]
+            );
+            assert_eq!(PlanFilterMode::Runnable.to_plan_filter(), PlanFilter::Runnable);
+            assert_eq!(PlanFilterMode::All.to_plan_filter(), PlanFilter::All);
+            assert_eq!(PlanFilterMode::Pending.to_plan_filter(), PlanFilter::PendingOnly);
+            for (idx, &mode) in PlanFilterMode::members().iter().enumerate() {
+                assert_eq!(mode.index(), idx);
+                assert_eq!(PlanFilterMode::parse(mode.as_str()), Ok(mode));
+            }
+
+            assert_eq!(ResumeMode::members(), &[ResumeMode::Fresh, ResumeMode::Resume]);
+            for (idx, &mode) in ResumeMode::members().iter().enumerate() {
+                assert_eq!(mode.index(), idx);
+                assert_eq!(ResumeMode::parse(mode.as_str()), Ok(mode));
+            }
+
+            assert_eq!(ExecutionMode::members(), &[ExecutionMode::Execute, ExecutionMode::DryRun]);
+            for (idx, &mode) in ExecutionMode::members().iter().enumerate() {
+                assert_eq!(mode.index(), idx);
+                assert_eq!(ExecutionMode::parse(mode.as_str()), Ok(mode));
+            }
+
+            assert_eq!(
+                PlanPath::from_str("  plan.yaml  ").as_ref().map(PlanPath::as_str),
+                Ok("plan.yaml")
+            );
+            assert!(PlanPath::try_new("   ".to_owned()).is_err());
+            assert!(PlanPath::try_new("a\nb".to_owned()).is_err());
+
+            assert_eq!(
+                StateDirPath::from_str("  .symbiote/s1 ").as_ref().map(StateDirPath::as_str),
+                Ok(".symbiote/s1")
+            );
+            assert!(StateDirPath::try_new(String::new()).is_err());
+
+            assert_eq!(PollIntervalMs::const_new::<DEFAULT_POLL_INTERVAL_MS>().into_inner(), 50);
+            assert!(PollIntervalMs::try_new(0).is_err());
+            assert!(PollIntervalMs::try_new(60_001).is_err());
+
+            assert_eq!(
+                MaxBlockedPolls::const_new::<DEFAULT_MAX_BLOCKED_POLLS>().into_inner(),
+                12_000
+            );
+            assert!(MaxBlockedPolls::try_new(0).is_err());
+            assert!(MaxBlockedPolls::try_new(1_000_001).is_err());
         }
     }
 
@@ -826,6 +1244,193 @@ mod tests {
                     Err(CliParseError::SecretFlagForbidden(secret_flag.to_owned()))
                 );
             }
+        }
+
+        #[test]
+        fn parses_run_plan_with_defaults_and_full_overrides() {
+            let checked = PlanPath::from_str("plan.yaml")
+                .ok()
+                .zip(ModelName::from_str("gemini-3.1-pro").ok())
+                .zip(StateDirPath::from_str(".symbiote/run1").ok())
+                .map(|((path, model), state_dir)| {
+                    assert_eq!(
+                        parse_cli_args(["run-plan", "plan.yaml"]),
+                        Ok(CliCommand::RunPlan(RunPlanOptions {
+                            plan_path: path.clone(),
+                            provider: CliProviderChoice::Agy,
+                            model: None,
+                            capacity: Capacity::const_new::<DEFAULT_PLAN_CAPACITY>(),
+                            filter: PlanFilterMode::Runnable,
+                            state_dir: None,
+                            resume: ResumeMode::Fresh,
+                            execution_mode: ExecutionMode::Execute,
+                            max_ticks: MaxTicks::const_new::<DEFAULT_PLAN_MAX_TICKS>(),
+                            poll_ms: PollIntervalMs::const_new::<DEFAULT_POLL_INTERVAL_MS>(),
+                            max_blocked_polls: MaxBlockedPolls::const_new::<
+                                DEFAULT_MAX_BLOCKED_POLLS,
+                            >(),
+                            format: OutputFormat::Text,
+                        }))
+                    );
+
+                    assert_eq!(
+                        parse_cli_args([
+                            "run-plan",
+                            "  plan.yaml  ",
+                            "--provider",
+                            "codex",
+                            "--model",
+                            "gemini-3.1-pro",
+                            "--capacity",
+                            "8",
+                            "--filter",
+                            "pending",
+                            "--state-dir",
+                            ".symbiote/run1",
+                            "--resume",
+                            "--max-ticks",
+                            "512",
+                            "--poll-ms",
+                            "10",
+                            "--max-blocked-polls",
+                            "500",
+                            "--json",
+                        ]),
+                        Ok(CliCommand::RunPlan(RunPlanOptions {
+                            plan_path: path.clone(),
+                            provider: CliProviderChoice::Codex,
+                            model: Some(model),
+                            capacity: Capacity::const_new::<8>(),
+                            filter: PlanFilterMode::Pending,
+                            state_dir: Some(state_dir),
+                            resume: ResumeMode::Resume,
+                            execution_mode: ExecutionMode::Execute,
+                            max_ticks: MaxTicks::const_new::<512>(),
+                            poll_ms: PollIntervalMs::const_new::<10>(),
+                            max_blocked_polls: MaxBlockedPolls::const_new::<500>(),
+                            format: OutputFormat::Json,
+                        }))
+                    );
+
+                    assert_eq!(
+                        parse_cli_args(["run-plan", "--dry-run", "--filter", "all", "plan.yaml"]),
+                        Ok(CliCommand::RunPlan(RunPlanOptions {
+                            plan_path: path,
+                            provider: CliProviderChoice::Agy,
+                            model: None,
+                            capacity: Capacity::const_new::<DEFAULT_PLAN_CAPACITY>(),
+                            filter: PlanFilterMode::All,
+                            state_dir: None,
+                            resume: ResumeMode::Fresh,
+                            execution_mode: ExecutionMode::DryRun,
+                            max_ticks: MaxTicks::const_new::<DEFAULT_PLAN_MAX_TICKS>(),
+                            poll_ms: PollIntervalMs::const_new::<DEFAULT_POLL_INTERVAL_MS>(),
+                            max_blocked_polls: MaxBlockedPolls::const_new::<
+                                DEFAULT_MAX_BLOCKED_POLLS,
+                            >(),
+                            format: OutputFormat::Text,
+                        }))
+                    );
+                });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn rejects_invalid_run_plan_arguments_and_conflicting_flags() {
+            assert_eq!(
+                parse_cli_args(["run-plan"]),
+                Err(CliParseError::MissingPositionalArgument("<plan.yaml>"))
+            );
+            assert_eq!(
+                parse_cli_args(["run-plan", "a.yaml", "b.yaml"]),
+                Err(CliParseError::UnexpectedArgument("b.yaml".to_owned()))
+            );
+            assert!(matches!(
+                parse_cli_args(["run-plan", "   "]),
+                Err(CliParseError::InvalidFlagValue { flag: "<plan.yaml>", .. })
+            ));
+            for flag in [
+                "--provider",
+                "--model",
+                "--capacity",
+                "--filter",
+                "--state-dir",
+                "--max-ticks",
+                "--poll-ms",
+                "--max-blocked-polls",
+            ] {
+                assert_eq!(
+                    parse_cli_args(["run-plan", "plan.yaml", flag]),
+                    Err(CliParseError::MissingFlagValue(flag))
+                );
+            }
+            assert!(matches!(
+                parse_cli_args(["run-plan", "plan.yaml", "--provider", "openresponses"]),
+                Err(CliParseError::InvalidFlagValue { flag: "--provider", .. })
+            ));
+            assert!(matches!(
+                parse_cli_args(["run-plan", "plan.yaml", "--model", "   "]),
+                Err(CliParseError::InvalidFlagValue { flag: "--model", .. })
+            ));
+            assert!(matches!(
+                parse_cli_args(["run-plan", "plan.yaml", "--capacity", "0"]),
+                Err(CliParseError::InvalidFlagValue { flag: "--capacity", .. })
+            ));
+            assert!(matches!(
+                parse_cli_args(["run-plan", "plan.yaml", "--capacity", "65"]),
+                Err(CliParseError::InvalidFlagValue { flag: "--capacity", .. })
+            ));
+            assert!(matches!(
+                parse_cli_args(["run-plan", "plan.yaml", "--capacity", "bad"]),
+                Err(CliParseError::InvalidFlagValue { flag: "--capacity", .. })
+            ));
+            assert!(matches!(
+                parse_cli_args(["run-plan", "plan.yaml", "--filter", "unknown"]),
+                Err(CliParseError::InvalidFlagValue { flag: "--filter", .. })
+            ));
+            assert!(matches!(
+                parse_cli_args(["run-plan", "plan.yaml", "--state-dir", "   "]),
+                Err(CliParseError::InvalidFlagValue { flag: "--state-dir", .. })
+            ));
+            assert!(matches!(
+                parse_cli_args(["run-plan", "plan.yaml", "--max-ticks", "0"]),
+                Err(CliParseError::InvalidFlagValue { flag: "--max-ticks", .. })
+            ));
+            assert!(matches!(
+                parse_cli_args(["run-plan", "plan.yaml", "--poll-ms", "0"]),
+                Err(CliParseError::InvalidFlagValue { flag: "--poll-ms", .. })
+            ));
+            assert!(matches!(
+                parse_cli_args(["run-plan", "plan.yaml", "--poll-ms", "bad"]),
+                Err(CliParseError::InvalidFlagValue { flag: "--poll-ms", .. })
+            ));
+            assert!(matches!(
+                parse_cli_args(["run-plan", "plan.yaml", "--max-blocked-polls", "0"]),
+                Err(CliParseError::InvalidFlagValue { flag: "--max-blocked-polls", .. })
+            ));
+            assert_eq!(
+                parse_cli_args(["run-plan", "plan.yaml", "--resume"]),
+                Err(CliParseError::MissingRequiredFlag("--state-dir"))
+            );
+            assert_eq!(
+                parse_cli_args([
+                    "run-plan",
+                    "plan.yaml",
+                    "--state-dir",
+                    ".symbiote/s",
+                    "--resume",
+                    "--dry-run",
+                ]),
+                Err(CliParseError::ConflictingFlags { first: "--resume", second: "--dry-run" })
+            );
+            assert_eq!(
+                parse_cli_args(["run-plan", "plan.yaml", "--api-key", "sk-123"]),
+                Err(CliParseError::SecretFlagForbidden("--api-key".to_owned()))
+            );
+            assert_eq!(
+                parse_cli_args(["run-plan", "plan.yaml", "--unknown"]),
+                Err(CliParseError::UnknownFlag("--unknown".to_owned()))
+            );
         }
     }
 }

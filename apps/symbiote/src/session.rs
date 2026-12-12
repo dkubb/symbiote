@@ -14,6 +14,7 @@ use symbiote_kernel::{
     CapabilityId, ExecutionView, Fact, KernelError, KernelToken, ScopeRollup, SessionId,
 };
 use symbiote_petri::{GuardTag, WorkflowNet};
+use symbiote_plan::{CompileError, PlanParseError};
 use symbiote_runtime::{
     Coordinator, DeterministicEnv, EventLogSnapshot, EventLogStore, InMemoryEventLogStore,
     RuntimeError, StoreError, TickOutcome, WorkerPort,
@@ -22,7 +23,8 @@ use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 use symbiote_sim::SimError;
 
 use crate::cli::{
-    CliParseError, GoalText, MAX_SESSION_TICKS, MaxTicks, ProviderChoice, RunOptions,
+    CliParseError, GoalText, MAX_SESSION_TICKS, MaxBlockedPolls, MaxTicks, ProviderChoice,
+    RunOptions,
 };
 
 /// Capability identifier for the starter `Plan` `Transition`.
@@ -202,6 +204,22 @@ pub enum AppError {
         /// Configured tick limit.
         limit: MaxTicks,
     },
+    /// `Session` exceeded its consecutive [`MaxBlockedPolls`] wait budget without progress.
+    BlockedPollBudgetExceeded {
+        /// Configured blocked-poll limit.
+        limit: MaxBlockedPolls,
+    },
+    /// Parsing a `dag-chart` `plan.yaml` file into a `TaskGraph` failed.
+    PlanParse(PlanParseError),
+    /// Compiling a filtered `TaskGraph` into a `WorkflowNet` failed.
+    PlanCompile(CompileError),
+    /// Filesystem I/O failed while reading a plan file or inspecting state.
+    Io {
+        /// Human-readable operation description.
+        operation: &'static str,
+        /// Underlying failure detail.
+        detail: String,
+    },
 }
 
 impl fmt::Display for AppError {
@@ -220,6 +238,16 @@ impl fmt::Display for AppError {
             Self::TickBudgetExceeded { limit } => {
                 write!(f, "session exceeded tick budget of {} ticks", limit.into_inner())
             }
+            Self::BlockedPollBudgetExceeded { limit } => {
+                write!(
+                    f,
+                    "session exceeded blocked poll budget of {} consecutive polls without progress",
+                    limit.into_inner()
+                )
+            }
+            Self::PlanParse(err) => write!(f, "plan parse error: {err}"),
+            Self::PlanCompile(err) => write!(f, "plan compile error: {err}"),
+            Self::Io { operation, detail } => write!(f, "failed to {operation}: {detail}"),
         }
     }
 }
@@ -244,6 +272,20 @@ impl From<RuntimeError> for AppError {
     #[inline]
     fn from(err: RuntimeError) -> Self {
         Self::Runtime(err)
+    }
+}
+
+impl From<PlanParseError> for AppError {
+    #[inline]
+    fn from(err: PlanParseError) -> Self {
+        Self::PlanParse(err)
+    }
+}
+
+impl From<CompileError> for AppError {
+    #[inline]
+    fn from(err: CompileError) -> Self {
+        Self::PlanCompile(err)
     }
 }
 
@@ -431,7 +473,7 @@ pub fn execute_session_with_worker<W: WorkerPort<String>>(
     Err(AppError::TickBudgetExceeded { limit: max_ticks })
 }
 
-fn checked_context(items: Vec<String>) -> Result<Context<String>, AppError> {
+pub(crate) fn checked_context(items: Vec<String>) -> Result<Context<String>, AppError> {
     Context::try_new(items).map_err(|err| AppError::Runtime(RuntimeError::Context(err)))
 }
 
@@ -440,7 +482,10 @@ fn checked_tick_count(tick: usize) -> Result<MaxTicks, AppError> {
         .map_err(|err| AppError::InvalidConfig { field: "ticks", detail: err.to_string() })
 }
 
-fn checked_event_count(field: &'static str, count: usize) -> Result<EventCount, AppError> {
+pub(crate) fn checked_event_count(
+    field: &'static str,
+    count: usize,
+) -> Result<EventCount, AppError> {
     EventCount::try_new(count)
         .map_err(|err| AppError::InvalidConfig { field, detail: err.to_string() })
 }
@@ -478,7 +523,7 @@ fn summarize_completed_session(
     })
 }
 
-fn derive_final_context(
+pub(crate) fn derive_final_context(
     contexts: &ContextStore<String>,
     exit_tokens: &[KernelToken],
 ) -> Result<Context<String>, AppError> {
@@ -631,6 +676,14 @@ mod tests {
                 AppError::SessionHalted(HaltKind::Stuck),
                 AppError::SessionHalted(HaltKind::Idle),
                 AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<10>() },
+                AppError::BlockedPollBudgetExceeded {
+                    limit: crate::cli::MaxBlockedPolls::const_new::<10>(),
+                },
+                AppError::from(symbiote_plan::CompileError::EmptySubgraph {
+                    filter: symbiote_plan::PlanFilter::Runnable,
+                }),
+                AppError::from(symbiote_plan::PlanParseError::MissingTasksSection),
+                AppError::Io { operation: "read plan", detail: "not found".to_owned() },
             ];
             for err in variants {
                 assert_ne!(err.to_string(), "");

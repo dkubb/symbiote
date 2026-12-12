@@ -1,0 +1,1640 @@
+//! Plan compilation, capability routing, durable persistence, and concurrent
+//! CLI execution for `symbiote run-plan`.
+
+use core::fmt;
+use core::fmt::Write as _;
+use core::ops::Deref;
+use core::time::Duration;
+use std::fs::File;
+use std::io::Read as _;
+use std::path::Path;
+
+use serde_json::{Value, json};
+use symbiote_adapter_cli::{
+    CapabilityTaskRouter, CliTaskRoute, ConcurrentCliWorkerPort, ProcessSpawner, PromptText,
+    SyntheticOutcome, TaskRoute, WorkingDir,
+};
+use symbiote_context::{Context, ContextStore};
+use symbiote_event_log::{Accepted, EventId};
+use symbiote_kernel::{CapabilityId, Fact, SessionId};
+use symbiote_petri::{GuardTag, TransitionId};
+use symbiote_plan::{
+    CompiledPlan, MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, MAX_PLAN_YAML_BYTES, PlanStepKind,
+    PlanYaml, TaskBinding, TaskBranch, TaskId, TaskStatus, TaskTitle, parse_plan_yaml,
+};
+use symbiote_runtime::{
+    ContextStoreSink, Coordinator, DeterministicEnv, EventLogStore, InMemoryEventLogStore,
+    NoopContextSink, RuntimeError, SessionPersistence, TickOutcome,
+};
+use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
+
+use crate::cli::{
+    CliProviderChoice, ExecutionMode, MaxBlockedPolls, MaxTicks, PlanFilterMode, PlanPath,
+    PollIntervalMs, ResumeMode, RunPlanOptions, StateDirPath,
+};
+use crate::session::{
+    AppError, EventCount, HaltKind, ScopeRollupList, build_cli_provider_config,
+    build_starter_catalog, checked_context, checked_event_count, derive_final_context,
+    starter_catalog_ids,
+};
+
+/// Maximum number of compiled transitions permitted in a [`CompiledStepList`]
+/// (`MAX_PLAN_TASKS` real tasks plus optional synthetic `PlanFork` and `PlanJoin`).
+pub const MAX_COMPILED_STEPS: usize = MAX_PLAN_TASKS + 2;
+
+/// Closed presence classification for synthetic `PlanFork` or `PlanJoin` transitions.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SyntheticStepPresence {
+    /// No synthetic transition was inserted during compilation.
+    #[verin(wire = "absent")]
+    Absent,
+    /// One synthetic transition was inserted during compilation.
+    #[verin(wire = "present")]
+    Present,
+}
+
+impl SyntheticStepPresence {
+    /// Convert a boolean presence indicator into [`SyntheticStepPresence`].
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_present(present: bool) -> Self {
+        if present { Self::Present } else { Self::Absent }
+    }
+
+    /// Return `true` when this synthetic transition is present.
+    #[inline]
+    #[must_use]
+    pub const fn is_present(self) -> bool {
+        matches!(self, Self::Present)
+    }
+}
+
+/// Error returned when a bounded plan summary collection exceeds its capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundedListError {
+    actual: usize,
+    max: usize,
+}
+
+impl BoundedListError {
+    /// Return the rejected item count.
+    #[inline]
+    #[must_use]
+    pub const fn actual(&self) -> usize {
+        self.actual
+    }
+
+    /// Return the maximum permitted item count.
+    #[inline]
+    #[must_use]
+    pub const fn max(&self) -> usize {
+        self.max
+    }
+}
+
+impl fmt::Display for BoundedListError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "list length {} exceeds maximum {}", self.actual, self.max)
+    }
+}
+
+impl core::error::Error for BoundedListError {}
+
+/// Bounded prerequisite [`TaskId`] list (`0..=MAX_DEPENDS_PER_TASK`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskDependencyList {
+    items: Vec<TaskId>,
+}
+
+impl TaskDependencyList {
+    /// Validate and wrap a list of prerequisite [`TaskId`] entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BoundedListError`] if `items.len() > MAX_DEPENDS_PER_TASK`.
+    pub fn try_new(items: Vec<TaskId>) -> Result<Self, BoundedListError> {
+        if items.len() > MAX_DEPENDS_PER_TASK {
+            return Err(BoundedListError { actual: items.len(), max: MAX_DEPENDS_PER_TASK });
+        }
+        Ok(Self { items })
+    }
+
+    /// Borrow the validated [`TaskId`] slice.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[TaskId] {
+        &self.items
+    }
+}
+
+impl Deref for TaskDependencyList {
+    type Target = [TaskId];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
+/// Observable summary of one compiled `Transition` binding inside a `CompiledPlan`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledStepSummary {
+    /// Deterministic [`CapabilityId`] bound to this `Transition`.
+    pub capability_id: CapabilityId,
+    /// `TransitionId` inside the compiled `WorkflowNet`.
+    pub transition_id: TransitionId,
+    /// Closed [`PlanStepKind`] classification (`PlanFork`, `Task`, or `PlanJoin`).
+    pub kind: PlanStepKind,
+    /// Bound [`TaskId`] for `PlanStepKind::Task`, or `None` for synthetic transitions.
+    pub task_id: Option<TaskId>,
+    /// Bound [`TaskTitle`] for `PlanStepKind::Task`, or `None` for synthetic transitions.
+    pub title: Option<TaskTitle>,
+    /// Bound [`TaskStatus`] for `PlanStepKind::Task`, or `None` for synthetic transitions.
+    pub status: Option<TaskStatus>,
+    /// In-subgraph prerequisite [`TaskId`]s in declared port order.
+    pub depends_on: TaskDependencyList,
+    /// Optional Git branch associated with this `PlanTask`.
+    pub git_branch: Option<TaskBranch>,
+    /// Resolved [`WorkingDir`] for `PlanStepKind::Task`, or `None` for synthetic transitions.
+    pub working_dir: Option<WorkingDir>,
+}
+
+/// Bounded collection of [`CompiledStepSummary`] entries (`0..=MAX_COMPILED_STEPS`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompiledStepList {
+    items: Vec<CompiledStepSummary>,
+}
+
+impl CompiledStepList {
+    /// Validate and wrap compiled binding summaries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BoundedListError`] if `items.len() > MAX_COMPILED_STEPS`.
+    pub fn try_new(items: Vec<CompiledStepSummary>) -> Result<Self, BoundedListError> {
+        if items.len() > MAX_COMPILED_STEPS {
+            return Err(BoundedListError { actual: items.len(), max: MAX_COMPILED_STEPS });
+        }
+        Ok(Self { items })
+    }
+
+    /// Borrow the validated [`CompiledStepSummary`] slice.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[CompiledStepSummary] {
+        &self.items
+    }
+}
+
+impl Deref for CompiledStepList {
+    type Target = [CompiledStepSummary];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
+/// Observable summary emitted by `symbiote run-plan --dry-run`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanDryRunSummary {
+    /// Validated `plan.yaml` file path.
+    pub plan_path: PlanPath,
+    /// Applied [`PlanFilterMode`].
+    pub filter: PlanFilterMode,
+    /// Selected [`CliProviderChoice`].
+    pub provider: CliProviderChoice,
+    /// Configured scheduler [`Capacity`].
+    pub capacity: Capacity,
+    /// Number of real `PlanTask` transitions compiled.
+    pub task_count: EventCount,
+    /// Total `WorkflowNet` `Transition` count including synthetic transitions.
+    pub transition_count: EventCount,
+    /// Total `WorkflowNet` `Place` count.
+    pub place_count: EventCount,
+    /// Whether a synthetic `PlanFork` transition was inserted.
+    pub has_plan_fork: SyntheticStepPresence,
+    /// Whether a synthetic `PlanJoin` transition was inserted.
+    pub has_plan_join: SyntheticStepPresence,
+    /// Ordered compiled transitions and resolved bindings.
+    pub steps: CompiledStepList,
+}
+
+/// Observable summary emitted when `symbiote run-plan` completes execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanRunSummary {
+    /// Validated `plan.yaml` file path.
+    pub plan_path: PlanPath,
+    /// Selected [`CliProviderChoice`].
+    pub provider: CliProviderChoice,
+    /// Applied [`PlanFilterMode`].
+    pub filter: PlanFilterMode,
+    /// Configured scheduler [`Capacity`].
+    pub capacity: Capacity,
+    /// Whether this invocation started fresh or resumed from durable state.
+    pub resume: ResumeMode,
+    /// Optional durable `Session` directory path.
+    pub state_dir: Option<StateDirPath>,
+    /// Active `SessionId` executed to root `exit`.
+    pub session_id: SessionId,
+    /// Number of kernel-transition ticks executed in this invocation.
+    pub ticks: EventCount,
+    /// Total `TickKind::Blocked` wait polls executed in this invocation.
+    pub blocked_polls: EventCount,
+    /// Total `Accepted` `Fact`s persisted in `EventLogStore`.
+    pub accepted_events: EventCount,
+    /// Total permanently consumed rejected `EventId`s persisted in `EventLogStore`.
+    pub rejected_events: EventCount,
+    /// Total `SpliceAdmitted` `Fact`s recorded in `EventLogStore`.
+    pub splices_admitted: EventCount,
+    /// Number of real `PlanTask` transitions in the compiled plan.
+    pub task_count: EventCount,
+    /// Final accumulated `Context` carried by root `exit` `Token`s.
+    pub final_context: Context<String>,
+    /// Final bounded hierarchical [`ScopeRollupList`] across every `ScopeInstance`.
+    pub scope_rollup: ScopeRollupList,
+}
+
+/// Closed outcome returned by [`execute_plan_with_spawner`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanExecutionOutput {
+    /// Compilation-only dry-run plan inspection output.
+    DryRun(PlanDryRunSummary),
+    /// Completed `Session` summary after driving the compiled `WorkflowNet` to root `exit`.
+    Executed(PlanRunSummary),
+}
+
+/// Read, bound-check, parse, and compile a `dag-chart` `plan.yaml` file.
+///
+/// # Errors
+///
+/// Returns [`AppError`] if the file cannot be read, exceeds
+/// `MAX_PLAN_YAML_BYTES`, fails UTF-8 or YAML validation, or yields a
+/// compilation error under `filter`.
+pub fn load_and_compile_plan(
+    plan_path: &PlanPath,
+    filter: PlanFilterMode,
+) -> Result<CompiledPlan, AppError> {
+    let path = Path::new(plan_path.as_str());
+    let file = File::open(path).map_err(|err| AppError::Io {
+        operation: "open plan file",
+        detail: format!("`{}`: {err}", path.display()),
+    })?;
+    let limit = u64::try_from(MAX_PLAN_YAML_BYTES).unwrap_or(u64::MAX).saturating_add(1);
+    let mut bytes = Vec::new();
+    let _ = file.take(limit).read_to_end(&mut bytes).map_err(|err| AppError::Io {
+        operation: "read plan file",
+        detail: format!("`{}`: {err}", path.display()),
+    })?;
+    if bytes.len() > MAX_PLAN_YAML_BYTES {
+        return Err(AppError::InvalidConfig {
+            field: "plan_path",
+            detail: format!("plan file exceeds maximum {MAX_PLAN_YAML_BYTES} bytes"),
+        });
+    }
+    let raw = String::from_utf8(bytes).map_err(|err| AppError::InvalidConfig {
+        field: "plan_path",
+        detail: format!("plan file is not valid UTF-8: {err}"),
+    })?;
+    let yaml = PlanYaml::try_new(raw)
+        .map_err(|err| AppError::InvalidConfig { field: "plan_path", detail: err.to_string() })?;
+    let graph = parse_plan_yaml(&yaml)?;
+    Ok(graph.compile(filter.to_plan_filter())?)
+}
+
+fn fallback_plan_working_dir(plan_path: &PlanPath) -> Result<WorkingDir, AppError> {
+    let parent = Path::new(plan_path.as_str())
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let raw = parent.to_str().ok_or_else(|| AppError::InvalidConfig {
+        field: "plan_path",
+        detail: "plan parent directory is not valid UTF-8".to_owned(),
+    })?;
+    WorkingDir::try_new(raw.to_owned())
+        .map_err(|err| AppError::InvalidConfig { field: "plan_path", detail: err.to_string() })
+}
+
+fn resolve_task_working_dir(
+    binding: &TaskBinding,
+    fallback_dir: &WorkingDir,
+    mode: ExecutionMode,
+) -> Result<WorkingDir, AppError> {
+    let Some(worktree) = binding.git_worktree_path() else {
+        return Ok(fallback_dir.clone());
+    };
+    let dir = WorkingDir::try_new(worktree.as_str().to_owned()).map_err(|err| {
+        AppError::InvalidConfig { field: "git_worktree_path", detail: err.to_string() }
+    })?;
+    if mode == ExecutionMode::Execute && !Path::new(dir.as_str()).is_dir() {
+        let task_label = binding.task_id().map_or("unknown", TaskId::as_str);
+        return Err(AppError::InvalidConfig {
+            field: "git_worktree_path",
+            detail: format!(
+                "task `{task_label}` worktree directory `{}` does not exist",
+                dir.as_str()
+            ),
+        });
+    }
+    Ok(dir)
+}
+
+fn render_task_instructions(binding: &TaskBinding) -> Result<PromptText, AppError> {
+    let task_id = binding.task_id().map_or("unknown", TaskId::as_str);
+    let title = binding.title().map_or("Untitled task", TaskTitle::as_str);
+    let mut text = String::new();
+    let _ = writeln!(text, "Execute Symbiote plan task `{task_id}`.");
+    let _ = writeln!(text, "Title: {title}");
+    if let Some(description) = binding.description() {
+        let _ = writeln!(text, "Description: {}", description.as_str());
+    }
+    if binding.depends_on().is_empty() {
+        let _ = writeln!(text, "Depends on: none");
+    } else {
+        let deps: Vec<&str> = binding.depends_on().iter().map(TaskId::as_str).collect();
+        let _ = writeln!(text, "Depends on: {}", deps.join(", "));
+    }
+    if let Some(branch) = binding.git_branch() {
+        let _ = writeln!(text, "Git branch: {}", branch.as_str());
+    }
+    let _ = write!(
+        text,
+        "Complete this bounded task in the configured working directory and return ONLY the structured JSON response (`outcome`, `context_delta`, and optional `expansion`) conforming to the schema."
+    );
+    PromptText::try_new(text)
+        .map_err(|err| AppError::InvalidConfig { field: "instructions", detail: err.to_string() })
+}
+
+/// Build a [`CapabilityTaskRouter`] and bounded [`CompiledStepList`] from `compiled`.
+///
+/// Synthetic `PlanFork` and `PlanJoin` transitions bind directly to an empty
+/// [`SyntheticOutcome`] with `GuardTag(1)` so structural synchronization runs
+/// instantaneously without spawning subprocesses. Real `PlanTask` transitions
+/// bind to [`CliTaskRoute`] carrying task instructions and a validated
+/// [`WorkingDir`].
+///
+/// # Errors
+///
+/// Returns [`AppError`] if any task instructions, working directory, or route
+/// capacity check fails validation.
+pub fn build_plan_router(
+    plan_path: &PlanPath,
+    compiled: &CompiledPlan,
+    mode: ExecutionMode,
+) -> Result<(CapabilityTaskRouter, CompiledStepList), AppError> {
+    let fallback_dir = fallback_plan_working_dir(plan_path)?;
+    let mut router = CapabilityTaskRouter::new();
+    let mut steps = Vec::with_capacity(compiled.bindings().len());
+
+    for binding in compiled.bindings().values() {
+        let working_dir = match binding.kind() {
+            PlanStepKind::PlanFork | PlanStepKind::PlanJoin => {
+                let route =
+                    TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>()));
+                drop(router.insert(binding.capability_id(), route).map_err(|err| {
+                    AppError::InvalidConfig { field: "task_router", detail: err.to_string() }
+                })?);
+                None
+            }
+            PlanStepKind::Task => {
+                let instructions = render_task_instructions(binding)?;
+                let dir = resolve_task_working_dir(binding, &fallback_dir, mode)?;
+                let route =
+                    TaskRoute::Cli(CliTaskRoute::new(Some(instructions), Some(dir.clone())));
+                drop(router.insert(binding.capability_id(), route).map_err(|err| {
+                    AppError::InvalidConfig { field: "task_router", detail: err.to_string() }
+                })?);
+                Some(dir)
+            }
+        };
+
+        let depends_on =
+            TaskDependencyList::try_new(binding.depends_on().to_vec()).map_err(|err| {
+                AppError::InvalidConfig { field: "depends_on", detail: err.to_string() }
+            })?;
+        steps.push(CompiledStepSummary {
+            capability_id: binding.capability_id(),
+            transition_id: binding.transition_id(),
+            kind: binding.kind(),
+            task_id: binding.task_id().cloned(),
+            title: binding.title().cloned(),
+            status: binding.status(),
+            depends_on,
+            git_branch: binding.git_branch().cloned(),
+            working_dir,
+        });
+    }
+
+    steps.sort_by_key(|step| step.transition_id);
+    let step_list = CompiledStepList::try_new(steps)
+        .map_err(|err| AppError::InvalidConfig { field: "steps", detail: err.to_string() })?;
+    Ok((router, step_list))
+}
+
+fn binding_task_id_str(compiled: &CompiledPlan, transition: TransitionId) -> Option<&str> {
+    compiled.binding_for_transition(transition).and_then(|b| b.task_id()).map(TaskId::as_str)
+}
+
+fn binding_step_kind_str(compiled: &CompiledPlan, transition: TransitionId) -> Option<&str> {
+    compiled.binding_for_transition(transition).map(|b| b.kind().as_str())
+}
+
+fn job_fact_progress_json(
+    fact: &Fact,
+    compiled: &CompiledPlan,
+    event_id: &str,
+    depth: u32,
+) -> Option<Value> {
+    let val = match fact {
+        Fact::JobCreated { scope, revision, job, transition, .. } => json!({
+            "event": "job_created", "event_id": event_id, "depth": depth,
+            "scope_id": scope.as_u64(), "revision": revision.as_u64(),
+            "job_id": job.as_u64(), "transition_id": transition.as_inner(),
+            "step_kind": binding_step_kind_str(compiled, *transition),
+            "task_id": binding_task_id_str(compiled, *transition),
+        }),
+        Fact::JobSubmitted { job, .. } => json!({
+            "event": "job_submitted", "event_id": event_id, "depth": depth, "job_id": job.as_u64(),
+        }),
+        Fact::JobRunning { job, .. } => json!({
+            "event": "job_running", "event_id": event_id, "depth": depth, "job_id": job.as_u64(),
+        }),
+        Fact::JobInDoubt { job, .. } => json!({
+            "event": "job_in_doubt", "event_id": event_id, "depth": depth, "job_id": job.as_u64(),
+        }),
+        Fact::JobSucceeded { job, outcome, output_context_id, proposed_expansion, .. } => json!({
+            "event": "job_succeeded", "event_id": event_id, "depth": depth,
+            "job_id": job.as_u64(), "outcome": outcome.as_inner(),
+            "output_context_id": output_context_id.into_inner(),
+            "has_expansion": proposed_expansion.is_some(),
+        }),
+        Fact::JobFailed { job, reason, .. } => json!({
+            "event": "job_failed", "event_id": event_id, "depth": depth,
+            "job_id": job.as_u64(), "reason": reason.as_str(),
+        }),
+        Fact::JobCancelled { job, .. } => json!({
+            "event": "job_cancelled", "event_id": event_id, "depth": depth, "job_id": job.as_u64(),
+        }),
+        Fact::JobRetried { superseded, replacement, .. } => json!({
+            "event": "job_retried", "event_id": event_id, "depth": depth,
+            "superseded_job_id": superseded.as_u64(), "replacement_job_id": replacement.as_u64(),
+        }),
+        Fact::CancelRequested { job, .. } => json!({
+            "event": "cancel_requested", "event_id": event_id, "depth": depth,
+            "job_id": job.as_u64(),
+        }),
+        Fact::CancelAcknowledged { job, .. } => json!({
+            "event": "cancel_acknowledged", "event_id": event_id, "depth": depth,
+            "job_id": job.as_u64(),
+        }),
+        Fact::RetryEvidenceRecorded { job, .. } => json!({
+            "event": "retry_evidence_recorded", "event_id": event_id, "depth": depth,
+            "job_id": job.as_u64(),
+        }),
+        Fact::LateNotificationRecorded { job, .. } => json!({
+            "event": "late_notification_recorded", "event_id": event_id, "depth": depth,
+            "job_id": job.as_u64(),
+        }),
+        _ => return None,
+    };
+    Some(val)
+}
+
+/// Format one `Accepted` [`Fact`] as a single-line NDJSON progress notification.
+#[must_use]
+pub fn format_fact_progress_ndjson(accepted: &Accepted<Fact>, compiled: &CompiledPlan) -> String {
+    let event_id = accepted.id().to_string();
+    let depth = accepted.depth().as_u32();
+    if let Some(job_json) = job_fact_progress_json(accepted.payload(), compiled, &event_id, depth) {
+        return job_json.to_string();
+    }
+    let payload: Value = match accepted.payload() {
+        Fact::SessionStarted { session, .. } => json!({
+            "event": "session_started", "event_id": event_id, "depth": depth,
+            "session_id": session.as_u64(),
+        }),
+        Fact::SpliceAdmitted { scope, new_revision, .. } => json!({
+            "event": "splice_admitted", "event_id": event_id, "depth": depth,
+            "scope_id": scope.as_u64(), "new_revision": new_revision.as_u64(),
+        }),
+        Fact::SpliceRejected { scope, reason, .. } => json!({
+            "event": "splice_rejected", "event_id": event_id, "depth": depth,
+            "scope_id": scope.as_u64(), "reason": reason.as_str(),
+        }),
+        Fact::CompositeEntered { parent_scope, child_scope, transition, .. } => json!({
+            "event": "composite_entered", "event_id": event_id, "depth": depth,
+            "parent_scope_id": parent_scope.as_u64(), "child_scope_id": child_scope.as_u64(),
+            "transition_id": transition.as_inner(),
+        }),
+        Fact::CompositeEntryRejected { parent_scope, transition, reason, .. } => json!({
+            "event": "composite_entry_rejected", "event_id": event_id, "depth": depth,
+            "parent_scope_id": parent_scope.as_u64(), "transition_id": transition.as_inner(),
+            "reason": reason.as_str(),
+        }),
+        Fact::CompositeExited { parent_scope, child_scope, .. } => json!({
+            "event": "composite_exited", "event_id": event_id, "depth": depth,
+            "parent_scope_id": parent_scope.as_u64(), "child_scope_id": child_scope.as_u64(),
+        }),
+        _ => json!({ "event": "fact_accepted", "event_id": event_id, "depth": depth }),
+    };
+    payload.to_string()
+}
+
+fn format_report_refused_ndjson(id: EventId, reason: &str) -> String {
+    json!({
+        "event": "report_refused",
+        "event_id": id.to_string(),
+        "reason": reason,
+    })
+    .to_string()
+}
+
+fn format_session_recovered_ndjson(session_id: SessionId, accepted_events: usize) -> String {
+    json!({
+        "event": "session_recovered",
+        "session_id": session_id.as_u64(),
+        "accepted_events": accepted_events,
+    })
+    .to_string()
+}
+
+fn format_completed_ndjson(
+    session_id: SessionId,
+    ticks: usize,
+    blocked_polls: usize,
+    accepted_events: usize,
+) -> String {
+    json!({
+        "event": "completed",
+        "session_id": session_id.as_u64(),
+        "ticks": ticks,
+        "blocked_polls": blocked_polls,
+        "accepted_events": accepted_events,
+    })
+    .to_string()
+}
+
+fn format_halted_ndjson(kind: HaltKind) -> String {
+    json!({
+        "event": "halted",
+        "halt_kind": kind.as_str(),
+    })
+    .to_string()
+}
+
+struct PlanLoopParams<'a> {
+    options: &'a RunPlanOptions,
+    compiled: &'a CompiledPlan,
+    max_ticks: MaxTicks,
+    poll_ms: PollIntervalMs,
+    max_blocked_polls: MaxBlockedPolls,
+}
+
+fn is_view_completed(view: symbiote_kernel::ExecutionView<'_>) -> bool {
+    view.is_root_exited()
+        && view.is_all_scopes_drained()
+        && view.pending_expansions().is_empty()
+        && view.ready_atomic_transitions().is_empty()
+        && view.ready_composite_entries().is_empty()
+        && view.ready_composite_exits().is_empty()
+        && view.created_jobs().is_empty()
+        && view.admission_count() == 0
+}
+
+fn drive_plan_coordinator<S, C, W, P, O>(
+    coord: &mut Coordinator<
+        String,
+        S,
+        symbiote_atlas::InMemoryPatternCatalog<CapabilityId, GuardTag>,
+        W,
+        DeterministicEnv,
+        CausalFifoRanker,
+        C,
+    >,
+    params: &PlanLoopParams<'_>,
+    sleep: &mut P,
+    progress: &mut O,
+) -> Result<PlanRunSummary, AppError>
+where
+    S: EventLogStore,
+    C: ContextStoreSink<String>,
+    W: symbiote_runtime::WorkerPort<String>,
+    P: FnMut(Duration),
+    O: FnMut(&str),
+{
+    let tick_limit = params.max_ticks.into_inner();
+    let blocked_limit = params.max_blocked_polls.into_inner();
+    let poll_duration = Duration::from_millis(params.poll_ms.into_inner());
+    let mut progress_ticks: usize = 0;
+    let mut consecutive_blocked: usize = 0;
+    let mut total_blocked_polls: usize = 0;
+
+    loop {
+        if progress_ticks >= tick_limit {
+            let view = coord.view();
+            if is_view_completed(view) {
+                let exit_tokens = view.root_exit_tokens();
+                return finalize_plan_summary(
+                    params,
+                    coord,
+                    progress_ticks,
+                    total_blocked_polls,
+                    &exit_tokens,
+                    progress,
+                );
+            }
+            return Err(AppError::TickBudgetExceeded { limit: params.max_ticks });
+        }
+
+        match coord.tick()? {
+            TickOutcome::Progressed(accepted) => {
+                progress_ticks += 1;
+                consecutive_blocked = 0;
+                progress(&format_fact_progress_ndjson(&accepted, params.compiled));
+            }
+            TickOutcome::ReportRefused { id, reason } => {
+                progress_ticks += 1;
+                consecutive_blocked = 0;
+                progress(&format_report_refused_ndjson(id, &reason));
+            }
+            TickOutcome::Blocked(_) => {
+                consecutive_blocked += 1;
+                total_blocked_polls += 1;
+                if consecutive_blocked >= blocked_limit {
+                    return Err(AppError::BlockedPollBudgetExceeded {
+                        limit: params.max_blocked_polls,
+                    });
+                }
+                sleep(poll_duration);
+            }
+            TickOutcome::Completed(exit_tokens) => {
+                return finalize_plan_summary(
+                    params,
+                    coord,
+                    progress_ticks,
+                    total_blocked_polls,
+                    &exit_tokens,
+                    progress,
+                );
+            }
+            TickOutcome::Stuck(_) => {
+                progress(&format_halted_ndjson(HaltKind::Stuck));
+                return Err(AppError::SessionHalted(HaltKind::Stuck));
+            }
+            TickOutcome::Idle => {
+                progress(&format_halted_ndjson(HaltKind::Idle));
+                return Err(AppError::SessionHalted(HaltKind::Idle));
+            }
+        }
+    }
+}
+
+fn finalize_plan_summary<S, C, W, O>(
+    params: &PlanLoopParams<'_>,
+    coord: &Coordinator<
+        String,
+        S,
+        symbiote_atlas::InMemoryPatternCatalog<CapabilityId, GuardTag>,
+        W,
+        DeterministicEnv,
+        CausalFifoRanker,
+        C,
+    >,
+    progress_ticks: usize,
+    total_blocked_polls: usize,
+    exit_tokens: &[symbiote_kernel::KernelToken],
+    progress: &mut O,
+) -> Result<PlanRunSummary, AppError>
+where
+    S: EventLogStore,
+    O: FnMut(&str),
+{
+    let view = coord.view();
+    let session_id = view.session_id().unwrap_or(SessionId::const_new::<1>());
+    let snapshot = coord.store().load_snapshot().map_err(RuntimeError::Store)?;
+    let splices_admitted = snapshot
+        .accepted
+        .iter()
+        .filter(|accepted| matches!(accepted.payload(), Fact::SpliceAdmitted { .. }))
+        .count();
+
+    progress(&format_completed_ndjson(
+        session_id,
+        progress_ticks,
+        total_blocked_polls,
+        snapshot.accepted.len(),
+    ));
+
+    let final_context = derive_final_context(coord.contexts(), exit_tokens)?;
+    let scope_rollup = ScopeRollupList::try_new(view.scope_rollup()).map_err(|err| {
+        AppError::InvalidConfig { field: "scope_rollup", detail: err.to_string() }
+    })?;
+
+    Ok(PlanRunSummary {
+        plan_path: params.options.plan_path.clone(),
+        provider: params.options.provider,
+        filter: params.options.filter,
+        capacity: params.options.capacity,
+        resume: params.options.resume,
+        state_dir: params.options.state_dir.clone(),
+        session_id,
+        ticks: checked_event_count("ticks", progress_ticks)?,
+        blocked_polls: checked_event_count("blocked_polls", total_blocked_polls)?,
+        accepted_events: checked_event_count("accepted_events", snapshot.accepted.len())?,
+        rejected_events: checked_event_count("rejected_events", snapshot.rejected.len())?,
+        splices_admitted: checked_event_count("splices_admitted", splices_admitted)?,
+        task_count: checked_event_count("task_count", params.compiled.task_order().len())?,
+        final_context,
+        scope_rollup,
+    })
+}
+
+fn initial_plan_context(options: &RunPlanOptions) -> Result<Context<String>, AppError> {
+    checked_context(vec![format!(
+        "plan:{} filter:{}",
+        options.plan_path.as_str(),
+        options.filter.as_str()
+    )])
+}
+
+fn execute_fresh_in_memory<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str)>(
+    params: &PlanLoopParams<'_>,
+    worker: ConcurrentCliWorkerPort<S>,
+    sleep: &mut P,
+    progress: &mut O,
+) -> Result<PlanRunSummary, AppError> {
+    let initial_context = initial_plan_context(params.options)?;
+    let mut coord = Coordinator::with_context_sink(
+        InMemoryEventLogStore::new(),
+        build_starter_catalog(),
+        worker,
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(params.options.capacity, CausalFifoRanker),
+        ContextStore::new(),
+        NoopContextSink,
+    );
+    let started = coord.start_session(
+        SessionId::const_new::<1>(),
+        params.compiled.workflow().clone(),
+        initial_context,
+        GuardTag::const_new::<1>(),
+    )?;
+    progress(&format_fact_progress_ndjson(&started, params.compiled));
+    drive_plan_coordinator(&mut coord, params, sleep, progress)
+}
+
+fn execute_fresh_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str)>(
+    state_dir: &StateDirPath,
+    params: &PlanLoopParams<'_>,
+    worker: ConcurrentCliWorkerPort<S>,
+    sleep: &mut P,
+    progress: &mut O,
+) -> Result<PlanRunSummary, AppError> {
+    let persistence = SessionPersistence::open(state_dir.as_str()).map_err(RuntimeError::Store)?;
+    let store = persistence.open_event_log().map_err(RuntimeError::Store)?;
+    if !store.is_empty() {
+        return Err(AppError::InvalidConfig {
+            field: "state_dir",
+            detail: format!(
+                "state directory `{}` already contains an event log; pass --resume to recover",
+                state_dir.as_str()
+            ),
+        });
+    }
+    let (context_log, contexts) =
+        persistence.open_context_log::<String>().map_err(RuntimeError::Store)?;
+    let initial_context = initial_plan_context(params.options)?;
+    let mut coord = Coordinator::with_context_sink(
+        store,
+        build_starter_catalog(),
+        worker,
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(params.options.capacity, CausalFifoRanker),
+        contexts,
+        context_log,
+    );
+    let started = coord.start_session(
+        SessionId::const_new::<1>(),
+        params.compiled.workflow().clone(),
+        initial_context,
+        GuardTag::const_new::<1>(),
+    )?;
+    progress(&format_fact_progress_ndjson(&started, params.compiled));
+    drive_plan_coordinator(&mut coord, params, sleep, progress)
+}
+
+fn execute_resumed_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str)>(
+    state_dir: &StateDirPath,
+    params: &PlanLoopParams<'_>,
+    worker: ConcurrentCliWorkerPort<S>,
+    sleep: &mut P,
+    progress: &mut O,
+) -> Result<PlanRunSummary, AppError> {
+    if !Path::new(state_dir.as_str()).is_dir() {
+        return Err(AppError::InvalidConfig {
+            field: "state_dir",
+            detail: format!("cannot resume missing state directory `{}`", state_dir.as_str()),
+        });
+    }
+    let persistence = SessionPersistence::open(state_dir.as_str()).map_err(RuntimeError::Store)?;
+    let store = persistence.open_event_log().map_err(RuntimeError::Store)?;
+    if store.is_empty() {
+        return Err(AppError::InvalidConfig {
+            field: "state_dir",
+            detail: format!(
+                "cannot resume empty state directory `{}` with zero persisted events",
+                state_dir.as_str()
+            ),
+        });
+    }
+    let (context_log, contexts) =
+        persistence.open_context_log::<String>().map_err(RuntimeError::Store)?;
+    let mut coord = Coordinator::recover_with_context_sink(
+        store,
+        build_starter_catalog(),
+        worker,
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(params.options.capacity, CausalFifoRanker),
+        contexts,
+        context_log,
+    )?;
+    let recovered_session = coord.view().session_id().unwrap_or(SessionId::const_new::<1>());
+    let recovered_count = coord.view().event_log().accepted().len();
+    progress(&format_session_recovered_ndjson(recovered_session, recovered_count));
+    drive_plan_coordinator(&mut coord, params, sleep, progress)
+}
+
+/// Compile and execute (or dry-run) a `dag-chart` `plan.yaml` through
+/// [`ConcurrentCliWorkerPort`] using an injectable [`ProcessSpawner`], sleep
+/// strategy, and live NDJSON progress callback.
+///
+/// # Errors
+///
+/// Returns [`AppError`] when loading, parsing, compiling, routing, persistence,
+/// recovery, or `Coordinator` execution fails.
+pub fn execute_plan_with_spawner<S, P, O>(
+    options: &RunPlanOptions,
+    spawner: S,
+    mut sleep: P,
+    mut progress: O,
+) -> Result<PlanExecutionOutput, AppError>
+where
+    S: ProcessSpawner,
+    P: FnMut(Duration),
+    O: FnMut(&str),
+{
+    let compiled = load_and_compile_plan(&options.plan_path, options.filter)?;
+    let (router, steps) = build_plan_router(&options.plan_path, &compiled, options.execution_mode)?;
+
+    if options.execution_mode == ExecutionMode::DryRun {
+        let dry_run = PlanDryRunSummary {
+            plan_path: options.plan_path.clone(),
+            filter: options.filter,
+            provider: options.provider,
+            capacity: options.capacity,
+            task_count: checked_event_count("task_count", compiled.task_order().len())?,
+            transition_count: checked_event_count(
+                "transition_count",
+                compiled.workflow().net().transitions().len(),
+            )?,
+            place_count: checked_event_count(
+                "place_count",
+                compiled.workflow().net().places().len(),
+            )?,
+            has_plan_fork: SyntheticStepPresence::from_present(compiled.has_plan_fork()),
+            has_plan_join: SyntheticStepPresence::from_present(compiled.has_plan_join()),
+            steps,
+        };
+        return Ok(PlanExecutionOutput::DryRun(dry_run));
+    }
+
+    let provider_config =
+        build_cli_provider_config(options.provider.to_cli_provider_kind(), options.model.clone());
+    let worker = ConcurrentCliWorkerPort::new(provider_config, spawner, starter_catalog_ids())
+        .with_task_router(router);
+    let params = PlanLoopParams {
+        options,
+        compiled: &compiled,
+        max_ticks: options.max_ticks,
+        poll_ms: options.poll_ms,
+        max_blocked_polls: options.max_blocked_polls,
+    };
+
+    let summary = match (&options.state_dir, options.resume) {
+        (None, ResumeMode::Fresh) => {
+            execute_fresh_in_memory(&params, worker, &mut sleep, &mut progress)?
+        }
+        (Some(state_dir), ResumeMode::Fresh) => {
+            execute_fresh_persistent(state_dir, &params, worker, &mut sleep, &mut progress)?
+        }
+        (Some(state_dir), ResumeMode::Resume) => {
+            execute_resumed_persistent(state_dir, &params, worker, &mut sleep, &mut progress)?
+        }
+        (None, ResumeMode::Resume) => {
+            return Err(AppError::MissingConfig("--state-dir (required with --resume)"));
+        }
+    };
+
+    Ok(PlanExecutionOutput::Executed(summary))
+}
+
+#[cfg(test)]
+mod tests {
+    use core::str::FromStr;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
+
+    use serde_json::{Value, json};
+    use symbiote_adapter_cli::{
+        CommandSpec, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput, ProcessRunner,
+        ProcessSpawner, SpawnedProcess, ThreadedProcessSpawner,
+    };
+    use symbiote_plan::PlanStepKind;
+    use symbiote_scheduler::Capacity;
+
+    use super::{
+        BoundedListError, CompiledStepList, MAX_COMPILED_STEPS, PlanExecutionOutput,
+        SyntheticStepPresence, TaskDependencyList, build_plan_router, execute_plan_with_spawner,
+        format_fact_progress_ndjson, load_and_compile_plan,
+    };
+    use crate::cli::{
+        CliProviderChoice, ExecutionMode, MaxBlockedPolls, MaxTicks, OutputFormat, PlanFilterMode,
+        PlanPath, PollIntervalMs, ResumeMode, RunPlanOptions, StateDirPath,
+    };
+    use crate::session::{AppError, HaltKind};
+
+    static PLAN_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempPlanDir {
+        path: PathBuf,
+    }
+
+    impl TempPlanDir {
+        fn new(label: &str) -> Self {
+            let seq = PLAN_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("symbiote-app-plan-{label}-{}-{seq}", std::process::id()));
+            drop(fs::create_dir_all(&path));
+            Self { path }
+        }
+
+        fn write_plan(&self, name: &str, content: &str) -> Option<PlanPath> {
+            let file_path = self.path.join(name);
+            fs::write(&file_path, content).ok()?;
+            PlanPath::try_new(file_path.to_str()?.to_owned()).ok()
+        }
+
+        fn state_dir(&self, name: &str) -> Option<StateDirPath> {
+            StateDirPath::try_new(self.path.join(name).to_str()?.to_owned()).ok()
+        }
+    }
+
+    impl Drop for TempPlanDir {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.path));
+        }
+    }
+
+    fn agy_ok(delta: &str) -> String {
+        json!({
+            "status": "SUCCESS",
+            "structured_output": { "outcome": 1, "context_delta": [delta] }
+        })
+        .to_string()
+    }
+
+    fn base_options(plan_path: PlanPath) -> RunPlanOptions {
+        RunPlanOptions {
+            plan_path,
+            provider: CliProviderChoice::Agy,
+            model: None,
+            capacity: Capacity::const_new::<2>(),
+            filter: PlanFilterMode::Runnable,
+            state_dir: None,
+            resume: ResumeMode::Fresh,
+            execution_mode: ExecutionMode::Execute,
+            max_ticks: MaxTicks::const_new::<256>(),
+            poll_ms: PollIntervalMs::const_new::<1>(),
+            max_blocked_polls: MaxBlockedPolls::const_new::<200>(),
+            format: OutputFormat::Json,
+        }
+    }
+
+    const DIAMOND_PLAN_YAML: &str = "\
+tasks:
+- id: T-DONE
+  title: Already finished prerequisite
+  status: completed
+- id: T-LEFT
+  title: Left parallel branch
+  description: Implement left module
+  status: pending
+  depends_on:
+  - T-DONE
+  git_branch: dkubb/add/left
+- id: T-RIGHT
+  title: Right parallel branch
+  description: Implement right module
+  status: pending
+  depends_on:
+  - T-DONE
+  git_branch: dkubb/add/right
+- id: T-JOIN
+  title: Final integration task
+  description: Combine left and right outputs
+  status: pending
+  depends_on:
+  - T-LEFT
+  - T-RIGHT
+";
+
+    #[derive(Clone)]
+    struct BarrierParallelRunner {
+        barrier: Arc<Barrier>,
+        recorded: Arc<Mutex<Vec<CommandSpec>>>,
+    }
+
+    impl ProcessRunner for BarrierParallelRunner {
+        fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+            if let Ok(mut guard) = self.recorded.lock() {
+                guard.push(spec.clone());
+            }
+            let payload = format!("{}\n{}", spec.args.as_slice().join(" "), spec.stdin.as_str());
+            let tag = if payload.contains("`T-LEFT`") {
+                let _ = self.barrier.wait();
+                "left-done"
+            } else if payload.contains("`T-RIGHT`") {
+                let _ = self.barrier.wait();
+                "right-done"
+            } else {
+                "join-done"
+            };
+            Ok(ProcessOutput {
+                exit: ProcessExit::SUCCESS,
+                stdout: agy_ok(tag),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    struct HangingHandle;
+
+    impl SpawnedProcess for HangingHandle {
+        fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+            Ok(None)
+        }
+
+        fn kill(&mut self) -> Result<(), ProcessError> {
+            Ok(())
+        }
+    }
+
+    struct HangingSpawner;
+
+    impl ProcessSpawner for HangingSpawner {
+        type Handle = HangingHandle;
+
+        fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+            Ok(HangingHandle)
+        }
+    }
+
+    mod bounded_types {
+        use super::*;
+
+        #[test]
+        fn validates_synthetic_presence_and_bounded_list_caps() {
+            assert_eq!(
+                SyntheticStepPresence::members(),
+                &[SyntheticStepPresence::Absent, SyntheticStepPresence::Present]
+            );
+            assert!(!SyntheticStepPresence::Absent.is_present());
+            assert!(SyntheticStepPresence::Present.is_present());
+            assert_eq!(SyntheticStepPresence::from_present(false), SyntheticStepPresence::Absent);
+            assert_eq!(SyntheticStepPresence::from_present(true), SyntheticStepPresence::Present);
+
+            let err = BoundedListError { actual: 65, max: 64 };
+            assert_eq!(err.actual(), 65);
+            assert_eq!(err.max(), 64);
+            assert!(err.to_string().contains("65"));
+
+            assert!(TaskDependencyList::default().is_empty());
+            let mut too_many_deps = Vec::new();
+            for i in 0..=symbiote_plan::MAX_DEPENDS_PER_TASK {
+                if let Ok(id) = symbiote_plan::TaskId::try_new(format!("T-{i}")) {
+                    too_many_deps.push(id);
+                }
+            }
+            assert!(TaskDependencyList::try_new(too_many_deps).is_err());
+
+            assert!(CompiledStepList::default().is_empty());
+            let dummy = super::super::CompiledStepSummary {
+                capability_id: symbiote_kernel::CapabilityId::const_new::<1>(),
+                transition_id: symbiote_petri::TransitionId::const_new::<1>(),
+                kind: PlanStepKind::PlanFork,
+                task_id: None,
+                title: None,
+                status: None,
+                depends_on: TaskDependencyList::default(),
+                git_branch: None,
+                working_dir: None,
+            };
+            assert!(CompiledStepList::try_new(vec![dummy; MAX_COMPILED_STEPS + 1]).is_err());
+        }
+    }
+
+    mod execute_plan_with_spawner {
+        use super::*;
+
+        #[test]
+        fn executes_diamond_plan_with_true_parallelism_and_synthetic_fork() {
+            let tmp = TempPlanDir::new("diamond");
+            let checked = (|| -> Option<()> {
+                let plan_path = tmp.write_plan("plan.yaml", DIAMOND_PLAN_YAML)?;
+                let mut opts = base_options(plan_path);
+                opts.execution_mode = ExecutionMode::DryRun;
+
+                let dry_out = execute_plan_with_spawner(
+                    &opts,
+                    ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                    |_| {},
+                    |_| {},
+                )
+                .ok()?;
+                if let PlanExecutionOutput::DryRun(dry) = dry_out {
+                    assert_eq!(dry.task_count.into_inner(), 3);
+                    assert_eq!(dry.transition_count.into_inner(), 4);
+                    assert_eq!(dry.has_plan_fork, SyntheticStepPresence::Present);
+                    assert_eq!(dry.has_plan_join, SyntheticStepPresence::Absent);
+                    assert_eq!(dry.steps.len(), 4);
+                } else {
+                    return None;
+                }
+
+                // Execute with a 2-thread barrier proving T-LEFT and T-RIGHT run concurrently.
+                opts.execution_mode = ExecutionMode::Execute;
+                opts.capacity = Capacity::const_new::<2>();
+                let recorded = Arc::new(Mutex::new(Vec::new()));
+                let runner = BarrierParallelRunner {
+                    barrier: Arc::new(Barrier::new(2)),
+                    recorded: Arc::clone(&recorded),
+                };
+                let mut progress_lines = Vec::new();
+                let run_out = execute_plan_with_spawner(
+                    &opts,
+                    ThreadedProcessSpawner::new(runner),
+                    |_| std::thread::yield_now(),
+                    |line| progress_lines.push(line.to_owned()),
+                )
+                .ok()?;
+
+                let PlanExecutionOutput::Executed(summary) = run_out else {
+                    return None;
+                };
+                assert_eq!(summary.task_count.into_inner(), 3);
+                assert_eq!(summary.scope_rollup.len(), 1);
+                assert!(summary.scope_rollup[0].output_state.is_returned());
+                assert!(summary.scope_rollup[0].drain_state.is_drained());
+                assert!(summary.final_context.items().iter().any(|s| s == "left-done"));
+                assert!(summary.final_context.items().iter().any(|s| s == "right-done"));
+                assert!(summary.final_context.items().iter().any(|s| s == "join-done"));
+
+                // Synthetic PlanFork never spawns a subprocess: only 3 CLI commands ran.
+                assert_eq!(recorded.lock().ok()?.len(), 3);
+                assert!(progress_lines.iter().all(|l| serde_json::from_str::<Value>(l).is_ok()));
+                assert!(progress_lines.iter().any(|l| l.contains("\"event\":\"session_started\"")));
+                assert!(progress_lines.iter().any(|l| l.contains("\"event\":\"job_created\"")));
+                assert!(progress_lines.iter().any(|l| l.contains("\"event\":\"completed\"")));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn persists_state_dir_and_resumes_after_tick_budget_interruption() {
+            let tmp = TempPlanDir::new("resume");
+            let checked = (|| -> Option<()> {
+                let seq_yaml = "\
+tasks:
+- id: T-ONE
+  title: First sequential task
+  status: pending
+- id: T-TWO
+  title: Second sequential task
+  status: pending
+  depends_on:
+  - T-ONE
+";
+                let plan_path = tmp.write_plan("seq.yaml", seq_yaml)?;
+                let state_dir = tmp.state_dir("state")?;
+
+                // First run stops after T-ONE finishes (5 ticks: CreateJob, SubmitJob, MarkRunning,
+                // JobSucceeded, then CreateJob for T-TWO) using max_ticks = 5.
+                let mut first_opts = base_options(plan_path.clone());
+                first_opts.state_dir = Some(state_dir.clone());
+                first_opts.max_ticks = MaxTicks::const_new::<5>();
+                let mut runner1 = FakeProcessRunner::new();
+                runner1.push_stdout(agy_ok("one-complete"));
+                let first_res = execute_plan_with_spawner(
+                    &first_opts,
+                    ThreadedProcessSpawner::new(runner1),
+                    |_| std::thread::yield_now(),
+                    |_| {},
+                );
+                assert_eq!(
+                    first_res,
+                    Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<5>() })
+                );
+
+                // Starting fresh again on the non-empty state_dir fails closed.
+                assert!(matches!(
+                    execute_plan_with_spawner(
+                        &first_opts,
+                        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                        |_| {},
+                        |_| {},
+                    ),
+                    Err(AppError::InvalidConfig { field: "state_dir", .. })
+                ));
+
+                // Resume completes T-TWO without re-running T-ONE (only 1 scripted output!).
+                let mut resume_opts = base_options(plan_path);
+                resume_opts.state_dir = Some(state_dir);
+                resume_opts.resume = ResumeMode::Resume;
+                resume_opts.max_ticks = MaxTicks::const_new::<32>();
+                let mut runner2 = FakeProcessRunner::new();
+                runner2.push_stdout(agy_ok("two-complete"));
+                let mut resume_events = Vec::new();
+                let second_res = execute_plan_with_spawner(
+                    &resume_opts,
+                    ThreadedProcessSpawner::new(runner2),
+                    |_| std::thread::yield_now(),
+                    |line| resume_events.push(line.to_owned()),
+                )
+                .ok()?;
+                let PlanExecutionOutput::Executed(summary) = second_res else {
+                    return None;
+                };
+                assert_eq!(summary.resume, ResumeMode::Resume);
+                assert!(summary.final_context.items().iter().any(|s| s == "one-complete"));
+                assert!(summary.final_context.items().iter().any(|s| s == "two-complete"));
+                assert!(
+                    resume_events.iter().any(|l| l.contains("\"event\":\"session_recovered\""))
+                );
+
+                // Resuming an already-completed state_dir succeeds with 0 progress ticks!
+                let already_done = execute_plan_with_spawner(
+                    &resume_opts,
+                    ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                    |_| {},
+                    |_| {},
+                )
+                .ok()?;
+                let PlanExecutionOutput::Executed(done_summary) = already_done else {
+                    return None;
+                };
+                assert_eq!(done_summary.ticks.into_inner(), 0);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn fails_closed_on_missing_worktree_blocked_budget_and_invalid_resume() {
+            let tmp = TempPlanDir::new("errors");
+            let checked = (|| -> Option<()> {
+                let wt_dir = tmp.path.join("existing-wt");
+                fs::create_dir_all(&wt_dir).ok()?;
+                let good_yaml = format!(
+                    "tasks:\n- id: T-WT\n  title: Worktree task\n  status: pending\n  git_worktree_path: {}\n",
+                    wt_dir.display()
+                );
+                let good_path = tmp.write_plan("good.yaml", &good_yaml)?;
+                let compiled = load_and_compile_plan(&good_path, PlanFilterMode::Runnable).ok()?;
+                let (_, steps) =
+                    build_plan_router(&good_path, &compiled, ExecutionMode::Execute).ok()?;
+                assert_eq!(
+                    steps[0].working_dir.as_ref().map(symbiote_adapter_cli::WorkingDir::as_str),
+                    wt_dir.to_str()
+                );
+
+                let missing_wt = tmp.path.join("does-not-exist-wt");
+                let bad_wt_yaml = format!(
+                    "tasks:\n- id: T-BAD\n  title: Missing worktree\n  status: pending\n  git_worktree_path: {}\n",
+                    missing_wt.display()
+                );
+                let bad_path = tmp.write_plan("bad-wt.yaml", &bad_wt_yaml)?;
+                // DryRun allows non-existing worktree path syntax validation, while Execute fails closed.
+                let bad_compiled =
+                    load_and_compile_plan(&bad_path, PlanFilterMode::Runnable).ok()?;
+                assert!(build_plan_router(&bad_path, &bad_compiled, ExecutionMode::DryRun).is_ok());
+                assert!(matches!(
+                    build_plan_router(&bad_path, &bad_compiled, ExecutionMode::Execute),
+                    Err(AppError::InvalidConfig { field: "git_worktree_path", .. })
+                ));
+
+                // Hanging worker hits BlockedPollBudgetExceeded without consuming max_ticks.
+                let mut hang_opts = base_options(good_path.clone());
+                hang_opts.max_blocked_polls = MaxBlockedPolls::const_new::<3>();
+                let mut sleep_calls = 0usize;
+                let hang_res = execute_plan_with_spawner(
+                    &hang_opts,
+                    HangingSpawner,
+                    |_| sleep_calls += 1,
+                    |_| {},
+                );
+                assert_eq!(
+                    hang_res,
+                    Err(AppError::BlockedPollBudgetExceeded {
+                        limit: MaxBlockedPolls::const_new::<3>(),
+                    })
+                );
+                assert_eq!(sleep_calls, 2);
+
+                // Resume without state_dir, missing state_dir, or empty state_dir fails closed.
+                let mut no_dir = base_options(good_path.clone());
+                no_dir.resume = ResumeMode::Resume;
+                assert!(matches!(
+                    execute_plan_with_spawner(&no_dir, HangingSpawner, |_| {}, |_| {}),
+                    Err(AppError::MissingConfig(_))
+                ));
+
+                let mut missing_dir = base_options(good_path.clone());
+                missing_dir.resume = ResumeMode::Resume;
+                missing_dir.state_dir = tmp.state_dir("nonexistent-state");
+                assert!(matches!(
+                    execute_plan_with_spawner(&missing_dir, HangingSpawner, |_| {}, |_| {}),
+                    Err(AppError::InvalidConfig { field: "state_dir", .. })
+                ));
+
+                let empty_state = tmp.path.join("empty-state");
+                fs::create_dir_all(&empty_state).ok()?;
+                let mut empty_dir_opts = base_options(good_path);
+                empty_dir_opts.resume = ResumeMode::Resume;
+                empty_dir_opts.state_dir =
+                    StateDirPath::try_new(empty_state.to_str()?.to_owned()).ok();
+                assert!(matches!(
+                    execute_plan_with_spawner(&empty_dir_opts, HangingSpawner, |_| {}, |_| {}),
+                    Err(AppError::InvalidConfig { field: "state_dir", .. })
+                ));
+
+                // Missing plan file fails closed with AppError::Io.
+                let missing_plan =
+                    PlanPath::from_str(tmp.path.join("no-such-plan.yaml").to_str()?).ok()?;
+                assert!(matches!(
+                    load_and_compile_plan(&missing_plan, PlanFilterMode::Runnable),
+                    Err(AppError::Io { operation: "open plan file", .. })
+                ));
+
+                // Failed worker halts cleanly with HaltKind::Idle.
+                let mut fail_opts = base_options(tmp.write_plan(
+                    "fail.yaml",
+                    "tasks:\n- id: T-F\n  title: Fail task\n  status: pending\n",
+                )?);
+                let mut fail_runner = FakeProcessRunner::new();
+                fail_runner.push_error(ProcessError::NoScriptedResponse);
+                let mut halt_lines = Vec::new();
+                let fail_res = execute_plan_with_spawner(
+                    &fail_opts,
+                    ThreadedProcessSpawner::new(fail_runner),
+                    |_| std::thread::yield_now(),
+                    |line| halt_lines.push(line.to_owned()),
+                );
+                assert_eq!(fail_res, Err(AppError::SessionHalted(HaltKind::Idle)));
+                assert!(halt_lines.iter().any(|l| l.contains("\"event\":\"halted\"")));
+                fail_opts.provider = CliProviderChoice::Codex;
+                assert_eq!(fail_opts.provider, CliProviderChoice::Codex);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        fn sample_all_facts(
+            wf: &symbiote_petri::WorkflowNet<
+                symbiote_kernel::CapabilityId,
+                symbiote_petri::GuardTag,
+            >,
+            e1: symbiote_event_log::EventId,
+            e2: symbiote_event_log::EventId,
+        ) -> Vec<symbiote_kernel::Fact> {
+            let tok = symbiote_kernel::KernelToken::new(
+                e1,
+                symbiote_context::ContextId::const_new::<1>(),
+                symbiote_petri::GuardTag::const_new::<1>(),
+            );
+            let t1 = symbiote_petri::TransitionId::const_new::<1>();
+            let j1 = symbiote_kernel::JobId::const_new::<1>();
+            let j2 = symbiote_kernel::JobId::const_new::<2>();
+            let child = symbiote_kernel::ScopeInstanceId::const_new::<2>();
+            vec![
+                symbiote_kernel::Fact::SessionStarted {
+                    session: symbiote_kernel::SessionId::const_new::<1>(),
+                    workflow: wf.clone(),
+                    initial_context_id: symbiote_context::ContextId::const_new::<1>(),
+                    entry_outcome: symbiote_petri::GuardTag::const_new::<1>(),
+                    causes: vec![],
+                },
+                symbiote_kernel::Fact::JobCreated {
+                    scope: symbiote_kernel::ROOT_SCOPE_ID,
+                    revision: symbiote_kernel::INITIAL_REVISION_ID,
+                    job: j1,
+                    transition: t1,
+                    input_tokens: vec![(symbiote_petri::PortKind::Dependency, tok)],
+                    causes: vec![e1],
+                },
+                symbiote_kernel::Fact::JobSubmitted { job: j1, causes: vec![e1] },
+                symbiote_kernel::Fact::JobRunning { job: j1, causes: vec![e1] },
+                symbiote_kernel::Fact::JobInDoubt { job: j1, causes: vec![e1] },
+                symbiote_kernel::Fact::JobSucceeded {
+                    job: j1,
+                    outcome: symbiote_petri::GuardTag::const_new::<1>(),
+                    output_context_id: symbiote_context::ContextId::const_new::<1>(),
+                    proposed_expansion: None,
+                    causes: vec![e1],
+                },
+                symbiote_kernel::Fact::JobFailed {
+                    job: j1,
+                    reason: symbiote_kernel::FailureKind::TimedOut,
+                    causes: vec![e1],
+                },
+                symbiote_kernel::Fact::JobCancelled { job: j1, causes: vec![e1] },
+                symbiote_kernel::Fact::JobRetried {
+                    superseded: j1,
+                    replacement: j2,
+                    evidence_event: e2,
+                    causes: vec![e1],
+                },
+                symbiote_kernel::Fact::CancelRequested { job: j1, causes: vec![e1] },
+                symbiote_kernel::Fact::CancelAcknowledged { job: j1, causes: vec![e1] },
+                symbiote_kernel::Fact::RetryEvidenceRecorded {
+                    job: j1,
+                    evidence: symbiote_kernel::RetrySafetyEvidence::typed_semantics(
+                        symbiote_kernel::RetryWitnessId::const_new::<1>(),
+                    ),
+                    causes: vec![e1],
+                },
+                symbiote_kernel::Fact::LateNotificationRecorded {
+                    job: j1,
+                    detail: "late".to_owned(),
+                    causes: vec![e1],
+                },
+                symbiote_kernel::Fact::SpliceAdmitted {
+                    scope: symbiote_kernel::ROOT_SCOPE_ID,
+                    source_result_event: e2,
+                    new_revision: symbiote_kernel::RevisionId::const_new::<2>(),
+                    causes: vec![e1],
+                },
+                symbiote_kernel::Fact::SpliceRejected {
+                    scope: symbiote_kernel::ROOT_SCOPE_ID,
+                    source_result_event: e2,
+                    reason: symbiote_kernel::SpliceRejectionReason::PlaceLimitExceeded,
+                    causes: vec![e1],
+                },
+                symbiote_kernel::Fact::CompositeEntered {
+                    parent_scope: symbiote_kernel::ROOT_SCOPE_ID,
+                    child_scope: child,
+                    parent_revision: symbiote_kernel::INITIAL_REVISION_ID,
+                    transition: t1,
+                    consumed_tokens: vec![tok],
+                    entry_context_id: symbiote_context::ContextId::const_new::<1>(),
+                    entry_outcome: symbiote_petri::GuardTag::const_new::<1>(),
+                    causes: vec![e1],
+                },
+                symbiote_kernel::Fact::CompositeEntryRejected {
+                    parent_scope: symbiote_kernel::ROOT_SCOPE_ID,
+                    parent_revision: symbiote_kernel::INITIAL_REVISION_ID,
+                    transition: t1,
+                    consumed_tokens: vec![tok],
+                    reason: symbiote_kernel::CompositeEntryRejectionReason::ContextLimitExceeded,
+                    causes: vec![e1],
+                },
+                symbiote_kernel::Fact::CompositeExited {
+                    parent_scope: symbiote_kernel::ROOT_SCOPE_ID,
+                    child_scope: child,
+                    exit_token: tok,
+                    causes: vec![e1],
+                },
+            ]
+        }
+
+        #[test]
+        fn formats_all_fact_variants_as_valid_ndjson() {
+            let tmp = TempPlanDir::new("ndjson");
+            let checked = (|| -> Option<()> {
+                let plan_path = tmp.write_plan("diamond.yaml", DIAMOND_PLAN_YAML)?;
+                let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+                let e1 = symbiote_event_log::EventId::try_new(1, 1).ok()?;
+                let e2 = symbiote_event_log::EventId::try_new(1, 2).ok()?;
+                let mut log = symbiote_event_log::EventLog::new();
+                for (idx, fact) in
+                    sample_all_facts(compiled.workflow(), e1, e2).into_iter().enumerate()
+                {
+                    let seq = u64::try_from(idx + 1).ok()?;
+                    let id = symbiote_event_log::EventId::try_new(1, seq).ok()?;
+                    let accepted = log.restore_accepted(id, fact).ok()?;
+                    let line = format_fact_progress_ndjson(&accepted, &compiled);
+                    assert!(!line.contains('\n'));
+                    let parsed = serde_json::from_str::<Value>(&line).ok()?;
+                    assert!(parsed["event"].is_string());
+                }
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use core::fmt::Write as _;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use proptest::prelude::*;
+    use symbiote_adapter_cli::{FakeProcessRunner, ThreadedProcessSpawner};
+    use symbiote_scheduler::Capacity;
+
+    use super::{PlanExecutionOutput, execute_plan_with_spawner};
+    use crate::cli::{
+        CliProviderChoice, ExecutionMode, MaxBlockedPolls, MaxTicks, OutputFormat, PlanFilterMode,
+        PlanPath, PollIntervalMs, ResumeMode, RunPlanOptions,
+    };
+
+    static PROP_PLAN_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct PropPlanDir(PathBuf);
+
+    impl PropPlanDir {
+        fn new() -> Self {
+            let seq = PROP_PLAN_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("symbiote-plan-prop-{}-{seq}", std::process::id()));
+            drop(fs::create_dir_all(&path));
+            Self(path)
+        }
+    }
+
+    impl Drop for PropPlanDir {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.0));
+        }
+    }
+
+    mod execute_plan_with_spawner {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(12))]
+
+            #[test]
+            fn dry_run_compiles_any_parallel_fan_of_pending_tasks_deterministically(
+                count in 1usize..=8,
+                cap in 1usize..=8,
+            ) {
+                let tmp = PropPlanDir::new();
+                let mut yaml = String::from("tasks:\n");
+                for idx in 1..=count {
+                    let _ = writeln!(yaml, "- id: T-{idx}\n  title: Task {idx}\n  status: pending");
+                }
+                let file_path = tmp.0.join("plan.yaml");
+                prop_assert!(fs::write(&file_path, yaml).is_ok());
+                if let (Some(raw), Ok(capacity)) = (file_path.to_str(), Capacity::try_new(cap))
+                    && let Ok(plan_path) = PlanPath::try_new(raw.to_owned())
+                {
+                    let opts = RunPlanOptions {
+                        plan_path,
+                        provider: CliProviderChoice::Agy,
+                        model: None,
+                        capacity,
+                        filter: PlanFilterMode::Runnable,
+                        state_dir: None,
+                        resume: ResumeMode::Fresh,
+                        execution_mode: ExecutionMode::DryRun,
+                        max_ticks: MaxTicks::const_new::<256>(),
+                        poll_ms: PollIntervalMs::const_new::<1>(),
+                        max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+                        format: OutputFormat::Json,
+                    };
+                    let out = execute_plan_with_spawner(
+                        &opts,
+                        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                        |_| {},
+                        |_| {},
+                    );
+                    prop_assert!(out.is_ok());
+                    if let Ok(PlanExecutionOutput::DryRun(dry)) = out {
+                        prop_assert_eq!(dry.task_count.into_inner(), count);
+                        let expected_synthetic = usize::from(count > 1) * 2;
+                        prop_assert_eq!(dry.transition_count.into_inner(), count + expected_synthetic);
+                        prop_assert_eq!(dry.has_plan_fork.is_present(), count > 1);
+                        prop_assert_eq!(dry.has_plan_join.is_present(), count > 1);
+                    }
+                }
+            }
+        }
+    }
+}
