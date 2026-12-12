@@ -44,10 +44,12 @@ fn sim_01_clean_hierarchical_splice_demo_completes_with_pattern_ref_and_inline_e
             assert_eq!(rep.scope_rollup.len(), 2);
             assert_eq!(rep.scope_rollup[0].scope_id, ROOT_SCOPE_ID);
             assert_eq!(rep.scope_rollup[0].revision, RevisionId::const_new::<3>());
-            assert!(rep.scope_rollup[0].exited);
+            assert!(rep.scope_rollup[0].output_state.is_returned());
+            assert!(rep.scope_rollup[0].drain_state.is_drained());
             assert_eq!(rep.scope_rollup[0].open_jobs, 0);
             assert_eq!(rep.scope_rollup[1].scope_id, ScopeInstanceId::const_new::<2>());
-            assert!(rep.scope_rollup[1].exited);
+            assert!(rep.scope_rollup[1].output_state.is_returned());
+            assert!(rep.scope_rollup[1].drain_state.is_drained());
             assert_eq!(rep.scope_rollup[1].open_jobs, 0);
         }),
         Ok(())
@@ -319,7 +321,9 @@ fn sim_07_sixty_seed_chaos_sweep_exercises_all_fault_classes_and_passes_replay_c
                 assert_eq!(rep.splices_admitted, 2);
                 assert_eq!(rep.confluence_trials_passed, 12);
                 assert_eq!(rep.scope_rollup.len(), 2);
-                assert!(rep.scope_rollup.iter().all(|s| s.exited && s.open_jobs == 0));
+                assert!(rep.scope_rollup.iter().all(|s| {
+                    s.output_state.is_returned() && s.drain_state.is_drained() && s.open_jobs == 0
+                }));
                 crashes += rep.crashes_recovered;
                 retries += rep.retries_executed;
                 cancels += rep.cancel_races_tested;
@@ -348,7 +352,9 @@ fn sim_08_deep_three_level_concurrent_composite_isolates_scopes_and_child_splice
             report.map(|rep| {
                 assert_eq!(rep.splices_admitted, 2);
                 assert_eq!(rep.scope_rollup.len(), 5);
-                assert!(rep.scope_rollup.iter().all(|s| s.exited && s.open_jobs == 0));
+                assert!(rep.scope_rollup.iter().all(|s| {
+                    s.output_state.is_returned() && s.drain_state.is_drained() && s.open_jobs == 0
+                }));
                 assert_eq!(rep.final_context_items, expected);
                 assert_eq!(rep.confluence_trials_passed, 10);
                 total_crashes += rep.crashes_recovered;

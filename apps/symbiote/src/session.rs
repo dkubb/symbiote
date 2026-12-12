@@ -540,7 +540,8 @@ mod tests {
                 revision: RevisionId::const_new::<1>(),
                 open_jobs: 0,
                 completed_jobs: 0,
-                exited: false,
+                output_state: symbiote_kernel::ScopeOutputState::Pending,
+                drain_state: symbiote_kernel::ScopeDrainState::Active,
             };
             let ok = ScopeRollupList::try_new(vec![sample; MAX_SCOPE_ROLLUPS]);
             assert!(ok.is_ok());
@@ -779,7 +780,8 @@ mod tests {
                     assert_eq!(rep.scope_rollup.len(), 1);
                     assert_eq!(rep.scope_rollup[0].scope_id, ROOT_SCOPE_ID);
                     assert_eq!(rep.scope_rollup[0].revision, RevisionId::const_new::<2>());
-                    assert!(rep.scope_rollup[0].exited);
+                    assert!(rep.scope_rollup[0].output_state.is_returned());
+                    assert!(rep.scope_rollup[0].drain_state.is_drained());
                 }
 
                 let mut codex_runner = FakeProcessRunner::new();

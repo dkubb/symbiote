@@ -59,7 +59,11 @@ fn app_02_chaos_json_demo_emits_structured_metrics_scope_rollup_and_canonical_co
             let scopes = val["scope_rollup"].as_array();
             assert_eq!(scopes.map(Vec::len), Some(2));
             if let Some(arr) = scopes {
-                assert!(arr.iter().all(|s| s["exited"] == true && s["open_jobs"] == 0));
+                assert!(arr.iter().all(|s| {
+                    s["output_state"] == "returned"
+                        && s["drain_state"] == "drained"
+                        && s["open_jobs"] == 0
+                }));
             }
 
             let items: Vec<String> = val["final_context"]
@@ -162,7 +166,8 @@ fn app_05_run_wires_agy_and_codex_with_fake_process_runner_and_pattern_ref_splic
                 assert_eq!(val["provider"], "agy");
                 assert_eq!(val["splices_admitted"], 1);
                 assert_eq!(val["scope_rollup"][0]["revision"], 2);
-                assert_eq!(val["scope_rollup"][0]["exited"], true);
+                assert_eq!(val["scope_rollup"][0]["output_state"], "returned");
+                assert_eq!(val["scope_rollup"][0]["drain_state"], "drained");
                 assert_eq!(
                     val["final_context"],
                     json!(["ship app", "agy-plan", "agy-remediate", "agy-verify"])
@@ -275,7 +280,8 @@ fn app_06_run_wires_openresponses_over_fake_http_transport_and_curl_without_leak
                     );
                     assert_eq!(rep.scope_rollup[0].scope_id, ROOT_SCOPE_ID);
                     assert_eq!(rep.scope_rollup[0].revision, RevisionId::const_new::<1>());
-                    assert!(rep.scope_rollup[0].exited);
+                    assert!(rep.scope_rollup[0].output_state.is_returned());
+                    assert!(rep.scope_rollup[0].drain_state.is_drained());
                 }
             }
         }

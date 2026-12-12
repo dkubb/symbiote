@@ -20,7 +20,7 @@ Feature: Symbiote thin composition root CLI binary
       Given the symbiote CLI invoked with demo --seed 7 --chaos --json
       When run_cli executes symbiote_sim::run_hierarchical_splice_demo under FaultProfile::chaos
       Then the output decodes as valid JSON containing seed, ticks, accepted_events, rejected_events, splices_admitted, retries_executed, crashes_recovered, and confluence_trials_passed
-      And the scope_rollup array lists both exited ScopeInstances with zero open Jobs
+      And the scope_rollup array lists both Returned and Drained ScopeInstances with zero open Jobs
       And the final_context array equals the exact canonical Context sequence
 
   Rule: The dst subcommand executes a multi-seed chaos sweep with zero oracle failures
@@ -48,7 +48,7 @@ Feature: Symbiote thin composition root CLI binary
       Given run invocations for agy and codex with a valid goal and pre-registered remediation and fan-out-implement Patterns
       When execute_command_with drives Coordinator through Plan, a spliced PatternRef Transition, and Verify over FakeProcessRunner
       Then Coordinator admits the dynamic PatternRef Splice under a strictly greater RevisionId
-      And both providers complete with the accumulated Context and exited root ScopeRollup
+      And both providers complete with the accumulated Context and Returned, Drained root ScopeRollup
 
   Rule: The run subcommand wires openresponses with environment-resolved credentials
 
@@ -56,7 +56,7 @@ Feature: Symbiote thin composition root CLI binary
     Scenario: Injectable FakeHttpTransport and CurlHttpTransport execute openresponses Sessions without exposing secrets
       Given a run invocation for openresponses with OPENRESPONSES_BASE_URL, OPENRESPONSES_MODEL, and OPENRESPONSES_API_KEY
       When execute_session_with_worker and execute_command_with drive Coordinator over FakeHttpTransport and CurlHttpTransport
-      Then the Session completes with the accumulated Context and exited root ScopeRollup
+      Then the Session completes with the accumulated Context and Returned, Drained root ScopeRollup
       And the bearer credential never appears in CLI flags, curl argv, or rendered output
 
   Rule: CLI argument parsing fails closed on invalid or secret flags

@@ -6,13 +6,13 @@ use std::collections::VecDeque;
 
 use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, composite_step,
-    fan_out_join, sequence,
+    fan_out_join, sequence, with_terminal_branch,
 };
 use symbiote_context::{Context, ContextStore};
 use symbiote_event_log::EventId;
 use symbiote_kernel::{
     CapabilityId, ExecutionState, Fact, FailureKind, JobId, JobPhase, ROOT_SCOPE_ID,
-    RetrySafetyEvidence, RevisionId, ScopeInstanceId, SessionId,
+    RetrySafetyEvidence, RevisionId, ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId,
 };
 use symbiote_petri::{
     GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
@@ -717,4 +717,74 @@ fn rt_09_failed_event_log_persist_leaves_execution_state_unchanged_and_replayabl
         );
     });
     assert_eq!(checked, Some(()));
+}
+
+/// Bound to `spec/features/runtime.feature` (`@RT-10`).
+#[test]
+fn rt_10_nested_composite_executes_terminal_side_branch_identically_to_root() {
+    let tag = GuardTag::const_new::<1>();
+    let main_cap = CapabilityId::const_new::<1>();
+    let side_cap = CapabilityId::const_new::<2>();
+    for depth in 0usize..=2 {
+        let wf = with_terminal_branch(main_cap, side_cap)
+            .ok()
+            .and_then(|w| (0..depth).try_fold(w, |acc, _| composite_step(acc).ok()));
+        let init = Context::try_new(vec!["goal".to_owned()]).ok();
+        let checked = wf.zip(init).map(|(wf, init_ctx)| {
+            let mut coord = new_coordinator(InMemoryPatternCatalog::new(), 2);
+            assert!(coord.start_session(SessionId::const_new::<1>(), wf, init_ctx, tag).is_ok());
+
+            let mut seen = 0usize;
+            let mut completed = false;
+            let mut observed_returned_while_active = false;
+            for _ in 0..32 {
+                let outcome = coord.tick();
+                assert!(outcome.is_ok());
+                if coord.worker().dispatched.len() > seen {
+                    let job = coord.worker().dispatched[seen].job_id;
+                    coord.worker_mut().reports.push_back(WorkerReport::Started { job });
+                    coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                        job,
+                        outcome: tag,
+                        context_delta: vec![format!("step-{seen}")],
+                        expansion: None,
+                    });
+                    seen += 1;
+                }
+                if depth > 0
+                    && coord.view().scope_rollup().iter().any(|s| {
+                        s.parent.is_some()
+                            && s.output_state == ScopeOutputState::Returned
+                            && s.drain_state == ScopeDrainState::Active
+                    })
+                {
+                    observed_returned_while_active = true;
+                }
+                if outcome.map(|o| o.kind()) == Ok(TickKind::Completed) {
+                    completed = true;
+                    break;
+                }
+            }
+
+            assert!(completed, "depth={depth} should complete");
+            assert_eq!(seen, 2, "depth={depth} must execute both main and Terminal side-branch");
+            if depth > 0 {
+                assert!(
+                    observed_returned_while_active,
+                    "depth={depth} child scope should report Returned + Active while draining Terminal side-branch"
+                );
+            }
+            assert!(coord.view().scope_rollup().iter().all(|s| {
+                s.output_state == ScopeOutputState::Returned
+                    && s.drain_state == ScopeDrainState::Drained
+                    && s.open_jobs == 0
+            }));
+            assert_eq!(
+                ExecutionState::replay(coord.store().accepted())
+                    .map(|st| st.view().is_root_exited()),
+                Ok(true)
+            );
+        });
+        assert_eq!(checked, Some(()));
+    }
 }

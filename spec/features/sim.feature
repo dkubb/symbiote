@@ -13,7 +13,7 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       When run_hierarchical_splice_demo drives Coordinator through Plan, Composite Implement, Verify, and Ship
       Then Coordinator admits both the PatternRef remediation Splice and the Inline post-verification Splice
       And the root WorkflowNet reaches exit with the exact canonical Context
-      And ScopeRollup reports both the root ScopeInstance and the child Implement ScopeInstance as exited with zero open Jobs
+      And ScopeRollup reports both the root ScopeInstance and the child Implement ScopeInstance as Returned and Drained with zero open Jobs
 
   Rule: Completion reordering preserves deterministic Context join and seed reproducibility
 

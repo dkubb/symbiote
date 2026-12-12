@@ -10,8 +10,8 @@ use symbiote_event_log::{
 };
 use symbiote_kernel::{
     CapabilityId, Command, ExecutionState, Fact, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase,
-    KernelError, KernelToken, ROOT_SCOPE_ID, RetrySafetyEvidence, RevisionId, ScopeInstanceId,
-    SessionId,
+    KernelError, KernelToken, ROOT_SCOPE_ID, RetrySafetyEvidence, RevisionId, ScopeDrainState,
+    ScopeInstanceId, ScopeOutputState, SessionId,
 };
 use symbiote_petri::{
     FireError, GuardTag, InputPort, PetriNet, PlaceId, PortKind, SpliceError, Transition,
@@ -683,10 +683,16 @@ fn kernel_04_composite_enter_exit_and_concurrent_scope_isolation() -> TestResult
 
     let rollup = d.state.view().scope_rollup();
     assert_eq!(rollup.len(), 3);
-    assert!(!rollup[0].exited);
-    assert!(rollup[1].exited);
-    assert!(rollup[2].exited);
-    // Exited child scopes are skipped by ready_atomic_transitions, ready_composite_exits, and unmatched_guarded_tokens.
+    assert_eq!(rollup[0].output_state, ScopeOutputState::Pending);
+    assert_eq!(rollup[0].drain_state, ScopeDrainState::Active);
+    assert_eq!(rollup[1].output_state, ScopeOutputState::Returned);
+    assert_eq!(rollup[1].drain_state, ScopeDrainState::Drained);
+    assert_eq!(rollup[2].output_state, ScopeOutputState::Returned);
+    assert_eq!(rollup[2].drain_state, ScopeDrainState::Drained);
+    assert_eq!(d.state.view().scope_output_state(ROOT_SCOPE_ID), Some(ScopeOutputState::Pending));
+    assert_eq!(d.state.view().scope_output_state(scope2), Some(ScopeOutputState::Returned));
+    assert_eq!(d.state.view().scope_output_state(scope3), Some(ScopeOutputState::Returned));
+    // Child scopes that already returned output are skipped by ready_composite_exits, while root join stays ready.
     assert_eq!(d.state.view().ready_atomic_transitions().len(), 1);
     assert_eq!(d.state.view().ready_composite_exits(), Vec::new());
 
@@ -706,7 +712,9 @@ fn kernel_04_composite_enter_exit_and_concurrent_scope_isolation() -> TestResult
         proposed_expansion: None,
     })?;
     assert!(d.state.view().is_root_exited());
-    assert!(d.state.view().scope_rollup()[0].exited);
+    assert_eq!(d.state.view().scope_output_state(ROOT_SCOPE_ID), Some(ScopeOutputState::Returned));
+    assert_eq!(d.state.view().scope_rollup()[0].output_state, ScopeOutputState::Returned);
+    assert_eq!(d.state.view().scope_rollup()[0].drain_state, ScopeDrainState::Drained);
     Ok(())
 }
 
@@ -831,7 +839,7 @@ fn kernel_04_composite_exit_rejections() -> TestResult {
     d.ok(Command::ExitComposite { child_scope: scope2, exit_token_index: 0 })?;
     assert_eq!(
         d.reject(Command::ExitComposite { child_scope: scope2, exit_token_index: 0 })?,
-        Refusal::DomainRejected(KernelError::ScopeAlreadyExited(scope2))
+        Refusal::DomainRejected(KernelError::ScopeOutputAlreadyReturned(scope2))
     );
     assert_eq!(
         d.reject(Command::CreateJob {
@@ -840,7 +848,11 @@ fn kernel_04_composite_exit_rejections() -> TestResult {
             transition: t1,
             selected_indices: vec![0],
         })?,
-        Refusal::DomainRejected(KernelError::ScopeAlreadyExited(scope2))
+        Refusal::DomainRejected(KernelError::Petri(FireError::TokenIndexOutOfBounds {
+            place: PlaceId::const_new::<1>(),
+            index: 0,
+            available: 0,
+        }))
     );
     Ok(())
 }
@@ -2002,5 +2014,176 @@ fn kernel_11_scope_workflow_exposes_active_root_child_and_spliced_nets() -> Test
         d.state.view().scope_workflow(ROOT_SCOPE_ID).map(|wf| wf.net().transitions().len());
     assert!(post_splice_transitions > pre_splice_transitions);
     assert_eq!(d.state.view().scope_workflow(child_scope), Some(&expected_child));
+    Ok(())
+}
+
+fn nested_multi_branch_workflow(
+    g_unmatched: GuardTag,
+) -> TestResult<WorkflowNet<CapabilityId, GuardTag>> {
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let p3 = PlaceId::const_new::<3>();
+    let p4 = PlaceId::const_new::<4>();
+    let p5 = PlaceId::const_new::<5>();
+    let p6 = PlaceId::const_new::<6>();
+    let p7 = PlaceId::const_new::<7>();
+    let p8 = PlaceId::const_new::<8>();
+
+    let grandchild_wf = single_atomic_workflow(CapabilityId::const_new::<50>(), None)?;
+    let t_fork = Transition::try_atomic(
+        TransitionId::const_new::<1>(),
+        vec![InputPort::dependency(p1, None)],
+        vec![p2, p3, p4, p5],
+        CapabilityId::const_new::<10>(),
+    )?;
+    let t_side_atomic = Transition::try_atomic(
+        TransitionId::const_new::<2>(),
+        vec![InputPort::dependency(p3, None)],
+        vec![p6],
+        CapabilityId::const_new::<11>(),
+    )?;
+    let t_side_comp = Transition::try_composite(
+        TransitionId::const_new::<3>(),
+        vec![InputPort::dependency(p4, None)],
+        vec![p7],
+        grandchild_wf,
+    )?;
+    let t_side_guarded = Transition::try_atomic(
+        TransitionId::const_new::<4>(),
+        vec![InputPort::dependency(p5, Some(g_unmatched))],
+        vec![p8],
+        CapabilityId::const_new::<12>(),
+    )?;
+    let child_wf = WorkflowNet::try_new(
+        PetriNet::try_new(
+            vec![p1, p2, p3, p4, p5, p6, p7, p8],
+            vec![t_fork, t_side_atomic, t_side_comp, t_side_guarded],
+        )?,
+        p1,
+        p2,
+        vec![p6, p7, p8],
+    )?;
+
+    let root_p1 = PlaceId::const_new::<1>();
+    let root_p2 = PlaceId::const_new::<2>();
+    let root_comp = Transition::try_composite(
+        TransitionId::const_new::<1>(),
+        vec![InputPort::dependency(root_p1, None)],
+        vec![root_p2],
+        child_wf,
+    )?;
+    Ok(WorkflowNet::try_new(
+        PetriNet::try_new(vec![root_p1, root_p2], vec![root_comp])?,
+        root_p1,
+        root_p2,
+        Vec::new(),
+    )?)
+}
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-12`).
+#[test]
+fn kernel_12_child_scope_continues_remaining_work_after_output_return() -> TestResult {
+    let g1 = GuardTag::const_new::<1>();
+    let g_unmatched = GuardTag::const_new::<9>();
+    let ctx1 = ContextId::const_new::<1>();
+    let child_scope = ScopeInstanceId::const_new::<2>();
+    let grandchild_scope = ScopeInstanceId::const_new::<3>();
+    let root_wf = nested_multi_branch_workflow(g_unmatched)?;
+    let splice_wf = single_atomic_workflow(CapabilityId::const_new::<60>(), None)?;
+
+    let mut d = Driver::new();
+    d.start(1, root_wf, ctx1, g1)?;
+    d.ok(Command::EnterComposite {
+        parent_scope: ROOT_SCOPE_ID,
+        child_scope,
+        transition: TransitionId::const_new::<1>(),
+        selected_indices: vec![0],
+        entry_context_id: ctx1,
+        entry_outcome: g1,
+    })?;
+    d.run_atomic(
+        child_scope,
+        JobId::const_new::<1>(),
+        TransitionId::const_new::<1>(),
+        vec![0],
+        g1,
+        ctx1,
+    )?;
+
+    d.ok(Command::ExitComposite { child_scope, exit_token_index: 0 })?;
+    assert!(d.state.view().is_root_exited());
+    assert_eq!(d.state.view().ready_composite_exits(), Vec::new());
+    assert_eq!(
+        d.reject(Command::ExitComposite { child_scope, exit_token_index: 0 })?,
+        Refusal::DomainRejected(KernelError::ScopeOutputAlreadyReturned(child_scope))
+    );
+
+    let rollup_after_exit = d.state.view().scope_rollup();
+    assert_eq!(rollup_after_exit[0].output_state, ScopeOutputState::Returned);
+    assert_eq!(rollup_after_exit[0].drain_state, ScopeDrainState::Active);
+    assert_eq!(rollup_after_exit[1].output_state, ScopeOutputState::Returned);
+    assert_eq!(rollup_after_exit[1].drain_state, ScopeDrainState::Active);
+    assert_eq!(d.state.view().ready_atomic_transitions().len(), 1);
+    assert_eq!(d.state.view().ready_composite_entries().len(), 1);
+    assert_eq!(d.state.view().unmatched_guarded_tokens().len(), 1);
+
+    let j_side = JobId::const_new::<2>();
+    d.ok(Command::CreateJob {
+        scope: child_scope,
+        job: j_side,
+        transition: TransitionId::const_new::<2>(),
+        selected_indices: vec![0],
+    })?;
+    d.ok(Command::SubmitJob { job: j_side })?;
+    d.ok(Command::MarkRunning { job: j_side })?;
+    let splice_ev = d
+        .ok(Command::ReportSuccess {
+            job: j_side,
+            outcome: g1,
+            output_context_id: ctx1,
+            proposed_expansion: Some(splice_wf),
+        })?
+        .id();
+    assert_eq!(d.state.view().scope_rollup()[1].drain_state, ScopeDrainState::Active);
+    d.ok(Command::AdmitSplice {
+        scope: child_scope,
+        source_result_event: splice_ev,
+        new_revision: RevisionId::const_new::<2>(),
+    })?;
+    let spliced_tid = d.state.view().ready_atomic_transitions()[0].transition;
+    d.run_atomic(child_scope, JobId::const_new::<3>(), spliced_tid, vec![0], g1, ctx1)?;
+
+    d.ok(Command::EnterComposite {
+        parent_scope: child_scope,
+        child_scope: grandchild_scope,
+        transition: TransitionId::const_new::<3>(),
+        selected_indices: vec![0],
+        entry_context_id: ctx1,
+        entry_outcome: g1,
+    })?;
+    d.run_atomic(
+        grandchild_scope,
+        JobId::const_new::<4>(),
+        TransitionId::const_new::<1>(),
+        vec![0],
+        g1,
+        ctx1,
+    )?;
+    assert_eq!(d.state.view().ready_composite_exits(), vec![(grandchild_scope, 0)]);
+    assert_eq!(d.state.view().scope_rollup()[2].output_state, ScopeOutputState::Pending);
+    assert_eq!(d.state.view().scope_rollup()[2].drain_state, ScopeDrainState::Active);
+
+    d.ok(Command::ExitComposite { child_scope: grandchild_scope, exit_token_index: 0 })?;
+    let rollup_final = d.state.view().scope_rollup();
+    assert_eq!(rollup_final[2].output_state, ScopeOutputState::Returned);
+    assert_eq!(rollup_final[2].drain_state, ScopeDrainState::Drained);
+    assert_eq!(rollup_final[1].drain_state, ScopeDrainState::Active);
+    assert_eq!(rollup_final[0].drain_state, ScopeDrainState::Active);
+
+    let mut replayed = ExecutionState::replay(d.state.event_log().accepted())?;
+    for &rejected_id in d.state.event_log().rejected() {
+        replayed.restore_rejected(rejected_id)?;
+    }
+    assert_eq!(replayed, d.state);
     Ok(())
 }

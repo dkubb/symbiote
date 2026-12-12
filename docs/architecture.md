@@ -123,10 +123,19 @@ vocabulary, enforced mechanically by `cargo xtask verify`.
 
 ## 4. Provisional Decisions Recorded for Review
 
-- **Scoped `WorkflowNet` `Terminal` branches:** Allowed at any nesting depth;
-    a `Terminal` has exactly one direct predecessor, cannot be a prerequisite
-    or `exit` contributor, and does not gate `exit`. Failure or cancellation on
-    a `Terminal` side-branch is isolated to that branch.
+- **Scoped `WorkflowNet` `Terminal` branches and output return:** Allowed at any
+    nesting depth; a `Terminal` has exactly one direct predecessor, cannot be a
+    prerequisite or `exit` contributor, and does not gate `exit`. Failure or
+    cancellation on a `Terminal` side-branch is isolated to that branch.
+    Returning a child `ScopeInstance`'s `exit` output (`ExitComposite` /
+    `ScopeOutputState::Returned`) is enforced at most once per child scope and
+    is strictly separate from work draining (`ScopeDrainState::Drained`). A
+    `ScopeInstance` continues executing remaining enabled `Transition`s, open
+    `Job`s, nested composites, pending `Splice`s, and `Terminal` side-branches
+    after returning output, so nested `WorkflowNet`s behave isomorphically to
+    the root `WorkflowNet` and concurrent `CompositeExited` events replay
+    confluently. `Coordinator::tick` reports `TickOutcome::Completed` only after
+    the root `WorkflowNet` reaches `exit` and every `ScopeInstance` has drained.
 - **Admitted `Job` phases and `InDoubt` reconciliation:** `ExecutionView::admission_count`
     counts `{Submitted, Running, InDoubt, CancelObserved}` (every post-`SubmitJob`,
     pre-terminal phase holds one admission unit so `RetryJob` genuinely frees a

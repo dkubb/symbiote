@@ -337,8 +337,8 @@ mod tests {
     use symbiote_event_log::{EventId, Proposal};
     use symbiote_kernel::{
         CapabilityId, Command, ExecutionState, FailureKind, INITIAL_REVISION_ID, JobId,
-        KernelError, ROOT_SCOPE_ID, RetrySafetyEvidence, RevisionId, ScopeInstanceId, ScopeRollup,
-        SessionId,
+        KernelError, ROOT_SCOPE_ID, RetrySafetyEvidence, RevisionId, ScopeDrainState,
+        ScopeInstanceId, ScopeOutputState, ScopeRollup, SessionId,
     };
     use symbiote_petri::{GuardTag, TransitionId};
     use symbiote_runtime::EventLogSnapshot;
@@ -558,7 +558,8 @@ mod tests {
                         revision: INITIAL_REVISION_ID,
                         open_jobs: 1,
                         completed_jobs: 0,
-                        exited: false,
+                        output_state: ScopeOutputState::Pending,
+                        drain_state: ScopeDrainState::Active,
                     }],
                 };
                 assert_eq!(check_fingerprint_match(&base, &base), Ok(()));
@@ -789,11 +790,10 @@ mod tests {
             WorkflowNet::try_new(net, p1, p4, vec![p5]).ok()
         }
 
-        /// Minimal reproducer for sibling bug 1a: `CompositeExited(child_scope)`
+        /// Regression test for sibling bug 1a: `CompositeExited(child_scope)`
         /// is causally concurrent with same-scope `JobCreated(child_scope)` and
-        /// fails `verify_replay_confluence` with `KernelError::ScopeAlreadyExited`.
+        /// replays confluently across all causal linearizations.
         #[test]
-        #[ignore = "blocked on child-scope exit vs concurrent JobCreated confluence"]
         fn child_scope_exit_replays_confluently_across_concurrent_job_created() {
             let parent_wf =
                 build_fork_with_side_terminal(None).and_then(|c| composite_step(c).ok());
@@ -854,11 +854,10 @@ mod tests {
             assert!(matches!(checked, Some(Ok(ref rep)) if rep.trials_passed == 16));
         }
 
-        /// Minimal reproducer for sibling bug 1b: `CompositeExited(child_scope)`
+        /// Regression test for sibling bug 1b: `CompositeExited(child_scope)`
         /// is causally concurrent with same-scope `CompositeEntered(child_scope)`
-        /// and fails `verify_replay_confluence` with `KernelError::ScopeAlreadyExited`.
+        /// and replays confluently across all causal linearizations.
         #[test]
-        #[ignore = "blocked on child-scope exit vs concurrent CompositeEntered confluence"]
         fn child_scope_exit_replays_confluently_across_concurrent_composite_entered() {
             let parent_wf = sequence(vec![CapabilityId::const_new::<9>()])
                 .ok()
@@ -932,11 +931,10 @@ mod tests {
             assert!(matches!(checked, Some(Ok(ref rep)) if rep.trials_passed == 16));
         }
 
-        /// Minimal reproducer for sibling bug 1c: `CompositeExited(child_scope)`
+        /// Regression test for sibling bug 1c: `CompositeExited(child_scope)`
         /// is causally concurrent with same-scope `SpliceAdmitted(child_scope)` and
-        /// fails `verify_replay_confluence` with `KernelError::ScopeAlreadyExited`.
+        /// replays confluently across all causal linearizations.
         #[test]
-        #[ignore = "blocked on child-scope exit vs concurrent SpliceAdmitted confluence"]
         fn child_scope_exit_replays_confluently_across_concurrent_splice_admitted() {
             let parent_wf =
                 build_fork_with_side_terminal(None).and_then(|c| composite_step(c).ok());

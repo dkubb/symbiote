@@ -93,3 +93,13 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       Then Coordinator returns RuntimeError::Store without mutating ExecutionState or dispatching unpersisted Jobs
       And subsequent ticks after a failed start_session stay Idle and keep the persisted EventLog replayable
       And retrying after the EventLogStore recovers completes the Session with replay parity
+
+  Rule: Nested composite ScopeInstances execute Terminal side-branches identically to the root WorkflowNet
+
+    @RT-10
+    Scenario: Coordinator drains Terminal side-branches inside nested composite ScopeInstances before Completed
+      Given a WorkflowNet built with with_terminal_branch containing a main Transition to exit and a side Transition to a Terminal Place
+      When Coordinator executes that WorkflowNet at root, wrapped in one composite_step, and wrapped in two nested composite_steps
+      Then every nesting depth dispatches and completes both the main Job and the Terminal side-branch Job before TickOutcome::Completed
+      And each nested child ScopeInstance reports ScopeOutputState::Returned with ScopeDrainState::Active while draining its side-branch
+      And every ScopeInstance reports ScopeOutputState::Returned and ScopeDrainState::Drained at Completed with replay parity

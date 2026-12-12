@@ -608,9 +608,11 @@ mod tests {
                     assert_eq!(rep.scope_rollup.len(), 2);
                     assert_eq!(rep.scope_rollup[0].scope_id, ROOT_SCOPE_ID);
                     assert_eq!(rep.scope_rollup[0].revision, RevisionId::const_new::<3>());
-                    assert!(rep.scope_rollup[0].exited);
+                    assert!(rep.scope_rollup[0].output_state.is_returned());
+                    assert!(rep.scope_rollup[0].drain_state.is_drained());
                     assert_eq!(rep.scope_rollup[1].scope_id, ScopeInstanceId::const_new::<2>());
-                    assert!(rep.scope_rollup[1].exited);
+                    assert!(rep.scope_rollup[1].output_state.is_returned());
+                    assert!(rep.scope_rollup[1].drain_state.is_drained());
                 }),
                 Ok(())
             );
@@ -690,7 +692,11 @@ mod tests {
                         assert_eq!(rep.confluence_trials_passed, 12);
                         assert_eq!(rep.final_context_items, expected_context());
                         assert_eq!(rep.scope_rollup.len(), 2);
-                        assert!(rep.scope_rollup.iter().all(|r| r.exited && r.open_jobs == 0));
+                        assert!(rep.scope_rollup.iter().all(|r| {
+                            r.output_state.is_returned()
+                                && r.drain_state.is_drained()
+                                && r.open_jobs == 0
+                        }));
                         total_crashes += rep.crashes_recovered;
                         total_retries += rep.retries_executed;
                         total_cancels += rep.cancel_races_tested;

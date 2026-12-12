@@ -26,6 +26,8 @@ docstrings. Never introduce silent synonyms.
 | `Session` | Noun | A top-level execution instance rooted at an initial `WorkflowNet` and `EventLog`. | `run`, `conversation` |
 | `Revision` | Noun | An immutable numbered version of a `Session`'s active `WorkflowNet` created by initialization or `Splice`. | `version`, `epoch` |
 | `ScopeInstance` | Noun | An isolated runtime instantiation of a `WorkflowNet` scope so concurrent invocations of a composite `Transition` do not collide. | `frame`, `call_stack` |
+| `ScopeOutputState` | Noun | A closed classification (`Pending` or `Returned`) recording whether a `ScopeInstance` has returned its `exit` output, without retiring remaining work in that scope. | `scope_closed` |
+| `ScopeDrainState` | Noun | A closed classification (`Active` or `Drained`) recording whether a `ScopeInstance` or any descendant scope still holds open `Job`s, ready transitions or exits, pending `Splice`s, or unmatched `Token`s. | `scope_retired` |
 | `Job` | Noun | A materialized execution attempt of an atomic `Transition` progressing through `Created`, `Submitted`, `Running`, and terminal outcomes. | `task_run`, `work_item` |
 | `Command` | Noun | An untrusted runtime or executor action submitted to the kernel for validation into a `WitnessedTransition`. | `action`, `intent` |
 | `WitnessedTransition` | Noun | A sealed, invariant-checked transition step produced only by kernel validation before firing the lowered `PetriNet`. | `checked_cmd`, `verified_op` |

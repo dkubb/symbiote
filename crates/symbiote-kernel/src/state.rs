@@ -11,9 +11,12 @@ use symbiote_petri::{
 
 use crate::domain::{
     CapabilityId, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase, KernelToken, ROOT_SCOPE_ID,
-    RetrySafetyEvidence, RevisionId, ScopeInstanceId, SessionId,
+    RetrySafetyEvidence, RevisionId, ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId,
 };
-use crate::proofs::{LifecycleAction, check_phase_transition, check_revision_strictly_increasing};
+use crate::proofs::{
+    LifecycleAction, ScopeAction, ScopeRole, check_phase_transition,
+    check_revision_strictly_increasing, check_scope_action,
+};
 use crate::protocol::{
     Command, CreatedJobSummary, Fact, JobRecord, KernelError, ReadyTransition, ScopeRollup,
     UnmatchedDataToken,
@@ -35,7 +38,7 @@ struct ScopeState {
     prior_workflows: BTreeMap<RevisionId, WorkflowNet<CapabilityId, GuardTag>>,
     marking: Marking<KernelToken>,
     latest_structural_event: EventId,
-    exited: bool,
+    output_state: ScopeOutputState,
 }
 
 impl ScopeState {
@@ -123,6 +126,7 @@ enum TransitionEffect {
         exit_place: PlaceId,
         exit_token_index: usize,
         parent_output_token: KernelToken,
+        next_output_state: ScopeOutputState,
     },
     UpdatePhase {
         job: JobId,
@@ -509,7 +513,7 @@ impl ExecutionState {
         transition_id: TransitionId,
         selected_indices: &[usize],
     ) -> Result<WitnessedTransition, KernelError> {
-        let scope_state = self.active_scope(scope)?;
+        let scope_state = self.scope(scope)?;
         if self.jobs.contains_key(&job) {
             return Err(KernelError::DuplicateJob(job));
         }
@@ -560,7 +564,7 @@ impl ExecutionState {
         entry_context_id: ContextId,
         entry_outcome: GuardTag,
     ) -> Result<WitnessedTransition, KernelError> {
-        let parent_state = self.active_scope(parent_scope)?;
+        let parent_state = self.scope(parent_scope)?;
         if self.scopes.contains_key(&child_scope) {
             return Err(KernelError::ScopeAlreadyExists(child_scope));
         }
@@ -617,9 +621,13 @@ impl ExecutionState {
         let Some(parent) = &child_state.parent else {
             return Err(KernelError::CannotExitRootScope);
         };
-        if child_state.exited {
-            return Err(KernelError::ScopeAlreadyExited(child_scope));
-        }
+        let Some(next_output_state) = check_scope_action(
+            child_state.output_state,
+            ScopeRole::Child,
+            ScopeAction::ExitComposite,
+        ) else {
+            return Err(KernelError::ScopeOutputAlreadyReturned(child_scope));
+        };
         let exit_place = child_state.active_workflow.exit();
         let exit_tokens = child_state.marking.tokens_at(exit_place);
         let Some(&exit_token) = exit_tokens.get(exit_token_index) else {
@@ -654,6 +662,7 @@ impl ExecutionState {
                 exit_place,
                 exit_token_index,
                 parent_output_token,
+                next_output_state,
             },
         })
     }
@@ -960,7 +969,7 @@ impl ExecutionState {
         source_result_event: EventId,
         new_revision: RevisionId,
     ) -> Result<WitnessedTransition, KernelError> {
-        let scope_state = self.active_scope(scope)?;
+        let scope_state = self.scope(scope)?;
         let Some(pending) = self.pending_expansions.get(&source_result_event) else {
             return Err(KernelError::PendingExpansionNotFound { scope, source_result_event });
         };
@@ -996,14 +1005,8 @@ impl ExecutionState {
         })
     }
 
-    fn active_scope(&self, scope: ScopeInstanceId) -> Result<&ScopeState, KernelError> {
-        let Some(scope_state) = self.scopes.get(&scope) else {
-            return Err(KernelError::UnknownScope(scope));
-        };
-        if scope_state.exited {
-            return Err(KernelError::ScopeAlreadyExited(scope));
-        }
-        Ok(scope_state)
+    fn scope(&self, scope: ScopeInstanceId) -> Result<&ScopeState, KernelError> {
+        self.scopes.get(&scope).ok_or(KernelError::UnknownScope(scope))
     }
 
     fn command_from_fact(&self, event_id: EventId, fact: &Fact) -> Result<Command, KernelError> {
@@ -1114,7 +1117,7 @@ impl ExecutionState {
         transition_id: TransitionId,
         expected_tokens: &[KernelToken],
     ) -> Result<Vec<usize>, KernelError> {
-        let scope_state = self.active_scope(scope)?;
+        let scope_state = self.scope(scope)?;
         let Some(transition) = scope_state.active_workflow.net().transition(transition_id) else {
             return Err(KernelError::Petri(FireError::UnknownTransition(transition_id)));
         };
@@ -1197,10 +1200,11 @@ impl ExecutionState {
                 exit_place,
                 exit_token_index,
                 parent_output_token,
+                next_output_state,
             } => {
                 let _ = self.scopes.entry(child_scope).and_modify(|child_state| {
                     let _ = child_state.marking.remove_at(exit_place, exit_token_index);
-                    child_state.exited = true;
+                    child_state.output_state = next_output_state;
                 });
                 let _ = self.scopes.entry(parent_scope).and_modify(|parent_state| {
                     for out_place in parent_outputs {
@@ -1276,7 +1280,7 @@ impl ExecutionState {
                 prior_workflows: BTreeMap::new(),
                 marking,
                 latest_structural_event: event_id,
-                exited: false,
+                output_state: ScopeOutputState::Pending,
             },
         ));
     }
@@ -1300,7 +1304,7 @@ impl ExecutionState {
                 prior_workflows: BTreeMap::new(),
                 marking: child_marking,
                 latest_structural_event: event_id,
-                exited: false,
+                output_state: ScopeOutputState::Pending,
             },
         ));
     }
@@ -1416,12 +1420,12 @@ impl<'a> ExecutionView<'a> {
         self.ready_transitions_by_kind(false)
     }
 
-    /// Return active child scopes holding a token on `exit` ready for `ExitComposite`.
+    /// Return child scopes awaiting output return that hold a `Token` on `exit`.
     #[must_use]
     pub fn ready_composite_exits(&self) -> Vec<(ScopeInstanceId, usize)> {
         let mut ready = Vec::new();
         for (&scope_id, scope_state) in &self.state.scopes {
-            if scope_state.parent.is_none() || scope_state.exited {
+            if scope_state.parent.is_none() || scope_state.output_state.is_returned() {
                 continue;
             }
             if scope_state.marking.count_at(scope_state.active_workflow.exit()) > 0 {
@@ -1446,9 +1450,6 @@ impl<'a> ExecutionView<'a> {
     pub fn unmatched_guarded_tokens(&self) -> Vec<UnmatchedDataToken> {
         let mut unmatched = Vec::new();
         for (&scope_id, scope_state) in &self.state.scopes {
-            if scope_state.exited {
-                continue;
-            }
             let wf = &scope_state.active_workflow;
             for (place, tokens) in scope_state.marking.places() {
                 if place == wf.exit() || wf.is_terminal(place) {
@@ -1487,6 +1488,7 @@ impl<'a> ExecutionView<'a> {
     #[must_use]
     pub fn scope_rollup(&self) -> Vec<ScopeRollup> {
         let root_exited = self.is_root_exited();
+        let active_scopes = self.active_work_scopes();
         self.state
             .scopes
             .iter()
@@ -1503,17 +1505,42 @@ impl<'a> ExecutionView<'a> {
                     }
                 }
                 let parent = scope_state.parent.as_ref().map(|p| p.parent_scope);
-                let exited = if parent.is_none() { root_exited } else { scope_state.exited };
+                let output_state = if parent.is_none() {
+                    if root_exited { ScopeOutputState::Returned } else { ScopeOutputState::Pending }
+                } else {
+                    scope_state.output_state
+                };
+                let drain_state = if active_scopes.contains(&scope_id) {
+                    ScopeDrainState::Active
+                } else {
+                    ScopeDrainState::Drained
+                };
                 ScopeRollup {
                     scope_id,
                     parent,
                     revision: scope_state.active_revision,
                     open_jobs,
                     completed_jobs,
-                    exited,
+                    output_state,
+                    drain_state,
                 }
             })
             .collect()
+    }
+
+    /// Return the current [`ScopeOutputState`] for `scope`, if it exists.
+    #[must_use]
+    pub fn scope_output_state(&self, scope: ScopeInstanceId) -> Option<ScopeOutputState> {
+        let scope_state = self.state.scopes.get(&scope)?;
+        if scope_state.parent.is_none() {
+            if self.is_root_exited() {
+                Some(ScopeOutputState::Returned)
+            } else {
+                Some(ScopeOutputState::Pending)
+            }
+        } else {
+            Some(scope_state.output_state)
+        }
     }
 
     /// Return `true` when at least one `Token` has reached the root `WorkflowNet`'s `exit` place.
@@ -1576,12 +1603,48 @@ impl<'a> ExecutionView<'a> {
         &self.state.log
     }
 
+    fn active_work_scopes(self) -> BTreeSet<ScopeInstanceId> {
+        let mut active = BTreeSet::new();
+        for job in self.state.jobs.values() {
+            if job.record.phase.is_open() {
+                let _ = active.insert(job.record.scope);
+            }
+        }
+        for ready in self.ready_atomic_transitions() {
+            let _ = active.insert(ready.scope);
+        }
+        for ready in self.ready_composite_entries() {
+            let _ = active.insert(ready.scope);
+        }
+        for (scope, _) in self.ready_composite_exits() {
+            let _ = active.insert(scope);
+        }
+        for (scope, _) in self.pending_expansions() {
+            let _ = active.insert(scope);
+        }
+        for token in self.unmatched_guarded_tokens() {
+            let _ = active.insert(token.scope);
+        }
+        let seeds: Vec<ScopeInstanceId> = active.iter().copied().collect();
+        for scope_id in seeds {
+            let mut cursor = scope_id;
+            while let Some(parent_id) = self
+                .state
+                .scopes
+                .get(&cursor)
+                .and_then(|s| s.parent.as_ref())
+                .map(|p| p.parent_scope)
+            {
+                let _ = active.insert(parent_id);
+                cursor = parent_id;
+            }
+        }
+        active
+    }
+
     fn ready_transitions_by_kind(self, atomic: bool) -> Vec<ReadyTransition> {
         let mut ready = Vec::new();
         for (&scope_id, scope_state) in &self.state.scopes {
-            if scope_state.exited {
-                continue;
-            }
             for transition in scope_state.active_workflow.net().transitions() {
                 if transition.is_atomic() != atomic {
                     continue;
@@ -1750,6 +1813,7 @@ mod tests {
         assert_eq!(view.scope_revision(ROOT_SCOPE_ID), None);
         assert_eq!(view.scope_workflow(ROOT_SCOPE_ID), None);
         assert_eq!(view.scope_marking(ROOT_SCOPE_ID), None);
+        assert_eq!(view.scope_output_state(ROOT_SCOPE_ID), None);
         assert_eq!(view.late_notifications(JobId::const_new::<1>()), &[]);
         assert_eq!(view.event_log().len(), 0);
         assert_eq!(state.event_log().len(), 0);
@@ -2472,8 +2536,13 @@ mod proptests {
                         let view = state.view();
                         if query_root {
                             prop_assert_eq!(view.scope_workflow(ROOT_SCOPE_ID), Some(&wf));
+                            prop_assert_eq!(
+                                view.scope_output_state(ROOT_SCOPE_ID),
+                                Some(crate::domain::ScopeOutputState::Pending)
+                            );
                         } else {
                             prop_assert_eq!(view.scope_workflow(other_scope), None);
+                            prop_assert_eq!(view.scope_output_state(other_scope), None);
                         }
                     }
                 }

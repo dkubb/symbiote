@@ -10,7 +10,7 @@ use symbiote_petri::{
 
 use crate::domain::{
     CapabilityId, FailureKind, JobId, JobPhase, KernelToken, RetrySafetyEvidence, RevisionId,
-    ScopeInstanceId, SessionId,
+    ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId,
 };
 
 /// Untrusted runtime or executor `Command` submitted to the kernel for validation.
@@ -345,8 +345,8 @@ pub enum KernelError {
     UnknownScope(ScopeInstanceId),
     /// Proposed child `ScopeInstanceId` already exists.
     ScopeAlreadyExists(ScopeInstanceId),
-    /// Referenced `ScopeInstanceId` has already exited.
-    ScopeAlreadyExited(ScopeInstanceId),
+    /// Referenced child `ScopeInstanceId` has already returned its composite output.
+    ScopeOutputAlreadyReturned(ScopeInstanceId),
     /// `ExitComposite` cannot target the root `ScopeInstance`.
     CannotExitRootScope,
     /// Requested `exit` token index is out of bounds for the child `ScopeInstance`.
@@ -437,8 +437,8 @@ impl fmt::Display for KernelError {
             Self::ScopeAlreadyExists(id) => {
                 write!(f, "scope instance {} already exists", id.as_u64())
             }
-            Self::ScopeAlreadyExited(id) => {
-                write!(f, "scope instance {} has already exited", id.as_u64())
+            Self::ScopeOutputAlreadyReturned(id) => {
+                write!(f, "scope instance {} has already returned composite output", id.as_u64())
             }
             Self::CannotExitRootScope => f.write_str("cannot exit root scope via ExitComposite"),
             Self::MissingExitToken { scope, index, available } => write!(
@@ -568,8 +568,10 @@ pub struct ScopeRollup {
     pub open_jobs: usize,
     /// Number of terminal (`Succeeded`, `Failed`, `Cancelled`, `Retried`) `Job`s in this scope.
     pub completed_jobs: usize,
-    /// `true` when this child scope exited via `ExitComposite`, or when root `exit` holds a `Token`.
-    pub exited: bool,
+    /// Output-return state of this `ScopeInstance` (`Pending` or `Returned`).
+    pub output_state: ScopeOutputState,
+    /// Work-drain state of this `ScopeInstance` (`Active` or `Drained`).
+    pub drain_state: ScopeDrainState,
 }
 
 /// Read-only derived state of one materialized `Job`.
@@ -719,7 +721,7 @@ mod tests {
                 KernelError::SessionNotStarted,
                 KernelError::UnknownScope(scope),
                 KernelError::ScopeAlreadyExists(scope),
-                KernelError::ScopeAlreadyExited(scope),
+                KernelError::ScopeOutputAlreadyReturned(scope),
                 KernelError::CannotExitRootScope,
                 KernelError::MissingExitToken { scope, index: 0, available: 0 },
                 KernelError::UnknownJob(job),

@@ -182,7 +182,7 @@ pub enum TickOutcome {
         /// Human-readable refusal reason recorded in [`EventLogStore`].
         reason: String,
     },
-    /// Root `WorkflowNet` exited and zero open `Job`s remain.
+    /// Root `WorkflowNet` returned exit output and zero open `Job`s, ready work, or unmatched `Token`s remain.
     Completed(Vec<KernelToken>),
     /// Admitted `Job`s or exhausted capacity prevent submitting additional `Job`s.
     Blocked {

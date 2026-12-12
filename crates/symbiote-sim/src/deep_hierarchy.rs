@@ -370,7 +370,11 @@ mod tests {
                     assert_eq!(rep.scope_rollup.len(), 5);
                     assert_eq!(rep.scope_rollup[0].scope_id, ROOT_SCOPE_ID);
                     assert_eq!(rep.scope_rollup[0].revision, RevisionId::const_new::<1>());
-                    assert!(rep.scope_rollup.iter().all(|s| s.exited && s.open_jobs == 0));
+                    assert!(rep.scope_rollup.iter().all(|s| {
+                        s.output_state.is_returned()
+                            && s.drain_state.is_drained()
+                            && s.open_jobs == 0
+                    }));
                     let spliced_children = rep
                         .scope_rollup
                         .iter()
@@ -392,7 +396,11 @@ mod tests {
                     report.map(|rep| {
                         assert_eq!(rep.splices_admitted, 2);
                         assert_eq!(rep.scope_rollup.len(), 5);
-                        assert!(rep.scope_rollup.iter().all(|s| s.exited && s.open_jobs == 0));
+                        assert!(rep.scope_rollup.iter().all(|s| {
+                            s.output_state.is_returned()
+                                && s.drain_state.is_drained()
+                                && s.open_jobs == 0
+                        }));
                         assert_eq!(rep.final_context_items, expected_context());
                         total_crashes += rep.crashes_recovered;
                         total_retries += rep.retries_executed;
@@ -438,7 +446,9 @@ mod proptests {
                     prop_assert_eq!(rep.final_context_items, expected);
                     prop_assert_eq!(rep.splices_admitted, 2);
                     prop_assert_eq!(rep.scope_rollup.len(), 5);
-                    prop_assert!(rep.scope_rollup.iter().all(|s| s.exited && s.open_jobs == 0));
+                    prop_assert!(rep.scope_rollup.iter().all(|s| s.output_state.is_returned()
+                        && s.drain_state.is_drained()
+                        && s.open_jobs == 0));
                 }
             }
         }

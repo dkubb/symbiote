@@ -52,7 +52,7 @@ Feature: Lowered Petri execution authority and replayable kernel state
       And scope_rollup reports open and completed counts for root and both child scopes
       When each child ScopeInstance finishes its internal atomic Job and executes ExitComposite
       Then ExitComposite emits each child exit Token onto the parent Composite Transition output Place
-      And both child scopes report exited equal to true in scope_rollup
+      And both child scopes report ScopeOutputState::Returned and ScopeDrainState::Drained in scope_rollup
 
   Rule: Dynamic Splice advances RevisionId strictly and transports open work safely
 
@@ -141,3 +141,14 @@ Feature: Lowered Petri execution authority and replayable kernel state
       Then ExecutionView::scope_workflow returns the active WorkflowNet for ROOT_SCOPE_ID and the child ScopeInstance
       And ExecutionView::scope_workflow reflects the spliced WorkflowNet after AdmitSplice
       And ExecutionView::scope_workflow returns None for an unknown ScopeInstanceId
+
+  Rule: Returning composite output enforces at-most-once exit without retiring remaining scope work
+
+    @KERNEL-12
+    Scenario: Child ScopeInstance executes remaining atomic, composite, and Splice work after ExitComposite
+      Given a child ScopeInstance whose WorkflowNet forks to exit alongside an atomic Terminal branch, a composite Terminal branch, and a guarded Terminal branch
+      When ExitComposite returns the child exit Token to the parent ScopeInstance
+      Then a second ExitComposite on that child ScopeInstance fails with KernelError::ScopeOutputAlreadyReturned
+      And scope_rollup reports ScopeOutputState::Returned and ScopeDrainState::Active for the child and root ScopeInstances
+      And CreateJob, AdmitSplice, EnterComposite, and unmatched_guarded_tokens continue to operate in that child ScopeInstance
+      And ExecutionState::replay reproduces an identical ExecutionState across all admitted Facts

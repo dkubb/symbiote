@@ -20,7 +20,8 @@ fn scope_rollup_json(rollup: &[ScopeRollup]) -> Vec<Value> {
                 "revision": scope.revision.as_u64(),
                 "open_jobs": scope.open_jobs,
                 "completed_jobs": scope.completed_jobs,
-                "exited": scope.exited,
+                "output_state": scope.output_state.as_str(),
+                "drain_state": scope.drain_state.as_str(),
             })
         })
         .collect()
@@ -48,13 +49,14 @@ fn append_scope_rollup_lines(out: &mut String, rollup: &[ScopeRollup]) {
         let parent = scope.parent.map_or_else(|| "root".to_owned(), |id| id.as_u64().to_string());
         let _ = writeln!(
             out,
-            "  - scope={} parent={} revision={} open_jobs={} completed_jobs={} exited={}",
+            "  - scope={} parent={} revision={} open_jobs={} completed_jobs={} output={} drain={}",
             scope.scope_id.as_u64(),
             parent,
             scope.revision.as_u64(),
             scope.open_jobs,
             scope.completed_jobs,
-            scope.exited,
+            scope.output_state.as_str(),
+            scope.drain_state.as_str(),
         );
     }
 }
@@ -173,7 +175,9 @@ pub fn format_provider_schema() -> String {
 mod tests {
     use serde_json::Value;
     use symbiote_context::Context;
-    use symbiote_kernel::{ROOT_SCOPE_ID, RevisionId, ScopeInstanceId, ScopeRollup};
+    use symbiote_kernel::{
+        ROOT_SCOPE_ID, RevisionId, ScopeDrainState, ScopeInstanceId, ScopeOutputState, ScopeRollup,
+    };
     use symbiote_sim::{FaultProfile, SimSeed, run_hierarchical_splice_demo, run_seed_sweep};
 
     use super::{
@@ -256,7 +260,8 @@ mod tests {
                     revision: RevisionId::const_new::<2>(),
                     open_jobs: 0,
                     completed_jobs: 2,
-                    exited: true,
+                    output_state: ScopeOutputState::Returned,
+                    drain_state: ScopeDrainState::Drained,
                 },
                 ScopeRollup {
                     scope_id: ScopeInstanceId::const_new::<2>(),
@@ -264,7 +269,8 @@ mod tests {
                     revision: RevisionId::const_new::<1>(),
                     open_jobs: 0,
                     completed_jobs: 1,
-                    exited: true,
+                    output_state: ScopeOutputState::Returned,
+                    drain_state: ScopeDrainState::Drained,
                 },
             ]);
             assert!(final_context.is_ok());
@@ -327,7 +333,9 @@ mod proptests {
     use proptest::prelude::*;
     use serde_json::Value;
     use symbiote_context::Context;
-    use symbiote_kernel::{ROOT_SCOPE_ID, RevisionId, ScopeRollup};
+    use symbiote_kernel::{
+        ROOT_SCOPE_ID, RevisionId, ScopeDrainState, ScopeOutputState, ScopeRollup,
+    };
 
     use super::format_session_summary;
     use crate::cli::{MaxTicks, OutputFormat, ProviderChoice};
@@ -366,7 +374,8 @@ mod proptests {
                         revision: RevisionId::const_new::<1>(),
                         open_jobs: 0,
                         completed_jobs: 2,
-                        exited: true,
+                        output_state: ScopeOutputState::Returned,
+                        drain_state: ScopeDrainState::Drained,
                     }]),
                 ) {
                     let summary = SessionSummary {
