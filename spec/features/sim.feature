@@ -151,3 +151,13 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       Then Coordinator admits Fact::SpliceRejected with PlaceLimitExceeded without crashing or corrupting the active Revision
       And every Session completes cleanly under transient store faults and mid-flight Coordinator::recover
       And every EventLogSnapshot passes exhaustive fifteen-field StateFingerprint replay confluence
+
+  Rule: Parametric generated WorkflowNets satisfy differential policy equivalence and bimodal chaos
+
+    @SIM-16
+    Scenario: Randomly generated compositional WorkflowNets survive bimodal faults, hostile workers, and differential policies
+      Given a seeded constructive generator composing sequences, fan-out-joins, guarded branches, nested composites, control-only transitions, multi-port same-place joins, bounded feedback loops, and adversarial Splices
+      When run_generated_workflow_chaos executes sixty generated worlds under bimodal FaultProfile sampling, variable-latency hostile SimWorker delivery, and randomized Capacity and Ranker policies
+      Then every JobSubmitted tick passes verify_ranked_prefix and every tick preserves step invariants and EventLogStore parity
+      And every generated world matches its clean alternate-policy reference Context at root exit
+      And every mid-flight and final EventLogSnapshot passes exhaustive fifteen-field StateFingerprint replay confluence

@@ -10,6 +10,7 @@ use crate::boundary_chaos::{
 };
 use crate::deep_hierarchy::{DeepHierarchyScenario, EXPECTED_DEEP_HIERARCHY_CONTEXT};
 use crate::fault::FaultProfile;
+use crate::generator::run_generated_workflow_chaos;
 use crate::guarded_branching::{
     BranchSelection, EXPECTED_GUARDED_CONTEXT, GuardedBranchingScenario, GuardedOutcome,
     TAG_CONTROL_DENY, TAG_PATH_UNMATCHED,
@@ -69,6 +70,10 @@ pub struct ContinuousSweepMetrics {
     pub total_adapter_cancelled_jobs: usize,
     /// Total `ArtifactStore` availability fault lookups verified across all five modes.
     pub total_artifact_faults_verified: usize,
+    /// Total protocol-hostile or stale worker reports refused via `ReportRefused` in generated worlds.
+    pub total_reports_refused: usize,
+    /// Total parametric generated worlds verified for differential `(Capacity, Ranker)` equivalence.
+    pub total_generated_differential_verified: usize,
     /// Total randomized Kahn causal linearizations verified by `verify_replay_confluence`.
     pub total_confluence_trials_passed: usize,
 }
@@ -95,6 +100,8 @@ impl ContinuousSweepMetrics {
             total_adapter_timeout_failures: 0,
             total_adapter_cancelled_jobs: 0,
             total_artifact_faults_verified: 0,
+            total_reports_refused: 0,
+            total_generated_differential_verified: 0,
             total_confluence_trials_passed: 0,
         }
     }
@@ -316,6 +323,29 @@ fn run_expanded_chaos_tracks(
     metrics.total_splices_admitted += ovf_rep.splices_admitted;
     metrics.total_composite_entry_rejections += ovf_rep.composite_entry_rejections;
     metrics.total_confluence_trials_passed += ovf_rep.confluence_trials_passed;
+    run_generated_chaos_track(seed, metrics)
+}
+
+fn run_generated_chaos_track(
+    seed: SimSeed,
+    metrics: &mut ContinuousSweepMetrics,
+) -> Result<(), SimError> {
+    let gen_rep = run_generated_workflow_chaos(seed.as_u64())?;
+    if !gen_rep.differential_policy_verified {
+        return Err(SimError::Oracle(OracleError::StateMismatch {
+            field: "generated_workflow_chaos",
+        }));
+    }
+    // Counts both the chaos session and the clean differential reference session.
+    metrics.total_sessions += 2;
+    metrics.total_ticks += gen_rep.ticks;
+    metrics.total_crashes_recovered += gen_rep.crashes_recovered;
+    metrics.total_store_faults_recovered += gen_rep.store_faults_recovered;
+    metrics.total_splices_admitted += gen_rep.splices_admitted;
+    metrics.total_splices_rejected += gen_rep.splices_rejected;
+    metrics.total_reports_refused += gen_rep.reports_refused;
+    metrics.total_generated_differential_verified += 1;
+    metrics.total_confluence_trials_passed += gen_rep.confluence_trials_passed;
     Ok(())
 }
 
@@ -420,12 +450,12 @@ mod tests {
                     assert_eq!(m.seed_count, 10);
                     assert_eq!(m.confluence_trials_per_run, 4);
                     // Per seed: 1 demo + 1 deep + 1 overflow + 1 guarded + 6 scheduler + 1 nested-terminal
-                    // + 5 boundary tracks + 3 adapters = 19 sessions.
-                    assert_eq!(m.total_sessions, 190);
+                    // + 5 boundary tracks + 2 generated differential sessions + 3 adapters = 21 sessions.
+                    assert_eq!(m.total_sessions, 210);
                     assert!(m.total_ticks > 1000);
                     assert!(m.total_crashes_recovered > 0);
                     assert!(m.total_store_faults_recovered > 0);
-                    assert_eq!(m.total_splices_admitted, 220);
+                    assert!(m.total_splices_admitted >= 220);
                     assert!(m.total_splices_rejected >= 30);
                     assert_eq!(m.total_composite_entry_rejections, 20);
                     assert!(m.total_retries_executed > 0);
@@ -437,7 +467,9 @@ mod tests {
                     assert!(m.total_adapter_timeout_failures > 0);
                     assert!(m.total_adapter_cancelled_jobs > 0);
                     assert_eq!(m.total_artifact_faults_verified, 500);
-                    assert!(m.total_confluence_trials_passed >= 760);
+                    assert!(m.total_reports_refused > 0);
+                    assert_eq!(m.total_generated_differential_verified, 10);
+                    assert!(m.total_confluence_trials_passed >= 920);
                 }),
                 Ok(())
             );

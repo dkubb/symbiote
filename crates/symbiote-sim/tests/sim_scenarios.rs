@@ -19,9 +19,9 @@ use symbiote_sim::{
     EXPECTED_GUARDED_CONTEXT, EXPECTED_SCHEDULER_CONTEXT, FaultProfile, GuardedOutcome,
     InvariantOracle, Percent, SimSeed, SimWorker, TAG_CONTROL_DENY, TAG_PATH_UNMATCHED,
     run_artifact_store_chaos, run_cli_adapter_chaos, run_concurrent_splice_overflow_chaos,
-    run_continuous_sweep, run_deep_hierarchy_scenario, run_guarded_branching_scenario,
-    run_hierarchical_splice_demo, run_llm_adapter_chaos, run_scheduler_stress_scenario,
-    run_seed_sweep, verify_replay_confluence,
+    run_continuous_sweep, run_deep_hierarchy_scenario, run_generated_workflow_chaos,
+    run_guarded_branching_scenario, run_hierarchical_splice_demo, run_llm_adapter_chaos,
+    run_scheduler_stress_scenario, run_seed_sweep, verify_replay_confluence,
 };
 
 fn canonical_context() -> Vec<String> {
@@ -497,7 +497,7 @@ fn sim_12_cli_and_openresponses_adapters_survive_seeded_chaos_and_coordinator_re
         let mut cap = 0usize;
         let mut cancels = 0usize;
         let mut blocked = 0usize;
-        for seed in 1u64..=16 {
+        for seed in 1u64..=32 {
             let report = run_cli_adapter_chaos(seed, provider, FaultProfile::chaos());
             assert_eq!(
                 report.map(|rep| {
@@ -523,7 +523,7 @@ fn sim_12_cli_and_openresponses_adapters_survive_seeded_chaos_and_coordinator_re
     let mut llm_timeout = 0usize;
     let mut llm_cancel = 0usize;
     let mut llm_blocked = 0usize;
-    for seed in 1u64..=20 {
+    for seed in 1u64..=32 {
         let report = run_llm_adapter_chaos(seed, FaultProfile::chaos());
         assert_eq!(
             report.map(|rep| {
@@ -553,8 +553,8 @@ fn sim_13_continuous_multi_scenario_sweep_verifies_all_worlds_under_chaos() {
     assert_eq!(
         result.map(|m| {
             assert_eq!(m.seed_count, 10);
-            assert_eq!(m.total_sessions, 190);
-            assert_eq!(m.total_splices_admitted, 220);
+            assert_eq!(m.total_sessions, 210);
+            assert!(m.total_splices_admitted >= 220);
             assert!(m.total_splices_rejected >= 30);
             assert_eq!(m.total_composite_entry_rejections, 20);
             assert_eq!(m.total_stuck_diagnosed, 4);
@@ -568,7 +568,9 @@ fn sim_13_continuous_multi_scenario_sweep_verifies_all_worlds_under_chaos() {
             assert!(m.total_adapter_timeout_failures > 0);
             assert!(m.total_adapter_cancelled_jobs > 0);
             assert_eq!(m.total_artifact_faults_verified, 500);
-            assert!(m.total_confluence_trials_passed >= 760);
+            assert!(m.total_reports_refused > 0);
+            assert_eq!(m.total_generated_differential_verified, 10);
+            assert!(m.total_confluence_trials_passed >= 920);
         }),
         Ok(())
     );
@@ -602,13 +604,17 @@ fn stress_500_seeds_all_scenarios() {
             println!("adapter_timeout_fails:      {}", m.total_adapter_timeout_failures);
             println!("adapter_cancelled_jobs:     {}", m.total_adapter_cancelled_jobs);
             println!("artifact_faults_verified:   {}", m.total_artifact_faults_verified);
+            println!("reports_refused:            {}", m.total_reports_refused);
+            println!("generated_diff_verified:    {}", m.total_generated_differential_verified);
             println!("confluence_trials_passed:   {}", m.total_confluence_trials_passed);
-            assert_eq!(m.total_sessions, 9500);
-            assert_eq!(m.total_splices_admitted, 11_000);
+            assert_eq!(m.total_sessions, 10_500);
+            assert!(m.total_splices_admitted >= 11_000);
             assert!(m.total_splices_rejected >= 1500);
             assert_eq!(m.total_composite_entry_rejections, 1000);
             assert_eq!(m.total_stuck_diagnosed, 200);
             assert_eq!(m.total_artifact_faults_verified, 25_000);
+            assert!(m.total_reports_refused > 0);
+            assert_eq!(m.total_generated_differential_verified, 500);
             assert!(m.total_crashes_recovered > 0);
             assert!(m.total_store_faults_recovered > 0);
             assert!(m.total_retries_executed > 0);
@@ -618,7 +624,7 @@ fn stress_500_seeds_all_scenarios() {
             assert!(m.total_adapter_capability_failures > 0);
             assert!(m.total_adapter_timeout_failures > 0);
             assert!(m.total_adapter_cancelled_jobs > 0);
-            assert!(m.total_confluence_trials_passed >= 38_000);
+            assert!(m.total_confluence_trials_passed >= 46_000);
         }),
         Ok(())
     );
@@ -689,4 +695,38 @@ fn sim_15_oversized_and_concurrent_splice_overflow_reject_cleanly_under_chaos() 
     }
     assert!(total_crashes > 0);
     assert!(total_store_faults > 0);
+}
+
+/// Bound to `spec/features/sim.feature` (`@SIM-16`).
+#[test]
+fn sim_16_parametric_generated_worlds_preserve_differential_policy_and_confluence() {
+    let mut total_admitted = 0usize;
+    let mut total_rejected = 0usize;
+    let mut total_refused = 0usize;
+    let mut total_crashes = 0usize;
+    let mut total_store_faults = 0usize;
+    let mut total_confluence = 0usize;
+
+    for seed in 1u64..=60 {
+        let rep = run_generated_workflow_chaos(seed);
+        assert!(rep.is_ok(), "generated world seed {seed} failed: {rep:?}");
+        if let Ok(r) = rep {
+            assert!(r.differential_policy_verified);
+            assert!(r.confluence_trials_passed >= 16);
+            assert_ne!(r.final_context_items, Vec::<String>::new());
+            total_admitted += r.splices_admitted;
+            total_rejected += r.splices_rejected;
+            total_refused += r.reports_refused;
+            total_crashes += r.crashes_recovered;
+            total_store_faults += r.store_faults_recovered;
+            total_confluence += r.confluence_trials_passed;
+        }
+    }
+
+    assert!(total_admitted > 0);
+    assert!(total_rejected > 0);
+    assert!(total_refused > 0);
+    assert!(total_crashes > 0);
+    assert!(total_store_faults > 0);
+    assert!(total_confluence >= 960);
 }
