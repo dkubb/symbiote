@@ -336,20 +336,25 @@ tasks:
 - id: T-BUG-SPLICE-CAUSALITY
   title: Fix pre-splice JobCreated/CompositeEntered pure-causes replay confluence
   description: 'Confirmed Sibling Bug 2 from T-BUG-CANCEL-CONFLUENCE sweep: pre-splice JobCreated and CompositeEntered read mutable scope.active_revision and scope.latest_structural_event without advancing structural causality, so replaying [..., SpliceAdmitted, JobCreated] fails ReplayLogMismatch under pure Fact::causes() (currently masked by synthetic Section 2 in symbiote-sim/src/oracle.rs). Fix in symbiote-kernel (prevent-by-design causal tracking or revision-pinned replay), remove synthetic Section 2 workaround from oracle.rs, un-ignore pre_splice_job_created_replays_confluently_under_pure_fact_causes, and run independent sibling sweep.'
-  status: active
+  status: completed
   assignee: antigravity:worker-bug-splice-causality
   depends_on:
   - T-BUG-SPLICE-ADMISSION
+  git_branch: dkubb/fix/splice-causality
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-splice-causality
+  git_base_revision: 7719eb8d525021b244f793f8645f946a653ace5d
+  git_head_revision: 0551a5d945083d665622988ef11e3f78790a83a1
+  evidence: 'HEAD 0551a5d945083d665622988ef11e3f78790a83a1: 4 atomic commits generalizing ScopeState structural_readers_at_current_revision (JobCreated/CompositeEntered/SpliceRejected) cited by SpliceAdmitted in BTreeSet order, removing synthetic Section 2 from oracle.rs, upgrading dedup_causes to O(n log n); 500-seed sweep passed 30000 pure-Fact::causes() confluence trials; symbiote-kernel 100.00% line/fn coverage; cargo xtask ci + deny PASS.'
 - id: T-BUG-LATE-NOTIF-CONFLUENCE
   title: Canonicalize concurrent LateNotificationRecorded ordering in ExecutionState
   description: 'Confirmed Sibling Bug 3 from T-BUG-CANCEL-CONFLUENCE sweep: concurrent LateNotificationRecorded facts on the same terminal Job commute in EventLog::is_valid_causal_order yet append in arrival order to job.late_notifications, diverging ExecutionView::late_notifications across valid linearizations. Canonicalize late_notifications ordering by EventId (or causal chain) in symbiote-kernel, add late_notifications to StateFingerprint in symbiote-sim/src/oracle.rs, un-ignore concurrent_late_notifications_converge_to_identical_view, and run independent sibling sweep.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: active
+  assignee: antigravity:worker-bug-late-notif
   depends_on:
   - T-BUG-SPLICE-CAUSALITY
 - id: T-BUG-REPORT-DURABILITY
   title: Fix Coordinator report buffering, pre-flight input check, and repeat refusal persistence
-  description: 'Confirmed sibling bugs from independent T-BUG-PERSIST-ATOMICITY sweep: (1) handle_worker_report destructively pops WorkerReport before apply_and_persist, dropping reports on transient StoreError -> buffer single-slot pending_report cleared only after Ok; (2) submit_and_dispatch runs derive_effective_input after persisting SubmitJob, wedging jobs on MissingContext/LimitExceeded -> compute DispatchedJob before SubmitJob; (3) EventLog::admit_with_persist invokes persist on non-mutating RepeatedAcceptedId/RepeatedRejectedId refusals -> skip persist for repeat refusals per @EL-04.'
+  description: 'Confirmed sibling bugs from independent T-BUG-PERSIST-ATOMICITY and T-BUG-SPLICE-ADMISSION sweeps: (1) handle_worker_report destructively pops WorkerReport before apply_and_persist -> buffer single-slot pending_report cleared only after Ok; (2) submit_and_dispatch runs derive_effective_input after SubmitJob -> compute DispatchedJob before SubmitJob AND emit Command::ReportFailure(ValidationRejected) from Created on ContextError::LimitExceeded so it cannot retry-loop; (3) EventLog::admit_with_persist invokes persist on non-mutating RepeatedAcceptedId/RepeatedRejectedId refusals -> skip persist for repeat refusals per @EL-04; (4) translate_worker_success guards phase == JobPhase::Running before catalog/context work so premature Succeeded returns ReportRefused; (5) check/harden enter_ready_composite ContextError::LimitExceeded and synchronous WorkerError::DispatchRejected so neither wedges/starves.'
   status: pending
   assignee: https://github.com/dkubb
   depends_on:
