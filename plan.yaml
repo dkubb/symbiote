@@ -654,6 +654,17 @@ tasks:
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-run-plan-cli
   git_base_revision: 748b954443f5b60418bef97765ce0ccbe1860cca
   git_head_revision: 81c54f47fbeb6406f0bd948acc40b8b979b2d03c
+- id: T-ADAPTER-CLI-EXEC-MODE
+  title: Add opt-in CliExecutionMode (read-only vs workspace-write) and --json-schema support for self-hosted run-plan
+  description: 'Dogfooding follow-up after first live 3-task agy diamond run succeeded: symbiote-adapter-cli currently hardcodes --sandbox --mode plan (agy) and --sandbox read-only (codex), which is ideal as a safe default for read-only/audit plans, but blocks symbiote run-plan from driving agy/codex to edit code and commit in task worktrees. Add (1) #[verin::closed_set] CliExecutionMode { ReadOnly, WorkspaceWrite } defaulting to ReadOnly on CliProviderConfig; (2) pass --json-schema <provider_response_json_schema> for agy when appropriate (or verified structured-output enforcement); (3) map ReadOnly -> agy --sandbox --mode plan / codex --sandbox read-only, and WorkspaceWrite -> agy --sandbox --mode accept-edits / codex --sandbox workspace-write; (4) expose opt-in --worker-mode read-only|workspace-write (default read-only) on symbiote run-plan and symbiote run, preserving 0 primitive-audit findings in apps/symbiote.'
+  status: active
+  assignee: antigravity:worker-adapter-cli-exec-mode
+  depends_on:
+  - T-RUN-PLAN-CLI
+  git_branch: dkubb/add/adapter-cli-exec-mode
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-adapter-cli-exec-mode
+  git_base_revision: b816e1f73d08c302e31b3aea760f2662faee5b2e
+  git_head_revision: b816e1f73d08c302e31b3aea760f2662faee5b2e
 - id: T-VERIFY-RATCHET
   title: Add SDLC mechanical checks to xtask verify and fix cargo-deny
   description: 'Maturity: publishable. Promote overnight SDLC ratchet candidates into xtask verify: glossary forbidden-synonym check parsed from spec/GLOSSARY.md, OSS hardcoded personal-path check (/Users/, /home/), Verus cross-crate feature-forwarding check, mod-tests-before-proptests check, and fix .cargo/deny.toml so cargo xtask deny passes green.'
