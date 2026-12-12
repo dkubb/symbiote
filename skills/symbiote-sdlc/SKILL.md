@@ -10,7 +10,7 @@ description: >-
 compatibility: Unified agent skills CLI
 metadata:
   author: dkubb
-  version: "2026-12-v1"
+  version: "2026-12-v2"
 triggers:
   - "symbiote sdlc"
   - "symbiote sop"
@@ -79,7 +79,8 @@ Report task handoffs in this exact order:
    and where the missing invariant or decision was folded into durable docs.
 1. **SDLC Friction, Preferences & Lint Candidates**: observed process/tooling
    friction, newly exposed engineering preferences, and candidate Clippy or
-   `dylint` lints (never self-applied to policy mid-task).
+   `dylint` lints recorded durably (or explicit `none observed`, never
+   self-applied to policy mid-task).
 
 ## Utilities
 
@@ -206,14 +207,14 @@ Load [`references/recursive-ratchet.md`](references/recursive-ratchet.md):
   invariant or decision into durable repo docs before closing the task.
 - Planner verifies gates first, then reviews intent alignment and cross-branch
   interface overlap (explicit converge-or-diverge decision).
-- Promote recurring friction and preferences offline through the recursive SDLC
-  ratchet: record ratified preferences in `spec/PREFERENCES.md`, automate
-  mechanical rules by ratcheting Clippy to the max and graduating custom checks
-  into `dylint` (with machine-applicable auto-fixes wherever safe, otherwise a
-  clear lint failure), backtest candidate rules against real failures where
-  feasible, obtain Dan's explicit adoption, land each promotion in its own
-  atomic commit, and bump this skill's `metadata.version` whenever governing
-  meaning changes.
+- Schedule an explicit **SDLC Ratchet** task in `plan.yaml` after every
+  milestone or vertical-slice wave so recorded friction and preferences
+  actually graduate into `spec/GLOSSARY.md`, `spec/PREFERENCES.md`,
+  `cargo xtask verify`, Clippy, or `dylint` (with machine-applicable auto-fixes
+  wherever safe, otherwise a clear lint failure). Backtest candidate rules
+  against real failures where feasible, obtain Dan's explicit adoption, land
+  each promotion in its own atomic commit, and bump this skill's
+  `metadata.version` whenever governing meaning changes.
 
 ## Validation Checklist
 

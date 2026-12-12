@@ -169,13 +169,17 @@ deterministically?"**
 Treat every friction point, repeated correction, or escaped defect as empirical
 input to the SDLC itself:
 
-1. **Capture during work (non-blocking)**: workers log friction, exposed
-   preferences, and candidate Clippy/`dylint` rules in section 5 of their
-   handoff without stopping bounded product work (unless a verification failure
-   triggers stop-the-line).
-1. **Evaluate offline**: aggregate recurring friction across tasks. Do not
-   generalize a one-off annoyance into a permanent rule unless the consequence
-   is severe.
+1. **Capture during work (durable, non-blocking)**: workers log friction,
+   exposed preferences, and candidate Clippy/`dylint` rules in section 5 of
+   their handoff (or explicitly record `none observed`) without stopping
+   bounded product work (unless a verification failure triggers stop-the-line).
+   Persist non-empty candidates into `plan.yaml` follow-up notes or tasks so
+   they survive ephemeral worker chat.
+1. **Run a post-milestone SDLC Ratchet task**: schedule an explicit
+   `T-RATCHET-*` task in `plan.yaml` at the end of every vertical-slice
+   milestone to aggregate friction across tasks and promote recurring patterns.
+   Do not generalize a one-off annoyance into a permanent rule unless the
+   consequence is severe.
 1. **Validate with an external witness**: where feasible (especially for bug
    escapes, per `surface-hardening`), backtest the proposed check or rule
    against the historical defective state before the fix and confirm it catches
