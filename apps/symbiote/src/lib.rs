@@ -10,6 +10,8 @@ mod cli;
 mod format;
 mod session;
 
+use std::sync::atomic::AtomicBool;
+
 use symbiote_adapter_cli::{
     CliProviderKind, CliWorkerPort, CommandSpec, ProcessError, ProcessOutput, ProcessRunner,
     StdProcessRunner,
@@ -22,6 +24,14 @@ struct DynProcessRunner<'a>(&'a mut dyn ProcessRunner);
 impl ProcessRunner for DynProcessRunner<'_> {
     fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
         self.0.run(spec)
+    }
+
+    fn run_cancellable(
+        &mut self,
+        spec: &CommandSpec,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<ProcessOutput>, ProcessError> {
+        self.0.run_cancellable(spec, cancelled)
     }
 }
 
@@ -312,6 +322,50 @@ mod tests {
             assert_eq!(
                 run_cli(Vec::<String>::new()),
                 Err(AppError::Parse(CliParseError::MissingSubcommand))
+            );
+        }
+    }
+
+    mod dyn_process_runner {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+
+        use symbiote_adapter_cli::{
+            CommandArgs, CommandSpec, CommandStdin, FakeProcessRunner, ProcessExit, ProcessOutput,
+            ProcessRunner, ProgramName,
+        };
+
+        use super::super::DynProcessRunner;
+
+        #[test]
+        fn forwards_run_cancellable_to_inner_runner() {
+            let mut fake = FakeProcessRunner::new();
+            fake.push_stdout("ok");
+            let shared = Arc::new(Mutex::new(fake));
+            let mut inner = Arc::clone(&shared);
+            let spec = CommandSpec {
+                program: ProgramName::AGY,
+                args: CommandArgs::empty(),
+                stdin: CommandStdin::empty(),
+                working_dir: None,
+            };
+
+            {
+                let _held = shared.lock();
+                let mut wrapper = DynProcessRunner(&mut inner);
+                let cancelled = AtomicBool::new(true);
+                assert_eq!(wrapper.run_cancellable(&spec, &cancelled), Ok(None));
+            }
+
+            let mut wrapper = DynProcessRunner(&mut inner);
+            let active = AtomicBool::new(false);
+            assert_eq!(
+                wrapper.run_cancellable(&spec, &active),
+                Ok(Some(ProcessOutput {
+                    exit: ProcessExit::SUCCESS,
+                    stdout: "ok".to_owned(),
+                    stderr: String::new(),
+                }))
             );
         }
     }
