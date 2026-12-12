@@ -7,8 +7,7 @@ use symbiote_context::{Context, ContextError, ContextId, ContextStore};
 use symbiote_event_log::{Accepted, EventId, ProducerId, Proposal, Refusal};
 use symbiote_kernel::{
     CapabilityId, Command, CompositeEntryRejectionReason, ExecutionView, Fact, FailureKind, JobId,
-    JobPhase, KernelError, KernelToken, ReadyTransition, SessionId, SpliceAdmissibility,
-    UnmatchedDataToken,
+    JobPhase, KernelError, KernelToken, ReadyTransition, SessionId, UnmatchedDataToken,
 };
 use symbiote_petri::{GuardTag, WorkflowNet};
 use symbiote_scheduler::{
@@ -484,26 +483,22 @@ where
         if let Some((scope, source_result_event)) =
             self.persisted.view().pending_expansions().into_iter().next()
         {
-            return match self
-                .persisted
-                .view()
+            let view = self.persisted.view();
+            let admissible_revision = view
                 .pending_splice_admissibility(scope, source_result_event)
-            {
-                Some(SpliceAdmissibility::Inadmissible) => self
+                .filter(|admissibility| admissibility.is_admissible())
+                .and_then(|_| view.highest_revision().next());
+            return match admissible_revision {
+                Some(new_revision) => self
+                    .apply_coordinator_command(Command::AdmitSplice {
+                        scope,
+                        source_result_event,
+                        new_revision,
+                    })
+                    .map(TickOutcome::Progressed),
+                None => self
                     .apply_coordinator_command(Command::RejectSplice { scope, source_result_event })
                     .map(TickOutcome::Progressed),
-                Some(SpliceAdmissibility::Admissible) | None => {
-                    self.env.next_revision_id().map_err(RuntimeError::Env).and_then(
-                        |new_revision| {
-                            self.apply_coordinator_command(Command::AdmitSplice {
-                                scope,
-                                source_result_event,
-                                new_revision,
-                            })
-                            .map(TickOutcome::Progressed)
-                        },
-                    )
-                }
             };
         }
 
@@ -2875,6 +2870,164 @@ mod tests {
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 assert!(coord.view().is_all_scopes_drained());
                 assert!(matches!(coord.schedule_or_diagnose(), Ok(TickOutcome::Completed(_))));
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        fn seed_state_before_max_revision(
+            wf: WorkflowNet<CapabilityId, GuardTag>,
+            exp: &WorkflowNet<CapabilityId, GuardTag>,
+            ctx_id: symbiote_context::ContextId,
+            tag: GuardTag,
+        ) -> Option<symbiote_kernel::ExecutionState> {
+            let mut state = symbiote_kernel::ExecutionState::new();
+            let mut seq = 0u64;
+            let mut step = |st: &mut symbiote_kernel::ExecutionState,
+                            cmd: symbiote_kernel::Command| {
+                seq += 1;
+                let eid = EventId::try_new(1, seq).ok()?;
+                st.apply(symbiote_event_log::Proposal::new(eid, cmd)).ok()
+            };
+            let j1 = JobId::const_new::<1>();
+            let rev_before_max =
+                symbiote_kernel::RevisionId::const_new::<9_223_372_036_854_775_806>();
+            drop(step(
+                &mut state,
+                symbiote_kernel::Command::StartSession {
+                    session: SessionId::const_new::<1>(),
+                    workflow: wf,
+                    initial_context_id: ctx_id,
+                    entry_outcome: tag,
+                },
+            )?);
+            drop(step(
+                &mut state,
+                symbiote_kernel::Command::CreateJob {
+                    scope: ROOT_SCOPE_ID,
+                    job: j1,
+                    transition: TransitionId::const_new::<1>(),
+                    selected_indices: vec![0],
+                },
+            )?);
+            drop(step(&mut state, symbiote_kernel::Command::SubmitJob { job: j1 })?);
+            drop(step(&mut state, symbiote_kernel::Command::MarkRunning { job: j1 })?);
+            let succ1 = step(
+                &mut state,
+                symbiote_kernel::Command::ReportSuccess {
+                    job: j1,
+                    outcome: tag,
+                    output_context_id: ctx_id,
+                    proposed_expansion: Some(exp.clone()),
+                },
+            )?
+            .id();
+            drop(step(
+                &mut state,
+                symbiote_kernel::Command::AdmitSplice {
+                    scope: ROOT_SCOPE_ID,
+                    source_result_event: succ1,
+                    new_revision: rev_before_max,
+                },
+            )?);
+            let next_tid = state.view().ready_atomic_transitions()[0].transition;
+            let j2 = JobId::const_new::<2>();
+            drop(step(
+                &mut state,
+                symbiote_kernel::Command::CreateJob {
+                    scope: ROOT_SCOPE_ID,
+                    job: j2,
+                    transition: next_tid,
+                    selected_indices: vec![0],
+                },
+            )?);
+            drop(step(&mut state, symbiote_kernel::Command::SubmitJob { job: j2 })?);
+            drop(step(&mut state, symbiote_kernel::Command::MarkRunning { job: j2 })?);
+            drop(step(
+                &mut state,
+                symbiote_kernel::Command::ReportSuccess {
+                    job: j2,
+                    outcome: tag,
+                    output_context_id: ctx_id,
+                    proposed_expansion: Some(exp.clone()),
+                },
+            )?);
+            Some(state)
+        }
+
+        #[test]
+        fn admit_splice_at_revision_max_retries_after_transient_store_error() {
+            let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok();
+            let exp = sequence(vec![CapabilityId::const_new::<2>()]).ok();
+            let checked = wf.zip(exp).and_then(|(wf, exp)| {
+                let tag = GuardTag::const_new::<1>();
+                let rev_before_max =
+                    symbiote_kernel::RevisionId::const_new::<9_223_372_036_854_775_806>();
+                let mut contexts = ContextStore::<String>::new();
+                let ctx_id = contexts.intern(Context::empty()).ok()?;
+                let seed_state = seed_state_before_max_revision(wf, &exp, ctx_id, tag)?;
+
+                let mut store = FailingStore::new(false, false, false);
+                for acc in seed_state.event_log().accepted() {
+                    store.persist_accepted(acc).ok()?;
+                }
+                store.fail_accept = true;
+                let mut coord = Coordinator::recover(
+                    store,
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    contexts,
+                )
+                .ok()?;
+
+                // Transient store failure during AdmitSplice at RevisionId::MAX must not burn RevisionId::MAX.
+                assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
+                assert_eq!(coord.view().highest_revision(), rev_before_max);
+                assert_eq!(coord.view().pending_expansions().len(), 1);
+
+                // Clearing store failure lets retry admit RevisionId::MAX cleanly.
+                coord.store_mut().fail_accept = false;
+                let admitted = coord.tick();
+                assert!(matches!(
+                    admitted,
+                    Ok(TickOutcome::Progressed(ref acc))
+                        if matches!(
+                            acc.payload(),
+                            Fact::SpliceAdmitted {
+                                new_revision,
+                                ..
+                            } if *new_revision == symbiote_kernel::RevisionId::MAX
+                        )
+                ));
+                assert_eq!(coord.view().highest_revision(), symbiote_kernel::RevisionId::MAX);
+
+                // Next expansion at RevisionId::MAX cleanly emits RevisionSpaceExhausted.
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                let j3 = JobId::const_new::<3>();
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j3 });
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j3,
+                    outcome: tag,
+                    context_delta: Vec::new(),
+                    expansion: Some(ExpansionProposal::Inline(exp)),
+                });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                let rejected = coord.tick();
+                assert!(matches!(
+                    rejected,
+                    Ok(TickOutcome::Progressed(ref acc))
+                        if matches!(
+                            acc.payload(),
+                            Fact::SpliceRejected {
+                                reason: symbiote_kernel::SpliceRejectionReason::RevisionSpaceExhausted,
+                                ..
+                            }
+                        )
+                ));
+                Some(())
             });
             assert_eq!(checked, Some(()));
         }
