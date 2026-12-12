@@ -17,9 +17,9 @@ use crate::domain::{
     ScopeInstanceId, ScopeOutputState, SessionId, SpliceAdmissibility, SpliceRejectionReason,
 };
 use crate::proofs::{
-    ExpansionAction, LifecycleAction, ScopeAction, ScopeRole, check_expansion_resolution,
-    check_phase_transition, check_revision_strictly_increasing, check_scope_action,
-    check_splice_admissibility,
+    DEFAULT_COMPOSITE_ENTRY_OUTCOME, ExpansionAction, LifecycleAction, ScopeAction, ScopeRole,
+    check_composite_entry_outcome, check_expansion_resolution, check_phase_transition,
+    check_revision_strictly_increasing, check_scope_action, check_splice_admissibility,
 };
 use crate::protocol::{
     Command, CompositeEntryInput, CreatedJobSummary, Fact, JobRecord, KernelError, ReadyTransition,
@@ -2176,7 +2176,10 @@ impl<'a> ExecutionView<'a> {
 }
 
 fn derive_composite_entry_outcome(consumed_pairs: &[(PortKind, KernelToken)]) -> GuardTag {
-    consumed_pairs.first().map_or(GuardTag::const_new::<1>(), |(_, token)| *token.tag())
+    check_composite_entry_outcome(
+        consumed_pairs.first().map(|(_, token)| *token.tag()),
+        DEFAULT_COMPOSITE_ENTRY_OUTCOME,
+    )
 }
 
 fn single_dependency_context_id(consumed_pairs: &[(PortKind, KernelToken)]) -> Option<ContextId> {

@@ -1,11 +1,15 @@
 //! Verus-verified lifecycle transition laws and revision ordering proofs for `symbiote-kernel`.
 
+use symbiote_petri::GuardTag;
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::{SpecNeg, View, int};
+use vstd::prelude::{Seq, SpecNeg, View, int};
 
 use crate::domain::{
     ExpansionState, FailureKind, JobPhase, RevisionId, ScopeOutputState, SpliceAdmissibility,
 };
+
+/// Default outcome `GuardTag` (`1`) derived when entering a zero-port composite `Transition`.
+pub const DEFAULT_COMPOSITE_ENTRY_OUTCOME: GuardTag = GuardTag::const_new::<1>();
 
 #[cfg(not(all(feature = "verus", verus_keep_ghost)))]
 /// Closed transition input for a materialized `Job` lifecycle check.
@@ -768,14 +772,123 @@ verin::verus! {
                 ==> (state == ExpansionState::Pending && next.spec_is_resolved()),
     {
     }
+
+    /// Canonical specification of authoritative composite entry `GuardTag` derivation
+    /// from consumed parent `Token` tags in declared input-port order.
+    ///
+    /// When at least one parent `Token` is consumed, the derived entry outcome equals
+    /// the first consumed `Token`'s `GuardTag`. When zero `Token`s are consumed, the
+    /// derived entry outcome equals `default_outcome`.
+    pub open spec fn spec_composite_entry_outcome(
+        consumed_tags: Seq<GuardTag>,
+        default_outcome: GuardTag,
+    ) -> GuardTag {
+        if consumed_tags.len() > 0 {
+            consumed_tags[0]
+        } else {
+            default_outcome
+        }
+    }
+
+    /// Canonical specification of composite entry `GuardTag` derivation from an
+    /// optional first consumed parent `Token` tag.
+    pub open spec fn spec_composite_entry_outcome_from_first(
+        first_consumed_tag: Option<GuardTag>,
+        default_outcome: GuardTag,
+    ) -> GuardTag {
+        match first_consumed_tag {
+            Some(tag) => tag,
+            None => default_outcome,
+        }
+    }
+
+    /// Derive the authoritative composite entry `GuardTag` from the optional first
+    /// consumed parent `Token` tag and `default_outcome`.
+    #[inline]
+    #[must_use]
+    pub const fn check_composite_entry_outcome(
+        first_consumed_tag: Option<GuardTag>,
+        default_outcome: GuardTag,
+    ) -> (out: GuardTag)
+        ensures
+            out == spec_composite_entry_outcome_from_first(first_consumed_tag, default_outcome),
+            first_consumed_tag matches Some(tag) ==> out == tag,
+            first_consumed_tag is None ==> out == default_outcome,
+    {
+        match first_consumed_tag {
+            Some(tag) => tag,
+            None => default_outcome,
+        }
+    }
+
+    /// Prove that deriving from `first_consumed_tag` agrees with the full port-order
+    /// `Seq<GuardTag>` specification for every consumed tag sequence.
+    pub proof fn composite_entry_outcome_first_tag_consistency(
+        consumed_tags: Seq<GuardTag>,
+        default_outcome: GuardTag,
+    )
+        ensures
+            spec_composite_entry_outcome_from_first(
+                if consumed_tags.len() > 0 {
+                    Some(consumed_tags[0])
+                } else {
+                    None
+                },
+                default_outcome,
+            ) == spec_composite_entry_outcome(consumed_tags, default_outcome),
+    {
+    }
+
+    /// Prove that non-empty composite inputs always derive the first consumed `GuardTag`
+    /// and ignore trailing input ports.
+    pub proof fn composite_entry_outcome_uses_first_and_ignores_trailing(
+        left: Seq<GuardTag>,
+        right: Seq<GuardTag>,
+        default_outcome: GuardTag,
+    )
+        requires
+            left.len() > 0,
+            right.len() > 0,
+            left[0] == right[0],
+        ensures
+            spec_composite_entry_outcome(left, default_outcome) == left[0],
+            spec_composite_entry_outcome(left, default_outcome)
+                == spec_composite_entry_outcome(right, default_outcome),
+    {
+    }
+
+    /// Prove that zero-port composite entry always derives `default_outcome`.
+    pub proof fn composite_entry_outcome_uses_default_when_empty(default_outcome: GuardTag)
+        ensures
+            spec_composite_entry_outcome(Seq::empty(), default_outcome) == default_outcome,
+    {
+    }
+
+    /// Prove that any claimed outcome differing from the authoritative derived outcome
+    /// contradicts both the non-empty first-port rule and the empty default rule.
+    pub proof fn composite_entry_outcome_rejects_forgery(
+        consumed_tags: Seq<GuardTag>,
+        default_outcome: GuardTag,
+        claimed_outcome: GuardTag,
+    )
+        requires
+            claimed_outcome != spec_composite_entry_outcome(consumed_tags, default_outcome),
+        ensures
+            consumed_tags.len() > 0 ==> claimed_outcome != consumed_tags[0],
+            consumed_tags.len() == 0 ==> claimed_outcome != default_outcome,
+    {
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use symbiote_petri::GuardTag;
+
     use super::{
-        ExpansionAction, LifecycleAction, ScopeAction, ScopeRole, TransitionOutcome,
-        check_expansion_resolution, check_phase_transition, check_revision_strictly_increasing,
-        check_scope_action, check_splice_admissibility,
+        DEFAULT_COMPOSITE_ENTRY_OUTCOME, ExpansionAction, LifecycleAction, ScopeAction, ScopeRole,
+        TransitionOutcome, check_composite_entry_outcome, check_expansion_resolution,
+        check_phase_transition, check_revision_strictly_increasing, check_scope_action,
+        check_splice_admissibility,
     };
     use crate::domain::{
         ExpansionState, FailureKind, JobPhase, RevisionId, ScopeOutputState, SpliceAdmissibility,
@@ -1162,16 +1275,26 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn check_composite_entry_outcome_prefers_first_consumed_tag_and_falls_back_to_default() {
+        let g1 = GuardTag::const_new::<1>();
+        let g7 = GuardTag::const_new::<7>();
+        assert_eq!(check_composite_entry_outcome(Some(g7), DEFAULT_COMPOSITE_ENTRY_OUTCOME), g7);
+        assert_eq!(check_composite_entry_outcome(None, DEFAULT_COMPOSITE_ENTRY_OUTCOME), g1);
+        assert_eq!(check_composite_entry_outcome(None, g7), g7);
+    }
 }
 
 #[cfg(test)]
 mod proptests {
     use proptest::prelude::*;
+    use symbiote_petri::GuardTag;
 
     use super::{
-        ExpansionAction, LifecycleAction, ScopeAction, ScopeRole, check_expansion_resolution,
-        check_phase_transition, check_revision_strictly_increasing, check_scope_action,
-        check_splice_admissibility,
+        ExpansionAction, LifecycleAction, ScopeAction, ScopeRole, check_composite_entry_outcome,
+        check_expansion_resolution, check_phase_transition, check_revision_strictly_increasing,
+        check_scope_action, check_splice_admissibility,
     };
     use crate::domain::{
         ExpansionState, FailureKind, JobPhase, RevisionId, ScopeOutputState, SpliceAdmissibility,
@@ -1305,6 +1428,18 @@ mod proptests {
                 if let Some(next) = res {
                     prop_assert!(next.is_resolved());
                 }
+            }
+        }
+
+        #[test]
+        fn composite_entry_outcome_matches_first_consumed_or_default(
+            tags in proptest::collection::vec(1u16..=1024, 0..=4),
+            default_raw in 1u16..=1024,
+        ) {
+            if let Ok(default_outcome) = GuardTag::try_new(default_raw) {
+                let first_tag = tags.first().and_then(|&raw| GuardTag::try_new(raw).ok());
+                let derived = check_composite_entry_outcome(first_tag, default_outcome);
+                prop_assert_eq!(derived, first_tag.unwrap_or(default_outcome));
             }
         }
     }
