@@ -26,6 +26,25 @@ pub struct CreatedJobCount(usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AvailableCapacity(usize);
 
+/// Validated non-zero pair of admitted and queued `Job` counts for a `Blocked` disposition.
+///
+/// Cross-field invariant enforces `admitted > 0 || queued > 0`, making
+/// `Blocked(0, 0)` unrepresentable by construction.
+#[verin::model]
+#[verin::check(
+    NoBlockedWork,
+    "blocked disposition requires at least one admitted or queued job",
+    exec = Self::check_non_empty,
+    spec = Self::spec_non_empty
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BlockedCounts {
+    /// Count of admitted in-flight `Job`s (`Submitted`, `Running`, `InDoubt`, `CancelObserved`).
+    admitted: AdmissionCount,
+    /// Count of queued `Created` `Job`s awaiting submission.
+    queued: CreatedJobCount,
+}
+
 /// Closed state indicating whether any `Created` `Job`s are queued for submission.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -150,6 +169,22 @@ verin::verus! {
             *self.as_inner()
         }
     }
+
+    impl BlockedCounts {
+        /// Specification predicate enforcing `admitted@ > 0 || queued@ > 0`.
+        pub open spec fn spec_non_empty(admitted: AdmissionCount, queued: CreatedJobCount) -> bool {
+            admitted@ > 0 || queued@ > 0
+        }
+
+        /// Executable predicate matching [`Self::spec_non_empty`].
+        #[inline]
+        fn check_non_empty(admitted: &AdmissionCount, queued: &CreatedJobCount) -> (out: bool)
+            ensures
+                out == Self::spec_non_empty(*admitted, *queued),
+        {
+            admitted.as_usize() > 0 || queued.as_usize() > 0
+        }
+    }
 }
 
 #[cfg(test)]
@@ -159,8 +194,9 @@ mod tests {
     use verin::ClosedSet;
 
     use super::{
-        AdmissionCount, AvailableCapacity, Capacity, CreatedJobCount, CreatedQueueState,
-        DispositionKind, ReadyWorkState, TieBreakKey, UnmatchedTokenState,
+        AdmissionCount, AvailableCapacity, BlockedCounts, BlockedCountsError, Capacity,
+        CreatedJobCount, CreatedQueueState, DispositionKind, ReadyWorkState, TieBreakKey,
+        UnmatchedTokenState,
     };
 
     mod admission_count {
@@ -202,6 +238,90 @@ mod tests {
             assert_eq!(max.as_usize(), 1024);
             assert_eq!(AvailableCapacity::try_new(16).map(AvailableCapacity::as_usize), Ok(16));
             assert!(AvailableCapacity::try_new(1025).is_err());
+        }
+    }
+
+    mod blocked_counts {
+        use super::*;
+
+        #[test]
+        fn accepts_non_empty_counts_and_rejects_zero_zero() {
+            let c1 = BlockedCounts::try_new(
+                AdmissionCount::const_new::<1>(),
+                CreatedJobCount::const_new::<0>(),
+            );
+            let c2 = BlockedCounts::try_new(
+                AdmissionCount::const_new::<0>(),
+                CreatedJobCount::const_new::<2>(),
+            );
+            let c3 = BlockedCounts::try_new(
+                AdmissionCount::const_new::<3>(),
+                CreatedJobCount::const_new::<4>(),
+            );
+            assert_eq!(c1.map(|c| (c.admitted().as_usize(), c.queued().as_usize())), Ok((1, 0)));
+            assert_eq!(c2.map(|c| (c.admitted().as_usize(), c.queued().as_usize())), Ok((0, 2)));
+            assert_eq!(
+                c3.map(BlockedCounts::into_parts),
+                Ok((AdmissionCount::const_new::<3>(), CreatedJobCount::const_new::<4>()))
+            );
+            assert_eq!(
+                BlockedCounts::try_new(
+                    AdmissionCount::const_new::<0>(),
+                    CreatedJobCount::const_new::<0>()
+                ),
+                Err(BlockedCountsError::NoBlockedWork)
+            );
+            assert!(
+                BlockedCounts::try_new_all(
+                    AdmissionCount::const_new::<1>(),
+                    CreatedJobCount::const_new::<0>()
+                )
+                .is_ok()
+            );
+            assert!(
+                BlockedCounts::try_new_all(
+                    AdmissionCount::const_new::<0>(),
+                    CreatedJobCount::const_new::<0>()
+                )
+                .is_err()
+            );
+            assert!(
+                BlockedCounts::try_new_all_capped(
+                    4,
+                    AdmissionCount::const_new::<0>(),
+                    CreatedJobCount::const_new::<1>()
+                )
+                .is_ok()
+            );
+            assert!(
+                BlockedCounts::try_new_all_capped(
+                    4,
+                    AdmissionCount::const_new::<0>(),
+                    CreatedJobCount::const_new::<0>()
+                )
+                .is_err()
+            );
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn round_trips_json_and_rejects_zero_zero_wire_value() {
+            let counts = BlockedCounts::try_new(
+                AdmissionCount::const_new::<2>(),
+                CreatedJobCount::const_new::<3>(),
+            );
+            assert!(counts.is_ok());
+            if let Ok(counts) = counts {
+                let encoded = serde_json::to_string(&counts);
+                assert!(encoded.is_ok());
+                if let Ok(json) = encoded {
+                    assert_eq!(serde_json::from_str::<BlockedCounts>(&json).ok(), Some(counts));
+                }
+            }
+            assert!(serde_json::from_str::<BlockedCounts>(r#"{"admitted":0,"queued":0}"#).is_err());
+            assert!(
+                serde_json::from_str::<BlockedCounts>(r#"{"admitted":65537,"queued":0}"#).is_err()
+            );
         }
     }
 
@@ -366,8 +486,8 @@ mod proptests {
     use verin::ClosedSet;
 
     use super::{
-        AdmissionCount, AvailableCapacity, Capacity, CreatedJobCount, CreatedQueueState,
-        DispositionKind, ReadyWorkState, TieBreakKey, UnmatchedTokenState,
+        AdmissionCount, AvailableCapacity, BlockedCounts, Capacity, CreatedJobCount,
+        CreatedQueueState, DispositionKind, ReadyWorkState, TieBreakKey, UnmatchedTokenState,
     };
 
     mod admission_count {
@@ -413,6 +533,31 @@ mod proptests {
                 prop_assert_eq!(res.is_ok(), expected);
                 if let Ok(val) = res {
                     prop_assert_eq!(val.as_usize(), raw);
+                }
+            }
+        }
+    }
+
+    mod blocked_counts {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn try_new_matches_non_empty_cross_field_invariant(
+                admitted_raw in 0usize..=16,
+                queued_raw in 0usize..=16,
+            ) {
+                if let (Ok(admitted), Ok(queued)) = (
+                    AdmissionCount::try_new(admitted_raw),
+                    CreatedJobCount::try_new(queued_raw),
+                ) {
+                    let expected = admitted_raw > 0 || queued_raw > 0;
+                    let built = BlockedCounts::try_new(admitted, queued);
+                    prop_assert_eq!(built.is_ok(), expected);
+                    if let Ok(counts) = built {
+                        prop_assert_eq!(*counts.admitted(), admitted);
+                        prop_assert_eq!(*counts.queued(), queued);
+                    }
                 }
             }
         }

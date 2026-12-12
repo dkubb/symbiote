@@ -4,6 +4,8 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{View, int};
 
+#[cfg(verus_keep_ghost)]
+use crate::domain::BlockedCounts;
 use crate::domain::{
     AdmissionCount, AvailableCapacity, Capacity, CreatedJobCount, CreatedQueueState,
     DispositionKind, ReadyWorkState, TieBreakKey, UnmatchedTokenState,
@@ -245,6 +247,30 @@ verin::verus! {
                         ready_work,
                     ) == DispositionKind::Waiting
                 ),
+    {
+    }
+
+    /// Prove that `DispositionKind::Blocked` guarantees non-empty [`BlockedCounts`] preconditions.
+    pub proof fn blocked_disposition_guarantees_non_empty_counts(
+        created_queue: CreatedQueueState,
+        available_capacity: int,
+        admitted: AdmissionCount,
+        created: CreatedJobCount,
+        unmatched_tokens: UnmatchedTokenState,
+        ready_work: ReadyWorkState,
+    )
+        requires
+            0 <= available_capacity,
+            (created_queue == CreatedQueueState::NonEmpty) <==> (created@ > 0),
+            spec_classify_disposition(
+                created_queue,
+                available_capacity,
+                admitted@ as int,
+                unmatched_tokens,
+                ready_work,
+            ) == DispositionKind::Blocked,
+        ensures
+            BlockedCounts::spec_non_empty(admitted, created),
     {
     }
 
