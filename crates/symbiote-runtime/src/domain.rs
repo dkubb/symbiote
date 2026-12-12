@@ -28,6 +28,30 @@ pub enum ArtifactStatus {
     Redacted,
 }
 
+/// Closed six-state classification of a single `Coordinator::tick` outcome.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TickKind {
+    /// One `Fact` was admitted to the `EventLog` and persisted.
+    #[verin(wire = "progressed")]
+    Progressed,
+    /// A worker report failed admission and its `EventId` was persisted as rejected.
+    #[verin(wire = "report_refused")]
+    ReportRefused,
+    /// Root `WorkflowNet` exited and zero open `Job`s remain.
+    #[verin(wire = "completed")]
+    Completed,
+    /// Admitted `Job`s or exhausted capacity prevent submitting additional `Job`s.
+    #[verin(wire = "blocked")]
+    Blocked,
+    /// Unmatched guarded `Token`s exist with zero ready work or open `Job`s.
+    #[verin(wire = "stuck")]
+    Stuck,
+    /// Quiescent `Session` awaiting work or `StartSession`.
+    #[verin(wire = "idle")]
+    Idle,
+}
+
 /// Compute the 32-character lowercase hexadecimal FNV-1a 128-bit digest for `bytes`.
 #[must_use]
 pub fn fnv1a_128_hex(bytes: &[u8]) -> String {
@@ -100,6 +124,28 @@ verin::verus! {
             matches!(self, Self::TransientlyUnavailable)
         }
     }
+
+    impl TickKind {
+        /// Return `true` when the tick recorded either an accepted `Fact` or a refused report.
+        #[inline]
+        #[must_use]
+        pub const fn made_progress(self) -> (out: bool)
+            ensures
+                out <==> matches!(self, TickKind::Progressed | TickKind::ReportRefused),
+        {
+            matches!(self, Self::Progressed | Self::ReportRefused)
+        }
+
+        /// Return `true` when the `Session` reached a terminal tick classification (`Completed` or `Stuck`).
+        #[inline]
+        #[must_use]
+        pub const fn is_terminal(self) -> (out: bool)
+            ensures
+                out <==> matches!(self, TickKind::Completed | TickKind::Stuck),
+        {
+            matches!(self, Self::Completed | Self::Stuck)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -108,7 +154,7 @@ mod tests {
 
     use verin::{ClosedSet, DomainType};
 
-    use super::{ArtifactDigest, ArtifactStatus, fnv1a_128_hex};
+    use super::{ArtifactDigest, ArtifactStatus, TickKind, fnv1a_128_hex};
 
     mod fnv1a_128_hex {
         use super::*;
@@ -261,6 +307,79 @@ mod tests {
             assert!(serde_json::from_str::<ArtifactStatus>("\"unknown\"").is_err());
         }
     }
+
+    mod tick_kind {
+        use super::*;
+
+        #[test]
+        fn enforces_six_state_closed_set_wire_round_trip() {
+            assert_eq!(
+                TickKind::members(),
+                &[
+                    TickKind::Progressed,
+                    TickKind::ReportRefused,
+                    TickKind::Completed,
+                    TickKind::Blocked,
+                    TickKind::Stuck,
+                    TickKind::Idle,
+                ]
+            );
+            for (idx, &kind) in TickKind::members().iter().enumerate() {
+                assert_eq!(kind.index(), idx);
+                assert_eq!(*kind.refined_index().as_inner(), idx);
+                assert_eq!(TickKind::verus_from_index(idx), Some(kind));
+                assert_eq!(TickKind::parse(kind.as_str()), Ok(kind));
+                assert_eq!(TickKind::from_str(kind.as_str()), Ok(kind));
+                assert_eq!(TickKind::verus_parse_bytes(kind.as_str().as_bytes()), Some(kind));
+                assert_eq!(kind.to_string(), kind.as_str());
+            }
+            assert_eq!(TickKind::verus_from_index(6), None);
+            assert_eq!(TickKind::verus_parse_bytes(b"unknown"), None);
+            assert!(TickKind::parse("unknown").is_err());
+            assert!(TickKind::from_str("unknown").is_err());
+        }
+
+        mod made_progress {
+            use super::*;
+
+            #[test]
+            fn returns_true_only_for_progressed_and_report_refused() {
+                assert!(TickKind::Progressed.made_progress());
+                assert!(TickKind::ReportRefused.made_progress());
+                assert!(!TickKind::Completed.made_progress());
+                assert!(!TickKind::Blocked.made_progress());
+                assert!(!TickKind::Stuck.made_progress());
+                assert!(!TickKind::Idle.made_progress());
+            }
+        }
+
+        mod is_terminal {
+            use super::*;
+
+            #[test]
+            fn returns_true_only_for_completed_and_stuck() {
+                assert!(!TickKind::Progressed.is_terminal());
+                assert!(!TickKind::ReportRefused.is_terminal());
+                assert!(TickKind::Completed.is_terminal());
+                assert!(!TickKind::Blocked.is_terminal());
+                assert!(TickKind::Stuck.is_terminal());
+                assert!(!TickKind::Idle.is_terminal());
+            }
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn round_trips_json_and_rejects_unknown_wire_values() {
+            for &kind in TickKind::members() {
+                let encoded = serde_json::to_string(&kind);
+                assert!(encoded.is_ok());
+                if let Ok(json) = encoded {
+                    assert_eq!(serde_json::from_str::<TickKind>(&json).ok(), Some(kind));
+                }
+            }
+            assert!(serde_json::from_str::<TickKind>("\"unknown\"").is_err());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -268,7 +387,7 @@ mod proptests {
     use proptest::prelude::*;
     use verin::ClosedSet;
 
-    use super::{ArtifactDigest, ArtifactStatus, fnv1a_128_hex};
+    use super::{ArtifactDigest, ArtifactStatus, TickKind, fnv1a_128_hex};
 
     mod fnv1a_128_hex {
         use super::*;
@@ -371,6 +490,51 @@ mod proptests {
                     prop_assert_eq!(
                         status.is_retryable(),
                         status == ArtifactStatus::TransientlyUnavailable
+                    );
+                }
+            }
+        }
+    }
+
+    mod tick_kind {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn index_and_wire_representation_round_trip(idx in 0usize..6) {
+                let kind = TickKind::members()[idx];
+                prop_assert_eq!(kind.index(), idx);
+                prop_assert_eq!(TickKind::verus_from_index(idx), Some(kind));
+                prop_assert_eq!(TickKind::parse(kind.as_str()), Ok(kind));
+                prop_assert_eq!(TickKind::verus_parse_bytes(kind.as_str().as_bytes()), Some(kind));
+            }
+        }
+
+        mod made_progress {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_progressed_or_report_refused(idx in 0usize..6) {
+                    let kind = TickKind::members()[idx];
+                    prop_assert_eq!(
+                        kind.made_progress(),
+                        matches!(kind, TickKind::Progressed | TickKind::ReportRefused)
+                    );
+                }
+            }
+        }
+
+        mod is_terminal {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_completed_or_stuck(idx in 0usize..6) {
+                    let kind = TickKind::members()[idx];
+                    prop_assert_eq!(
+                        kind.is_terminal(),
+                        matches!(kind, TickKind::Completed | TickKind::Stuck)
                     );
                 }
             }

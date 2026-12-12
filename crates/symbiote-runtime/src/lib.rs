@@ -9,4 +9,6 @@
 
 mod domain;
 
-pub use crate::domain::{ArtifactDigest, ArtifactDigestError, ArtifactStatus, fnv1a_128_hex};
+pub use crate::domain::{
+    ArtifactDigest, ArtifactDigestError, ArtifactStatus, TickKind, fnv1a_128_hex,
+};
