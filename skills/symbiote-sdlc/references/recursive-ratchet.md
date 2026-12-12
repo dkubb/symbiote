@@ -226,10 +226,23 @@ input to the SDLC itself:
    milestone to aggregate friction across tasks and promote recurring patterns.
    Do not generalize a one-off annoyance into a permanent rule unless the
    consequence is severe.
-1. **Validate with an external witness**: where feasible (especially for bug
-   escapes, per `surface-hardening`), backtest the proposed check or rule
-   against the historical defective state before the fix and confirm it catches
-   the failure.
+1. **Validate with a historical worktree backtest**: after any bug is found and
+   fixed (per `surface-hardening` and `daas`), ask what earlier detection
+   technique (DST generator/fault/oracle, unit or property test strategy, Verus
+   law, `xtask verify`, `ast-grep`, Clippy, or `dylint`) could have caught that
+   class of failure before it escaped, then test the hypothesis empirically:
+    1. Create a temporary detached Git worktree at the commit immediately prior
+       to the fix (`git worktree add --detach <tmp-wt> <fix-commit>~1`), before
+       the new regression test and fix existed.
+    1. Apply only the candidate earlier-detection technique inside `<tmp-wt>`
+       and run it against the historical defective state.
+    1. Record the exact failure output (or negative result) and remove the
+       temporary worktree (`git worktree remove <tmp-wt>`).
+    1. If the backtest exposes the bug cleanly (without contrived hindsight),
+       immediately add a tracked task to `plan.yaml` citing `<fix-commit>~1`
+       and the observed witness so the technique is folded into the repo and
+       SDLC. If it fails to expose the defect, discard or refine the hypothesis
+       instead of adding ceremonial checks.
 1. **Promote to the narrowest durable owner** (strongest practical layer first):
     1. Compiler/type constraint, built-in Clippy lint, or custom `dylint` lint
        (moves mechanical checking out of prompt text).

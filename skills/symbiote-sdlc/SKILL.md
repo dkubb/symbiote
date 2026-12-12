@@ -224,9 +224,11 @@ Load [`references/recursive-ratchet.md`](references/recursive-ratchet.md):
   milestone or vertical-slice wave so recorded friction and preferences
   actually graduate into `spec/GLOSSARY.md`, `spec/PREFERENCES.md`,
   `cargo xtask verify`, Clippy, or `dylint` (with machine-applicable auto-fixes
-  wherever safe, otherwise a clear lint failure). Backtest candidate rules
-  against real failures where feasible, obtain Dan's explicit adoption, land
-  each promotion in its own atomic commit, and bump this skill's
+  wherever safe, otherwise a clear lint failure). After bug fixes, test
+  candidate earlier-detection techniques (DST, unit/property tests, or gates)
+  in a temporary worktree at `<fix-commit>~1` and add proven techniques to
+  `plan.yaml` immediately. Obtain Dan's explicit adoption for policy changes,
+  land each promotion in its own atomic commit, and bump this skill's
   `metadata.version` whenever governing meaning changes.
 
 ## Validation Checklist
