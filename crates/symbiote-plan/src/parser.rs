@@ -679,6 +679,32 @@ fn push_depends_on_item(
     Ok(())
 }
 
+fn parse_depends_on_item_scalar(
+    cursor: &mut LineCursor<'_>,
+    item_line: usize,
+    raw_item: &str,
+    seq_indent: usize,
+) -> Result<String, PlanParseError> {
+    let start_trimmed = trim_yaml_ws_start(raw_item);
+    if !start_trimmed.starts_with('\'')
+        && !start_trimmed.starts_with('"')
+        && strip_inline_comment(start_trimmed).is_empty()
+    {
+        cursor.skip_ignorable();
+        if let Some((next_line, next_text)) = cursor.peek()
+            && trim_yaml_ws(next_text) != "..."
+        {
+            let next_indent = leading_spaces(next_text, next_line)?;
+            if next_indent > seq_indent {
+                cursor.advance();
+                return parse_scalar(cursor, next_line, &next_text[next_indent..], seq_indent);
+            }
+        }
+        return Ok(String::new());
+    }
+    parse_scalar(cursor, item_line, raw_item, seq_indent)
+}
+
 fn parse_depends_on_field(
     cursor: &mut LineCursor<'_>,
     line_no: usize,
@@ -735,7 +761,7 @@ fn parse_depends_on_field(
         };
         check_depends_on_cap(builder.depends_on.len(), item_line)?;
         cursor.advance();
-        let val = parse_scalar(cursor, item_line, raw_item, expected_indent + 2)?;
+        let val = parse_depends_on_item_scalar(cursor, item_line, raw_item, expected_indent)?;
         push_depends_on_item(val, item_line, &mut builder.depends_on)?;
     }
 
@@ -2064,6 +2090,76 @@ tasks:
             ));
             Ok(())
         }
+
+        #[test]
+        fn parses_block_depends_on_multiline_and_next_line_scalars() -> TestResult {
+            let doc = "\
+tasks:
+- id: T-A
+  title: Root A
+  status: completed
+- id: T-B
+  title: Root B
+  status: completed
+- id: T-C
+  title: Root C
+  status: completed
+- id: T-D
+  title: Root D
+  status: completed
+- id: T-JOIN
+  title: Multiline block depends_on items
+  status: pending
+  depends_on:
+  - |-
+   T-A
+  - \"T-\\
+   B\"
+  - |2-
+    T-C
+  - # next-line scalar after bare dash
+    T-D
+";
+            let graph = TaskGraph::from_str(doc)?;
+            let join = graph.get(&TaskId::from_str("T-JOIN")?).ok_or("missing T-JOIN")?;
+            assert_eq!(
+                join.depends_on(),
+                &[
+                    TaskId::from_str("T-A")?,
+                    TaskId::from_str("T-B")?,
+                    TaskId::from_str("T-C")?,
+                    TaskId::from_str("T-D")?,
+                ]
+            );
+            // Bare `-` with no indented scalar fails `TaskId` validation cleanly.
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-A\n  title: Empty dep\n  status: pending\n  depends_on:\n  -\n  status_after: bad\n"
+                ),
+                Err(PlanParseError::InvalidFieldValue { line: 6, field: "depends_on", .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-A\n  title: Empty dep before dots\n  status: pending\n  depends_on:\n  -\n...\n"
+                ),
+                Err(PlanParseError::InvalidFieldValue { line: 6, field: "depends_on", .. })
+            ));
+            // Dedented sibling item in `depends_on` fails as inconsistent sequence indentation;
+            // an indented `- T-2` after a plain scalar folds per YAML 1.2 and fails `TaskId`.
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  depends_on:\n    - T-0\n   - T-2\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 7, .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  depends_on:\n    - T-0\n      - T-2\n"
+                ),
+                Err(PlanParseError::InvalidFieldValue { line: 6, field: "depends_on", .. })
+            ));
+            Ok(())
+        }
     }
 
     mod invalid_documents {
@@ -2298,7 +2394,7 @@ tasks:
             ));
             assert!(matches!(
                 TaskGraph::from_str(
-                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  depends_on:\n    - T-0\n      - T-2\n"
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  depends_on:\n    - 'T-0'\n      - T-2\n"
                 ),
                 Err(PlanParseError::YamlSyntax { line: 7, .. })
             ));
