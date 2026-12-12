@@ -13,6 +13,7 @@ mod guarded_branching;
 mod oracle;
 mod rng;
 mod scenario;
+mod scheduler_stress;
 mod worker;
 
 pub use crate::deep_hierarchy::{
@@ -39,5 +40,10 @@ pub use crate::scenario::{
     CAP_AUDIT, CAP_CODE, CAP_DRAFT, CAP_INLINE_CHECK, CAP_INTEGRATE, CAP_PLAN, CAP_REMEDIATE,
     CAP_SHIP, CAP_TELEMETRY, CAP_TESTS, CAP_VERIFY, DemoScenario, EXPECTED_DEMO_CONTEXT,
     REMEDIATION_PATTERN_NAME, SimError, SimReport, run_hierarchical_splice_demo, run_seed_sweep,
+};
+pub use crate::scheduler_stress::{
+    CAP_SCHED_B1, CAP_SCHED_B2, CAP_SCHED_B3, CAP_SCHED_B4, CAP_SCHED_JOIN, CAP_SCHED_START,
+    DifferentialPolicyReport, EXPECTED_SCHEDULER_CONTEXT, PolicyRunReport, RankerKind,
+    STRESS_CAPACITIES, SchedulerStressScenario, run_scheduler_stress_scenario,
 };
 pub use crate::worker::{CancelRaceMode, CapabilityBehavior, SimWorker};

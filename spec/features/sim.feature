@@ -91,3 +91,13 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       Then each matched path executes only its single selected branch Transition without conflict and exits with only Dependency Context items
       And each unmatched GuardTag halts cleanly in TickOutcome::Stuck with the exact unmatched Token rather than hanging in Idle
       And both completed and Stuck EventLogSnapshots pass causal replay confluence
+
+  Rule: Capacity saturation and Ranker policies preserve admission bounds and canonical Context
+
+    @SIM-10
+    Scenario: Differential policy sweep across Capacity 1, 2, 4 and both Rankers preserves Context and replay confluence
+      Given a four-branch fan-out-join WorkflowNet with descending branch CapabilityId values
+      When SchedulerStressScenario executes the same seed under Capacity 1, Capacity 2, and Capacity 4 with both CausalFifoRanker and CapabilityPriorityRanker under FaultProfile::chaos
+      Then CausalFifoRanker and CapabilityPriorityRanker select distinct submission orders when Created Jobs compete for Capacity
+      And TickOutcome::Blocked triggers accurately while admission_count stays less than or equal to Capacity on every tick
+      And every policy configuration completes with the exact same canonical Context and passes causal replay confluence

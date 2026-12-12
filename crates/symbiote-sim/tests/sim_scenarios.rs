@@ -13,11 +13,13 @@ use symbiote_runtime::{
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 use symbiote_sim::{
-    BranchSelection, CAP_PLAN, CancelRaceMode, CapabilityBehavior, DemoScenario,
-    EXPECTED_DEEP_HIERARCHY_CONTEXT, EXPECTED_DEMO_CONTEXT, EXPECTED_GUARDED_CONTEXT, FaultProfile,
-    GuardedOutcome, InvariantOracle, Percent, SimSeed, SimWorker, TAG_CONTROL_DENY,
-    TAG_PATH_UNMATCHED, run_deep_hierarchy_scenario, run_guarded_branching_scenario,
-    run_hierarchical_splice_demo, run_seed_sweep, verify_replay_confluence,
+    BranchSelection, CAP_PLAN, CAP_SCHED_B1, CAP_SCHED_B2, CAP_SCHED_B3, CAP_SCHED_B4,
+    CAP_SCHED_JOIN, CAP_SCHED_START, CancelRaceMode, CapabilityBehavior, DemoScenario,
+    EXPECTED_DEEP_HIERARCHY_CONTEXT, EXPECTED_DEMO_CONTEXT, EXPECTED_GUARDED_CONTEXT,
+    EXPECTED_SCHEDULER_CONTEXT, FaultProfile, GuardedOutcome, InvariantOracle, Percent, SimSeed,
+    SimWorker, TAG_CONTROL_DENY, TAG_PATH_UNMATCHED, run_deep_hierarchy_scenario,
+    run_guarded_branching_scenario, run_hierarchical_splice_demo, run_scheduler_stress_scenario,
+    run_seed_sweep, verify_replay_confluence,
 };
 
 fn canonical_context() -> Vec<String> {
@@ -390,6 +392,64 @@ fn sim_09_guarded_branching_isolates_control_ports_and_diagnoses_stuck_cleanly()
                             if unmatched.len() == 1
                                 && *unmatched[0].token.tag() == TAG_CONTROL_DENY
                     ));
+                }
+            }),
+            Ok(())
+        );
+    }
+}
+
+/// Bound to `spec/features/sim.feature` (`@SIM-10`).
+#[test]
+fn sim_10_multi_policy_scheduler_stress_enforces_capacity_and_preserves_canonical_context() {
+    let expected: Vec<String> =
+        EXPECTED_SCHEDULER_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
+
+    // Clean run proves opposite submission ordering at Capacity 1.
+    let clean = run_scheduler_stress_scenario(1, FaultProfile::clean());
+    assert_eq!(
+        clean.map(|diff| {
+            assert_eq!(diff.runs.len(), 6);
+            assert_eq!(
+                diff.runs[0].submitted_capabilities,
+                vec![
+                    CAP_SCHED_START,
+                    CAP_SCHED_B4,
+                    CAP_SCHED_B3,
+                    CAP_SCHED_B2,
+                    CAP_SCHED_B1,
+                    CAP_SCHED_JOIN,
+                ]
+            );
+            assert_eq!(
+                diff.runs[1].submitted_capabilities,
+                vec![
+                    CAP_SCHED_START,
+                    CAP_SCHED_B1,
+                    CAP_SCHED_B2,
+                    CAP_SCHED_B3,
+                    CAP_SCHED_B4,
+                    CAP_SCHED_JOIN,
+                ]
+            );
+        }),
+        Ok(())
+    );
+
+    // Chaos sweep across seeds verifies bounds, Blocked saturation, and Context invariance.
+    for seed in 1u64..=12 {
+        let diff = run_scheduler_stress_scenario(seed, FaultProfile::chaos());
+        assert_eq!(
+            diff.map(|report| {
+                assert_eq!(report.runs.len(), 6);
+                for run in &report.runs {
+                    assert!(run.max_admitted_observed <= run.capacity.as_usize());
+                    assert!(run.blocked_ticks > 0);
+                    if run.capacity.as_usize() < 4 {
+                        assert!(run.saturated_blocked_ticks > 0);
+                    }
+                    assert_eq!(run.final_context_items, expected);
+                    assert_eq!(run.confluence_trials_passed, 8);
                 }
             }),
             Ok(())
