@@ -20,6 +20,10 @@ Verus gates over time.
     raw `ExecutionView` outputs directly without local `.sort()` or ad-hoc
     normalization that masks arrival-order divergence, and must cover every
     arrival-order-invariant `ExecutionView` accessor.
+- **Shared constructive and bimodal generators:** Place constructive and
+    bimodal `proptest` generators behind each owning crate's `proptest` feature
+    surface so crate proptests, RTI, and DST share and continuously strengthen
+    the same generators instead of duplicating static test topologies.
 - **Common DDD terms:** Prefer standard, well-known names from Petri net theory
     and event-sourced systems over bespoke terminology. Enforce one canonical
     term per concept in `spec/GLOSSARY.md` (scoped by architectural layer so

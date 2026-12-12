@@ -39,6 +39,10 @@ Rules:
 - Never mirror every Rust function in Lean. Keep day-to-day invariants in
   `verin` and Verus proofs close to the code, and add sparing Lean only when a
   cross-cutting law genuinely outgrows local Verus proofs.
+- Place constructive and bimodal generators behind each owning crate's
+  `proptest` feature surface so unit proptests, RTI, and DST share and
+  strengthen one canonical generator family rather than drifting across static
+  topologies.
 
 ## 3. Project Glossary (`spec/GLOSSARY.md`)
 
