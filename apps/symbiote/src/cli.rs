@@ -483,7 +483,11 @@ fn next_flag_value<'a>(
     flag: &'static str,
     iter: &mut core::slice::Iter<'a, String>,
 ) -> Result<&'a str, CliParseError> {
-    iter.next().map(String::as_str).ok_or(CliParseError::MissingFlagValue(flag))
+    let value = iter.next().map(String::as_str).ok_or(CliParseError::MissingFlagValue(flag))?;
+    if value.starts_with('-') {
+        return Err(CliParseError::MissingFlagValue(flag));
+    }
+    Ok(value)
 }
 
 fn parse_u64_flag(flag: &'static str, raw: &str) -> Result<u64, CliParseError> {
@@ -1477,6 +1481,45 @@ mod tests {
         }
 
         #[test]
+        fn rejects_flag_like_values_instead_of_consuming_next_flag() {
+            for flag in [
+                "--provider",
+                "--model",
+                "--capacity",
+                "--filter",
+                "--state-dir",
+                "--max-ticks",
+                "--poll-ms",
+                "--max-blocked-polls",
+            ] {
+                assert_eq!(
+                    parse_cli_args(["run-plan", "plan.yaml", flag, "--dry-run"]),
+                    Err(CliParseError::MissingFlagValue(flag))
+                );
+                assert_eq!(
+                    parse_cli_args(["run-plan", "plan.yaml", flag, "-x"]),
+                    Err(CliParseError::MissingFlagValue(flag))
+                );
+            }
+            assert_eq!(
+                parse_cli_args(["demo", "--seed", "--json"]),
+                Err(CliParseError::MissingFlagValue("--seed"))
+            );
+            for flag in ["--start-seed", "--seeds"] {
+                assert_eq!(
+                    parse_cli_args(["dst", flag, "--json"]),
+                    Err(CliParseError::MissingFlagValue(flag))
+                );
+            }
+            for flag in ["--provider", "--goal", "--model", "--base-url", "--max-ticks"] {
+                assert_eq!(
+                    parse_cli_args(["run", flag, "--json"]),
+                    Err(CliParseError::MissingFlagValue(flag))
+                );
+            }
+        }
+
+        #[test]
         fn parses_and_validates_status_args() {
             let checked = StateDirPath::from_str(".symbiote/s1").ok().map(|dir| {
                 assert_eq!(
@@ -1603,7 +1646,7 @@ mod proptests {
                 max_ticks in 1usize..=10_000,
                 json in any::<bool>(),
             ) {
-                prop_assume!(!goal.trim().is_empty());
+                prop_assume!(!goal.trim().is_empty() && !goal.starts_with('-'));
                 let provider = ProviderChoice::members()[provider_idx];
                 let expected_format = if json { OutputFormat::Json } else { OutputFormat::Text };
                 let mut args = vec![
@@ -1627,6 +1670,26 @@ mod proptests {
                             && opts.max_ticks.into_inner() == max_ticks
                             && opts.format == expected_format
                 ));
+            }
+
+            #[test]
+            fn rejects_flag_like_values_instead_of_consuming_next_flag(
+                flag_idx in 0usize..8,
+                next_flag in "-[a-zA-Z0-9-]{1,16}",
+            ) {
+                const RUN_PLAN_VALUE_FLAGS: [&str; 8] = [
+                    "--provider",
+                    "--model",
+                    "--capacity",
+                    "--filter",
+                    "--state-dir",
+                    "--max-ticks",
+                    "--poll-ms",
+                    "--max-blocked-polls",
+                ];
+                let flag = RUN_PLAN_VALUE_FLAGS[flag_idx];
+                let res = parse_cli_args(["run-plan", "plan.yaml", flag, next_flag.as_str()]);
+                prop_assert_eq!(res, Err(CliParseError::MissingFlagValue(flag)));
             }
         }
     }
