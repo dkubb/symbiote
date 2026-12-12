@@ -1,0 +1,14 @@
+//! Externalized `WorkflowNet` `Pattern` catalog, pure combinators, and JSON Schema export.
+//!
+//! This Tier 1 library builds on `symbiote-petri` to provide validated
+//! `Pattern` identifiers, JSON serialization and schema export, pure
+//! `WorkflowNet` combinators, and versioned `PatternCatalog` storage.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+mod id;
+
+pub use crate::id::PatternId;
