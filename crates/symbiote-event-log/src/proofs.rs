@@ -1,0 +1,511 @@
+//! Verus state-machine proofs for core `EventLog` laws.
+
+use vstd::prelude::*;
+
+verus! {
+    /// Ghost representation of a bounded `(producer, seq)` identifier.
+    pub ghost struct SpecEventId {
+        pub producer: int,
+        pub seq: int,
+    }
+
+    /// Ghost representation of one accepted fact in an `EventLog`.
+    pub ghost struct SpecAccepted {
+        pub id: SpecEventId,
+        pub causes: Seq<SpecEventId>,
+        pub depth: nat,
+    }
+
+    /// Ghost representation of an `EventLog` state.
+    pub ghost struct SpecEventLog {
+        pub accepted: Seq<SpecAccepted>,
+        pub rejected: Set<SpecEventId>,
+    }
+
+    /// One valid transition step on `EventLog`.
+    pub ghost enum SpecStep {
+        Accept(SpecAccepted),
+        Reject(SpecEventId),
+    }
+}
+
+verin::verus! {
+
+    /// Return `true` when `id` appears strictly before `bound` in `accepted`.
+    pub open spec fn spec_appears_before(
+        accepted: Seq<SpecAccepted>,
+        bound: int,
+        id: SpecEventId,
+    ) -> bool {
+        exists|j: int| 0 <= j < bound && (#[trigger] accepted[j]).id == id
+    }
+
+    /// Return `true` when `id` appears anywhere in `accepted`.
+    pub open spec fn spec_contains_accepted(
+        accepted: Seq<SpecAccepted>,
+        id: SpecEventId,
+    ) -> bool {
+        spec_appears_before(accepted, accepted.len() as int, id)
+    }
+
+    /// Return `true` when every accepted fact has a unique identifier.
+    pub open spec fn spec_unique_accepted_ids(accepted: Seq<SpecAccepted>) -> bool {
+        forall|i: int, j: int|
+            0 <= i < accepted.len() && 0 <= j < accepted.len() && i != j ==>
+                (#[trigger] accepted[i]).id != (#[trigger] accepted[j]).id
+    }
+
+    /// Return `true` when accepted and rejected identifier sets are disjoint.
+    pub open spec fn spec_accepted_rejected_disjoint(log: SpecEventLog) -> bool {
+        forall|i: int|
+            0 <= i < log.accepted.len() ==>
+                !log.rejected.contains((#[trigger] log.accepted[i]).id)
+    }
+
+    /// Return `true` when every declared cause appears strictly earlier.
+    pub open spec fn spec_causally_closed(accepted: Seq<SpecAccepted>) -> bool {
+        forall|i: int, k: int|
+            0 <= i < accepted.len() && 0 <= k < (#[trigger] accepted[i]).causes.len() ==>
+                spec_appears_before(accepted, i, #[trigger] accepted[i].causes[k])
+    }
+
+    /// Return `true` when accepted fact `i` carries its exact causal depth.
+    pub open spec fn spec_valid_depth_at(accepted: Seq<SpecAccepted>, i: int) -> bool {
+        if accepted[i].causes.len() == 0 {
+            accepted[i].depth == 0
+        } else {
+            (forall|k: int, j: int|
+                0 <= k < accepted[i].causes.len()
+                && 0 <= j < i
+                && (#[trigger] accepted[j]).id == (#[trigger] accepted[i].causes[k]) ==>
+                    accepted[j].depth < accepted[i].depth)
+            && (exists|k: int, j: int|
+                0 <= k < accepted[i].causes.len()
+                && 0 <= j < i
+                && (#[trigger] accepted[j]).id == (#[trigger] accepted[i].causes[k])
+                && accepted[i].depth == accepted[j].depth + 1)
+        }
+    }
+
+    /// Return `true` when every accepted fact carries its exact causal depth.
+    pub open spec fn spec_depths_exact(accepted: Seq<SpecAccepted>) -> bool {
+        forall|i: int|
+            0 <= i < accepted.len() ==> #[trigger] spec_valid_depth_at(accepted, i)
+    }
+
+    /// Return `true` when `anc` is `accepted[idx]` or a transitive ancestor of it.
+    pub open spec fn spec_in_causal_cone(
+        accepted: Seq<SpecAccepted>,
+        anc: SpecEventId,
+        idx: int,
+    ) -> bool
+        decreases idx,
+    {
+        0 <= idx < accepted.len()
+        && (
+            accepted[idx].id == anc
+            || exists|k: int, j: int|
+                0 <= k < accepted[idx].causes.len()
+                && 0 <= j < idx
+                && (#[trigger] accepted[j]).id == (#[trigger] accepted[idx].causes[k])
+                && spec_in_causal_cone(accepted, anc, j)
+        )
+    }
+
+    /// Return `true` when every same-producer ancestor has strictly smaller sequence.
+    pub open spec fn spec_same_producer_monotonic(accepted: Seq<SpecAccepted>) -> bool {
+        forall|i: int, k: int, j: int, anc: SpecEventId|
+            0 <= i < accepted.len()
+            && 0 <= k < accepted[i].causes.len()
+            && 0 <= j < i
+            && (#[trigger] accepted[j]).id == (#[trigger] accepted[i].causes[k])
+            && #[trigger] spec_in_causal_cone(accepted, anc, j)
+            && anc.producer == accepted[i].id.producer ==>
+                anc.seq < accepted[i].id.seq
+    }
+
+    /// Combined well-formedness invariant for an `EventLog`.
+    pub open spec fn spec_log_wf(log: SpecEventLog) -> bool {
+        spec_unique_accepted_ids(log.accepted)
+        && spec_accepted_rejected_disjoint(log)
+        && spec_causally_closed(log.accepted)
+        && spec_depths_exact(log.accepted)
+        && spec_same_producer_monotonic(log.accepted)
+    }
+
+    /// Empty `EventLog` state.
+    pub open spec fn spec_empty_log() -> SpecEventLog {
+        SpecEventLog {
+            accepted: Seq::empty(),
+            rejected: Set::empty(),
+        }
+    }
+
+    /// Precondition authorizing admission of `item` into `log`.
+    pub open spec fn spec_can_accept(log: SpecEventLog, item: SpecAccepted) -> bool {
+        !spec_contains_accepted(log.accepted, item.id)
+        && !log.rejected.contains(item.id)
+        && (forall|k: int|
+            0 <= k < item.causes.len() ==>
+                spec_contains_accepted(log.accepted, #[trigger] item.causes[k]))
+        && (if item.causes.len() == 0 {
+            item.depth == 0
+        } else {
+            (forall|k: int, j: int|
+                0 <= k < item.causes.len()
+                && 0 <= j < log.accepted.len()
+                && (#[trigger] log.accepted[j]).id == (#[trigger] item.causes[k]) ==>
+                    log.accepted[j].depth < item.depth)
+            && (exists|k: int, j: int|
+                0 <= k < item.causes.len()
+                && 0 <= j < log.accepted.len()
+                && (#[trigger] log.accepted[j]).id == (#[trigger] item.causes[k])
+                && item.depth == log.accepted[j].depth + 1)
+        })
+        && (forall|k: int, j: int, anc: SpecEventId|
+            0 <= k < item.causes.len()
+            && 0 <= j < log.accepted.len()
+            && (#[trigger] log.accepted[j]).id == (#[trigger] item.causes[k])
+            && #[trigger] spec_in_causal_cone(log.accepted, anc, j)
+            && anc.producer == item.id.producer ==>
+                anc.seq < item.id.seq)
+    }
+
+    /// State transition appending an admitted fact.
+    pub open spec fn spec_accept(log: SpecEventLog, item: SpecAccepted) -> SpecEventLog {
+        SpecEventLog {
+            accepted: log.accepted.push(item),
+            rejected: log.rejected,
+        }
+    }
+
+    /// State transition permanently consuming a rejected identifier.
+    pub open spec fn spec_reject(log: SpecEventLog, id: SpecEventId) -> SpecEventLog {
+        SpecEventLog {
+            accepted: log.accepted,
+            rejected: log.rejected.insert(id),
+        }
+    }
+
+    /// Return `true` when `step` is permitted from `log`.
+    pub open spec fn spec_step_allowed(log: SpecEventLog, step: SpecStep) -> bool {
+        match step {
+            SpecStep::Accept(item) => spec_can_accept(log, item),
+            SpecStep::Reject(id) => !spec_contains_accepted(log.accepted, id),
+        }
+    }
+
+    /// Apply one transition step to `log`.
+    pub open spec fn spec_apply_step(log: SpecEventLog, step: SpecStep) -> SpecEventLog {
+        match step {
+            SpecStep::Accept(item) => spec_accept(log, item),
+            SpecStep::Reject(id) => spec_reject(log, id),
+        }
+    }
+
+    /// Lemma: appending a fact preserves causal cones of all earlier indices.
+    proof fn lemma_causal_cone_stable_on_push(
+        accepted: Seq<SpecAccepted>,
+        item: SpecAccepted,
+        anc: SpecEventId,
+        idx: int,
+    )
+        requires
+            0 <= idx < accepted.len(),
+        ensures
+            spec_in_causal_cone(accepted.push(item), anc, idx)
+                == spec_in_causal_cone(accepted, anc, idx),
+        decreases idx,
+    {
+        let next = accepted.push(item);
+        assert(next[idx] == accepted[idx]);
+        if next[idx].id != anc {
+            if spec_in_causal_cone(next, anc, idx) {
+                let (k, j) = choose|k: int, j: int|
+                    0 <= k < next[idx].causes.len()
+                    && 0 <= j < idx
+                    && (#[trigger] next[j]).id == (#[trigger] next[idx].causes[k])
+                    && spec_in_causal_cone(next, anc, j);
+                assert(next[j] == accepted[j]);
+                assert(next[idx].causes[k] == accepted[idx].causes[k]);
+                lemma_causal_cone_stable_on_push(accepted, item, anc, j);
+                assert(spec_in_causal_cone(accepted, anc, idx));
+            }
+            if spec_in_causal_cone(accepted, anc, idx) {
+                let (k, j) = choose|k: int, j: int|
+                    0 <= k < accepted[idx].causes.len()
+                    && 0 <= j < idx
+                    && (#[trigger] accepted[j]).id == (#[trigger] accepted[idx].causes[k])
+                    && spec_in_causal_cone(accepted, anc, j);
+                assert(next[j] == accepted[j]);
+                assert(next[idx].causes[k] == accepted[idx].causes[k]);
+                lemma_causal_cone_stable_on_push(accepted, item, anc, j);
+                assert(spec_in_causal_cone(next, anc, idx));
+            }
+        }
+    }
+
+    /// Law: an empty `EventLog` satisfies all invariants.
+    pub proof fn lemma_empty_log_wf()
+        ensures
+            spec_log_wf(spec_empty_log()),
+    {
+    }
+
+    /// Law: accepted and rejected identifier sets are strictly disjoint.
+    pub proof fn accepted_rejected_disjoint(log: SpecEventLog, id: SpecEventId)
+        requires
+            spec_log_wf(log),
+            spec_contains_accepted(log.accepted, id),
+        ensures
+            !log.rejected.contains(id),
+    {
+        let i = choose|j: int| 0 <= j < log.accepted.len() && (#[trigger] log.accepted[j]).id == id;
+        assert(!log.rejected.contains(log.accepted[i].id));
+    }
+
+    /// Law: admitting a valid fact preserves every `EventLog` invariant.
+    pub proof fn lemma_accept_preserves_wf(log: SpecEventLog, item: SpecAccepted)
+        requires
+            spec_log_wf(log),
+            spec_can_accept(log, item),
+        ensures
+            spec_log_wf(spec_accept(log, item)),
+    {
+        let next = spec_accept(log, item);
+        let n = log.accepted.len() as int;
+
+        assert(spec_unique_accepted_ids(next.accepted)) by {
+            assert forall|i: int, j: int|
+                0 <= i < next.accepted.len() && 0 <= j < next.accepted.len() && i != j
+            implies (#[trigger] next.accepted[i]).id != (#[trigger] next.accepted[j]).id
+            by {
+                if i < n && j < n {
+                    assert(next.accepted[i] == log.accepted[i]);
+                    assert(next.accepted[j] == log.accepted[j]);
+                } else if i == n {
+                    assert(next.accepted[i].id == item.id);
+                    assert(next.accepted[j] == log.accepted[j]);
+                    if log.accepted[j].id == item.id {
+                        assert(spec_appears_before(log.accepted, n, item.id));
+                    }
+                } else {
+                    assert(j == n);
+                    assert(next.accepted[j].id == item.id);
+                    assert(next.accepted[i] == log.accepted[i]);
+                    if log.accepted[i].id == item.id {
+                        assert(spec_appears_before(log.accepted, n, item.id));
+                    }
+                }
+            };
+        };
+
+        assert(spec_accepted_rejected_disjoint(next)) by {
+            assert forall|i: int| 0 <= i < next.accepted.len()
+            implies !next.rejected.contains((#[trigger] next.accepted[i]).id)
+            by {
+                if i < n {
+                    assert(next.accepted[i] == log.accepted[i]);
+                } else {
+                    assert(next.accepted[i].id == item.id);
+                }
+            };
+        };
+
+        assert(spec_causally_closed(next.accepted)) by {
+            assert forall|i: int, k: int|
+                0 <= i < next.accepted.len() && 0 <= k < (#[trigger] next.accepted[i]).causes.len()
+            implies spec_appears_before(next.accepted, i, #[trigger] next.accepted[i].causes[k])
+            by {
+                if i < n {
+                    assert(next.accepted[i] == log.accepted[i]);
+                    assert(spec_appears_before(log.accepted, i, log.accepted[i].causes[k]));
+                    let j = choose|j: int|
+                        0 <= j < i && (#[trigger] log.accepted[j]).id == log.accepted[i].causes[k];
+                    assert(next.accepted[j] == log.accepted[j]);
+                } else {
+                    assert(i == n);
+                    assert(next.accepted[i] == item);
+                    assert(spec_contains_accepted(log.accepted, item.causes[k]));
+                    let j = choose|j: int|
+                        0 <= j < n && (#[trigger] log.accepted[j]).id == item.causes[k];
+                    assert(next.accepted[j] == log.accepted[j]);
+                }
+            };
+        };
+
+        assert(spec_depths_exact(next.accepted)) by {
+            assert forall|i: int| 0 <= i < next.accepted.len()
+            implies #[trigger] spec_valid_depth_at(next.accepted, i)
+            by {
+                if i < n {
+                    assert(spec_valid_depth_at(log.accepted, i));
+                    assert(next.accepted[i] == log.accepted[i]);
+                    if next.accepted[i].causes.len() > 0 {
+                        assert forall|k: int, j: int|
+                            0 <= k < next.accepted[i].causes.len()
+                            && 0 <= j < i
+                            && (#[trigger] next.accepted[j]).id == (#[trigger] next.accepted[i].causes[k])
+                        implies next.accepted[j].depth < next.accepted[i].depth
+                        by {
+                            assert(next.accepted[j] == log.accepted[j]);
+                        };
+                        let (k_w, j_w) = choose|k: int, j: int|
+                            0 <= k < log.accepted[i].causes.len()
+                            && 0 <= j < i
+                            && (#[trigger] log.accepted[j]).id == (#[trigger] log.accepted[i].causes[k])
+                            && log.accepted[i].depth == log.accepted[j].depth + 1;
+                        assert(next.accepted[j_w] == log.accepted[j_w]);
+                        assert(next.accepted[i].causes[k_w] == log.accepted[i].causes[k_w]);
+                    }
+                } else {
+                    assert(i == n);
+                    assert(next.accepted[i] == item);
+                    if item.causes.len() > 0 {
+                        assert forall|k: int, j: int|
+                            0 <= k < item.causes.len()
+                            && 0 <= j < n
+                            && (#[trigger] next.accepted[j]).id == (#[trigger] next.accepted[i].causes[k])
+                        implies next.accepted[j].depth < item.depth
+                        by {
+                            assert(next.accepted[j] == log.accepted[j]);
+                        };
+                        let (k_w, j_w) = choose|k: int, j: int|
+                            0 <= k < item.causes.len()
+                            && 0 <= j < n
+                            && (#[trigger] log.accepted[j]).id == (#[trigger] item.causes[k])
+                            && item.depth == log.accepted[j].depth + 1;
+                        assert(next.accepted[j_w] == log.accepted[j_w]);
+                        assert(next.accepted[i].causes[k_w] == item.causes[k_w]);
+                    }
+                }
+            };
+        };
+
+        assert(spec_same_producer_monotonic(next.accepted)) by {
+            assert forall|i: int, k: int, j: int, anc: SpecEventId|
+                0 <= i < next.accepted.len()
+                && 0 <= k < next.accepted[i].causes.len()
+                && 0 <= j < i
+                && (#[trigger] next.accepted[j]).id == (#[trigger] next.accepted[i].causes[k])
+                && #[trigger] spec_in_causal_cone(next.accepted, anc, j)
+                && anc.producer == next.accepted[i].id.producer
+            implies anc.seq < next.accepted[i].id.seq
+            by {
+                assert(next.accepted[j] == log.accepted[j]);
+                lemma_causal_cone_stable_on_push(log.accepted, item, anc, j);
+                if i < n {
+                    assert(next.accepted[i] == log.accepted[i]);
+                } else {
+                    assert(i == n);
+                    assert(next.accepted[i] == item);
+                }
+            };
+        };
+    }
+
+    /// Law: rejecting a non-accepted identifier preserves well-formedness,
+    /// leaves accepted facts unchanged, and permanently records the identifier.
+    pub proof fn lemma_reject_preserves_wf(log: SpecEventLog, id: SpecEventId)
+        requires
+            spec_log_wf(log),
+            !spec_contains_accepted(log.accepted, id),
+        ensures
+            spec_log_wf(spec_reject(log, id)),
+            spec_reject(log, id).accepted == log.accepted,
+            spec_reject(log, id).rejected.contains(id),
+    {
+        let next = spec_reject(log, id);
+        assert(spec_accepted_rejected_disjoint(next)) by {
+            assert forall|i: int| 0 <= i < next.accepted.len()
+            implies !next.rejected.contains((#[trigger] next.accepted[i]).id)
+            by {
+                if next.accepted[i].id == id {
+                    assert(spec_appears_before(log.accepted, log.accepted.len() as int, id));
+                }
+            };
+        };
+    }
+
+    /// Law: once an identifier is rejected, no valid transition can ever remove
+    /// it from `rejected` or admit it into `accepted`.
+    pub proof fn rejected_id_never_reusable(
+        log: SpecEventLog,
+        id: SpecEventId,
+        step: SpecStep,
+    )
+        requires
+            spec_log_wf(log),
+            log.rejected.contains(id),
+            spec_step_allowed(log, step),
+        ensures
+            spec_log_wf(spec_apply_step(log, step)),
+            spec_apply_step(log, step).rejected.contains(id),
+            !spec_contains_accepted(spec_apply_step(log, step).accepted, id),
+    {
+        let next = spec_apply_step(log, step);
+        match step {
+            SpecStep::Accept(item) => {
+                lemma_accept_preserves_wf(log, item);
+                assert(next.rejected.contains(id));
+                if spec_contains_accepted(next.accepted, id) {
+                    accepted_rejected_disjoint(next, id);
+                }
+            }
+            SpecStep::Reject(other) => {
+                lemma_reject_preserves_wf(log, other);
+                assert(next.rejected.contains(id));
+                if spec_contains_accepted(next.accepted, id) {
+                    accepted_rejected_disjoint(next, id);
+                }
+            }
+        }
+    }
+
+    /// Law: every accepted fact has depth strictly greater than each of its
+    /// direct causes, and each cause appears strictly earlier in the log.
+    pub proof fn depth_strictly_greater_than_causes(
+        log: SpecEventLog,
+        i: int,
+        k: int,
+        j: int,
+    )
+        requires
+            spec_log_wf(log),
+            0 <= i < log.accepted.len(),
+            0 <= k < log.accepted[i].causes.len(),
+            0 <= j < log.accepted.len(),
+            log.accepted[j].id == log.accepted[i].causes[k],
+        ensures
+            j < i,
+            log.accepted[j].depth < log.accepted[i].depth,
+    {
+        assert(spec_appears_before(log.accepted, i, log.accepted[i].causes[k]));
+        let w = choose|w: int|
+            0 <= w < i && (#[trigger] log.accepted[w]).id == log.accepted[i].causes[k];
+        if w != j {
+            assert(log.accepted[w].id != log.accepted[j].id);
+        }
+        assert(j == w);
+        assert(spec_valid_depth_at(log.accepted, i));
+    }
+
+    /// Law: appending a new accepted fact never changes the identifier or
+    /// causal depth of any earlier accepted fact.
+    pub proof fn depth_stable_on_append(
+        log: SpecEventLog,
+        item: SpecAccepted,
+        i: int,
+    )
+        requires
+            spec_log_wf(log),
+            spec_can_accept(log, item),
+            0 <= i < log.accepted.len(),
+        ensures
+            spec_accept(log, item).accepted[i].id == log.accepted[i].id,
+            spec_accept(log, item).accepted[i].depth == log.accepted[i].depth,
+    {
+        lemma_accept_preserves_wf(log, item);
+        assert(spec_accept(log, item).accepted[i] == log.accepted[i]);
+    }
+}

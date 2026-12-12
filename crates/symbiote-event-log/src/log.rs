@@ -1,0 +1,368 @@
+//! Append-only causal `EventLog` and sealed `Accepted` wrapper.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::{View, int};
+
+use crate::{CausalDepth, CausalRecord, EventId, Proposal, Refusal};
+
+/// Default maximum number of accepted events held in one [`EventLog`].
+pub const DEFAULT_MAX_EVENTS: usize = 65_536;
+
+/// Sealed fact wrapper minted only by [`EventLog::admit`].
+///
+/// Wall-clock diagnostic metadata is stripped before construction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct Accepted<E> {
+    id: EventId,
+    payload: E,
+    depth: CausalDepth,
+}
+
+impl<E> Accepted<E> {
+    /// Construct a sealed `Accepted` value inside the crate.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new(id: EventId, payload: E, depth: CausalDepth) -> Self {
+        Self { id, payload, depth }
+    }
+
+    /// Return the unique [`EventId`] of this accepted fact.
+    #[inline]
+    #[must_use]
+    pub const fn id(&self) -> EventId {
+        self.id
+    }
+
+    /// Borrow the accepted domain payload.
+    #[inline]
+    #[must_use]
+    pub const fn payload(&self) -> &E {
+        &self.payload
+    }
+
+    /// Return the view-independent [`CausalDepth`] of this accepted fact.
+    #[inline]
+    #[must_use]
+    pub const fn depth(&self) -> CausalDepth {
+        self.depth
+    }
+
+    /// Consume this wrapper and return the accepted domain payload.
+    #[inline]
+    #[must_use]
+    pub fn into_payload(self) -> E {
+        self.payload
+    }
+}
+
+verin::verus! {
+    /// Scan `cause_depths[idx..]` for the maximum [`CausalDepth`].
+    #[must_use]
+    fn max_depth_from(
+        cause_depths: &[CausalDepth],
+        idx: usize,
+        best: CausalDepth,
+    ) -> (out: CausalDepth)
+        requires
+            1 <= idx <= cause_depths@.len(),
+            forall|j: int| 0 <= j < idx ==> (#[trigger] cause_depths@[j])@ <= best@,
+            exists|j: int| 0 <= j < idx && (#[trigger] cause_depths@[j])@ == best@,
+        ensures
+            forall|j: int| 0 <= j < cause_depths@.len() ==> (#[trigger] cause_depths@[j])@ <= out@,
+            exists|j: int| 0 <= j < cause_depths@.len() && (#[trigger] cause_depths@[j])@ == out@,
+        decreases cause_depths@.len() - idx,
+    {
+        if idx == cause_depths.len() {
+            best
+        } else {
+            let candidate = cause_depths[idx];
+            let next_best = if candidate.as_u32() > best.as_u32() { candidate } else { best };
+            proof {
+                if candidate@ > best@ {
+                    assert(cause_depths@[idx as int]@ == next_best@);
+                } else {
+                    let w = choose|j: int|
+                        0 <= j < idx && (#[trigger] cause_depths@[j])@ == best@;
+                    assert(0 <= w < idx + 1 && cause_depths@[w]@ == next_best@);
+                }
+            }
+            max_depth_from(cause_depths, idx + 1, next_best)
+        }
+    }
+
+    /// Compute the next [`CausalDepth`] from direct cause depths.
+    ///
+    /// Returns `Some(CausalDepth::ZERO)` when `cause_depths` is empty,
+    /// `Some(1 + max(cause_depths))` when all causes are below `65535`, and
+    /// `None` when any cause already has depth `65535`.
+    #[must_use]
+    pub(crate) fn compute_next_depth(cause_depths: &[CausalDepth]) -> (out: Option<CausalDepth>)
+        ensures
+            cause_depths@.len() == 0 ==> (out matches Some(d) && d@ == 0),
+            cause_depths@.len() > 0 ==> match out {
+                Some(d) =>
+                    (forall|i: int|
+                        0 <= i < cause_depths@.len() ==> (#[trigger] cause_depths@[i])@ < d@)
+                    && (exists|i: int|
+                        0 <= i < cause_depths@.len() && d@ == (#[trigger] cause_depths@[i])@ + 1),
+                None =>
+                    exists|i: int|
+                        0 <= i < cause_depths@.len() && (#[trigger] cause_depths@[i])@ == 65_535,
+            },
+    {
+        if cause_depths.is_empty() {
+            return Some(CausalDepth::const_new::<0>());
+        }
+
+        let first = cause_depths[0];
+        proof {
+            assert(cause_depths@[0]@ == first@);
+        }
+        let max_depth = max_depth_from(cause_depths, 1, first);
+        max_depth.increment()
+    }
+}
+
+/// Append-only causal history of [`Accepted`] facts and permanently consumed
+/// rejected [`EventId`]s, with zero semantic wall clock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventLog<E> {
+    accepted: Vec<Accepted<E>>,
+    accepted_index: BTreeMap<EventId, usize>,
+    causal_clocks: Vec<BTreeMap<u16, EventId>>,
+    rejected: BTreeSet<EventId>,
+    max_events: usize,
+}
+
+impl<E> Default for EventLog<E> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<E> EventLog<E> {
+    /// Create an empty `EventLog` with [`DEFAULT_MAX_EVENTS`] capacity.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::with_max_events(DEFAULT_MAX_EVENTS)
+    }
+
+    /// Create an empty `EventLog` with an explicit maximum event count.
+    #[must_use]
+    pub const fn with_max_events(max_events: usize) -> Self {
+        Self {
+            accepted: Vec::new(),
+            accepted_index: BTreeMap::new(),
+            causal_clocks: Vec::new(),
+            rejected: BTreeSet::new(),
+            max_events,
+        }
+    }
+
+    /// Return the slice of accepted facts in append order.
+    #[inline]
+    #[must_use]
+    pub fn accepted(&self) -> &[Accepted<E>] {
+        &self.accepted
+    }
+
+    /// Return the set of permanently consumed rejected [`EventId`]s.
+    #[inline]
+    #[must_use]
+    pub const fn rejected(&self) -> &BTreeSet<EventId> {
+        &self.rejected
+    }
+
+    /// Look up an accepted fact by its [`EventId`].
+    #[inline]
+    #[must_use]
+    pub fn get(&self, id: EventId) -> Option<&Accepted<E>> {
+        self.accepted_index.get(&id).and_then(|&idx| self.accepted.get(idx))
+    }
+
+    /// Return `true` when `id` exists in the accepted history.
+    #[inline]
+    #[must_use]
+    pub fn contains_accepted(&self, id: EventId) -> bool {
+        self.accepted_index.contains_key(&id)
+    }
+
+    /// Return `true` when `id` was permanently consumed by a refusal.
+    #[inline]
+    #[must_use]
+    pub fn contains_rejected(&self, id: EventId) -> bool {
+        self.rejected.contains(&id)
+    }
+
+    /// Return the number of accepted facts in this log.
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.accepted.len()
+    }
+
+    /// Return `true` when no facts have been accepted.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.accepted.is_empty()
+    }
+
+    /// Return the configured maximum number of accepted events.
+    #[inline]
+    #[must_use]
+    pub const fn max_events(&self) -> usize {
+        self.max_events
+    }
+
+    /// Return the view-independent [`CausalDepth`] of an accepted event.
+    #[inline]
+    #[must_use]
+    pub fn causal_depth(&self, id: EventId) -> Option<CausalDepth> {
+        self.get(id).map(Accepted::depth)
+    }
+
+    /// Validate a [`Proposal`] and append a sealed [`Accepted`] fact.
+    ///
+    /// Diagnostic metadata on `proposal` is stripped before admission.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal::RepeatedAcceptedId`] or [`Refusal::RepeatedRejectedId`]
+    /// if `proposal.id` is not fresh. Any subsequent failure (capacity limit,
+    /// missing cause, same-producer monotonicity violation, depth overflow, or
+    /// domain rejection) permanently consumes `proposal.id` in the rejected set
+    /// and leaves accepted history unchanged.
+    pub fn admit<Diag, D>(
+        &mut self,
+        proposal: Proposal<E, Diag>,
+        domain_check: impl FnOnce(&Self, &E) -> Result<(), D>,
+    ) -> Result<Accepted<E>, Refusal<D>>
+    where
+        E: CausalRecord + Clone,
+    {
+        let Proposal { id, payload, diagnostic: _ } = proposal;
+        let (cause_indices, depth) = self.validate_causal(id, &payload)?;
+
+        if let Err(domain_err) = domain_check(self, &payload) {
+            self.rejected.insert(id);
+            return Err(Refusal::DomainRejected(domain_err));
+        }
+
+        Ok(self.commit_accepted(id, payload, depth, &cause_indices))
+    }
+
+    fn validate_causal<D>(
+        &mut self,
+        id: EventId,
+        payload: &E,
+    ) -> Result<(Vec<usize>, CausalDepth), Refusal<D>>
+    where
+        E: CausalRecord,
+    {
+        if self.accepted_index.contains_key(&id) {
+            return Err(Refusal::RepeatedAcceptedId(id));
+        }
+        if self.rejected.contains(&id) {
+            return Err(Refusal::RepeatedRejectedId(id));
+        }
+        if self.accepted.len() >= self.max_events {
+            self.rejected.insert(id);
+            return Err(Refusal::CapacityExceeded);
+        }
+
+        let causes = payload.causes();
+        let mut cause_indices = Vec::with_capacity(causes.len());
+        let mut cause_depths = Vec::with_capacity(causes.len());
+
+        for &cause_id in causes {
+            let Some(&cause_idx) = self.accepted_index.get(&cause_id) else {
+                self.rejected.insert(id);
+                return Err(Refusal::MissingCause(cause_id));
+            };
+
+            if let Some(&ancestor) = self.causal_clocks[cause_idx].get(id.producer())
+                && *ancestor.seq() >= *id.seq()
+            {
+                self.rejected.insert(id);
+                return Err(Refusal::NonMonotonicProducerCause { proposed: id, cause: ancestor });
+            }
+
+            cause_indices.push(cause_idx);
+            cause_depths.push(self.accepted[cause_idx].depth());
+        }
+
+        let Some(depth) = compute_next_depth(&cause_depths) else {
+            self.rejected.insert(id);
+            return Err(Refusal::CapacityExceeded);
+        };
+
+        Ok((cause_indices, depth))
+    }
+
+    fn commit_accepted(
+        &mut self,
+        id: EventId,
+        payload: E,
+        depth: CausalDepth,
+        cause_indices: &[usize],
+    ) -> Accepted<E>
+    where
+        E: Clone,
+    {
+        let clock = merge_causal_clock(&self.causal_clocks, cause_indices, id);
+        let accepted = Accepted::new(id, payload, depth);
+        let next_idx = self.accepted.len();
+        self.accepted.push(accepted.clone());
+        self.accepted_index.insert(id, next_idx);
+        self.causal_clocks.push(clock);
+        accepted
+    }
+}
+
+fn merge_causal_clock(
+    causal_clocks: &[BTreeMap<u16, EventId>],
+    cause_indices: &[usize],
+    id: EventId,
+) -> BTreeMap<u16, EventId> {
+    let mut clock: BTreeMap<u16, EventId> = BTreeMap::new();
+    for &cause_idx in cause_indices {
+        for (&producer, &ancestor) in &causal_clocks[cause_idx] {
+            match clock.get_mut(&producer) {
+                Some(existing) => {
+                    if *ancestor.seq() > *existing.seq() {
+                        *existing = ancestor;
+                    }
+                }
+                None => {
+                    clock.insert(producer, ancestor);
+                }
+            }
+        }
+    }
+    clock.insert(*id.producer(), id);
+    clock
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_next_depth;
+    use crate::CausalDepth;
+
+    #[test]
+    fn compute_next_depth_handles_empty_ordered_and_max_slices() {
+        const D0: CausalDepth = CausalDepth::ZERO;
+        const D1: CausalDepth = CausalDepth::const_new::<1>();
+        const D2: CausalDepth = CausalDepth::const_new::<2>();
+        const D3: CausalDepth = CausalDepth::const_new::<3>();
+
+        assert_eq!(compute_next_depth(&[]), Some(D0));
+        assert_eq!(compute_next_depth(&[D0]), Some(D1));
+        assert_eq!(compute_next_depth(&[D1, D2]), Some(D3));
+        assert_eq!(compute_next_depth(&[D2, D1]), Some(D3));
+        assert_eq!(compute_next_depth(&[D1, CausalDepth::MAX]), None);
+    }
+}

@@ -5,10 +5,16 @@
 
 #![forbid(unsafe_code)]
 
+mod log;
+#[cfg(verus_keep_ghost)]
+mod proofs;
+
 use core::fmt;
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::View;
+
+pub use crate::log::{Accepted, DEFAULT_MAX_EVENTS, EventLog};
 
 /// Unique identifier for one event producer in `1..=65535`.
 ///
