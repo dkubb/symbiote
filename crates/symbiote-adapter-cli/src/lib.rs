@@ -8,6 +8,7 @@
 
 mod envelope;
 mod provider;
+mod routing;
 mod runner;
 mod worker;
 
@@ -18,6 +19,10 @@ pub use crate::envelope::{
 pub use crate::provider::{
     CliArg, CliGatewayError, CliProviderConfig, CliProviderKind, ExtraCliArgs, ExtraCliArgsError,
     MAX_EXTRA_CLI_ARGS, ModelName, PromptText, build_command_spec, extract_cli_assistant_text,
+};
+pub use crate::routing::{
+    CapabilityTaskRouter, CliTaskRoute, MAX_TASK_ROUTES, SyntheticOutcome, TaskRoute,
+    TaskRouteError, render_routed_job_prompt,
 };
 pub use crate::runner::{
     CommandArgs, CommandArgsError, CommandSpec, CommandStdin, CommandStdinError, ExitCode,
