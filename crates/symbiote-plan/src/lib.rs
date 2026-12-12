@@ -1,0 +1,20 @@
+//! Pure `dag-chart` `plan.yaml` parser, acyclic `TaskGraph` validator, and
+//! `WorkflowNet` compiler for Symbiote.
+//!
+//! This Tier 2 library translates bounded `dag-chart` task plans into
+//! validated `symbiote-petri` `WorkflowNet`s paired with deterministic
+//! `CapabilityId`-to-`TaskBinding` catalogs so Symbiote can execute task DAGs
+//! through its core `Runtime`.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+mod domain;
+
+pub use crate::domain::{
+    CAP_PLAN_FORK, CAP_PLAN_JOIN, FIRST_TASK_CAPABILITY_ID, MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS,
+    MAX_PLAN_YAML_BYTES, PlanFilter, PlanStepKind, PlanTask, PlanYaml, TaskAssignee, TaskBranch,
+    TaskDescription, TaskId, TaskStatus, TaskTitle, TaskWorktreePath,
+};

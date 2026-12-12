@@ -405,6 +405,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "symbiote-plan"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "symbiote-kernel",
+ "symbiote-petri",
+ "verin",
+ "vstd",
+]
+
+[[package]]
 name = "symbiote-runtime"
 version = "0.0.0"
 dependencies = [
