@@ -7,6 +7,8 @@
 
 #![forbid(unsafe_code)]
 
+mod fault;
 mod rng;
 
+pub use crate::fault::{FaultProfile, Percent, PercentError};
 pub use crate::rng::{SimRng, SimSeed};
