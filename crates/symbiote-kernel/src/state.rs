@@ -1880,6 +1880,17 @@ impl<'a> ExecutionView<'a> {
         self.state.jobs.get(&job).map_or(&[], |j| j.late_notifications.as_slice())
     }
 
+    /// Borrow the recorded [`RetrySafetyEvidence`] for `job` at `evidence_event`, if present.
+    #[inline]
+    #[must_use]
+    pub fn retry_evidence(
+        &self,
+        job: JobId,
+        evidence_event: EventId,
+    ) -> Option<&'a RetrySafetyEvidence> {
+        self.state.jobs.get(&job).and_then(|j| j.retry_evidence_events.get(&evidence_event))
+    }
+
     /// Borrow the underlying causal [`EventLog`].
     #[inline]
     #[must_use]
@@ -2114,6 +2125,12 @@ mod tests {
         assert_eq!(view.scope_marking(ROOT_SCOPE_ID), None);
         assert_eq!(view.scope_output_state(ROOT_SCOPE_ID), None);
         assert_eq!(view.late_notifications(JobId::const_new::<1>()), &[]);
+        assert_eq!(
+            EventId::try_new(1, 1)
+                .ok()
+                .map(|eid| view.retry_evidence(JobId::const_new::<1>(), eid)),
+            Some(None)
+        );
         assert_eq!(view.event_log().len(), 0);
         assert_eq!(state.event_log().len(), 0);
     }
@@ -2598,7 +2615,80 @@ mod tests {
 
     mod execution_view {
         use super::*;
-        use crate::domain::ScopeInstanceId;
+        use crate::domain::{RetrySafetyEvidence, RetryWitnessId, ScopeInstanceId};
+
+        mod retry_evidence {
+            use super::*;
+
+            #[test]
+            fn returns_recorded_attestation_and_none_for_unknown_job_or_event() {
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let t1 = TransitionId::const_new::<1>();
+                let wf = Transition::try_atomic(
+                    t1,
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2],
+                    CapabilityId::const_new::<1>(),
+                )
+                .ok()
+                .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
+                let events = EventId::try_new(1, 1)
+                    .ok()
+                    .zip(EventId::try_new(1, 2).ok())
+                    .zip(EventId::try_new(1, 3).ok())
+                    .zip(EventId::try_new(1, 4).ok())
+                    .zip(EventId::try_new(1, 5).ok());
+                let checked = wf.zip(events).map(|(wf, ((((e1, e2), e3), e4), e5))| {
+                    let mut state = ExecutionState::new();
+                    let job = JobId::const_new::<1>();
+                    let evidence =
+                        RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<42>());
+                    assert!(
+                        state
+                            .apply(Proposal::new(
+                                e1,
+                                Command::StartSession {
+                                    session: SessionId::const_new::<1>(),
+                                    workflow: wf,
+                                    initial_context_id: ContextId::const_new::<1>(),
+                                    entry_outcome: GuardTag::const_new::<1>(),
+                                },
+                            ))
+                            .is_ok()
+                    );
+                    assert!(
+                        state
+                            .apply(Proposal::new(
+                                e2,
+                                Command::CreateJob {
+                                    scope: ROOT_SCOPE_ID,
+                                    job,
+                                    transition: t1,
+                                    selected_indices: vec![0],
+                                },
+                            ))
+                            .is_ok()
+                    );
+                    assert!(state.apply(Proposal::new(e3, Command::SubmitJob { job })).is_ok());
+                    assert!(state.apply(Proposal::new(e4, Command::MarkInDoubt { job })).is_ok());
+                    assert_eq!(state.view().retry_evidence(job, e5), None);
+                    assert!(
+                        state
+                            .apply(Proposal::new(
+                                e5,
+                                Command::RecordRetryEvidence { job, evidence },
+                            ))
+                            .is_ok()
+                    );
+                    assert_eq!(state.view().retry_evidence(job, e5), Some(&evidence));
+                    assert_eq!(state.view().retry_evidence(job, e4), None);
+                    assert_eq!(state.view().retry_evidence(JobId::const_new::<9>(), e5), None);
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
 
         mod scope_workflow {
             use super::*;
