@@ -290,23 +290,24 @@ tasks:
 - id: T-BUG-PERSIST-ATOMICITY
   title: Fix split-brain live state on EventLogStore write failure
   description: 'Confirmed advisory audit bug (audit_failed_append): Coordinator mutates ExecutionState before EventLogStore::persist_accepted succeeds, leaving a live session that dispatches jobs and produces unreplayable history (UnknownScope). Follow surface-hardening failure-to-rule: introduce staged prepare/persist/commit on ExecutionState so failed store writes never mutate live state, add audit_failed_append regression test, and sibling-sweep all Coordinator persistence paths (start_session, tick, request_cancel, retry_job, persist_rejected).'
-  status: active
+  status: completed
   assignee: antigravity:worker-bug-persist-atomicity
   depends_on:
   - T-KERNEL-CAUSAL
   git_branch: dkubb/fix/persist-atomicity
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-persist-atomicity
-  git_base_revision: 80bb2dc77061cff1ab4b7b65bfb1d534b4cc03c7
-  git_head_revision: 80bb2dc77061cff1ab4b7b65bfb1d534b4cc03c7
+  git_base_revision: 43b1093e408ea03a3cda9609faba4e9192b90676
+  git_head_revision: db64536eb436ce5d9024c1c570a8e539b91f00f0
   git_prerequisites:
   - id: T-KERNEL-CAUSAL
     revision: 80bb2dc77061cff1ab4b7b65bfb1d534b4cc03c7
     first_consumer: 80bb2dc77061cff1ab4b7b65bfb1d534b4cc03c7
+  evidence: 'HEAD db64536eb436ce5d9024c1c570a8e539b91f00f0: 3 atomic commits adding EventLog::admit_with_persist, ExecutionState::apply_with_persist, and private PersistedState module in coordinator.rs so uncommitted mutations are compile-time impossible; @RT-09 + audit_failed_append regression tests; cargo xtask ci (all 434 Verus proofs under verus and verus,serde) + deny PASS; 99.98% line / 100% fn coverage across event-log/kernel/runtime.'
 - id: T-BUG-SCOPE-RETIREMENT
   title: Separate output return from scope retirement for nested Terminal branches
   description: 'Confirmed advisory audit bug (audit_nested_terminal) + Sibling Bug 1 from T-BUG-CANCEL-CONFLUENCE sweep: ExitComposite conflates returning a child WorkflowNet exit result with retiring the child ScopeInstance, causing non-returning Terminal side-branches inside composite transitions to disappear unexecuted AND causing concurrent same-scope JobCreated/CompositeEntered/SpliceAdmitted to fail replay with ScopeAlreadyExited. Separate output_returned from scope retirement in symbiote-kernel and symbiote-runtime, update docs/architecture.md and spec/GLOSSARY.md, update Verus proofs, add audit_nested_terminal regression test, and un-ignore all 3 child_scope_exit_replays_confluently_across_concurrent_* tests in symbiote-sim/src/oracle.rs.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: active
+  assignee: antigravity:worker-bug-scope-retirement
   depends_on:
   - T-KERNEL-CAUSAL
 - id: T-BUG-SPLICE-ADMISSION
