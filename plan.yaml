@@ -766,10 +766,14 @@ tasks:
 - id: T-BUG-PROVIDER-SCHEMA-AND-URL
   title: Enforce object-only provider decoding, validated EndpointUrl paths, and YAML line/null parity
   description: 'Astra Deep Audit High #6 + Finding #8 + EndpointUrl + Verin-Comparison Ledger: (1) enforce strict object-only decoding (rejecting positional JSON arrays, user-role messages, incomplete messages, and duplicate JSON keys in ExpansionDto/InlineWorkflow and PatternRef before lossy Value/map conversion) in symbiote-adapter-llm/gateway.rs and symbiote-adapter-cli/envelope.rs; (2) wire InlineWorkflow in provider JSON schema to the concrete bounded workflow definition in $defs rather than true; (3) fix envelope.rs:554 schema proptest ignoring _seed with real differential valid/invalid document validation; (4) validate EndpointUrl host and append /responses to URL path rather than query string; (5) reject or handle raw U+0085/U+2028/U+2029 line separators and YAML null tokens (~, null) cleanly in symbiote-plan/parser.rs.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: active
+  assignee: antigravity:worker-provider-schema
   depends_on:
   - T-DOGFOOD-CLI-UX
+  git_branch: dkubb/fix/provider-schema-url
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-provider-schema
+  git_base_revision: 3e7606929f5d4315142017ca2f26841619c6ca5f
+  git_head_revision: 3e7606929f5d4315142017ca2f26841619c6ca5f
 - id: T-BUG-RESUME-BASE-PATH
   title: Pin canonical execution base directory on run-plan resume and fix CLI diagnostics
   description: 'Astra Deep Audit High #2 + CLI diagnostics + Verin-Comparison Ledger: (1) canonicalize/pin the execution base directory before route creation and plan_bindings.json comparison so resuming a relative plan.yaml from a different working directory fails closed instead of running tasks in the wrong workspace; (2) fix the symbiote run stuck diagnostic wording when root exited with an active side branch; (3) stop echoing dummy inline secret values in CLI parse error messages; (4) replace panicking println!/eprintln! in apps/symbiote/src/main.rs with fallible writes and explicit broken-pipe exit policy.'
