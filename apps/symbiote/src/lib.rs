@@ -99,7 +99,7 @@ pub use crate::format::{
 };
 pub use crate::session::{
     AppError, CAP_CODE, CAP_DRAFT, CAP_INTEGRATE, CAP_PLAN, CAP_REMEDIATE, CAP_TESTS, CAP_VERIFY,
-    DEFAULT_SESSION_CAPACITY, EventCount, MAX_SCOPE_ROLLUPS, PATTERN_FAN_OUT_IMPLEMENT,
+    DEFAULT_SESSION_CAPACITY, EventCount, HaltKind, MAX_SCOPE_ROLLUPS, PATTERN_FAN_OUT_IMPLEMENT,
     PATTERN_REMEDIATION, ScopeRollupList, ScopeRollupListError, SessionSummary,
     build_cli_provider_config, build_starter_catalog, build_starter_workflow,
     execute_session_with_worker, resolve_openresponses_config, starter_catalog_ids,

@@ -151,6 +151,22 @@ pub struct SessionSummary {
     pub scope_rollup: ScopeRollupList,
 }
 
+/// Closed two-state classification of a terminal non-completing `Session` halt.
+///
+/// Excludes `TickOutcome::Blocked`, `TickOutcome::Progressed`,
+/// `TickOutcome::ReportRefused`, and `TickOutcome::Completed` by construction
+/// so in-flight waiting ticks cannot be represented as a fatal halt.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HaltKind {
+    /// Unmatched guarded `Token`s exist with zero ready `Transition`s or open `Job`s.
+    #[verin(wire = "stuck")]
+    Stuck,
+    /// Quiescent `Session` has zero ready `Transition`s or open `Job`s without reaching root `exit`.
+    #[verin(wire = "idle")]
+    Idle,
+}
+
 /// Typed application error returned across CLI parsing, configuration, simulation, and execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppError {
@@ -446,9 +462,10 @@ mod tests {
         WorkerReport,
     };
     use symbiote_sim::SimError;
+    use verin::ClosedSet;
 
     use super::{
-        AppError, CAP_PLAN, CAP_REMEDIATE, EventCount, MAX_SCOPE_ROLLUPS,
+        AppError, CAP_PLAN, CAP_REMEDIATE, EventCount, HaltKind, MAX_SCOPE_ROLLUPS,
         PATTERN_FAN_OUT_IMPLEMENT, PATTERN_REMEDIATION, ScopeRollupList, build_cli_provider_config,
         build_starter_catalog, build_starter_workflow, execute_session_with_worker,
         resolve_openresponses_config, starter_catalog_ids,
@@ -512,6 +529,28 @@ mod tests {
             }]
         })
         .to_string()
+    }
+
+    mod halt_kind {
+        use super::*;
+
+        #[test]
+        fn round_trips_closed_set_wire_values() {
+            assert_eq!(HaltKind::members(), &[HaltKind::Stuck, HaltKind::Idle]);
+            for (idx, &kind) in HaltKind::members().iter().enumerate() {
+                assert_eq!(kind.index(), idx);
+                assert_eq!(*kind.refined_index().as_inner(), idx);
+                assert_eq!(HaltKind::verus_from_index(idx), Some(kind));
+                assert_eq!(HaltKind::verus_parse_bytes(kind.as_str().as_bytes()), Some(kind));
+                assert_eq!(HaltKind::parse(kind.as_str()), Ok(kind));
+                assert_eq!(HaltKind::from_str(kind.as_str()), Ok(kind));
+                assert_eq!(kind.to_string(), kind.as_str());
+            }
+            assert_eq!(HaltKind::verus_from_index(2), None);
+            assert_eq!(HaltKind::verus_parse_bytes(b"blocked"), None);
+            assert!(HaltKind::parse("blocked").is_err());
+            assert!(HaltKind::from_str("blocked").is_err());
+        }
     }
 
     mod app_error {
@@ -1103,12 +1142,30 @@ mod proptests {
     use symbiote_kernel::JobId;
     use symbiote_petri::GuardTag;
     use symbiote_runtime::{DispatchedJob, WorkerError, WorkerPort, WorkerReport};
+    use verin::ClosedSet;
 
     use super::{
-        AppError, CAP_PLAN, EventCount, build_cli_provider_config, execute_session_with_worker,
-        resolve_openresponses_config, starter_catalog_ids,
+        AppError, CAP_PLAN, EventCount, HaltKind, build_cli_provider_config,
+        execute_session_with_worker, resolve_openresponses_config, starter_catalog_ids,
     };
     use crate::cli::{GoalText, MaxTicks, OutputFormat, ProviderChoice, RunOptions};
+
+    mod halt_kind {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn index_and_wire_representation_round_trip(idx in 0usize..2) {
+                let kind = HaltKind::members()[idx];
+                prop_assert_eq!(kind.index(), idx);
+                prop_assert_eq!(HaltKind::verus_from_index(idx), Some(kind));
+                prop_assert_eq!(HaltKind::parse(kind.as_str()), Ok(kind));
+                prop_assert_eq!(HaltKind::from_str(kind.as_str()), Ok(kind));
+                prop_assert_eq!(HaltKind::verus_parse_bytes(kind.as_str().as_bytes()), Some(kind));
+                prop_assert_eq!(kind.to_string(), kind.as_str());
+            }
+        }
+    }
 
     mod resolve_openresponses_config {
         use super::*;
