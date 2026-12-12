@@ -250,8 +250,10 @@ enum InFlightCliJob<H> {
 /// spawned processes remain active so `Coordinator` can admit parallel work up
 /// to `Capacity(N)` or report `TickOutcome::Blocked`.
 /// [`WorkerPort::send_cancel`] terminates the active handle via
-/// [`SpawnedProcess::kill`] and queues `CancelAcknowledged` followed by
-/// `Failed(Cancelled)`.
+/// [`SpawnedProcess::kill`]. When termination succeeds it removes the job and
+/// queues `CancelAcknowledged` followed by `Failed(Cancelled)`. When
+/// termination returns an error it keeps the job tracked in flight without
+/// fabricating cancellation reports.
 #[derive(Debug)]
 pub struct ConcurrentCliWorkerPort<S: ProcessSpawner> {
     config: CliProviderConfig,
@@ -376,12 +378,15 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
     }
 
     fn send_cancel(&mut self, job: JobId) {
-        let Some(in_flight_job) = self.in_flight.remove(&job) else {
+        let Some(in_flight_job) = self.in_flight.get_mut(&job) else {
             return;
         };
-        if let InFlightCliJob::Process(mut handle) = in_flight_job {
-            drop(handle.kill());
+        if let InFlightCliJob::Process(handle) = in_flight_job
+            && handle.kill().is_err()
+        {
+            return;
         }
+        drop(self.in_flight.remove(&job));
         self.reports.push_back(WorkerReport::CancelAcknowledged { job });
         self.reports.push_back(WorkerReport::Failed { job, reason: FailureKind::Cancelled });
     }
@@ -744,6 +749,16 @@ mod tests {
         struct ScriptedHandle {
             ready: Option<Result<ProcessOutput, ProcessError>>,
             killed: Arc<std::sync::atomic::AtomicBool>,
+            kill_results: VecDeque<Result<(), ProcessError>>,
+        }
+
+        impl ScriptedHandle {
+            fn new(
+                ready: Option<Result<ProcessOutput, ProcessError>>,
+                killed: Arc<std::sync::atomic::AtomicBool>,
+            ) -> Self {
+                Self { ready, killed, kill_results: VecDeque::new() }
+            }
         }
 
         impl SpawnedProcess for ScriptedHandle {
@@ -755,6 +770,12 @@ mod tests {
             }
 
             fn kill(&mut self) -> Result<(), ProcessError> {
+                if let Some(res) = self.kill_results.pop_front() {
+                    if res.is_ok() {
+                        self.killed.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    return res;
+                }
                 self.killed.store(true, std::sync::atomic::Ordering::Release);
                 Ok(())
             }
@@ -793,7 +814,7 @@ mod tests {
         fn exposes_accessors_and_rejects_duplicate_in_flight_job_id() {
             let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let mut spawner = ScriptedSpawner::default();
-            spawner.next.push_back(Ok(ScriptedHandle { ready: None, killed: Arc::clone(&killed) }));
+            spawner.next.push_back(Ok(ScriptedHandle::new(None, Arc::clone(&killed))));
 
             let mut port =
                 ConcurrentCliWorkerPort::new(CliProviderConfig::agy(), spawner, Vec::new());
@@ -847,18 +868,16 @@ mod tests {
         fn completes_jobs_out_of_order_and_cancels_remaining_in_flight_job() {
             let mut spawner = ScriptedSpawner::default();
             let killed_1 = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            spawner
-                .next
-                .push_back(Ok(ScriptedHandle { ready: None, killed: Arc::clone(&killed_1) }));
-            spawner.next.push_back(Ok(ScriptedHandle {
-                ready: Some(Ok(ProcessOutput {
+            spawner.next.push_back(Ok(ScriptedHandle::new(None, Arc::clone(&killed_1))));
+            spawner.next.push_back(Ok(ScriptedHandle::new(
+                Some(Ok(ProcessOutput {
                     exit: ProcessExit::SUCCESS,
                     stdout: r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"second-first\"]}"}"#
                         .to_owned(),
                     stderr: String::new(),
                 })),
-                killed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            }));
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )));
 
             let mut port =
                 ConcurrentCliWorkerPort::new(CliProviderConfig::agy(), spawner, Vec::new());
@@ -921,10 +940,10 @@ mod tests {
                 program: "agy".to_owned(),
                 detail: "missing".to_owned(),
             }));
-            spawner.next.push_back(Ok(ScriptedHandle {
-                ready: Some(Err(ProcessError::IoFailed("pipe broken".to_owned()))),
-                killed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            }));
+            spawner.next.push_back(Ok(ScriptedHandle::new(
+                Some(Err(ProcessError::IoFailed("pipe broken".to_owned()))),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )));
 
             let mut router = CapabilityTaskRouter::new();
             assert_eq!(
@@ -1029,6 +1048,46 @@ mod tests {
             finished_jobs.sort();
             assert_eq!(finished_jobs, vec![JobId::const_new::<1>(), JobId::const_new::<2>()]);
             assert_eq!(port.in_flight_count(), 0);
+            assert_eq!(port.poll_report(), None);
+        }
+
+        #[test]
+        fn failed_kill_keeps_job_in_flight_without_fabricating_cancellation() {
+            let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut spawner = ScriptedSpawner::default();
+            spawner.next.push_back(Ok(ScriptedHandle {
+                ready: None,
+                killed: Arc::clone(&killed),
+                kill_results: VecDeque::from([
+                    Err(ProcessError::IoFailed("permission denied".to_owned())),
+                    Ok(()),
+                ]),
+            }));
+
+            let mut port =
+                ConcurrentCliWorkerPort::new(CliProviderConfig::agy(), spawner, Vec::new());
+            let job_id = JobId::const_new::<7>();
+            assert_eq!(
+                port.dispatch(make_job(job_id, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+
+            // First cancel fails kill(): job remains in flight and no cancellation is emitted.
+            port.send_cancel(job_id);
+            assert!(!killed.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(port.in_flight_count(), 1);
+            assert_eq!(port.poll_report(), None);
+
+            // Second cancel succeeds: job is removed and CancelAcknowledged + Failed(Cancelled) emit.
+            port.send_cancel(job_id);
+            assert!(killed.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(port.in_flight_count(), 0);
+            assert_eq!(port.poll_report(), Some(WorkerReport::CancelAcknowledged { job: job_id }));
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job: job_id, reason: FailureKind::Cancelled })
+            );
             assert_eq!(port.poll_report(), None);
         }
     }

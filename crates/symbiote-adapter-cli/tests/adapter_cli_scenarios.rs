@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 use symbiote_adapter_cli::{
     CapabilityTaskRouter, CliProviderConfig, CliTaskRoute, CliWorkerPort, CommandArgs, CommandSpec,
     CommandStdin, ConcurrentCliWorkerPort, ExitCode, FakeProcessRunner, ProcessError, ProcessExit,
-    ProcessOutput, ProcessRunner, ProcessSpawner, ProgramName, PromptText, StdProcessRunner,
-    StdSpawnedProcess, SyntheticOutcome, TaskRoute, WorkingDir, build_command_spec,
-    provider_response_json_schema, render_job_prompt,
+    ProcessOutput, ProcessRunner, ProcessSpawner, ProgramName, PromptText, SpawnedProcess,
+    StdProcessRunner, StdSpawnedProcess, SyntheticOutcome, TaskRoute, WorkingDir,
+    build_command_spec, provider_response_json_schema, render_job_prompt,
 };
 use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, fan_out_join,
@@ -25,7 +25,7 @@ use symbiote_kernel::{
 };
 use symbiote_petri::{GuardTag, TransitionId, WorkflowNet};
 use symbiote_runtime::{
-    Coordinator, DeterministicEnv, DispatchedJob, InMemoryEventLogStore, TickOutcome,
+    Coordinator, DeterministicEnv, DispatchedJob, InMemoryEventLogStore, TickOutcome, WorkerPort,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
@@ -903,5 +903,91 @@ fn acli_11_concurrent_cli_worker_routes_task_instructions_working_dirs_and_synth
             );
             Some(())
         });
+    assert_eq!(checked, Some(()));
+}
+
+struct FailingKillHandle {
+    fail_first_kill: bool,
+}
+
+impl SpawnedProcess for FailingKillHandle {
+    fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+        Ok(None)
+    }
+
+    fn kill(&mut self) -> Result<(), ProcessError> {
+        if self.fail_first_kill {
+            self.fail_first_kill = false;
+            return Err(ProcessError::IoFailed("EPERM".to_owned()));
+        }
+        Ok(())
+    }
+}
+
+struct FailingKillSpawner;
+
+impl ProcessSpawner for FailingKillSpawner {
+    type Handle = FailingKillHandle;
+
+    fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+        Ok(FailingKillHandle { fail_first_kill: true })
+    }
+}
+
+/// Regression test (`audit_cancellation`): failed `SpawnedProcess::kill` keeps
+/// the job tracked and scheduler `admission_count` at 1 until termination succeeds.
+#[test]
+fn failed_kill_keeps_scheduler_admission_count_occupied_until_termination() {
+    let checked = sequence(vec![CapabilityId::const_new::<1>()]).ok().and_then(|workflow| {
+        let worker =
+            ConcurrentCliWorkerPort::new(CliProviderConfig::agy(), FailingKillSpawner, Vec::new());
+        let mut coord = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            worker,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        drop(
+            coord
+                .start_session(
+                    SessionId::const_new::<111>(),
+                    workflow,
+                    Context::empty(),
+                    GuardTag::const_new::<1>(),
+                )
+                .ok()?,
+        );
+
+        let blocked = drive_until_blocked(&mut coord, 32)?;
+        assert!(matches!(
+            blocked,
+            TickOutcome::Blocked(counts)
+                if counts.admitted().as_usize() == 1 && counts.queued().as_usize() == 0
+        ));
+        let job_id = JobId::const_new::<1>();
+        assert_eq!(coord.view().admission_count(), 1);
+        assert_eq!(coord.view().job(job_id).map(|r| r.phase), Some(JobPhase::Running));
+
+        // First cancel fails kill(): capacity must stay occupied and Job stays Running.
+        drop(coord.request_cancel(job_id).ok()?);
+        let still_blocked = coord.tick().ok()?;
+        assert!(matches!(
+            still_blocked,
+            TickOutcome::Blocked(counts) if counts.admitted().as_usize() == 1
+        ));
+        assert_eq!(coord.view().admission_count(), 1);
+        assert_eq!(coord.view().job(job_id).map(|r| r.phase), Some(JobPhase::Running));
+        assert_eq!(coord.worker().in_flight_count(), 1);
+
+        // Retrying cancel now succeeds: capacity frees and Job transitions to Cancelled.
+        coord.worker_mut().send_cancel(job_id);
+        let terminal = drive_concurrent_until_terminal(&mut coord, Duration::from_secs(5))?;
+        assert_eq!(terminal, TickOutcome::Idle);
+        assert_eq!(coord.view().admission_count(), 0);
+        assert_eq!(coord.view().job(job_id).map(|r| r.phase), Some(JobPhase::Cancelled));
+        Some(())
+    });
     assert_eq!(checked, Some(()));
 }
