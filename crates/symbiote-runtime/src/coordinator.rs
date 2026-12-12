@@ -468,8 +468,9 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`RuntimeError`] if context interning, ID allocation, kernel admission,
-    /// or persistence fails.
+    /// Returns [`RuntimeError`] if a pending dispatch failure awaits cleanup, `EventLog`
+    /// capacity is exhausted, a buffered [`WorkerReport`] awaits persistence, context
+    /// interning, ID allocation, kernel admission, or persistence fails.
     pub fn start_session(
         &mut self,
         session: SessionId,
@@ -480,8 +481,7 @@ where
     where
         C: ContextStoreSink<Item>,
     {
-        self.ensure_no_pending_dispatch_failure()?;
-        self.ensure_event_log_capacity()?;
+        self.ensure_direct_command_ready()?;
         self.intern_and_persist_context(initial_context).and_then(|initial_context_id| {
             self.apply_coordinator_command(Command::StartSession {
                 session,
@@ -497,13 +497,14 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`RuntimeError`] if a pending dispatch failure awaits cleanup, ID allocation,
-    /// kernel admission, or persistence fails.
+    /// Returns [`RuntimeError`] if a pending dispatch failure awaits cleanup, `EventLog`
+    /// capacity is exhausted, a buffered [`WorkerReport`] awaits persistence, or ID
+    /// allocation, kernel admission, or persistence fails.
     pub fn request_cancel(&mut self, job: JobId) -> Result<Accepted<Fact>, RuntimeError>
     where
         W: WorkerPort<Item>,
     {
-        self.ensure_no_pending_dispatch_failure()?;
+        self.ensure_direct_command_ready()?;
         self.apply_coordinator_command(Command::RequestCancel { job })
             .inspect(|_| self.worker.send_cancel(job))
     }
@@ -516,17 +517,15 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`RuntimeError`] if a pending dispatch failure awaits cleanup, a buffered
-    /// [`WorkerReport`] awaits persistence, [`WorkerPort::job_ownership`] still reports
-    /// [`crate::WorkerJobOwnership::Owned`] for `job`, or ID allocation, kernel admission,
-    /// or persistence fails.
+    /// Returns [`RuntimeError`] if a pending dispatch failure awaits cleanup, `EventLog`
+    /// capacity is exhausted, a buffered [`WorkerReport`] awaits persistence,
+    /// [`WorkerPort::job_ownership`] still reports [`crate::WorkerJobOwnership::Owned`]
+    /// for `job`, or ID allocation, kernel admission, or persistence fails.
     pub fn mark_in_doubt(&mut self, job: JobId) -> Result<Accepted<Fact>, RuntimeError>
     where
         W: WorkerPort<Item>,
     {
-        self.ensure_no_pending_dispatch_failure()?;
-        self.ensure_event_log_capacity()?;
-        self.ensure_no_pending_report()?;
+        self.ensure_direct_command_ready()?;
         if self.worker.job_ownership(job).is_owned() {
             return Err(RuntimeError::WorkerStillOwnsJob(job));
         }
@@ -544,14 +543,15 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`RuntimeError`] if a pending dispatch failure awaits cleanup, ID allocation,
-    /// kernel admission, or persistence fails.
+    /// Returns [`RuntimeError`] if a pending dispatch failure awaits cleanup, `EventLog`
+    /// capacity is exhausted, a buffered [`WorkerReport`] awaits persistence, or ID
+    /// allocation, kernel admission, or persistence fails.
     pub fn record_retry_evidence(
         &mut self,
         job: JobId,
         evidence: RetrySafetyEvidence,
     ) -> Result<Accepted<Fact>, RuntimeError> {
-        self.ensure_no_pending_dispatch_failure()?;
+        self.ensure_direct_command_ready()?;
         self.apply_coordinator_command(Command::RecordRetryEvidence { job, evidence })
     }
 
@@ -560,17 +560,15 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`RuntimeError`] if a pending dispatch failure awaits cleanup, a buffered
-    /// [`WorkerReport`] awaits persistence, `EventLog` capacity is exhausted, or ID allocation,
-    /// kernel admission, or persistence fails.
+    /// Returns [`RuntimeError`] if a pending dispatch failure awaits cleanup, `EventLog`
+    /// capacity is exhausted, a buffered [`WorkerReport`] awaits persistence, or ID
+    /// allocation, kernel admission, or persistence fails.
     pub fn retry_job(
         &mut self,
         superseded: JobId,
         evidence_event: EventId,
     ) -> Result<Accepted<Fact>, RuntimeError> {
-        self.ensure_no_pending_dispatch_failure()?;
-        self.ensure_event_log_capacity()?;
-        self.ensure_no_pending_report()?;
+        self.ensure_direct_command_ready()?;
         self.env.next_job_id().map_err(RuntimeError::Env).and_then(|replacement| {
             self.apply_coordinator_command(Command::RetryJob {
                 superseded,
@@ -578,6 +576,13 @@ where
                 evidence_event,
             })
         })
+    }
+
+    fn ensure_direct_command_ready(&self) -> Result<(), RuntimeError> {
+        self.ensure_no_pending_dispatch_failure()?;
+        self.ensure_event_log_capacity()?;
+        self.ensure_no_pending_report()?;
+        Ok(())
     }
 
     const fn ensure_no_pending_dispatch_failure(&self) -> Result<(), RuntimeError> {
@@ -4451,6 +4456,175 @@ mod tests {
                 })();
                 assert_eq!(checked, Some(()));
             }
+
+            #[test]
+            fn rejects_record_retry_evidence_while_pending_report_awaits_flush() {
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let j1 = JobId::const_new::<1>();
+                    let evidence =
+                        RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<11>());
+                    let mut pending_coord = Coordinator::new(
+                        FailingStore::new(false, false, false),
+                        InMemoryPatternCatalog::new(),
+                        MockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::new(),
+                    );
+                    drop(
+                        pending_coord
+                            .start_session(
+                                SessionId::const_new::<2>(),
+                                wf,
+                                Context::empty(),
+                                GuardTag::const_new::<1>(),
+                            )
+                            .ok()?,
+                    );
+                    assert_eq!(pending_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(pending_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert!(pending_coord.mark_in_doubt(j1).is_ok());
+                    pending_coord
+                        .worker_mut()
+                        .reports
+                        .push_back(WorkerReport::Reconciled { job: j1 });
+                    pending_coord.store_mut().fail_accept = true;
+                    assert!(matches!(pending_coord.tick(), Err(RuntimeError::Store(_))));
+                    pending_coord.store_mut().fail_accept = false;
+                    assert_eq!(
+                        pending_coord.record_retry_evidence(j1, evidence),
+                        Err(RuntimeError::PendingWorkerReport(j1))
+                    );
+                    assert_eq!(
+                        pending_coord.view().job(j1).map(|r| r.phase),
+                        Some(JobPhase::InDoubt)
+                    );
+                    assert_eq!(pending_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(
+                        pending_coord.view().job(j1).map(|r| r.phase),
+                        Some(JobPhase::Running)
+                    );
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod request_cancel {
+            use super::*;
+
+            #[test]
+            fn blocks_request_cancel_while_premature_cancel_ack_refusal_awaits_flush() {
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let tag = GuardTag::const_new::<1>();
+                    let j1 = JobId::const_new::<1>();
+                    let mut coord = Coordinator::new(
+                        FailingStore::new(false, false, false),
+                        InMemoryPatternCatalog::new(),
+                        MockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::new(),
+                    );
+                    drop(
+                        coord
+                            .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                            .ok()?,
+                    );
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+
+                    // Premature CancelAcknowledged hits transient refusal persistence failure.
+                    coord
+                        .worker_mut()
+                        .reports
+                        .push_back(WorkerReport::CancelAcknowledged { job: j1 });
+                    coord.store_mut().fail_reject = true;
+                    assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
+                    assert!(coord.pending_report.is_some());
+                    coord.store_mut().fail_reject = false;
+
+                    // request_cancel must fail closed without notifying worker or mutating state.
+                    assert_eq!(
+                        coord.request_cancel(j1),
+                        Err(RuntimeError::PendingWorkerReport(j1))
+                    );
+                    assert_eq!(coord.worker().cancelled, Vec::new());
+                    assert_eq!(coord.view().job(j1).map(|r| r.cancel_requested), Some(false));
+
+                    // Flushing first preserves the CancelNotRequested refusal, then allows
+                    // request_cancel and a racing Succeeded report to complete cleanly.
+                    let expected_refusal =
+                        Refusal::DomainRejected(KernelError::CancelNotRequested(j1)).to_string();
+                    assert!(matches!(
+                        coord.tick(),
+                        Ok(TickOutcome::ReportRefused { ref reason, .. })
+                            if *reason == expected_refusal
+                    ));
+                    assert!(coord.request_cancel(j1).is_ok());
+                    assert_eq!(coord.worker().cancelled, vec![j1]);
+                    coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: tag,
+                        context_delta: vec!["race-won".to_owned()],
+                        expansion: None,
+                    });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+                    assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod start_session {
+            use super::*;
+
+            #[test]
+            fn blocks_start_session_while_pre_start_report_refusal_awaits_flush() {
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let tag = GuardTag::const_new::<1>();
+                    let j1 = JobId::const_new::<1>();
+                    let mut coord = Coordinator::new(
+                        FailingStore::new(false, false, false),
+                        InMemoryPatternCatalog::new(),
+                        MockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::new(),
+                    );
+                    coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                    coord.store_mut().fail_reject = true;
+                    assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
+                    coord.store_mut().fail_reject = false;
+
+                    assert_eq!(
+                        coord.start_session(
+                            SessionId::const_new::<1>(),
+                            wf.clone(),
+                            Context::empty(),
+                            tag,
+                        ),
+                        Err(RuntimeError::PendingWorkerReport(j1))
+                    );
+                    assert_eq!(coord.view().session_id(), None);
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                    assert!(
+                        coord
+                            .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                            .is_ok()
+                    );
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
         }
     }
 }
@@ -4536,6 +4710,7 @@ mod proptests {
     struct TransientFaultStore {
         inner: InMemoryEventLogStore,
         fail_next: bool,
+        fail_next_reject: bool,
     }
 
     impl EventLogStore for TransientFaultStore {
@@ -4555,6 +4730,10 @@ mod proptests {
         }
 
         fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
+            if self.fail_next_reject {
+                self.fail_next_reject = false;
+                return Err(StoreError::Backend("transient-reject".to_owned()));
+            }
             self.inner.persist_rejected(id, reason)
         }
     }
@@ -4641,7 +4820,11 @@ mod proptests {
                     .collect();
                 if let Ok(wf) = sequence(cap_ids) {
                     let mut coord = Coordinator::new(
-                        TransientFaultStore { inner: InMemoryEventLogStore::new(), fail_next: fail_start },
+                        TransientFaultStore {
+                            inner: InMemoryEventLogStore::new(),
+                            fail_next: fail_start,
+                            fail_next_reject: false,
+                        },
                         InMemoryPatternCatalog::new(),
                         AutoWorker::default(),
                         DeterministicEnv::new(),
@@ -4737,7 +4920,11 @@ mod proptests {
                     && let Ok(wf) = sequence(vec![cap])
                 {
                     let mut before = Coordinator::new(
-                        TransientFaultStore { inner: InMemoryEventLogStore::new(), fail_next: false },
+                        TransientFaultStore {
+                            inner: InMemoryEventLogStore::new(),
+                            fail_next: false,
+                            fail_next_reject: false,
+                        },
                         InMemoryPatternCatalog::new(),
                         PropDurableWorker::default(),
                         DeterministicEnv::new(),
@@ -4977,6 +5164,7 @@ mod proptests {
                             TransientFaultStore {
                                 inner: InMemoryEventLogStore::new(),
                                 fail_next: false,
+                                fail_next_reject: false,
                             },
                             InMemoryPatternCatalog::new(),
                             AutoWorker::default(),
@@ -5075,6 +5263,7 @@ mod proptests {
                             TransientFaultStore {
                                 inner: InMemoryEventLogStore::new(),
                                 fail_next: false,
+                                fail_next_reject: false,
                             },
                             InMemoryPatternCatalog::new(),
                             AutoWorker::default(),
@@ -5156,6 +5345,118 @@ mod proptests {
                             prop_assert_eq!(coord.view().retry_evidence(j1, acc.id()), Some(&evidence));
                             prop_assert!(coord.retry_job(j1, acc.id()).is_ok());
                         }
+                    }
+                }
+
+                #[test]
+                fn blocks_while_pending_report_awaits_flush(
+                    cap_raw in 1u16..=64,
+                    witness_raw in 1u64..=10_000,
+                ) {
+                    if let (Ok(cap), Ok(witness_id)) =
+                        (CapabilityId::try_new(cap_raw), RetryWitnessId::try_new(witness_raw))
+                        && let Ok(wf) = sequence(vec![cap])
+                    {
+                        let tag = GuardTag::const_new::<1>();
+                        let j1 = JobId::const_new::<1>();
+                        let mut coord = Coordinator::new(
+                            TransientFaultStore {
+                                inner: InMemoryEventLogStore::new(),
+                                fail_next: false,
+                                fail_next_reject: false,
+                            },
+                            InMemoryPatternCatalog::new(),
+                            AutoWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::<u16>::new(),
+                        );
+                        prop_assert!(coord.start_session(
+                            SessionId::const_new::<1>(),
+                            wf,
+                            Context::empty(),
+                            tag,
+                        ).is_ok());
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        prop_assert!(coord.mark_in_doubt(j1).is_ok());
+                        coord.worker_mut().reports.clear();
+                        coord.worker_mut().reports.push_back(WorkerReport::Reconciled { job: j1 });
+                        coord.store_mut().fail_next = true;
+                        prop_assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
+                        let evidence = RetrySafetyEvidence::typed_semantics(witness_id);
+                        prop_assert_eq!(
+                            coord.record_retry_evidence(j1, evidence),
+                            Err(RuntimeError::PendingWorkerReport(j1))
+                        );
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        prop_assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                    }
+                }
+            }
+        }
+
+        mod request_cancel {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(32))]
+
+                #[test]
+                fn blocks_while_premature_cancel_ack_refusal_awaits_flush(
+                    cap_raw in 1u16..=64,
+                    delta_item in any::<u16>(),
+                ) {
+                    if let Ok(cap) = CapabilityId::try_new(cap_raw)
+                        && let Ok(wf) = sequence(vec![cap])
+                    {
+                        let tag = GuardTag::const_new::<1>();
+                        let j1 = JobId::const_new::<1>();
+                        let mut coord = Coordinator::new(
+                            TransientFaultStore {
+                                inner: InMemoryEventLogStore::new(),
+                                fail_next: false,
+                                fail_next_reject: false,
+                            },
+                            InMemoryPatternCatalog::new(),
+                            AutoWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::<u16>::new(),
+                        );
+                        prop_assert!(coord.start_session(
+                            SessionId::const_new::<1>(),
+                            wf,
+                            Context::empty(),
+                            tag,
+                        ).is_ok());
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        coord.worker_mut().reports.clear();
+                        coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                        coord
+                            .worker_mut()
+                            .reports
+                            .push_back(WorkerReport::CancelAcknowledged { job: j1 });
+                        coord.store_mut().fail_next_reject = true;
+                        prop_assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
+                        prop_assert_eq!(
+                            coord.request_cancel(j1),
+                            Err(RuntimeError::PendingWorkerReport(j1))
+                        );
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                        prop_assert!(coord.request_cancel(j1).is_ok());
+                        coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                            job: j1,
+                            outcome: tag,
+                            context_delta: vec![delta_item],
+                            expansion: None,
+                        });
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+                        prop_assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
                     }
                 }
             }

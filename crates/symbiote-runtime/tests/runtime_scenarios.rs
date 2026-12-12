@@ -1968,13 +1968,41 @@ impl EventLogStore for FailOnceOnJobRunningStore {
     }
 }
 
+struct FailOnceOnRejectStore {
+    inner: InMemoryEventLogStore,
+    fail_once: bool,
+}
+
+impl EventLogStore for FailOnceOnRejectStore {
+    fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+        self.inner.load_snapshot()
+    }
+
+    fn persist_accepted(
+        &mut self,
+        event: &symbiote_event_log::Accepted<Fact>,
+    ) -> Result<(), StoreError> {
+        self.inner.persist_accepted(event)
+    }
+
+    fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
+        if self.fail_once {
+            self.fail_once = false;
+            return Err(StoreError::Backend("injected refusal persist failure".to_owned()));
+        }
+        self.inner.persist_rejected(id, reason)
+    }
+}
+
 /// Bound to `spec/features/runtime.feature` (`@RT-19`).
 #[test]
-fn rt_19_retry_job_guards_buffered_pending_report() {
+fn rt_19_direct_commands_guard_buffered_pending_report() {
     let checked = (|| -> Option<()> {
         let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
         let tag = GuardTag::const_new::<1>();
         let j1 = JobId::const_new::<1>();
+
+        // 1. record_retry_evidence and retry_job both block while WorkerReport::Reconciled awaits flush.
         let mut retrying = Coordinator::new(
             FailOnceOnJobRunningStore { inner: InMemoryEventLogStore::new(), fail_once: true },
             InMemoryPatternCatalog::new(),
@@ -1983,7 +2011,9 @@ fn rt_19_retry_job_guards_buffered_pending_report() {
             SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
             ContextStore::new(),
         );
-        retrying.start_session(SessionId::const_new::<35>(), wf, Context::empty(), tag).ok()?;
+        retrying
+            .start_session(SessionId::const_new::<35>(), wf.clone(), Context::empty(), tag)
+            .ok()?;
         assert_eq!(retrying.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
         assert_eq!(retrying.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
         retrying.mark_in_doubt(j1).ok()?;
@@ -1997,12 +2027,47 @@ fn rt_19_retry_job_guards_buffered_pending_report() {
             expansion: None,
         });
         assert!(matches!(retrying.tick(), Err(RuntimeError::Store(_))));
+        assert_eq!(
+            retrying.record_retry_evidence(j1, evidence),
+            Err(RuntimeError::PendingWorkerReport(j1))
+        );
         assert_eq!(retrying.retry_job(j1, ev_acc.id()), Err(RuntimeError::PendingWorkerReport(j1)));
         assert_eq!(retrying.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
         assert_eq!(retrying.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
         assert_eq!(retrying.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
         assert_eq!(retrying.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
         assert_eq!(retrying.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+
+        // 2. request_cancel blocks while premature CancelAcknowledged refusal awaits flush.
+        let mut cancelling = Coordinator::new(
+            FailOnceOnRejectStore { inner: InMemoryEventLogStore::new(), fail_once: true },
+            InMemoryPatternCatalog::new(),
+            ScriptedWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        cancelling.start_session(SessionId::const_new::<36>(), wf, Context::empty(), tag).ok()?;
+        assert_eq!(cancelling.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(cancelling.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        cancelling.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+        assert_eq!(cancelling.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        cancelling.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged { job: j1 });
+        assert!(matches!(cancelling.tick(), Err(RuntimeError::Store(_))));
+        assert_eq!(cancelling.request_cancel(j1), Err(RuntimeError::PendingWorkerReport(j1)));
+        assert_eq!(cancelling.worker().cancelled, Vec::new());
+        assert_eq!(cancelling.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+        assert!(cancelling.request_cancel(j1).is_ok());
+        assert_eq!(cancelling.worker().cancelled, vec![j1]);
+        cancelling.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job: j1,
+            outcome: tag,
+            context_delta: vec!["race-won".to_owned()],
+            expansion: None,
+        });
+        assert_eq!(cancelling.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(cancelling.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+        assert_eq!(cancelling.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
         Some(())
     })();
     assert_eq!(checked, Some(()));
