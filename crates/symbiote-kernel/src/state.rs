@@ -341,7 +341,8 @@ impl ExecutionState {
     /// Compared with [`Self::apply`], this method additionally verifies every
     /// `ContextId` introduced or joined by the command against `contexts`,
     /// including 0-port, single-port, and multi-port `Command::EnterComposite`
-    /// entry contexts and `Command::RejectCompositeEntry` overflow claims.
+    /// entry contexts, `Command::RejectCompositeEntry` overflow claims, and
+    /// monotonic append-only `Command::ReportSuccess` output contexts.
     ///
     /// # Errors
     ///
@@ -388,7 +389,7 @@ impl ExecutionState {
             return Ok(Err(refusal));
         }
         let validated = self.validate_command(event_id, command).and_then(|witnessed| {
-            verify_witnessed_contexts(&witnessed, contexts)?;
+            self.verify_witnessed_contexts(&witnessed, contexts)?;
             Ok(witnessed)
         });
         self.apply_validated_with_persist(event_id, validated, persist)
@@ -498,7 +499,7 @@ impl ExecutionState {
             let event_id = event.id();
             let command = state.command_from_fact(event_id, event.payload())?;
             let witnessed = state.validate_command(event_id, command)?;
-            verify_witnessed_contexts(&witnessed, contexts)?;
+            state.verify_witnessed_contexts(&witnessed, contexts)?;
             state.replay_step(event, witnessed)?;
         }
         Ok(state)
@@ -1733,6 +1734,68 @@ impl ExecutionState {
             let _ = scope_state.structural_readers_at_current_revision.insert(event_id);
         });
     }
+
+    fn verify_witnessed_contexts<Item: Clone + Eq>(
+        &self,
+        witnessed: &WitnessedTransition,
+        contexts: &ContextStore<Item>,
+    ) -> Result<(), KernelError> {
+        match &witnessed.effect {
+            TransitionEffect::StartSession { entry_token, .. } => {
+                let ctx_id = *entry_token.data();
+                contexts.get(ctx_id).map(|_| ()).ok_or(KernelError::MissingContext(ctx_id))
+            }
+            TransitionEffect::EnterComposite(eff) => {
+                let supplied_id = *eff.entry_token.data();
+                let Some(supplied_ctx) = contexts.get(supplied_id) else {
+                    return Err(KernelError::MissingContext(supplied_id));
+                };
+                let expected_ctx = join_dependency_contexts(&eff.consumed_pairs, contexts)?;
+                if *supplied_ctx != expected_ctx {
+                    return Err(KernelError::CompositeEntryContextMismatch {
+                        expected: contexts.find_id(&expected_ctx),
+                        supplied: supplied_id,
+                    });
+                }
+                Ok(())
+            }
+            TransitionEffect::RejectCompositeEntry {
+                parent_scope,
+                transition,
+                consumed_pairs,
+                ..
+            } => match join_dependency_contexts(consumed_pairs, contexts) {
+                Err(KernelError::Context(ContextError::LimitExceeded)) => Ok(()),
+                Err(err) => Err(err),
+                Ok(_) => Err(KernelError::CompositeEntryStillAdmissible {
+                    scope: *parent_scope,
+                    transition: *transition,
+                }),
+            },
+            TransitionEffect::SucceedJob(eff) => {
+                let Some(output_ctx) = contexts.get(eff.output_context_id) else {
+                    return Err(KernelError::MissingContext(eff.output_context_id));
+                };
+                let derived_input = self.derive_effective_input(eff.job, contexts)?;
+                if !output_ctx.items().starts_with(derived_input.context().items()) {
+                    return Err(KernelError::JobOutputNotMonotonic {
+                        job: eff.job,
+                        output_context_id: eff.output_context_id,
+                    });
+                }
+                Ok(())
+            }
+            TransitionEffect::CreateJob(_)
+            | TransitionEffect::ExitComposite { .. }
+            | TransitionEffect::UpdatePhase { .. }
+            | TransitionEffect::RecordRetryEvidence { .. }
+            | TransitionEffect::RetryJob { .. }
+            | TransitionEffect::RequestCancel { .. }
+            | TransitionEffect::RecordLateNotification { .. }
+            | TransitionEffect::AdmitSplice(_)
+            | TransitionEffect::RejectSplice { .. } => Ok(()),
+        }
+    }
 }
 
 /// Read-only view over [`ExecutionState`] for scheduling, inspection, and scope rollup.
@@ -2134,55 +2197,6 @@ fn has_distinct_dependency_contexts(consumed_pairs: &[(PortKind, KernelToken)]) 
         return false;
     };
     dep_ids.any(|id| id != first)
-}
-
-fn verify_witnessed_contexts<Item: Clone + Eq>(
-    witnessed: &WitnessedTransition,
-    contexts: &ContextStore<Item>,
-) -> Result<(), KernelError> {
-    match &witnessed.effect {
-        TransitionEffect::StartSession { entry_token, .. } => {
-            let ctx_id = *entry_token.data();
-            contexts.get(ctx_id).map(|_| ()).ok_or(KernelError::MissingContext(ctx_id))
-        }
-        TransitionEffect::EnterComposite(eff) => {
-            let supplied_id = *eff.entry_token.data();
-            let Some(supplied_ctx) = contexts.get(supplied_id) else {
-                return Err(KernelError::MissingContext(supplied_id));
-            };
-            let expected_ctx = join_dependency_contexts(&eff.consumed_pairs, contexts)?;
-            if *supplied_ctx != expected_ctx {
-                return Err(KernelError::CompositeEntryContextMismatch {
-                    expected: contexts.find_id(&expected_ctx),
-                    supplied: supplied_id,
-                });
-            }
-            Ok(())
-        }
-        TransitionEffect::RejectCompositeEntry {
-            parent_scope, transition, consumed_pairs, ..
-        } => match join_dependency_contexts(consumed_pairs, contexts) {
-            Err(KernelError::Context(ContextError::LimitExceeded)) => Ok(()),
-            Err(err) => Err(err),
-            Ok(_) => Err(KernelError::CompositeEntryStillAdmissible {
-                scope: *parent_scope,
-                transition: *transition,
-            }),
-        },
-        TransitionEffect::SucceedJob(eff) => contexts
-            .get(eff.output_context_id)
-            .map(|_| ())
-            .ok_or(KernelError::MissingContext(eff.output_context_id)),
-        TransitionEffect::CreateJob(_)
-        | TransitionEffect::ExitComposite { .. }
-        | TransitionEffect::UpdatePhase { .. }
-        | TransitionEffect::RecordRetryEvidence { .. }
-        | TransitionEffect::RetryJob { .. }
-        | TransitionEffect::RequestCancel { .. }
-        | TransitionEffect::RecordLateNotification { .. }
-        | TransitionEffect::AdmitSplice(_)
-        | TransitionEffect::RejectSplice { .. } => Ok(()),
-    }
 }
 
 fn join_dependency_contexts<Item: Clone + Eq>(
@@ -3321,6 +3335,196 @@ mod tests {
                     });
                 assert_eq!(checked, Some(()));
             }
+
+            fn single_dep_atomic_wf() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2],
+                    CapabilityId::const_new::<1>(),
+                )
+                .ok()
+                .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok())
+            }
+
+            #[test]
+            fn rejects_non_monotonic_job_output_and_accepts_prefix_extensions() {
+                let tag = GuardTag::const_new::<1>();
+                let job = JobId::const_new::<1>();
+                let mut store = ContextStore::<u32>::new();
+                let seed = Context::try_new(vec![10, 20]).ok().and_then(|c| store.intern(c).ok());
+                let empty = store.intern(Context::empty()).ok();
+                let truncated = Context::try_new(vec![10]).ok().and_then(|c| store.intern(c).ok());
+                let unrelated = Context::try_new(vec![99]).ok().and_then(|c| store.intern(c).ok());
+                let extended =
+                    Context::try_new(vec![10, 20, 30]).ok().and_then(|c| store.intern(c).ok());
+                let checked = single_dep_atomic_wf()
+                    .zip(seed.zip(empty).zip(truncated).zip(unrelated).zip(extended))
+                    .and_then(|(wf, ((((seed, empty), truncated), unrelated), extended))| {
+                        let mut state = ExecutionState::new();
+                        let mut seq = 1u64;
+                        for cmd in [
+                            Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: wf,
+                                initial_context_id: seed,
+                                entry_outcome: tag,
+                            },
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job,
+                                transition: TransitionId::const_new::<1>(),
+                                selected_indices: vec![0],
+                            },
+                            Command::SubmitJob { job },
+                            Command::MarkRunning { job },
+                        ] {
+                            let eid = EventId::try_new(1, seq).ok()?;
+                            drop(state.apply_with_contexts(Proposal::new(eid, cmd), &store).ok()?);
+                            seq += 1;
+                        }
+                        let report = |ctx| Command::ReportSuccess {
+                            job,
+                            outcome: tag,
+                            output_context_id: ctx,
+                            proposed_expansion: None,
+                        };
+                        for bad_ctx in [empty, truncated, unrelated] {
+                            let eid = EventId::try_new(1, seq).ok()?;
+                            assert_eq!(
+                                state.apply_with_contexts(
+                                    Proposal::new(eid, report(bad_ctx)),
+                                    &store
+                                ),
+                                Err(Refusal::DomainRejected(KernelError::JobOutputNotMonotonic {
+                                    job,
+                                    output_context_id: bad_ctx,
+                                }))
+                            );
+                            seq += 1;
+                        }
+                        let eid = EventId::try_new(1, seq).ok()?;
+                        let mut same_delta = state.clone();
+                        assert!(
+                            same_delta
+                                .apply_with_contexts(Proposal::new(eid, report(seed)), &store)
+                                .is_ok()
+                        );
+                        assert!(
+                            state
+                                .apply_with_contexts(Proposal::new(eid, report(extended)), &store)
+                                .is_ok()
+                        );
+                        Some(())
+                    });
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn rejects_job_success_when_input_join_exceeds_limit() {
+                let tag = GuardTag::const_new::<1>();
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let p3 = PlaceId::const_new::<3>();
+                let p4 = PlaceId::const_new::<4>();
+                let p5 = PlaceId::const_new::<5>();
+                let p6 = PlaceId::const_new::<6>();
+                let wf = Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2, p3],
+                    CapabilityId::const_new::<1>(),
+                )
+                .ok()
+                .zip(
+                    Transition::try_atomic(
+                        TransitionId::const_new::<2>(),
+                        vec![InputPort::dependency(p2, None)],
+                        vec![p4],
+                        CapabilityId::const_new::<2>(),
+                    )
+                    .ok(),
+                )
+                .zip(
+                    Transition::try_atomic(
+                        TransitionId::const_new::<3>(),
+                        vec![InputPort::dependency(p3, None)],
+                        vec![p5],
+                        CapabilityId::const_new::<3>(),
+                    )
+                    .ok(),
+                )
+                .zip(
+                    Transition::try_atomic(
+                        TransitionId::const_new::<4>(),
+                        vec![InputPort::dependency(p4, None), InputPort::dependency(p5, None)],
+                        vec![p6],
+                        CapabilityId::const_new::<4>(),
+                    )
+                    .ok(),
+                )
+                .and_then(|(((t1, t2), t3), t4)| {
+                    PetriNet::try_new(vec![p1, p2, p3, p4, p5, p6], vec![t1, t2, t3, t4])
+                        .ok()
+                        .and_then(|net| WorkflowNet::try_new(net, p1, p6, Vec::new()).ok())
+                });
+                let mut store = ContextStore::<usize>::new();
+                let seed = store.intern(Context::empty()).ok();
+                let left =
+                    Context::try_new((0..200).collect()).ok().and_then(|c| store.intern(c).ok());
+                let right = Context::try_new((200..(200 + MAX_CONTEXT_ITEMS - 100)).collect())
+                    .ok()
+                    .and_then(|c| store.intern(c).ok());
+                let checked =
+                    wf.zip(seed.zip(left).zip(right)).and_then(|(wf, ((seed, left), right))| {
+                        let (mut state, mut seq) =
+                            setup_two_branch_ready(wf, &store, seed, left, right)?;
+                        let join_job = JobId::const_new::<4>();
+                        for cmd in [
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job: join_job,
+                                transition: TransitionId::const_new::<4>(),
+                                selected_indices: vec![0, 0],
+                            },
+                            Command::SubmitJob { job: join_job },
+                            Command::MarkRunning { job: join_job },
+                        ] {
+                            seq += 1;
+                            drop(
+                                state
+                                    .apply_with_contexts(
+                                        Proposal::new(EventId::try_new(1, seq).ok()?, cmd),
+                                        &store,
+                                    )
+                                    .ok()?,
+                            );
+                        }
+                        seq += 1;
+                        assert_eq!(
+                            state.apply_with_contexts(
+                                Proposal::new(
+                                    EventId::try_new(1, seq).ok()?,
+                                    Command::ReportSuccess {
+                                        job: join_job,
+                                        outcome: tag,
+                                        output_context_id: left,
+                                        proposed_expansion: None,
+                                    },
+                                ),
+                                &store,
+                            ),
+                            Err(Refusal::DomainRejected(KernelError::Context(
+                                ContextError::LimitExceeded
+                            )))
+                        );
+                        Some(())
+                    });
+                assert_eq!(checked, Some(()));
+            }
         }
 
         mod apply_with_contexts_and_persist {
@@ -3637,6 +3841,68 @@ mod tests {
                         Some(())
                     },
                 );
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn rejects_tampered_non_monotonic_job_succeeded_fact() {
+                let tag = GuardTag::const_new::<1>();
+                let job = JobId::const_new::<1>();
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let wf = Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2],
+                    CapabilityId::const_new::<1>(),
+                )
+                .ok()
+                .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
+                let mut store = ContextStore::<u32>::new();
+                let seed = Context::try_new(vec![10, 20]).ok().and_then(|c| store.intern(c).ok());
+                let forged = Context::try_new(vec![99]).ok().and_then(|c| store.intern(c).ok());
+                let checked = wf.zip(seed.zip(forged)).and_then(|(wf, (seed, forged))| {
+                    let mut state = ExecutionState::new();
+                    for (seq, cmd) in [
+                        (
+                            1,
+                            Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: wf,
+                                initial_context_id: seed,
+                                entry_outcome: tag,
+                            },
+                        ),
+                        (
+                            2,
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job,
+                                transition: TransitionId::const_new::<1>(),
+                                selected_indices: vec![0],
+                            },
+                        ),
+                        (3, Command::SubmitJob { job }),
+                        (4, Command::MarkRunning { job }),
+                        (
+                            5,
+                            Command::ReportSuccess {
+                                job,
+                                outcome: tag,
+                                output_context_id: forged,
+                                proposed_expansion: None,
+                            },
+                        ),
+                    ] {
+                        drop(state.apply(Proposal::new(EventId::try_new(1, seq).ok()?, cmd)).ok()?);
+                    }
+                    assert_eq!(
+                        ExecutionState::replay_with_contexts(state.event_log().accepted(), &store),
+                        Err(KernelError::JobOutputNotMonotonic { job, output_context_id: forged })
+                    );
+                    Some(())
+                });
                 assert_eq!(checked, Some(()));
             }
         }
@@ -5313,6 +5579,99 @@ mod proptests {
                             );
                         } else {
                             prop_assert_eq!(replayed, Ok(state));
+                        }
+                    }
+                }
+
+                #[test]
+                fn accepts_job_output_if_and_only_if_prefix_of_derived_input(
+                    input_items in proptest::collection::vec(0u16..=8, 0..=6),
+                    output_items in proptest::collection::vec(0u16..=8, 0..=8),
+                ) {
+                    let p1 = PlaceId::const_new::<1>();
+                    let p2 = PlaceId::const_new::<2>();
+                    let wf = Transition::try_atomic(
+                        TransitionId::const_new::<1>(),
+                        vec![InputPort::dependency(p1, None)],
+                        vec![p2],
+                        CapabilityId::const_new::<1>(),
+                    )
+                    .ok()
+                    .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                    .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
+                    let mut store = ContextStore::<u16>::new();
+                    let input_ctx = Context::try_new(input_items.clone())
+                        .ok()
+                        .and_then(|c| store.intern(c).ok());
+                    let output_ctx = Context::try_new(output_items.clone())
+                        .ok()
+                        .and_then(|c| store.intern(c).ok());
+                    if let (Some(wf), Some(in_id), Some(out_id)) = (wf, input_ctx, output_ctx) {
+                        let tag = GuardTag::const_new::<1>();
+                        let job = JobId::const_new::<1>();
+                        let mut checked_state = ExecutionState::new();
+                        let mut unchecked_state = ExecutionState::new();
+                        let setup = [
+                            Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: wf,
+                                initial_context_id: in_id,
+                                entry_outcome: tag,
+                            },
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job,
+                                transition: TransitionId::const_new::<1>(),
+                                selected_indices: vec![0],
+                            },
+                            Command::SubmitJob { job },
+                            Command::MarkRunning { job },
+                        ];
+                        for (idx, cmd) in setup.into_iter().enumerate() {
+                            if let Ok(eid) = EventId::try_new(1, (idx as u64) + 1) {
+                                prop_assert!(
+                                    checked_state
+                                        .apply_with_contexts(Proposal::new(eid, cmd.clone()), &store)
+                                        .is_ok()
+                                );
+                                prop_assert!(unchecked_state.apply(Proposal::new(eid, cmd)).is_ok());
+                            }
+                        }
+                        if let Ok(e5) = EventId::try_new(1, 5) {
+                            let report = Command::ReportSuccess {
+                                job,
+                                outcome: tag,
+                                output_context_id: out_id,
+                                proposed_expansion: None,
+                            };
+                            let apply_res = checked_state
+                                .apply_with_contexts(Proposal::new(e5, report.clone()), &store);
+                            prop_assert!(unchecked_state.apply(Proposal::new(e5, report)).is_ok());
+                            let replay_res = ExecutionState::replay_with_contexts(
+                                unchecked_state.event_log().accepted(),
+                                &store,
+                            );
+                            if output_items.starts_with(&input_items) {
+                                prop_assert!(apply_res.is_ok());
+                                prop_assert_eq!(replay_res, Ok(checked_state));
+                            } else {
+                                prop_assert_eq!(
+                                    apply_res,
+                                    Err(Refusal::DomainRejected(
+                                        KernelError::JobOutputNotMonotonic {
+                                            job,
+                                            output_context_id: out_id,
+                                        }
+                                    ))
+                                );
+                                prop_assert_eq!(
+                                    replay_res,
+                                    Err(KernelError::JobOutputNotMonotonic {
+                                        job,
+                                        output_context_id: out_id,
+                                    })
+                                );
+                            }
                         }
                     }
                 }

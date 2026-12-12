@@ -3858,3 +3858,149 @@ fn kernel_15_replay_with_contexts_rejects_forged_multi_port_entry() -> TestResul
     );
     Ok(())
 }
+
+fn prepare_two_branch_atomic_join_state(
+    store: &ContextStore<&'static str>,
+    seed: ContextId,
+    left: ContextId,
+    right: ContextId,
+) -> TestResult<(ExecutionState, u64)> {
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let p3 = PlaceId::const_new::<3>();
+    let p4 = PlaceId::const_new::<4>();
+    let p5 = PlaceId::const_new::<5>();
+    let p6 = PlaceId::const_new::<6>();
+    let t1 = Transition::try_atomic(
+        TransitionId::const_new::<1>(),
+        vec![InputPort::dependency(p1, None)],
+        vec![p2, p3],
+        CapabilityId::const_new::<1>(),
+    )?;
+    let t2 = Transition::try_atomic(
+        TransitionId::const_new::<2>(),
+        vec![InputPort::dependency(p2, None)],
+        vec![p4],
+        CapabilityId::const_new::<2>(),
+    )?;
+    let t3 = Transition::try_atomic(
+        TransitionId::const_new::<3>(),
+        vec![InputPort::dependency(p3, None)],
+        vec![p5],
+        CapabilityId::const_new::<3>(),
+    )?;
+    let t4 = Transition::try_atomic(
+        TransitionId::const_new::<4>(),
+        vec![InputPort::dependency(p4, None), InputPort::dependency(p5, None)],
+        vec![p6],
+        CapabilityId::const_new::<4>(),
+    )?;
+    let wf = WorkflowNet::try_new(
+        PetriNet::try_new(vec![p1, p2, p3, p4, p5, p6], vec![t1, t2, t3, t4])?,
+        p1,
+        p6,
+        Vec::new(),
+    )?;
+    let tag = GuardTag::const_new::<1>();
+    let mut state = ExecutionState::new();
+    let mut seq = 1u64;
+    let mut apply = |cmd: Command| -> TestResult {
+        let id = EventId::try_new(1, seq)?;
+        seq += 1;
+        state.apply_with_contexts(Proposal::new(id, cmd), store)?;
+        Ok(())
+    };
+    apply(Command::StartSession {
+        session: SessionId::const_new::<1>(),
+        workflow: wf,
+        initial_context_id: seed,
+        entry_outcome: tag,
+    })?;
+    for (job_raw, tid_raw, out_ctx) in [(1, 1, seed), (2, 2, left), (3, 3, right)] {
+        let job = JobId::try_new(job_raw)?;
+        let tid = TransitionId::try_new(tid_raw)?;
+        apply(Command::CreateJob {
+            scope: ROOT_SCOPE_ID,
+            job,
+            transition: tid,
+            selected_indices: vec![0],
+        })?;
+        apply(Command::SubmitJob { job })?;
+        apply(Command::MarkRunning { job })?;
+        apply(Command::ReportSuccess {
+            job,
+            outcome: tag,
+            output_context_id: out_ctx,
+            proposed_expansion: None,
+        })?;
+    }
+    let join_job = JobId::const_new::<4>();
+    apply(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: join_job,
+        transition: TransitionId::const_new::<4>(),
+        selected_indices: vec![0, 0],
+    })?;
+    apply(Command::SubmitJob { job: join_job })?;
+    apply(Command::MarkRunning { job: join_job })?;
+    Ok((state, seq))
+}
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-16`).
+#[test]
+fn kernel_16_apply_and_replay_with_contexts_enforce_monotonic_job_output_contexts() -> TestResult {
+    let mut store = ContextStore::<&'static str>::new();
+    let seed = store.intern(Context::try_new(vec!["root"])?)?;
+    let left = store.intern(Context::try_new(vec!["root", "left"])?)?;
+    let right = store.intern(Context::try_new(vec!["root", "right"])?)?;
+    let joined = store.intern(Context::try_new(vec!["root", "left", "right"])?)?;
+    let joined_ext = store.intern(Context::try_new(vec!["root", "left", "right", "done"])?)?;
+    let unrelated = store.intern(Context::try_new(vec!["other"])?)?;
+    let tag = GuardTag::const_new::<1>();
+    let join_job = JobId::const_new::<4>();
+
+    let (mut state, mut seq) = prepare_two_branch_atomic_join_state(&store, seed, left, right)?;
+    let report = |ctx| Command::ReportSuccess {
+        job: join_job,
+        outcome: tag,
+        output_context_id: ctx,
+        proposed_expansion: None,
+    };
+
+    // Non-monotonic outputs (unrelated or missing right branch) fail apply_with_contexts.
+    for forged in [unrelated, left, right] {
+        let eid = EventId::try_new(1, seq)?;
+        seq += 1;
+        assert_eq!(
+            state.apply_with_contexts(Proposal::new(eid, report(forged)), &store),
+            Err(Refusal::DomainRejected(KernelError::JobOutputNotMonotonic {
+                job: join_job,
+                output_context_id: forged,
+            }))
+        );
+    }
+
+    // Tampered unchecked Fact::JobSucceeded fails replay_with_contexts.
+    let mut forged_state = state.clone();
+    forged_state.apply(Proposal::new(EventId::try_new(1, seq)?, report(unrelated)))?;
+    assert_eq!(
+        ExecutionState::replay_with_contexts(forged_state.event_log().accepted(), &store),
+        Err(KernelError::JobOutputNotMonotonic { job: join_job, output_context_id: unrelated })
+    );
+
+    // Both empty-delta (joined) and strict extension (joined_ext) succeed and replay cleanly.
+    for valid_out in [joined, joined_ext] {
+        let mut branch = state.clone();
+        branch.apply_with_contexts(
+            Proposal::new(EventId::try_new(1, seq)?, report(valid_out)),
+            &store,
+        )?;
+        let mut replayed =
+            ExecutionState::replay_with_contexts(branch.event_log().accepted(), &store)?;
+        for &rej in branch.event_log().rejected() {
+            replayed.restore_rejected(rej)?;
+        }
+        assert_eq!(replayed, branch);
+    }
+    Ok(())
+}

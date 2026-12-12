@@ -484,6 +484,13 @@ pub enum KernelError {
     },
     /// Referenced `ContextId` is missing from the supplied `ContextStore`.
     MissingContext(ContextId),
+    /// `ReportSuccess` supplied an `output_context_id` whose `Context` does not extend the derived input `Context`.
+    JobOutputNotMonotonic {
+        /// Target `JobId`.
+        job: JobId,
+        /// Rejected caller-supplied `output_context_id`.
+        output_context_id: ContextId,
+    },
     /// `Context::join` returned a bounded context error.
     Context(ContextError),
     /// Replay encountered a fact that failed causal `EventLog` verification or depth matching.
@@ -578,6 +585,12 @@ impl fmt::Display for KernelError {
             Self::MissingContext(id) => {
                 write!(f, "context {} is missing from context store", id.as_inner())
             }
+            Self::JobOutputNotMonotonic { job, output_context_id } => write!(
+                f,
+                "output context {} for job {} does not extend its derived input context",
+                output_context_id.as_inner(),
+                job.as_u64()
+            ),
             Self::Context(err) => write!(f, "context error: {err}"),
             Self::ReplayLogMismatch(id) => {
                 write!(f, "replay event {id} failed causal event log verification")
@@ -875,6 +888,10 @@ mod tests {
                 KernelError::SpliceRejected(SpliceError::UnknownTargetTransition(t1)),
                 KernelError::SpliceStillAdmissible { scope, source_result_event: e1 },
                 KernelError::MissingContext(ContextId::const_new::<1>()),
+                KernelError::JobOutputNotMonotonic {
+                    job,
+                    output_context_id: ContextId::const_new::<2>(),
+                },
                 KernelError::Context(ContextError::LimitExceeded),
                 KernelError::ReplayLogMismatch(e1),
                 KernelError::EventIdConflict(e1),

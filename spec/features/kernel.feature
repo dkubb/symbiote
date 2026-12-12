@@ -196,3 +196,14 @@ Feature: Lowered Petri execution authority and replayable kernel state
       And EnterComposite rejects an unrelated entry_context_id on a single-dependency Composite Transition with CompositeEntryContextMismatch in both apply and replay
       And ExecutionState::apply_with_contexts verifies entry_context_id against ContextStore across 0-port, 1-port, and multi-port Composite Transitions and rejects inadmissible RejectCompositeEntry claims with CompositeEntryStillAdmissible
       And ExecutionState::replay_with_contexts reproduces valid multi-port histories and rejects tampered multi-port CompositeEntered Facts carrying forged ContextIds
+
+  Rule: Checked kernel validation enforces monotonic append-only Job output Contexts
+
+    @KERNEL-16
+    Scenario: apply_with_contexts and replay_with_contexts require Job output Contexts to extend derived EffectiveInput
+      Given a Running Job whose derived EffectiveInput carries Context items from its Dependency input Tokens
+      When Command::ReportSuccess supplies an output_context_id whose Context does not start with the derived EffectiveInput Context
+      Then ExecutionState::apply_with_contexts rejects the Proposal with KernelError::JobOutputNotMonotonic without modifying ExecutionState
+      And ExecutionState::replay_with_contexts rejects a tampered Fact::JobSucceeded carrying a non-monotonic output_context_id with KernelError::JobOutputNotMonotonic
+      When Command::ReportSuccess supplies an output_context_id equal to or appending items after the derived EffectiveInput Context
+      Then ExecutionState::apply_with_contexts accepts the Proposal and ExecutionState::replay_with_contexts reproduces an identical ExecutionState
