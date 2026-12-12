@@ -2186,6 +2186,7 @@ fn rt_20_direct_record_retry_evidence_and_retry_job_completes_recovered_in_doubt
 #[cfg(feature = "serde")]
 mod durable_persistence_scenarios {
     use std::fs;
+    use std::io;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -2205,26 +2206,63 @@ mod durable_persistence_scenarios {
     use super::{FailOnJobSucceededStore, ScriptedWorker, new_coordinator, tick_progressed};
 
     static SCENARIO_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    const MAX_SCENARIO_TEMP_ATTEMPTS: usize = 64;
 
-    struct TempSessionDir(PathBuf);
+    struct TempSessionDir {
+        owned_parent: PathBuf,
+        session_path: PathBuf,
+    }
 
     impl TempSessionDir {
-        fn new(label: &str) -> Self {
-            let seq = SCENARIO_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            Self(
-                std::env::temp_dir()
-                    .join(format!("symbiote-rt17-{label}-{}-{seq}", std::process::id())),
+        fn new(label: &str) -> io::Result<Self> {
+            Self::create_in(
+                &std::env::temp_dir(),
+                label,
+                &SCENARIO_TEMP_COUNTER,
+                MAX_SCENARIO_TEMP_ATTEMPTS,
             )
         }
 
+        fn create_in(
+            base: &Path,
+            label: &str,
+            counter: &AtomicU64,
+            max_attempts: usize,
+        ) -> io::Result<Self> {
+            let pid = std::process::id();
+            for _ in 0..max_attempts {
+                let seq = counter.fetch_add(1, Ordering::Relaxed);
+                let owned_parent = base.join(format!("symbiote-rt17-{label}-{pid}-{seq}"));
+                match fs::create_dir(&owned_parent) {
+                    Ok(()) => {
+                        let session_path = owned_parent.join("session");
+                        return Ok(Self { owned_parent, session_path });
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "failed to create exclusive scenario temp dir under `{}` after {max_attempts} attempts",
+                    base.display()
+                ),
+            ))
+        }
+
         fn path(&self) -> &Path {
-            &self.0
+            &self.session_path
+        }
+
+        fn parent_path(&self) -> &Path {
+            &self.owned_parent
         }
     }
 
     impl Drop for TempSessionDir {
         fn drop(&mut self) {
-            drop(fs::remove_dir_all(&self.0));
+            drop(fs::remove_dir_all(&self.owned_parent));
         }
     }
 
@@ -2259,8 +2297,8 @@ mod durable_persistence_scenarios {
     #[test]
     fn rt_17_session_persistence_recovers_mid_flight_session_with_exact_context_and_replay_parity()
     {
-        let dir = TempSessionDir::new("midflight");
         let checked = (|| -> Option<()> {
+            let dir = TempSessionDir::new("midflight").ok()?;
             let wf = sequence(vec![
                 CapabilityId::const_new::<1>(),
                 CapabilityId::const_new::<2>(),
@@ -2374,8 +2412,8 @@ mod durable_persistence_scenarios {
     /// Bound to `spec/features/runtime.feature` (`@RT-17`).
     #[test]
     fn rt_17_deleted_truncated_or_stale_contexts_json_fails_closed_on_recovery() {
-        let dir = TempSessionDir::new("corrupt-contexts");
         let checked = (|| -> Option<()> {
+            let dir = TempSessionDir::new("corrupt-contexts").ok()?;
             let wf = sequence(vec![CapabilityId::const_new::<1>(), CapabilityId::const_new::<2>()])
                 .ok()?;
             let init_ctx = Context::try_new(vec!["goal".to_owned()]).ok()?;
@@ -2454,8 +2492,8 @@ mod durable_persistence_scenarios {
     /// Bound to `spec/features/runtime.feature` (`@RT-17`).
     #[test]
     fn rt_17_append_only_context_log_recovers_mid_flight_without_snapshot_save() {
-        let dir = TempSessionDir::new("context-log-midflight");
         let checked = (|| -> Option<()> {
+            let dir = TempSessionDir::new("context-log-midflight").ok()?;
             let wf = sequence(vec![CapabilityId::const_new::<1>(), CapabilityId::const_new::<2>()])
                 .ok()?;
             let init_ctx = Context::try_new(vec!["goal".to_owned()]).ok()?;
@@ -2527,8 +2565,8 @@ mod durable_persistence_scenarios {
     /// Bound to `spec/features/runtime.feature` (`@RT-18`).
     #[test]
     fn rt_18_disk_session_persistence_recovers_orphaned_running_job_to_in_doubt() {
-        let dir = TempSessionDir::new("rt18-disk-orphan");
         let checked = (|| -> Option<()> {
+            let dir = TempSessionDir::new("rt18-disk-orphan").ok()?;
             let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
             let init_ctx = Context::try_new(vec!["goal".to_owned()]).ok()?;
             let tag = GuardTag::const_new::<1>();
@@ -2635,8 +2673,8 @@ mod durable_persistence_scenarios {
     /// Bound to `spec/features/runtime.feature` (`@RT-20`).
     #[test]
     fn rt_20_disk_session_persistence_recovers_orphaned_cancel_observed_to_cancelled() {
-        let dir = TempSessionDir::new("rt20-disk-cancel-observed");
         let checked = (|| -> Option<()> {
+            let dir = TempSessionDir::new("rt20-disk-cancel-observed").ok()?;
             let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
             let init_ctx = Context::try_new(vec!["goal".to_owned()]).ok()?;
             let tag = GuardTag::const_new::<1>();
@@ -2696,6 +2734,45 @@ mod durable_persistence_scenarios {
                     .to_vec()),
                 Ok(live_accepted)
             );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn scenario_temp_session_dir_preserves_preexisting_marker_on_collision_and_early_error() {
+        let checked = (|| -> Option<()> {
+            let sandbox = TempSessionDir::new("collision-sandbox").ok()?;
+            let base = sandbox.parent_path();
+            let pid = std::process::id();
+            let colliding = base.join(format!("symbiote-rt17-audit-{pid}-0"));
+            let marker = colliding.join("owner");
+            fs::create_dir(&colliding).ok()?;
+            fs::write(&marker, b"previous owner").ok()?;
+
+            // 1. Early-error startup (exhausted retry budget): Drop is never armed and marker survives.
+            assert!(TempSessionDir::create_in(base, "audit", &AtomicU64::new(0), 1).is_err());
+            assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
+
+            // 2. Normal completion: retries past colliding candidate, keeps session child absent,
+            //    removes only owned parent on drop, and preserves marker.
+            let owned = TempSessionDir::create_in(base, "audit", &AtomicU64::new(0), 4).ok()?;
+            assert!(!owned.path().exists());
+            let owned_parent = owned.parent_path().to_path_buf();
+            drop(SessionPersistence::open(owned.path()).ok()?);
+            drop(owned);
+            assert!(!owned_parent.exists());
+            assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
+
+            // 3. Early-error exit after exclusive creation: blocking file at session child fails open,
+            //    cleans up owned parent only, and preserves colliding marker.
+            let owned_err = TempSessionDir::create_in(base, "audit", &AtomicU64::new(0), 4).ok()?;
+            let err_parent = owned_err.parent_path().to_path_buf();
+            fs::write(owned_err.path(), b"blocker").ok()?;
+            assert!(SessionPersistence::open(owned_err.path()).is_err());
+            drop(owned_err);
+            assert!(!err_parent.exists());
+            assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
             Some(())
         })();
         assert_eq!(checked, Some(()));
