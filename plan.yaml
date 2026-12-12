@@ -348,15 +348,27 @@ tasks:
 - id: T-BUG-LATE-NOTIF-CONFLUENCE
   title: Canonicalize concurrent LateNotificationRecorded ordering in ExecutionState
   description: 'Confirmed Sibling Bug 3 from T-BUG-CANCEL-CONFLUENCE sweep: concurrent LateNotificationRecorded facts on the same terminal Job commute in EventLog::is_valid_causal_order yet append in arrival order to job.late_notifications, diverging ExecutionView::late_notifications across valid linearizations. Canonicalize late_notifications ordering by EventId (or causal chain) in symbiote-kernel, add late_notifications to StateFingerprint in symbiote-sim/src/oracle.rs, un-ignore concurrent_late_notifications_converge_to_identical_view, and run independent sibling sweep.'
-  status: active
+  status: completed
   assignee: antigravity:worker-bug-late-notif
   depends_on:
   - T-BUG-SPLICE-CAUSALITY
+  git_branch: dkubb/fix/late-notif-confluence
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-late-notif
+  git_base_revision: cdf3d152af9e7d91391f168de7aac1a499678d87
+  git_head_revision: 5e6219ca2cf6fc42dfd7940714bd369bc2c9eee8
+  evidence: 'HEAD 5e6219ca2cf6fc42dfd7940714bd369bc2c9eee8: 2 atomic commits encapsulating JobState::late_notifications in SortedEventIds (binary-search canonical ascending EventId order), adding late_notifications directly to StateFingerprint, and un-ignoring concurrent_late_notifications_converge_to_identical_view (0 ignored bug reproducers left); symbiote-kernel 100.00% fn/line coverage; cargo xtask ci + deny PASS.'
+- id: T-BUG-MARKING-CANONICAL
+  title: Canonicalize Marking<T> as sorted multiset and harden StateFingerprint oracle
+  description: 'Confirmed sibling bug from independent State Order Confluence Auditor sweep: Marking::push in symbiote-petri/src/marking.rs appends tokens in arrival order, causing divergence across 6 ExecutionView accessors (scope_marking, root_exit_tokens, ready_atomic_transitions, ready_composite_entries, ready_composite_exits, unmatched_guarded_tokens) and previously masked by root_exit_tokens.sort() in oracle.rs. Maintain Marking<T> per-place Vec<T> in canonical ascending Ord multiset order (including serde normalization), remove root_exit_tokens.sort() from StateFingerprint, extend StateFingerprint into an exhaustive ExecutionView-equivalence oracle (session_id, created_jobs, ready transitions/exits, pending_expansions, unmatched_guarded_tokens, scope_markings, scope_workflows, jobs), and add concurrent same-place confluence tests.'
+  status: active
+  assignee: antigravity:worker-bug-marking-canonical
+  depends_on:
+  - T-BUG-LATE-NOTIF-CONFLUENCE
 - id: T-BUG-REPORT-DURABILITY
   title: Fix Coordinator report buffering, pre-flight input check, and repeat refusal persistence
   description: 'Confirmed sibling bugs from independent T-BUG-PERSIST-ATOMICITY and T-BUG-SPLICE-ADMISSION sweeps: (1) handle_worker_report destructively pops WorkerReport before apply_and_persist -> buffer single-slot pending_report cleared only after Ok; (2) submit_and_dispatch runs derive_effective_input after SubmitJob -> compute DispatchedJob before SubmitJob AND emit Command::ReportFailure(ValidationRejected) from Created on ContextError::LimitExceeded so it cannot retry-loop; (3) EventLog::admit_with_persist invokes persist on non-mutating RepeatedAcceptedId/RepeatedRejectedId refusals -> skip persist for repeat refusals per @EL-04; (4) translate_worker_success guards phase == JobPhase::Running before catalog/context work so premature Succeeded returns ReportRefused; (5) check/harden enter_ready_composite ContextError::LimitExceeded and synchronous WorkerError::DispatchRejected so neither wedges/starves.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: active
+  assignee: antigravity:worker-bug-report-durability
   depends_on:
   - T-BUG-LATE-NOTIF-CONFLUENCE
 - id: T-DDD-SEMANTIC-AUDIT
@@ -371,6 +383,7 @@ tasks:
   - T-BUG-CANCEL-CONFLUENCE
   - T-BUG-LATE-NOTIF-CONFLUENCE
   - T-BUG-REPORT-DURABILITY
+  - T-BUG-MARKING-CANONICAL
 - id: T-PLAN-TO-PETRI
   title: Design and prototype plan.yaml to WorkflowNet translator for self-hosted execution
   description: 'Maturity: provisional. Translate a dag-chart plan.yaml task graph into a validated symbiote-petri WorkflowNet so Symbiote can execute and monitor task DAGs as a network of subagents.'
@@ -389,6 +402,7 @@ tasks:
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-REPORT-DURABILITY
+  - T-BUG-MARKING-CANONICAL
 - id: T-VERIFY-RATCHET
   title: Add SDLC mechanical checks to xtask verify and fix cargo-deny
   description: 'Maturity: publishable. Promote overnight SDLC ratchet candidates into xtask verify: glossary forbidden-synonym check parsed from spec/GLOSSARY.md, OSS hardcoded personal-path check (/Users/, /home/), Verus cross-crate feature-forwarding check, mod-tests-before-proptests check, and fix .cargo/deny.toml so cargo xtask deny passes green.'
