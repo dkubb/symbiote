@@ -751,18 +751,16 @@ fn parse_depends_on_field(
 
 fn validate_plain_scalar_start(segment: &str, line_no: usize) -> Result<(), PlanParseError> {
     let bytes = segment.as_bytes();
-    if let Some(&first) = bytes.first() {
-        let forbidden_start = matches!(
-            first,
-            b'[' | b']' | b'{' | b'}' | b',' | b'&' | b'*' | b'!' | b'%' | b'@' | b'`'
-        ) || (matches!(first, b'-' | b'?' | b':')
-            && bytes.get(1).is_none_or(|&b| is_yaml_ws_byte(b)));
-        if forbidden_start {
-            return Err(PlanParseError::YamlSyntax {
-                line: line_no,
-                detail: "plain scalar cannot start with a YAML indicator".to_owned(),
-            });
-        }
+    let forbidden_start = bytes.first().is_some_and(|&first| {
+        matches!(first, b'[' | b']' | b'{' | b'}' | b',' | b'&' | b'*' | b'!' | b'%' | b'@' | b'`')
+            || (matches!(first, b'-' | b'?' | b':')
+                && bytes.get(1).is_none_or(|&b| is_yaml_ws_byte(b)))
+    });
+    if forbidden_start {
+        return Err(PlanParseError::YamlSyntax {
+            line: line_no,
+            detail: "plain scalar cannot start with a YAML indicator".to_owned(),
+        });
     }
     Ok(())
 }
