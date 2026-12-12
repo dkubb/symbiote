@@ -176,6 +176,15 @@ fn trim_yaml_ws(s: &str) -> &str {
     trim_yaml_ws_end(trim_yaml_ws_start(s))
 }
 
+fn is_doc_marker(line: &str, marker: &str) -> bool {
+    let Some(rest) = line.strip_prefix(marker) else {
+        return false;
+    };
+    rest.is_empty()
+        || (rest.as_bytes().first().is_some_and(|&b| is_yaml_ws_byte(b))
+            && strip_inline_comment(rest).is_empty())
+}
+
 fn split_yaml_lines(raw: &str) -> Vec<&str> {
     let mut lines = Vec::new();
     let bytes = raw.as_bytes();
@@ -214,7 +223,7 @@ fn parse_plan_yaml_str(raw: &str) -> Result<TaskGraph, PlanParseError> {
 
     cursor.skip_ignorable();
     if let Some((line_no, text)) = cursor.peek()
-        && trim_yaml_ws(text) == "---"
+        && is_doc_marker(text, "---")
     {
         let _ = line_no;
         cursor.advance();
@@ -243,7 +252,7 @@ fn parse_plan_yaml_str(raw: &str) -> Result<TaskGraph, PlanParseError> {
 
     cursor.skip_ignorable();
     if let Some((end_line, text)) = cursor.peek() {
-        if trim_yaml_ws(text) == "..." {
+        if is_doc_marker(text, "...") {
             cursor.advance();
             cursor.skip_ignorable();
         } else {
@@ -378,7 +387,7 @@ fn parse_tasks_body(
     let Some((first_item_line, first_item_text)) = cursor.peek() else {
         return Ok(Vec::new());
     };
-    if trim_yaml_ws(first_item_text) == "..." {
+    if is_doc_marker(first_item_text, "...") {
         return Ok(Vec::new());
     }
 
@@ -400,7 +409,7 @@ fn parse_tasks_body(
 
     let mut tasks = Vec::new();
     while let Some((line_no, line_text)) = cursor.peek() {
-        if trim_yaml_ws(line_text) == "..." {
+        if is_doc_marker(line_text, "...") {
             break;
         }
         let indent = leading_spaces(line_text, line_no)?;
@@ -468,7 +477,7 @@ fn parse_single_task(
         let Some((line_no, line_text)) = cursor.peek() else {
             break;
         };
-        if trim_yaml_ws(line_text) == "..." {
+        if is_doc_marker(line_text, "...") {
             break;
         }
         let indent = leading_spaces(line_text, line_no)?;
@@ -690,7 +699,8 @@ fn parse_depends_on_item_scalar(
     {
         cursor.skip_ignorable();
         if let Some((next_line, next_text)) = cursor.peek()
-            && trim_yaml_ws(next_text) != "..."
+            && !is_doc_marker(next_text, "...")
+            && !is_doc_marker(next_text, "---")
         {
             let next_indent = leading_spaces(next_text, next_line)?;
             if next_indent > seq_indent {
@@ -722,7 +732,7 @@ fn parse_depends_on_field(
         let Some((item_line, line_text)) = cursor.peek() else {
             break;
         };
-        if trim_yaml_ws(line_text) == "..." {
+        if is_doc_marker(line_text, "...") {
             break;
         }
         let indent = leading_spaces(line_text, item_line)?;
@@ -836,8 +846,10 @@ fn parse_plain_scalar(
             cursor.pos = saved_pos;
             break;
         };
-        let stripped = trim_yaml_ws(line_text);
-        if stripped == "..." || stripped == "---" || stripped.starts_with('#') {
+        if is_doc_marker(line_text, "...")
+            || is_doc_marker(line_text, "---")
+            || trim_yaml_ws_start(line_text).starts_with('#')
+        {
             cursor.pos = saved_pos;
             break;
         }
@@ -1103,8 +1115,7 @@ fn next_quoted_continuation<'a>(
             detail: unterminated_detail.to_owned(),
         });
     };
-    let trimmed = trim_yaml_ws(line_text);
-    if trimmed == "..." || trimmed == "---" {
+    if is_doc_marker(line_text, "...") || is_doc_marker(line_text, "---") {
         return Err(PlanParseError::YamlSyntax {
             line: start_line,
             detail: unterminated_detail.to_owned(),
@@ -1440,7 +1451,7 @@ fn parse_git_prerequisites(
         let Some((item_line, line_text)) = cursor.peek() else {
             break;
         };
-        if trim_yaml_ws(line_text) == "..." {
+        if is_doc_marker(line_text, "...") {
             break;
         }
         let indent = leading_spaces(line_text, item_line)?;
@@ -1527,7 +1538,7 @@ fn parse_git_prerequisite_entry(
         let Some((line_no, line_text)) = cursor.peek() else {
             break;
         };
-        if trim_yaml_ws(line_text) == "..." {
+        if is_doc_marker(line_text, "...") {
             break;
         }
         let indent = leading_spaces(line_text, line_no)?;
@@ -2228,6 +2239,33 @@ tasks:
                     "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  depends_on:\n    - T-0\n      - T-2\n"
                 ),
                 Err(PlanParseError::InvalidFieldValue { line: 6, field: "depends_on", .. })
+            ));
+            // Indented `...` is scalar content (not a column-0 document marker),
+            // and indented `---` is rejected as invalid top-level indentation.
+            let indented_ellipsis = "\
+--- # document start comment
+tasks:
+- id: ...
+  title: Ellipsis task
+  description: First line
+    ...
+  status: completed
+- id: T-2
+  title: Child
+  status: pending
+  depends_on:
+  -
+    ...
+... # document end comment
+";
+            let g_ellipsis = TaskGraph::from_str(indented_ellipsis)?;
+            let root = g_ellipsis.get(&TaskId::from_str("...")?).ok_or("missing ...")?;
+            assert_eq!(root.description().map(TaskDescription::as_str), Some("First line ..."));
+            let child = g_ellipsis.get(&TaskId::from_str("T-2")?).ok_or("missing T-2")?;
+            assert_eq!(child.depends_on(), &[TaskId::from_str("...")?]);
+            assert!(matches!(
+                TaskGraph::from_str("  ---\ntasks: []\n"),
+                Err(PlanParseError::YamlSyntax { line: 1, .. })
             ));
             Ok(())
         }
