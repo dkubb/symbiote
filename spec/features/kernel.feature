@@ -165,3 +165,15 @@ Feature: Lowered Petri execution authority and replayable kernel state
       And inadmissible expansions report SpliceAdmissibility::Inadmissible and admit Fact::SpliceRejected with SpliceRejectionReason
       And Fact::SpliceRejected removes the pending expansion, emits zero data Tokens, leaves active RevisionId unchanged, and rejects repeat AdmitSplice or RejectSplice with PendingExpansionNotFound
       And ExecutionState::replay reproduces an identical ExecutionState across single, concurrent-overflow, and post-ExitComposite SpliceRejected histories
+
+  Rule: RejectCompositeEntry consumes overflowing composite inputs without opening a child ScopeInstance
+
+    @KERNEL-14
+    Scenario: RejectCompositeEntry consumes composite inputs, tracks structural readers, and replays confluently
+      Given a ScopeInstance holding enabled input Tokens for a Composite Transition
+      When Command::RejectCompositeEntry targets a non-composite Transition or unknown ScopeInstance
+      Then apply returns ExpectedCompositeTransition or UnknownScope without modifying any Marking
+      When Command::RejectCompositeEntry targets an enabled Composite Transition in a Pending or Returned ScopeInstance
+      Then Fact::CompositeEntryRejected records the consumed Tokens, active RevisionId, and CompositeEntryRejectionReason
+      And the matched Tokens are removed without creating a child ScopeInstance, advancing RevisionId, or emitting output Tokens
+      And a subsequent same-scope SpliceAdmitted cites the CompositeEntryRejected EventId so all valid causal linearizations with CompositeExited replay confluently

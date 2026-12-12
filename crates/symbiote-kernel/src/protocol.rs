@@ -9,8 +9,9 @@ use symbiote_petri::{
 };
 
 use crate::domain::{
-    CapabilityId, FailureKind, JobId, JobPhase, KernelToken, RetrySafetyEvidence, RevisionId,
-    ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId, SpliceRejectionReason,
+    CapabilityId, CompositeEntryRejectionReason, FailureKind, JobId, JobPhase, KernelToken,
+    RetrySafetyEvidence, RevisionId, ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId,
+    SpliceRejectionReason,
 };
 
 /// Untrusted runtime or executor `Command` submitted to the kernel for validation.
@@ -53,6 +54,17 @@ pub enum Command {
         entry_context_id: ContextId,
         /// Initial outcome `GuardTag` placed on the child `WorkflowNet` entry place.
         entry_outcome: GuardTag,
+    },
+    /// Reject entering a composite `Transition`, consuming matched outer tokens without opening a child `ScopeInstance`.
+    RejectCompositeEntry {
+        /// Enclosing parent `ScopeInstanceId`.
+        parent_scope: ScopeInstanceId,
+        /// Composite `TransitionId` inside `parent_scope`.
+        transition: TransitionId,
+        /// Non-FIFO token indices matching each declared input port in `parent_scope`.
+        selected_indices: Vec<usize>,
+        /// Closed classification of why composite entry was rejected.
+        reason: CompositeEntryRejectionReason,
     },
     /// Exit a child `ScopeInstance` by consuming its `exit` token and emitting to parent outputs.
     ExitComposite {
@@ -201,6 +213,21 @@ pub enum Fact {
         /// Causal ancestor `EventId`s.
         causes: Vec<EventId>,
     },
+    /// Composite `Transition` entry rejected, consuming matched outer tokens without opening a child `ScopeInstance` or emitting outputs.
+    CompositeEntryRejected {
+        /// Enclosing parent `ScopeInstanceId`.
+        parent_scope: ScopeInstanceId,
+        /// Parent `RevisionId` at composite entry rejection.
+        parent_revision: RevisionId,
+        /// Rejected composite `TransitionId`.
+        transition: TransitionId,
+        /// Outer input tokens consumed from `parent_scope` in declared port order.
+        consumed_tokens: Vec<KernelToken>,
+        /// Closed classification of why composite entry was rejected.
+        reason: CompositeEntryRejectionReason,
+        /// Causal ancestor `EventId`s.
+        causes: Vec<EventId>,
+    },
     /// Isolated child `ScopeInstance` exited and emitted its output `Token` to parent outputs.
     CompositeExited {
         /// Enclosing parent `ScopeInstanceId`.
@@ -335,6 +362,7 @@ impl CausalRecord for Fact {
             Self::SessionStarted { causes, .. }
             | Self::JobCreated { causes, .. }
             | Self::CompositeEntered { causes, .. }
+            | Self::CompositeEntryRejected { causes, .. }
             | Self::CompositeExited { causes, .. }
             | Self::JobSubmitted { causes, .. }
             | Self::JobRunning { causes, .. }
@@ -383,7 +411,7 @@ pub enum KernelError {
     DuplicateJob(JobId),
     /// `CreateJob` targeted a non-atomic `Transition`.
     ExpectedAtomicTransition(TransitionId),
-    /// `EnterComposite` targeted a non-composite `Transition`.
+    /// `EnterComposite` or `RejectCompositeEntry` targeted a non-composite `Transition`.
     ExpectedCompositeTransition(TransitionId),
     /// Petri enablement or token selection check failed.
     Petri(FireError),
@@ -642,9 +670,107 @@ mod tests {
     use super::Command;
     use super::{Fact, KernelError};
     use crate::domain::{
-        CapabilityId, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase, KernelToken,
-        ROOT_SCOPE_ID, RetrySafetyEvidence, RevisionId, SessionId, SpliceRejectionReason,
+        CapabilityId, CompositeEntryRejectionReason, FailureKind, INITIAL_REVISION_ID, JobId,
+        JobPhase, KernelToken, ROOT_SCOPE_ID, RetrySafetyEvidence, RevisionId, SessionId,
+        SpliceRejectionReason,
     };
+
+    fn sample_facts_for_causes(
+        wf: WorkflowNet<CapabilityId, GuardTag>,
+        e1: EventId,
+        e2: EventId,
+    ) -> Vec<Fact> {
+        let t1 = TransitionId::const_new::<1>();
+        let ctx = ContextId::const_new::<1>();
+        let tag = GuardTag::const_new::<1>();
+        let tok = KernelToken::new(e1, ctx, tag);
+        let job = JobId::const_new::<1>();
+        let job2 = JobId::const_new::<2>();
+        let child_scope = crate::domain::ScopeInstanceId::const_new::<2>();
+        vec![
+            Fact::SessionStarted {
+                session: SessionId::const_new::<1>(),
+                workflow: wf.clone(),
+                initial_context_id: ctx,
+                entry_outcome: tag,
+                causes: vec![],
+            },
+            Fact::JobCreated {
+                scope: ROOT_SCOPE_ID,
+                revision: INITIAL_REVISION_ID,
+                job,
+                transition: t1,
+                input_tokens: vec![(PortKind::Dependency, tok)],
+                causes: vec![e1],
+            },
+            Fact::CompositeEntered {
+                parent_scope: ROOT_SCOPE_ID,
+                child_scope,
+                parent_revision: INITIAL_REVISION_ID,
+                transition: t1,
+                consumed_tokens: vec![tok],
+                entry_context_id: ctx,
+                entry_outcome: tag,
+                causes: vec![e1],
+            },
+            Fact::CompositeEntryRejected {
+                parent_scope: ROOT_SCOPE_ID,
+                parent_revision: INITIAL_REVISION_ID,
+                transition: t1,
+                consumed_tokens: vec![tok],
+                reason: CompositeEntryRejectionReason::ContextLimitExceeded,
+                causes: vec![e1],
+            },
+            Fact::CompositeExited {
+                parent_scope: ROOT_SCOPE_ID,
+                child_scope,
+                exit_token: tok,
+                causes: vec![e1, e2],
+            },
+            Fact::JobSubmitted { job, causes: vec![e1] },
+            Fact::JobRunning { job, causes: vec![e1] },
+            Fact::JobInDoubt { job, causes: vec![e1] },
+            Fact::RetryEvidenceRecorded {
+                job,
+                evidence: RetrySafetyEvidence::typed_semantics(7),
+                causes: vec![e1],
+            },
+            Fact::JobRetried {
+                superseded: job,
+                replacement: job2,
+                evidence_event: e2,
+                causes: vec![e1, e2],
+            },
+            Fact::CancelRequested { job, causes: vec![e1] },
+            Fact::CancelAcknowledged { job, causes: vec![e1, e2] },
+            Fact::JobSucceeded {
+                job,
+                outcome: tag,
+                output_context_id: ctx,
+                proposed_expansion: Some(wf),
+                causes: vec![e1],
+            },
+            Fact::JobFailed { job, reason: FailureKind::TimedOut, causes: vec![e1] },
+            Fact::JobCancelled { job, causes: vec![e1] },
+            Fact::LateNotificationRecorded {
+                job,
+                detail: "late result".to_owned(),
+                causes: vec![e1],
+            },
+            Fact::SpliceAdmitted {
+                scope: ROOT_SCOPE_ID,
+                source_result_event: e2,
+                new_revision: RevisionId::const_new::<2>(),
+                causes: vec![e1, e2],
+            },
+            Fact::SpliceRejected {
+                scope: ROOT_SCOPE_ID,
+                source_result_event: e2,
+                reason: SpliceRejectionReason::PlaceLimitExceeded,
+                causes: vec![e1, e2],
+            },
+        ]
+    }
 
     #[test]
     fn fact_causal_record_exposes_declared_causes_for_all_variants() {
@@ -658,87 +784,7 @@ mod tests {
             .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
         let events = EventId::try_new(1, 1).ok().zip(EventId::try_new(1, 2).ok());
         let checked = wf.zip(events).map(|(wf, (e1, e2))| {
-            let ctx = ContextId::const_new::<1>();
-            let tag = GuardTag::const_new::<1>();
-            let tok = KernelToken::new(e1, ctx, tag);
-            let job = JobId::const_new::<1>();
-            let job2 = JobId::const_new::<2>();
-            let facts = vec![
-                Fact::SessionStarted {
-                    session: SessionId::const_new::<1>(),
-                    workflow: wf.clone(),
-                    initial_context_id: ctx,
-                    entry_outcome: tag,
-                    causes: vec![],
-                },
-                Fact::JobCreated {
-                    scope: ROOT_SCOPE_ID,
-                    revision: INITIAL_REVISION_ID,
-                    job,
-                    transition: t1,
-                    input_tokens: vec![(PortKind::Dependency, tok)],
-                    causes: vec![e1],
-                },
-                Fact::CompositeEntered {
-                    parent_scope: ROOT_SCOPE_ID,
-                    child_scope: crate::domain::ScopeInstanceId::const_new::<2>(),
-                    parent_revision: INITIAL_REVISION_ID,
-                    transition: t1,
-                    consumed_tokens: vec![tok],
-                    entry_context_id: ctx,
-                    entry_outcome: tag,
-                    causes: vec![e1],
-                },
-                Fact::CompositeExited {
-                    parent_scope: ROOT_SCOPE_ID,
-                    child_scope: crate::domain::ScopeInstanceId::const_new::<2>(),
-                    exit_token: tok,
-                    causes: vec![e1, e2],
-                },
-                Fact::JobSubmitted { job, causes: vec![e1] },
-                Fact::JobRunning { job, causes: vec![e1] },
-                Fact::JobInDoubt { job, causes: vec![e1] },
-                Fact::RetryEvidenceRecorded {
-                    job,
-                    evidence: RetrySafetyEvidence::typed_semantics(7),
-                    causes: vec![e1],
-                },
-                Fact::JobRetried {
-                    superseded: job,
-                    replacement: job2,
-                    evidence_event: e2,
-                    causes: vec![e1, e2],
-                },
-                Fact::CancelRequested { job, causes: vec![e1] },
-                Fact::CancelAcknowledged { job, causes: vec![e1, e2] },
-                Fact::JobSucceeded {
-                    job,
-                    outcome: tag,
-                    output_context_id: ctx,
-                    proposed_expansion: Some(wf),
-                    causes: vec![e1],
-                },
-                Fact::JobFailed { job, reason: FailureKind::TimedOut, causes: vec![e1] },
-                Fact::JobCancelled { job, causes: vec![e1] },
-                Fact::LateNotificationRecorded {
-                    job,
-                    detail: "late result".to_owned(),
-                    causes: vec![e1],
-                },
-                Fact::SpliceAdmitted {
-                    scope: ROOT_SCOPE_ID,
-                    source_result_event: e2,
-                    new_revision: RevisionId::const_new::<2>(),
-                    causes: vec![e1, e2],
-                },
-                Fact::SpliceRejected {
-                    scope: ROOT_SCOPE_ID,
-                    source_result_event: e2,
-                    reason: SpliceRejectionReason::PlaceLimitExceeded,
-                    causes: vec![e1, e2],
-                },
-            ];
-
+            let facts = sample_facts_for_causes(wf, e1, e2);
             assert_eq!(facts[0].causes(), &[]);
             for fact in &facts[1..] {
                 assert_ne!(fact.causes(), []);
@@ -824,6 +870,27 @@ mod tests {
         };
         let reject_fact_json = serde_json::to_string(&reject_fact)?;
         assert_eq!(serde_json::from_str::<Fact>(&reject_fact_json)?, reject_fact);
+
+        let reject_comp_cmd = Command::RejectCompositeEntry {
+            parent_scope: ROOT_SCOPE_ID,
+            transition: TransitionId::const_new::<1>(),
+            selected_indices: vec![0, 0],
+            reason: CompositeEntryRejectionReason::ContextLimitExceeded,
+        };
+        let reject_comp_cmd_json = serde_json::to_string(&reject_comp_cmd)?;
+        assert_eq!(serde_json::from_str::<Command>(&reject_comp_cmd_json)?, reject_comp_cmd);
+
+        let tok = KernelToken::new(e1, ContextId::const_new::<1>(), GuardTag::const_new::<1>());
+        let reject_comp_fact = Fact::CompositeEntryRejected {
+            parent_scope: ROOT_SCOPE_ID,
+            parent_revision: INITIAL_REVISION_ID,
+            transition: TransitionId::const_new::<1>(),
+            consumed_tokens: vec![tok],
+            reason: CompositeEntryRejectionReason::ContextLimitExceeded,
+            causes: vec![e1],
+        };
+        let reject_comp_fact_json = serde_json::to_string(&reject_comp_fact)?;
+        assert_eq!(serde_json::from_str::<Fact>(&reject_comp_fact_json)?, reject_comp_fact);
         Ok(())
     }
 }

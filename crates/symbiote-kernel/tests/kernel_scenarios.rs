@@ -9,9 +9,10 @@ use symbiote_event_log::{
     Accepted, CausalDepth, CausalRecord, DiagnosticTimestamp, EventId, EventLog, Proposal, Refusal,
 };
 use symbiote_kernel::{
-    CapabilityId, Command, ExecutionState, Fact, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase,
-    KernelError, KernelToken, ROOT_SCOPE_ID, RetrySafetyEvidence, RevisionId, ScopeDrainState,
-    ScopeInstanceId, ScopeOutputState, SessionId, SpliceAdmissibility, SpliceRejectionReason,
+    CapabilityId, Command, CompositeEntryRejectionReason, ExecutionState, Fact, FailureKind,
+    INITIAL_REVISION_ID, JobId, JobPhase, KernelError, KernelToken, ROOT_SCOPE_ID,
+    RetrySafetyEvidence, RevisionId, ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId,
+    SpliceAdmissibility, SpliceRejectionReason,
 };
 use symbiote_petri::{
     FireError, GuardTag, InputPort, PetriNet, PlaceId, PortKind, SpliceError, Transition,
@@ -2645,4 +2646,332 @@ fn kernel_13_reject_splice_checks_wrong_scope_and_drains_returned_child_scope() 
     }
     assert_eq!(replayed, d.state);
     Ok(())
+}
+
+fn multi_input_composite_workflow() -> TestResult<WorkflowNet<CapabilityId, GuardTag>> {
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let p3 = PlaceId::const_new::<3>();
+    let p4 = PlaceId::const_new::<4>();
+    let child_wf = single_atomic_workflow(CapabilityId::const_new::<50>(), None)?;
+    let net = PetriNet::try_new(
+        vec![p1, p2, p3, p4],
+        vec![
+            Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, None)],
+                vec![p2, p3],
+                CapabilityId::const_new::<1>(),
+            )?,
+            Transition::try_composite(
+                TransitionId::const_new::<2>(),
+                vec![InputPort::dependency(p2, None), InputPort::dependency(p3, None)],
+                vec![p4],
+                child_wf,
+            )?,
+        ],
+    )?;
+    Ok(WorkflowNet::try_new(net, p1, p4, Vec::new())?)
+}
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-14`).
+#[test]
+fn kernel_14_reject_composite_entry_consumes_tokens_and_enforces_validation() -> TestResult {
+    let ctx1 = ContextId::const_new::<1>();
+    let ctx2 = ContextId::const_new::<2>();
+    let tag = GuardTag::const_new::<1>();
+    let wf = multi_input_composite_workflow()?;
+
+    let mut d = Driver::new();
+    let start_ev = d.start(14, wf, ctx1, tag)?.id();
+
+    // Atomic transition rejects RejectCompositeEntry with ExpectedCompositeTransition.
+    assert_eq!(
+        d.reject(Command::RejectCompositeEntry {
+            parent_scope: ROOT_SCOPE_ID,
+            transition: TransitionId::const_new::<1>(),
+            selected_indices: vec![0],
+            reason: CompositeEntryRejectionReason::ContextLimitExceeded,
+        })?,
+        Refusal::DomainRejected(KernelError::ExpectedCompositeTransition(
+            TransitionId::const_new::<1>(),
+        ))
+    );
+
+    // Unknown scope fails closed with UnknownScope.
+    assert_eq!(
+        d.reject(Command::RejectCompositeEntry {
+            parent_scope: ScopeInstanceId::const_new::<99>(),
+            transition: TransitionId::const_new::<2>(),
+            selected_indices: vec![0, 0],
+            reason: CompositeEntryRejectionReason::ContextLimitExceeded,
+        })?,
+        Refusal::DomainRejected(KernelError::UnknownScope(ScopeInstanceId::const_new::<99>()))
+    );
+
+    // Run T1 to emit tokens onto p2 and p3, enabling composite T2.
+    let t1_job = JobId::const_new::<1>();
+    d.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: t1_job,
+        transition: TransitionId::const_new::<1>(),
+        selected_indices: vec![0],
+    })?;
+    d.ok(Command::SubmitJob { job: t1_job })?;
+    d.ok(Command::MarkRunning { job: t1_job })?;
+    let t1_ok_ev = d
+        .ok(Command::ReportSuccess {
+            job: t1_job,
+            outcome: tag,
+            output_context_id: ctx2,
+            proposed_expansion: None,
+        })?
+        .id();
+    assert_eq!(d.state.view().ready_composite_entries().len(), 1);
+
+    // RejectCompositeEntry consumes both tokens, emits zero outputs, creates no child scope.
+    let rejected = d.ok(Command::RejectCompositeEntry {
+        parent_scope: ROOT_SCOPE_ID,
+        transition: TransitionId::const_new::<2>(),
+        selected_indices: vec![0, 0],
+        reason: CompositeEntryRejectionReason::ContextLimitExceeded,
+    })?;
+    let tok = KernelToken::new(t1_ok_ev, ctx2, tag);
+    assert_eq!(
+        rejected.payload(),
+        &Fact::CompositeEntryRejected {
+            parent_scope: ROOT_SCOPE_ID,
+            parent_revision: INITIAL_REVISION_ID,
+            transition: TransitionId::const_new::<2>(),
+            consumed_tokens: vec![tok, tok],
+            reason: CompositeEntryRejectionReason::ContextLimitExceeded,
+            causes: vec![t1_ok_ev, start_ev],
+        }
+    );
+    assert_eq!(d.state.view().ready_composite_entries(), Vec::new());
+    assert_eq!(d.state.view().scope_rollup().len(), 1);
+    assert!(!d.state.view().is_root_exited());
+    assert_eq!(d.state.view().scope_revision(ROOT_SCOPE_ID), Some(INITIAL_REVISION_ID));
+    assert_eq!(d.state.view().scope_rollup()[0].drain_state, ScopeDrainState::Drained);
+
+    // Re-rejecting the already-consumed tokens fails closed with TokenIndexOutOfBounds.
+    assert_eq!(
+        d.reject(Command::RejectCompositeEntry {
+            parent_scope: ROOT_SCOPE_ID,
+            transition: TransitionId::const_new::<2>(),
+            selected_indices: vec![0, 0],
+            reason: CompositeEntryRejectionReason::ContextLimitExceeded,
+        })?,
+        Refusal::DomainRejected(KernelError::Petri(FireError::TokenIndexOutOfBounds {
+            place: PlaceId::const_new::<2>(),
+            index: 0,
+            available: 0,
+        }))
+    );
+
+    let mut replayed = ExecutionState::replay(d.state.event_log().accepted())?;
+    for &rej in d.state.event_log().rejected() {
+        replayed.restore_rejected(rej)?;
+    }
+    assert_eq!(replayed, d.state);
+    Ok(())
+}
+
+fn returned_child_confluence_workflow()
+-> TestResult<(WorkflowNet<CapabilityId, GuardTag>, WorkflowNet<CapabilityId, GuardTag>)> {
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let p3 = PlaceId::const_new::<3>();
+    let p4 = PlaceId::const_new::<4>();
+    let p5 = PlaceId::const_new::<5>();
+    let p6 = PlaceId::const_new::<6>();
+    let p7 = PlaceId::const_new::<7>();
+
+    let inner_wf = single_atomic_workflow(CapabilityId::const_new::<50>(), None)?;
+    let splice_wf = single_atomic_workflow(CapabilityId::const_new::<60>(), None)?;
+    let child_wf = WorkflowNet::try_new(
+        PetriNet::try_new(
+            vec![p1, p2, p3, p4, p5, p6, p7],
+            vec![
+                Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2, p3, p4],
+                    CapabilityId::const_new::<1>(),
+                )?,
+                Transition::try_atomic(
+                    TransitionId::const_new::<2>(),
+                    vec![InputPort::dependency(p2, None)],
+                    vec![p5],
+                    CapabilityId::const_new::<2>(),
+                )?,
+                Transition::try_atomic(
+                    TransitionId::const_new::<3>(),
+                    vec![InputPort::dependency(p3, None)],
+                    vec![p6],
+                    CapabilityId::const_new::<3>(),
+                )?,
+                Transition::try_composite(
+                    TransitionId::const_new::<4>(),
+                    vec![InputPort::dependency(p4, None)],
+                    vec![p7],
+                    inner_wf,
+                )?,
+            ],
+        )?,
+        p1,
+        p5,
+        vec![p6, p7],
+    )?;
+    let parent_wf = WorkflowNet::try_new(
+        PetriNet::try_new(
+            vec![p1, p2],
+            vec![Transition::try_composite(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, None)],
+                vec![p2],
+                child_wf,
+            )?],
+        )?,
+        p1,
+        p2,
+        Vec::new(),
+    )?;
+    Ok((parent_wf, splice_wf))
+}
+
+fn assert_confluent_replay_permutations(
+    state: &ExecutionState,
+    child_scope: ScopeInstanceId,
+) -> TestResult {
+    let accepted = state.event_log().accepted();
+    let n = accepted.len();
+    let prefix = &accepted[..n - 3];
+    let ev_exit = accepted[n - 3].clone();
+    let ev_rej = accepted[n - 2].clone();
+    let ev_splice = accepted[n - 1].clone();
+
+    for tail in [
+        [ev_exit.clone(), ev_rej.clone(), ev_splice.clone()],
+        [ev_rej.clone(), ev_exit.clone(), ev_splice.clone()],
+        [ev_rej.clone(), ev_splice.clone(), ev_exit.clone()],
+    ] {
+        let mut perm = prefix.to_vec();
+        perm.extend(tail);
+        let replayed = ExecutionState::replay(&perm)?;
+        assert_eq!(replayed.view().scope_rollup(), state.view().scope_rollup());
+        assert_eq!(
+            replayed.view().scope_marking(child_scope),
+            state.view().scope_marking(child_scope)
+        );
+        assert_eq!(
+            replayed.view().scope_marking(ROOT_SCOPE_ID),
+            state.view().scope_marking(ROOT_SCOPE_ID)
+        );
+        assert_eq!(
+            replayed.view().scope_workflow(child_scope),
+            state.view().scope_workflow(child_scope)
+        );
+    }
+
+    // Replaying splice before rej must fail because splice causally depends on rej.
+    let mut bad = prefix.to_vec();
+    bad.extend([ev_splice, ev_rej, ev_exit]);
+    assert!(ExecutionState::replay(&bad).is_err());
+    Ok(())
+}
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-14`).
+#[test]
+fn kernel_14_reject_composite_entry_in_returned_child_scope_and_splice_confluence() -> TestResult {
+    let (parent_wf, splice_wf) = returned_child_confluence_workflow()?;
+    let ctx = ContextId::const_new::<1>();
+    let tag = GuardTag::const_new::<1>();
+    let child_scope = ScopeInstanceId::const_new::<2>();
+    let mut state = ExecutionState::new();
+    let mut seq = 0u64;
+    let mut next_ev = |producer: u16| -> TestResult<EventId> {
+        seq += 1;
+        Ok(EventId::try_new(producer, seq)?)
+    };
+
+    state.apply(Proposal::new(
+        next_ev(1)?,
+        Command::StartSession {
+            session: SessionId::const_new::<15>(),
+            workflow: parent_wf,
+            initial_context_id: ctx,
+            entry_outcome: tag,
+        },
+    ))?;
+    state.apply(Proposal::new(
+        next_ev(1)?,
+        Command::EnterComposite {
+            parent_scope: ROOT_SCOPE_ID,
+            child_scope,
+            transition: TransitionId::const_new::<1>(),
+            selected_indices: vec![0],
+            entry_context_id: ctx,
+            entry_outcome: tag,
+        },
+    ))?;
+
+    // Execute T1 (fork), T2 (exit), and T3 (splice proposal).
+    for (job_raw, tid_raw, exp) in [(1, 1, None), (2, 2, None), (3, 3, Some(splice_wf))] {
+        let job = JobId::try_new(job_raw)?;
+        state.apply(Proposal::new(
+            next_ev(1)?,
+            Command::CreateJob {
+                scope: child_scope,
+                job,
+                transition: TransitionId::try_new(tid_raw)?,
+                selected_indices: vec![0],
+            },
+        ))?;
+        state.apply(Proposal::new(next_ev(1)?, Command::SubmitJob { job }))?;
+        state.apply(Proposal::new(next_ev(2)?, Command::MarkRunning { job }))?;
+        state.apply(Proposal::new(
+            next_ev(2)?,
+            Command::ReportSuccess {
+                job,
+                outcome: tag,
+                output_context_id: ctx,
+                proposed_expansion: exp,
+            },
+        ))?;
+    }
+    let splice_source_ev = state.view().pending_expansions()[0].1;
+
+    // Return child exit output first so child_scope is ScopeOutputState::Returned.
+    state.apply(Proposal::new(
+        next_ev(3)?,
+        Command::ExitComposite { child_scope, exit_token_index: 0 },
+    ))?;
+    assert_eq!(state.view().scope_output_state(child_scope), Some(ScopeOutputState::Returned));
+
+    // RejectCompositeEntry succeeds in the Returned child scope and registers as structural reader.
+    let rej_ev = state
+        .apply(Proposal::new(
+            next_ev(4)?,
+            Command::RejectCompositeEntry {
+                parent_scope: child_scope,
+                transition: TransitionId::const_new::<4>(),
+                selected_indices: vec![0],
+                reason: CompositeEntryRejectionReason::ContextLimitExceeded,
+            },
+        ))?
+        .id();
+
+    // Same-scope AdmitSplice cites rej_ev in its causes for pure Fact::causes() confluence.
+    let splice_accepted = state.apply(Proposal::new(
+        next_ev(5)?,
+        Command::AdmitSplice {
+            scope: child_scope,
+            source_result_event: splice_source_ev,
+            new_revision: RevisionId::const_new::<2>(),
+        },
+    ))?;
+    assert!(splice_accepted.payload().causes().contains(&rej_ev));
+
+    assert_confluent_replay_permutations(&state, child_scope)
 }

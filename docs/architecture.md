@@ -156,9 +156,23 @@ vocabulary, enforced mechanically by `cargo xtask verify`.
     inadmissible proposals clear from `pending_expansions` with zero data
     tokens emitted and no revision mutation. Same-scope `SpliceAdmitted` cites
     all prior structural readers at the superseded revision (`JobCreated`,
-    `CompositeEntered`, and `SpliceRejected`) in canonical `EventId` order so
+    `CompositeEntered`, `CompositeEntryRejected`, and `SpliceRejected`) in
+    canonical `EventId` order so
     every valid causal linearization under pure `Fact::causes()` replays
     confluently. `Coordinator::tick` inspects
     `ExecutionView::pending_splice_admissibility` before allocating a
     `RevisionId` and emits `Command::RejectSplice` for inadmissible pending
     expansions so runtime ticks resolve every proposal once without looping.
+- **Composite entry rejection on context join overflow:** When entering a
+    multi-input composite `Transition` cannot form a valid child entry
+    `Context` (joining `Dependency` input `Context`s exceeds
+    `MAX_CONTEXT_ITEMS`), `Command::RejectCompositeEntry` emits
+    `Fact::CompositeEntryRejected` carrying a closed
+    `CompositeEntryRejectionReason`. Kernel validation verifies the target
+    `Transition` is composite and consumes the matched input `Token`s without
+    creating a child `ScopeInstance`, mutating `RevisionId`, or emitting output
+    `Token`s, while recording the event as a structural reader at the active
+    revision for pure `Fact::causes()` replay confluence.
+    `ScopeAction::RejectCompositeEntry` remains valid in both `Pending` and
+    `Returned` scopes so nested `Terminal` side-branches drain cleanly after
+    `ExitComposite`.

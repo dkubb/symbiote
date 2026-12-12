@@ -10,9 +10,9 @@ use symbiote_petri::{
 };
 
 use crate::domain::{
-    CapabilityId, ExpansionState, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase, KernelToken,
-    ROOT_SCOPE_ID, RetrySafetyEvidence, RevisionId, ScopeDrainState, ScopeInstanceId,
-    ScopeOutputState, SessionId, SpliceAdmissibility, SpliceRejectionReason,
+    CapabilityId, CompositeEntryRejectionReason, ExpansionState, FailureKind, INITIAL_REVISION_ID,
+    JobId, JobPhase, KernelToken, ROOT_SCOPE_ID, RetrySafetyEvidence, RevisionId, ScopeDrainState,
+    ScopeInstanceId, ScopeOutputState, SessionId, SpliceAdmissibility, SpliceRejectionReason,
 };
 use crate::proofs::{
     ExpansionAction, LifecycleAction, ScopeAction, ScopeRole, check_expansion_resolution,
@@ -146,6 +146,10 @@ enum TransitionEffect {
     },
     CreateJob(CreateJobEffect),
     EnterComposite(EnterCompositeEffect),
+    RejectCompositeEntry {
+        parent_scope: ScopeInstanceId,
+        next_parent_marking: Marking<KernelToken>,
+    },
     ExitComposite {
         parent_scope: ScopeInstanceId,
         child_scope: ScopeInstanceId,
@@ -466,6 +470,18 @@ impl ExecutionState {
                 entry_context_id,
                 entry_outcome,
             ),
+            Command::RejectCompositeEntry {
+                parent_scope,
+                transition,
+                selected_indices,
+                reason,
+            } => self.validate_reject_composite_entry(
+                event_id,
+                parent_scope,
+                transition,
+                &selected_indices,
+                reason,
+            ),
             Command::ExitComposite { child_scope, exit_token_index } => {
                 self.validate_exit_composite(event_id, child_scope, exit_token_index)
             }
@@ -639,6 +655,48 @@ impl ExecutionState {
                 child_workflow: (**child_wf).clone(),
                 entry_token,
             }),
+        })
+    }
+
+    fn validate_reject_composite_entry(
+        &self,
+        event_id: EventId,
+        parent_scope: ScopeInstanceId,
+        transition_id: TransitionId,
+        selected_indices: &[usize],
+        reason: CompositeEntryRejectionReason,
+    ) -> Result<WitnessedTransition, KernelError> {
+        let parent_state = self.scope(parent_scope)?;
+        let role = if parent_state.parent.is_some() { ScopeRole::Child } else { ScopeRole::Root };
+        let _ =
+            check_scope_action(parent_state.output_state, role, ScopeAction::RejectCompositeEntry);
+        let (transition, next_parent_marking, consumed_pairs) = consume_enabled_inputs(
+            parent_state.active_workflow.net(),
+            &parent_state.marking,
+            transition_id,
+            selected_indices,
+        )?;
+        let TransitionBody::Composite(_) = transition.body() else {
+            return Err(KernelError::ExpectedCompositeTransition(transition_id));
+        };
+        let consumed_tokens: Vec<KernelToken> =
+            consumed_pairs.into_iter().map(|(_, token)| token).collect();
+        let mut raw_causes: Vec<EventId> =
+            consumed_tokens.iter().map(|token| *token.origin()).collect();
+        raw_causes.push(parent_state.latest_structural_event);
+        let causes = dedup_causes(&raw_causes);
+        let fact = Fact::CompositeEntryRejected {
+            parent_scope,
+            parent_revision: parent_state.active_revision,
+            transition: transition_id,
+            consumed_tokens,
+            reason,
+            causes,
+        };
+        Ok(WitnessedTransition {
+            event_id,
+            fact,
+            effect: TransitionEffect::RejectCompositeEntry { parent_scope, next_parent_marking },
         })
     }
 
@@ -1099,6 +1157,42 @@ impl ExecutionState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn composite_entered_command(
+        &self,
+        event_id: EventId,
+        parent_scope: ScopeInstanceId,
+        child_scope: ScopeInstanceId,
+        transition: TransitionId,
+        consumed_tokens: &[KernelToken],
+        entry_context_id: ContextId,
+        entry_outcome: GuardTag,
+    ) -> Result<Command, KernelError> {
+        let selected_indices =
+            self.find_replay_indices(event_id, parent_scope, transition, consumed_tokens)?;
+        Ok(Command::EnterComposite {
+            parent_scope,
+            child_scope,
+            transition,
+            selected_indices,
+            entry_context_id,
+            entry_outcome,
+        })
+    }
+
+    fn composite_entry_rejected_command(
+        &self,
+        event_id: EventId,
+        parent_scope: ScopeInstanceId,
+        transition: TransitionId,
+        consumed_tokens: &[KernelToken],
+        reason: CompositeEntryRejectionReason,
+    ) -> Result<Command, KernelError> {
+        let selected_indices =
+            self.find_replay_indices(event_id, parent_scope, transition, consumed_tokens)?;
+        Ok(Command::RejectCompositeEntry { parent_scope, transition, selected_indices, reason })
+    }
+
     fn command_from_fact(&self, event_id: EventId, fact: &Fact) -> Result<Command, KernelError> {
         match fact {
             Fact::SessionStarted {
@@ -1128,22 +1222,28 @@ impl ExecutionState {
                 entry_context_id,
                 entry_outcome,
                 ..
-            } => {
-                let selected_indices = self.find_replay_indices(
-                    event_id,
-                    *parent_scope,
-                    *transition,
-                    consumed_tokens,
-                )?;
-                Ok(Command::EnterComposite {
-                    parent_scope: *parent_scope,
-                    child_scope: *child_scope,
-                    transition: *transition,
-                    selected_indices,
-                    entry_context_id: *entry_context_id,
-                    entry_outcome: *entry_outcome,
-                })
-            }
+            } => self.composite_entered_command(
+                event_id,
+                *parent_scope,
+                *child_scope,
+                *transition,
+                consumed_tokens,
+                *entry_context_id,
+                *entry_outcome,
+            ),
+            Fact::CompositeEntryRejected {
+                parent_scope,
+                transition,
+                consumed_tokens,
+                reason,
+                ..
+            } => self.composite_entry_rejected_command(
+                event_id,
+                *parent_scope,
+                *transition,
+                consumed_tokens,
+                *reason,
+            ),
             Fact::CompositeExited { child_scope, exit_token, .. } => {
                 let exit_token_index =
                     self.find_replay_exit_index(event_id, *child_scope, *exit_token)?;
@@ -1256,6 +1356,9 @@ impl ExecutionState {
                 self.apply_create_job(event_id, eff, causal_depth);
             }
             TransitionEffect::EnterComposite(eff) => self.apply_enter_composite(event_id, eff),
+            TransitionEffect::RejectCompositeEntry { parent_scope, next_parent_marking } => {
+                self.apply_reject_composite_entry(event_id, parent_scope, next_parent_marking);
+            }
             TransitionEffect::ExitComposite {
                 parent_scope,
                 child_scope,
@@ -1402,6 +1505,18 @@ impl ExecutionState {
                 output_state: ScopeOutputState::Pending,
             },
         ));
+    }
+
+    fn apply_reject_composite_entry(
+        &mut self,
+        event_id: EventId,
+        parent_scope: ScopeInstanceId,
+        next_parent_marking: Marking<KernelToken>,
+    ) {
+        let _ = self.scopes.entry(parent_scope).and_modify(|parent_state| {
+            parent_state.marking = next_parent_marking;
+            let _ = parent_state.structural_readers_at_current_revision.insert(event_id);
+        });
     }
 
     fn insert_fresh_job(&mut self, event_id: EventId, record: JobRecord) {
@@ -2662,6 +2777,307 @@ mod tests {
                             replayed.map(|s| s.view().late_notifications(job).to_vec()),
                             Ok(canonical.to_vec())
                         );
+                    },
+                );
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod reject_composite_entry {
+            use symbiote_context::ContextId;
+            use symbiote_event_log::{CausalRecord, EventId, Proposal};
+            use symbiote_petri::{
+                GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
+            };
+
+            use crate::domain::{
+                CapabilityId, CompositeEntryRejectionReason, INITIAL_REVISION_ID, JobId,
+                KernelToken, ROOT_SCOPE_ID, RevisionId, ScopeDrainState, ScopeInstanceId,
+                ScopeOutputState, SessionId,
+            };
+            use crate::protocol::{Command, Fact};
+            use crate::state::ExecutionState;
+
+            type TestWorkflow = WorkflowNet<CapabilityId, GuardTag>;
+
+            fn confluence_workflows() -> Option<(TestWorkflow, TestWorkflow)> {
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let p3 = PlaceId::const_new::<3>();
+                let p4 = PlaceId::const_new::<4>();
+                let p5 = PlaceId::const_new::<5>();
+                let p6 = PlaceId::const_new::<6>();
+                let p7 = PlaceId::const_new::<7>();
+
+                let inner_wf = Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2],
+                    CapabilityId::const_new::<10>(),
+                )
+                .ok()
+                .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok())?;
+                let child_wf = Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2, p3, p4],
+                    CapabilityId::const_new::<1>(),
+                )
+                .ok()
+                .zip(
+                    Transition::try_atomic(
+                        TransitionId::const_new::<2>(),
+                        vec![InputPort::dependency(p2, None)],
+                        vec![p5],
+                        CapabilityId::const_new::<2>(),
+                    )
+                    .ok(),
+                )
+                .zip(
+                    Transition::try_atomic(
+                        TransitionId::const_new::<3>(),
+                        vec![InputPort::dependency(p3, None)],
+                        vec![p6],
+                        CapabilityId::const_new::<3>(),
+                    )
+                    .ok(),
+                )
+                .zip(
+                    Transition::try_composite(
+                        TransitionId::const_new::<4>(),
+                        vec![InputPort::dependency(p4, None)],
+                        vec![p7],
+                        inner_wf.clone(),
+                    )
+                    .ok(),
+                )
+                .and_then(|(((t1, t2), t3), t4)| {
+                    PetriNet::try_new(vec![p1, p2, p3, p4, p5, p6, p7], vec![t1, t2, t3, t4]).ok()
+                })
+                .and_then(|net| WorkflowNet::try_new(net, p1, p5, vec![p6, p7]).ok())?;
+                let parent_wf = Transition::try_composite(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2],
+                    child_wf,
+                )
+                .ok()
+                .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok())?;
+                Some((parent_wf, inner_wf))
+            }
+
+            fn apply_ev(
+                state: &mut ExecutionState,
+                seq: &mut u64,
+                producer: u16,
+                command: Command,
+            ) -> Option<EventId> {
+                *seq += 1;
+                EventId::try_new(producer, *seq)
+                    .ok()
+                    .and_then(|eid| state.apply(Proposal::new(eid, command)).ok())
+                    .map(|accepted| accepted.id())
+            }
+
+            fn run_child_job(
+                state: &mut ExecutionState,
+                seq: &mut u64,
+                child_scope: ScopeInstanceId,
+                job: JobId,
+                transition: TransitionId,
+                expansion: Option<TestWorkflow>,
+            ) -> Option<EventId> {
+                let ctx = ContextId::const_new::<1>();
+                let tag = GuardTag::const_new::<1>();
+                let _ = apply_ev(
+                    state,
+                    seq,
+                    1,
+                    Command::CreateJob {
+                        scope: child_scope,
+                        job,
+                        transition,
+                        selected_indices: vec![0],
+                    },
+                )?;
+                let _ = apply_ev(state, seq, 1, Command::SubmitJob { job })?;
+                let _ = apply_ev(state, seq, 2, Command::MarkRunning { job })?;
+                apply_ev(
+                    state,
+                    seq,
+                    2,
+                    Command::ReportSuccess {
+                        job,
+                        outcome: tag,
+                        output_context_id: ctx,
+                        proposed_expansion: expansion,
+                    },
+                )
+            }
+
+            fn assert_confluent_tail(state: &ExecutionState, child_scope: ScopeInstanceId) {
+                let accepted = state.event_log().accepted();
+                let n = accepted.len();
+                let prefix = &accepted[..n - 3];
+                let ev_rej = accepted[n - 3].clone();
+                let ev_exit = accepted[n - 2].clone();
+                let ev_splice = accepted[n - 1].clone();
+
+                for tail in [
+                    [ev_exit.clone(), ev_rej.clone(), ev_splice.clone()],
+                    [ev_rej.clone(), ev_splice.clone(), ev_exit.clone()],
+                ] {
+                    let mut perm = prefix.to_vec();
+                    perm.extend(tail);
+                    let replayed = ExecutionState::replay(&perm).ok();
+                    assert!(replayed.is_some());
+                    if let Some(replayed_state) = replayed {
+                        assert_eq!(
+                            replayed_state.view().scope_rollup(),
+                            state.view().scope_rollup()
+                        );
+                        assert_eq!(
+                            replayed_state.view().scope_marking(child_scope),
+                            state.view().scope_marking(child_scope)
+                        );
+                        assert_eq!(
+                            replayed_state.view().scope_workflow(child_scope),
+                            state.view().scope_workflow(child_scope)
+                        );
+                        assert_eq!(
+                            replayed_state.view().scope_output_state(child_scope),
+                            Some(ScopeOutputState::Returned)
+                        );
+                        assert_eq!(
+                            replayed_state.view().scope_rollup()[1].drain_state,
+                            ScopeDrainState::Active
+                        );
+                    }
+                }
+
+                let mut invalid = prefix.to_vec();
+                invalid.extend([ev_splice, ev_rej, ev_exit]);
+                assert!(ExecutionState::replay(&invalid).is_err());
+            }
+
+            fn setup_confluence_state(
+                child_scope: ScopeInstanceId,
+            ) -> Option<(ExecutionState, u64, EventId, EventId, EventId)> {
+                let (parent_wf, splice_wf) = confluence_workflows()?;
+                let ctx = ContextId::const_new::<1>();
+                let tag = GuardTag::const_new::<1>();
+                let mut state = ExecutionState::new();
+                let mut seq = 0u64;
+
+                let _ = apply_ev(
+                    &mut state,
+                    &mut seq,
+                    1,
+                    Command::StartSession {
+                        session: SessionId::const_new::<1>(),
+                        workflow: parent_wf,
+                        initial_context_id: ctx,
+                        entry_outcome: tag,
+                    },
+                )?;
+                let enter_ev = apply_ev(
+                    &mut state,
+                    &mut seq,
+                    1,
+                    Command::EnterComposite {
+                        parent_scope: ROOT_SCOPE_ID,
+                        child_scope,
+                        transition: TransitionId::const_new::<1>(),
+                        selected_indices: vec![0],
+                        entry_context_id: ctx,
+                        entry_outcome: tag,
+                    },
+                )?;
+                let fork_ok = run_child_job(
+                    &mut state,
+                    &mut seq,
+                    child_scope,
+                    JobId::const_new::<1>(),
+                    TransitionId::const_new::<1>(),
+                    None,
+                )?;
+                let _ = run_child_job(
+                    &mut state,
+                    &mut seq,
+                    child_scope,
+                    JobId::const_new::<2>(),
+                    TransitionId::const_new::<2>(),
+                    None,
+                )?;
+                let splice_res = run_child_job(
+                    &mut state,
+                    &mut seq,
+                    child_scope,
+                    JobId::const_new::<3>(),
+                    TransitionId::const_new::<3>(),
+                    Some(splice_wf),
+                )?;
+                Some((state, seq, enter_ev, fork_ok, splice_res))
+            }
+
+            #[test]
+            fn tracks_structural_readers_and_replays_confluently_across_causal_linearizations() {
+                let child_scope = ScopeInstanceId::const_new::<2>();
+                let checked = setup_confluence_state(child_scope).and_then(
+                    |(mut state, mut seq, enter_ev, fork_ok, splice_res)| {
+                        let ctx = ContextId::const_new::<1>();
+                        let tag = GuardTag::const_new::<1>();
+
+                        seq += 1;
+                        let rej_id = EventId::try_new(4, seq).ok()?;
+                        let rej_accepted = state
+                            .apply(Proposal::new(
+                                rej_id,
+                                Command::RejectCompositeEntry {
+                                    parent_scope: child_scope,
+                                    transition: TransitionId::const_new::<4>(),
+                                    selected_indices: vec![0],
+                                    reason: CompositeEntryRejectionReason::ContextLimitExceeded,
+                                },
+                            ))
+                            .ok()?;
+                        assert_eq!(
+                            rej_accepted.payload(),
+                            &Fact::CompositeEntryRejected {
+                                parent_scope: child_scope,
+                                parent_revision: INITIAL_REVISION_ID,
+                                transition: TransitionId::const_new::<4>(),
+                                consumed_tokens: vec![KernelToken::new(fork_ok, ctx, tag)],
+                                reason: CompositeEntryRejectionReason::ContextLimitExceeded,
+                                causes: vec![fork_ok, enter_ev],
+                            }
+                        );
+                        let rej_ev = rej_accepted.id();
+
+                        let _ = apply_ev(
+                            &mut state,
+                            &mut seq,
+                            3,
+                            Command::ExitComposite { child_scope, exit_token_index: 0 },
+                        )?;
+                        seq += 1;
+                        let splice_id = EventId::try_new(5, seq).ok()?;
+                        let splice_accepted = state
+                            .apply(Proposal::new(
+                                splice_id,
+                                Command::AdmitSplice {
+                                    scope: child_scope,
+                                    source_result_event: splice_res,
+                                    new_revision: RevisionId::const_new::<2>(),
+                                },
+                            ))
+                            .ok()?;
+                        assert!(splice_accepted.payload().causes().contains(&rej_ev));
+
+                        assert_confluent_tail(&state, child_scope);
+                        Some(())
                     },
                 );
                 assert_eq!(checked, Some(()));
