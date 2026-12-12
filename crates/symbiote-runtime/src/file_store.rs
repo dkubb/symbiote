@@ -578,7 +578,7 @@ fn resolve_context_target(path: &Path) -> Result<(&Path, &str), StoreError> {
 /// # Errors
 ///
 /// Returns [`StoreError::Backend`] when reading or validating `path` fails.
-pub fn load_context_store<Item: serde::de::DeserializeOwned>(
+pub fn load_context_store<Item: serde::de::DeserializeOwned + PartialEq>(
     path: impl AsRef<Path>,
 ) -> Result<ContextStore<Item>, StoreError> {
     load_context_store_with_limit(path.as_ref(), MAX_CONTEXTS_FILE_BYTES)
@@ -640,7 +640,7 @@ fn write_sync_and_rename(
     sync_dir(parent_dir_or_dot(target_path))
 }
 
-fn load_context_store_with_limit<Item: serde::de::DeserializeOwned>(
+fn load_context_store_with_limit<Item: serde::de::DeserializeOwned + PartialEq>(
     path: &Path,
     max_bytes: usize,
 ) -> Result<ContextStore<Item>, StoreError> {
@@ -718,7 +718,7 @@ impl FileContextLog {
     ///
     /// Returns [`StoreError::Backend`] when `dir` is invalid, another writer holds
     /// the lock, I/O fails, or existing log content fails validation.
-    pub fn open<Item: serde::de::DeserializeOwned>(
+    pub fn open<Item: PartialEq + serde::de::DeserializeOwned>(
         dir: impl AsRef<Path>,
     ) -> Result<(Self, ContextStore<Item>), StoreError> {
         let dir = dir.as_ref().to_path_buf();
@@ -879,7 +879,7 @@ impl<Item: serde::Serialize> ContextStoreSink<Item> for FileContextLog {
     }
 }
 
-fn parse_context_log_reader<R: BufRead, Item: serde::de::DeserializeOwned>(
+fn parse_context_log_reader<R: BufRead, Item: PartialEq + serde::de::DeserializeOwned>(
     mut reader: R,
     path: &Path,
     max_line_bytes: usize,
@@ -1009,7 +1009,7 @@ impl SessionPersistence {
     /// # Errors
     ///
     /// Returns [`StoreError`] when the context log cannot be opened, locked, or validated.
-    pub fn open_context_log<Item: serde::de::DeserializeOwned>(
+    pub fn open_context_log<Item: PartialEq + serde::de::DeserializeOwned>(
         &self,
     ) -> Result<(FileContextLog, ContextStore<Item>), StoreError> {
         FileContextLog::open(&self.dir)
@@ -1034,7 +1034,7 @@ impl SessionPersistence {
     /// # Errors
     ///
     /// Returns [`StoreError`] when the snapshot fails reading or validation.
-    pub fn load_contexts<Item: serde::de::DeserializeOwned>(
+    pub fn load_contexts<Item: serde::de::DeserializeOwned + PartialEq>(
         &self,
     ) -> Result<ContextStore<Item>, StoreError> {
         load_context_store(self.contexts_path())
@@ -2203,12 +2203,14 @@ mod proptests {
             ) {
                 let dir = PropTempDir::new();
                 let path = dir.0.join(CONTEXTS_FILE_NAME);
-                let entries: Vec<(ContextId, Context<String>)> = pairs
-                    .into_iter()
-                    .filter_map(|(raw_id, items)| {
-                        ContextId::try_new(raw_id).ok().zip(Context::try_new(items).ok())
-                    })
-                    .collect();
+                let mut entries: Vec<(ContextId, Context<String>)> = Vec::new();
+                for (raw_id, items) in pairs {
+                    if let (Ok(id), Ok(ctx)) = (ContextId::try_new(raw_id), Context::try_new(items))
+                        && !entries.iter().any(|(_, existing)| existing == &ctx)
+                    {
+                        entries.push((id, ctx));
+                    }
+                }
                 let original = ContextStore::from_entries(entries.clone());
                 prop_assert!(original.is_ok());
                 if let Ok(store) = original {

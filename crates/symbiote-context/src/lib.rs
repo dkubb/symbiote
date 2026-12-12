@@ -327,6 +327,13 @@ pub enum ContextStoreError {
         /// Invalid proposed next allocation [`ContextId`].
         next_id: ContextId,
     },
+    /// Snapshot assigned two distinct [`ContextId`] handles to identical [`Context`] values.
+    DuplicateContext {
+        /// Earlier [`ContextId`] already bound to the identical [`Context`].
+        existing: ContextId,
+        /// Later conflicting [`ContextId`] bound to the same [`Context`].
+        duplicate: ContextId,
+    },
 }
 
 impl core::fmt::Display for ContextStoreError {
@@ -335,6 +342,9 @@ impl core::fmt::Display for ContextStoreError {
             Self::DuplicateId(id) => write!(f, "duplicate context id {id}"),
             Self::NextIdNotPastMax { max_id, next_id } => {
                 write!(f, "next context id {next_id} must exceed maximum stored id {max_id}")
+            }
+            Self::DuplicateContext { existing, duplicate } => {
+                write!(f, "duplicate context value across ids {existing} and {duplicate}")
             }
         }
     }
@@ -464,16 +474,21 @@ impl<Item> ContextStore<Item> {
 
     /// Restores a [`ContextStore`] from explicit `(ContextId, Context)` pairs.
     ///
-    /// Preserves every exact [`ContextId`] assignment and advances the next
+    /// Preserves every exact [`ContextId`] assignment, enforces bijection
+    /// between [`ContextId`] and [`Context`] values, and advances the next
     /// allocation identifier strictly past the maximum restored [`ContextId`].
     ///
     /// # Errors
     ///
     /// Returns [`ContextStoreError::DuplicateId`] when `entries` contains two
-    /// pairs with the same [`ContextId`].
+    /// pairs with the same [`ContextId`], or [`ContextStoreError::DuplicateContext`]
+    /// when two distinct [`ContextId`]s map to equal [`Context`] values.
     pub fn from_entries(
         entries: impl IntoIterator<Item = (ContextId, Context<Item>)>,
-    ) -> Result<Self, ContextStoreError> {
+    ) -> Result<Self, ContextStoreError>
+    where
+        Item: PartialEq,
+    {
         let map = collect_unique_entries(entries)?;
         let next_id =
             map.keys().next_back().copied().map_or(Some(ContextId::const_new::<1>()), |max_id| {
@@ -485,17 +500,23 @@ impl<Item> ContextStore<Item> {
     /// Restores a [`ContextStore`] from explicit `(ContextId, Context)` pairs
     /// and an explicit `next_id` allocation watermark.
     ///
-    /// Preserves custom start identifiers even when `entries` is empty.
+    /// Preserves custom start identifiers even when `entries` is empty and
+    /// enforces bijection between [`ContextId`] and [`Context`] values.
     ///
     /// # Errors
     ///
     /// Returns [`ContextStoreError::DuplicateId`] when `entries` contains two
-    /// pairs with the same [`ContextId`], or [`ContextStoreError::NextIdNotPastMax`]
-    /// when `next_id` is `Some(candidate)` with `candidate <= max_id`.
+    /// pairs with the same [`ContextId`], [`ContextStoreError::DuplicateContext`]
+    /// when two distinct [`ContextId`]s map to equal [`Context`] values, or
+    /// [`ContextStoreError::NextIdNotPastMax`] when `next_id` is `Some(candidate)`
+    /// with `candidate <= max_id`.
     pub fn from_entries_with_next_id(
         entries: impl IntoIterator<Item = (ContextId, Context<Item>)>,
         next_id: Option<ContextId>,
-    ) -> Result<Self, ContextStoreError> {
+    ) -> Result<Self, ContextStoreError>
+    where
+        Item: PartialEq,
+    {
         let map = collect_unique_entries(entries)?;
         if let (Some(&max_id), Some(candidate)) = (map.keys().next_back(), next_id)
             && candidate <= max_id
@@ -506,13 +527,16 @@ impl<Item> ContextStore<Item> {
     }
 }
 
-fn collect_unique_entries<Item>(
+fn collect_unique_entries<Item: PartialEq>(
     entries: impl IntoIterator<Item = (ContextId, Context<Item>)>,
 ) -> Result<BTreeMap<ContextId, Context<Item>>, ContextStoreError> {
     let mut map = BTreeMap::new();
     for (id, ctx) in entries {
         if map.contains_key(&id) {
             return Err(ContextStoreError::DuplicateId(id));
+        }
+        if let Some((&existing, _)) = map.iter().find(|(_, stored)| *stored == &ctx) {
+            return Err(ContextStoreError::DuplicateContext { existing, duplicate: id });
         }
         drop(map.insert(id, ctx));
     }
@@ -1071,11 +1095,21 @@ mod tests {
             );
             assert_eq!(
                 ContextStore::from_entries_with_next_id(
-                    vec![(id2, c1.clone()), (id2, c1)],
+                    vec![(id2, c1.clone()), (id2, c1.clone())],
                     Some(id7)
                 ),
                 Err(ContextStoreError::DuplicateId(id2))
             );
+
+            // Duplicate Context value under distinct ContextIds fails closed with DuplicateContext.
+            let dup_ctx = ContextStore::from_entries(vec![(id2, c1.clone()), (id7, c1)]);
+            assert_eq!(
+                dup_ctx,
+                Err(ContextStoreError::DuplicateContext { existing: id2, duplicate: id7 })
+            );
+            if let Err(err) = dup_ctx {
+                assert_eq!(err.to_string(), "duplicate context value across ids 2 and 7");
+            }
             Some(())
         })();
         assert_eq!(checked, Some(()));
@@ -1244,18 +1278,32 @@ mod tests {
                     ContextId::try_new(raw_id).ok().zip(Context::try_new(items).ok())
                 })
                 .collect();
+            let mut seen_values = Vec::new();
+            let mut has_dup_value = false;
+            for (_, ctx) in &entries {
+                if seen_values.contains(ctx) {
+                    has_dup_value = true;
+                    break;
+                }
+                seen_values.push(ctx.clone());
+            }
             let restored = ContextStore::from_entries(entries.clone());
-            prop_assert!(restored.is_ok());
-            if let Ok(mut store) = restored {
-                prop_assert_eq!(store.entries(), entries.clone());
-                let max_id = entries.iter().map(|(id, _)| id.into_inner()).max().unwrap_or(0);
-                let fresh_ctx = Context::try_new(vec![99_u8]);
-                if let Ok(fresh) = fresh_ctx {
-                    let allocated = store.intern(fresh);
-                    prop_assert_eq!(
-                        allocated.map(ContextId::into_inner),
-                        Ok(max_id + 1)
-                    );
+            if has_dup_value {
+                let is_dup = matches!(restored, Err(ContextStoreError::DuplicateContext { .. }));
+                prop_assert!(is_dup);
+            } else {
+                prop_assert!(restored.is_ok());
+                if let Ok(mut store) = restored {
+                    prop_assert_eq!(store.entries(), entries.clone());
+                    let max_id = entries.iter().map(|(id, _)| id.into_inner()).max().unwrap_or(0);
+                    let fresh_ctx = Context::try_new(vec![99_u8]);
+                    if let Ok(fresh) = fresh_ctx {
+                        let allocated = store.intern(fresh);
+                        prop_assert_eq!(
+                            allocated.map(ContextId::into_inner),
+                            Ok(max_id + 1)
+                        );
+                    }
                 }
             }
         }
