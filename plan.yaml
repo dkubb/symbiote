@@ -421,15 +421,16 @@ tasks:
 - id: T-SIM-STORE-FAULTS
   title: Add EventLogStore parity oracle and transient store-fault injection to symbiote-sim
   description: 'Confirmed hardening gaps from independent sibling sweeps: (1) add per-tick check_store_parity verifying EventLogStore::load_snapshot() == view.event_log(); (2) replace silent .load_snapshot().unwrap_or_default() across symbiote-sim and apps/symbiote; (3) add FaultyEventLogStore transient write-failure injection with retry-to-completion verification in DST chaos sweeps; (4) fix adapter_chaos.rs:484 treating TickOutcome::Blocked as fatal and add async empty-poll chaos coverage; (5) add oversized-inline splice rejection fault mode + splices_rejected metric in DST sweeps.'
-  status: active
+  status: completed
   assignee: antigravity:worker-sim-store-faults
   depends_on:
   - T-BUG-REPORT-DURABILITY
   - T-BUG-MARKING-CANONICAL
   git_branch: dkubb/add/sim-store-faults
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-sim-store-faults
-  git_base_revision: 704c4b5f2589004e52bff0dfdeee518c076c646d
-  git_head_revision: 704c4b5f2589004e52bff0dfdeee518c076c646d
+  git_base_revision: 1bc0b007b89c8f8853cf8be942b15eab82a9357b
+  git_head_revision: 95e1165f745c0167c2ba9dbb12fc5abccb0b0953
+  evidence: 'HEAD 95e1165f745c0167c2ba9dbb12fc5abccb0b0953: 8 atomic commits adding check_store_parity across all DST worlds, replacing all 5 silent load_snapshot().unwrap_or_default(), adding FaultyEventLogStore (70723 transient store faults recovered across 6500 sessions), fixing adapter_chaos TickOutcome::Blocked + async empty polls (50275 blocked ticks), and adding oversized-inline + concurrent-overflow SpliceRejected chaos (705 rejections, 32000 15-field confluence trials); apps/symbiote stays at 0 primitive-audit findings; cargo xtask ci + deny PASS.'
 - id: T-VERIFY-RATCHET
   title: Add SDLC mechanical checks to xtask verify and fix cargo-deny
   description: 'Maturity: publishable. Promote overnight SDLC ratchet candidates into xtask verify: glossary forbidden-synonym check parsed from spec/GLOSSARY.md, OSS hardcoded personal-path check (/Users/, /home/), Verus cross-crate feature-forwarding check, mod-tests-before-proptests check, and fix .cargo/deny.toml so cargo xtask deny passes green.'
