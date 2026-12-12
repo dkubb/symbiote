@@ -1,0 +1,37 @@
+# Symbiote Glossary
+
+This document defines the canonical domain nouns and verbs for `symbiote`. Use
+only approved terms across specs, Gherkin scenarios, Verus proofs, and Rust
+docstrings. Never introduce silent synonyms.
+
+| Term | Role | Definition (Strict STE) | Forbidden Synonyms |
+| --- | --- | --- | --- |
+| `PetriNet` | Noun | A validated, immutable, constrained Colored Petri Net whose conflicting input arcs carry distinct finite guards. | `graph`, `dag`, `net_def` |
+| `WorkflowNet` | Noun | A validated `PetriNet` with one unwritten `entry` place, one unread `exit` place, and every node on a path to `exit` or a `Terminal`. | `flow`, `pipeline`, `subdag` |
+| `Place` | Noun | A named multiset container that holds colored `Token`s inside one `PetriNet` scope. | `bucket`, `slot`, `channel` |
+| `Transition` | Noun | An executable or composite step that consumes guarded input `Token`s and emits output `Token`s when it fires. | `step`, `stage`, `vertex` |
+| `PortKind` | Noun | A closed classification of an input arc as `Dependency` (supplies `Context` and guard) or `Control` (supplies synchronization and guard only). | `edge_type`, `arc_mode` |
+| `Token` | Noun | An immutable colored mark carrying provenance reference `(EventId, ContextId, OutcomeTag)`, never raw payload bytes. | `message`, `item`, `envelope` |
+| `Marking` | Noun | The current mapping from each `Place` to its ordered list of unconsumed `Token`s in a `ScopeInstance`. | `state_map`, `token_bag` |
+| `Terminal` | Noun | A non-returning endpoint `Place` with one direct predecessor that ends a side-branch without gating `exit`. | `dead_end`, `drop_sink` |
+| `Splice` | Verb / Noun | An immutable rewrite that installs a validated child `WorkflowNet` into a target `Transition`'s outgoing continuation with fresh identifiers. | `patch`, `mutate_graph` |
+| `EventId` | Noun | A unique `(ProducerId, LocalSeq)` event identifier with no cross-producer total order. | `log_id`, `record_id` |
+| `EventLog` | Noun | The append-only causal history of `Accepted` facts and permanently consumed rejected `EventId`s, with zero semantic wall clock. | `ledger`, `journal`, `audit_trail` |
+| `Proposal` | Noun | An untrusted input claim submitted for admission with a fresh `EventId` and optional diagnostic metadata. | `request`, `envelope` |
+| `Accepted` | Noun | A sealed fact wrapper minted only by `EventLog::admit` after causal and domain checks pass. | `committed`, `stored` |
+| `Refusal` | Noun | A typed rejection returned when admission fails; its `EventId` is permanently consumed. | `denial`, `nack` |
+| `Context` | Noun | An immutable, bounded sequence of context items referenced by a `ContextId`. | `prompt`, `memory`, `bag` |
+| `ContextId` | Noun | An immutable identifier referencing a `Context` value. | `ctx_ref`, `context_key` |
+| `EffectiveInput` | Noun | The content-addressed `(CapabilityId, Context)` pair derived from `Dependency` input tokens, excluding `JobId` and timing. | `job_payload`, `input_blob` |
+| `Session` | Noun | A top-level execution instance rooted at an initial `WorkflowNet` and `EventLog`. | `run`, `conversation` |
+| `Revision` | Noun | An immutable numbered version of a `Session`'s active `WorkflowNet` created by initialization or `Splice`. | `version`, `epoch` |
+| `ScopeInstance` | Noun | An isolated runtime instantiation of a `WorkflowNet` scope so concurrent invocations of a composite `Transition` do not collide. | `frame`, `call_stack` |
+| `Job` | Noun | A materialized execution attempt of an atomic `Transition` progressing through `Created`, `Submitted`, `Running`, and terminal outcomes. | `task_run`, `work_item` |
+| `Command` | Noun | An untrusted runtime or executor action submitted to the kernel for validation into a `WitnessedTransition`. | `action`, `intent` |
+| `WitnessedTransition` | Noun | A sealed, invariant-checked transition step produced only by kernel validation before firing the lowered `PetriNet`. | `checked_cmd`, `verified_op` |
+| `Fact` | Noun | A minimal domain event recorded in the `EventLog` after a `WitnessedTransition` fires. | `entry`, `record` |
+| `RetrySafetyEvidence` | Noun | A sealed proof witness authorizing retry of an `InDoubt` `Job`. | `retry_flag`, `safe_hint` |
+| `Scheduler` | Noun | A pure read-only policy component that computes `SessionDisposition` and ranks `Created` `Job`s by `(rank, causal_depth, job_id)`. | `planner`, `dispatcher` |
+| `SessionDisposition` | Noun | The four-state scheduler output: `Selected`, `Blocked`, `Stuck`, or `Waiting`. | `sched_result`, `status` |
+| `Pattern` | Noun | A named, validated, externalized `WorkflowNet` stored in a `PatternCatalog` for human or model reuse. | `template`, `blueprint` |
+| `Runtime` | Noun | The thin steppable `Coordinator` and its five injectable effect traits (`EventLogStore`, `ArtifactStore`, `PatternCatalog`, `WorkerPort`, `RuntimeEnv`). | `engine`, `executor_loop` |
