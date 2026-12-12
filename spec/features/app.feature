@@ -84,4 +84,4 @@ Feature: Symbiote thin composition root CLI binary
       When execute_session_with_worker ticks Coordinator through Blocked outcomes
       Then the Session completes with the accumulated Context and exited root ScopeRollup once the Job succeeds
       And a WorkerPort that remains Blocked past MaxTicks returns AppError::TickBudgetExceeded
-      And unmatched guarded Tokens or quiescent failure return AppError::SessionHalted with TickKind::Stuck or TickKind::Idle
+      And unmatched guarded Tokens or quiescent failure return AppError::SessionHalted with HaltKind::Stuck or HaltKind::Idle

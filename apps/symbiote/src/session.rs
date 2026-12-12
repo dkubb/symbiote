@@ -13,8 +13,8 @@ use symbiote_context::{Context, ContextStore};
 use symbiote_kernel::{CapabilityId, Fact, ScopeRollup, SessionId};
 use symbiote_petri::{GuardTag, WorkflowNet};
 use symbiote_runtime::{
-    Coordinator, DeterministicEnv, EventLogStore, InMemoryEventLogStore, RuntimeError, TickKind,
-    TickOutcome, WorkerPort,
+    Coordinator, DeterministicEnv, EventLogStore, InMemoryEventLogStore, RuntimeError, TickOutcome,
+    WorkerPort,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 use symbiote_sim::SimError;
@@ -185,8 +185,8 @@ pub enum AppError {
         /// Validation failure detail.
         detail: String,
     },
-    /// `Session` halted in a non-completing [`TickKind`] before reaching root `exit`.
-    SessionHalted(TickKind),
+    /// `Session` halted in a non-completing [`HaltKind`] before reaching root `exit`.
+    SessionHalted(HaltKind),
     /// `Session` exhausted its [`MaxTicks`] budget before reaching root `exit`.
     TickBudgetExceeded {
         /// Configured tick limit.
@@ -205,7 +205,7 @@ impl fmt::Display for AppError {
                 write!(f, "invalid configuration for `{field}`: {detail}")
             }
             Self::SessionHalted(kind) => {
-                write!(f, "session halted without root exit in tick kind `{kind}`")
+                write!(f, "session halted without root exit in halt kind `{kind}`")
             }
             Self::TickBudgetExceeded { limit } => {
                 write!(f, "session exceeded tick budget of {} ticks", limit.into_inner())
@@ -358,20 +358,20 @@ where
 /// `Session` against any injectable [`WorkerPort`].
 ///
 /// Continues polling across non-terminal `TickOutcome::Blocked` ticks while
-/// admitted `Job`s remain in flight until root `exit`, a terminal halt,
+/// admitted `Job`s remain in flight until root `exit`, a terminal [`HaltKind`],
 /// or `max_ticks` exhaustion.
 ///
 /// # Errors
 ///
 /// Returns [`AppError`] if `Coordinator` fails, the `Session` halts in a
-/// non-completing [`TickKind`], or `max_ticks` is exceeded.
+/// non-completing [`HaltKind`], or `max_ticks` is exceeded.
 pub fn execute_session_with_worker<W: WorkerPort<String>>(
     provider: ProviderChoice,
     goal: &GoalText,
     max_ticks: MaxTicks,
     worker: W,
 ) -> Result<SessionSummary, AppError> {
-    let workflow = build_starter_workflow().ok_or(AppError::SessionHalted(TickKind::Idle))?;
+    let workflow = build_starter_workflow().ok_or(AppError::SessionHalted(HaltKind::Idle))?;
     let initial_context = Context::try_new(vec![goal.as_str().to_owned()]).unwrap_or_default();
 
     let mut coord = Coordinator::new(
@@ -430,9 +430,8 @@ pub fn execute_session_with_worker<W: WorkerPort<String>>(
             TickOutcome::Progressed(_)
             | TickOutcome::ReportRefused { .. }
             | TickOutcome::Blocked { .. } => {}
-            TickOutcome::Stuck(_) | TickOutcome::Idle => {
-                return Err(AppError::SessionHalted(outcome.kind()));
-            }
+            TickOutcome::Stuck(_) => return Err(AppError::SessionHalted(HaltKind::Stuck)),
+            TickOutcome::Idle => return Err(AppError::SessionHalted(HaltKind::Idle)),
         }
     }
 
@@ -458,8 +457,7 @@ mod tests {
         GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
     };
     use symbiote_runtime::{
-        DispatchedJob, ExpansionProposal, RuntimeError, TickKind, WorkerError, WorkerPort,
-        WorkerReport,
+        DispatchedJob, ExpansionProposal, RuntimeError, WorkerError, WorkerPort, WorkerReport,
     };
     use symbiote_sim::SimError;
     use verin::ClosedSet;
@@ -567,8 +565,8 @@ mod tests {
                     field: "base_url",
                     detail: "unsupported scheme".to_owned(),
                 },
-                AppError::SessionHalted(TickKind::Stuck),
-                AppError::SessionHalted(TickKind::Idle),
+                AppError::SessionHalted(HaltKind::Stuck),
+                AppError::SessionHalted(HaltKind::Idle),
                 AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<10>() },
             ];
             for err in variants {
@@ -1043,10 +1041,10 @@ mod tests {
                         MaxTicks::const_new::<32>(),
                         worker_fail,
                     ),
-                    Err(AppError::SessionHalted(TickKind::Idle))
+                    Err(AppError::SessionHalted(HaltKind::Idle))
                 );
 
-                // Unmatched guarded Token halts immediately with TickKind::Stuck.
+                // Unmatched guarded Token halts immediately with HaltKind::Stuck.
                 assert_eq!(
                     execute_session_with_worker(
                         ProviderChoice::Agy,
@@ -1054,7 +1052,7 @@ mod tests {
                         MaxTicks::const_new::<32>(),
                         StuckWorker::new(),
                     ),
-                    Err(AppError::SessionHalted(TickKind::Stuck))
+                    Err(AppError::SessionHalted(HaltKind::Stuck))
                 );
 
                 // Worker dispatch rejection surfaces as AppError::Runtime(RuntimeError::Worker(_)).

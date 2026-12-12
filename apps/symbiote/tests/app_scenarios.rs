@@ -8,7 +8,7 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 use symbiote::{
-    AppError, CAP_PLAN, CAP_REMEDIATE, CliParseError, GoalText, MaxTicks, ProviderChoice,
+    AppError, CAP_PLAN, CAP_REMEDIATE, CliParseError, GoalText, HaltKind, MaxTicks, ProviderChoice,
     execute_command_with, execute_session_with_worker, parse_cli_args,
     resolve_openresponses_config, run_cli, starter_catalog_ids,
 };
@@ -18,9 +18,7 @@ use symbiote_kernel::{FailureKind, JobId, ROOT_SCOPE_ID, RevisionId};
 use symbiote_petri::{
     GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
 };
-use symbiote_runtime::{
-    DispatchedJob, ExpansionProposal, TickKind, WorkerError, WorkerPort, WorkerReport,
-};
+use symbiote_runtime::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};
 use symbiote_sim::EXPECTED_DEMO_CONTEXT;
 
 fn canonical_context() -> Vec<String> {
@@ -549,7 +547,7 @@ fn app_09_async_worker_polls_through_blocked_ticks_and_fails_closed_on_budget_st
             Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<10>() })
         );
 
-        // 3. Terminal Stuck and Idle still halt immediately.
+        // 3. Terminal Stuck and Idle still halt immediately with narrow HaltKind.
         assert_eq!(
             execute_session_with_worker(
                 ProviderChoice::Codex,
@@ -557,7 +555,7 @@ fn app_09_async_worker_polls_through_blocked_ticks_and_fails_closed_on_budget_st
                 MaxTicks::const_new::<32>(),
                 AsyncScenarioWorker::new(AsyncWorkerMode::EmitUnmatchedGuard),
             ),
-            Err(AppError::SessionHalted(TickKind::Stuck))
+            Err(AppError::SessionHalted(HaltKind::Stuck))
         );
         assert_eq!(
             execute_session_with_worker(
@@ -566,7 +564,7 @@ fn app_09_async_worker_polls_through_blocked_ticks_and_fails_closed_on_budget_st
                 MaxTicks::const_new::<32>(),
                 AsyncScenarioWorker::new(AsyncWorkerMode::FailJob),
             ),
-            Err(AppError::SessionHalted(TickKind::Idle))
+            Err(AppError::SessionHalted(HaltKind::Idle))
         );
     }
 }
