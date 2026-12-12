@@ -12,9 +12,9 @@ use core::str::FromStr;
 use std::collections::VecDeque;
 use std::io::{self, Read as _, Write as _};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 /// Maximum number of command-line arguments permitted in [`CommandArgs`].
@@ -868,6 +868,12 @@ impl ProcessSpawner for StdProcessRunner {
 }
 
 /// Non-blocking [`SpawnedProcess`] handle backed by a background thread executing a [`ProcessRunner`].
+///
+/// [`SpawnedProcess::kill`] marks the handle cancelled and drops the result
+/// receiver so any eventual output is discarded, but cannot forcibly interrupt a
+/// blocking synchronous [`ProcessRunner::run`] call. Prefer
+/// [`StdProcessRunner`] (`ProcessSpawner`) when real OS process termination is
+/// required.
 #[derive(Debug)]
 pub struct ThreadedProcessHandle {
     receiver: Option<mpsc::Receiver<Result<ProcessOutput, ProcessError>>>,
@@ -921,7 +927,9 @@ impl Drop for ThreadedProcessHandle {
 /// [`ProcessRunner::prepare_threaded`] so barrier-synchronized and stateless
 /// runners run concurrently without holding a shared lock across blocking I/O,
 /// while [`FakeProcessRunner`] records every dispatch and advances through its
-/// scripted response queue in order.
+/// scripted response queue in order. For custom stateful runners that do not
+/// override `prepare_threaded`, wrap them in `Arc<Mutex<R>>` (which implements
+/// [`ProcessRunner`]) or use interior synchronization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadedProcessSpawner<R> {
     runner: R,
@@ -1047,6 +1055,15 @@ impl ProcessRunner for FakeProcessRunner {
         self.recorded.push(spec.clone());
         let next = self.responses.pop_front().unwrap_or(Err(ProcessError::NoScriptedResponse));
         Self::with_responses([next])
+    }
+}
+
+impl<R: ProcessRunner> ProcessRunner for Arc<Mutex<R>> {
+    fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+        let mut guard = self.lock().map_err(|_| {
+            ProcessError::IoFailed("shared process runner lock poisoned".to_owned())
+        })?;
+        guard.run(spec)
     }
 }
 
@@ -1645,6 +1662,60 @@ mod tests {
                         Ok("B")
                     );
                 });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn shares_scripted_queue_and_recorded_specs_through_arc_mutex() {
+            let mut fake = FakeProcessRunner::new();
+            fake.push_stdout("first-out");
+            fake.push_stdout("second-out");
+            let shared = Arc::new(Mutex::new(fake));
+            let mut spawner = ThreadedProcessSpawner::new(Arc::clone(&shared));
+
+            let checked = sample_spec("cli-1", &[], "a").zip(sample_spec("cli-2", &[], "b")).map(
+                |(spec_1, spec_2)| {
+                    let h1 = spawner.spawn(&spec_1);
+                    let h2 = spawner.spawn(&spec_2);
+                    assert!(h1.is_ok());
+                    assert!(h2.is_ok());
+                    if let (Ok(mut handle_1), Ok(mut handle_2)) = (h1, h2) {
+                        let out_1 = poll_until_done(&mut handle_1, Duration::from_secs(5));
+                        let out_2 = poll_until_done(&mut handle_2, Duration::from_secs(5));
+                        let mut stdouts = vec![
+                            out_1.map_or_default(|o| o.stdout),
+                            out_2.map_or_default(|o| o.stdout),
+                        ];
+                        stdouts.sort();
+                        assert_eq!(stdouts, vec!["first-out".to_owned(), "second-out".to_owned()]);
+                    }
+                },
+            );
+            assert_eq!(checked, Some(()));
+            assert_eq!(shared.lock().map(|guard| guard.remaining()).ok(), Some(0));
+            assert_eq!(shared.lock().map(|guard| guard.recorded().len()).ok(), Some(2));
+        }
+
+        #[test]
+        fn returns_io_failed_when_shared_runner_lock_is_poisoned() {
+            let shared = Arc::new(Mutex::new(FakeProcessRunner::new()));
+            let poison_ref = Arc::clone(&shared);
+            drop(
+                thread::spawn(move || {
+                    if let Ok(guard) = poison_ref.lock() {
+                        assert_eq!(guard.remaining(), usize::MAX);
+                    }
+                })
+                .join(),
+            );
+
+            let mut shared_runner = shared;
+            let checked = sample_spec("cli-poison", &[], "").map(|spec| {
+                assert!(matches!(
+                    shared_runner.run(&spec),
+                    Err(ProcessError::IoFailed(ref detail)) if detail.contains("poisoned")
+                ));
+            });
             assert_eq!(checked, Some(()));
         }
     }
