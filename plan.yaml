@@ -738,14 +738,15 @@ tasks:
 - id: T-BUG-TEMP-DIR-OWNERSHIP
   title: Enforce exclusive temp-dir ownership in simulator and all nine test cleanup helpers
   description: 'Astra Verin-Comparison Ledger (/private/tmp/symbiote-verin-ledger.5jVGLcFX): TempSessionDir in crates/symbiote-sim/src/file_store_chaos.rs:41 and nine test cleanup helpers (4 app, 3 runtime including file_store.rs:1357, 2 xtask per gate/ownership.txt) use create_dir_all or drop-remove paths they did not exclusively create, deleting pre-existing files on collision. Switch all 10 sites to exclusive leaf creation (create_dir retry on AlreadyExists or owned temp parent for nonexistent-child tests) and only arm cleanup on successful creation, with regression tests proving pre-existing markers survive both success and early-error exits.'
-  status: active
+  status: completed
   assignee: antigravity:worker-temp-dir-ownership
   depends_on:
   - T-DEPS-UPDATE-VERIN
   git_branch: dkubb/fix/temp-dir-ownership
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-temp-dir-ownership
   git_base_revision: 0259cdf8dafc60f5ae9bd7085b67c66cd05391eb
-  git_head_revision: 0259cdf8dafc60f5ae9bd7085b67c66cd05391eb
+  git_head_revision: 30f069047ffee606c9f08c87b34fb702ee842eb6
+  evidence: 'HEAD 30f069047ffee606c9f08c87b34fb702ee842eb6: 9 atomic commits fixing TempSessionDir in symbiote-sim plus all 9 test cleanup helpers and 1 additional sibling in apps/symbiote/src/lib.rs with exclusive fs::create_dir creation, bounded retry, Drop armed only on Ok, and marker-survival regression tests. cargo xtask ci, verus, deny, primitive-audit PASS.'
 - id: T-DOGFOOD-CLI-UX
   title: Enforce --json-schema on agy, surface failure diagnostics in run-plan NDJSON, and scope-check CLI task routing
   description: 'Real-world self-hosting dogfooding fixes from Wave 1 live run: (1) pass --json-schema <provider_response_json_schema> to agy in crates/symbiote-adapter-cli/src/provider.rs so agy natively enforces ProviderResponseDto (preventing validation_rejected on completed workers); (2) emit WorkerReport::Failed diagnostic detail on run-plan live stderr NDJSON telemetry; (3) scope-check prepare_cli_job / CapabilityTaskRouter (crates/symbiote-adapter-cli/src/worker.rs:25-50) on (scope, transition, capability) so spliced child-scope jobs cannot hijack root PlanFork/PlanJoin synthetic routes or another task worktree; (4) increase default run-plan wait budget for multi-commit coding turns.'
