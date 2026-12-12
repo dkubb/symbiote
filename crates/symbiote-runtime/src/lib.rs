@@ -35,6 +35,7 @@ pub use crate::event_store::{EventLogSnapshot, EventLogStore, InMemoryEventLogSt
 #[cfg(feature = "serde")]
 pub use crate::file_store::{
     CONTEXTS_FILE_NAME, EVENT_LOG_FILE_NAME, FileEventLogStore, MAX_CONTEXTS_FILE_BYTES,
-    MAX_EVENT_LOG_LINE_BYTES, SessionPersistence, load_context_store, save_context_store,
+    MAX_EVENT_LOG_LINE_BYTES, MAX_REJECTED_EVENTS, MAX_REJECTED_REASON_TOTAL_BYTES,
+    SessionPersistence, load_context_store, save_context_store,
 };
 pub use crate::worker::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};

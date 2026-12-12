@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use symbiote_context::{Context, ContextId, ContextStore};
-use symbiote_event_log::{Accepted, CausalDepth, EventId, EventLog};
+use symbiote_event_log::{Accepted, CausalDepth, DEFAULT_MAX_EVENTS, EventId, EventLog};
 use symbiote_kernel::Fact;
 
 use crate::event_store::{EventLogSnapshot, EventLogStore, StoreError};
@@ -23,6 +23,12 @@ pub const MAX_EVENT_LOG_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum permitted serialized file size (in bytes) for `contexts.json`.
 pub const MAX_CONTEXTS_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum number of permanently rejected [`EventId`] entries permitted in one durable event log.
+pub const MAX_REJECTED_EVENTS: usize = DEFAULT_MAX_EVENTS;
+
+/// Maximum cumulative byte length of all rejected refusal reasons permitted in one durable event log.
+pub const MAX_REJECTED_REASON_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -53,6 +59,7 @@ struct ReplayedLog {
     accepted_ids: BTreeSet<EventId>,
     rejected: Vec<(EventId, String)>,
     rejected_ids: BTreeSet<EventId>,
+    rejected_reason_bytes: usize,
     committed_len: u64,
 }
 
@@ -63,6 +70,7 @@ impl ReplayedLog {
             accepted_ids: BTreeSet::new(),
             rejected: Vec::new(),
             rejected_ids: BTreeSet::new(),
+            rejected_reason_bytes: 0,
             committed_len: 0,
         }
     }
@@ -83,10 +91,13 @@ pub struct FileEventLogStore {
     committed_len: u64,
     poisoned_reason: Option<String>,
     max_line_bytes: usize,
+    max_rejected_events: usize,
+    max_rejected_reason_bytes: usize,
     accepted: Vec<Accepted<Fact>>,
     accepted_ids: BTreeSet<EventId>,
     rejected: Vec<(EventId, String)>,
     rejected_ids: BTreeSet<EventId>,
+    rejected_reason_bytes: usize,
 }
 
 impl FileEventLogStore {
@@ -114,8 +125,15 @@ impl FileEventLogStore {
             .map_err(|err| io_backend_error("open event log", &path, &err))?;
         acquire_exclusive_lock(&file, &path)?;
         sync_dir(&dir)?;
-        let replayed =
-            parse_event_log_reader(BufReader::new(&file), &path, MAX_EVENT_LOG_LINE_BYTES)?;
+        let replayed = parse_event_log_reader(
+            BufReader::new(&file),
+            &path,
+            EventLogReplayLimits {
+                line_bytes: MAX_EVENT_LOG_LINE_BYTES,
+                rejected_events: MAX_REJECTED_EVENTS,
+                rejected_reason_bytes: MAX_REJECTED_REASON_TOTAL_BYTES,
+            },
+        )?;
 
         Ok(Self {
             dir,
@@ -124,10 +142,13 @@ impl FileEventLogStore {
             committed_len: replayed.committed_len,
             poisoned_reason: None,
             max_line_bytes: MAX_EVENT_LOG_LINE_BYTES,
+            max_rejected_events: MAX_REJECTED_EVENTS,
+            max_rejected_reason_bytes: MAX_REJECTED_REASON_TOTAL_BYTES,
             accepted: replayed.accepted,
             accepted_ids: replayed.accepted_ids,
             rejected: replayed.rejected,
             rejected_ids: replayed.rejected_ids,
+            rejected_reason_bytes: replayed.rejected_reason_bytes,
         })
     }
 
@@ -236,9 +257,17 @@ impl EventLogStore for FileEventLogStore {
         if self.rejected_ids.contains(&id) {
             return Ok(());
         }
+        let next_reason_bytes = check_rejected_bounds(
+            self.rejected.len(),
+            self.rejected_reason_bytes,
+            reason.len(),
+            self.max_rejected_events,
+            self.max_rejected_reason_bytes,
+        )?;
         self.persist_line(&EventLogLineRef::Rejected { id, reason })?;
         let _ = self.rejected_ids.insert(id);
         self.rejected.push((id, reason.to_owned()));
+        self.rejected_reason_bytes = next_reason_bytes;
         Ok(())
     }
 }
@@ -310,16 +339,44 @@ fn read_bounded_line<R: BufRead>(
     Ok(Some(buf))
 }
 
+#[derive(Clone, Copy)]
+struct EventLogReplayLimits {
+    line_bytes: usize,
+    rejected_events: usize,
+    rejected_reason_bytes: usize,
+}
+
+fn check_rejected_bounds(
+    current_count: usize,
+    current_bytes: usize,
+    reason_len: usize,
+    max_events: usize,
+    max_bytes: usize,
+) -> Result<usize, StoreError> {
+    if current_count >= max_events {
+        return Err(StoreError::Backend(format!(
+            "rejected event count exceeds maximum {max_events}"
+        )));
+    }
+    let next_bytes = current_bytes.saturating_add(reason_len);
+    if next_bytes > max_bytes {
+        return Err(StoreError::Backend(format!(
+            "rejected reason byte total exceeds maximum {max_bytes}"
+        )));
+    }
+    Ok(next_bytes)
+}
+
 fn parse_event_log_reader<R: BufRead>(
     mut reader: R,
     path: &Path,
-    max_line_bytes: usize,
+    limits: EventLogReplayLimits,
 ) -> Result<ReplayedLog, StoreError> {
     let mut replayed = ReplayedLog::empty();
     let mut causal_log: EventLog<Fact> = EventLog::new();
     let mut line_num = 0usize;
 
-    while let Some(line) = read_bounded_line(&mut reader, path, max_line_bytes, line_num + 1)? {
+    while let Some(line) = read_bounded_line(&mut reader, path, limits.line_bytes, line_num + 1)? {
         line_num += 1;
         let raw_line_len = u64::try_from(line.len()).unwrap_or(u64::MAX).saturating_add(1);
         replayed.committed_len = replayed.committed_len.saturating_add(raw_line_len);
@@ -367,6 +424,13 @@ fn parse_event_log_reader<R: BufRead>(
                         path.display()
                     )));
                 }
+                replayed.rejected_reason_bytes = check_rejected_bounds(
+                    replayed.rejected.len(),
+                    replayed.rejected_reason_bytes,
+                    reason.len(),
+                    limits.rejected_events,
+                    limits.rejected_reason_bytes,
+                )?;
                 let _ = causal_log.record_rejected(id);
                 let _ = replayed.rejected_ids.insert(id);
                 replayed.rejected.push((id, reason));
@@ -673,8 +737,8 @@ mod tests {
     };
 
     use super::{
-        CONTEXTS_FILE_NAME, EVENT_LOG_FILE_NAME, FileEventLogStore, SessionPersistence,
-        encode_context_snapshot, encode_jsonl_line, load_context_store,
+        CONTEXTS_FILE_NAME, EVENT_LOG_FILE_NAME, EventLogReplayLimits, FileEventLogStore,
+        SessionPersistence, encode_context_snapshot, encode_jsonl_line, load_context_store,
         load_context_store_with_limit, parse_event_log_reader, resolve_context_target,
         save_context_store, sync_dir, write_sync_and_rename, write_temp_and_rename,
     };
@@ -744,6 +808,10 @@ mod tests {
             ))
             .ok()?;
         Some((a1, a2))
+    }
+
+    const fn test_limits(line_bytes: usize) -> EventLogReplayLimits {
+        EventLogReplayLimits { line_bytes, rejected_events: 1024, rejected_reason_bytes: 64 * 1024 }
     }
 
     struct FailingSerialize;
@@ -880,7 +948,7 @@ mod tests {
                     parse_event_log_reader(
                         std::io::BufReader::new(FailingReader),
                         Path::new("event_log.jsonl"),
-                        1024,
+                        test_limits(1024),
                     ),
                     Err(StoreError::Backend(_))
                 ));
@@ -971,42 +1039,25 @@ mod tests {
 
                 // Corrupt JSON, unknown fields, truncated trailing line, and oversized line.
                 let p = Path::new("event_log.jsonl");
-                assert!(matches!(
-                    parse_event_log_reader(Cursor::new(b"{not-json\n"), p, 1024),
-                    Err(StoreError::Backend(_))
-                ));
-                assert!(matches!(
-                    parse_event_log_reader(
-                        Cursor::new(
-                            br#"{"kind":"rejected","id":{"producer":1,"seq":1},"reason":"x","extra":1}
-"#
-                        ),
-                        p,
+                for (raw, cap) in [
+                    (&b"{not-json\n"[..], 1024),
+                    (
+                        br#"{"kind":"rejected","id":{"producer":1,"seq":1},"reason":"x","extra":1}
+"#,
                         1024,
                     ),
-                    Err(StoreError::Backend(_))
-                ));
-                assert!(matches!(
-                    parse_event_log_reader(
-                        Cursor::new(
-                            br#"{"kind":"rejected","id":{"producer":1,"seq":1},"reason":"x"}"#
-                        ),
-                        p,
-                        1024,
-                    ),
-                    Err(StoreError::Backend(_))
-                ));
-                assert!(matches!(
-                    parse_event_log_reader(
-                        Cursor::new(
-                            br#"{"kind":"rejected","id":{"producer":1,"seq":1},"reason":"too-long"}
-"#
-                        ),
-                        p,
+                    (br#"{"kind":"rejected","id":{"producer":1,"seq":1},"reason":"x"}"#, 1024),
+                    (
+                        br#"{"kind":"rejected","id":{"producer":1,"seq":1},"reason":"too-long"}
+"#,
                         16,
                     ),
-                    Err(StoreError::Backend(_))
-                ));
+                ] {
+                    assert!(matches!(
+                        parse_event_log_reader(Cursor::new(raw), p, test_limits(cap)),
+                        Err(StoreError::Backend(_))
+                    ));
+                }
 
                 // Duplicate accepted ID, duplicate rejected ID, accepted-vs-rejected conflict.
                 let ev1_line = encode_jsonl_line(
@@ -1033,34 +1084,34 @@ mod tests {
                 let mut dup_acc = ev1_line.clone();
                 dup_acc.extend_from_slice(&ev1_line);
                 assert!(matches!(
-                    parse_event_log_reader(Cursor::new(dup_acc), p, 1024 * 1024),
+                    parse_event_log_reader(Cursor::new(dup_acc), p, test_limits(1024 * 1024)),
                     Err(StoreError::Backend(_))
                 ));
 
                 let mut dup_rej = rej_line.clone();
                 dup_rej.extend_from_slice(&rej_line);
                 assert!(matches!(
-                    parse_event_log_reader(Cursor::new(dup_rej), p, 1024 * 1024),
+                    parse_event_log_reader(Cursor::new(dup_rej), p, test_limits(1024 * 1024)),
                     Err(StoreError::Backend(_))
                 ));
 
                 let mut acc_then_rej = ev1_line.clone();
                 acc_then_rej.extend_from_slice(&rej_ev1_line);
                 assert!(matches!(
-                    parse_event_log_reader(Cursor::new(acc_then_rej), p, 1024 * 1024),
+                    parse_event_log_reader(Cursor::new(acc_then_rej), p, test_limits(1024 * 1024)),
                     Err(StoreError::Backend(_))
                 ));
 
                 let mut rej_then_acc = rej_ev1_line;
                 rej_then_acc.extend_from_slice(&ev1_line);
                 assert!(matches!(
-                    parse_event_log_reader(Cursor::new(rej_then_acc), p, 1024 * 1024),
+                    parse_event_log_reader(Cursor::new(rej_then_acc), p, test_limits(1024 * 1024)),
                     Err(StoreError::Backend(_))
                 ));
 
                 // Missing causal ancestor (ev2 without ev1) fails closed.
                 assert!(matches!(
-                    parse_event_log_reader(Cursor::new(ev2_line), p, 1024 * 1024),
+                    parse_event_log_reader(Cursor::new(ev2_line), p, test_limits(1024 * 1024)),
                     Err(StoreError::Backend(_))
                 ));
 
@@ -1069,9 +1120,83 @@ mod tests {
                 let tampered = ev1_str.replacen(r#""depth":0"#, r#""depth":1"#, 1);
                 assert_ne!(tampered, ev1_str);
                 assert!(matches!(
-                    parse_event_log_reader(Cursor::new(tampered.into_bytes()), p, 1024 * 1024),
+                    parse_event_log_reader(
+                        Cursor::new(tampered.into_bytes()),
+                        p,
+                        test_limits(1024 * 1024),
+                    ),
                     Err(StoreError::Backend(_))
                 ));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn fails_closed_when_rejected_count_or_reason_bytes_exceed_caps() {
+            let checked = (|| -> Option<()> {
+                let p = Path::new("event_log.jsonl");
+                let r1 = EventId::try_new(2, 1).ok()?;
+                let r2 = EventId::try_new(2, 2).ok()?;
+                let mut two_lines = encode_jsonl_line(
+                    &super::super::EventLogLineRef::Rejected { id: r1, reason: "abcd" },
+                    1024,
+                )
+                .ok()?;
+                two_lines.extend_from_slice(
+                    &encode_jsonl_line(
+                        &super::super::EventLogLineRef::Rejected { id: r2, reason: "efgh" },
+                        1024,
+                    )
+                    .ok()?,
+                );
+
+                // Replay fails closed when rejected record count exceeds max_rejected_events.
+                assert!(matches!(
+                    parse_event_log_reader(
+                        Cursor::new(two_lines.clone()),
+                        p,
+                        EventLogReplayLimits {
+                            line_bytes: 1024,
+                            rejected_events: 1,
+                            rejected_reason_bytes: 1024,
+                        },
+                    ),
+                    Err(StoreError::Backend(msg)) if msg.contains("rejected event count")
+                ));
+
+                // Replay fails closed when cumulative rejected reason bytes exceed cap.
+                assert!(matches!(
+                    parse_event_log_reader(
+                        Cursor::new(two_lines),
+                        p,
+                        EventLogReplayLimits {
+                            line_bytes: 1024,
+                            rejected_events: 10,
+                            rejected_reason_bytes: 6,
+                        },
+                    ),
+                    Err(StoreError::Backend(msg)) if msg.contains("rejected reason byte total")
+                ));
+
+                // Live persist_rejected enforces both caps before writing to disk.
+                let dir = TempSessionDir::new("rejected-caps");
+                let mut store = FileEventLogStore::open(dir.path()).ok()?;
+                store.max_rejected_events = 1;
+                assert_eq!(store.persist_rejected(r1, "abcd"), Ok(()));
+                assert!(matches!(
+                    store.persist_rejected(r2, "x"),
+                    Err(StoreError::Backend(msg)) if msg.contains("rejected event count")
+                ));
+                assert_eq!(store.rejected_reasons().len(), 1);
+
+                store.max_rejected_events = 10;
+                store.max_rejected_reason_bytes = 6;
+                assert!(matches!(
+                    store.persist_rejected(r2, "efgh"),
+                    Err(StoreError::Backend(msg)) if msg.contains("rejected reason byte total")
+                ));
+                assert_eq!(store.rejected_reasons().len(), 1);
                 Some(())
             })();
             assert_eq!(checked, Some(()));
