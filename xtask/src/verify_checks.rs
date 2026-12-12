@@ -36,6 +36,7 @@ const FORBIDDEN_PERSONAL_PATH_PREFIXES: &[&str] =
 pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
     check_glossary_forbidden_synonyms(repo_root)?;
     check_no_personal_paths(repo_root)?;
+    check_tests_before_proptests(repo_root)?;
     Ok(())
 }
 
@@ -229,6 +230,337 @@ fn find_personal_path_in_line(line: &str) -> Option<&'static str> {
     FORBIDDEN_PERSONAL_PATH_PREFIXES.iter().copied().find(|prefix| line.contains(prefix))
 }
 
+/// Enforce `gates.md` §3: whenever a Rust file or module defines both `mod tests`
+/// and `mod proptests` at the same lexical nesting level, `mod tests` must appear
+/// before `mod proptests`.
+pub(crate) fn check_tests_before_proptests(repo_root: &Path) -> Result<(), String> {
+    for root in ["crates", "apps"] {
+        let mut files = Vec::new();
+        collect_files(&repo_root.join(root), &mut files)?;
+        files.sort();
+        for file in files {
+            if file.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let content = fs::read_to_string(&file)
+                .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
+            if let Err((proptests_line, tests_line)) =
+                check_tests_before_proptests_in_source(&content)
+            {
+                return Err(format!(
+                    "RTI module ordering violation in `{}`: `mod proptests` (line {proptests_line}) appears before `mod tests` (line {tests_line})",
+                    file.display(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum TestModKind {
+    Tests,
+    Proptests,
+}
+
+#[derive(Default)]
+struct BraceScope {
+    proptests_line: Option<usize>,
+}
+
+fn check_tests_before_proptests_in_source(source: &str) -> Result<(), (usize, usize)> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut line = 1usize;
+    let mut scopes = vec![BraceScope::default()];
+    let mut expect_mod_name = false;
+    let mut pending_mod: Option<(TestModKind, usize)> = None;
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            if b == b'\n' {
+                line += 1;
+            }
+            i += 1;
+            continue;
+        }
+
+        if let Some((next_i, added_lines)) = try_skip_comment(bytes, i) {
+            i = next_i;
+            line += added_lines;
+            continue;
+        }
+
+        if let Some((next_i, added_lines)) = try_skip_literal_or_raw_ident(source, i) {
+            i = next_i;
+            line += added_lines;
+            expect_mod_name = false;
+            pending_mod = None;
+            continue;
+        }
+
+        if b == b'{' {
+            if let Some((kind, mod_line)) = pending_mod.take() {
+                record_test_mod(scopes.last_mut(), kind, mod_line)?;
+            }
+            scopes.push(BraceScope::default());
+            expect_mod_name = false;
+            i += 1;
+            continue;
+        }
+
+        if b == b';' {
+            if let Some((kind, mod_line)) = pending_mod.take() {
+                record_test_mod(scopes.last_mut(), kind, mod_line)?;
+            }
+            expect_mod_name = false;
+            i += 1;
+            continue;
+        }
+
+        if b == b'}' {
+            if scopes.len() > 1 {
+                scopes.pop();
+            }
+            expect_mod_name = false;
+            pending_mod = None;
+            i += 1;
+            continue;
+        }
+
+        if is_ident_start(b) {
+            let start = i;
+            let ident_line = line;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &source[start..i];
+            if expect_mod_name {
+                pending_mod = match ident {
+                    "tests" => Some((TestModKind::Tests, ident_line)),
+                    "proptests" => Some((TestModKind::Proptests, ident_line)),
+                    _ => None,
+                };
+                expect_mod_name = false;
+            } else if ident == "mod" {
+                expect_mod_name = true;
+                pending_mod = None;
+            } else {
+                pending_mod = None;
+            }
+            continue;
+        }
+
+        expect_mod_name = false;
+        pending_mod = None;
+        i += 1;
+    }
+
+    Ok(())
+}
+
+fn try_skip_comment(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+    let len = bytes.len();
+    if bytes[start] != b'/' || start + 1 >= len {
+        return None;
+    }
+    if bytes[start + 1] == b'/' {
+        let mut i = start + 2;
+        while i < len && bytes[i] != b'\n' {
+            i += 1;
+        }
+        return Some((i, 0));
+    }
+    if bytes[start + 1] == b'*' {
+        let mut i = start + 2;
+        let mut depth = 1usize;
+        let mut added_lines = 0usize;
+        while i < len && depth > 0 {
+            if bytes[i] == b'\n' {
+                added_lines += 1;
+                i += 1;
+            } else if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                depth += 1;
+                i += 2;
+            } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        return Some((i, added_lines));
+    }
+    None
+}
+
+fn try_skip_literal_or_raw_ident(source: &str, start: usize) -> Option<(usize, usize)> {
+    let bytes = source.as_bytes();
+    if bytes[start] == b'"' {
+        return Some(skip_quoted_string(bytes, start + 1));
+    }
+    if bytes[start] == b'\'' {
+        return Some((try_skip_char_literal(source, start).unwrap_or(start + 1), 0));
+    }
+    try_skip_prefixed_literal_or_raw_ident(source, start)
+}
+
+fn record_test_mod(
+    scope: Option<&mut BraceScope>,
+    kind: TestModKind,
+    mod_line: usize,
+) -> Result<(), (usize, usize)> {
+    let Some(scope) = scope else {
+        return Ok(());
+    };
+    match kind {
+        TestModKind::Tests => {
+            if let Some(proptests_line) = scope.proptests_line {
+                return Err((proptests_line, mod_line));
+            }
+        }
+        TestModKind::Proptests => {
+            if scope.proptests_line.is_none() {
+                scope.proptests_line = Some(mod_line);
+            }
+        }
+    }
+    Ok(())
+}
+
+const fn is_ident_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_'
+}
+
+fn try_skip_prefixed_literal_or_raw_ident(source: &str, start: usize) -> Option<(usize, usize)> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let b = bytes[start];
+
+    // `b"..."` or `c"..."`
+    if (b == b'b' || b == b'c') && start + 1 < len && bytes[start + 1] == b'"' {
+        return Some(skip_quoted_string(bytes, start + 2));
+    }
+    // `b'...'`
+    if b == b'b'
+        && start + 1 < len
+        && bytes[start + 1] == b'\''
+        && let Some(next_i) = try_skip_char_literal(source, start + 1)
+    {
+        return Some((next_i, 0));
+    }
+
+    // Raw string prefix: `r`, `br`, or `cr` followed by `#*"`.
+    let raw_after = if b == b'r' {
+        Some(start + 1)
+    } else if (b == b'b' || b == b'c') && start + 1 < len && bytes[start + 1] == b'r' {
+        Some(start + 2)
+    } else {
+        None
+    };
+
+    if let Some(mut j) = raw_after {
+        let mut hashes = 0usize;
+        while j < len && bytes[j] == b'#' {
+            hashes += 1;
+            j += 1;
+        }
+        if j < len && bytes[j] == b'"' {
+            return Some(skip_raw_string(bytes, j + 1, hashes));
+        }
+        // Raw identifier `r#ident` (never a `mod` keyword).
+        if b == b'r' && hashes == 1 && j < len && is_ident_start(bytes[j]) {
+            j += 1;
+            while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            return Some((j, 0));
+        }
+    }
+
+    None
+}
+
+fn skip_quoted_string(bytes: &[u8], mut i: usize) -> (usize, usize) {
+    let len = bytes.len();
+    let mut added_lines = 0usize;
+    while i < len {
+        match bytes[i] {
+            b'\\' => {
+                if i + 1 < len {
+                    if bytes[i + 1] == b'\n' {
+                        added_lines += 1;
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            b'"' => return (i + 1, added_lines),
+            b'\n' => {
+                added_lines += 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    (i, added_lines)
+}
+
+fn skip_raw_string(bytes: &[u8], mut i: usize, hashes: usize) -> (usize, usize) {
+    let len = bytes.len();
+    let mut added_lines = 0usize;
+    while i < len {
+        if bytes[i] == b'\n' {
+            added_lines += 1;
+            i += 1;
+        } else if bytes[i] == b'"' {
+            let mut matched = 0usize;
+            while matched < hashes && i + 1 + matched < len && bytes[i + 1 + matched] == b'#' {
+                matched += 1;
+            }
+            if matched == hashes {
+                return (i + 1 + hashes, added_lines);
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    (i, added_lines)
+}
+
+fn try_skip_char_literal(source: &str, quote_idx: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    if quote_idx + 2 >= len {
+        return None;
+    }
+    if bytes[quote_idx + 1] == b'\\' {
+        let mut i = quote_idx + 2;
+        if i < len && bytes[i] != b'\n' {
+            i += 1;
+        }
+        while i < len && bytes[i] != b'\n' {
+            if bytes[i] == b'\'' {
+                return Some(i + 1);
+            }
+            i += 1;
+        }
+        return None;
+    }
+    let ch = source[quote_idx + 1..].chars().next()?;
+    let closing = quote_idx + 1 + ch.len_utf8();
+    if ch != '\n' && ch != '\'' && closing < len && bytes[closing] == b'\'' {
+        Some(closing + 1)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -237,6 +569,7 @@ mod tests {
 
     use super::{
         CONTEXT_SENSITIVE_SYNONYMS, check_glossary_forbidden_synonyms, check_no_personal_paths,
+        check_tests_before_proptests, check_tests_before_proptests_in_source,
         extract_rust_doc_comment_line, find_glossary_synonym_in_line, find_personal_path_in_line,
         parse_glossary_forbidden_synonyms,
     };
@@ -428,6 +761,84 @@ mod tests {
                 "expected personal-path error for `{rel}`"
             );
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn tests_before_proptests_accepts_valid_layouts_and_ignores_literals() {
+        let valid_top_level = "\
+fn f<'a>(s: &'a str) -> char {
+    let _ = \"mod proptests {} mod tests {}\";
+    let _ = r#\"mod proptests {} mod tests {}\"#;
+    // mod proptests {} mod tests {}
+    /* nested /* mod proptests {} */ mod tests {} */
+    '{'
+}
+#[cfg(test)]
+mod tests {}
+#[cfg(test)]
+mod proptests {}
+";
+        assert_eq!(check_tests_before_proptests_in_source(valid_top_level), Ok(()));
+
+        let sibling_modules = "\
+mod alpha {
+    mod tests {}
+    mod proptests {}
+}
+mod beta {
+    mod tests {}
+    mod proptests {}
+}
+";
+        assert_eq!(check_tests_before_proptests_in_source(sibling_modules), Ok(()));
+
+        let nested_different_levels = "\
+mod proptests {
+    mod tests {}
+}
+";
+        assert_eq!(check_tests_before_proptests_in_source(nested_different_levels), Ok(()));
+        assert_eq!(check_tests_before_proptests_in_source("mod tests; mod proptests;"), Ok(()));
+        assert_eq!(check_tests_before_proptests_in_source("mod proptests {}"), Ok(()));
+    }
+
+    #[test]
+    fn tests_before_proptests_rejects_reversed_order_at_same_lexical_level() {
+        let reversed_top = "\
+#[cfg(test)]
+mod proptests {}
+
+#[cfg(test)]
+mod tests {}
+";
+        assert_eq!(check_tests_before_proptests_in_source(reversed_top), Err((2, 5)));
+
+        let reversed_nested = "\
+mod inner {
+    mod proptests {}
+    mod tests {}
+}
+";
+        assert_eq!(check_tests_before_proptests_in_source(reversed_nested), Err((2, 3)));
+
+        let reversed_same_line = "mod proptests {} mod tests {}";
+        assert_eq!(check_tests_before_proptests_in_source(reversed_same_line), Err((1, 1)));
+
+        let reversed_external = "mod proptests;\nmod tests;\n";
+        assert_eq!(check_tests_before_proptests_in_source(reversed_external), Err((1, 2)));
+    }
+
+    #[test]
+    fn tests_before_proptests_scans_crates_and_apps_trees() -> Result<(), String> {
+        let dir = TempDir::new("mod-order")?;
+        dir.write("crates/demo/src/lib.rs", "mod tests {}\nmod proptests {}\n")?;
+        dir.write("apps/cli/src/main.rs", "mod tests {}\nmod proptests {}\n")?;
+        assert_eq!(check_tests_before_proptests(&dir.path), Ok(()));
+
+        dir.write("apps/cli/src/main.rs", "mod proptests {}\nmod tests {}\n")?;
+        assert!(check_tests_before_proptests(&dir.path).is_err());
 
         Ok(())
     }
