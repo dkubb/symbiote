@@ -594,6 +594,14 @@ tasks:
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-report-ack-recovery
   git_base_revision: 8e5325d23ee11df50b277f6aa8d3c4e55ccecb23
   git_head_revision: 8e5325d23ee11df50b277f6aa8d3c4e55ccecb23
+- id: T-BUG-CONTEXT-MONOTONE-CODEX
+  title: Enforce monotonic output context prefix, FileContextLog bijection, and checked oracle replay
+  description: 'Trailing Codex Pass #9 follow-ups on T-BUG-COMPOSITE-ENTRY-AUTH (surface-hardening): (1) require derived job input context to be a prefix of output_context_id in ExecutionState::apply_with_contexts and replay_with_contexts (monotonic append-only context invariant); (2) reject duplicate serialized Context values before appending in FileContextLog::persist_context so write-side matches reopen bijection; (3) tighten ContextStore::from_entries / from_entries_with_next_id / find_id bounds from PartialEq to Eq; (4) fix symbiote-sim oracle CompositeEntryRejected confluence fixture to use divergent branches exceeding 256 joined items with replay_with_contexts; (5) add Verus proof for composite entry outcome derivation consistency.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-BUG-COMPOSITE-ENTRY-AUTH
+  - T-BUG-REPORT-ACK-RECOVERY
 - id: T-RUN-PLAN-CLI
   title: Add symbiote run-plan and status CLI commands for self-hosted agy DAG execution
   description: 'Maturity: publishable. Wire symbiote-plan, durable FileEventLogStore/FileContextStore, and non-blocking CliWorkerPort into apps/symbiote (symbiote run-plan <plan.yaml> [--provider agy|codex] [--capacity N] [--state-dir DIR] [--dry-run] [--json], plus symbiote status <state-dir>) with live structured NDJSON tick/event monitoring so a coordinator can observe, steer, and dogfood Symbiote driving agy CLI workers on real plan.yaml tasks.'
