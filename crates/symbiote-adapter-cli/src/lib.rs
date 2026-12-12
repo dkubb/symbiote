@@ -17,8 +17,9 @@ pub use crate::envelope::{
     provider_response_json_schema, render_job_prompt,
 };
 pub use crate::provider::{
-    CliArg, CliGatewayError, CliProviderConfig, CliProviderKind, ExtraCliArgs, ExtraCliArgsError,
-    MAX_EXTRA_CLI_ARGS, ModelName, PromptText, build_command_spec, extract_cli_assistant_text,
+    CliArg, CliExecutionMode, CliGatewayError, CliProviderConfig, CliProviderKind, ExtraCliArgs,
+    ExtraCliArgsError, MAX_EXTRA_CLI_ARGS, ModelName, PromptText, build_command_spec,
+    extract_cli_assistant_text,
 };
 pub use crate::routing::{
     CapabilityTaskRouter, CliTaskRoute, MAX_TASK_ROUTES, SyntheticOutcome, TaskRoute,

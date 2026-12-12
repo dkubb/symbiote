@@ -150,9 +150,29 @@ impl CliProviderKind {
     }
 }
 
+/// Closed set selecting the sandbox execution mode for local CLI workers.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CliExecutionMode {
+    /// Read-only sandbox mode (`agy --mode plan`, `codex --sandbox read-only`).
+    #[verin(wire = "read-only")]
+    ReadOnly,
+    /// Workspace-write sandbox mode (`agy --mode auto`, `codex --sandbox workspace-write`).
+    #[verin(wire = "workspace-write")]
+    WorkspaceWrite,
+}
+
+impl Default for CliExecutionMode {
+    #[inline]
+    fn default() -> Self {
+        Self::ReadOnly
+    }
+}
+
 /// Configuration for invoking a local agent CLI binary as a provider.
 ///
-/// Defaults resolve `agy` or `codex` from `PATH` with zero hardcoded machine paths.
+/// Defaults resolve `agy` or `codex` from `PATH` in [`CliExecutionMode::ReadOnly`]
+/// with zero hardcoded machine paths.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CliProviderConfig {
@@ -160,6 +180,9 @@ pub struct CliProviderConfig {
     pub provider: CliProviderKind,
     /// Validated executable binary name resolved via `PATH` or explicit override.
     pub program: ProgramName,
+    /// Sandbox execution mode (`read-only` by default; `workspace-write` opt-in).
+    #[serde(default)]
+    pub execution_mode: CliExecutionMode,
     /// Bounded provider-specific CLI arguments appended before instruction delivery.
     #[serde(default)]
     pub extra_args: ExtraCliArgs,
@@ -172,12 +195,14 @@ pub struct CliProviderConfig {
 }
 
 impl CliProviderConfig {
-    /// Construct a default [`CliProviderConfig`] resolving the binary from `PATH`.
+    /// Construct a default [`CliProviderConfig`] resolving the binary from `PATH`
+    /// in [`CliExecutionMode::ReadOnly`].
     #[must_use]
     pub const fn new(provider: CliProviderKind) -> Self {
         Self {
             provider,
             program: provider.default_program(),
+            execution_mode: CliExecutionMode::ReadOnly,
             extra_args: ExtraCliArgs::empty(),
             model: None,
             working_dir: None,
@@ -194,6 +219,14 @@ impl CliProviderConfig {
     #[must_use]
     pub const fn codex() -> Self {
         Self::new(CliProviderKind::Codex)
+    }
+
+    /// Override the sandbox [`CliExecutionMode`] for this provider configuration.
+    #[inline]
+    #[must_use]
+    pub const fn with_execution_mode(mut self, execution_mode: CliExecutionMode) -> Self {
+        self.execution_mode = execution_mode;
+        self
     }
 }
 
@@ -232,32 +265,48 @@ impl core::error::Error for CliGatewayError {}
 /// Build the exact non-interactive [`CommandSpec`] for `config` and `prompt`.
 ///
 /// - For [`CliProviderKind::Agy`], uses `--sandbox --output-format json --mode plan`
-///   and passes `--print=<prompt>` with empty `stdin` so leading `-` values are
-///   never parsed as flags and `stdin` closes immediately.
+///   under [`CliExecutionMode::ReadOnly`] or `--mode auto` under
+///   [`CliExecutionMode::WorkspaceWrite`], and passes `--print=<prompt>` with
+///   empty `stdin` so leading `-` values are never parsed as flags and `stdin`
+///   closes immediately.
 /// - For [`CliProviderKind::Codex`], uses
-///   `exec --json --ephemeral --sandbox read-only --color never` with `-` so
-///   instructions stream via `stdin` without shell or `ARG_MAX` limits.
+///   `exec --json --ephemeral --sandbox read-only --color never` under
+///   [`CliExecutionMode::ReadOnly`] or `--sandbox workspace-write` under
+///   [`CliExecutionMode::WorkspaceWrite`] with `-` so instructions stream via
+///   `stdin` without shell or `ARG_MAX` limits.
 #[must_use]
 pub fn build_command_spec(config: &CliProviderConfig, prompt: &PromptText) -> CommandSpec {
     let (args, stdin) = match config.provider {
-        CliProviderKind::Agy => (
-            CommandArgs::from_provider_parts(
-                ["--sandbox", "--output-format", "json", "--mode", "plan"],
-                config.model.as_ref(),
-                &config.extra_args,
-                format!("--print={}", prompt.as_str()),
-            ),
-            CommandStdin::empty(),
-        ),
-        CliProviderKind::Codex => (
-            CommandArgs::from_provider_parts(
-                ["exec", "--json", "--ephemeral", "--sandbox", "read-only", "--color", "never"],
-                config.model.as_ref(),
-                &config.extra_args,
-                "-".to_owned(),
-            ),
-            CommandStdin::from(prompt),
-        ),
+        CliProviderKind::Agy => {
+            let mode_arg = match config.execution_mode {
+                CliExecutionMode::ReadOnly => "plan",
+                CliExecutionMode::WorkspaceWrite => "auto",
+            };
+            (
+                CommandArgs::from_provider_parts(
+                    ["--sandbox", "--output-format", "json", "--mode", mode_arg],
+                    config.model.as_ref(),
+                    &config.extra_args,
+                    format!("--print={}", prompt.as_str()),
+                ),
+                CommandStdin::empty(),
+            )
+        }
+        CliProviderKind::Codex => {
+            let sandbox_arg = match config.execution_mode {
+                CliExecutionMode::ReadOnly => "read-only",
+                CliExecutionMode::WorkspaceWrite => "workspace-write",
+            };
+            (
+                CommandArgs::from_provider_parts(
+                    ["exec", "--json", "--ephemeral", "--sandbox", sandbox_arg, "--color", "never"],
+                    config.model.as_ref(),
+                    &config.extra_args,
+                    "-".to_owned(),
+                ),
+                CommandStdin::from(prompt),
+            )
+        }
     };
 
     CommandSpec {
@@ -452,8 +501,9 @@ mod tests {
     use verin::ClosedSet;
 
     use super::{
-        CliArg, CliGatewayError, CliProviderConfig, CliProviderKind, ExtraCliArgs,
-        MAX_EXTRA_CLI_ARGS, ModelName, PromptText, build_command_spec, extract_cli_assistant_text,
+        CliArg, CliExecutionMode, CliGatewayError, CliProviderConfig, CliProviderKind,
+        ExtraCliArgs, MAX_EXTRA_CLI_ARGS, ModelName, PromptText, build_command_spec,
+        extract_cli_assistant_text,
     };
     use crate::runner::{ProgramName, WorkingDir};
 
@@ -548,6 +598,44 @@ mod tests {
         }
     }
 
+    mod cli_execution_mode {
+        use super::*;
+
+        #[test]
+        fn round_trips_closed_set_wire_values_and_defaults_to_read_only() {
+            assert_eq!(CliExecutionMode::default(), CliExecutionMode::ReadOnly);
+            assert_eq!(
+                CliExecutionMode::members(),
+                &[CliExecutionMode::ReadOnly, CliExecutionMode::WorkspaceWrite]
+            );
+            assert_eq!(CliExecutionMode::ReadOnly.as_str(), "read-only");
+            assert_eq!(CliExecutionMode::WorkspaceWrite.as_str(), "workspace-write");
+            for (idx, &mode) in CliExecutionMode::members().iter().enumerate() {
+                assert_eq!(mode.index(), idx);
+                assert_eq!(*mode.refined_index().as_inner(), idx);
+                assert_eq!(CliExecutionMode::verus_from_index(idx), Some(mode));
+                assert_eq!(
+                    CliExecutionMode::verus_parse_bytes(mode.as_str().as_bytes()),
+                    Some(mode)
+                );
+                assert_eq!(CliExecutionMode::parse(mode.as_str()), Ok(mode));
+                assert_eq!(CliExecutionMode::from_str(mode.as_str()), Ok(mode));
+                assert_eq!(mode.to_string(), mode.as_str());
+                let encoded = serde_json::to_string(&mode);
+                assert_eq!(
+                    encoded.ok().and_then(|s| serde_json::from_str::<CliExecutionMode>(&s).ok()),
+                    Some(mode)
+                );
+            }
+            assert_eq!(CliExecutionMode::verus_from_index(2), None);
+            assert_eq!(CliExecutionMode::verus_parse_bytes(b"full-access"), None);
+            assert!(CliExecutionMode::parse("full-access").is_err());
+            assert!(CliExecutionMode::from_str("read_only").is_err());
+            assert!(serde_json::from_str::<CliExecutionMode>(r#""full-access""#).is_err());
+            assert!(schemars::schema_for!(CliExecutionMode).as_object().is_some());
+        }
+    }
+
     mod cli_provider_config {
         use super::*;
 
@@ -556,22 +644,40 @@ mod tests {
             let agy = CliProviderConfig::agy();
             assert_eq!(agy.provider, CliProviderKind::Agy);
             assert_eq!(agy.program, ProgramName::AGY);
+            assert_eq!(agy.execution_mode, CliExecutionMode::ReadOnly);
             assert_eq!(agy.extra_args, ExtraCliArgs::empty());
             assert_eq!(agy.model, None);
             assert_eq!(agy.working_dir, None);
 
+            let agy_write = agy.clone().with_execution_mode(CliExecutionMode::WorkspaceWrite);
+            assert_eq!(agy_write.execution_mode, CliExecutionMode::WorkspaceWrite);
+
             let codex = CliProviderConfig::codex();
             assert_eq!(codex.provider, CliProviderKind::Codex);
             assert_eq!(codex.program, ProgramName::CODEX);
+            assert_eq!(codex.execution_mode, CliExecutionMode::ReadOnly);
+            let codex_write = codex.with_execution_mode(CliExecutionMode::WorkspaceWrite);
+            assert_eq!(codex_write.execution_mode, CliExecutionMode::WorkspaceWrite);
 
-            let encoded = serde_json::to_string(&agy);
+            let encoded = serde_json::to_string(&agy_write);
             assert_eq!(
                 encoded.ok().and_then(|s| serde_json::from_str::<CliProviderConfig>(&s).ok()),
+                Some(agy_write)
+            );
+            assert_eq!(
+                serde_json::from_str::<CliProviderConfig>(r#"{"provider":"agy","program":"agy"}"#)
+                    .ok(),
                 Some(agy)
             );
             assert!(
                 serde_json::from_str::<CliProviderConfig>(
                     r#"{"provider":"agy","program":"agy","extra_field":1}"#
+                )
+                .is_err()
+            );
+            assert!(
+                serde_json::from_str::<CliProviderConfig>(
+                    r#"{"provider":"agy","program":"agy","execution_mode":"invalid"}"#
                 )
                 .is_err()
             );
@@ -688,6 +794,42 @@ mod tests {
                     assert!(!minimal_codex.args.iter().any(|arg| arg == "--model"));
                 },
             );
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn builds_workspace_write_agy_and_codex_invocations() {
+            let checked = PromptText::from_str("hi").ok().map(|hi| {
+                let agy_write_spec = build_command_spec(
+                    &CliProviderConfig::agy().with_execution_mode(CliExecutionMode::WorkspaceWrite),
+                    &hi,
+                );
+                assert_eq!(
+                    agy_write_spec.args.as_slice(),
+                    &["--sandbox", "--output-format", "json", "--mode", "auto", "--print=hi"]
+                );
+                assert_eq!(agy_write_spec.stdin.as_str(), "");
+
+                let codex_write_spec = build_command_spec(
+                    &CliProviderConfig::codex()
+                        .with_execution_mode(CliExecutionMode::WorkspaceWrite),
+                    &hi,
+                );
+                assert_eq!(
+                    codex_write_spec.args.as_slice(),
+                    &[
+                        "exec",
+                        "--json",
+                        "--ephemeral",
+                        "--sandbox",
+                        "workspace-write",
+                        "--color",
+                        "never",
+                        "-",
+                    ]
+                );
+                assert_eq!(codex_write_spec.stdin.as_str(), "hi");
+            });
             assert_eq!(checked, Some(()));
         }
 
@@ -900,9 +1042,26 @@ mod proptests {
     use proptest::prelude::*;
 
     use super::{
-        CliProviderConfig, CliProviderKind, ModelName, PromptText, build_command_spec,
-        extract_cli_assistant_text,
+        CliExecutionMode, CliProviderConfig, CliProviderKind, ModelName, PromptText,
+        build_command_spec, extract_cli_assistant_text,
     };
+
+    mod cli_execution_mode {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn round_trips_every_member_through_parse_and_json(idx in 0usize..2) {
+                let mode = CliExecutionMode::members()[idx];
+                prop_assert_eq!(CliExecutionMode::parse(mode.as_str()), Ok(mode));
+                let encoded = serde_json::to_string(&mode).ok();
+                prop_assert_eq!(
+                    encoded.as_deref().and_then(|s| serde_json::from_str::<CliExecutionMode>(s).ok()),
+                    Some(mode)
+                );
+            }
+        }
+    }
 
     mod build_command_spec {
         use super::*;
@@ -912,26 +1071,51 @@ mod proptests {
             fn delivers_any_prompt_safely_for_both_providers(
                 prompt_raw in "[-a-zA-Z0-9_{}\":, \\n]{1,64}",
                 model_raw in prop::option::of("[a-z0-9.-]{1,24}"),
+                mode_idx in 0usize..2,
             ) {
                 if let Ok(prompt) = PromptText::try_new(prompt_raw.clone()) {
+                    let mode = CliExecutionMode::members()[mode_idx];
+                    let expected_agy_mode = match mode {
+                        CliExecutionMode::ReadOnly => "plan",
+                        CliExecutionMode::WorkspaceWrite => "auto",
+                    };
+                    let expected_codex_sandbox = match mode {
+                        CliExecutionMode::ReadOnly => "read-only",
+                        CliExecutionMode::WorkspaceWrite => "workspace-write",
+                    };
                     let model = model_raw.and_then(|m| ModelName::try_new(m).ok());
-                    let mut agy_cfg = CliProviderConfig::agy();
+                    let mut agy_cfg = CliProviderConfig::agy().with_execution_mode(mode);
                     agy_cfg.model.clone_from(&model);
                     let agy_spec = build_command_spec(&agy_cfg, &prompt);
                     prop_assert_eq!(agy_spec.program.as_str(), "agy");
                     prop_assert_eq!(agy_spec.stdin.as_str(), "");
+                    prop_assert_eq!(
+                        &agy_spec.args.as_slice()[..5],
+                        &["--sandbox", "--output-format", "json", "--mode", expected_agy_mode]
+                    );
                     let expected_flag = format!("--print={prompt_raw}");
                     prop_assert_eq!(
                         agy_spec.args.last().map(String::as_str),
                         Some(expected_flag.as_str())
                     );
 
-                    let mut codex_cfg = CliProviderConfig::codex();
+                    let mut codex_cfg = CliProviderConfig::codex().with_execution_mode(mode);
                     codex_cfg.model = model;
                     let codex_spec = build_command_spec(&codex_cfg, &prompt);
                     prop_assert_eq!(codex_spec.program.as_str(), "codex");
                     prop_assert_eq!(codex_spec.stdin.as_str(), prompt_raw.as_str());
-                    prop_assert_eq!(codex_spec.args.first().map(String::as_str), Some("exec"));
+                    prop_assert_eq!(
+                        &codex_spec.args.as_slice()[..7],
+                        &[
+                            "exec",
+                            "--json",
+                            "--ephemeral",
+                            "--sandbox",
+                            expected_codex_sandbox,
+                            "--color",
+                            "never",
+                        ]
+                    );
                     prop_assert_eq!(codex_spec.args.last().map(String::as_str), Some("-"));
                 }
             }

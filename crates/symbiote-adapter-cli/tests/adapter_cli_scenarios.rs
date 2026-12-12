@@ -9,11 +9,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use symbiote_adapter_cli::{
-    CapabilityTaskRouter, CliProviderConfig, CliTaskRoute, CliWorkerPort, CommandArgs, CommandSpec,
-    CommandStdin, ConcurrentCliWorkerPort, ExitCode, FakeProcessRunner, ProcessError, ProcessExit,
-    ProcessOutput, ProcessRunner, ProcessSpawner, ProgramName, PromptText, SpawnedProcess,
-    StdProcessRunner, StdSpawnedProcess, SyntheticOutcome, TaskRoute, WorkingDir,
-    build_command_spec, provider_response_json_schema, render_job_prompt,
+    CapabilityTaskRouter, CliExecutionMode, CliProviderConfig, CliTaskRoute, CliWorkerPort,
+    CommandArgs, CommandSpec, CommandStdin, ConcurrentCliWorkerPort, ExitCode, FakeProcessRunner,
+    ProcessError, ProcessExit, ProcessOutput, ProcessRunner, ProcessSpawner, ProgramName,
+    PromptText, SpawnedProcess, StdProcessRunner, StdSpawnedProcess, SyntheticOutcome, TaskRoute,
+    WorkingDir, build_command_spec, provider_response_json_schema, render_job_prompt,
 };
 use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, fan_out_join,
@@ -404,17 +404,42 @@ fn acli_06_command_spec_uses_path_resolved_binaries_and_safe_prompt_delivery() {
     let checked = PromptText::from_str("--help should not run").ok().map(|prompt| {
         let agy_spec = build_command_spec(&CliProviderConfig::agy(), &prompt);
         assert_eq!(agy_spec.program.as_str(), "agy");
+        assert_eq!(
+            &agy_spec.args.as_slice()[..5],
+            &["--sandbox", "--output-format", "json", "--mode", "plan"]
+        );
         assert_eq!(agy_spec.args.last().map(String::as_str), Some("--print=--help should not run"));
         assert_eq!(agy_spec.stdin.as_str(), "");
 
+        let agy_write = build_command_spec(
+            &CliProviderConfig::agy().with_execution_mode(CliExecutionMode::WorkspaceWrite),
+            &prompt,
+        );
+        assert_eq!(
+            &agy_write.args.as_slice()[..5],
+            &["--sandbox", "--output-format", "json", "--mode", "auto"]
+        );
+        assert_eq!(agy_write.stdin.as_str(), "");
+
         let codex_spec = build_command_spec(&CliProviderConfig::codex(), &prompt);
         assert_eq!(codex_spec.program.as_str(), "codex");
-        assert_eq!(codex_spec.args.first().map(String::as_str), Some("exec"));
-        assert!(codex_spec.args.iter().any(|arg| arg == "--json"));
-        assert!(codex_spec.args.iter().any(|arg| arg == "--ephemeral"));
-        assert!(codex_spec.args.iter().any(|arg| arg == "read-only"));
+        assert_eq!(
+            &codex_spec.args.as_slice()[..7],
+            &["exec", "--json", "--ephemeral", "--sandbox", "read-only", "--color", "never"]
+        );
         assert_eq!(codex_spec.args.last().map(String::as_str), Some("-"));
         assert_eq!(codex_spec.stdin.as_str(), "--help should not run");
+
+        let codex_write = build_command_spec(
+            &CliProviderConfig::codex().with_execution_mode(CliExecutionMode::WorkspaceWrite),
+            &prompt,
+        );
+        assert_eq!(
+            &codex_write.args.as_slice()[..7],
+            &["exec", "--json", "--ephemeral", "--sandbox", "workspace-write", "--color", "never"]
+        );
+        assert_eq!(codex_write.args.last().map(String::as_str), Some("-"));
+        assert_eq!(codex_write.stdin.as_str(), "--help should not run");
     });
     assert_eq!(checked, Some(()));
 }

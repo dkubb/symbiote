@@ -641,6 +641,44 @@ mod tests {
             }
 
             #[test]
+            fn parses_fenced_json_inside_agy_receipt_response_end_to_end() {
+                let agy_receipt = serde_json::json!({
+                    "status": "SUCCESS",
+                    "conversation_id": "conv-fenced",
+                    "response": "Completed edits.\n```json\n{\"outcome\":1,\"context_delta\":[\"edited-ok\"]}\n```"
+                });
+                let mut runner = FakeProcessRunner::new();
+                runner.push_stdout(agy_receipt.to_string());
+                let mut port = CliWorkerPort::new(
+                    CliProviderConfig::agy()
+                        .with_execution_mode(crate::provider::CliExecutionMode::WorkspaceWrite),
+                    runner,
+                    Vec::new(),
+                );
+
+                let job = make_job(JobId::const_new::<7>(), CapabilityId::const_new::<2>(), vec![]);
+                assert_eq!(port.dispatch(job), Ok(()));
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Started { job: JobId::const_new::<7>() })
+                );
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Succeeded {
+                        job: JobId::const_new::<7>(),
+                        outcome: GuardTag::const_new::<1>(),
+                        context_delta: vec!["edited-ok".to_owned()],
+                        expansion: None,
+                    })
+                );
+                assert_eq!(port.runner().recorded().len(), 1);
+                assert_eq!(
+                    &port.runner().recorded()[0].args.as_slice()[..5],
+                    &["--sandbox", "--output-format", "json", "--mode", "auto"]
+                );
+            }
+
+            #[test]
             fn maps_spawn_nonzero_provider_error_and_validation_failures_accurately() {
                 let mut runner = FakeProcessRunner::new();
                 // Job 1: spawn failure -> CapabilityError.
