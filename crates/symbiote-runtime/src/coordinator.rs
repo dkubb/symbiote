@@ -90,6 +90,17 @@ mod persisted {
     }
 
     impl<S: EventLogStore> PersistedState<S> {
+        pub(super) fn ensure_empty_store_for_fresh_start(&self) -> Result<(), RuntimeError> {
+            let log = self.state.view().event_log();
+            if log.is_empty() && log.rejected().is_empty() {
+                let snapshot = self.store.load_snapshot().map_err(RuntimeError::Store)?;
+                if !snapshot.is_empty() {
+                    return Err(RuntimeError::StoreNotEmpty);
+                }
+            }
+            Ok(())
+        }
+
         pub(super) fn recover<Item: Clone + Eq>(
             store: S,
             contexts: &ContextStore<Item>,
@@ -186,6 +197,8 @@ pub enum RuntimeError {
         /// Durable [`SessionBinding`] already bound on the attached [`WorkerPort`].
         actual: SessionBinding,
     },
+    /// Attempted fresh [`Coordinator::start_session`] against a non-empty [`EventLogStore`].
+    StoreNotEmpty,
 }
 
 impl fmt::Display for RuntimeError {
@@ -226,6 +239,12 @@ impl fmt::Display for RuntimeError {
                 f,
                 "worker port is already bound to {actual}, expected an unbound worker for an unstarted session"
             ),
+            Self::StoreNotEmpty => {
+                write!(
+                    f,
+                    "event log store already contains persisted history; use Coordinator::recover"
+                )
+            }
         }
     }
 }
@@ -530,6 +549,7 @@ where
     {
         self.ensure_direct_command_ready()?;
         verify_or_bind_worker(&mut self.worker, self.session_binding)?;
+        self.persisted.ensure_empty_store_for_fresh_start()?;
         let accepted =
             self.intern_and_persist_context(initial_context).and_then(|initial_context_id| {
                 self.apply_coordinator_command(Command::StartSession {
@@ -1408,6 +1428,7 @@ mod tests {
                             SessionOriginDigest::from_bytes(b"actual"),
                         ),
                     },
+                    RuntimeError::StoreNotEmpty,
                 ];
                 for err in cases {
                     assert_eq!(err.clone(), err);
@@ -5137,6 +5158,98 @@ mod tests {
                 assert_eq!(checked, Some(()));
             }
         }
+
+        #[test]
+        fn start_session_rejects_fresh_coordinator_on_non_empty_store() {
+            let checked = (|| -> Option<()> {
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let tag = GuardTag::const_new::<1>();
+                let seed = Context::try_new(vec!["seed".to_owned()]).ok()?;
+
+                let mut first = make_coordinator(1);
+                drop(
+                    first
+                        .start_session(SessionId::const_new::<1>(), wf.clone(), seed.clone(), tag)
+                        .ok()?,
+                );
+                let existing_store = first.store().clone();
+                let existing_contexts = first.contexts().clone();
+
+                // A fresh coordinator paired with a non-empty store must fail closed repeatedly
+                // without interning contexts, advancing EventIds, or writing a second session.
+                let mut fresh = Coordinator::new(
+                    existing_store.clone(),
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                for _ in 0..3 {
+                    assert_eq!(
+                        fresh.start_session(
+                            SessionId::const_new::<2>(),
+                            wf.clone(),
+                            seed.clone(),
+                            tag,
+                        ),
+                        Err(RuntimeError::StoreNotEmpty)
+                    );
+                    assert!(fresh.contexts().is_empty());
+                    assert_eq!(fresh.store().accepted().len(), 1);
+                }
+
+                // Recovering the same store succeeds and preserves Session 1.
+                let recovered = Coordinator::recover(
+                    existing_store,
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    existing_contexts,
+                );
+                assert_eq!(
+                    recovered.ok().and_then(|c| c.view().session_id()),
+                    Some(SessionId::const_new::<1>())
+                );
+
+                // A rejected-only store is also rejected for fresh start_session, while recover allows starting.
+                let mut rej_only_store = InMemoryEventLogStore::new();
+                rej_only_store.persist_rejected(EventId::try_new(1, 1).ok()?, "prior").ok()?;
+                let mut fresh_rej = Coordinator::new(
+                    rej_only_store.clone(),
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                assert_eq!(
+                    fresh_rej.start_session(
+                        SessionId::const_new::<1>(),
+                        wf.clone(),
+                        seed.clone(),
+                        tag
+                    ),
+                    Err(RuntimeError::StoreNotEmpty)
+                );
+
+                let mut recovered_rej = Coordinator::recover(
+                    rej_only_store,
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                )
+                .ok()?;
+                let started =
+                    recovered_rej.start_session(SessionId::const_new::<1>(), wf, seed, tag).ok()?;
+                assert_eq!(started.id(), EventId::try_new(1, 2).ok()?);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
     }
 }
 
@@ -5353,10 +5466,8 @@ mod proptests {
                     );
                     prop_assert!(coord.store().load_snapshot().is_ok());
                     if let Ok(unused_rej) = EventId::try_new(9, 1) {
-                        prop_assert_eq!(
-                            coord.store_mut().persist_rejected(unused_rej, "unused"),
-                            Ok(())
-                        );
+                        let mut rej_probe = TransientFaultStore::default();
+                        prop_assert_eq!(rej_probe.persist_rejected(unused_rej, "unused"), Ok(()));
                     }
                     let start = coord.start_session(
                         SessionId::const_new::<1>(),
