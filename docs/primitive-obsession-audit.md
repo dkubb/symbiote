@@ -188,3 +188,46 @@ Execute remediation bottom-up by tier so each atomic commit keeps
         types and boundary parsers, verify
         `cargo xtask primitive-audit --strict` exits `0`, and wire
         `primitive-audit --strict` into `cargo xtask verify`.
+
+## 5. Post-Hardening Status (`T-HARDEN-PRIMITIVES`)
+
+On branch `dkubb/change/harden-primitives`, all 5 conflict-free target crates
+(`symbiote-adapter-llm`, `symbiote-adapter-cli`, `apps/symbiote`,
+`symbiote-scheduler`, and `symbiote-atlas`) were hardened while leaving
+`symbiote-kernel`, `symbiote-runtime`, and `symbiote-sim` untouched for
+parallel branches.
+
+Running `cargo xtask primitive-audit` after remediation reports **66**
+structural findings (**0 errors**, **66 warnings**) — down from **104**
+(**1 error**, **103 warnings**), eliminating the workspace's sole
+error-severity finding (`secret-field-unredacted`) and all **4** macro-opaque
+proof findings in `symbiote-atlas` and `symbiote-scheduler`.
+
+### Before / After by Target Crate
+
+| Crate | Before (`ast-grep` + Macro) | After (`ast-grep` + Macro) | Remaining Findings Notes |
+| --- | --- | --- | --- |
+| `symbiote-adapter-llm` | 21 (1 error, 20 warn) | 13 (0 errors, 13 warn) | Strictly P2 1:1 `OpenResponses` wire DTOs (`gateway.rs`: 12) and raw `HttpResponse.body` (1). |
+| `symbiote-adapter-cli` | 19 (0 errors, 19 warn) | 8 (0 errors, 8 warn) | Strictly P2 wire DTOs (4), raw ingress parsers (2), and raw `ProcessOutput.{stdout,stderr}` (2). |
+| `symbiote` (`apps/symbiote`) | 18 (0 errors, 18 warn) | 0 (0 errors, 0 warn) | All boolean blindness, bare options, counts, and collections eliminated. |
+| `symbiote-atlas` | 1 + 1 macro | 0 + 0 macro | Remediated `JoinerMode` (`P1-08`) and `PatternJson` (`Pattern::from_json`). |
+| `symbiote-scheduler` | 2 + 3 macro | 2 + 0 macro | All 3 macro-opaque proof functions (`P0-08`, `P1-09`) hardened with Verus proofs; remaining 2 are `SessionDisposition::Blocked` fields coupled to untouched `symbiote-runtime`. |
+| `symbiote-kernel` | 12 + 2 macro | 12 + 2 macro | Untouched (owned by parallel branch). |
+| `symbiote-runtime` | 7 + 1 macro | 7 + 1 macro | Untouched (owned by parallel branch). |
+| `symbiote-sim` | 24 + 0 macro | 24 + 0 macro | Untouched (owned by parallel branch). |
+| **Total (`ast-grep`)** | **104 (1 error, 103 warn)** | **66 (0 errors, 66 warn)** | **-38 findings (-1 error, -37 warnings); -4 macro-opaque findings.** |
+
+### Before / After by `ast-grep` Rule
+
+| Rule ID | Severity | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `secret-field-unredacted` | error | 1 | 0 | -1 |
+| `pub-fn-duplicate-int-params` | warning | 2 | 2 | 0 |
+| `pub-fn-bool-param` | warning | 4 | 1 | -3 |
+| `pub-struct-bare-bool-field` | warning | 10 | 6 | -4 |
+| `pub-struct-bare-string-field` | warning | 22 | 10 | -12 |
+| `pub-struct-bare-int-field` | warning | 25 | 17 | -8 |
+| `pub-struct-unbounded-collection-field` | warning | 17 | 11 | -6 |
+| `pub-enum-domain-primitive-field` | warning | 15 | 15 | 0 |
+| `pub-fn-bare-string-param` | warning | 7 | 3 | -4 |
+| `pub-tuple-struct-bare-primitive` | warning | 1 | 1 | 0 |
