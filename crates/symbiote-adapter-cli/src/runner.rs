@@ -518,6 +518,28 @@ pub trait ProcessRunner {
         let _ = spec;
         self.clone()
     }
+
+    /// Execute `spec` synchronously unless `cancelled` is already set.
+    ///
+    /// Defaults to checking `cancelled` before delegating to
+    /// [`ProcessRunner::run`]. Lock-serialized wrappers such as
+    /// `Arc<Mutex<R>>` override this method to re-check `cancelled` after
+    /// acquiring the lock so cancelled work queued behind a busy runner never
+    /// starts once the lock is released.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessError`] if spawning or stream I/O fails.
+    fn run_cancellable(
+        &mut self,
+        spec: &CommandSpec,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<ProcessOutput>, ProcessError> {
+        if cancelled.load(AtomicOrdering::Acquire) {
+            return Ok(None);
+        }
+        self.run(spec).map(Some)
+    }
 }
 
 /// Injectable handle to a running child process supporting non-blocking
@@ -934,11 +956,12 @@ impl ProcessSpawner for StdProcessRunner {
 
 /// Non-blocking [`SpawnedProcess`] handle backed by a background thread executing a [`ProcessRunner`].
 ///
-/// [`SpawnedProcess::kill`] marks the handle cancelled and drops the result
-/// receiver so any eventual output is discarded, but cannot forcibly interrupt a
-/// blocking synchronous [`ProcessRunner::run`] call. Prefer
-/// [`StdProcessRunner`] (`ProcessSpawner`) when real OS process termination is
-/// required.
+/// [`SpawnedProcess::kill`] marks the handle cancelled so work that has not yet
+/// entered [`ProcessRunner::run`] (including work waiting on a shared
+/// `Arc<Mutex<_>>` lock) is skipped, and drops the result receiver so any
+/// eventual output is discarded, though it cannot forcibly interrupt an active
+/// blocking [`ProcessRunner::run`] call. Prefer [`StdProcessRunner`]
+/// (`ProcessSpawner`) when real OS process termination is required.
 #[derive(Debug)]
 pub struct ThreadedProcessHandle {
     receiver: Option<mpsc::Receiver<Result<ProcessOutput, ProcessError>>>,
@@ -1035,9 +1058,16 @@ impl<R: ProcessRunner + Clone + Send + 'static> ProcessSpawner for ThreadedProce
 
         let _handle = thread::Builder::new()
             .spawn(move || {
-                let result = runner.run(&owned_spec);
+                if cancelled_worker.load(AtomicOrdering::Acquire) {
+                    return;
+                }
+                let outcome = match runner.run_cancellable(&owned_spec, &cancelled_worker) {
+                    Ok(Some(output)) => Ok(output),
+                    Ok(None) => return,
+                    Err(err) => Err(err),
+                };
                 if !cancelled_worker.load(AtomicOrdering::Acquire) {
-                    drop(tx.send(result));
+                    drop(tx.send(outcome));
                 }
             })
             .map_err(|err| ProcessError::SpawnFailed {
@@ -1129,6 +1159,23 @@ impl<R: ProcessRunner> ProcessRunner for Arc<Mutex<R>> {
             ProcessError::IoFailed("shared process runner lock poisoned".to_owned())
         })?;
         guard.run(spec)
+    }
+
+    fn run_cancellable(
+        &mut self,
+        spec: &CommandSpec,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<ProcessOutput>, ProcessError> {
+        if cancelled.load(AtomicOrdering::Acquire) {
+            return Ok(None);
+        }
+        let mut guard = self.lock().map_err(|_| {
+            ProcessError::IoFailed("shared process runner lock poisoned".to_owned())
+        })?;
+        if cancelled.load(AtomicOrdering::Acquire) {
+            return Ok(None);
+        }
+        guard.run_cancellable(spec, cancelled)
     }
 }
 
@@ -2019,6 +2066,105 @@ mod tests {
                     shared_runner.run(&spec),
                     Err(ProcessError::IoFailed(ref detail)) if detail.contains("poisoned")
                 ));
+                let not_cancelled = std::sync::atomic::AtomicBool::new(false);
+                assert!(matches!(
+                    shared_runner.run_cancellable(&spec, &not_cancelled),
+                    Err(ProcessError::IoFailed(ref detail)) if detail.contains("poisoned")
+                ));
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn cancelled_work_waiting_on_shared_mutex_never_executes_after_unlock() {
+            let mut fake = FakeProcessRunner::new();
+            fake.push_stdout("first-response");
+            fake.push_stdout("second-response");
+            let shared = Arc::new(Mutex::new(fake));
+            let mut spawner = ThreadedProcessSpawner::new(Arc::clone(&shared));
+
+            let checked = sample_spec("cli-cancelled", &[], "skip")
+                .zip(sample_spec("cli-live", &[], "run"))
+                .map(|(cancelled_spec, live_spec)| {
+                    let guard = shared.lock();
+                    assert!(guard.is_ok());
+
+                    let cancelled_handle = spawner.spawn(&cancelled_spec);
+                    assert!(cancelled_handle.is_ok());
+                    // Give the spawned worker time to reach the held mutex before cancelling.
+                    thread::sleep(Duration::from_millis(20));
+
+                    if let Ok(mut handle) = cancelled_handle {
+                        assert_eq!(handle.kill(), Ok(()));
+                        assert!(handle.is_cancelled());
+                    }
+                    drop(guard);
+
+                    // Allow the woken cancelled worker to observe cancellation and exit.
+                    thread::sleep(Duration::from_millis(20));
+
+                    let live_handle = spawner.spawn(&live_spec);
+                    assert!(live_handle.is_ok());
+                    if let Ok(mut handle) = live_handle {
+                        let out = poll_until_done(&mut handle, Duration::from_secs(5));
+                        assert_eq!(out.as_ref().map(|o| o.stdout.as_str()), Ok("first-response"));
+                    }
+
+                    if let Ok(locked) = shared.lock() {
+                        assert_eq!(locked.recorded(), &[live_spec]);
+                        assert_eq!(locked.remaining(), 1);
+                    }
+                });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn run_cancellable_skips_execution_before_and_after_mutex_acquisition() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            let checked = sample_spec("cli-check", &[], "payload").map(|spec| {
+                let mut plain = FakeProcessRunner::new();
+                plain.push_stdout("never");
+                let already_cancelled = AtomicBool::new(true);
+                assert_eq!(plain.run_cancellable(&spec, &already_cancelled), Ok(None));
+                assert_eq!(plain.recorded(), &[]);
+                assert_eq!(plain.remaining(), 1);
+
+                let shared = Arc::new(Mutex::new(plain));
+                {
+                    let _held = shared.lock();
+                    let mut same_thread_clone = Arc::clone(&shared);
+                    // Pre-lock cancellation check returns without attempting to lock (no deadlock).
+                    assert_eq!(
+                        same_thread_clone.run_cancellable(&spec, &already_cancelled),
+                        Ok(None)
+                    );
+                }
+
+                // Deterministically hit the post-lock cancellation check while mutex is held.
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let barrier = Arc::new(Barrier::new(2));
+                let mut worker_runner = Arc::clone(&shared);
+                let worker_cancelled = Arc::clone(&cancelled);
+                let worker_barrier = Arc::clone(&barrier);
+                let worker_spec = spec;
+
+                let guard = shared.lock();
+                assert!(guard.is_ok());
+                let join = thread::spawn(move || {
+                    let _ = worker_barrier.wait();
+                    worker_runner.run_cancellable(&worker_spec, &worker_cancelled)
+                });
+                let _ = barrier.wait();
+                thread::sleep(Duration::from_millis(20));
+                cancelled.store(true, Ordering::Release);
+                drop(guard);
+
+                assert_eq!(join.join().ok(), Some(Ok(None)));
+                if let Ok(locked) = shared.lock() {
+                    assert_eq!(locked.recorded(), &[]);
+                    assert_eq!(locked.remaining(), 1);
+                }
             });
             assert_eq!(checked, Some(()));
         }
