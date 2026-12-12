@@ -53,6 +53,7 @@ struct ReplayedLog {
     accepted_ids: BTreeSet<EventId>,
     rejected: Vec<(EventId, String)>,
     rejected_ids: BTreeSet<EventId>,
+    committed_len: u64,
 }
 
 impl ReplayedLog {
@@ -62,20 +63,24 @@ impl ReplayedLog {
             accepted_ids: BTreeSet::new(),
             rejected: Vec::new(),
             rejected_ids: BTreeSet::new(),
+            committed_len: 0,
         }
     }
 }
 
 /// Durable append-only JSONL [`EventLogStore`] backed by `<session_dir>/event_log.jsonl`.
 ///
-/// Every persisted [`Accepted`] [`Fact`] or rejected [`EventId`] is written as a
-/// single newline-terminated tagged JSON line and flushed via [`File::sync_data`]
-/// before the validated in-memory mirror updates.
+/// Holds an exclusive OS file lock for its lifetime so concurrent writers to
+/// the same `Session` directory fail closed. Every persisted [`Accepted`]
+/// [`Fact`] or rejected [`EventId`] is written as a single newline-terminated
+/// tagged JSON line and flushed via [`File::sync_data`] before the validated
+/// in-memory mirror updates.
 #[derive(Debug)]
 pub struct FileEventLogStore {
     dir: PathBuf,
     path: PathBuf,
     file: File,
+    committed_len: u64,
     max_line_bytes: usize,
     accepted: Vec<Accepted<Fact>>,
     accepted_ids: BTreeSet<EventId>,
@@ -86,30 +91,35 @@ pub struct FileEventLogStore {
 impl FileEventLogStore {
     /// Open or initialize a durable [`FileEventLogStore`] inside `dir`.
     ///
-    /// Creates `dir` when absent, replays and validates any existing
-    /// `event_log.jsonl` lines (failing closed on malformed JSON, unknown fields,
-    /// truncated trailing lines, duplicate [`EventId`]s, broken causality, or
-    /// mismatched [`CausalDepth`]), and opens the file in append mode.
+    /// Creates `dir` when absent, opens `event_log.jsonl` in read/append mode,
+    /// acquires an exclusive non-blocking OS file lock, and replays/validates
+    /// all existing lines (failing closed on lock contention, malformed JSON,
+    /// unknown fields, truncated trailing lines, duplicate [`EventId`]s, broken
+    /// causality, or mismatched [`CausalDepth`]).
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::Backend`] when `dir` is invalid, I/O fails, or
-    /// existing log content fails validation.
+    /// Returns [`StoreError::Backend`] when `dir` is invalid, another active
+    /// writer holds the lock, I/O fails, or existing log content fails validation.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, StoreError> {
         let dir = dir.as_ref().to_path_buf();
         ensure_session_dir(&dir)?;
         let path = dir.join(EVENT_LOG_FILE_NAME);
-        let replayed = replay_event_log_file(&path)?;
         let file = OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(&path)
-            .map_err(|err| io_backend_error("open event log for append", &path, &err))?;
+            .map_err(|err| io_backend_error("open event log", &path, &err))?;
+        acquire_exclusive_lock(&file, &path)?;
+        let replayed =
+            parse_event_log_reader(BufReader::new(&file), &path, MAX_EVENT_LOG_LINE_BYTES)?;
 
         Ok(Self {
             dir,
             path,
             file,
+            committed_len: replayed.committed_len,
             max_line_bytes: MAX_EVENT_LOG_LINE_BYTES,
             accepted: replayed.accepted,
             accepted_ids: replayed.accepted_ids,
@@ -120,7 +130,10 @@ impl FileEventLogStore {
 
     fn persist_line(&mut self, value: &EventLogLineRef<'_>) -> Result<(), StoreError> {
         let line = encode_jsonl_line(value, self.max_line_bytes)?;
-        append_and_sync(&mut self.file, &line, &self.path)
+        append_and_sync(&mut self.file, &line, &self.path)?;
+        self.committed_len =
+            self.committed_len.saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX));
+        Ok(())
     }
 
     /// Borrow the owning `Session` directory path.
@@ -196,19 +209,20 @@ fn io_backend_error(operation: &str, path: &Path, err: &io::Error) -> StoreError
     StoreError::Backend(format!("failed to {operation} `{}`: {err}", path.display()))
 }
 
+fn acquire_exclusive_lock(file: &File, path: &Path) -> Result<(), StoreError> {
+    file.try_lock().map_err(|err| {
+        StoreError::Backend(format!(
+            "failed to acquire exclusive lock on `{}`: {err}",
+            path.display()
+        ))
+    })
+}
+
 fn ensure_session_dir(dir: &Path) -> Result<(), StoreError> {
     if dir.as_os_str().is_empty() {
         return Err(StoreError::Backend("session directory path must not be empty".to_owned()));
     }
     fs::create_dir_all(dir).map_err(|err| io_backend_error("create session directory", dir, &err))
-}
-
-fn replay_event_log_file(path: &Path) -> Result<ReplayedLog, StoreError> {
-    match File::open(path) {
-        Ok(file) => parse_event_log_reader(BufReader::new(file), path, MAX_EVENT_LOG_LINE_BYTES),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(ReplayedLog::empty()),
-        Err(err) => Err(io_backend_error("open event log", path, &err)),
-    }
 }
 
 fn read_bounded_line<R: BufRead>(
@@ -253,6 +267,8 @@ fn parse_event_log_reader<R: BufRead>(
 
     while let Some(line) = read_bounded_line(&mut reader, path, max_line_bytes, line_num + 1)? {
         line_num += 1;
+        let raw_line_len = u64::try_from(line.len()).unwrap_or(u64::MAX).saturating_add(1);
+        replayed.committed_len = replayed.committed_len.saturating_add(raw_line_len);
         let parsed: EventLogLine = serde_json::from_slice(&line).map_err(|err| {
             StoreError::Backend(format!(
                 "corrupt event log `{}` line {line_num}: {err}",
@@ -584,8 +600,8 @@ mod tests {
     use super::{
         CONTEXTS_FILE_NAME, EVENT_LOG_FILE_NAME, FileEventLogStore, SessionPersistence,
         append_and_sync, encode_context_snapshot, encode_jsonl_line, load_context_store,
-        load_context_store_with_limit, parse_event_log_reader, replay_event_log_file,
-        resolve_context_target, save_context_store, write_sync_and_rename, write_temp_and_rename,
+        load_context_store_with_limit, parse_event_log_reader, resolve_context_target,
+        save_context_store, write_sync_and_rename, write_temp_and_rename,
     };
     use crate::event_store::{EventLogSnapshot, EventLogStore, StoreError};
 
@@ -660,6 +676,14 @@ mod tests {
     impl serde::Serialize for FailingSerialize {
         fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
             Err(serde::ser::Error::custom("cannot serialize"))
+        }
+    }
+
+    struct FailingReader;
+
+    impl std::io::Read for FailingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("simulated read failure"))
         }
     }
 
@@ -759,9 +783,25 @@ mod tests {
                     Err(StoreError::Backend(_))
                 ));
 
-                // Open error other than NotFound (path with null byte fails File::open).
-                let bad_path = Path::new("bad\0path");
-                assert!(matches!(replay_event_log_file(bad_path), Err(StoreError::Backend(_))));
+                // Second concurrent writer on the same session directory fails closed on OS lock.
+                let lock_dir = TempSessionDir::new("exclusive-lock");
+                let locked = FileEventLogStore::open(lock_dir.path()).ok()?;
+                assert!(matches!(
+                    FileEventLogStore::open(lock_dir.path()),
+                    Err(StoreError::Backend(msg)) if msg.contains("exclusive lock")
+                ));
+                drop(locked);
+                assert!(FileEventLogStore::open(lock_dir.path()).is_ok());
+
+                // Read error during replay fails closed.
+                assert!(matches!(
+                    parse_event_log_reader(
+                        std::io::BufReader::new(FailingReader),
+                        Path::new("event_log.jsonl"),
+                        1024,
+                    ),
+                    Err(StoreError::Backend(_))
+                ));
 
                 // Encoder errors (failing Serialize + size cap) and append_and_sync write error.
                 assert!(matches!(

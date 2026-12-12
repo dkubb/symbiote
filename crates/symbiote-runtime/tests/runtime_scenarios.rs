@@ -1780,15 +1780,13 @@ mod durable_persistence_scenarios {
 
             // 2. Durable Session runs Transition 1 + one refused WorkerReport, persists contexts, and crashes.
             let persistence = SessionPersistence::open(dir.path()).ok()?;
-            let event_store = persistence.open_event_log().ok()?;
-            let contexts: ContextStore<String> = persistence.load_contexts().ok()?;
             let mut before = Coordinator::new(
-                event_store,
+                persistence.open_event_log().ok()?,
                 InMemoryPatternCatalog::new(),
                 ScriptedWorker::default(),
                 DeterministicEnv::new(),
                 SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
-                contexts,
+                persistence.load_contexts().ok()?,
             );
             before.start_session(SessionId::const_new::<19>(), wf, init_ctx, tag).ok()?;
             assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
@@ -1802,7 +1800,6 @@ mod durable_persistence_scenarios {
                 context_delta: vec!["phase-1".to_owned()],
                 expansion: None,
             });
-            // Stale duplicate Succeeded report after completion produces a persisted rejection.
             before.worker_mut().reports.push_back(WorkerReport::Succeeded {
                 job: j1,
                 outcome: tag,
@@ -1818,15 +1815,13 @@ mod durable_persistence_scenarios {
 
             // 3. Fresh process opens SessionPersistence, recovers Coordinator, and ticks to Completed.
             let reopened_bundle = SessionPersistence::open(dir.path()).ok()?;
-            let reopened_log = reopened_bundle.open_event_log().ok()?;
-            let reopened_contexts: ContextStore<String> = reopened_bundle.load_contexts().ok()?;
             let mut after = Coordinator::recover(
-                reopened_log,
+                reopened_bundle.open_event_log().ok()?,
                 InMemoryPatternCatalog::new(),
                 ScriptedWorker::default(),
                 DeterministicEnv::new(),
                 SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
-                reopened_contexts,
+                reopened_bundle.load_contexts().ok()?,
             )
             .ok()?;
             assert_eq!(after.view().event_log().rejected().len(), 1);
@@ -1855,10 +1850,14 @@ mod durable_persistence_scenarios {
             };
             assert_eq!(recovered_items, baseline_items);
 
-            // 4. Re-opening event_log.jsonl from disk replays identically to Coordinator's live EventLog.
+            // 4. Exclusive lock blocks concurrent opens while `after` is live; dropping `after`
+            //    lets a fresh FileEventLogStore reopen and replay identically.
+            assert!(matches!(reopened_bundle.open_event_log(), Err(StoreError::Backend(_))));
+            let live_accepted = after.view().event_log().accepted().to_vec();
+            drop(after);
             let final_snapshot = reopened_bundle.open_event_log().ok()?.load_snapshot().ok()?;
             let replayed = ExecutionState::replay(&final_snapshot.accepted).ok()?;
-            assert_eq!(replayed.view().event_log().accepted(), after.view().event_log().accepted());
+            assert_eq!(replayed.view().event_log().accepted(), live_accepted.as_slice());
             assert_eq!(final_snapshot.rejected.len(), 1);
             assert!(replayed.view().is_root_exited());
             assert!(replayed.view().is_all_scopes_drained());
