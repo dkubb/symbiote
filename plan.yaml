@@ -1,0 +1,63 @@
+tasks:
+- id: T-CONTEXT
+  title: Implement symbiote-context LCP Context join and EffectiveInput with Verus proofs
+  description: 'Maturity: publishable. Tier 0 zero-harness-vocabulary crate crates/symbiote-context + spec/features/context.feature. Model ContextId, bounded Context<Item>, longest-common-prefix join in declared input-port order with bound enforcement, and content-addressed EffectiveInput key using verin + Verus proofs. Must pass cargo xtask ci (including verus and verify).'
+  status: pending
+  assignee: https://github.com/dkubb
+- id: T-EVENT-LOG
+  title: Implement symbiote-event-log causal EventLog with Verus proofs
+  description: 'Maturity: publishable. Tier 0 zero-harness-vocabulary crate crates/symbiote-event-log + spec/features/event-log.feature. Model ProducerId, LocalSeq, EventId, CausalRecord trait, Proposal, sealed Accepted<E>, Refusal, and EventLog enforcing fresh IDs, causal closure, same-producer causal monotonicity, permanent rejected-ID consumption, and view-independent causal_depth using verin + Verus proofs. Must pass cargo xtask ci (including verus and verify).'
+  status: pending
+  assignee: https://github.com/dkubb
+- id: T-PETRI
+  title: Implement symbiote-petri Colored Hierarchical WorkflowNet with Verus proofs
+  description: 'Maturity: publishable. Tier 0 zero-harness-vocabulary crate crates/symbiote-petri + spec/features/petri.feature. Model bounded PlaceId/TransitionId, PortKind(Dependency|Control), InputPort, Transition(Atomic|Composite), PetriNet with ConflictsResolved, WorkflowNet (unique unwritten entry, unique unread exit, optional single-predecessor Terminal side-branches, path reachability), non-FIFO colored Marking, fire, and safe splice using verin + Verus proofs. Must pass cargo xtask ci (including verus and verify).'
+  status: pending
+  assignee: https://github.com/dkubb
+- id: T-ATLAS
+  title: Implement symbiote-atlas externalized Pattern catalog and JSON Schema export
+  description: 'Maturity: publishable. Tier 1a crate crates/symbiote-atlas (depends only on symbiote-petri) + spec/features/atlas.feature. Model PatternId, Pattern wrapping validated WorkflowNet, PatternCatalog trait + InMemoryPatternCatalog, combinators (sequence, fan_out_join, guarded_branch, composite_step), and schemars JSON Schema export via verin for LLM WorkflowNet synthesis. Must pass cargo xtask ci.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-PETRI
+- id: T-KERNEL
+  title: Implement symbiote-kernel lowered Petri authority with Verus proofs
+  description: 'Maturity: publishable. Tier 1b crate crates/symbiote-kernel (depends on symbiote-petri, symbiote-event-log, symbiote-context) + spec/features/kernel.feature. Model SessionId, RevisionId, JobId, CapabilityId, OutcomeTag, JobPhase, ScopeInstanceId, Command -> sealed WitnessedTransition -> Fact, purely derived ExecutionState::replay, derived-only EffectiveInput over Dependency vs Control ports, scoped hierarchical sub-net enter/exit, dynamic splice with open-job freezing and token transport, ObservedNoSuccess cancellation race control, and RetrySafetyEvidence-gated retries with Verus proofs. Must pass cargo xtask ci (including verus).'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-PETRI
+  - T-EVENT-LOG
+  - T-CONTEXT
+- id: T-SCHEDULER
+  title: Implement symbiote-scheduler capacity, causal-depth ranking, and stuck diagnosis
+  description: 'Maturity: publishable. Tier 1c crate crates/symbiote-scheduler (depends on symbiote-kernel ExecutionView) + spec/features/scheduler.feature. Model Capacity, Ranker trait, SchedulerPolicy, replay-independent admission_count, deterministic (rank, causal_depth, job_id) ranking, and four-state SessionDisposition (Selected, Blocked, Stuck(UnmatchedToken), Waiting) with Verus proofs. Must pass cargo xtask ci (including verus).'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-KERNEL
+- id: T-RUNTIME
+  title: Implement symbiote-runtime 5 injectable effect traits and steppable Coordinator
+  description: 'Maturity: publishable. Tier 2 crate crates/symbiote-runtime (depends on symbiote-kernel, symbiote-scheduler, symbiote-atlas) + spec/features/runtime.feature. Define EventLogStore, ArtifactStore (with verin closed-set ArtifactStatus), PatternCatalog bridge, non-blocking WorkerPort (dispatch/send_cancel/poll_report), RuntimeEnv, and steppable Coordinator (recover via replay, tick). Must pass cargo xtask ci.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-KERNEL
+  - T-SCHEDULER
+  - T-ATLAS
+- id: T-SIM
+  title: Implement symbiote-sim seeded DST world, fault injection, and confluence oracle
+  description: 'Maturity: publishable. Tier 3 crate crates/symbiote-sim (depends on symbiote-runtime, symbiote-atlas) + spec/features/sim.feature. Implement seeded PRNG SimWorld, FaultProfile (reordered completions, dropped Running acks/InDoubt, resurfaced superseded predecessors, cancellation races, malformed LLM splices, mid-flight crashes with replay recovery), replay-confluence oracle, and mock LLM splicing hierarchical atlas patterns. Must pass cargo xtask ci.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-RUNTIME
+- id: T-APP
+  title: Wire apps/symbiote thin composition root CLI demo
+  description: 'Maturity: publishable. Wire apps/symbiote to execute an end-to-end hierarchical WorkflowNet session with on-demand LLM pattern splicing, rollup summary, and replay verification using symbiote-runtime and symbiote-sim. Must pass cargo xtask ci.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-RUNTIME
+  - T-SIM
