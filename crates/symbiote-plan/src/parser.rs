@@ -658,6 +658,37 @@ fn parse_depends_on_field(
     Ok(())
 }
 
+fn validate_plain_scalar_start(segment: &str, line_no: usize) -> Result<(), PlanParseError> {
+    let bytes = segment.as_bytes();
+    if let Some(&first) = bytes.first() {
+        let forbidden_start = matches!(
+            first,
+            b'[' | b']' | b'{' | b'}' | b',' | b'&' | b'*' | b'!' | b'%' | b'@' | b'`'
+        ) || (matches!(first, b'-' | b'?' | b':')
+            && bytes.get(1).is_none_or(u8::is_ascii_whitespace));
+        if forbidden_start {
+            return Err(PlanParseError::YamlSyntax {
+                line: line_no,
+                detail: "plain scalar cannot start with a YAML indicator".to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_plain_scalar_body(segment: &str, line_no: usize) -> Result<(), PlanParseError> {
+    let bytes = segment.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b':' && bytes.get(idx + 1).is_none_or(u8::is_ascii_whitespace) {
+            return Err(PlanParseError::YamlSyntax {
+                line: line_no,
+                detail: "plain scalar cannot contain `: ` or trailing `:`".to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn parse_scalar(
     cursor: &mut LineCursor<'_>,
     line_no: usize,
@@ -674,7 +705,10 @@ fn parse_scalar(
     if trimmed.starts_with('"') {
         return parse_double_quoted(trimmed, line_no);
     }
-    Ok(strip_inline_comment(trimmed).to_owned())
+    let plain = strip_inline_comment(trimmed);
+    validate_plain_scalar_start(plain, line_no)?;
+    validate_plain_scalar_body(plain, line_no)?;
+    Ok(plain.to_owned())
 }
 
 #[derive(Clone, Copy)]
@@ -963,6 +997,14 @@ fn parse_inline_depends_item(
     } else if part.starts_with('"') {
         parse_double_quoted(part, line_no)?
     } else {
+        if part.bytes().any(|b| matches!(b, b'[' | b']' | b'{' | b'}')) {
+            return Err(PlanParseError::YamlSyntax {
+                line: line_no,
+                detail: "unexpected flow indicator inside inline sequence element".to_owned(),
+            });
+        }
+        validate_plain_scalar_start(part, line_no)?;
+        validate_plain_scalar_body(part, line_no)?;
         part.to_owned()
     };
     push_depends_on_item(parsed, line_no, out)
@@ -1584,6 +1626,51 @@ tasks:
                     .first()
                     .and_then(|t| t.description().map(|d| d.as_str().to_string()))),
                 Some(String::from("line one\n\tindented tab"))
+            );
+        }
+
+        #[test]
+        fn rejects_malformed_plain_scalar_indicators() {
+            for bad_title in [
+                "[broken",
+                "{broken",
+                "]broken",
+                "}broken",
+                ",broken",
+                "&anchor",
+                "*alias",
+                "!tag",
+                "%directive",
+                "@reserved",
+                "`reserved",
+                "- item",
+                "? key",
+                ": value",
+                "-",
+                "key: value",
+                "trailing:",
+            ] {
+                let doc = format!("tasks:\n- id: T-1\n  title: {bad_title}\n  status: pending\n");
+                assert!(
+                    matches!(
+                        TaskGraph::from_str(&doc),
+                        Err(PlanParseError::YamlSyntax { line: 3, .. })
+                    ),
+                    "expected YamlSyntax for title `{bad_title}`"
+                );
+            }
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  depends_on: [T-0, [nested]]\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 5, .. })
+            ));
+            // Plain scalars with non-whitespace after `-` or `:` remain valid (e.g. `antigravity:worker`, `-flag`).
+            assert!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: -flag and https://example.com\n  status: pending\n  assignee: antigravity:worker-1\n"
+                )
+                .is_ok()
             );
         }
 
