@@ -162,6 +162,13 @@ and apply the triad according to task maturity and boundary criticality:
 - **Rust implementation + STE docstrings**: encode invariants in types per
   `data-modelling`, document public types and functions in clear STE using
   glossary words, and bind Gherkin scenarios to executable tests.
+- **Verify every artifact class**: whenever adding or modifying any artifact
+  (code, spec, glossary, skill, doc, or config), ask *"How do we verify this
+  deterministically?"* Encode mechanical invariants (such as skill `symbiote-*`
+  naming, frontmatter schema, `skills/README.md` parity, and dead link checks)
+  in `cargo xtask`. When an invariant cannot be checked deterministically,
+  document it explicitly in a skill, checklist, or `spec/PREFERENCES.md` and
+  state whether it is enforced in pre-work context, post-work review, or both.
 - **Treat disagreement as signal**: if Gherkin, Lean, and Rust disagree, do not
   silently bend one to match another. Capture the exact ambiguity and escalate
   it as a question task or planner query.
@@ -208,5 +215,8 @@ Load [`references/recursive-ratchet.md`](references/recursive-ratchet.md):
   behavior, or any disagreement was surfaced explicitly as a decision.
 - Every claim matches executed verification evidence and exact commit OIDs.
 - Parent Q&A gaps were folded back into durable specs or task docs.
+- Every new or changed artifact class (code, specs, skills, docs, configs)
+  asked *"How do we verify this deterministically?"* and placed each invariant
+  into either a mechanical check or a documented pre-/post-context review rule.
 - Product changes and SDLC/SOP changes stayed separate. No worker self-approved
   a policy or gate relaxation.

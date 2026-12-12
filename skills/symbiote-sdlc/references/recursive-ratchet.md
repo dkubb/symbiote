@@ -117,7 +117,43 @@ into deterministic lints as soon as they earn their cost:
   fast, and wire heavier custom lint builds cleanly into bounded verification
   gates.
 
-## 7. The recursive SDLC improvement ratchet
+## 7. Verify every artifact class
+
+Apply the same verification mindset to non-code artifacts as to Rust code.
+Whenever you add or change an artifact class (skills, specs, glossary,
+preferences, docs, or configs), ask: **"How do we verify this
+deterministically?"**
+
+- **Zero unowned invariants (deterministic or documented)**:
+    1. **Deterministic check**: encode every mechanical structural rule in
+       `cargo xtask verify` (or a focused fast `cargo xtask` subcommand).
+    1. **Documented pre- or post-context check**: if an invariant cannot be
+       checked deterministically yet, document it explicitly in the owning
+       skill, checklist, rubric, or `spec/PREFERENCES.md` and state where it is
+       enforced: **pre-context** (loaded into the fresh worker's task contract
+       or skill checklist before execution), **post-context** (audited during
+       `read-back`, diff review, or planner intent review before integration),
+       or both.
+    1. Keep documented non-deterministic checks visible as future promotion
+       candidates whenever a reliable mechanical signal becomes practical.
+- **Concrete example (`skills/`)**:
+    1. Every skill directory under `skills/` starts with `symbiote-` and
+       contains `SKILL.md`.
+    1. Every `SKILL.md` has valid YAML frontmatter whose `name` matches its
+       directory name, with non-empty `description` and `metadata.version`.
+    1. Every skill in `skills/` is indexed in `skills/README.md`, and
+       `skills/README.md` lists no missing skills.
+    1. Every relative Markdown link across `skills/` (and `docs/` / `spec/`)
+       resolves to an existing target.
+- **Concrete example (`spec/`)**:
+    1. `spec/GLOSSARY.md` has unique canonical terms with no duplicate entries.
+    1. Trace IDs referenced in tests, `.feature` files, or formal models
+       resolve cleanly with no dangling references.
+- **Keep checks fast and proportionate**: run structural artifact verifiers in
+  the fast dev loop (`cargo xtask verify`) so drift fails immediately in
+  milliseconds.
+
+## 8. The recursive SDLC improvement ratchet
 
 Treat every friction point, repeated correction, or escaped defect as empirical
 input to the SDLC itself:
