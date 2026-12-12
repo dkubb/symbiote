@@ -230,6 +230,88 @@ impl<Item: Clone + PartialEq + Eq> Context<Item> {
     }
 }
 
+/// Content-addressed `(capability, Context)` input key.
+///
+/// This key deliberately excludes runtime attempt identifiers and timing
+/// metadata so equal capabilities with equal [`Context`] values share one key.
+#[cfg(not(all(feature = "verus", verus_keep_ghost)))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub struct EffectiveInput<Cap, Item> {
+    capability: Cap,
+    context: Context<Item>,
+}
+
+#[cfg(all(feature = "verus", verus_keep_ghost))]
+vstd::prelude::verus! {
+    /// Content-addressed `(capability, Context)` input key.
+    ///
+    /// This key deliberately excludes runtime attempt identifiers and timing
+    /// metadata so equal capabilities with equal [`Context`] values share one key.
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    pub struct EffectiveInput<Cap, Item> {
+        capability: Cap,
+        context: Context<Item>,
+    }
+}
+
+verin::verus! {
+    impl<Cap, Item> EffectiveInput<Cap, Item> {
+        /// Specification accessor for the capability field.
+        pub closed spec fn spec_capability(self) -> Cap {
+            self.capability
+        }
+
+        /// Specification accessor for the [`Context`] field.
+        pub closed spec fn spec_context(self) -> Context<Item> {
+            self.context
+        }
+
+        /// Constructs an [`EffectiveInput`] pairing `capability` and `context`.
+        #[inline]
+        #[must_use]
+        pub const fn new(capability: Cap, context: Context<Item>) -> (out: Self)
+            ensures
+                out.spec_capability() == capability,
+                out.spec_context() == context,
+        {
+            Self { capability, context }
+        }
+
+        /// Returns the capability identifier stored in this key.
+        #[inline]
+        #[must_use]
+        pub const fn capability(&self) -> (out: &Cap)
+            ensures
+                *out == self.spec_capability(),
+        {
+            &self.capability
+        }
+
+        /// Returns the bounded [`Context`] stored in this key.
+        #[inline]
+        #[must_use]
+        pub const fn context(&self) -> (out: &Context<Item>)
+            ensures
+                *out == self.spec_context(),
+        {
+            &self.context
+        }
+
+        /// Consumes this key and returns its `(capability, context)` parts.
+        #[inline]
+        #[must_use]
+        pub fn into_parts(self) -> (out: (Cap, Context<Item>))
+            ensures
+                out.0 == self.spec_capability(),
+                out.1 == self.spec_context(),
+        {
+            (self.capability, self.context)
+        }
+    }
+}
+
 /// Computes the length of the longest common prefix across all `inputs`.
 ///
 /// Returns `0` when `inputs` is empty.
@@ -312,6 +394,29 @@ where
     }
 }
 
+#[cfg(feature = "proptest")]
+impl<Cap, Item> proptest::arbitrary::Arbitrary for EffectiveInput<Cap, Item>
+where
+    Cap: proptest::arbitrary::Arbitrary + 'static,
+    Cap::Strategy: 'static,
+    Item: proptest::arbitrary::Arbitrary + 'static,
+    Item::Strategy: 'static,
+{
+    type Parameters = (Cap::Parameters, Item::Parameters);
+    type Strategy = proptest::strategy::BoxedStrategy<Self>;
+
+    fn arbitrary_with(args: Self::Parameters) -> Self::Strategy {
+        use proptest::prelude::Strategy;
+
+        (
+            proptest::arbitrary::any_with::<Cap>(args.0),
+            proptest::arbitrary::any_with::<Context<Item>>(args.1),
+        )
+            .prop_map(|(capability, context)| Self::new(capability, context))
+            .boxed()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::string::ToString;
@@ -320,7 +425,9 @@ mod tests {
 
     use proptest::prelude::*;
 
-    use super::{Context, ContextError, ContextId, MAX_CONTEXT_ITEMS, common_prefix_len};
+    use super::{
+        Context, ContextError, ContextId, EffectiveInput, MAX_CONTEXT_ITEMS, common_prefix_len,
+    };
 
     /// Bound to `spec/features/context.feature` (`@CTX-001`).
     #[test]
@@ -482,6 +589,61 @@ mod tests {
         );
     }
 
+    /// Bound to `spec/features/context.feature` (`@CTX-014`).
+    #[test]
+    fn ctx_014_effective_input_equal_when_capability_and_context_match() {
+        use core::hash::{Hash, Hasher};
+
+        #[derive(Default)]
+        struct SumHasher(u64);
+        impl Hasher for SumHasher {
+            fn finish(&self) -> u64 {
+                self.0
+            }
+            fn write(&mut self, bytes: &[u8]) {
+                for &b in bytes {
+                    self.0 = self.0.wrapping_mul(31).wrapping_add(u64::from(b));
+                }
+            }
+        }
+
+        let ctx_a = Context::try_new(vec![1_u64, 2]);
+        let ctx_b = Context::try_new(vec![1_u64, 2]);
+        let pair = ctx_a.ok().zip(ctx_b.ok()).map(|(a, b)| {
+            let key_a = EffectiveInput::new("summarize", a);
+            let key_b = EffectiveInput::new("summarize", b);
+            assert_eq!(key_a, key_b);
+            assert_eq!(key_a.capability(), &"summarize");
+            assert_eq!(key_a.context().items(), &[1, 2]);
+
+            let mut h_a = SumHasher::default();
+            key_a.hash(&mut h_a);
+            let mut h_b = SumHasher::default();
+            key_b.hash(&mut h_b);
+            assert_eq!(h_a.finish(), h_b.finish());
+
+            let (cap, ctx) = key_a.into_parts();
+            assert_eq!(cap, "summarize");
+            assert_eq!(ctx.items(), &[1, 2]);
+        });
+        assert_eq!(pair, Some(()));
+    }
+
+    /// Bound to `spec/features/context.feature` (`@CTX-015`).
+    #[test]
+    fn ctx_015_effective_input_differs_when_capability_or_context_differs() {
+        let ctx_a = Context::try_new(vec![1_u64, 2]);
+        let ctx_b = Context::try_new(vec![1_u64, 3]);
+        let checked = ctx_a.ok().zip(ctx_b.ok()).map(|(a, b)| {
+            let base = EffectiveInput::new("summarize", a.clone());
+            let other_cap = EffectiveInput::new("translate", a);
+            let other_ctx = EffectiveInput::new("summarize", b);
+            assert_ne!(base, other_cap);
+            assert_ne!(base, other_ctx);
+        });
+        assert_eq!(checked, Some(()));
+    }
+
     #[cfg(feature = "serde")]
     #[test]
     fn context_and_id_serde_round_trip_and_dos_cap() {
@@ -502,6 +664,23 @@ mod tests {
             .ok()
             .map(|json| serde_json::from_str::<Context<u64>>(&json).is_err());
         assert_eq!(oversized_res, Some(true));
+
+        let key_json = Context::try_new(vec![10_u64, 20])
+            .ok()
+            .map(|ctx| EffectiveInput::new(7_u32, ctx))
+            .and_then(|key| {
+                serde_json::to_string(&key).ok().map(|json| {
+                    let decoded = serde_json::from_str::<EffectiveInput<u32, u64>>(&json).ok();
+                    decoded == Some(key)
+                })
+            });
+        assert_eq!(key_json, Some(true));
+        assert!(
+            serde_json::from_str::<EffectiveInput<u32, u64>>(
+                r#"{"capability":7,"context":[1],"extra":true}"#
+            )
+            .is_err()
+        );
     }
 
     #[cfg(feature = "proptest")]
@@ -514,6 +693,10 @@ mod tests {
             .new_tree(&mut runner)
             .map(|tree| tree.current().len() <= MAX_CONTEXT_ITEMS);
         assert_eq!(sampled_len, Ok(true));
+        let sampled_key = any::<EffectiveInput<u16, u8>>()
+            .new_tree(&mut runner)
+            .map(|tree| tree.current().context().len() <= MAX_CONTEXT_ITEMS);
+        assert_eq!(sampled_key, Ok(true));
     }
 
     proptest! {

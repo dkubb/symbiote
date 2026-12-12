@@ -81,3 +81,15 @@ Feature: Bounded Context values, join, and EffectiveInput keys
     Given Context A with 200 distinct items and Context B with 100 distinct items sharing no prefix
     When the caller invokes Context::join
     Then join returns ContextError::LimitExceeded
+
+  @CTX-014
+  Scenario: EffectiveInput keys with equal capability and Context are equal
+    Given two EffectiveInput values built with capability "summarize" and equal Context [1, 2]
+    When the caller compares the two EffectiveInput values
+    Then both EffectiveInput values compare equal and produce equal hashes
+
+  @CTX-015
+  Scenario: EffectiveInput keys with differing capability or Context are unequal
+    Given an EffectiveInput with capability "summarize" and Context [1, 2]
+    When the caller compares it against capability "translate" or Context [1, 3]
+    Then both comparisons report inequality
