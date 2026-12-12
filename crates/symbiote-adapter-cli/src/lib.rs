@@ -7,11 +7,16 @@
 #![forbid(unsafe_code)]
 
 mod envelope;
+mod provider;
 mod runner;
 
 pub use crate::envelope::{
     ExpansionDto, ParseError, ParsedProviderOutput, ProviderResponseDto, parse_provider_response,
     provider_response_json_schema, render_job_prompt,
+};
+pub use crate::provider::{
+    CliGatewayError, CliProviderConfig, CliProviderKind, build_command_spec,
+    extract_cli_assistant_text,
 };
 pub use crate::runner::{
     CommandSpec, FakeProcessRunner, ProcessError, ProcessOutput, ProcessRunner, StdProcessRunner,
