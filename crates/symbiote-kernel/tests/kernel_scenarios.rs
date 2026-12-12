@@ -1274,7 +1274,14 @@ fn kernel_07_in_doubt_reconcile_retry_evidence_and_late_notifications() -> TestR
             phase: JobPhase::InDoubt,
         })
     );
-    d.ok(Command::ReconcileRunning { job: j1 })?;
+    let evidence_j1 = d
+        .ok(Command::RecordRetryEvidence {
+            job: j1,
+            evidence: RetrySafetyEvidence::explicit_policy(7),
+        })?
+        .id();
+    let reconciled_j1 = d.ok(Command::ReconcileRunning { job: j1 })?;
+    assert_eq!(reconciled_j1.payload().causes(), &[evidence_j1]);
     d.ok(Command::ReportSuccess {
         job: j1,
         outcome: tag,
@@ -1282,6 +1289,17 @@ fn kernel_07_in_doubt_reconcile_retry_evidence_and_late_notifications() -> TestR
         proposed_expansion: None,
     })?;
     assert_eq!(d.state.view().admission_count(), 1);
+
+    // Swapping RetryEvidenceRecorded after ReconcileRunning must violate causal order.
+    let mut swapped_j1: Vec<EventId> =
+        d.state.event_log().accepted().iter().map(Accepted::id).collect();
+    if let (Some(ev_pos), Some(rec_pos)) = (
+        swapped_j1.iter().position(|&id| id == evidence_j1),
+        swapped_j1.iter().position(|&id| id == reconciled_j1.id()),
+    ) {
+        swapped_j1.swap(ev_pos, rec_pos);
+    }
+    assert!(!d.state.event_log().is_valid_causal_order(&swapped_j1));
 
     assert_eq!(
         d.reject(Command::RetryJob { superseded: j2, replacement: j3, evidence_event: ev(1, 1)? })?,

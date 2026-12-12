@@ -1172,6 +1172,7 @@ impl ExecutionState {
             TransitionEffect::RecordRetryEvidence { job, evidence } => {
                 let _ = self.jobs.entry(job).and_modify(|job_state| {
                     let _ = job_state.retry_evidence_events.insert(event_id, evidence);
+                    job_state.latest_event = event_id;
                 });
             }
             TransitionEffect::RetryJob { superseded, mut replacement_record } => {
