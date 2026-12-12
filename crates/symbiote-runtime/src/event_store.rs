@@ -3,6 +3,7 @@
 use core::fmt;
 use std::collections::BTreeSet;
 
+use symbiote_context::{Context, ContextId};
 use symbiote_event_log::{Accepted, EventId};
 use symbiote_kernel::Fact;
 
@@ -73,6 +74,32 @@ pub trait EventLogStore {
     ///
     /// Returns [`StoreError`] when persistence fails or the [`EventId`] is already accepted.
     fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError>;
+}
+
+/// Injectable durable sink invoked whenever a new [`Context`] is interned,
+/// strictly before any referencing [`Fact`] is persisted to [`EventLogStore`].
+pub trait ContextStoreSink<Item> {
+    /// Durably persist one newly interned `(id, context)` entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when durable context persistence fails.
+    fn persist_context(&mut self, id: ContextId, context: &Context<Item>)
+    -> Result<(), StoreError>;
+}
+
+/// Pure no-op [`ContextStoreSink`] used by default for in-memory [`crate::Coordinator`] sessions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NoopContextSink;
+
+impl<Item> ContextStoreSink<Item> for NoopContextSink {
+    fn persist_context(
+        &mut self,
+        _id: ContextId,
+        _context: &Context<Item>,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
 }
 
 /// Pure, deterministic in-memory [`EventLogStore`] for tests and simulation.

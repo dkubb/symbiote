@@ -31,7 +31,10 @@ pub use crate::domain::{
     ArtifactDigest, ArtifactDigestError, ArtifactStatus, TickKind, fnv1a_128_hex,
 };
 pub use crate::env::{DeterministicEnv, EnvError, RuntimeEnv};
-pub use crate::event_store::{EventLogSnapshot, EventLogStore, InMemoryEventLogStore, StoreError};
+pub use crate::event_store::{
+    ContextStoreSink, EventLogSnapshot, EventLogStore, InMemoryEventLogStore, NoopContextSink,
+    StoreError,
+};
 #[cfg(feature = "serde")]
 pub use crate::file_store::{
     CONTEXTS_FILE_NAME, EVENT_LOG_FILE_NAME, FileEventLogStore, MAX_CONTEXTS_FILE_BYTES,

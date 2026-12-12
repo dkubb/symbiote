@@ -16,8 +16,8 @@ use symbiote_scheduler::{
 
 use crate::domain::TickKind;
 use crate::env::{EnvError, RuntimeEnv};
-use crate::event_store::{EventLogStore, StoreError};
-use crate::worker::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};
+use crate::event_store::{ContextStoreSink, EventLogStore, NoopContextSink, StoreError};
+use crate::worker::{DispatchedJob, WorkerError, WorkerPort, WorkerReport};
 
 mod persisted {
     use symbiote_context::{ContextStore, EffectiveInput};
@@ -228,18 +228,19 @@ impl TickOutcome {
 /// Contains zero Tokio, network, or filesystem I/O; every effect flows through
 /// `EventLogStore`, `PatternCatalog`, `WorkerPort`, and `RuntimeEnv`.
 #[derive(Debug)]
-pub struct Coordinator<Item, S, P, W, E, R = CausalFifoRanker> {
+pub struct Coordinator<Item, S, P, W, E, R = CausalFifoRanker, C = NoopContextSink> {
     persisted: PersistedState<S>,
     catalog: P,
     worker: W,
     env: E,
     policy: SchedulerPolicy<R>,
     contexts: ContextStore<Item>,
+    context_sink: C,
     pending_report: Option<WorkerReport<Item>>,
     pending_dispatch_failure: Option<JobId>,
 }
 
-impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R> {
+impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R, NoopContextSink> {
     /// Construct a fresh [`Coordinator`] before [`Self::start_session`].
     #[inline]
     #[must_use]
@@ -251,6 +252,24 @@ impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R> {
         policy: SchedulerPolicy<R>,
         contexts: ContextStore<Item>,
     ) -> Self {
+        Self::with_context_sink(store, catalog, worker, env, policy, contexts, NoopContextSink)
+    }
+}
+
+impl<Item, S, P, W, E, R, C> Coordinator<Item, S, P, W, E, R, C> {
+    /// Construct a fresh [`Coordinator`] wired with an explicit [`ContextStoreSink`]
+    /// so every newly interned [`Context`] persists before its referencing [`Fact`].
+    #[inline]
+    #[must_use]
+    pub const fn with_context_sink(
+        store: S,
+        catalog: P,
+        worker: W,
+        env: E,
+        policy: SchedulerPolicy<R>,
+        contexts: ContextStore<Item>,
+        context_sink: C,
+    ) -> Self {
         Self {
             persisted: PersistedState::new(store),
             catalog,
@@ -258,6 +277,7 @@ impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R> {
             env,
             policy,
             contexts,
+            context_sink,
             pending_report: None,
             pending_dispatch_failure: None,
         }
@@ -275,6 +295,13 @@ impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R> {
     #[must_use]
     pub const fn contexts(&self) -> &ContextStore<Item> {
         &self.contexts
+    }
+
+    /// Borrow the injected [`ContextStoreSink`].
+    #[inline]
+    #[must_use]
+    pub const fn context_sink(&self) -> &C {
+        &self.context_sink
     }
 
     /// Borrow the injected [`EventLogStore`].
@@ -313,7 +340,7 @@ impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R> {
     }
 }
 
-impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R>
+impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R, NoopContextSink>
 where
     S: EventLogStore,
     E: RuntimeEnv,
@@ -333,9 +360,41 @@ where
         store: S,
         catalog: P,
         worker: W,
+        env: E,
+        policy: SchedulerPolicy<R>,
+        contexts: ContextStore<Item>,
+    ) -> Result<Self, RuntimeError> {
+        Self::recover_with_context_sink(
+            store,
+            catalog,
+            worker,
+            env,
+            policy,
+            contexts,
+            NoopContextSink,
+        )
+    }
+}
+
+impl<Item, S, P, W, E, R, C> Coordinator<Item, S, P, W, E, R, C>
+where
+    S: EventLogStore,
+    E: RuntimeEnv,
+{
+    /// Recover a [`Coordinator`] wired with an explicit [`ContextStoreSink`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when snapshot loading, replay validation,
+    /// accepted/rejected disjointness checks, or [`ContextStore`] completeness checks fail.
+    pub fn recover_with_context_sink(
+        store: S,
+        catalog: P,
+        worker: W,
         mut env: E,
         policy: SchedulerPolicy<R>,
         contexts: ContextStore<Item>,
+        context_sink: C,
     ) -> Result<Self, RuntimeError> {
         let persisted = PersistedState::recover(store)?;
         verify_recovered_contexts(persisted.view(), &contexts)?;
@@ -347,9 +406,25 @@ where
             env,
             policy,
             contexts,
+            context_sink,
             pending_report: None,
             pending_dispatch_failure: None,
         })
+    }
+
+    fn intern_and_persist_context(
+        &mut self,
+        context: Context<Item>,
+    ) -> Result<ContextId, RuntimeError>
+    where
+        Item: PartialEq,
+        C: ContextStoreSink<Item>,
+    {
+        let sink = &mut self.context_sink;
+        self.contexts
+            .intern_with_persist(context, |id, ctx| sink.persist_context(id, ctx))
+            .map_err(RuntimeError::Store)?
+            .map_err(RuntimeError::Context)
     }
 
     /// Start a new `Session`, interning `initial_context` and persisting [`Fact::SessionStarted`].
@@ -367,17 +442,16 @@ where
     ) -> Result<Accepted<Fact>, RuntimeError>
     where
         Item: PartialEq,
+        C: ContextStoreSink<Item>,
     {
-        self.contexts.intern(initial_context).map_err(RuntimeError::Context).and_then(
-            |initial_context_id| {
-                self.apply_coordinator_command(Command::StartSession {
-                    session,
-                    workflow,
-                    initial_context_id,
-                    entry_outcome,
-                })
-            },
-        )
+        self.intern_and_persist_context(initial_context).and_then(|initial_context_id| {
+            self.apply_coordinator_command(Command::StartSession {
+                session,
+                workflow,
+                initial_context_id,
+                entry_outcome,
+            })
+        })
     }
 
     /// Issue a cooperative cancellation signal on `job`, persisting [`Fact::CancelRequested`]
@@ -455,7 +529,7 @@ where
     }
 }
 
-impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R>
+impl<Item, S, P, W, E, R, C> Coordinator<Item, S, P, W, E, R, C>
 where
     Item: Clone + Eq,
     S: EventLogStore,
@@ -463,6 +537,7 @@ where
     W: WorkerPort<Item>,
     E: RuntimeEnv,
     R: Ranker,
+    C: ContextStoreSink<Item>,
 {
     /// Execute one deterministic coordination tick.
     ///
@@ -503,6 +578,7 @@ where
                 &self.persisted,
                 &self.catalog,
                 &mut self.contexts,
+                &mut self.context_sink,
                 report,
             )?;
             return self.admit_pending_worker_command(command);
@@ -583,9 +659,7 @@ where
     ) -> Result<TickOutcome, RuntimeError> {
         match self.persisted.view().derive_composite_entry_input(&ready, &self.contexts) {
             Ok(entry) => self
-                .contexts
-                .intern(entry.context)
-                .map_err(RuntimeError::Context)
+                .intern_and_persist_context(entry.context)
                 .and_then(|entry_context_id| {
                     self.env
                         .next_scope_id()
@@ -712,15 +786,17 @@ fn collect_fact_context_ids(fact: &Fact, out: &mut Vec<ContextId>) {
     }
 }
 
-fn translate_worker_report<Item, S, P>(
+fn translate_worker_report<Item, S, P, C>(
     persisted: &PersistedState<S>,
     catalog: &P,
     contexts: &mut ContextStore<Item>,
+    context_sink: &mut C,
     report: &WorkerReport<Item>,
 ) -> Result<Command, RuntimeError>
 where
     Item: Clone + Eq,
     P: PatternCatalog<CapabilityId, GuardTag>,
+    C: ContextStoreSink<Item>,
 {
     match report {
         WorkerReport::Started { job } => Ok(Command::MarkRunning { job: *job }),
@@ -744,56 +820,47 @@ where
             Ok(Command::RecordLateNotification { job: *job, detail: detail.clone() })
         }
         WorkerReport::Succeeded { job, outcome, context_delta, expansion } => {
-            translate_worker_success(
-                persisted,
-                catalog,
-                contexts,
-                *job,
-                *outcome,
-                context_delta,
-                expansion.as_ref(),
-            )
+            if persisted.view().job(*job).is_none_or(|rec| rec.phase != JobPhase::Running) {
+                return Ok(Command::ReportSuccess {
+                    job: *job,
+                    outcome: *outcome,
+                    output_context_id: ContextId::const_new::<1>(),
+                    proposed_expansion: None,
+                });
+            }
+
+            let resolved_expansion = match expansion.as_ref() {
+                None => Some(None),
+                Some(proposal) => proposal.resolve(catalog).map(Some),
+            };
+            let Some(proposed_expansion) = resolved_expansion else {
+                return Ok(Command::ReportFailure {
+                    job: *job,
+                    reason: FailureKind::ValidationRejected,
+                });
+            };
+
+            let input =
+                persisted.derive_effective_input(*job, contexts).map_err(RuntimeError::Kernel)?;
+            let Ok(extended) = input.context().extend(context_delta) else {
+                return Ok(Command::ReportFailure {
+                    job: *job,
+                    reason: FailureKind::ValidationRejected,
+                });
+            };
+            let output_context_id = contexts
+                .intern_with_persist(extended, |id, ctx| context_sink.persist_context(id, ctx))
+                .map_err(RuntimeError::Store)?
+                .map_err(RuntimeError::Context)?;
+
+            Ok(Command::ReportSuccess {
+                job: *job,
+                outcome: *outcome,
+                output_context_id,
+                proposed_expansion,
+            })
         }
     }
-}
-
-fn translate_worker_success<Item, S, P>(
-    persisted: &PersistedState<S>,
-    catalog: &P,
-    contexts: &mut ContextStore<Item>,
-    job: JobId,
-    outcome: GuardTag,
-    context_delta: &[Item],
-    expansion: Option<&ExpansionProposal>,
-) -> Result<Command, RuntimeError>
-where
-    Item: Clone + Eq,
-    P: PatternCatalog<CapabilityId, GuardTag>,
-{
-    if persisted.view().job(job).is_none_or(|rec| rec.phase != JobPhase::Running) {
-        return Ok(Command::ReportSuccess {
-            job,
-            outcome,
-            output_context_id: ContextId::const_new::<1>(),
-            proposed_expansion: None,
-        });
-    }
-
-    let resolved_expansion = match expansion {
-        None => Some(None),
-        Some(proposal) => proposal.resolve(catalog).map(Some),
-    };
-    let Some(proposed_expansion) = resolved_expansion else {
-        return Ok(Command::ReportFailure { job, reason: FailureKind::ValidationRejected });
-    };
-
-    let input = persisted.derive_effective_input(job, contexts).map_err(RuntimeError::Kernel)?;
-    let Ok(extended) = input.context().extend(context_delta) else {
-        return Ok(Command::ReportFailure { job, reason: FailureKind::ValidationRejected });
-    };
-    let output_context_id = contexts.intern(extended).map_err(RuntimeError::Context)?;
-
-    Ok(Command::ReportSuccess { job, outcome, output_context_id, proposed_expansion })
 }
 
 #[cfg(test)]
@@ -2874,6 +2941,7 @@ mod tests {
                     env: DeterministicEnv::new(),
                     policy: SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
                     contexts: ContextStore::<String>::new(),
+                    context_sink: super::super::NoopContextSink,
                     pending_report: None,
                     pending_dispatch_failure: None,
                 };
@@ -2915,6 +2983,148 @@ mod tests {
                 assert!(coord.view().event_log().rejected().is_empty());
                 assert_eq!(coord.contexts().len(), contexts_before);
             });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[derive(Debug)]
+        struct SharedOrderStore {
+            inner: InMemoryEventLogStore,
+            events: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        }
+
+        impl EventLogStore for SharedOrderStore {
+            fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+                self.inner.load_snapshot()
+            }
+            fn persist_accepted(
+                &mut self,
+                event: &symbiote_event_log::Accepted<Fact>,
+            ) -> Result<(), StoreError> {
+                let label = match event.payload() {
+                    Fact::SessionStarted { initial_context_id, .. } => {
+                        format!("fact:start:{initial_context_id}")
+                    }
+                    Fact::JobSucceeded { output_context_id, .. } => {
+                        format!("fact:succ:{output_context_id}")
+                    }
+                    _ => "fact:other".to_owned(),
+                };
+                self.events.borrow_mut().push(label);
+                self.inner.persist_accepted(event)
+            }
+            fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
+                self.inner.persist_rejected(id, reason)
+            }
+        }
+
+        #[derive(Debug)]
+        struct RecordingContextSink {
+            events: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+            fail_next: bool,
+            persisted: Vec<(symbiote_context::ContextId, Context<String>)>,
+        }
+
+        impl super::super::ContextStoreSink<String> for RecordingContextSink {
+            fn persist_context(
+                &mut self,
+                id: symbiote_context::ContextId,
+                context: &Context<String>,
+            ) -> Result<(), StoreError> {
+                if self.fail_next {
+                    self.fail_next = false;
+                    return Err(StoreError::Backend("sink disk full".to_owned()));
+                }
+                self.events.borrow_mut().push(format!("ctx:{id}"));
+                self.persisted.push((id, context.clone()));
+                Ok(())
+            }
+        }
+
+        #[test]
+        fn context_sink_persists_before_referencing_fact_and_rolls_back_on_error() {
+            use std::cell::RefCell;
+            use std::rc::Rc;
+
+            let checked = (|| -> Option<()> {
+                let order = Rc::new(RefCell::new(Vec::new()));
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let tag = GuardTag::const_new::<1>();
+                let init_ctx = Context::try_new(vec!["goal".to_owned()]).ok()?;
+
+                let mut coord = Coordinator::with_context_sink(
+                    SharedOrderStore {
+                        inner: InMemoryEventLogStore::new(),
+                        events: Rc::clone(&order),
+                    },
+                    InMemoryPatternCatalog::new(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                    RecordingContextSink {
+                        events: Rc::clone(&order),
+                        fail_next: true,
+                        persisted: Vec::new(),
+                    },
+                );
+
+                // Failing context sink aborts start_session before mutating contexts or event log.
+                assert_eq!(
+                    coord.start_session(
+                        SessionId::const_new::<1>(),
+                        wf.clone(),
+                        init_ctx.clone(),
+                        tag,
+                    ),
+                    Err(RuntimeError::Store(StoreError::Backend("sink disk full".to_owned())))
+                );
+                assert!(coord.contexts().is_empty());
+                assert!(coord.view().event_log().is_empty());
+
+                // Retrying succeeds and persists ctx:1 strictly before fact:start:1.
+                assert!(
+                    coord.start_session(SessionId::const_new::<1>(), wf, init_ctx, tag).is_ok()
+                );
+                assert_eq!(coord.context_sink().persisted.len(), 1);
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                let j1 = JobId::const_new::<1>();
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: vec!["done".to_owned()],
+                    expansion: None,
+                });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                let recorded = order.borrow().clone();
+                let ctx1 = recorded.iter().position(|s| s == "ctx:1")?;
+                let start1 = recorded.iter().position(|s| s == "fact:start:1")?;
+                let ctx2 = recorded.iter().position(|s| s == "ctx:2")?;
+                let succ2 = recorded.iter().position(|s| s == "fact:succ:2")?;
+                assert!(ctx1 < start1);
+                assert!(ctx2 < succ2);
+
+                // Recover with an explicit context sink works cleanly.
+                let recovered = Coordinator::recover_with_context_sink(
+                    coord.store().inner.clone(),
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    coord.contexts().clone(),
+                    RecordingContextSink {
+                        events: Rc::clone(&order),
+                        fail_next: false,
+                        persisted: Vec::new(),
+                    },
+                )
+                .ok()?;
+                assert_eq!(recovered.context_sink().persisted.len(), 0);
+                Some(())
+            })();
             assert_eq!(checked, Some(()));
         }
 
