@@ -673,6 +673,14 @@ tasks:
   depends_on:
   - T-RUN-PLAN-CLI
   - T-ADAPTER-CLI-EXEC-MODE
+- id: T-BUG-STATUS-DISPOSITION-ORDER
+  title: Fix symbiote status reporting Completed instead of Stuck when unmatched guarded tokens exist
+  description: 'Confirmed production bug #4 from Continuous DST Hunter Wave 7 (surface-hardening): classify_status_disposition in apps/symbiote/src/status.rs:196-202 checks view.is_root_exited() && view.is_all_scopes_drained() BEFORE !view.unmatched_guarded_tokens().is_empty(), inverting the authoritative precedence of symbiote-scheduler::plan_submissions and plan_runner::classify_terminal_view. When a workflow emits both an exit token and an unmatched guarded side-branch token, Coordinator::tick() and run-plan halt as Stuck while symbiote status reports Completed and extracts final_context. Fix: check unmatched_guarded_tokens() BEFORE Completed in apps/symbiote/src/status.rs (never extracting final_context when Stuck), align with plan_submissions/classify_terminal_view, and add a regression unit test in apps/symbiote/src/status.rs proving status reports StatusDisposition::Stuck with final_context == None for that exact scenario.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-RUN-PLAN-CLI
+  - T-ADAPTER-CLI-EXEC-MODE
 - id: T-VERIFY-RATCHET
   title: Add SDLC mechanical checks to xtask verify and fix cargo-deny
   description: 'Maturity: publishable. Promote overnight SDLC ratchet candidates into xtask verify: glossary forbidden-synonym check parsed from spec/GLOSSARY.md, OSS hardcoded personal-path check (/Users/, /home/), Verus cross-crate feature-forwarding check, mod-tests-before-proptests check, and fix .cargo/deny.toml so cargo xtask deny passes green.'
