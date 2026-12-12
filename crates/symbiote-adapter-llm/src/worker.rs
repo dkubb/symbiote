@@ -1,6 +1,6 @@
 //! Anti-Corruption Layer and `WorkerPort` implementation for `OpenResponses` `/responses`.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use symbiote_adapter_cli::{PromptText, parse_provider_response, render_job_prompt};
 use symbiote_atlas::PatternId;
@@ -12,8 +12,74 @@ use crate::gateway::{
     GatewayError, ResponsesResponseDto, build_responses_request, extract_output_text,
 };
 use crate::transport::{
-    HttpBody, HttpHeader, HttpHeaders, HttpRequest, HttpTransport, TransportError,
+    HttpBody, HttpHeader, HttpHeaders, HttpRequest, HttpResponse, HttpTransport,
+    HttpTransportSpawner, SpawnedHttpRequest, ThreadedHttpTransportSpawner, TransportError,
 };
+
+fn build_open_responses_http_request(
+    config: &OpenResponsesConfig,
+    catalog_ids: &[PatternId],
+    job: &DispatchedJob<String>,
+) -> Result<HttpRequest, FailureKind> {
+    let Ok(prompt) = PromptText::try_new(render_job_prompt(job, catalog_ids)) else {
+        return Err(FailureKind::ValidationRejected);
+    };
+    let Ok(url) = config.base_url.responses_url() else {
+        return Err(FailureKind::CapabilityError);
+    };
+    let request_dto = build_responses_request(config, &prompt);
+    let Ok(body) = HttpBody::try_new(request_dto.to_json_value().to_string()) else {
+        return Err(FailureKind::ValidationRejected);
+    };
+    let mut raw_headers = vec![HttpHeader::content_type_json()];
+    if let Some(token) = &config.bearer_token {
+        raw_headers.push(HttpHeader::authorization_bearer(token.clone()));
+    }
+    let headers = HttpHeaders::try_new(raw_headers).unwrap_or_default();
+    Ok(HttpRequest { url, headers, body, timeout_secs: config.timeout_secs })
+}
+
+const fn map_transport_error(error: &TransportError) -> FailureKind {
+    match error {
+        TransportError::TimedOut(_) => FailureKind::TimedOut,
+        TransportError::IoFailed(_)
+        | TransportError::InvalidResponse(_)
+        | TransportError::NoScriptedResponse => FailureKind::CapabilityError,
+    }
+}
+
+fn translate_http_response(job_id: JobId, response: &HttpResponse) -> WorkerReport<String> {
+    if response.status_code.is_timeout() {
+        return WorkerReport::Failed { job: job_id, reason: FailureKind::TimedOut };
+    }
+    if !response.status_code.is_success() {
+        return WorkerReport::Failed { job: job_id, reason: FailureKind::CapabilityError };
+    }
+
+    let Ok(response_dto) = serde_json::from_str::<ResponsesResponseDto>(&response.body) else {
+        return WorkerReport::Failed { job: job_id, reason: FailureKind::ValidationRejected };
+    };
+
+    let output_text = match extract_output_text(&response_dto) {
+        Ok(text) => text,
+        Err(GatewayError::ApiError { .. } | GatewayError::IncompleteStatus(_)) => {
+            return WorkerReport::Failed { job: job_id, reason: FailureKind::CapabilityError };
+        }
+        Err(GatewayError::Refusal(_) | GatewayError::MissingOutputText) => {
+            return WorkerReport::Failed { job: job_id, reason: FailureKind::ValidationRejected };
+        }
+    };
+
+    match parse_provider_response(&output_text) {
+        Ok(parsed) => WorkerReport::Succeeded {
+            job: job_id,
+            outcome: parsed.outcome,
+            context_delta: parsed.context_delta.items().to_vec(),
+            expansion: parsed.expansion,
+        },
+        Err(_) => WorkerReport::Failed { job: job_id, reason: FailureKind::ValidationRejected },
+    }
+}
 
 /// [`WorkerPort`] adapter executing atomic `Job`s over an `OpenResponses` `/responses` endpoint.
 ///
@@ -91,87 +157,20 @@ impl<T> OpenResponsesWorkerPort<T> {
 
 impl<T: HttpTransport> OpenResponsesWorkerPort<T> {
     fn execute_job(&mut self, job: &DispatchedJob<String>) -> WorkerReport<String> {
-        let Ok(prompt) = PromptText::try_new(render_job_prompt(job, &self.catalog_ids)) else {
-            return WorkerReport::Failed {
-                job: job.job_id,
-                reason: FailureKind::ValidationRejected,
-            };
+        let request = match build_open_responses_http_request(&self.config, &self.catalog_ids, job)
+        {
+            Ok(req) => req,
+            Err(reason) => return WorkerReport::Failed { job: job.job_id, reason },
         };
-        let Ok(url) = self.config.base_url.responses_url() else {
-            return WorkerReport::Failed { job: job.job_id, reason: FailureKind::CapabilityError };
-        };
-        let request_dto = build_responses_request(&self.config, &prompt);
-        let Ok(body) = HttpBody::try_new(request_dto.to_json_value().to_string()) else {
-            return WorkerReport::Failed {
-                job: job.job_id,
-                reason: FailureKind::ValidationRejected,
-            };
-        };
-        let mut raw_headers = vec![HttpHeader::content_type_json()];
-        if let Some(token) = &self.config.bearer_token {
-            raw_headers.push(HttpHeader::authorization_bearer(token.clone()));
-        }
-        let headers = HttpHeaders::try_new(raw_headers).unwrap_or_default();
-        let request = HttpRequest { url, headers, body, timeout_secs: self.config.timeout_secs };
 
         let response = match self.transport.post_json(&request) {
             Ok(resp) => resp,
-            Err(TransportError::TimedOut(_)) => {
-                return WorkerReport::Failed { job: job.job_id, reason: FailureKind::TimedOut };
-            }
-            Err(
-                TransportError::IoFailed(_)
-                | TransportError::InvalidResponse(_)
-                | TransportError::NoScriptedResponse,
-            ) => {
-                return WorkerReport::Failed {
-                    job: job.job_id,
-                    reason: FailureKind::CapabilityError,
-                };
+            Err(err) => {
+                return WorkerReport::Failed { job: job.job_id, reason: map_transport_error(&err) };
             }
         };
 
-        if response.status_code.is_timeout() {
-            return WorkerReport::Failed { job: job.job_id, reason: FailureKind::TimedOut };
-        }
-        if !response.status_code.is_success() {
-            return WorkerReport::Failed { job: job.job_id, reason: FailureKind::CapabilityError };
-        }
-
-        let Ok(response_dto) = serde_json::from_str::<ResponsesResponseDto>(&response.body) else {
-            return WorkerReport::Failed {
-                job: job.job_id,
-                reason: FailureKind::ValidationRejected,
-            };
-        };
-
-        let output_text = match extract_output_text(&response_dto) {
-            Ok(text) => text,
-            Err(GatewayError::ApiError { .. } | GatewayError::IncompleteStatus(_)) => {
-                return WorkerReport::Failed {
-                    job: job.job_id,
-                    reason: FailureKind::CapabilityError,
-                };
-            }
-            Err(GatewayError::Refusal(_) | GatewayError::MissingOutputText) => {
-                return WorkerReport::Failed {
-                    job: job.job_id,
-                    reason: FailureKind::ValidationRejected,
-                };
-            }
-        };
-
-        match parse_provider_response(&output_text) {
-            Ok(parsed) => WorkerReport::Succeeded {
-                job: job.job_id,
-                outcome: parsed.outcome,
-                context_delta: parsed.context_delta.items().to_vec(),
-                expansion: parsed.expansion,
-            },
-            Err(_) => {
-                WorkerReport::Failed { job: job.job_id, reason: FailureKind::ValidationRejected }
-            }
-        }
+        translate_http_response(job.job_id, &response)
     }
 }
 
@@ -204,22 +203,191 @@ impl<T: HttpTransport> WorkerPort<String> for OpenResponsesWorkerPort<T> {
     }
 }
 
+#[derive(Debug)]
+enum InFlightHttpJob<H> {
+    Exchange(H),
+    ImmediateFailure(FailureKind),
+}
+
+/// Non-blocking [`WorkerPort`] adapter executing atomic `Job`s concurrently
+/// over an `OpenResponses` `/responses` endpoint via an injectable
+/// [`HttpTransportSpawner`].
+///
+/// [`WorkerPort::dispatch`] queues `Started` and starts the HTTP exchange in
+/// the background without blocking. [`WorkerPort::poll_report`] drains queued
+/// lifecycle reports and polls active handles via [`SpawnedHttpRequest::try_poll`]
+/// without blocking, returning `None` while all active exchanges remain in
+/// flight so `Coordinator` can admit parallel work up to `Capacity(N)` or
+/// report `TickOutcome::Blocked`. [`WorkerPort::send_cancel`] cancels the
+/// active handle via [`SpawnedHttpRequest::cancel`] and emits
+/// `CancelAcknowledged` followed by `Failed(Cancelled)`.
+#[derive(Debug)]
+pub struct ConcurrentOpenResponsesWorkerPort<S: HttpTransportSpawner> {
+    config: OpenResponsesConfig,
+    spawner: S,
+    catalog_ids: Vec<PatternId>,
+    in_flight: BTreeMap<JobId, InFlightHttpJob<S::Handle>>,
+    reports: VecDeque<WorkerReport<String>>,
+}
+
+impl<S: HttpTransportSpawner> ConcurrentOpenResponsesWorkerPort<S> {
+    /// Construct a [`ConcurrentOpenResponsesWorkerPort`] with validated config, spawner, and catalog IDs.
+    #[must_use]
+    pub const fn new(config: OpenResponsesConfig, spawner: S, catalog_ids: Vec<PatternId>) -> Self {
+        Self { config, spawner, catalog_ids, in_flight: BTreeMap::new(), reports: VecDeque::new() }
+    }
+
+    /// Borrow the active [`OpenResponsesConfig`].
+    #[inline]
+    #[must_use]
+    pub const fn config(&self) -> &OpenResponsesConfig {
+        &self.config
+    }
+
+    /// Borrow the injected [`HttpTransportSpawner`].
+    #[inline]
+    #[must_use]
+    pub const fn spawner(&self) -> &S {
+        &self.spawner
+    }
+
+    /// Mutably borrow the injected [`HttpTransportSpawner`].
+    #[inline]
+    #[must_use]
+    pub const fn spawner_mut(&mut self) -> &mut S {
+        &mut self.spawner
+    }
+
+    /// Return the registered `PatternId` list advertised in rendered instructions.
+    #[inline]
+    #[must_use]
+    pub fn catalog_ids(&self) -> &[PatternId] {
+        &self.catalog_ids
+    }
+
+    /// Replace the advertised `PatternId` list included in subsequent exchanges.
+    pub fn set_catalog_ids(&mut self, catalog_ids: Vec<PatternId>) {
+        self.catalog_ids = catalog_ids;
+    }
+
+    /// Return the count of currently active in-flight `Job`s.
+    #[inline]
+    #[must_use]
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight.len()
+    }
+}
+
+impl<T: HttpTransport + Clone + Send + 'static>
+    ConcurrentOpenResponsesWorkerPort<ThreadedHttpTransportSpawner<T>>
+{
+    /// Construct a [`ConcurrentOpenResponsesWorkerPort`] wrapping a cloneable
+    /// [`HttpTransport`] in a [`ThreadedHttpTransportSpawner`].
+    #[must_use]
+    pub const fn from_transport(
+        config: OpenResponsesConfig,
+        transport: T,
+        catalog_ids: Vec<PatternId>,
+    ) -> Self {
+        Self::new(config, ThreadedHttpTransportSpawner::new(transport), catalog_ids)
+    }
+}
+
+impl<S: HttpTransportSpawner> WorkerPort<String> for ConcurrentOpenResponsesWorkerPort<S> {
+    fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+        if self.in_flight.contains_key(&job.job_id) {
+            return Err(WorkerError::DispatchRejected(format!(
+                "job {} is already in flight",
+                job.job_id
+            )));
+        }
+
+        let in_flight_job =
+            match build_open_responses_http_request(&self.config, &self.catalog_ids, &job) {
+                Ok(request) => match self.spawner.spawn_post_json(&request) {
+                    Ok(handle) => InFlightHttpJob::Exchange(handle),
+                    Err(err) => InFlightHttpJob::ImmediateFailure(map_transport_error(&err)),
+                },
+                Err(reason) => InFlightHttpJob::ImmediateFailure(reason),
+            };
+
+        self.reports.push_back(WorkerReport::Started { job: job.job_id });
+        drop(self.in_flight.insert(job.job_id, in_flight_job));
+        Ok(())
+    }
+
+    fn send_cancel(&mut self, job: JobId) {
+        let Some(in_flight_job) = self.in_flight.remove(&job) else {
+            return;
+        };
+        if let InFlightHttpJob::Exchange(mut handle) = in_flight_job {
+            handle.cancel();
+        }
+        self.reports.push_back(WorkerReport::CancelAcknowledged { job });
+        self.reports.push_back(WorkerReport::Failed { job, reason: FailureKind::Cancelled });
+    }
+
+    fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+        if let Some(report) = self.reports.pop_front() {
+            return Some(report);
+        }
+
+        let mut completed: Option<(JobId, WorkerReport<String>)> = None;
+        for (&job_id, in_flight_job) in &mut self.in_flight {
+            match in_flight_job {
+                InFlightHttpJob::ImmediateFailure(reason) => {
+                    completed =
+                        Some((job_id, WorkerReport::Failed { job: job_id, reason: *reason }));
+                    break;
+                }
+                InFlightHttpJob::Exchange(handle) => match handle.try_poll() {
+                    Ok(Some(response)) => {
+                        completed = Some((job_id, translate_http_response(job_id, &response)));
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        completed = Some((
+                            job_id,
+                            WorkerReport::Failed { job: job_id, reason: map_transport_error(&err) },
+                        ));
+                        break;
+                    }
+                },
+            }
+        }
+
+        if let Some((job_id, report)) = completed {
+            drop(self.in_flight.remove(&job_id));
+            return Some(report);
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::str::FromStr;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+    use std::sync::{Arc, Barrier, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use serde_json::json;
     use symbiote_atlas::{PatternId, sequence};
     use symbiote_context::{Context, EffectiveInput};
     use symbiote_kernel::{CapabilityId, FailureKind, JobId, ROOT_SCOPE_ID};
     use symbiote_petri::{GuardTag, TransitionId};
-    use symbiote_runtime::{DispatchedJob, ExpansionProposal, WorkerPort, WorkerReport};
+    use symbiote_runtime::{
+        DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport,
+    };
 
-    use super::OpenResponsesWorkerPort;
+    use super::{ConcurrentOpenResponsesWorkerPort, OpenResponsesWorkerPort};
     use crate::config::{BearerToken, EndpointUrl, ModelName, OpenResponsesConfig};
     use crate::transport::{
-        FakeHttpTransport, HttpHeaderName, HttpHeaderValue, HttpResponse, HttpStatusCode,
-        TransportError,
+        FakeHttpTransport, HttpHeaderName, HttpHeaderValue, HttpRequest, HttpResponse,
+        HttpStatusCode, HttpTransport, HttpTransportSpawner, SpawnedHttpRequest, TransportError,
     };
 
     fn sample_config(with_token: bool) -> Option<OpenResponsesConfig> {
@@ -462,6 +630,279 @@ mod tests {
                 });
                 assert_eq!(checked, Some(()));
             }
+        }
+    }
+
+    mod concurrent_open_responses_worker_port {
+        use super::*;
+
+        #[derive(Debug)]
+        struct ScriptedHttpHandle {
+            ready: Option<Result<HttpResponse, TransportError>>,
+            cancelled: Arc<AtomicBool>,
+        }
+
+        impl SpawnedHttpRequest for ScriptedHttpHandle {
+            fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+                match self.ready.take() {
+                    Some(res) => res.map(Some),
+                    None => Ok(None),
+                }
+            }
+
+            fn cancel(&mut self) {
+                self.cancelled.store(true, AtomicOrdering::Release);
+            }
+        }
+
+        #[derive(Debug, Default)]
+        struct ScriptedHttpSpawner {
+            next: VecDeque<Result<ScriptedHttpHandle, TransportError>>,
+        }
+
+        impl HttpTransportSpawner for ScriptedHttpSpawner {
+            type Handle = ScriptedHttpHandle;
+
+            fn spawn_post_json(
+                &mut self,
+                _request: &HttpRequest,
+            ) -> Result<Self::Handle, TransportError> {
+                self.next.pop_front().unwrap_or(Err(TransportError::NoScriptedResponse))
+            }
+        }
+
+        #[derive(Clone)]
+        struct BarrierHttpRunner {
+            barrier: Arc<Barrier>,
+            gate_rx: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+        }
+
+        impl HttpTransport for BarrierHttpRunner {
+            fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+                let _ = self.barrier.wait();
+                if let Ok(guard) = self.gate_rx.lock()
+                    && let Some(rx) = guard.as_ref()
+                {
+                    let _ = rx.recv();
+                }
+                let tag = if request.body.as_str().contains("CapabilityId: 1") {
+                    "http-1"
+                } else {
+                    "http-2"
+                };
+                Ok(HttpResponse {
+                    status_code: HttpStatusCode::OK,
+                    body: completed_envelope(&format!(
+                        "{{\"outcome\":1,\"context_delta\":[\"{tag}\"]}}"
+                    )),
+                })
+            }
+        }
+
+        fn poll_next_report<W: WorkerPort<String>>(
+            port: &mut W,
+            timeout: Duration,
+        ) -> Option<WorkerReport<String>> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                if let Some(report) = port.poll_report() {
+                    return Some(report);
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        #[test]
+        fn exposes_accessors_rejects_duplicate_dispatch_and_cancels_cleanly() {
+            let checked = sample_config(true).map(|cfg| {
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let mut spawner = ScriptedHttpSpawner::default();
+                spawner.next.push_back(Ok(ScriptedHttpHandle {
+                    ready: None,
+                    cancelled: Arc::clone(&cancelled),
+                }));
+
+                let mut port = ConcurrentOpenResponsesWorkerPort::new(cfg, spawner, Vec::new());
+                assert_eq!(port.config().model.as_str(), "gpt-5.4");
+                assert_eq!(port.catalog_ids(), &[]);
+                assert_eq!(port.in_flight_count(), 0);
+                let _ = port.spawner();
+                let _ = port.spawner_mut();
+
+                if let Ok(pid) = PatternId::try_new("core/llm".to_owned()) {
+                    port.set_catalog_ids(vec![pid.clone()]);
+                    assert_eq!(port.catalog_ids(), &[pid]);
+                }
+
+                let job = make_job(JobId::const_new::<1>(), CapabilityId::const_new::<1>(), vec![]);
+                assert_eq!(port.dispatch(job.clone()), Ok(()));
+                assert_eq!(port.in_flight_count(), 1);
+                assert!(matches!(port.dispatch(job), Err(WorkerError::DispatchRejected(_))));
+
+                port.send_cancel(JobId::const_new::<99>());
+                assert!(!cancelled.load(AtomicOrdering::Acquire));
+
+                port.send_cancel(JobId::const_new::<1>());
+                port.send_cancel(JobId::const_new::<1>());
+                assert!(cancelled.load(AtomicOrdering::Acquire));
+                assert_eq!(port.in_flight_count(), 0);
+
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Started { job: JobId::const_new::<1>() })
+                );
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::CancelAcknowledged { job: JobId::const_new::<1>() })
+                );
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Failed {
+                        job: JobId::const_new::<1>(),
+                        reason: FailureKind::Cancelled,
+                    })
+                );
+                assert_eq!(port.poll_report(), None);
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn handles_out_of_order_completion_and_spawn_or_poll_errors() {
+            let checked = sample_config(false).map(|cfg| {
+                let cancelled_1 = Arc::new(AtomicBool::new(false));
+                let mut spawner = ScriptedHttpSpawner::default();
+                spawner.next.push_back(Ok(ScriptedHttpHandle {
+                    ready: None,
+                    cancelled: Arc::clone(&cancelled_1),
+                }));
+                spawner.next.push_back(Ok(ScriptedHttpHandle {
+                    ready: Some(Ok(HttpResponse {
+                        status_code: HttpStatusCode::OK,
+                        body: completed_envelope(r#"{"outcome":1,"context_delta":["fast"]}"#),
+                    })),
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                }));
+                spawner.next.push_back(Err(TransportError::TimedOut("connect timeout".to_owned())));
+                spawner.next.push_back(Ok(ScriptedHttpHandle {
+                    ready: Some(Err(TransportError::IoFailed("reset".to_owned()))),
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                }));
+
+                let mut port = ConcurrentOpenResponsesWorkerPort::new(cfg, spawner, Vec::new());
+                for id in [
+                    JobId::const_new::<1>(),
+                    JobId::const_new::<2>(),
+                    JobId::const_new::<3>(),
+                    JobId::const_new::<4>(),
+                ] {
+                    assert_eq!(
+                        port.dispatch(make_job(id, CapabilityId::const_new::<1>(), vec![])),
+                        Ok(())
+                    );
+                    assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: id }));
+                }
+
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Succeeded {
+                        job: JobId::const_new::<2>(),
+                        outcome: GuardTag::const_new::<1>(),
+                        context_delta: vec!["fast".to_owned()],
+                        expansion: None,
+                    })
+                );
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Failed {
+                        job: JobId::const_new::<3>(),
+                        reason: FailureKind::TimedOut,
+                    })
+                );
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Failed {
+                        job: JobId::const_new::<4>(),
+                        reason: FailureKind::CapabilityError,
+                    })
+                );
+                assert_eq!(port.poll_report(), None);
+
+                port.send_cancel(JobId::const_new::<1>());
+                assert!(cancelled_1.load(AtomicOrdering::Acquire));
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::CancelAcknowledged { job: JobId::const_new::<1>() })
+                );
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Failed {
+                        job: JobId::const_new::<1>(),
+                        reason: FailureKind::Cancelled,
+                    })
+                );
+                assert_eq!(port.poll_report(), None);
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn executes_two_barrier_synchronized_http_jobs_concurrently() {
+            let checked = sample_config(false).map(|cfg| {
+                let barrier = Arc::new(Barrier::new(2));
+                let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+                let transport =
+                    BarrierHttpRunner { barrier, gate_rx: Arc::new(Mutex::new(Some(gate_rx))) };
+
+                let mut port =
+                    ConcurrentOpenResponsesWorkerPort::from_transport(cfg, transport, Vec::new());
+
+                assert_eq!(
+                    port.dispatch(make_job(
+                        JobId::const_new::<1>(),
+                        CapabilityId::const_new::<1>(),
+                        vec![]
+                    )),
+                    Ok(())
+                );
+                assert_eq!(
+                    port.dispatch(make_job(
+                        JobId::const_new::<2>(),
+                        CapabilityId::const_new::<2>(),
+                        vec![]
+                    )),
+                    Ok(())
+                );
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Started { job: JobId::const_new::<1>() })
+                );
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Started { job: JobId::const_new::<2>() })
+                );
+                assert_eq!(port.in_flight_count(), 2);
+                assert_eq!(port.poll_report(), None);
+
+                drop(gate_tx);
+
+                let first = poll_next_report(&mut port, Duration::from_secs(5));
+                let second = poll_next_report(&mut port, Duration::from_secs(5));
+                let mut done = Vec::new();
+                for report in [first, second] {
+                    if let Some(WorkerReport::Succeeded { job, outcome, .. }) = report {
+                        assert_eq!(outcome, GuardTag::const_new::<1>());
+                        done.push(job);
+                    }
+                }
+                done.sort();
+                assert_eq!(done, vec![JobId::const_new::<1>(), JobId::const_new::<2>()]);
+                assert_eq!(port.in_flight_count(), 0);
+            });
+            assert_eq!(checked, Some(()));
         }
     }
 }

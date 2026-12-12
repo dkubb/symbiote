@@ -78,3 +78,23 @@ Feature: OpenResponses HTTP provider adapter for Symbiote
       When callers construct EndpointUrl, ModelName, and TimeoutSecs
       Then valid trimmed values succeed and EndpointUrl::responses_url normalizes trailing slashes
       And invalid schemes, whitespace, disallowed characters, and out-of-range timeouts fail closed
+
+  Rule: ConcurrentOpenResponsesWorkerPort dispatches and polls multiple HTTP Jobs concurrently without blocking
+
+    @ALLM-09
+    Scenario: Coordinator executes two parallel OpenResponses Jobs under Capacity 2 with non-blocking polling
+      Given a parallel WorkflowNet with two ready atomic Transitions and a Coordinator with Capacity 2
+      And a ConcurrentOpenResponsesWorkerPort backed by a two-party barrier HttpTransport that completes only when both Jobs execute concurrently
+      When Coordinator ticks while both Jobs remain in flight
+      Then Coordinator admits both Jobs as Running concurrently and returns TickOutcome::Blocked without blocking poll_report
+      And after the barrier releases both Jobs complete and the Session returns Completed with both Context outputs
+
+  Rule: ConcurrentOpenResponsesWorkerPort cancels active HTTP Jobs without disrupting concurrent sibling Jobs
+
+    @ALLM-10
+    Scenario: Coordinator cancels one in-flight OpenResponses Job while a concurrent sibling Job succeeds
+      Given a parallel WorkflowNet with two ready atomic Transitions and a Coordinator with Capacity 2
+      And a ConcurrentOpenResponsesWorkerPort backed by an injectable HttpTransportSpawner with one held exchange and one completing exchange
+      When Coordinator calls request_cancel on the held Job while both Jobs are Running
+      Then ConcurrentOpenResponsesWorkerPort cancels the held handle and emits CancelAcknowledged and Failed with FailureKind::Cancelled
+      And Coordinator transitions the cancelled Job to JobPhase::Cancelled while the concurrent sibling Job finishes as Succeeded

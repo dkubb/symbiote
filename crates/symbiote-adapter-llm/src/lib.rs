@@ -27,4 +27,4 @@ pub use crate::transport::{
     HttpTransportSpawner, MAX_HTTP_HEADERS, SpawnedHttpRequest, ThreadedHttpHandle,
     ThreadedHttpTransportSpawner, TransportError,
 };
-pub use crate::worker::OpenResponsesWorkerPort;
+pub use crate::worker::{ConcurrentOpenResponsesWorkerPort, OpenResponsesWorkerPort};

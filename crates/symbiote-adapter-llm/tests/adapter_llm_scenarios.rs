@@ -3,17 +3,23 @@
 #![forbid(unsafe_code)]
 
 use core::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 use symbiote_adapter_cli::FakeProcessRunner;
 use symbiote_adapter_llm::{
-    BearerToken, CurlHttpTransport, EndpointUrl, FakeHttpTransport, HttpBody, HttpHeader,
-    HttpHeaders, HttpRequest, HttpResponse, HttpStatusCode, HttpTransport, ModelName,
-    OpenResponsesConfig, OpenResponsesWorkerPort, PROVIDER_RESPONSE_SCHEMA_NAME,
-    SystemInstructions, TimeoutSecs, TransportError,
+    BearerToken, ConcurrentOpenResponsesWorkerPort, CurlHttpTransport, EndpointUrl,
+    FakeHttpTransport, HttpBody, HttpHeader, HttpHeaders, HttpRequest, HttpResponse,
+    HttpStatusCode, HttpTransport, HttpTransportSpawner, ModelName, OpenResponsesConfig,
+    OpenResponsesWorkerPort, PROVIDER_RESPONSE_SCHEMA_NAME, SpawnedHttpRequest, SystemInstructions,
+    TimeoutSecs, TransportError,
 };
 use symbiote_atlas::{
-    InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, sequence,
+    InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, fan_out_join,
+    sequence,
 };
 use symbiote_context::{Context, ContextStore};
 use symbiote_kernel::{CapabilityId, Fact, FailureKind, JobId, JobPhase, RevisionId, SessionId};
@@ -504,4 +510,303 @@ fn allm_08_validated_config_types_enforce_bounds_and_normalize_responses_url() {
     assert_eq!(TimeoutSecs::try_new(600).map(TimeoutSecs::into_inner), Ok(600));
     assert!(TimeoutSecs::try_new(0).is_err());
     assert!(TimeoutSecs::try_new(601).is_err());
+}
+
+fn drive_concurrent_until_terminal<W: symbiote_runtime::WorkerPort<String>>(
+    coord: &mut Coordinator<
+        String,
+        InMemoryEventLogStore,
+        InMemoryPatternCatalog<CapabilityId, GuardTag>,
+        W,
+        DeterministicEnv,
+        CausalFifoRanker,
+    >,
+    timeout: Duration,
+) -> Option<TickOutcome> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let outcome = coord.tick().ok()?;
+        match outcome {
+            TickOutcome::Progressed(_) | TickOutcome::ReportRefused { .. } => {}
+            TickOutcome::Blocked { .. } => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            terminal => return Some(terminal),
+        }
+    }
+}
+
+fn drive_until_blocked<W: symbiote_runtime::WorkerPort<String>>(
+    coord: &mut Coordinator<
+        String,
+        InMemoryEventLogStore,
+        InMemoryPatternCatalog<CapabilityId, GuardTag>,
+        W,
+        DeterministicEnv,
+        CausalFifoRanker,
+    >,
+    max_ticks: usize,
+) -> Option<TickOutcome> {
+    for _ in 0..max_ticks {
+        let outcome = coord.tick().ok()?;
+        match outcome {
+            TickOutcome::Progressed(_) | TickOutcome::ReportRefused { .. } => {}
+            non_progress => return Some(non_progress),
+        }
+    }
+    None
+}
+
+#[derive(Clone)]
+struct BarrierParallelHttpTransport {
+    barrier: Arc<Barrier>,
+    reached_barrier: Arc<AtomicUsize>,
+    gate_rx: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+}
+
+impl HttpTransport for BarrierParallelHttpTransport {
+    fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        let body = request.body.as_str();
+        if body.contains("CapabilityId: 1\\n") || body.contains("CapabilityId: 4\\n") {
+            return Ok(HttpResponse {
+                status_code: HttpStatusCode::OK,
+                body: completed_response_json(r#"{"outcome":1,"context_delta":[]}"#),
+            });
+        }
+        let _ = self.barrier.wait();
+        let _ = self.reached_barrier.fetch_add(1, Ordering::AcqRel);
+        if let Ok(guard) = self.gate_rx.lock()
+            && let Some(rx) = guard.as_ref()
+        {
+            let _ = rx.recv();
+        }
+        let delta = if body.contains("CapabilityId: 2\\n") { "http-a" } else { "http-b" };
+        Ok(HttpResponse {
+            status_code: HttpStatusCode::OK,
+            body: completed_response_json(&format!(
+                "{{\"outcome\":1,\"context_delta\":[\"{delta}\"]}}"
+            )),
+        })
+    }
+}
+
+/// Bound to `spec/features/adapter-llm.feature` (`@ALLM-09`).
+#[test]
+fn allm_09_concurrent_open_responses_worker_executes_parallel_jobs_without_blocking() {
+    let setup = default_config().zip(
+        fan_out_join(
+            CapabilityId::const_new::<1>(),
+            vec![CapabilityId::const_new::<2>(), CapabilityId::const_new::<3>()],
+            CapabilityId::const_new::<4>(),
+        )
+        .ok(),
+    );
+
+    let checked = setup.and_then(|(cfg, workflow)| {
+        let barrier = Arc::new(Barrier::new(2));
+        let reached_barrier = Arc::new(AtomicUsize::new(0));
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let transport = BarrierParallelHttpTransport {
+            barrier,
+            reached_barrier: Arc::clone(&reached_barrier),
+            gate_rx: Arc::new(Mutex::new(Some(gate_rx))),
+        };
+
+        let worker = ConcurrentOpenResponsesWorkerPort::from_transport(cfg, transport, Vec::new());
+        let mut coord = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            worker,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        drop(
+            coord
+                .start_session(
+                    SessionId::const_new::<90>(),
+                    workflow,
+                    Context::empty(),
+                    GuardTag::const_new::<1>(),
+                )
+                .ok()?,
+        );
+
+        // Drive past the starter transition until both parallel branches are Running and Blocked.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while coord.worker().in_flight_count() < 2 && Instant::now() < deadline {
+            let outcome = coord.tick().ok()?;
+            if matches!(outcome, TickOutcome::Blocked { .. }) {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let blocked = drive_until_blocked(&mut coord, 16)?;
+        assert!(matches!(
+            blocked,
+            TickOutcome::Blocked(counts)
+                if counts.admitted().as_usize() == 2 && counts.queued().as_usize() == 0
+        ));
+        assert_eq!(coord.worker().in_flight_count(), 2);
+        assert_eq!(
+            coord.view().job(JobId::const_new::<2>()).map(|r| r.phase),
+            Some(JobPhase::Running)
+        );
+        assert_eq!(
+            coord.view().job(JobId::const_new::<3>()).map(|r| r.phase),
+            Some(JobPhase::Running)
+        );
+
+        while reached_barrier.load(Ordering::Acquire) < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(reached_barrier.load(Ordering::Acquire), 2);
+
+        drop(gate_tx);
+        let terminal = drive_concurrent_until_terminal(&mut coord, Duration::from_secs(5))?;
+        let TickOutcome::Completed(exit_tokens) = terminal else {
+            return None;
+        };
+        assert_eq!(exit_tokens.len(), 1);
+        let final_ctx = coord.contexts().get(*exit_tokens[0].data())?;
+        assert!(final_ctx.items().iter().any(|entry| entry == "http-a"));
+        assert!(final_ctx.items().iter().any(|entry| entry == "http-b"));
+        Some(())
+    });
+    assert_eq!(checked, Some(()));
+}
+
+struct ControllableHttpHandle {
+    ready: Arc<AtomicBool>,
+    response: Option<HttpResponse>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl SpawnedHttpRequest for ControllableHttpHandle {
+    fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+        if self.ready.load(Ordering::Acquire) {
+            return Ok(self.response.take());
+        }
+        Ok(None)
+    }
+
+    fn cancel(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+struct CancelScenarioHttpSpawner {
+    held_cancelled: Arc<AtomicBool>,
+    sibling_ready: Arc<AtomicBool>,
+}
+
+impl HttpTransportSpawner for CancelScenarioHttpSpawner {
+    type Handle = ControllableHttpHandle;
+
+    fn spawn_post_json(&mut self, request: &HttpRequest) -> Result<Self::Handle, TransportError> {
+        let body = request.body.as_str();
+        if body.contains("CapabilityId: 1\\n") {
+            return Ok(ControllableHttpHandle {
+                ready: Arc::new(AtomicBool::new(true)),
+                response: Some(HttpResponse {
+                    status_code: HttpStatusCode::OK,
+                    body: completed_response_json(r#"{"outcome":1,"context_delta":[]}"#),
+                }),
+                cancelled: Arc::new(AtomicBool::new(false)),
+            });
+        }
+        if body.contains("CapabilityId: 2\\n") {
+            return Ok(ControllableHttpHandle {
+                ready: Arc::new(AtomicBool::new(false)),
+                response: None,
+                cancelled: Arc::clone(&self.held_cancelled),
+            });
+        }
+        Ok(ControllableHttpHandle {
+            ready: Arc::clone(&self.sibling_ready),
+            response: Some(HttpResponse {
+                status_code: HttpStatusCode::OK,
+                body: completed_response_json(r#"{"outcome":1,"context_delta":["sibling-http"]}"#),
+            }),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        })
+    }
+}
+
+/// Bound to `spec/features/adapter-llm.feature` (`@ALLM-10`).
+#[test]
+fn allm_10_concurrent_open_responses_worker_cancels_active_job_while_sibling_succeeds() {
+    let setup = default_config().zip(
+        fan_out_join(
+            CapabilityId::const_new::<1>(),
+            vec![CapabilityId::const_new::<2>(), CapabilityId::const_new::<3>()],
+            CapabilityId::const_new::<4>(),
+        )
+        .ok(),
+    );
+
+    let checked = setup.and_then(|(cfg, workflow)| {
+        let held_cancelled = Arc::new(AtomicBool::new(false));
+        let sibling_ready = Arc::new(AtomicBool::new(false));
+        let spawner = CancelScenarioHttpSpawner {
+            held_cancelled: Arc::clone(&held_cancelled),
+            sibling_ready: Arc::clone(&sibling_ready),
+        };
+        let worker = ConcurrentOpenResponsesWorkerPort::new(cfg, spawner, Vec::new());
+
+        let mut coord = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            worker,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        drop(
+            coord
+                .start_session(
+                    SessionId::const_new::<100>(),
+                    workflow,
+                    Context::empty(),
+                    GuardTag::const_new::<1>(),
+                )
+                .ok()?,
+        );
+
+        let blocked = drive_until_blocked(&mut coord, 32)?;
+        assert!(matches!(
+            blocked,
+            TickOutcome::Blocked(counts)
+                if counts.admitted().as_usize() == 2 && counts.queued().as_usize() == 0
+        ));
+        assert_eq!(
+            coord.view().job(JobId::const_new::<2>()).map(|r| r.phase),
+            Some(JobPhase::Running)
+        );
+        assert_eq!(
+            coord.view().job(JobId::const_new::<3>()).map(|r| r.phase),
+            Some(JobPhase::Running)
+        );
+
+        // Cancel Job 2 while both HTTP exchanges are Running, then release sibling Job 3.
+        drop(coord.request_cancel(JobId::const_new::<2>()).ok()?);
+        assert!(held_cancelled.load(Ordering::Acquire));
+        sibling_ready.store(true, Ordering::Release);
+
+        let terminal = drive_concurrent_until_terminal(&mut coord, Duration::from_secs(5))?;
+        assert_eq!(terminal, TickOutcome::Idle);
+        assert_eq!(
+            coord.view().job(JobId::const_new::<2>()).map(|r| r.phase),
+            Some(JobPhase::Cancelled)
+        );
+        assert_eq!(
+            coord.view().job(JobId::const_new::<3>()).map(|r| r.phase),
+            Some(JobPhase::Succeeded)
+        );
+        assert_eq!(coord.view().admission_count(), 0);
+        Some(())
+    });
+    assert_eq!(checked, Some(()));
 }
