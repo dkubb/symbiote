@@ -5,12 +5,15 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use symbiote_petri::{
-    InputPort, MAX_PLACES, MAX_TRANSITIONS, PetriNet, PetriNetError, PlaceId, Transition,
-    TransitionError, TransitionId, WorkflowNet, WorkflowNetError,
+    InputPort, MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS, PetriNet,
+    PetriNetError, PlaceId, Transition, TransitionError, TransitionId, WorkflowNet,
+    WorkflowNetError,
 };
 
 const _: () = assert!(PETRI_MAX_PLACES == MAX_PLACES);
 const _: () = assert!(PETRI_MAX_TRANSITIONS == MAX_TRANSITIONS);
+const _: () = assert!(PETRI_MAX_INPUT_PORTS == MAX_INPUT_PORTS);
+const _: () = assert!(PETRI_MAX_OUTPUT_PLACES == MAX_OUTPUT_PLACES);
 
 verin::verus! {
     /// Local mirror of `symbiote_petri::MAX_PLACES` verified against it at compile time.
@@ -18,6 +21,15 @@ verin::verus! {
 
     /// Local mirror of `symbiote_petri::MAX_TRANSITIONS` verified against it at compile time.
     pub const PETRI_MAX_TRANSITIONS: usize = 256;
+
+    /// Local mirror of `symbiote_petri::MAX_INPUT_PORTS` verified against it at compile time.
+    pub const PETRI_MAX_INPUT_PORTS: usize = 64;
+
+    /// Local mirror of `symbiote_petri::MAX_OUTPUT_PLACES` verified against it at compile time.
+    pub const PETRI_MAX_OUTPUT_PLACES: usize = 64;
+
+    /// Maximum number of parallel branches permitted in [`fan_out_join`].
+    pub const MAX_FAN_OUT_BRANCHES: usize = 64;
 
     /// Compute the exact `Place` count needed for `sequence(steps)`, or `None` when
     /// `step_count` is zero or exceeds `PetriNet` place or transition capacity.
@@ -42,6 +54,34 @@ verin::verus! {
         }
         Some(step_count + 1)
     }
+
+    /// Compute the exact `Place` count needed for [`fan_out_join`], or `None` when
+    /// `branch_count` is zero or exceeds port, place, or transition bounds.
+    #[inline]
+    #[must_use]
+    pub fn fan_out_join_place_count(branch_count: usize) -> (out: Option<usize>)
+        ensures
+            out matches Some(places) ==> (
+                branch_count >= 1
+                && branch_count <= PETRI_MAX_INPUT_PORTS
+                && branch_count <= PETRI_MAX_OUTPUT_PLACES
+                && places == 2 * branch_count + 2
+                && places <= PETRI_MAX_PLACES
+                && branch_count + 2 <= PETRI_MAX_TRANSITIONS
+            ),
+            out.is_none() ==> (
+                branch_count == 0
+                || branch_count > PETRI_MAX_INPUT_PORTS
+                || branch_count > PETRI_MAX_OUTPUT_PLACES
+                || 2 * branch_count + 2 > PETRI_MAX_PLACES
+                || branch_count + 2 > PETRI_MAX_TRANSITIONS
+            ),
+    {
+        if branch_count == 0 || branch_count > MAX_FAN_OUT_BRANCHES {
+            return None;
+        }
+        Some(2 * branch_count + 2)
+    }
 }
 
 /// Rejection returned when a pure `WorkflowNet` combinator receives invalid input or exceeds bounds.
@@ -49,11 +89,20 @@ verin::verus! {
 pub enum CombinatorError {
     /// `sequence` received an empty action list.
     EmptySteps,
+    /// `fan_out_join` received an empty branch list.
+    EmptyBranches,
     /// Combinator requires more than `MAX_PLACES` places.
     PlaceLimitExceeded {
         /// Required `Place` count.
         required: usize,
         /// Maximum permitted `Place` count.
+        max: usize,
+    },
+    /// Combinator branch count exceeds the maximum permitted by port or transition bounds.
+    BranchLimitExceeded {
+        /// Supplied branch count.
+        count: usize,
+        /// Maximum permitted branch count.
         max: usize,
     },
     /// Underlying `Transition` construction rejected a generated transition.
@@ -68,8 +117,12 @@ impl fmt::Display for CombinatorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptySteps => f.write_str("sequence combinator requires at least one action"),
+            Self::EmptyBranches => f.write_str("branching combinator requires at least one branch"),
             Self::PlaceLimitExceeded { required, max } => {
                 write!(f, "combinator requires {required} places, exceeding maximum {max}")
+            }
+            Self::BranchLimitExceeded { count, max } => {
+                write!(f, "combinator branch count {count} exceeds maximum {max}")
             }
             Self::Transition(err) => write!(f, "transition validation failed: {err}"),
             Self::PetriNet(err) => write!(f, "petri net validation failed: {err}"),
@@ -145,6 +198,76 @@ pub fn sequence<A>(steps: Vec<A>) -> Result<WorkflowNet<A>, CombinatorError> {
     })
 }
 
+/// Construct a fork-join `WorkflowNet` fanning out from `starter` into parallel `branches`
+/// and rejoining into `joiner -> exit` in declared branch order.
+///
+/// Every input port uses `PortKind::Dependency` with no guard.
+///
+/// # Errors
+///
+/// Returns [`CombinatorError::EmptyBranches`] when `branches` is empty, or
+/// [`CombinatorError::BranchLimitExceeded`] when `branches.len() > MAX_FAN_OUT_BRANCHES`.
+pub fn fan_out_join<A>(
+    starter: A,
+    branches: Vec<A>,
+    joiner: A,
+) -> Result<WorkflowNet<A>, CombinatorError> {
+    if branches.is_empty() {
+        return Err(CombinatorError::EmptyBranches);
+    }
+    let branch_count = branches.len();
+    let Some(place_count) = fan_out_join_place_count(branch_count) else {
+        return Err(CombinatorError::BranchLimitExceeded {
+            count: branch_count,
+            max: MAX_FAN_OUT_BRANCHES,
+        });
+    };
+
+    let places: Vec<PlaceId> = (1..=place_count).map(place_id).collect();
+    let entry = place_id(1);
+    let exit = place_id(place_count);
+    let starter_outputs: Vec<PlaceId> =
+        (0..branch_count).map(|idx| place_id(2 + 2 * idx)).collect();
+    let join_inputs: Vec<InputPort> =
+        (0..branch_count).map(|idx| InputPort::dependency(place_id(3 + 2 * idx), None)).collect();
+
+    let starter_res = Transition::try_atomic(
+        transition_id(1),
+        vec![InputPort::dependency(entry, None)],
+        starter_outputs,
+        starter,
+    );
+    let branch_res: Result<Vec<Transition<A>>, TransitionError> = branches
+        .into_iter()
+        .enumerate()
+        .map(|(idx, action)| {
+            Transition::try_atomic(
+                transition_id(2 + idx),
+                vec![InputPort::dependency(place_id(2 + 2 * idx), None)],
+                vec![place_id(3 + 2 * idx)],
+                action,
+            )
+        })
+        .collect();
+    let joiner_res =
+        Transition::try_atomic(transition_id(2 + branch_count), join_inputs, vec![exit], joiner);
+
+    starter_res
+        .and_then(|start_tr| {
+            branch_res.and_then(|branch_trs| {
+                joiner_res.map(|join_tr| {
+                    let mut transitions = Vec::with_capacity(branch_count + 2);
+                    transitions.push(start_tr);
+                    transitions.extend(branch_trs);
+                    transitions.push(join_tr);
+                    transitions
+                })
+            })
+        })
+        .map_err(CombinatorError::Transition)
+        .and_then(|transitions| build_workflow(places, transitions, entry, exit, Vec::new()))
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::string::ToString;
@@ -156,7 +279,10 @@ mod tests {
         TransitionError, TransitionId, WorkflowNetError,
     };
 
-    use super::{CombinatorError, sequence, sequence_place_count};
+    use super::{
+        CombinatorError, MAX_FAN_OUT_BRANCHES, fan_out_join, fan_out_join_place_count, sequence,
+        sequence_place_count,
+    };
 
     mod combinator_error {
         use super::*;
@@ -165,10 +291,16 @@ mod tests {
         fn formats_every_variant_clearly() {
             let p1 = PlaceId::const_new::<1>();
             assert!(CombinatorError::EmptySteps.to_string().contains("at least one"));
+            assert!(CombinatorError::EmptyBranches.to_string().contains("at least one branch"));
             assert!(
                 CombinatorError::PlaceLimitExceeded { required: 257, max: MAX_PLACES }
                     .to_string()
                     .contains("257")
+            );
+            assert!(
+                CombinatorError::BranchLimitExceeded { count: 65, max: MAX_FAN_OUT_BRANCHES }
+                    .to_string()
+                    .contains("65")
             );
             assert!(
                 CombinatorError::Transition(TransitionError::EmptyInputs)
@@ -252,6 +384,122 @@ mod tests {
             );
         }
     }
+
+    mod fan_out_join_place_count {
+        use super::*;
+
+        #[test]
+        fn accepts_valid_branch_counts_and_rejects_zero_or_overflow() {
+            assert_eq!(fan_out_join_place_count(0), None);
+            assert_eq!(fan_out_join_place_count(1), Some(4));
+            assert_eq!(fan_out_join_place_count(3), Some(8));
+            assert_eq!(
+                fan_out_join_place_count(MAX_FAN_OUT_BRANCHES),
+                Some(2 * MAX_FAN_OUT_BRANCHES + 2)
+            );
+            assert_eq!(fan_out_join_place_count(MAX_FAN_OUT_BRANCHES + 1), None);
+            assert_eq!(fan_out_join_place_count(usize::MAX), None);
+        }
+    }
+
+    mod fan_out_join {
+        use super::*;
+
+        #[test]
+        fn forks_and_rejoins_in_declared_branch_order() {
+            let checked =
+                fan_out_join("split", vec!["left", "middle", "right"], "merge").map(|wf| {
+                    assert_eq!(wf.net().places().len(), 8);
+                    assert_eq!(wf.net().transitions().len(), 5);
+                    assert_eq!(wf.entry(), PlaceId::const_new::<1>());
+                    assert_eq!(wf.exit(), PlaceId::const_new::<8>());
+                    assert_eq!(wf.terminals(), []);
+
+                    let join_checked =
+                        wf.net().transition(TransitionId::const_new::<5>()).map(|join_tr| {
+                            let input_places: Vec<PlaceId> = join_tr
+                                .inputs()
+                                .iter()
+                                .map(symbiote_petri::InputPort::place)
+                                .collect();
+                            assert_eq!(
+                                input_places,
+                                vec![
+                                    PlaceId::const_new::<3>(),
+                                    PlaceId::const_new::<5>(),
+                                    PlaceId::const_new::<7>(),
+                                ]
+                            );
+                            assert!(
+                                join_tr
+                                    .inputs()
+                                    .iter()
+                                    .all(|port| port.kind() == PortKind::Dependency)
+                            );
+                        });
+                    assert_eq!(join_checked, Some(()));
+
+                    // Fire starter, then fire branches in reverse order, then join.
+                    // Joiner consumed tokens must still follow declared branch order [left, middle, right].
+                    let g = GuardTag::const_new::<1>();
+                    let start_tok = ColoredToken::new(1u64, 1u64, g);
+                    let left_tok = ColoredToken::new(2u64, 10u64, g);
+                    let mid_tok = ColoredToken::new(3u64, 20u64, g);
+                    let right_tok = ColoredToken::new(4u64, 30u64, g);
+                    let joined_tok = ColoredToken::new(5u64, 40u64, g);
+
+                    let m0 = wf.initial_marking(start_tok);
+                    let fired = wf
+                        .fire(&m0, TransitionId::const_new::<1>(), &[0], &start_tok)
+                        .and_then(|r| {
+                            wf.fire(r.marking(), TransitionId::const_new::<4>(), &[0], &right_tok)
+                        })
+                        .and_then(|r| {
+                            wf.fire(r.marking(), TransitionId::const_new::<3>(), &[0], &mid_tok)
+                        })
+                        .and_then(|r| {
+                            wf.fire(r.marking(), TransitionId::const_new::<2>(), &[0], &left_tok)
+                        })
+                        .and_then(|r| {
+                            wf.fire(
+                                r.marking(),
+                                TransitionId::const_new::<5>(),
+                                &[0, 0, 0],
+                                &joined_tok,
+                            )
+                        });
+                    assert_eq!(
+                        fired.map(|r| (r.consumed().to_vec(), r.marking().count_at(wf.exit()))),
+                        Ok((vec![left_tok, mid_tok, right_tok], 1))
+                    );
+                });
+            assert_eq!(checked, Ok(()));
+        }
+
+        #[test]
+        fn accepts_maximum_branches_and_rejects_empty_or_oversized() {
+            assert_eq!(
+                fan_out_join("start", Vec::<&str>::new(), "join"),
+                Err(CombinatorError::EmptyBranches)
+            );
+
+            let max_branches: Vec<usize> = (0..MAX_FAN_OUT_BRANCHES).collect();
+            let max_wf = fan_out_join(0usize, max_branches, 999usize);
+            assert_eq!(
+                max_wf.as_ref().map(|wf| (wf.net().places().len(), wf.net().transitions().len())),
+                Ok((2 * MAX_FAN_OUT_BRANCHES + 2, MAX_FAN_OUT_BRANCHES + 2))
+            );
+
+            let too_many: Vec<usize> = (0..=MAX_FAN_OUT_BRANCHES).collect();
+            assert_eq!(
+                fan_out_join(0usize, too_many, 999usize),
+                Err(CombinatorError::BranchLimitExceeded {
+                    count: MAX_FAN_OUT_BRANCHES + 1,
+                    max: MAX_FAN_OUT_BRANCHES,
+                })
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -259,9 +507,12 @@ mod proptests {
     use alloc::vec::Vec;
 
     use proptest::prelude::*;
-    use symbiote_petri::MAX_PLACES;
+    use symbiote_petri::{MAX_PLACES, PortKind};
 
-    use super::{CombinatorError, sequence, sequence_place_count};
+    use super::{
+        CombinatorError, MAX_FAN_OUT_BRANCHES, fan_out_join, fan_out_join_place_count, sequence,
+        sequence_place_count,
+    };
 
     mod sequence_place_count {
         use super::*;
@@ -300,6 +551,66 @@ mod proptests {
                         (wf.net().places().len(), wf.net().transitions().len(), wf.terminals().len())
                     });
                     prop_assert_eq!(counts, Ok((len + 1, len, 0)));
+                }
+            }
+        }
+    }
+
+    mod fan_out_join_place_count {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_exact_branch_bounds(count in 0usize..=90) {
+                let expected = (1..=MAX_FAN_OUT_BRANCHES)
+                    .contains(&count)
+                    .then_some(2 * count + 2);
+                prop_assert_eq!(fan_out_join_place_count(count), expected);
+            }
+        }
+    }
+
+    mod fan_out_join {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn preserves_branch_count_and_dependency_join_order(
+                len in prop_oneof![
+                    Just(0usize),
+                    1usize..=MAX_FAN_OUT_BRANCHES,
+                    (MAX_FAN_OUT_BRANCHES + 1)..=80usize
+                ]
+            ) {
+                let branches: Vec<usize> = (1..=len).collect();
+                let result = fan_out_join(0usize, branches, usize::MAX);
+                if len == 0 {
+                    prop_assert_eq!(result, Err(CombinatorError::EmptyBranches));
+                } else if len > MAX_FAN_OUT_BRANCHES {
+                    prop_assert_eq!(
+                        result,
+                        Err(CombinatorError::BranchLimitExceeded {
+                            count: len,
+                            max: MAX_FAN_OUT_BRANCHES,
+                        })
+                    );
+                } else {
+                    let summary = result.map(|wf| {
+                        let join_tr = &wf.net().transitions()[len + 1];
+                        let all_dep = join_tr.inputs().iter().all(|p| p.kind() == PortKind::Dependency);
+                        let places_strictly_increasing = join_tr
+                            .inputs()
+                            .windows(2)
+                            .all(|w| w[0].place() < w[1].place());
+                        (
+                            wf.net().places().len(),
+                            wf.net().transitions().len(),
+                            join_tr.inputs().len(),
+                            all_dep,
+                            places_strictly_increasing,
+                        )
+                    });
+                    prop_assert_eq!(summary, Ok((2 * len + 2, len + 2, len, true, true)));
                 }
             }
         }

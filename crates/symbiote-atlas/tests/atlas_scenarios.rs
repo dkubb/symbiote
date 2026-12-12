@@ -5,11 +5,12 @@
 use std::error::Error;
 
 use symbiote_atlas::{
-    CombinatorError, Pattern, PatternId, PatternVersion, pattern_json_schema, sequence,
-    sequence_place_count,
+    CombinatorError, MAX_FAN_OUT_BRANCHES, Pattern, PatternId, PatternVersion, fan_out_join,
+    fan_out_join_place_count, pattern_json_schema, sequence, sequence_place_count,
 };
 use symbiote_petri::{
-    GuardTag, InputPort, MAX_PLACES, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
+    ColoredToken, GuardTag, InputPort, MAX_PLACES, PetriNet, PlaceId, PortKind, Transition,
+    TransitionId, WorkflowNet,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -161,5 +162,45 @@ fn atlas_07_sequence_combinator_and_bounds() -> TestResult {
         sequence((0..MAX_PLACES).collect()),
         Err(CombinatorError::PlaceLimitExceeded { required: MAX_PLACES + 1, max: MAX_PLACES })
     );
+    Ok(())
+}
+
+/// Scenario `@ATLAS-08`: `fan_out_join` forks parallel branches and rejoins in declared branch order.
+#[test]
+fn atlas_08_fan_out_join_combinator_and_order() -> TestResult {
+    assert_eq!(fan_out_join_place_count(3), Some(8));
+    assert_eq!(
+        fan_out_join("start", Vec::<&str>::new(), "join"),
+        Err(CombinatorError::EmptyBranches)
+    );
+    assert_eq!(
+        fan_out_join(0usize, (0..=MAX_FAN_OUT_BRANCHES).collect(), 1usize),
+        Err(CombinatorError::BranchLimitExceeded {
+            count: MAX_FAN_OUT_BRANCHES + 1,
+            max: MAX_FAN_OUT_BRANCHES,
+        })
+    );
+
+    let wf = fan_out_join("dispatch", vec!["a", "b", "c"], "combine")?;
+    assert_eq!(wf.net().places().len(), 8);
+    assert_eq!(wf.net().transitions().len(), 5);
+
+    let join_tr = wf.net().transition(TransitionId::const_new::<5>()).ok_or("missing joiner")?;
+    assert!(join_tr.inputs().iter().all(|p| p.kind() == PortKind::Dependency));
+
+    let g = GuardTag::const_new::<1>();
+    let t0 = ColoredToken::new(1u64, 0u64, g);
+    let ta = ColoredToken::new(2u64, 10u64, g);
+    let tb = ColoredToken::new(3u64, 20u64, g);
+    let tc = ColoredToken::new(4u64, 30u64, g);
+    let tout = ColoredToken::new(5u64, 40u64, g);
+
+    let m1 = wf.fire(&wf.initial_marking(t0), TransitionId::const_new::<1>(), &[0], &t0)?;
+    let m2 = wf.fire(m1.marking(), TransitionId::const_new::<4>(), &[0], &tc)?;
+    let m3 = wf.fire(m2.marking(), TransitionId::const_new::<2>(), &[0], &ta)?;
+    let m4 = wf.fire(m3.marking(), TransitionId::const_new::<3>(), &[0], &tb)?;
+    let m5 = wf.fire(m4.marking(), TransitionId::const_new::<5>(), &[0, 0, 0], &tout)?;
+    assert_eq!(m5.consumed(), &[ta, tb, tc]);
+    assert_eq!(m5.marking().count_at(wf.exit()), 1);
     Ok(())
 }

@@ -52,3 +52,10 @@ Feature: Externalized WorkflowNet Pattern Catalog and Combinators
       And length 255 succeeds at MAX_PLACES
       And length 0 fails with EmptySteps
       And length 256 fails with PlaceLimitExceeded
+
+    @ATLAS-08
+    Scenario: fan_out_join forks parallel branches and rejoins in declared branch order
+      Given a starter action, three parallel branch actions, and a joiner action
+      When fan_out_join builds the WorkflowNet and branches fire out of order
+      Then the joiner consumes Dependency tokens in declared branch order
+      And empty or oversized branch lists fail with EmptyBranches or BranchLimitExceeded

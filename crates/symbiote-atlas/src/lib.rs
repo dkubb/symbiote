@@ -13,7 +13,10 @@ mod combinators;
 mod id;
 mod pattern;
 
-pub use crate::combinators::{CombinatorError, sequence, sequence_place_count};
+pub use crate::combinators::{
+    CombinatorError, MAX_FAN_OUT_BRANCHES, fan_out_join, fan_out_join_place_count, sequence,
+    sequence_place_count,
+};
 pub use crate::id::{PatternId, PatternVersion};
 pub use crate::pattern::Pattern;
 #[cfg(feature = "schemars")]
