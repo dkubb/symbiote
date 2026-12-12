@@ -9,6 +9,7 @@ use core::ops::Deref;
 
 use serde_json::Value;
 
+use crate::envelope::provider_response_json_schema;
 use crate::runner::{CommandArgs, CommandSpec, CommandStdin, ProgramName, WorkingDir};
 
 /// Maximum number of additional provider-specific CLI arguments permitted in [`ExtraCliArgs`].
@@ -266,9 +267,11 @@ impl core::error::Error for CliGatewayError {}
 ///
 /// - For [`CliProviderKind::Agy`], uses `--sandbox --output-format json --mode plan`
 ///   under [`CliExecutionMode::ReadOnly`] or `--mode auto` under
-///   [`CliExecutionMode::WorkspaceWrite`], and passes `--print=<prompt>` with
-///   empty `stdin` so leading `-` values are never parsed as flags and `stdin`
-///   closes immediately.
+///   [`CliExecutionMode::WorkspaceWrite`], attaches `--json-schema` carrying the
+///   compact [`provider_response_json_schema`] JSON so `agy` natively enforces
+///   the structured `ProviderResponseDto` shape, and passes `--print=<prompt>`
+///   with empty `stdin` so leading `-` values are never parsed as flags and
+///   `stdin` closes immediately.
 /// - For [`CliProviderKind::Codex`], uses
 ///   `exec --json --ephemeral --sandbox read-only --color never` under
 ///   [`CliExecutionMode::ReadOnly`] or `--sandbox workspace-write` under
@@ -285,6 +288,7 @@ pub fn build_command_spec(config: &CliProviderConfig, prompt: &PromptText) -> Co
             (
                 CommandArgs::from_provider_parts(
                     ["--sandbox", "--output-format", "json", "--mode", mode_arg],
+                    Some(("--json-schema", provider_response_json_schema().to_string())),
                     config.model.as_ref(),
                     &config.extra_args,
                     format!("--print={}", prompt.as_str()),
@@ -300,6 +304,7 @@ pub fn build_command_spec(config: &CliProviderConfig, prompt: &PromptText) -> Co
             (
                 CommandArgs::from_provider_parts(
                     ["exec", "--json", "--ephemeral", "--sandbox", sandbox_arg, "--color", "never"],
+                    None,
                     config.model.as_ref(),
                     &config.extra_args,
                     "-".to_owned(),
@@ -740,6 +745,8 @@ mod tests {
                     agy_cfg.extra_args = agy_extra;
                     agy_cfg.working_dir = Some(dir);
 
+                    let expected_schema =
+                        crate::envelope::provider_response_json_schema().to_string();
                     let agy_spec = build_command_spec(&agy_cfg, &dash_prompt);
                     assert_eq!(agy_spec.program.as_str(), "agy");
                     assert_eq!(
@@ -750,6 +757,8 @@ mod tests {
                             "json",
                             "--mode",
                             "plan",
+                            "--json-schema",
+                            expected_schema.as_str(),
                             "--model",
                             "gemini-3.1-pro",
                             "--print-timeout",
@@ -790,8 +799,14 @@ mod tests {
 
                     let minimal_agy = build_command_spec(&CliProviderConfig::agy(), &hi);
                     assert!(!minimal_agy.args.iter().any(|arg| arg == "--model"));
+                    assert_eq!(minimal_agy.args.get(5).map(String::as_str), Some("--json-schema"));
+                    assert_eq!(
+                        minimal_agy.args.get(6).map(String::as_str),
+                        Some(expected_schema.as_str())
+                    );
                     let minimal_codex = build_command_spec(&CliProviderConfig::codex(), &hi);
                     assert!(!minimal_codex.args.iter().any(|arg| arg == "--model"));
+                    assert!(!minimal_codex.args.iter().any(|arg| arg == "--json-schema"));
                 },
             );
             assert_eq!(checked, Some(()));
@@ -800,13 +815,23 @@ mod tests {
         #[test]
         fn builds_workspace_write_agy_and_codex_invocations() {
             let checked = PromptText::from_str("hi").ok().map(|hi| {
+                let expected_schema = crate::envelope::provider_response_json_schema().to_string();
                 let agy_write_spec = build_command_spec(
                     &CliProviderConfig::agy().with_execution_mode(CliExecutionMode::WorkspaceWrite),
                     &hi,
                 );
                 assert_eq!(
                     agy_write_spec.args.as_slice(),
-                    &["--sandbox", "--output-format", "json", "--mode", "auto", "--print=hi"]
+                    &[
+                        "--sandbox",
+                        "--output-format",
+                        "json",
+                        "--mode",
+                        "auto",
+                        "--json-schema",
+                        expected_schema.as_str(),
+                        "--print=hi",
+                    ]
                 );
                 assert_eq!(agy_write_spec.stdin.as_str(), "");
 
@@ -846,7 +871,7 @@ mod tests {
                 agy_cfg.model = Some(model.clone());
                 agy_cfg.extra_args = extra.clone();
                 let agy_spec = build_command_spec(&agy_cfg, &prompt);
-                assert_eq!(agy_spec.args.len(), 5 + 2 + MAX_EXTRA_CLI_ARGS + 1);
+                assert_eq!(agy_spec.args.len(), 5 + 2 + 2 + MAX_EXTRA_CLI_ARGS + 1);
                 assert_eq!(agy_spec.stdin.as_str(), "");
 
                 let mut codex_cfg = CliProviderConfig::codex();
@@ -1086,12 +1111,21 @@ mod proptests {
                     let model = model_raw.and_then(|m| ModelName::try_new(m).ok());
                     let mut agy_cfg = CliProviderConfig::agy().with_execution_mode(mode);
                     agy_cfg.model.clone_from(&model);
+                    let expected_schema = crate::envelope::provider_response_json_schema().to_string();
                     let agy_spec = build_command_spec(&agy_cfg, &prompt);
                     prop_assert_eq!(agy_spec.program.as_str(), "agy");
                     prop_assert_eq!(agy_spec.stdin.as_str(), "");
                     prop_assert_eq!(
-                        &agy_spec.args.as_slice()[..5],
-                        &["--sandbox", "--output-format", "json", "--mode", expected_agy_mode]
+                        &agy_spec.args.as_slice()[..7],
+                        &[
+                            "--sandbox",
+                            "--output-format",
+                            "json",
+                            "--mode",
+                            expected_agy_mode,
+                            "--json-schema",
+                            expected_schema.as_str(),
+                        ]
                     );
                     let expected_flag = format!("--print={prompt_raw}");
                     prop_assert_eq!(
@@ -1104,6 +1138,7 @@ mod proptests {
                     let codex_spec = build_command_spec(&codex_cfg, &prompt);
                     prop_assert_eq!(codex_spec.program.as_str(), "codex");
                     prop_assert_eq!(codex_spec.stdin.as_str(), prompt_raw.as_str());
+                    prop_assert!(!codex_spec.args.iter().any(|arg| arg == "--json-schema"));
                     prop_assert_eq!(
                         &codex_spec.args.as_slice()[..7],
                         &[

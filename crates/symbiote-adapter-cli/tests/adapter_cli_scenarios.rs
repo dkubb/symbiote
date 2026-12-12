@@ -141,9 +141,12 @@ fn acli_01_coordinator_drives_agy_session_with_pattern_ref_splice() {
 
         let recorded = coord.worker().runner().recorded();
         assert_eq!(recorded.len(), 2);
+        let expected_schema = provider_response_json_schema().to_string();
         for spec in recorded {
             assert_eq!(spec.program.as_str(), "agy");
             assert!(spec.args.iter().any(|arg| arg == "--sandbox"));
+            assert_eq!(spec.args.get(5).map(String::as_str), Some("--json-schema"));
+            assert_eq!(spec.args.get(6).map(String::as_str), Some(expected_schema.as_str()));
             assert!(spec.args.last().is_some_and(|arg| arg.starts_with("--print=")));
             assert_eq!(spec.stdin.as_str(), "");
         }
@@ -404,11 +407,20 @@ fn acli_05_pre_execution_cancel_avoids_spawning_subprocess() {
 #[test]
 fn acli_06_command_spec_uses_path_resolved_binaries_and_safe_prompt_delivery() {
     let checked = PromptText::from_str("--help should not run").ok().map(|prompt| {
+        let expected_schema = provider_response_json_schema().to_string();
         let agy_spec = build_command_spec(&CliProviderConfig::agy(), &prompt);
         assert_eq!(agy_spec.program.as_str(), "agy");
         assert_eq!(
-            &agy_spec.args.as_slice()[..5],
-            &["--sandbox", "--output-format", "json", "--mode", "plan"]
+            &agy_spec.args.as_slice()[..7],
+            &[
+                "--sandbox",
+                "--output-format",
+                "json",
+                "--mode",
+                "plan",
+                "--json-schema",
+                expected_schema.as_str(),
+            ]
         );
         assert_eq!(agy_spec.args.last().map(String::as_str), Some("--print=--help should not run"));
         assert_eq!(agy_spec.stdin.as_str(), "");
@@ -418,8 +430,16 @@ fn acli_06_command_spec_uses_path_resolved_binaries_and_safe_prompt_delivery() {
             &prompt,
         );
         assert_eq!(
-            &agy_write.args.as_slice()[..5],
-            &["--sandbox", "--output-format", "json", "--mode", "auto"]
+            &agy_write.args.as_slice()[..7],
+            &[
+                "--sandbox",
+                "--output-format",
+                "json",
+                "--mode",
+                "auto",
+                "--json-schema",
+                expected_schema.as_str(),
+            ]
         );
         assert_eq!(agy_write.stdin.as_str(), "");
 

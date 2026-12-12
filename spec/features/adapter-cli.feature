@@ -58,7 +58,7 @@ Feature: Local CLI provider adapter for agy and codex
     Scenario: build_command_spec uses PATH-resolved binary names, sandbox modes, and safe instruction delivery
       Given default CliProviderConfig values for agy and codex in ReadOnly and WorkspaceWrite CliExecutionModes
       When build_command_spec formats instruction text starting with a leading hyphen
-      Then agy uses --sandbox --output-format json with --mode plan in ReadOnly, --mode auto in WorkspaceWrite, --print= attachment, and empty stdin
+      Then agy uses --sandbox --output-format json with --mode plan in ReadOnly, --mode auto in WorkspaceWrite, --json-schema carrying provider_response_json_schema, --print= attachment, and empty stdin
       And codex uses exec --json --ephemeral with --sandbox read-only in ReadOnly, --sandbox workspace-write in WorkspaceWrite, and stdin delivery
 
   Rule: Shared structured response schema and instruction rendering remain closed and deterministic

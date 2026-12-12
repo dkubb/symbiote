@@ -224,24 +224,30 @@ impl CommandArgs {
     }
 
     /// Construct [`CommandArgs`] from fixed provider prefix flags, an optional
-    /// validated model, bounded [`crate::provider::ExtraCliArgs`], and one tail argument.
+    /// schema flag pair, an optional validated model, bounded
+    /// [`crate::provider::ExtraCliArgs`], and one tail argument.
     ///
     /// The maximum argument count is verified at compile time against [`MAX_COMMAND_ARGS`].
     #[must_use]
     pub(crate) fn from_provider_parts<const PREFIX: usize>(
         prefix: [&'static str; PREFIX],
+        schema_flag: Option<(&'static str, String)>,
         model: Option<&crate::provider::ModelName>,
         extra: &crate::provider::ExtraCliArgs,
         tail: String,
     ) -> Self {
         const {
             assert!(
-                PREFIX + 2 + crate::provider::MAX_EXTRA_CLI_ARGS < MAX_COMMAND_ARGS,
+                PREFIX + 4 + crate::provider::MAX_EXTRA_CLI_ARGS < MAX_COMMAND_ARGS,
                 "provider command arguments must fit within MAX_COMMAND_ARGS"
             );
         }
-        let mut items = Vec::with_capacity(PREFIX + 2 + extra.len() + 1);
+        let mut items = Vec::with_capacity(PREFIX + 4 + extra.len() + 1);
         items.extend(prefix.into_iter().map(str::to_owned));
+        if let Some((flag, schema)) = schema_flag {
+            items.push(flag.to_owned());
+            items.push(schema);
+        }
         if let Some(model_name) = model {
             items.push("--model".to_owned());
             items.push(model_name.as_str().to_owned());
