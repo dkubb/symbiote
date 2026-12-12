@@ -27,9 +27,15 @@ const CONTEXT_SENSITIVE_SYNONYMS: &[&str] = &[
     "version",
 ];
 
+/// Forbidden personal filesystem prefixes constructed via `concat!` so this
+/// detector file itself stays free of literal personal-path substrings.
+const FORBIDDEN_PERSONAL_PATH_PREFIXES: &[&str] =
+    &[concat!("/", "Users", "/"), concat!("/", "home", "/")];
+
 /// Run all mechanical SDLC ratchet checks against `repo_root`.
 pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
     check_glossary_forbidden_synonyms(repo_root)?;
+    check_no_personal_paths(repo_root)?;
     Ok(())
 }
 
@@ -195,6 +201,34 @@ const fn is_word_or_hyphen_char(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
 }
 
+/// Reject hardcoded macOS and Linux user-home path prefixes across
+/// `crates/`, `apps/`, `spec/`, and `xtask/src/` to keep repository artifacts OSS-safe.
+pub(crate) fn check_no_personal_paths(repo_root: &Path) -> Result<(), String> {
+    for root in ["crates", "apps", "spec", "xtask/src"] {
+        let mut files = Vec::new();
+        collect_files(&repo_root.join(root), &mut files)?;
+        files.sort();
+        for file in files {
+            let content = fs::read_to_string(&file)
+                .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
+            for (line_idx, line) in content.lines().enumerate() {
+                if let Some(prefix) = find_personal_path_in_line(line) {
+                    return Err(format!(
+                        "hardcoded personal path prefix `{prefix}` found in `{}:{}`",
+                        file.display(),
+                        line_idx + 1,
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn find_personal_path_in_line(line: &str) -> Option<&'static str> {
+    FORBIDDEN_PERSONAL_PATH_PREFIXES.iter().copied().find(|prefix| line.contains(prefix))
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -202,8 +236,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        CONTEXT_SENSITIVE_SYNONYMS, check_glossary_forbidden_synonyms,
-        extract_rust_doc_comment_line, find_glossary_synonym_in_line,
+        CONTEXT_SENSITIVE_SYNONYMS, check_glossary_forbidden_synonyms, check_no_personal_paths,
+        extract_rust_doc_comment_line, find_glossary_synonym_in_line, find_personal_path_in_line,
         parse_glossary_forbidden_synonyms,
     };
 
@@ -353,6 +387,47 @@ mod tests {
 
         dir.write("spec/GLOSSARY.md", "# Empty glossary\n")?;
         assert!(check_glossary_forbidden_synonyms(&dir.path).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn personal_path_detector_matches_user_home_prefixes_only() {
+        let mac_path = concat!("let p = \"", "/", "Users", "/alice/project\";");
+        let linux_path = concat!("let p = \"", "/", "home", "/bob/project\";");
+
+        assert_eq!(find_personal_path_in_line(mac_path), Some(concat!("/", "Users", "/")));
+        assert_eq!(find_personal_path_in_line(linux_path), Some(concat!("/", "home", "/")));
+        assert_eq!(find_personal_path_in_line("let p = \"/usr/local/bin/rti\";"), None);
+        assert_eq!(find_personal_path_in_line("let p = \"../relative/path\";"), None);
+        assert_eq!(find_personal_path_in_line("export RTI_BIN=\"${RTI_BIN:-rti}\""), None);
+    }
+
+    #[test]
+    fn personal_path_check_rejects_leaks_across_all_checked_roots() -> Result<(), String> {
+        let dir = TempDir::new("personal-paths")?;
+        dir.write("crates/demo/src/lib.rs", "pub const BIN: &str = \"rti\";\n")?;
+        dir.write("apps/cli/src/main.rs", "fn main() {}\n")?;
+        dir.write("spec/features/demo.feature", "Feature: Demo\n")?;
+        dir.write("xtask/src/main.rs", "fn main() {}\n")?;
+        assert_eq!(check_no_personal_paths(&dir.path), Ok(()));
+
+        let mac_leak = concat!("const P: &str = \"", "/", "Users", "/alice/bin\";\n");
+        let linux_leak = concat!("const P: &str = \"", "/", "home", "/bob/bin\";\n");
+
+        for (rel, payload) in [
+            ("crates/demo/src/lib.rs", mac_leak),
+            ("apps/cli/src/main.rs", linux_leak),
+            ("spec/features/demo.feature", mac_leak),
+            ("xtask/src/main.rs", linux_leak),
+        ] {
+            let clean = TempDir::new("personal-path-case")?;
+            clean.write(rel, payload)?;
+            assert!(
+                check_no_personal_paths(&clean.path).is_err(),
+                "expected personal-path error for `{rel}`"
+            );
+        }
 
         Ok(())
     }
