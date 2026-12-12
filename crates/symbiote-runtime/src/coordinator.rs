@@ -447,6 +447,7 @@ where
         Item: PartialEq,
         C: ContextStoreSink<Item>,
     {
+        self.ensure_event_log_capacity()?;
         self.intern_and_persist_context(initial_context).and_then(|initial_context_id| {
             self.apply_coordinator_command(Command::StartSession {
                 session,
@@ -495,6 +496,7 @@ where
         superseded: JobId,
         evidence_event: EventId,
     ) -> Result<Accepted<Fact>, RuntimeError> {
+        self.ensure_event_log_capacity()?;
         self.env.next_job_id().map_err(RuntimeError::Env).and_then(|replacement| {
             self.apply_coordinator_command(Command::RetryJob {
                 superseded,
@@ -622,6 +624,7 @@ where
         }
 
         if let Some(ready) = self.persisted.view().ready_atomic_transitions().into_iter().next() {
+            self.ensure_event_log_capacity()?;
             return self.env.next_job_id().map_err(RuntimeError::Env).and_then(|job| {
                 self.apply_coordinator_command(Command::CreateJob {
                     scope: ready.scope,
@@ -660,6 +663,7 @@ where
         &mut self,
         ready: ReadyTransition,
     ) -> Result<TickOutcome, RuntimeError> {
+        self.ensure_event_log_capacity()?;
         match self.persisted.view().derive_composite_entry_input(&ready, &self.contexts) {
             Ok(entry) => self
                 .intern_and_persist_context(entry.context)
@@ -3193,6 +3197,93 @@ mod tests {
                 }
                 // Next tick proceeds cleanly instead of wedging.
                 assert_eq!(coord.tick(), Ok(TickOutcome::Idle));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn capacity_prechecks_prevent_context_and_id_mutations_across_entry_points() {
+            use crate::env::RuntimeEnv as _;
+
+            let checked = (|| -> Option<()> {
+                let tag = GuardTag::const_new::<1>();
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+
+                // 1. start_session at capacity 0 leaves contexts untouched.
+                let mut zero_coord = Coordinator {
+                    persisted: super::super::PersistedState::with_max_events(
+                        InMemoryEventLogStore::new(),
+                        0,
+                    ),
+                    catalog: InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    worker: MockWorker::default(),
+                    env: DeterministicEnv::new(),
+                    policy: SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    contexts: ContextStore::<String>::new(),
+                    context_sink: super::super::NoopContextSink,
+                    pending_report: None,
+                    pending_dispatch_failure: None,
+                };
+                let init_ctx = Context::try_new(vec!["goal".to_owned()]).ok()?;
+                assert_eq!(
+                    zero_coord.start_session(
+                        SessionId::const_new::<1>(),
+                        wf.clone(),
+                        init_ctx.clone(),
+                        tag,
+                    ),
+                    Err(RuntimeError::EventLogCapacityExceeded)
+                );
+                assert!(zero_coord.contexts().is_empty());
+
+                // 2. CreateJob and retry_job at capacity 1 do not advance env.next_job_id().
+                let mut atomic_coord = Coordinator {
+                    persisted: super::super::PersistedState::with_max_events(
+                        InMemoryEventLogStore::new(),
+                        1,
+                    ),
+                    catalog: InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    worker: MockWorker::default(),
+                    env: DeterministicEnv::new(),
+                    policy: SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    contexts: ContextStore::<String>::new(),
+                    context_sink: super::super::NoopContextSink,
+                    pending_report: None,
+                    pending_dispatch_failure: None,
+                };
+                atomic_coord
+                    .start_session(SessionId::const_new::<2>(), wf.clone(), init_ctx.clone(), tag)
+                    .ok()?;
+                assert_eq!(atomic_coord.tick(), Err(RuntimeError::EventLogCapacityExceeded));
+                assert_eq!(
+                    atomic_coord.retry_job(JobId::const_new::<1>(), EventId::try_new(1, 1).ok()?),
+                    Err(RuntimeError::EventLogCapacityExceeded)
+                );
+                assert_eq!(atomic_coord.env.next_job_id(), Ok(JobId::const_new::<1>()));
+
+                // 3. EnterComposite at capacity 1 does not intern contexts or advance next_scope_id().
+                let comp_wf = composite_step(wf).ok()?;
+                let mut comp_coord = Coordinator {
+                    persisted: super::super::PersistedState::with_max_events(
+                        InMemoryEventLogStore::new(),
+                        1,
+                    ),
+                    catalog: InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    worker: MockWorker::default(),
+                    env: DeterministicEnv::new(),
+                    policy: SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    contexts: ContextStore::<String>::new(),
+                    context_sink: super::super::NoopContextSink,
+                    pending_report: None,
+                    pending_dispatch_failure: None,
+                };
+                comp_coord
+                    .start_session(SessionId::const_new::<3>(), comp_wf, init_ctx, tag)
+                    .ok()?;
+                assert_eq!(comp_coord.tick(), Err(RuntimeError::EventLogCapacityExceeded));
+                assert_eq!(comp_coord.contexts().len(), 1);
+                assert_eq!(comp_coord.env.next_scope_id(), Ok(ScopeInstanceId::const_new::<2>()));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
