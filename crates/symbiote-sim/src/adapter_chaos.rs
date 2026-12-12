@@ -935,7 +935,6 @@ mod tests {
         /// and `JobRunning` facts whose replay fails `verify_replay_confluence`
         /// with `KernelError::ReplayLogMismatch`.
         #[test]
-        #[ignore = "blocked on T-BUG-CANCEL-CONFLUENCE"]
         fn submitted_phase_cancel_replays_confluently_across_concurrent_job_running() {
             use symbiote_adapter_cli::{CliProviderConfig, CliWorkerPort, FakeProcessRunner};
             use symbiote_atlas::{InMemoryPatternCatalog, sequence};
