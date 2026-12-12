@@ -61,6 +61,7 @@ impl<E> Accepted<E> {
 /// Snapshot of accepted and rejected [`EventId`]s for durable recovery checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct EventLogIdSnapshot {
     accepted: Vec<EventId>,
     rejected: BTreeSet<EventId>,

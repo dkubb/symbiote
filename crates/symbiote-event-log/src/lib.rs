@@ -123,6 +123,7 @@ pub trait CausalRecord {
 /// Admission drops `diagnostic` before minting an `Accepted` fact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct Proposal<E, Diag = ()> {
     /// Proposed unique event identifier.
     pub id: EventId,
@@ -184,6 +185,7 @@ impl<E, Diag> Proposal<E, Diag> {
 /// proposed [`EventId`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub enum Refusal<D> {
     /// Proposed [`EventId`] already exists in the accepted history.
     RepeatedAcceptedId(EventId),
@@ -425,5 +427,28 @@ mod tests {
         assert!(serde_json::from_str::<LocalSeq>("0").is_err());
         assert!(serde_json::from_str::<LocalSeq>("9223372036854775808").is_err());
         Ok(())
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn event_log_wire_types_deny_unknown_fields() {
+        assert!(
+            serde_json::from_str::<crate::EventLogIdSnapshot>(
+                r#"{"accepted":[],"rejected":[],"extra":true}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<crate::Proposal<u8>>(
+                r#"{"id":{"producer":1,"seq":1},"payload":1,"diagnostic":null,"extra":1}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<crate::Refusal<u8>>(
+                r#"{"NonMonotonicProducerCause":{"proposed":{"producer":1,"seq":1},"cause":{"producer":1,"seq":2},"extra":1}}"#
+            )
+            .is_err()
+        );
     }
 }
