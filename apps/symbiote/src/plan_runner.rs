@@ -331,8 +331,15 @@ fn resolve_task_working_dir(
     let Some(worktree) = binding.git_worktree_path() else {
         return Ok(fallback_dir.clone());
     };
-    let dir = WorkingDir::try_new(worktree.as_str().to_owned()).map_err(|err| {
-        AppError::InvalidConfig { field: "git_worktree_path", detail: err.to_string() }
+    let raw_path = Path::new(worktree.as_str());
+    let resolved = if raw_path.is_absolute() {
+        worktree.as_str().to_owned()
+    } else {
+        Path::new(fallback_dir.as_str()).join(raw_path).to_string_lossy().into_owned()
+    };
+    let dir = WorkingDir::try_new(resolved).map_err(|err| AppError::InvalidConfig {
+        field: "git_worktree_path",
+        detail: err.to_string(),
     })?;
     if mode == ExecutionMode::Execute && !Path::new(dir.as_str()).is_dir() {
         let task_label = binding.task_id().map_or("unknown", TaskId::as_str);
@@ -1153,6 +1160,62 @@ tasks:
         }
     }
 
+    mod build_plan_router {
+        use super::*;
+
+        #[test]
+        fn resolves_relative_git_worktree_path_against_plan_directory() {
+            let tmp = TempPlanDir::new("rel-worktree");
+            let checked = (|| -> Option<()> {
+                let nested = tmp.path.join("a");
+                let rel_wt = nested.join("wt-1");
+                fs::create_dir_all(&rel_wt).ok()?;
+                let plan_file = nested.join("plan.yaml");
+                let yaml = "\
+tasks:
+- id: T-REL
+  title: Relative worktree task
+  status: pending
+  git_worktree_path: wt-1
+";
+                fs::write(&plan_file, yaml).ok()?;
+                let plan_path = PlanPath::try_new(plan_file.to_str()?.to_owned()).ok()?;
+                let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+
+                let (_, dry_steps) =
+                    build_plan_router(&plan_path, &compiled, ExecutionMode::DryRun).ok()?;
+                assert_eq!(
+                    dry_steps[0].working_dir.as_ref().map(symbiote_adapter_cli::WorkingDir::as_str),
+                    rel_wt.to_str()
+                );
+
+                let (_, exec_steps) =
+                    build_plan_router(&plan_path, &compiled, ExecutionMode::Execute).ok()?;
+                assert_eq!(
+                    exec_steps[0]
+                        .working_dir
+                        .as_ref()
+                        .map(symbiote_adapter_cli::WorkingDir::as_str),
+                    rel_wt.to_str()
+                );
+
+                // Bare filename without parent resolves relative worktree against `.`.
+                let bare_plan = PlanPath::try_new("plan.yaml".to_owned()).ok()?;
+                let (_, bare_steps) =
+                    build_plan_router(&bare_plan, &compiled, ExecutionMode::DryRun).ok()?;
+                assert_eq!(
+                    bare_steps[0]
+                        .working_dir
+                        .as_ref()
+                        .map(symbiote_adapter_cli::WorkingDir::as_str),
+                    Some("./wt-1")
+                );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
     mod execute_plan_with_spawner {
         use super::*;
 
@@ -1565,7 +1628,9 @@ mod proptests {
     use symbiote_adapter_cli::{FakeProcessRunner, ThreadedProcessSpawner};
     use symbiote_scheduler::Capacity;
 
-    use super::{PlanExecutionOutput, execute_plan_with_spawner};
+    use super::{
+        PlanExecutionOutput, build_plan_router, execute_plan_with_spawner, load_and_compile_plan,
+    };
     use crate::cli::{
         CliProviderChoice, ExecutionMode, MaxBlockedPolls, MaxTicks, OutputFormat, PlanFilterMode,
         PlanPath, PollIntervalMs, ResumeMode, RunPlanOptions,
@@ -1588,6 +1653,42 @@ mod proptests {
     impl Drop for PropPlanDir {
         fn drop(&mut self) {
             drop(fs::remove_dir_all(&self.0));
+        }
+    }
+
+    mod build_plan_router {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(12))]
+
+            #[test]
+            fn resolves_any_relative_worktree_under_plan_parent_dir(
+                wt_name in "wt-[a-z0-9]{1,12}",
+            ) {
+                let tmp = PropPlanDir::new();
+                let plan_dir = tmp.0.join("nested");
+                prop_assert!(fs::create_dir_all(&plan_dir).is_ok());
+                let file_path = plan_dir.join("plan.yaml");
+                let yaml = format!(
+                    "tasks:\n- id: T-1\n  title: Task 1\n  status: pending\n  git_worktree_path: {wt_name}\n"
+                );
+                prop_assert!(fs::write(&file_path, yaml).is_ok());
+                if let Some(raw) = file_path.to_str()
+                    && let Ok(plan_path) = PlanPath::try_new(raw.to_owned())
+                    && let Ok(compiled) = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable)
+                {
+                    let res = build_plan_router(&plan_path, &compiled, ExecutionMode::DryRun);
+                    prop_assert!(res.is_ok());
+                    if let Ok((_, steps)) = res {
+                        let expected = plan_dir.join(&wt_name);
+                        prop_assert_eq!(
+                            steps[0].working_dir.as_ref().map(symbiote_adapter_cli::WorkingDir::as_str),
+                            expected.to_str()
+                        );
+                    }
+                }
+            }
         }
     }
 
