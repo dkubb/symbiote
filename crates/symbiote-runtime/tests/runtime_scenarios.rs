@@ -9,17 +9,19 @@ use symbiote_atlas::{
     fan_out_join, sequence,
 };
 use symbiote_context::{Context, ContextStore};
+use symbiote_event_log::EventId;
 use symbiote_kernel::{
-    CapabilityId, Fact, FailureKind, JobId, JobPhase, ROOT_SCOPE_ID, RetrySafetyEvidence,
-    RevisionId, ScopeInstanceId, SessionId,
+    CapabilityId, ExecutionState, Fact, FailureKind, JobId, JobPhase, ROOT_SCOPE_ID,
+    RetrySafetyEvidence, RevisionId, ScopeInstanceId, SessionId,
 };
 use symbiote_petri::{
     GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
 };
 use symbiote_runtime::{
     ArtifactDigest, ArtifactLookup, ArtifactStatus, ArtifactStore, Coordinator, DeterministicEnv,
-    DispatchedJob, ExpansionProposal, InMemoryArtifactStore, InMemoryEventLogStore, TickKind,
-    TickOutcome, WorkerError, WorkerPort, WorkerReport,
+    DispatchedJob, EventLogSnapshot, EventLogStore, ExpansionProposal, InMemoryArtifactStore,
+    InMemoryEventLogStore, RuntimeError, StoreError, TickKind, TickOutcome, WorkerError,
+    WorkerPort, WorkerReport,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
@@ -606,6 +608,113 @@ fn rt_08_coordinator_surfaces_idle_blocked_and_stuck_dispositions() {
         );
         let stuck_outcome = stuck.tick();
         assert!(matches!(stuck_outcome, Ok(TickOutcome::Stuck(ref toks)) if toks.len() == 1));
+    });
+    assert_eq!(checked, Some(()));
+}
+
+#[derive(Default)]
+struct FailOnceEventLogStore {
+    inner: InMemoryEventLogStore,
+    fail_next_accept: bool,
+    fail_next_reject: bool,
+}
+
+impl FailOnceEventLogStore {
+    fn fail_first_accept_and_reject() -> Self {
+        Self { inner: InMemoryEventLogStore::new(), fail_next_accept: true, fail_next_reject: true }
+    }
+}
+
+impl EventLogStore for FailOnceEventLogStore {
+    fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+        self.inner.load_snapshot()
+    }
+
+    fn persist_accepted(
+        &mut self,
+        event: &symbiote_event_log::Accepted<Fact>,
+    ) -> Result<(), StoreError> {
+        if self.fail_next_accept {
+            self.fail_next_accept = false;
+            return Err(StoreError::Backend("not saved".to_owned()));
+        }
+        self.inner.persist_accepted(event)
+    }
+
+    fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
+        if self.fail_next_reject {
+            self.fail_next_reject = false;
+            return Err(StoreError::Backend("rejection not saved".to_owned()));
+        }
+        self.inner.persist_rejected(id, reason)
+    }
+}
+
+/// Bound to `spec/features/runtime.feature` (`@RT-09`).
+#[test]
+fn rt_09_failed_event_log_persist_leaves_execution_state_unchanged_and_replayable() {
+    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok();
+    let init = Context::try_new(vec!["goal".to_owned()]).ok();
+    let checked = wf.zip(init).map(|(wf, init_ctx)| {
+        let tag = GuardTag::const_new::<1>();
+        let mut coord = Coordinator::new(
+            FailOnceEventLogStore::fail_first_accept_and_reject(),
+            InMemoryPatternCatalog::new(),
+            ScriptedWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+            ContextStore::<String>::new(),
+        );
+
+        let start_err =
+            coord.start_session(SessionId::const_new::<1>(), wf.clone(), init_ctx.clone(), tag);
+        assert_eq!(
+            start_err,
+            Err(RuntimeError::Store(StoreError::Backend("not saved".to_owned())))
+        );
+        assert_eq!(coord.view().session_id(), None);
+        assert!(coord.view().event_log().is_empty());
+        assert_eq!(coord.store().inner.accepted().len(), 0);
+
+        // Failed persist_rejected leaves ExecutionState's rejected set unchanged.
+        assert_eq!(
+            coord.request_cancel(JobId::const_new::<99>()),
+            Err(RuntimeError::Store(StoreError::Backend("rejection not saved".to_owned())))
+        );
+        assert_eq!(coord.view().event_log().rejected().len(), 0);
+        assert_eq!(coord.store().inner.rejected_reasons().len(), 0);
+
+        // Subsequent ticks stay Idle, dispatch zero jobs, and leave persisted history replayable.
+        assert_eq!(coord.tick(), Ok(TickOutcome::Idle));
+        assert_eq!(coord.tick(), Ok(TickOutcome::Idle));
+        assert_eq!(coord.worker().dispatched.len(), 0);
+        assert_eq!(coord.store().inner.accepted().len(), 0);
+        assert_eq!(
+            ExecutionState::replay(coord.store().inner.accepted()).map(|st| st.view().session_id()),
+            Ok(None)
+        );
+
+        // Retrying start_session after the transient store failure succeeds and completes cleanly.
+        assert!(coord.start_session(SessionId::const_new::<1>(), wf, init_ctx, tag).is_ok());
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(coord.worker().dispatched.len(), 1);
+        let job = coord.worker().dispatched[0].job_id;
+        coord.worker_mut().reports.push_back(WorkerReport::Started { job });
+        coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job,
+            outcome: tag,
+            context_delta: vec!["done".to_owned()],
+            expansion: None,
+        });
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+        assert_eq!(
+            ExecutionState::replay(coord.store().inner.accepted())
+                .map(|st| st.view().is_root_exited()),
+            Ok(true)
+        );
     });
     assert_eq!(checked, Some(()));
 }

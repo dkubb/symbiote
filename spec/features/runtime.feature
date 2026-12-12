@@ -83,3 +83,13 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       Then the unstarted Coordinator returns Idle
       And the saturated Coordinator returns Blocked with exact admitted_count and queued_count
       And the unmatched guarded Session returns Stuck containing the UnmatchedDataToken
+
+  Rule: Coordinator mutates ExecutionState only after EventLogStore persistence succeeds
+
+    @RT-09
+    Scenario: Failed EventLogStore persistence leaves ExecutionState unchanged and replayable
+      Given a Coordinator wired with an EventLogStore that fails persist_accepted or persist_rejected
+      When start_session, tick, request_cancel, or retry_job encounters a StoreError
+      Then Coordinator returns RuntimeError::Store without mutating ExecutionState or dispatching unpersisted Jobs
+      And subsequent ticks after a failed start_session stay Idle and keep the persisted EventLog replayable
+      And retrying after the EventLogStore recovers completes the Session with replay parity

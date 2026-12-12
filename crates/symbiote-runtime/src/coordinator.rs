@@ -6,8 +6,8 @@ use symbiote_atlas::PatternCatalog;
 use symbiote_context::{Context, ContextError, ContextId, ContextStore};
 use symbiote_event_log::{Accepted, EventId, ProducerId, Proposal, Refusal};
 use symbiote_kernel::{
-    CapabilityId, Command, ExecutionState, ExecutionView, Fact, FailureKind, JobId, KernelError,
-    KernelToken, ReadyTransition, SessionId, UnmatchedDataToken,
+    CapabilityId, Command, ExecutionView, Fact, FailureKind, JobId, KernelError, KernelToken,
+    ReadyTransition, SessionId, UnmatchedDataToken,
 };
 use symbiote_petri::{GuardTag, PortKind, WorkflowNet};
 use symbiote_scheduler::{
@@ -18,6 +18,107 @@ use crate::domain::TickKind;
 use crate::env::{EnvError, RuntimeEnv};
 use crate::event_store::{EventLogStore, StoreError};
 use crate::worker::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};
+
+mod persisted {
+    use symbiote_context::{ContextStore, EffectiveInput};
+    use symbiote_event_log::{Accepted, EventId, Proposal, Refusal};
+    use symbiote_kernel::{
+        CapabilityId, Command, ExecutionState, ExecutionView, Fact, JobId, KernelError,
+    };
+
+    use crate::coordinator::RuntimeError;
+    use crate::event_store::EventLogStore;
+
+    /// Atomic persistence boundary coupling [`ExecutionState`] with [`EventLogStore`].
+    ///
+    /// Keeping `state` and `store` private inside this module prevents
+    /// `Coordinator` methods from mutating `ExecutionState` unless the
+    /// corresponding `EventLogStore` write succeeds first.
+    #[derive(Debug)]
+    pub(super) struct PersistedState<S> {
+        state: ExecutionState,
+        store: S,
+    }
+
+    impl<S> PersistedState<S> {
+        #[inline]
+        #[must_use]
+        pub(super) const fn new(store: S) -> Self {
+            Self { state: ExecutionState::new(), store }
+        }
+
+        #[inline]
+        #[must_use]
+        pub(super) const fn view(&self) -> ExecutionView<'_> {
+            self.state.view()
+        }
+
+        #[inline]
+        #[must_use]
+        pub(super) const fn store(&self) -> &S {
+            &self.store
+        }
+
+        #[cfg(test)]
+        #[inline]
+        #[must_use]
+        pub(super) const fn store_mut(&mut self) -> &mut S {
+            &mut self.store
+        }
+
+        pub(super) fn derive_effective_input<Item: Clone + Eq>(
+            &self,
+            job: JobId,
+            contexts: &ContextStore<Item>,
+        ) -> Result<EffectiveInput<CapabilityId, Item>, KernelError> {
+            self.state.derive_effective_input(job, contexts)
+        }
+    }
+
+    pub(super) enum PersistedOutcome {
+        Accepted(Accepted<Fact>),
+        Refused { id: EventId, refusal: Refusal<KernelError> },
+    }
+
+    impl<S: EventLogStore> PersistedState<S> {
+        pub(super) fn recover(store: S) -> Result<Self, RuntimeError> {
+            store.load_snapshot().map_err(RuntimeError::Store).and_then(|snapshot| {
+                ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel).and_then(
+                    |mut state| {
+                        for &rejected_id in &snapshot.rejected {
+                            if state.restore_rejected(rejected_id).is_err() {
+                                return Err(RuntimeError::SnapshotConflict(rejected_id));
+                            }
+                        }
+                        Ok(Self { state, store })
+                    },
+                )
+            })
+        }
+
+        pub(super) fn apply_and_persist<Diag>(
+            &mut self,
+            proposal: Proposal<Command, Diag>,
+        ) -> Result<PersistedOutcome, RuntimeError> {
+            let event_id = proposal.id();
+            let store = &mut self.store;
+            self.state
+                .apply_with_persist(proposal, |decision| match decision {
+                    Ok(accepted) => store.persist_accepted(accepted).map_err(RuntimeError::Store),
+                    Err((rejected_id, refusal)) => {
+                        let reason = refusal.to_string();
+                        store.persist_rejected(rejected_id, &reason).map_err(RuntimeError::Store)
+                    }
+                })
+                .map(|outcome| match outcome {
+                    Ok(accepted) => PersistedOutcome::Accepted(accepted),
+                    Err(refusal) => PersistedOutcome::Refused { id: event_id, refusal },
+                })
+        }
+    }
+}
+
+use persisted::{PersistedOutcome, PersistedState};
 
 /// Canonical [`ProducerId`] used by [`Coordinator`] for coordinator-originated proposals.
 pub const COORDINATOR_PRODUCER: ProducerId = ProducerId::const_new::<1>();
@@ -118,8 +219,7 @@ impl TickOutcome {
 /// `EventLogStore`, `PatternCatalog`, `WorkerPort`, and `RuntimeEnv`.
 #[derive(Debug)]
 pub struct Coordinator<Item, S, P, W, E, R = CausalFifoRanker> {
-    state: ExecutionState,
-    store: S,
+    persisted: PersistedState<S>,
     catalog: P,
     worker: W,
     env: E,
@@ -139,14 +239,14 @@ impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R> {
         policy: SchedulerPolicy<R>,
         contexts: ContextStore<Item>,
     ) -> Self {
-        Self { state: ExecutionState::new(), store, catalog, worker, env, policy, contexts }
+        Self { persisted: PersistedState::new(store), catalog, worker, env, policy, contexts }
     }
 
     /// Return a read-only [`ExecutionView`] over the kernel's current state.
     #[inline]
     #[must_use]
     pub const fn view(&self) -> ExecutionView<'_> {
-        self.state.view()
+        self.persisted.view()
     }
 
     /// Borrow the [`ContextStore`] holding interned `Context` values.
@@ -160,7 +260,14 @@ impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R> {
     #[inline]
     #[must_use]
     pub const fn store(&self) -> &S {
-        &self.store
+        self.persisted.store()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    const fn store_mut(&mut self) -> &mut S {
+        self.persisted.store_mut()
     }
 
     /// Borrow the injected [`WorkerPort`].
@@ -192,7 +299,7 @@ where
 {
     /// Recover a [`Coordinator`] by replaying the durable [`crate::EventLogSnapshot`] from `store`.
     ///
-    /// Replays accepted [`Fact`]s via [`ExecutionState::replay`], restores permanently
+    /// Replays accepted [`Fact`]s via [`symbiote_kernel::ExecutionState::replay`], restores permanently
     /// rejected [`EventId`]s (rejecting snapshots where an ID appears in both sets),
     /// and advances `env` strictly past all replayed identifiers.
     ///
@@ -208,18 +315,9 @@ where
         policy: SchedulerPolicy<R>,
         contexts: ContextStore<Item>,
     ) -> Result<Self, RuntimeError> {
-        store.load_snapshot().map_err(RuntimeError::Store).and_then(|snapshot| {
-            ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel).and_then(
-                |mut state| {
-                    for &rejected_id in &snapshot.rejected {
-                        if state.restore_rejected(rejected_id).is_err() {
-                            return Err(RuntimeError::SnapshotConflict(rejected_id));
-                        }
-                    }
-                    env.advance_past_state(&state.view());
-                    Ok(Self { state, store, catalog, worker, env, policy, contexts })
-                },
-            )
+        PersistedState::recover(store).map(|persisted| {
+            env.advance_past_state(&persisted.view());
+            Self { persisted, catalog, worker, env, policy, contexts }
         })
     }
 
@@ -293,20 +391,12 @@ where
             |event_id| {
                 let proposal =
                     Proposal::with_diagnostic(event_id, command, self.env.diagnostic_timestamp());
-                match self.state.apply(proposal) {
-                    Ok(accepted) => self
-                        .store
-                        .persist_accepted(&accepted)
-                        .map_err(RuntimeError::Store)
-                        .map(|()| accepted),
-                    Err(refusal) => {
-                        let reason = refusal.to_string();
-                        self.store
-                            .persist_rejected(event_id, &reason)
-                            .map_err(RuntimeError::Store)
-                            .and(Err(RuntimeError::Refused { id: event_id, refusal }))
+                self.persisted.apply_and_persist(proposal).and_then(|outcome| match outcome {
+                    PersistedOutcome::Accepted(accepted) => Ok(accepted),
+                    PersistedOutcome::Refused { id, refusal } => {
+                        Err(RuntimeError::Refused { id, refusal })
                     }
-                }
+                })
             },
         )
     }
@@ -342,7 +432,7 @@ where
         }
 
         if let Some((scope, source_result_event)) =
-            self.state.view().pending_expansions().into_iter().next()
+            self.persisted.view().pending_expansions().into_iter().next()
         {
             return self.env.next_revision_id().map_err(RuntimeError::Env).and_then(
                 |new_revision| {
@@ -357,18 +447,18 @@ where
         }
 
         if let Some((child_scope, exit_token_index)) =
-            self.state.view().ready_composite_exits().into_iter().next()
+            self.persisted.view().ready_composite_exits().into_iter().next()
         {
             return self
                 .apply_coordinator_command(Command::ExitComposite { child_scope, exit_token_index })
                 .map(TickOutcome::Progressed);
         }
 
-        if let Some(ready) = self.state.view().ready_composite_entries().into_iter().next() {
+        if let Some(ready) = self.persisted.view().ready_composite_entries().into_iter().next() {
             return self.enter_ready_composite(ready);
         }
 
-        if let Some(ready) = self.state.view().ready_atomic_transitions().into_iter().next() {
+        if let Some(ready) = self.persisted.view().ready_atomic_transitions().into_iter().next() {
             return self.env.next_job_id().map_err(RuntimeError::Env).and_then(|job| {
                 self.apply_coordinator_command(Command::CreateJob {
                     scope: ready.scope,
@@ -391,20 +481,12 @@ where
         self.env.next_event_id(WORKER_PRODUCER).map_err(RuntimeError::Env).and_then(|event_id| {
             let proposal =
                 Proposal::with_diagnostic(event_id, command, self.env.diagnostic_timestamp());
-            match self.state.apply(proposal) {
-                Ok(accepted) => self
-                    .store
-                    .persist_accepted(&accepted)
-                    .map_err(RuntimeError::Store)
-                    .map(|()| TickOutcome::Progressed(accepted)),
-                Err(refusal) => {
-                    let reason = refusal.to_string();
-                    self.store
-                        .persist_rejected(event_id, &reason)
-                        .map_err(RuntimeError::Store)
-                        .map(|()| TickOutcome::ReportRefused { id: event_id, reason })
+            self.persisted.apply_and_persist(proposal).map(|outcome| match outcome {
+                PersistedOutcome::Accepted(accepted) => TickOutcome::Progressed(accepted),
+                PersistedOutcome::Refused { id, refusal } => {
+                    TickOutcome::ReportRefused { id, reason: refusal.to_string() }
                 }
-            }
+            })
         })
     }
 
@@ -434,7 +516,7 @@ where
         context_delta: &[Item],
         expansion: Option<ExpansionProposal>,
     ) -> Command {
-        if self.state.view().job(job).is_none() {
+        if self.persisted.view().job(job).is_none() {
             return Command::ReportSuccess {
                 job,
                 outcome,
@@ -452,7 +534,7 @@ where
         };
 
         let output_context = self
-            .state
+            .persisted
             .derive_effective_input(job, &self.contexts)
             .ok()
             .and_then(|input| input.context().extend(context_delta).ok())
@@ -468,7 +550,7 @@ where
         &mut self,
         ready: ReadyTransition,
     ) -> Result<TickOutcome, RuntimeError> {
-        derive_composite_entry_input(self.state.view(), &ready, &self.contexts).and_then(
+        derive_composite_entry_input(self.persisted.view(), &ready, &self.contexts).and_then(
             |(entry_context, entry_outcome)| {
                 self.contexts
                     .intern(entry_context)
@@ -495,7 +577,7 @@ where
     }
 
     fn schedule_or_diagnose(&mut self) -> Result<TickOutcome, RuntimeError> {
-        match plan_submissions(&self.state.view(), &self.policy) {
+        match plan_submissions(&self.persisted.view(), &self.policy) {
             SessionDisposition::Selected(batch) => batch
                 .into_iter()
                 .next()
@@ -505,7 +587,7 @@ where
             }
             SessionDisposition::Stuck(tokens) => Ok(TickOutcome::Stuck(tokens)),
             SessionDisposition::Waiting => {
-                let view = self.state.view();
+                let view = self.persisted.view();
                 if view.is_root_exited() {
                     Ok(TickOutcome::Completed(view.root_exit_tokens()))
                 } else {
@@ -517,11 +599,11 @@ where
 
     fn submit_and_dispatch(&mut self, job_id: JobId) -> Result<TickOutcome, RuntimeError> {
         self.apply_coordinator_command(Command::SubmitJob { job: job_id }).and_then(|accepted| {
-            self.state
+            self.persisted
                 .derive_effective_input(job_id, &self.contexts)
                 .map_err(RuntimeError::Kernel)
                 .and_then(|input| {
-                    self.state
+                    self.persisted
                         .view()
                         .job(job_id)
                         .ok_or(RuntimeError::Kernel(KernelError::UnknownJob(job_id)))
@@ -1378,6 +1460,9 @@ mod tests {
                         ),
                         Err(RuntimeError::Store(StoreError::Backend("accept failed".to_owned())))
                     );
+                    assert_eq!(fail_acc.view().session_id(), None);
+                    assert!(fail_acc.view().event_log().is_empty());
+                    assert_eq!(fail_acc.tick(), Ok(TickOutcome::Idle));
                     assert_eq!(
                         fail_acc
                             .request_cancel(JobId::const_new::<99>())
@@ -1385,11 +1470,13 @@ mod tests {
                             .map(|e| { e.to_string().contains("refused by kernel") }),
                         Some(true)
                     );
-                    fail_acc.store.fail_reject = true;
+                    assert_eq!(fail_acc.view().event_log().rejected().len(), 1);
+                    fail_acc.store_mut().fail_reject = true;
                     assert_eq!(
                         fail_acc.request_cancel(JobId::const_new::<99>()),
                         Err(RuntimeError::Store(StoreError::Backend("reject failed".to_owned())))
                     );
+                    assert_eq!(fail_acc.view().event_log().rejected().len(), 1);
                 },
             );
             assert_eq!(checked, Some(()));
@@ -1416,10 +1503,10 @@ mod tests {
                         )
                         .is_ok()
                 );
-                assert!(w_coord.store.load_snapshot().is_ok());
+                assert!(w_coord.store().load_snapshot().is_ok());
                 assert_eq!(w_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 assert_eq!(w_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                w_coord.store.fail_accept = true;
+                w_coord.store_mut().fail_accept = true;
                 w_coord
                     .worker_mut()
                     .reports
@@ -1428,7 +1515,11 @@ mod tests {
                     w_coord.tick(),
                     Err(RuntimeError::Store(StoreError::Backend("accept failed".to_owned())))
                 );
-                w_coord.store.fail_reject = true;
+                assert_eq!(
+                    w_coord.view().job(JobId::const_new::<1>()).map(|r| r.phase),
+                    Some(JobPhase::Submitted)
+                );
+                w_coord.store_mut().fail_reject = true;
                 w_coord
                     .worker_mut()
                     .reports
@@ -1436,6 +1527,91 @@ mod tests {
                 assert_eq!(
                     w_coord.tick(),
                     Err(RuntimeError::Store(StoreError::Backend("reject failed".to_owned())))
+                );
+                assert!(w_coord.view().event_log().rejected().is_empty());
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn mid_session_persist_failures_leave_state_consistent_with_store() {
+            let checked = sequence(vec![CapabilityId::const_new::<1>()]).ok().map(|wf| {
+                let tag = GuardTag::const_new::<1>();
+                let mut coord = Coordinator::new(
+                    FailingStore::new(false, false, false),
+                    InMemoryPatternCatalog::new(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                assert!(
+                    coord
+                        .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                        .is_ok()
+                );
+
+                // Fail CreateJob persistence -> no job created, store replay matches live state.
+                coord.store_mut().fail_accept = true;
+                assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
+                assert_eq!(coord.view().event_log().accepted().len(), 1);
+                assert_eq!(coord.store().inner.accepted().len(), 1);
+
+                // Recover CreateJob, then fail SubmitJob persistence -> no dispatch, phase stays Created.
+                coord.store_mut().fail_accept = false;
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                let job = JobId::const_new::<2>();
+                assert_eq!(coord.view().job(job).map(|r| r.phase), Some(JobPhase::Created));
+
+                coord.store_mut().fail_accept = true;
+                assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
+                assert_eq!(coord.view().job(job).map(|r| r.phase), Some(JobPhase::Created));
+                assert_eq!(coord.worker().dispatched.len(), 0);
+
+                // Recover SubmitJob -> dispatches job; fail request_cancel -> no send_cancel.
+                coord.store_mut().fail_accept = false;
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.worker().dispatched.len(), 1);
+
+                coord.store_mut().fail_accept = true;
+                assert!(matches!(coord.request_cancel(job), Err(RuntimeError::Store(_))));
+                assert_eq!(coord.worker().cancelled.len(), 0);
+                assert_eq!(coord.view().job(job).map(|r| r.cancel_requested), Some(false));
+
+                // Move InDoubt + RetryEvidence, fail retry_job -> phase stays InDoubt.
+                coord.store_mut().fail_accept = false;
+                coord.worker_mut().reports.push_back(WorkerReport::InDoubt { job });
+                coord.worker_mut().reports.push_back(WorkerReport::RetryEvidence {
+                    job,
+                    evidence: RetrySafetyEvidence::typed_semantics(7),
+                });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                let retry_checked = coord
+                    .view()
+                    .event_log()
+                    .accepted()
+                    .last()
+                    .map(symbiote_event_log::Accepted::id)
+                    .map(|evidence_event| {
+                        coord.store_mut().fail_accept = true;
+                        assert!(matches!(
+                            coord.retry_job(job, evidence_event),
+                            Err(RuntimeError::Store(_))
+                        ));
+                        assert_eq!(coord.view().job(job).map(|r| r.phase), Some(JobPhase::InDoubt));
+
+                        coord.store_mut().fail_accept = false;
+                        assert!(coord.retry_job(job, evidence_event).is_ok());
+                    });
+                assert_eq!(retry_checked, Some(()));
+
+                // Store history replays cleanly to exact live accepted count.
+                let replayed =
+                    symbiote_kernel::ExecutionState::replay(coord.store().inner.accepted());
+                assert_eq!(
+                    replayed.map(|st| st.view().event_log().accepted().len()),
+                    Ok(coord.view().event_log().accepted().len())
                 );
             });
             assert_eq!(checked, Some(()));
@@ -1532,14 +1708,42 @@ mod proptests {
     use proptest::prelude::*;
     use symbiote_atlas::{InMemoryPatternCatalog, sequence};
     use symbiote_context::{Context, ContextStore};
-    use symbiote_kernel::{CapabilityId, SessionId};
+    use symbiote_event_log::EventId;
+    use symbiote_kernel::{CapabilityId, ExecutionState, Fact, SessionId};
     use symbiote_petri::GuardTag;
     use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
-    use super::{Coordinator, TickOutcome};
+    use super::{Coordinator, RuntimeError, TickOutcome};
     use crate::env::DeterministicEnv;
-    use crate::event_store::InMemoryEventLogStore;
+    use crate::event_store::{EventLogSnapshot, EventLogStore, InMemoryEventLogStore, StoreError};
     use crate::worker::{DispatchedJob, WorkerError, WorkerPort, WorkerReport};
+
+    #[derive(Default)]
+    struct TransientFaultStore {
+        inner: InMemoryEventLogStore,
+        fail_next: bool,
+    }
+
+    impl EventLogStore for TransientFaultStore {
+        fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+            self.inner.load_snapshot()
+        }
+
+        fn persist_accepted(
+            &mut self,
+            event: &symbiote_event_log::Accepted<Fact>,
+        ) -> Result<(), StoreError> {
+            if self.fail_next {
+                self.fail_next = false;
+                return Err(StoreError::Backend("transient".to_owned()));
+            }
+            self.inner.persist_accepted(event)
+        }
+
+        fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
+            self.inner.persist_rejected(id, reason)
+        }
+    }
 
     #[derive(Default)]
     struct AutoWorker {
@@ -1609,6 +1813,83 @@ mod proptests {
                     },
                 );
                 prop_assert_eq!(checked, Some((true, Some(1), Some(caps))));
+            }
+
+            #[test]
+            fn transient_persist_failures_preserve_store_replay_parity(
+                caps in prop::collection::vec(1u16..=64, 1..=4),
+                fail_start in any::<bool>(),
+                fail_step in 0usize..6,
+            ) {
+                let cap_ids: Vec<CapabilityId> = caps
+                    .iter()
+                    .filter_map(|&raw| CapabilityId::try_new(raw).ok())
+                    .collect();
+                if let Ok(wf) = sequence(cap_ids) {
+                    let mut coord = Coordinator::new(
+                        TransientFaultStore { inner: InMemoryEventLogStore::new(), fail_next: fail_start },
+                        InMemoryPatternCatalog::new(),
+                        AutoWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                        ContextStore::<u16>::new(),
+                    );
+                    prop_assert!(coord.store().load_snapshot().is_ok());
+                    if let Ok(unused_rej) = EventId::try_new(9, 1) {
+                        prop_assert_eq!(
+                            coord.store_mut().persist_rejected(unused_rej, "unused"),
+                            Ok(())
+                        );
+                    }
+                    let start = coord.start_session(
+                        SessionId::const_new::<1>(),
+                        wf.clone(),
+                        Context::empty(),
+                        GuardTag::const_new::<1>(),
+                    );
+                    if fail_start {
+                        prop_assert_eq!(
+                            start,
+                            Err(RuntimeError::Store(StoreError::Backend("transient".to_owned())))
+                        );
+                        prop_assert_eq!(coord.view().session_id(), None);
+                        prop_assert_eq!(coord.tick(), Ok(TickOutcome::Idle));
+                        prop_assert!(
+                            coord
+                                .start_session(
+                                    SessionId::const_new::<1>(),
+                                    wf,
+                                    Context::empty(),
+                                    GuardTag::const_new::<1>(),
+                                )
+                                .is_ok()
+                        );
+                    } else {
+                        prop_assert!(start.is_ok());
+                    }
+
+                    for step in 0..8 {
+                        if step == fail_step {
+                            coord.store_mut().fail_next = true;
+                        }
+                        let accepted_before = coord.view().event_log().accepted().len();
+                        let res = coord.tick();
+                        if res.is_err() {
+                            prop_assert_eq!(
+                                coord.view().event_log().accepted().len(),
+                                accepted_before
+                            );
+                        }
+                        let replayed = ExecutionState::replay(coord.store().inner.accepted());
+                        prop_assert!(replayed.is_ok());
+                        if let Ok(replayed_state) = replayed {
+                            prop_assert_eq!(
+                                replayed_state.view().event_log().accepted(),
+                                coord.view().event_log().accepted()
+                            );
+                        }
+                    }
+                }
             }
         }
     }
