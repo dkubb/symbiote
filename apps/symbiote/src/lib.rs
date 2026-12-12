@@ -10,6 +10,7 @@ mod cli;
 mod format;
 mod plan_runner;
 mod session;
+mod status;
 
 use core::time::Duration;
 use std::sync::atomic::AtomicBool;
@@ -136,6 +137,10 @@ where
             let output = execute_plan_with_spawner(opts, spawner, sleep, progress)?;
             Ok(format_plan_execution_output(&output, opts.format))
         }
+        CliCommand::Status(opts) => {
+            let status = inspect_session_status(&opts.state_dir)?;
+            Ok(format_session_status(&status, opts.format))
+        }
     }
 }
 
@@ -145,11 +150,11 @@ pub use crate::cli::{
     DEFAULT_POLL_INTERVAL_MS, DEFAULT_SEED, DemoMode, DemoOptions, DstOptions, ExecutionMode,
     GoalText, MAX_PLAN_CAPACITY, MaxBlockedPolls, MaxTicks, OutputFormat, PlanFilterMode, PlanPath,
     PollIntervalMs, ProviderChoice, ResumeMode, RunOptions, RunPlanOptions, SeedCount,
-    StateDirPath, parse_cli_args, usage_text,
+    StateDirPath, StatusOptions, parse_cli_args, usage_text,
 };
 pub use crate::format::{
     format_demo_report, format_dst_reports, format_plan_dry_run, format_plan_execution_output,
-    format_plan_run_summary, format_provider_schema, format_session_summary,
+    format_plan_run_summary, format_provider_schema, format_session_status, format_session_summary,
 };
 pub use crate::plan_runner::{
     BoundedListError, CompiledStepList, CompiledStepSummary, MAX_COMPILED_STEPS, PlanDryRunSummary,
@@ -163,6 +168,10 @@ pub use crate::session::{
     PATTERN_REMEDIATION, ScopeRollupList, ScopeRollupListError, SessionSummary,
     build_cli_provider_config, build_starter_catalog, build_starter_workflow,
     execute_session_with_worker, resolve_openresponses_config, starter_catalog_ids,
+};
+pub use crate::status::{
+    CancelRequestState, ContextRecoveryStatus, JobStatusList, JobStatusSummary, MAX_STATUS_JOBS,
+    SessionStatusSummary, StatusDiagnostic, StatusDisposition, inspect_session_status,
 };
 
 /// Execute a parsed [`CliCommand`] using an injectable [`ProcessRunner`] and
@@ -527,7 +536,13 @@ mod tests {
                     })
                     .to_string(),
                 );
-                let exec_cmd = parse_cli_args(["run-plan", path_str, "--json"]);
+                let exec_cmd = parse_cli_args([
+                    "run-plan",
+                    path_str,
+                    "--state-dir",
+                    dir.join("state").to_str().unwrap_or("state"),
+                    "--json",
+                ]);
                 assert!(exec_cmd.is_ok());
                 if let Ok(cmd) = exec_cmd {
                     let exec_out = execute_command_with(&cmd, runner, |_| None);
@@ -535,6 +550,23 @@ mod tests {
                     if let Ok(raw) = exec_out {
                         let parsed = serde_json::from_str::<Value>(&raw);
                         assert_eq!(parsed.ok().map(|v| v["mode"].clone()), Some(json!("execute")));
+                    }
+                }
+
+                if let Some(state_str) = dir.join("state").to_str() {
+                    let status_cmd = parse_cli_args(["status", state_str, "--json"]);
+                    assert!(status_cmd.is_ok());
+                    if let Ok(cmd) = status_cmd {
+                        let status_out =
+                            execute_command_with(&cmd, FakeProcessRunner::new(), |_| None);
+                        assert!(status_out.is_ok());
+                        if let Ok(raw) = status_out {
+                            let parsed = serde_json::from_str::<Value>(&raw);
+                            assert_eq!(
+                                parsed.ok().map(|v| v["disposition"].clone()),
+                                Some(json!("completed"))
+                            );
+                        }
                     }
                 }
             }

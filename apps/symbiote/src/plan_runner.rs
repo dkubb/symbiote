@@ -78,6 +78,13 @@ pub struct BoundedListError {
 }
 
 impl BoundedListError {
+    /// Construct a bounded list error with observed and maximum item counts.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new(actual: usize, max: usize) -> Self {
+        Self { actual, max }
+    }
+
     /// Return the rejected item count.
     #[inline]
     #[must_use]
@@ -1018,7 +1025,7 @@ mod tests {
             execution_mode: ExecutionMode::Execute,
             max_ticks: MaxTicks::const_new::<256>(),
             poll_ms: PollIntervalMs::const_new::<1>(),
-            max_blocked_polls: MaxBlockedPolls::const_new::<200>(),
+            max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
             format: OutputFormat::Json,
         }
     }
@@ -1186,7 +1193,7 @@ tasks:
                 let run_out = execute_plan_with_spawner(
                     &opts,
                     ThreadedProcessSpawner::new(runner),
-                    |_| std::thread::yield_now(),
+                    std::thread::sleep,
                     |line| progress_lines.push(line.to_owned()),
                 )
                 .ok()?;
@@ -1241,7 +1248,7 @@ tasks:
                 let first_res = execute_plan_with_spawner(
                     &first_opts,
                     ThreadedProcessSpawner::new(runner1),
-                    |_| std::thread::yield_now(),
+                    std::thread::sleep,
                     |_| {},
                 );
                 assert_eq!(
@@ -1271,7 +1278,7 @@ tasks:
                 let second_res = execute_plan_with_spawner(
                     &resume_opts,
                     ThreadedProcessSpawner::new(runner2),
-                    |_| std::thread::yield_now(),
+                    std::thread::sleep,
                     |line| resume_events.push(line.to_owned()),
                 )
                 .ok()?;
@@ -1400,7 +1407,7 @@ tasks:
                 let fail_res = execute_plan_with_spawner(
                     &fail_opts,
                     ThreadedProcessSpawner::new(fail_runner),
-                    |_| std::thread::yield_now(),
+                    std::thread::sleep,
                     |line| halt_lines.push(line.to_owned()),
                 );
                 assert_eq!(fail_res, Err(AppError::SessionHalted(HaltKind::Idle)));

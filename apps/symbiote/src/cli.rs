@@ -58,6 +58,9 @@ pub enum AppCommand {
     /// Compile and execute a `dag-chart` `plan.yaml` through concurrent CLI workers.
     #[verin(wire = "run-plan")]
     RunPlan,
+    /// Inspect a durable `Session` state directory read-only.
+    #[verin(wire = "status")]
+    Status,
 }
 
 /// Closed set of supported provider backends for the `run` subcommand.
@@ -306,6 +309,15 @@ pub struct RunPlanOptions {
     pub format: OutputFormat,
 }
 
+/// Validated options for the `status` subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusOptions {
+    /// Durable `Session` state directory to inspect read-only.
+    pub state_dir: StateDirPath,
+    /// Output formatting mode (`Text` or `Json`).
+    pub format: OutputFormat,
+}
+
 /// Fully parsed, validated CLI invocation ready for dispatch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
@@ -319,6 +331,8 @@ pub enum CliCommand {
     Run(RunOptions),
     /// Compile and execute a `dag-chart` `plan.yaml` through concurrent CLI workers.
     RunPlan(RunPlanOptions),
+    /// Inspect a durable `Session` state directory read-only.
+    Status(StatusOptions),
 }
 
 /// Typed fail-closed error returned when CLI arguments violate grammar or bounds.
@@ -413,7 +427,8 @@ pub const fn usage_text() -> &'static str {
         "  dst      [--start-seed <u64>] [--seeds <1..=100000>] [--json]\n",
         "  schema\n",
         "  run      --provider <agy|codex|openresponses> --goal <TEXT> [--model <NAME>] [--base-url <URL>] [--max-ticks <1..=10000>] [--json]\n",
-        "  run-plan <plan.yaml> [--provider <agy|codex>] [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=1000000>] [--json]",
+        "  run-plan <plan.yaml> [--provider <agy|codex>] [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=1000000>] [--json]\n",
+        "  status   <state-dir> [--json]",
     )
 }
 
@@ -443,6 +458,7 @@ where
         AppCommand::Schema => parse_schema_args(rest),
         AppCommand::Run => parse_run_args(rest).map(CliCommand::Run),
         AppCommand::RunPlan => parse_run_plan_args(rest).map(CliCommand::RunPlan),
+        AppCommand::Status => parse_status_args(rest).map(CliCommand::Status),
     }
 }
 
@@ -772,6 +788,31 @@ fn parse_run_plan_args(args: &[String]) -> Result<RunPlanOptions, CliParseError>
     })
 }
 
+fn parse_status_args(args: &[String]) -> Result<StatusOptions, CliParseError> {
+    let mut state_dir: Option<StateDirPath> = None;
+    let mut format = OutputFormat::Text;
+
+    for arg in args {
+        match arg.as_str() {
+            "--json" => format = OutputFormat::Json,
+            other if other.starts_with('-') => return Err(reject_unrecognized(other)),
+            positional => {
+                if state_dir.is_some() {
+                    return Err(CliParseError::UnexpectedArgument(positional.to_owned()));
+                }
+                state_dir = Some(parse_domain_string_flag(
+                    "<state-dir>",
+                    positional,
+                    StateDirPath::try_new,
+                )?);
+            }
+        }
+    }
+
+    let state_dir = state_dir.ok_or(CliParseError::MissingPositionalArgument("<state-dir>"))?;
+    Ok(StatusOptions { state_dir, format })
+}
+
 #[cfg(test)]
 mod tests {
     use core::str::FromStr;
@@ -789,7 +830,7 @@ mod tests {
         DEFAULT_PLAN_MAX_TICKS, DEFAULT_POLL_INTERVAL_MS, DEFAULT_SEED, DemoMode, DemoOptions,
         DstOptions, ExecutionMode, GoalText, MaxBlockedPolls, MaxTicks, OutputFormat,
         PlanFilterMode, PlanPath, PollIntervalMs, ProviderChoice, ResumeMode, RunOptions,
-        RunPlanOptions, SeedCount, StateDirPath, parse_cli_args, usage_text,
+        RunPlanOptions, SeedCount, StateDirPath, StatusOptions, parse_cli_args, usage_text,
     };
 
     mod output_format_and_demo_mode {
@@ -830,6 +871,7 @@ mod tests {
                     AppCommand::Schema,
                     AppCommand::Run,
                     AppCommand::RunPlan,
+                    AppCommand::Status,
                 ]
             );
             for (idx, &cmd) in AppCommand::members().iter().enumerate() {
@@ -841,7 +883,7 @@ mod tests {
                 assert_eq!(AppCommand::from_str(cmd.as_str()), Ok(cmd));
                 assert_eq!(cmd.to_string(), cmd.as_str());
             }
-            assert_eq!(AppCommand::verus_from_index(5), None);
+            assert_eq!(AppCommand::verus_from_index(6), None);
             assert_eq!(AppCommand::verus_parse_bytes(b"unknown"), None);
             assert!(AppCommand::parse("unknown").is_err());
             assert!(AppCommand::from_str("unknown").is_err());
@@ -966,6 +1008,7 @@ mod tests {
             assert!(text.contains("schema"));
             assert!(text.contains("run"));
             assert!(text.contains("run-plan"));
+            assert!(text.contains("status"));
         }
     }
 
@@ -1430,6 +1473,47 @@ mod tests {
             assert_eq!(
                 parse_cli_args(["run-plan", "plan.yaml", "--unknown"]),
                 Err(CliParseError::UnknownFlag("--unknown".to_owned()))
+            );
+        }
+
+        #[test]
+        fn parses_and_validates_status_args() {
+            let checked = StateDirPath::from_str(".symbiote/s1").ok().map(|dir| {
+                assert_eq!(
+                    parse_cli_args(["status", ".symbiote/s1"]),
+                    Ok(CliCommand::Status(StatusOptions {
+                        state_dir: dir.clone(),
+                        format: OutputFormat::Text,
+                    }))
+                );
+                assert_eq!(
+                    parse_cli_args(["status", "--json", "  .symbiote/s1  "]),
+                    Ok(CliCommand::Status(StatusOptions {
+                        state_dir: dir,
+                        format: OutputFormat::Json,
+                    }))
+                );
+            });
+            assert_eq!(checked, Some(()));
+            assert_eq!(
+                parse_cli_args(["status"]),
+                Err(CliParseError::MissingPositionalArgument("<state-dir>"))
+            );
+            assert_eq!(
+                parse_cli_args(["status", "dir1", "dir2"]),
+                Err(CliParseError::UnexpectedArgument("dir2".to_owned()))
+            );
+            assert!(matches!(
+                parse_cli_args(["status", "   "]),
+                Err(CliParseError::InvalidFlagValue { flag: "<state-dir>", .. })
+            ));
+            assert_eq!(
+                parse_cli_args(["status", "dir1", "--unknown"]),
+                Err(CliParseError::UnknownFlag("--unknown".to_owned()))
+            );
+            assert_eq!(
+                parse_cli_args(["status", "dir1", "--api-key", "sk"]),
+                Err(CliParseError::SecretFlagForbidden("--api-key".to_owned()))
             );
         }
     }

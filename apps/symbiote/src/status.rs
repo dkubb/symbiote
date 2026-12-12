@@ -1,0 +1,633 @@
+//! Lock-free read-only `Session` inspection for `symbiote status`.
+
+use core::ops::Deref;
+use std::collections::BTreeSet;
+
+use symbiote_context::{Context, ContextStore};
+use symbiote_event_log::DEFAULT_MAX_EVENTS;
+use symbiote_kernel::{
+    CapabilityId, ExecutionState, ExecutionView, Fact, JobId, JobPhase, ScopeInstanceId, SessionId,
+};
+use symbiote_petri::TransitionId;
+use symbiote_runtime::{RuntimeError, SessionPersistence};
+
+use crate::cli::StateDirPath;
+use crate::plan_runner::BoundedListError;
+use crate::session::{
+    AppError, EventCount, ScopeRollupList, checked_event_count, derive_final_context,
+};
+
+/// Maximum number of [`JobStatusSummary`] entries retained in a [`JobStatusList`].
+pub const MAX_STATUS_JOBS: usize = DEFAULT_MAX_EVENTS;
+
+/// Closed five-state classification of a replayed `Session`'s status.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StatusDisposition {
+    /// Durable event log contains zero accepted `SessionStarted` facts.
+    #[verin(wire = "not_started")]
+    NotStarted,
+    /// `Session` has admitted `Job`s, queued `Created` `Job`s, ready transitions, or pending `Splice`s.
+    #[verin(wire = "active")]
+    Active,
+    /// Root `WorkflowNet` returned exit output with all scopes drained and zero pending work.
+    #[verin(wire = "completed")]
+    Completed,
+    /// Unmatched guarded `Token`s exist with zero open `Job`s, ready work, or pending `Splice`s.
+    #[verin(wire = "stuck")]
+    Stuck,
+    /// Quiescent `Session` halted without reaching root `exit` or holding unmatched guarded `Token`s.
+    #[verin(wire = "idle")]
+    Idle,
+}
+
+/// Closed two-state classification indicating whether cooperative cancellation was requested on a `Job`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CancelRequestState {
+    /// No cooperative cancellation signal has been recorded on this `Job`.
+    #[verin(wire = "none")]
+    None,
+    /// A cooperative cancellation signal is active on this `Job`.
+    #[verin(wire = "requested")]
+    Requested,
+}
+
+impl CancelRequestState {
+    /// Convert a boolean cancel flag into [`CancelRequestState`].
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_requested(requested: bool) -> Self {
+        if requested { Self::Requested } else { Self::None }
+    }
+
+    /// Return `true` when cancellation was requested.
+    #[inline]
+    #[must_use]
+    pub const fn is_requested(self) -> bool {
+        matches!(self, Self::Requested)
+    }
+}
+
+/// Closed classification of `ContextStore` verification during read-only replay.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ContextRecoveryStatus {
+    /// `ExecutionState::replay_with_contexts` verified every referenced `ContextId`.
+    #[verin(wire = "verified")]
+    Verified,
+    /// Contexts were unavailable or incomplete; fell back to `ExecutionState::replay`.
+    #[verin(wire = "unavailable")]
+    Unavailable,
+}
+
+/// Bounded diagnostic text describing a non-fatal read-only context mismatch (`1..=1024` bytes).
+#[verin::domain(normalize(trim_ascii), bytes(1..=1024))]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StatusDiagnostic(String);
+
+/// Per-`Job` observable status summary projected from `ExecutionView`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct JobStatusSummary {
+    /// Materialized `JobId`.
+    pub job_id: JobId,
+    /// Owning `ScopeInstanceId`.
+    pub scope: ScopeInstanceId,
+    /// Materialized atomic `TransitionId`.
+    pub transition: TransitionId,
+    /// Atomic `CapabilityId` bound to this `Job`.
+    pub capability: CapabilityId,
+    /// Current lifecycle [`JobPhase`].
+    pub phase: JobPhase,
+    /// Cooperative cancellation state (`None` or `Requested`).
+    pub cancel_state: CancelRequestState,
+}
+
+/// Bounded canonical ascending collection of [`JobStatusSummary`] entries (`0..=MAX_STATUS_JOBS`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JobStatusList {
+    items: Vec<JobStatusSummary>,
+}
+
+impl JobStatusList {
+    /// Validate and wrap per-job status summaries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BoundedListError`] if `items.len() > MAX_STATUS_JOBS`.
+    pub fn try_new(items: Vec<JobStatusSummary>) -> Result<Self, BoundedListError> {
+        if items.len() > MAX_STATUS_JOBS {
+            return Err(BoundedListError::new(items.len(), MAX_STATUS_JOBS));
+        }
+        Ok(Self { items })
+    }
+
+    /// Borrow the validated [`JobStatusSummary`] slice.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[JobStatusSummary] {
+        &self.items
+    }
+}
+
+impl Deref for JobStatusList {
+    type Target = [JobStatusSummary];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
+/// Read-only snapshot summary returned by [`inspect_session_status`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionStatusSummary {
+    /// Inspected durable `Session` directory path.
+    pub state_dir: StateDirPath,
+    /// Replayed `SessionId`, or `None` if no `SessionStarted` `Fact` exists yet.
+    pub session_id: Option<SessionId>,
+    /// Derived [`StatusDisposition`] (`NotStarted`, `Active`, `Completed`, `Stuck`, or `Idle`).
+    pub disposition: StatusDisposition,
+    /// Whether `ContextStore` verification succeeded or fell back to `ExecutionState::replay`.
+    pub context_status: ContextRecoveryStatus,
+    /// Optional diagnostic note when `context_status` is [`ContextRecoveryStatus::Unavailable`].
+    pub context_warning: Option<StatusDiagnostic>,
+    /// Total `Accepted` `Fact`s persisted in `event_log.jsonl`.
+    pub accepted_events: EventCount,
+    /// Total permanently consumed rejected `EventId`s persisted in `event_log.jsonl`.
+    pub rejected_events: EventCount,
+    /// Count of currently admitted in-flight `Job`s.
+    pub admission_count: EventCount,
+    /// Bounded hierarchical [`ScopeRollupList`] across every `ScopeInstance`.
+    pub scope_rollup: ScopeRollupList,
+    /// Bounded per-job status summaries in ascending `JobId` order.
+    pub jobs: JobStatusList,
+    /// Joined root exit `Context` items when completed and `ContextStore` verification succeeded.
+    pub final_context: Option<Context<String>>,
+}
+
+fn bound_diagnostic(raw: &str) -> Option<StatusDiagnostic> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let slice = if trimmed.len() > 1024 {
+        let cut = trimmed.floor_char_boundary(1024);
+        &trimmed[..cut]
+    } else {
+        trimmed
+    };
+    StatusDiagnostic::try_new(slice.to_owned()).ok()
+}
+
+fn classify_status_disposition(view: ExecutionView<'_>) -> StatusDisposition {
+    if view.session_id().is_none() {
+        return StatusDisposition::NotStarted;
+    }
+    let has_active_work = view.admission_count() > 0
+        || !view.created_jobs().is_empty()
+        || !view.ready_atomic_transitions().is_empty()
+        || !view.ready_composite_entries().is_empty()
+        || !view.ready_composite_exits().is_empty()
+        || !view.pending_expansions().is_empty();
+    if has_active_work {
+        return StatusDisposition::Active;
+    }
+    if view.is_root_exited() && view.is_all_scopes_drained() {
+        return StatusDisposition::Completed;
+    }
+    if !view.unmatched_guarded_tokens().is_empty() {
+        return StatusDisposition::Stuck;
+    }
+    StatusDisposition::Idle
+}
+
+fn collect_job_summaries(
+    accepted: &[symbiote_event_log::Accepted<Fact>],
+    view: ExecutionView<'_>,
+) -> Result<JobStatusList, AppError> {
+    let mut job_ids = BTreeSet::new();
+    for event in accepted {
+        match event.payload() {
+            Fact::JobCreated { job, .. } => {
+                let _ = job_ids.insert(*job);
+            }
+            Fact::JobRetried { replacement, .. } => {
+                let _ = job_ids.insert(*replacement);
+            }
+            _ => {}
+        }
+    }
+    let mut jobs = Vec::with_capacity(job_ids.len());
+    for job_id in job_ids {
+        if let Some(record) = view.job(job_id) {
+            jobs.push(JobStatusSummary {
+                job_id: record.job_id,
+                scope: record.scope,
+                transition: record.transition,
+                capability: record.capability,
+                phase: record.phase,
+                cancel_state: CancelRequestState::from_requested(record.cancel_requested),
+            });
+        }
+    }
+    JobStatusList::try_new(jobs)
+        .map_err(|err| AppError::InvalidConfig { field: "jobs", detail: err.to_string() })
+}
+
+/// Inspect a durable `Session` directory read-only without acquiring writer locks.
+///
+/// Replays `ExecutionState::replay_with_contexts` against `event_log.jsonl` and
+/// `contexts.jsonl` (or `contexts.json`). When contexts cannot be loaded or lag
+/// behind the event log during a live run, falls back to `ExecutionState::replay`
+/// and reports [`ContextRecoveryStatus::Unavailable`] alongside a diagnostic note.
+///
+/// # Errors
+///
+/// Returns [`AppError`] if `state_dir` does not exist, `event_log.jsonl` is
+/// missing or corrupt, or replaying accepted/rejected events fails kernel checks.
+pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusSummary, AppError> {
+    let persistence =
+        SessionPersistence::open_readonly(state_dir.as_str()).map_err(RuntimeError::Store)?;
+    let snapshot = persistence.load_readonly_event_log_snapshot().map_err(RuntimeError::Store)?;
+
+    let (mut state, contexts, context_status, context_warning) = match persistence
+        .load_readonly_contexts::<String>()
+    {
+        Ok(loaded_contexts) => {
+            match ExecutionState::replay_with_contexts(&snapshot.accepted, &loaded_contexts) {
+                Ok(replayed) => (replayed, loaded_contexts, ContextRecoveryStatus::Verified, None),
+                Err(
+                    err @ (symbiote_kernel::KernelError::MissingContext(_)
+                    | symbiote_kernel::KernelError::Context(_)),
+                ) => {
+                    let replayed =
+                        ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel)?;
+                    (
+                        replayed,
+                        ContextStore::new(),
+                        ContextRecoveryStatus::Unavailable,
+                        bound_diagnostic(&format!("context replay mismatch: {err}")),
+                    )
+                }
+                Err(err) => return Err(AppError::Runtime(RuntimeError::Kernel(err))),
+            }
+        }
+        Err(store_err) => {
+            let replayed =
+                ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel)?;
+            (
+                replayed,
+                ContextStore::new(),
+                ContextRecoveryStatus::Unavailable,
+                bound_diagnostic(&format!("failed to load contexts: {store_err}")),
+            )
+        }
+    };
+
+    for &rejected_id in &snapshot.rejected {
+        if state.restore_rejected(rejected_id).is_err() {
+            return Err(AppError::Runtime(RuntimeError::SnapshotConflict(rejected_id)));
+        }
+    }
+
+    let view = state.view();
+    let disposition = classify_status_disposition(view);
+    let scope_rollup = ScopeRollupList::try_new(view.scope_rollup()).map_err(|err| {
+        AppError::InvalidConfig { field: "scope_rollup", detail: err.to_string() }
+    })?;
+    let jobs = collect_job_summaries(&snapshot.accepted, view)?;
+    let final_context = if disposition == StatusDisposition::Completed
+        && context_status == ContextRecoveryStatus::Verified
+    {
+        Some(derive_final_context(&contexts, &view.root_exit_tokens())?)
+    } else {
+        None
+    };
+
+    Ok(SessionStatusSummary {
+        state_dir: state_dir.clone(),
+        session_id: view.session_id(),
+        disposition,
+        context_status,
+        context_warning,
+        accepted_events: checked_event_count("accepted_events", snapshot.accepted.len())?,
+        rejected_events: checked_event_count("rejected_events", snapshot.rejected.len())?,
+        admission_count: checked_event_count("admission_count", view.admission_count())?,
+        scope_rollup,
+        jobs,
+        final_context,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use symbiote_atlas::InMemoryPatternCatalog;
+    use symbiote_context::Context;
+    use symbiote_kernel::{CapabilityId, FailureKind, JobId, JobPhase, ROOT_SCOPE_ID, SessionId};
+    use symbiote_petri::{
+        GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
+    };
+    use symbiote_runtime::{
+        Coordinator, DeterministicEnv, DispatchedJob, SessionPersistence, WorkerError, WorkerPort,
+        WorkerReport,
+    };
+    use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
+
+    use super::{
+        CancelRequestState, ContextRecoveryStatus, JobStatusList, MAX_STATUS_JOBS,
+        StatusDisposition, bound_diagnostic, inspect_session_status,
+    };
+    use crate::cli::StateDirPath;
+    use crate::session::AppError;
+
+    static STATUS_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempStatusDir {
+        path: PathBuf,
+    }
+
+    impl TempStatusDir {
+        fn new(label: &str) -> Self {
+            let seq = STATUS_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("symbiote-status-test-{label}-{}-{seq}", std::process::id()));
+            drop(fs::create_dir_all(&path));
+            Self { path }
+        }
+
+        fn state_dir(&self) -> Option<StateDirPath> {
+            StateDirPath::try_new(self.path.to_str()?.to_owned()).ok()
+        }
+    }
+
+    impl Drop for TempStatusDir {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.path));
+        }
+    }
+
+    fn one_step_workflow(guard: Option<GuardTag>) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+        let p1 = PlaceId::const_new::<1>();
+        let p2 = PlaceId::const_new::<2>();
+        let tr = Transition::try_atomic(
+            TransitionId::const_new::<1>(),
+            vec![InputPort::dependency(p1, guard)],
+            vec![p2],
+            CapabilityId::const_new::<1001>(),
+        )
+        .ok()?;
+        let net = PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?;
+        WorkflowNet::try_new(net, p1, p2, Vec::new()).ok()
+    }
+
+    struct ScriptedStatusWorker {
+        reports: std::collections::VecDeque<WorkerReport<String>>,
+    }
+
+    impl ScriptedStatusWorker {
+        fn new() -> Self {
+            Self { reports: std::collections::VecDeque::new() }
+        }
+    }
+
+    impl WorkerPort<String> for ScriptedStatusWorker {
+        fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+            self.reports.push_back(WorkerReport::Started { job: job.job_id });
+            Ok(())
+        }
+
+        fn send_cancel(&mut self, _job: JobId) {}
+
+        fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+            self.reports.pop_front()
+        }
+    }
+
+    mod domain_types {
+        use super::*;
+
+        #[test]
+        fn validates_closed_sets_diagnostic_truncation_and_job_list_bounds() {
+            assert!(!CancelRequestState::None.is_requested());
+            assert!(CancelRequestState::Requested.is_requested());
+            assert_eq!(CancelRequestState::from_requested(false), CancelRequestState::None);
+            assert_eq!(CancelRequestState::from_requested(true), CancelRequestState::Requested);
+
+            assert_eq!(bound_diagnostic("   "), None);
+            let long = "x".repeat(2000);
+            let truncated = bound_diagnostic(&long);
+            assert_eq!(truncated.as_ref().map(|d| d.as_str().len()), Some(1024));
+
+            assert!(JobStatusList::default().is_empty());
+            assert_eq!(JobStatusList::try_new(Vec::new()).map(|l| l.len()), Ok(0));
+            let _ = MAX_STATUS_JOBS;
+        }
+    }
+
+    mod inspect_session_status {
+        use super::*;
+
+        #[test]
+        fn inspects_live_active_cancelled_and_completed_sessions_without_lock_collision() {
+            let tmp = TempStatusDir::new("live-lifecycle");
+            let checked = (|| -> Option<()> {
+                let state_dir = tmp.state_dir()?;
+                let persistence = SessionPersistence::open(state_dir.as_str()).ok()?;
+                let store = persistence.open_event_log().ok()?;
+                let (context_log, contexts) = persistence.open_context_log::<String>().ok()?;
+
+                // Empty event log -> NotStarted.
+                let empty_status = inspect_session_status(&state_dir).ok()?;
+                assert_eq!(empty_status.session_id, None);
+                assert_eq!(empty_status.disposition, StatusDisposition::NotStarted);
+                assert_eq!(empty_status.jobs.len(), 0);
+
+                // Start session and run job to Running + CancelRequested while locks are held!
+                let mut coord = Coordinator::with_context_sink(
+                    store,
+                    InMemoryPatternCatalog::new(),
+                    ScriptedStatusWorker::new(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    contexts,
+                    context_log,
+                );
+                let wf = one_step_workflow(None)?;
+                let init_ctx = Context::try_new(vec!["goal".to_owned()]).ok()?;
+                drop(
+                    coord
+                        .start_session(
+                            SessionId::const_new::<1>(),
+                            wf,
+                            init_ctx,
+                            GuardTag::const_new::<1>(),
+                        )
+                        .ok()?,
+                );
+                // Tick 1: CreateJob, Tick 2: SubmitJob, Tick 3: MarkRunning.
+                drop(coord.tick().ok()?);
+                drop(coord.tick().ok()?);
+                drop(coord.tick().ok()?);
+                drop(coord.request_cancel(JobId::const_new::<1>()).ok()?);
+
+                let active = inspect_session_status(&state_dir).ok()?;
+                assert_eq!(active.session_id, Some(SessionId::const_new::<1>()));
+                assert_eq!(active.disposition, StatusDisposition::Active);
+                assert_eq!(active.context_status, ContextRecoveryStatus::Verified);
+                assert_eq!(active.admission_count.into_inner(), 1);
+                assert_eq!(active.jobs.len(), 1);
+                assert_eq!(active.jobs[0].job_id, JobId::const_new::<1>());
+                assert_eq!(active.jobs[0].scope, ROOT_SCOPE_ID);
+                assert_eq!(active.jobs[0].phase, JobPhase::Running);
+                assert_eq!(active.jobs[0].cancel_state, CancelRequestState::Requested);
+                assert_eq!(active.final_context, None);
+
+                // Now push success so session completes and verify Completed + final_context!
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: JobId::const_new::<1>(),
+                    outcome: GuardTag::const_new::<1>(),
+                    context_delta: vec!["finished".to_owned()],
+                    expansion: None,
+                });
+                drop(coord.tick().ok()?);
+                drop(coord);
+
+                let completed = inspect_session_status(&state_dir).ok()?;
+                assert_eq!(completed.disposition, StatusDisposition::Completed);
+                assert_eq!(completed.admission_count.into_inner(), 0);
+                assert_eq!(completed.jobs[0].phase, JobPhase::Succeeded);
+                assert_eq!(
+                    completed.final_context.as_ref().map(Context::items),
+                    Some(&["goal".to_owned(), "finished".to_owned()][..])
+                );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn classifies_stuck_idle_and_context_unavailable_fallback_and_missing_dir() {
+            let checked = (|| -> Option<()> {
+                // 1. Stuck (unmatched guard token)
+                let stuck_tmp = TempStatusDir::new("stuck");
+                let stuck_dir = stuck_tmp.state_dir()?;
+                let p_stuck = SessionPersistence::open(stuck_dir.as_str()).ok()?;
+                let s_stuck = p_stuck.open_event_log().ok()?;
+                let (stuck_ctx_log, stuck_contexts) = p_stuck.open_context_log::<String>().ok()?;
+                let mut coord_stuck = Coordinator::with_context_sink(
+                    s_stuck,
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    ScriptedStatusWorker::new(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    stuck_contexts,
+                    stuck_ctx_log,
+                );
+                let guarded_wf = one_step_workflow(Some(GuardTag::const_new::<2>()))?;
+                drop(
+                    coord_stuck
+                        .start_session(
+                            SessionId::const_new::<1>(),
+                            guarded_wf,
+                            Context::try_new(vec!["g".to_owned()]).ok()?,
+                            GuardTag::const_new::<1>(),
+                        )
+                        .ok()?,
+                );
+                drop(coord_stuck);
+                let stuck_status = inspect_session_status(&stuck_dir).ok()?;
+                assert_eq!(stuck_status.disposition, StatusDisposition::Stuck);
+
+                // Remove contexts.jsonl to verify graceful fallback to ExecutionState::replay.
+                fs::remove_file(p_stuck.context_log_path()).ok()?;
+                let missing_ctx = inspect_session_status(&stuck_dir).ok()?;
+                assert_eq!(missing_ctx.context_status, ContextRecoveryStatus::Unavailable);
+                assert!(missing_ctx.context_warning.is_some());
+
+                // Corrupt contexts.jsonl to verify store error fallback path too.
+                fs::write(p_stuck.context_log_path(), b"not-json\n").ok()?;
+                let corrupt_ctx = inspect_session_status(&stuck_dir).ok()?;
+                assert_eq!(corrupt_ctx.context_status, ContextRecoveryStatus::Unavailable);
+                assert!(corrupt_ctx.context_warning.is_some());
+
+                // 2. Idle (failed job, zero open jobs, no exit token)
+                let idle_tmp = TempStatusDir::new("idle");
+                let idle_dir = idle_tmp.state_dir()?;
+                let p_idle = SessionPersistence::open(idle_dir.as_str()).ok()?;
+                let s_idle = p_idle.open_event_log().ok()?;
+                let (idle_ctx_log, idle_contexts) = p_idle.open_context_log::<String>().ok()?;
+                let mut coord_idle = Coordinator::with_context_sink(
+                    s_idle,
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    ScriptedStatusWorker::new(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    idle_contexts,
+                    idle_ctx_log,
+                );
+                drop(
+                    coord_idle
+                        .start_session(
+                            SessionId::const_new::<1>(),
+                            one_step_workflow(None)?,
+                            Context::try_new(vec!["g".to_owned()]).ok()?,
+                            GuardTag::const_new::<1>(),
+                        )
+                        .ok()?,
+                );
+                drop(coord_idle.tick().ok()?);
+                drop(coord_idle.tick().ok()?);
+                drop(coord_idle.tick().ok()?);
+                coord_idle.worker_mut().reports.push_back(WorkerReport::Failed {
+                    job: JobId::const_new::<1>(),
+                    reason: FailureKind::CapabilityError,
+                });
+                drop(coord_idle.tick().ok()?);
+                drop(coord_idle);
+                let idle_status = inspect_session_status(&idle_dir).ok()?;
+                assert_eq!(idle_status.disposition, StatusDisposition::Idle);
+                assert_eq!(idle_status.jobs[0].phase, JobPhase::Failed);
+
+                // 3. Missing directory fails closed.
+                let missing =
+                    StateDirPath::try_new(idle_tmp.path.join("no-such-dir").to_str()?.to_owned())
+                        .ok()?;
+                assert!(matches!(inspect_session_status(&missing), Err(AppError::Runtime(_))));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use proptest::prelude::*;
+
+    use super::{CancelRequestState, ContextRecoveryStatus, StatusDisposition};
+
+    mod status_closed_sets {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn disposition_and_recovery_closed_sets_round_trip(
+                disp_idx in 0usize..5,
+                cancel_idx in 0usize..2,
+                ctx_idx in 0usize..2,
+            ) {
+                let disp = StatusDisposition::members()[disp_idx];
+                prop_assert_eq!(StatusDisposition::parse(disp.as_str()), Ok(disp));
+                let cancel = CancelRequestState::members()[cancel_idx];
+                prop_assert_eq!(CancelRequestState::parse(cancel.as_str()), Ok(cancel));
+                let ctx = ContextRecoveryStatus::members()[ctx_idx];
+                prop_assert_eq!(ContextRecoveryStatus::parse(ctx.as_str()), Ok(ctx));
+            }
+        }
+    }
+}

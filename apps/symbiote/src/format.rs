@@ -1,4 +1,4 @@
-//! Human-readable and JSON formatters for `demo`, `dst`, `schema`, `run`, and `run-plan` outputs.
+//! Human-readable and JSON formatters for `demo`, `dst`, `schema`, `run`, `run-plan`, and `status` outputs.
 
 use core::fmt::Write as _;
 
@@ -12,6 +12,7 @@ use crate::plan_runner::{
     CompiledStepSummary, PlanDryRunSummary, PlanExecutionOutput, PlanRunSummary,
 };
 use crate::session::SessionSummary;
+use crate::status::{JobStatusSummary, SessionStatusSummary};
 
 fn scope_rollup_json(rollup: &[ScopeRollup]) -> Vec<Value> {
     rollup
@@ -309,6 +310,77 @@ pub fn format_plan_execution_output(output: &PlanExecutionOutput, format: Output
     }
 }
 
+fn jobs_status_json(jobs: &[JobStatusSummary]) -> Vec<Value> {
+    jobs.iter()
+        .map(|job| {
+            json!({
+                "job_id": job.job_id.as_u64(),
+                "scope": job.scope.as_u64(),
+                "transition": *job.transition.as_inner(),
+                "capability": *job.capability.as_inner(),
+                "phase": job.phase.as_str(),
+                "cancel_requested": job.cancel_state.is_requested(),
+            })
+        })
+        .collect()
+}
+
+/// Format a read-only [`SessionStatusSummary`] according to [`OutputFormat`].
+#[must_use]
+pub fn format_session_status(status: &SessionStatusSummary, format: OutputFormat) -> String {
+    if format == OutputFormat::Json {
+        let value = json!({
+            "state_dir": status.state_dir.as_str(),
+            "session_id": status.session_id.map(symbiote_kernel::SessionId::as_u64),
+            "disposition": status.disposition.as_str(),
+            "context_status": status.context_status.as_str(),
+            "context_warning": status.context_warning.as_ref().map(crate::status::StatusDiagnostic::as_str),
+            "accepted_events": status.accepted_events.into_inner(),
+            "rejected_events": status.rejected_events.into_inner(),
+            "admission_count": status.admission_count.into_inner(),
+            "scope_rollup": scope_rollup_json(status.scope_rollup.as_slice()),
+            "jobs": jobs_status_json(status.jobs.as_slice()),
+            "final_context": status.final_context.as_ref().map(symbiote_context::Context::items),
+        });
+        return format!("{value:#}");
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Symbiote Session Status");
+    let _ = writeln!(out, "state_dir: {}", status.state_dir.as_str());
+    let session_label =
+        status.session_id.map_or_else(|| "none".to_owned(), |id| id.as_u64().to_string());
+    let _ = writeln!(out, "session_id: {session_label}");
+    let _ = writeln!(out, "disposition: {}", status.disposition.as_str());
+    let _ = writeln!(out, "context_status: {}", status.context_status.as_str());
+    if let Some(warning) = &status.context_warning {
+        let _ = writeln!(out, "context_warning: {}", warning.as_str());
+    }
+    let _ = writeln!(out, "accepted_events: {}", status.accepted_events.into_inner());
+    let _ = writeln!(out, "rejected_events: {}", status.rejected_events.into_inner());
+    let _ = writeln!(out, "admission_count: {}", status.admission_count.into_inner());
+    append_scope_rollup_lines(&mut out, status.scope_rollup.as_slice());
+    let _ = writeln!(out, "jobs:");
+    for job in status.jobs.as_slice() {
+        let _ = writeln!(
+            out,
+            "  - job={} scope={} transition={} capability={} phase={} cancel_requested={}",
+            job.job_id.as_u64(),
+            job.scope.as_u64(),
+            *job.transition.as_inner(),
+            *job.capability.as_inner(),
+            job.phase.as_str(),
+            job.cancel_state.is_requested(),
+        );
+    }
+    if let Some(final_context) = &status.final_context {
+        let _ = write!(out, "final_context: [{}]", final_context.items().join(", "));
+    } else {
+        let _ = write!(out, "final_context: <unavailable>");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::Value;
@@ -585,6 +657,91 @@ mod tests {
                 assert_eq!(exec_val["mode"], "execute");
                 assert_eq!(exec_val["resume"], "resume");
                 assert_eq!(exec_val["blocked_polls"], 2);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod format_session_status {
+        use core::str::FromStr;
+
+        use symbiote_kernel::{CapabilityId, JobId, JobPhase, SessionId};
+        use symbiote_petri::TransitionId;
+
+        use super::*;
+        use crate::cli::StateDirPath;
+        use crate::status::{
+            CancelRequestState, ContextRecoveryStatus, JobStatusList, JobStatusSummary,
+            SessionStatusSummary, StatusDiagnostic, StatusDisposition,
+        };
+
+        #[test]
+        fn formats_completed_and_warning_status_summaries_in_text_and_json() {
+            let checked = (|| -> Option<()> {
+                let state_dir = StateDirPath::from_str(".symbiote/live").ok()?;
+                let jobs = JobStatusList::try_new(vec![JobStatusSummary {
+                    job_id: JobId::const_new::<1>(),
+                    scope: ROOT_SCOPE_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    capability: CapabilityId::const_new::<1001>(),
+                    phase: JobPhase::Succeeded,
+                    cancel_state: CancelRequestState::None,
+                }])
+                .ok()?;
+                let rollup = ScopeRollupList::try_new(vec![ScopeRollup {
+                    scope_id: ROOT_SCOPE_ID,
+                    parent: None,
+                    revision: RevisionId::const_new::<1>(),
+                    open_jobs: 0,
+                    completed_jobs: 1,
+                    output_state: ScopeOutputState::Returned,
+                    drain_state: ScopeDrainState::Drained,
+                }])
+                .ok()?;
+                let completed = SessionStatusSummary {
+                    state_dir: state_dir.clone(),
+                    session_id: Some(SessionId::const_new::<1>()),
+                    disposition: StatusDisposition::Completed,
+                    context_status: ContextRecoveryStatus::Verified,
+                    context_warning: None,
+                    accepted_events: EventCount::const_new::<5>(),
+                    rejected_events: EventCount::const_new::<0>(),
+                    admission_count: EventCount::const_new::<0>(),
+                    scope_rollup: rollup.clone(),
+                    jobs: jobs.clone(),
+                    final_context: Context::try_new(vec!["done".to_owned()]).ok(),
+                };
+                let text = super::super::format_session_status(&completed, OutputFormat::Text);
+                assert!(text.contains("disposition: completed"));
+                assert!(
+                    text.contains("job=1 scope=1 transition=1 capability=1001 phase=succeeded")
+                );
+                assert!(text.contains("final_context: [done]"));
+
+                let json_str = super::super::format_session_status(&completed, OutputFormat::Json);
+                let val = serde_json::from_str::<Value>(&json_str).ok()?;
+                assert_eq!(val["disposition"], "completed");
+                assert_eq!(val["jobs"][0]["cancel_requested"], false);
+                assert_eq!(val["final_context"], serde_json::json!(["done"]));
+
+                let degraded = SessionStatusSummary {
+                    state_dir,
+                    session_id: None,
+                    disposition: StatusDisposition::NotStarted,
+                    context_status: ContextRecoveryStatus::Unavailable,
+                    context_warning: StatusDiagnostic::from_str("missing context 1").ok(),
+                    accepted_events: EventCount::const_new::<0>(),
+                    rejected_events: EventCount::const_new::<0>(),
+                    admission_count: EventCount::const_new::<0>(),
+                    scope_rollup: rollup,
+                    jobs,
+                    final_context: None,
+                };
+                let deg_text = super::super::format_session_status(&degraded, OutputFormat::Text);
+                assert!(deg_text.contains("session_id: none"));
+                assert!(deg_text.contains("context_warning: missing context 1"));
+                assert!(deg_text.contains("final_context: <unavailable>"));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
