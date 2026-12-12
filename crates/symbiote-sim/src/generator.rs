@@ -856,6 +856,13 @@ fn execute_generated_with_ranker<R: Ranker + Clone>(
             &mut counters.store_faults_recovered,
         )?
         else {
+            if !clean
+                && counters.crashes_recovered < MAX_GEN_CRASHES
+                && rng.chance_percent(world.profile.crash_recover_pct.as_u8())
+            {
+                coord = recover_generated_coord(coord, world, capacity, ranker)?;
+                counters.crashes_recovered += 1;
+            }
             continue;
         };
 

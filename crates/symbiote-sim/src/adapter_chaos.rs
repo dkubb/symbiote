@@ -604,6 +604,8 @@ where
 
     let mut rng = SimRng::from_u64(rng_seed);
     let mut pre_cancel_on_running: BTreeSet<JobId> = BTreeSet::new();
+    let recovery =
+        AdapterRecoveryCtx { catalog: &catalog, worker: &delayed_worker, capacity, profile };
 
     while stats.ticks < 1024 {
         let Some(outcome) = step_tick_with_store_parity(
@@ -613,6 +615,7 @@ where
             &mut stats.store_faults_recovered,
         )?
         else {
+            coord = recovery.maybe_recover(coord, &mut rng, &mut stats)?;
             continue;
         };
 
@@ -656,16 +659,40 @@ where
             }
         }
 
-        if stats.crashes_recovered < MAX_CRASHES_PER_RUN
-            && rng.chance_percent(profile.crash_recover_pct.as_u8())
-        {
-            coord =
-                recover_adapter_coord(coord, catalog.clone(), delayed_worker.clone(), capacity)?;
-            stats.crashes_recovered += 1;
-        }
+        coord = recovery.maybe_recover(coord, &mut rng, &mut stats)?;
     }
 
     Err(SimError::TickBudgetExceeded { limit: 1024 })
+}
+
+struct AdapterRecoveryCtx<'a, W> {
+    catalog: &'a InMemoryPatternCatalog<CapabilityId, GuardTag>,
+    worker: &'a DelayedSharedWorker<W>,
+    capacity: Capacity,
+    profile: FaultProfile,
+}
+
+impl<W: WorkerPort<String>> AdapterRecoveryCtx<'_, W> {
+    fn maybe_recover(
+        &self,
+        coord: AdapterCoordinator<W>,
+        rng: &mut SimRng,
+        stats: &mut AdapterLoopStats,
+    ) -> Result<AdapterCoordinator<W>, SimError> {
+        if stats.crashes_recovered < MAX_CRASHES_PER_RUN
+            && rng.chance_percent(self.profile.crash_recover_pct.as_u8())
+        {
+            let recovered = recover_adapter_coord(
+                coord,
+                self.catalog.clone(),
+                self.worker.clone(),
+                self.capacity,
+            )?;
+            stats.crashes_recovered += 1;
+            return Ok(recovered);
+        }
+        Ok(coord)
+    }
 }
 
 #[derive(Default)]
