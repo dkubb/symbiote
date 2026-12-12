@@ -190,3 +190,4 @@ Feature: Lowered Petri execution authority and replayable kernel state
       Then Fact::CompositeEntered records derived entry_outcome GuardTag 1 and enables only child branch 1
       And ExecutionState::replay rejects a tampered Fact::CompositeEntered carrying forged entry_outcome GuardTag 2
       And EnterComposite rejects an unrelated entry_context_id on a single-dependency Composite Transition with CompositeEntryContextMismatch in both apply and replay
+      And ExecutionState::apply_with_contexts verifies entry_context_id against ContextStore across 0-port, 1-port, and multi-port Composite Transitions and rejects inadmissible RejectCompositeEntry claims with CompositeEntryStillAdmissible

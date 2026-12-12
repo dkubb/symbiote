@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use symbiote_context::{Context, ContextId, ContextStore, EffectiveInput};
+use symbiote_context::{Context, ContextError, ContextId, ContextStore, EffectiveInput};
 use symbiote_event_log::{
     Accepted, CausalDepth, DEFAULT_MAX_EVENTS, EventId, EventLog, Proposal, Refusal,
 };
@@ -117,6 +117,7 @@ struct EnterCompositeEffect {
     transition: TransitionId,
     next_parent_marking: Marking<KernelToken>,
     child_workflow: WorkflowNet<CapabilityId, GuardTag>,
+    consumed_pairs: Vec<(PortKind, KernelToken)>,
     entry_token: KernelToken,
 }
 
@@ -151,6 +152,8 @@ enum TransitionEffect {
     EnterComposite(EnterCompositeEffect),
     RejectCompositeEntry {
         parent_scope: ScopeInstanceId,
+        transition: TransitionId,
+        consumed_pairs: Vec<(PortKind, KernelToken)>,
         next_parent_marking: Marking<KernelToken>,
     },
     ExitComposite {
@@ -325,25 +328,91 @@ impl ExecutionState {
         ) -> Result<(), PErr>,
     ) -> Result<Result<Accepted<Fact>, Refusal<KernelError>>, PErr> {
         let (event_id, command, _diagnostic) = proposal.into_parts();
-        self.apply_command_with_persist(event_id, command, persist)
+        if let Some(refusal) = self.check_repeat_event_id(event_id) {
+            return Ok(Err(refusal));
+        }
+        let validated = self.validate_command(event_id, command);
+        self.apply_validated_with_persist(event_id, validated, persist)
     }
 
-    fn apply_command_with_persist<PErr>(
+    /// Validate an untrusted [`Command`] against both kernel invariants and `contexts`,
+    /// admit its [`Fact`] into the [`EventLog`], and apply its effect.
+    ///
+    /// Compared with [`Self::apply`], this method additionally verifies every
+    /// `ContextId` introduced or joined by the command against `contexts`,
+    /// including 0-port, single-port, and multi-port `Command::EnterComposite`
+    /// entry contexts and `Command::RejectCompositeEntry` overflow claims.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal`] when `proposal.id` is repeated, causal admission
+    /// fails, capacity is exhausted, kernel domain validation rejects the
+    /// command, or `contexts` validation fails.
+    pub fn apply_with_contexts<Item: Clone + Eq, Diag>(
         &mut self,
-        event_id: EventId,
-        command: Command,
+        proposal: Proposal<Command, Diag>,
+        contexts: &ContextStore<Item>,
+    ) -> Result<Accepted<Fact>, Refusal<KernelError>> {
+        let Ok(outcome) = self.apply_with_contexts_and_persist(proposal, contexts, |_| {
+            Ok::<(), core::convert::Infallible>(())
+        });
+        outcome
+    }
+
+    /// Validate an untrusted [`Command`] against both kernel invariants and `contexts`,
+    /// invoke `persist` with the sealed [`Accepted`] [`Fact`] or fresh
+    /// `(EventId, &Refusal)` before mutating state, and apply the effect or
+    /// refusal only when `persist` returns `Ok(())`.
+    ///
+    /// Non-mutating repeat refusals ([`Refusal::RepeatedAcceptedId`] and
+    /// [`Refusal::RepeatedRejectedId`]) return `Ok(Err(refusal))` without
+    /// invoking `persist`. If `persist` returns `Err(err)`, this
+    /// [`ExecutionState`] remains unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(err)` when `persist` fails.
+    /// Returns `Ok(Err(refusal))` when causal admission, kernel validation, or
+    /// `contexts` verification rejects the proposal and `persist` succeeds (or
+    /// is skipped for a repeat refusal).
+    pub fn apply_with_contexts_and_persist<Item: Clone + Eq, Diag, PErr>(
+        &mut self,
+        proposal: Proposal<Command, Diag>,
+        contexts: &ContextStore<Item>,
         persist: impl FnOnce(
             Result<&Accepted<Fact>, (EventId, &Refusal<KernelError>)>,
         ) -> Result<(), PErr>,
     ) -> Result<Result<Accepted<Fact>, Refusal<KernelError>>, PErr> {
+        let (event_id, command, _diagnostic) = proposal.into_parts();
+        if let Some(refusal) = self.check_repeat_event_id(event_id) {
+            return Ok(Err(refusal));
+        }
+        let validated = self.validate_command(event_id, command).and_then(|witnessed| {
+            verify_witnessed_contexts(&witnessed, contexts)?;
+            Ok(witnessed)
+        });
+        self.apply_validated_with_persist(event_id, validated, persist)
+    }
+
+    fn check_repeat_event_id(&self, event_id: EventId) -> Option<Refusal<KernelError>> {
         if self.log.contains_accepted(event_id) {
-            return Ok(Err(Refusal::RepeatedAcceptedId(event_id)));
+            return Some(Refusal::RepeatedAcceptedId(event_id));
         }
         if self.log.contains_rejected(event_id) {
-            return Ok(Err(Refusal::RepeatedRejectedId(event_id)));
+            return Some(Refusal::RepeatedRejectedId(event_id));
         }
+        None
+    }
 
-        let witnessed = match self.validate_command(event_id, command) {
+    fn apply_validated_with_persist<PErr>(
+        &mut self,
+        event_id: EventId,
+        validated: Result<WitnessedTransition, KernelError>,
+        persist: impl FnOnce(
+            Result<&Accepted<Fact>, (EventId, &Refusal<KernelError>)>,
+        ) -> Result<(), PErr>,
+    ) -> Result<Result<Accepted<Fact>, Refusal<KernelError>>, PErr> {
+        let witnessed = match validated {
             Ok(witnessed) => witnessed,
             Err(err) => {
                 let refusal = Refusal::DomainRejected(err);
@@ -642,7 +711,7 @@ impl ExecutionState {
         }
         let entry_outcome = derive_composite_entry_outcome(&consumed_pairs);
         let consumed_tokens: Vec<KernelToken> =
-            consumed_pairs.into_iter().map(|(_, token)| token).collect();
+            consumed_pairs.iter().map(|(_, token)| *token).collect();
         let mut raw_causes: Vec<EventId> =
             consumed_tokens.iter().map(|token| *token.origin()).collect();
         raw_causes.push(parent_state.latest_structural_event);
@@ -668,6 +737,7 @@ impl ExecutionState {
                 transition: transition_id,
                 next_parent_marking,
                 child_workflow: (**child_wf).clone(),
+                consumed_pairs,
                 entry_token,
             }),
         })
@@ -695,7 +765,7 @@ impl ExecutionState {
             return Err(KernelError::ExpectedCompositeTransition(transition_id));
         };
         let consumed_tokens: Vec<KernelToken> =
-            consumed_pairs.into_iter().map(|(_, token)| token).collect();
+            consumed_pairs.iter().map(|(_, token)| *token).collect();
         let mut raw_causes: Vec<EventId> =
             consumed_tokens.iter().map(|token| *token.origin()).collect();
         raw_causes.push(parent_state.latest_structural_event);
@@ -711,7 +781,12 @@ impl ExecutionState {
         Ok(WitnessedTransition {
             event_id,
             fact,
-            effect: TransitionEffect::RejectCompositeEntry { parent_scope, next_parent_marking },
+            effect: TransitionEffect::RejectCompositeEntry {
+                parent_scope,
+                transition: transition_id,
+                consumed_pairs,
+                next_parent_marking,
+            },
         })
     }
 
@@ -1380,7 +1455,9 @@ impl ExecutionState {
                 self.apply_create_job(event_id, eff, causal_depth);
             }
             TransitionEffect::EnterComposite(eff) => self.apply_enter_composite(event_id, eff),
-            TransitionEffect::RejectCompositeEntry { parent_scope, next_parent_marking } => {
+            TransitionEffect::RejectCompositeEntry {
+                parent_scope, next_parent_marking, ..
+            } => {
                 self.apply_reject_composite_entry(event_id, parent_scope, next_parent_marking);
             }
             TransitionEffect::ExitComposite {
@@ -2003,6 +2080,55 @@ fn single_dependency_context_id(consumed_pairs: &[(PortKind, KernelToken)]) -> O
         .map(|(_, token)| *token.data());
     let first = dep_ids.next()?;
     dep_ids.all(|id| id == first).then_some(first)
+}
+
+fn verify_witnessed_contexts<Item: Clone + Eq>(
+    witnessed: &WitnessedTransition,
+    contexts: &ContextStore<Item>,
+) -> Result<(), KernelError> {
+    match &witnessed.effect {
+        TransitionEffect::StartSession { entry_token, .. } => {
+            let ctx_id = *entry_token.data();
+            contexts.get(ctx_id).map(|_| ()).ok_or(KernelError::MissingContext(ctx_id))
+        }
+        TransitionEffect::EnterComposite(eff) => {
+            let supplied_id = *eff.entry_token.data();
+            let Some(supplied_ctx) = contexts.get(supplied_id) else {
+                return Err(KernelError::MissingContext(supplied_id));
+            };
+            let expected_ctx = join_dependency_contexts(&eff.consumed_pairs, contexts)?;
+            if *supplied_ctx != expected_ctx {
+                return Err(KernelError::CompositeEntryContextMismatch {
+                    expected: contexts.find_id(&expected_ctx),
+                    supplied: supplied_id,
+                });
+            }
+            Ok(())
+        }
+        TransitionEffect::RejectCompositeEntry {
+            parent_scope, transition, consumed_pairs, ..
+        } => match join_dependency_contexts(consumed_pairs, contexts) {
+            Err(KernelError::Context(ContextError::LimitExceeded)) => Ok(()),
+            Err(err) => Err(err),
+            Ok(_) => Err(KernelError::CompositeEntryStillAdmissible {
+                scope: *parent_scope,
+                transition: *transition,
+            }),
+        },
+        TransitionEffect::SucceedJob(eff) => contexts
+            .get(eff.output_context_id)
+            .map(|_| ())
+            .ok_or(KernelError::MissingContext(eff.output_context_id)),
+        TransitionEffect::CreateJob(_)
+        | TransitionEffect::ExitComposite { .. }
+        | TransitionEffect::UpdatePhase { .. }
+        | TransitionEffect::RecordRetryEvidence { .. }
+        | TransitionEffect::RetryJob { .. }
+        | TransitionEffect::RequestCancel { .. }
+        | TransitionEffect::RecordLateNotification { .. }
+        | TransitionEffect::AdmitSplice(_)
+        | TransitionEffect::RejectSplice { .. } => Ok(()),
+    }
 }
 
 fn join_dependency_contexts<Item: Clone + Eq>(
@@ -2657,6 +2783,579 @@ mod tests {
                     );
                     assert!(state.event_log().contains_rejected(e3));
                 });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod apply_with_contexts {
+            use symbiote_context::{Context, ContextError, ContextStore, MAX_CONTEXT_ITEMS};
+            use symbiote_petri::PortKind;
+
+            use super::*;
+            use crate::domain::ScopeInstanceId;
+            use crate::protocol::Fact;
+
+            fn child_atomic_wf() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2],
+                    CapabilityId::const_new::<10>(),
+                )
+                .ok()
+                .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok())
+            }
+
+            fn control_only_composite_wf() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let child = child_atomic_wf()?;
+                Transition::try_composite(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::control(p1, None)],
+                    vec![p2],
+                    child,
+                )
+                .ok()
+                .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok())
+            }
+
+            fn two_branch_composite_wf() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let p3 = PlaceId::const_new::<3>();
+                let p4 = PlaceId::const_new::<4>();
+                let p5 = PlaceId::const_new::<5>();
+                let p6 = PlaceId::const_new::<6>();
+                let child = child_atomic_wf()?;
+                let t1 = Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2, p3],
+                    CapabilityId::const_new::<1>(),
+                )
+                .ok()?;
+                let t2 = Transition::try_atomic(
+                    TransitionId::const_new::<2>(),
+                    vec![InputPort::dependency(p2, None)],
+                    vec![p4],
+                    CapabilityId::const_new::<2>(),
+                )
+                .ok()?;
+                let t3 = Transition::try_atomic(
+                    TransitionId::const_new::<3>(),
+                    vec![InputPort::dependency(p3, None)],
+                    vec![p5],
+                    CapabilityId::const_new::<3>(),
+                )
+                .ok()?;
+                let t4 = Transition::try_composite(
+                    TransitionId::const_new::<4>(),
+                    vec![InputPort::dependency(p4, None), InputPort::dependency(p5, None)],
+                    vec![p6],
+                    child,
+                )
+                .ok()?;
+                PetriNet::try_new(vec![p1, p2, p3, p4, p5, p6], vec![t1, t2, t3, t4])
+                    .ok()
+                    .and_then(|net| WorkflowNet::try_new(net, p1, p6, Vec::new()).ok())
+            }
+
+            fn run_atomic_with_contexts<Item: Clone + Eq>(
+                state: &mut ExecutionState,
+                contexts: &ContextStore<Item>,
+                seq: &mut u64,
+                job: JobId,
+                transition: TransitionId,
+                output_context_id: ContextId,
+            ) -> Option<()> {
+                let tag = GuardTag::const_new::<1>();
+                let cmds = [
+                    Command::CreateJob {
+                        scope: ROOT_SCOPE_ID,
+                        job,
+                        transition,
+                        selected_indices: vec![0],
+                    },
+                    Command::SubmitJob { job },
+                    Command::MarkRunning { job },
+                    Command::ReportSuccess {
+                        job,
+                        outcome: tag,
+                        output_context_id,
+                        proposed_expansion: None,
+                    },
+                ];
+                for cmd in cmds {
+                    *seq += 1;
+                    let eid = EventId::try_new(1, *seq).ok()?;
+                    drop(state.apply_with_contexts(Proposal::new(eid, cmd), contexts).ok()?);
+                }
+                Some(())
+            }
+
+            fn setup_two_branch_ready<Item: Clone + Eq>(
+                wf: WorkflowNet<CapabilityId, GuardTag>,
+                store: &ContextStore<Item>,
+                seed: ContextId,
+                left: ContextId,
+                right: ContextId,
+            ) -> Option<(ExecutionState, u64)> {
+                let mut state = ExecutionState::new();
+                let mut seq = 1u64;
+                drop(
+                    state
+                        .apply_with_contexts(
+                            Proposal::new(
+                                EventId::try_new(1, seq).ok()?,
+                                Command::StartSession {
+                                    session: SessionId::const_new::<1>(),
+                                    workflow: wf,
+                                    initial_context_id: seed,
+                                    entry_outcome: GuardTag::const_new::<1>(),
+                                },
+                            ),
+                            store,
+                        )
+                        .ok()?,
+                );
+                run_atomic_with_contexts(
+                    &mut state,
+                    store,
+                    &mut seq,
+                    JobId::const_new::<1>(),
+                    TransitionId::const_new::<1>(),
+                    seed,
+                )?;
+                run_atomic_with_contexts(
+                    &mut state,
+                    store,
+                    &mut seq,
+                    JobId::const_new::<2>(),
+                    TransitionId::const_new::<2>(),
+                    left,
+                )?;
+                run_atomic_with_contexts(
+                    &mut state,
+                    store,
+                    &mut seq,
+                    JobId::const_new::<3>(),
+                    TransitionId::const_new::<3>(),
+                    right,
+                )?;
+                Some((state, seq))
+            }
+
+            #[test]
+            fn validates_zero_port_composite_and_start_contexts() {
+                let tag = GuardTag::const_new::<1>();
+                let mut store = ContextStore::<u32>::new();
+                let seed_ctx = Context::try_new(vec![7]).ok().and_then(|c| store.intern(c).ok());
+                let checked = control_only_composite_wf().zip(seed_ctx).and_then(|(wf, seed_id)| {
+                    let mut state = ExecutionState::new();
+                    let missing = ContextId::const_new::<99>();
+                    let enter_cmd = |ctx| Command::EnterComposite {
+                        parent_scope: ROOT_SCOPE_ID,
+                        child_scope: ScopeInstanceId::const_new::<2>(),
+                        transition: TransitionId::const_new::<1>(),
+                        selected_indices: vec![0],
+                        entry_context_id: ctx,
+                    };
+                    assert_eq!(
+                        state.apply_with_contexts(
+                            Proposal::new(
+                                EventId::try_new(1, 1).ok()?,
+                                Command::StartSession {
+                                    session: SessionId::const_new::<1>(),
+                                    workflow: wf.clone(),
+                                    initial_context_id: missing,
+                                    entry_outcome: tag,
+                                },
+                            ),
+                            &store,
+                        ),
+                        Err(Refusal::DomainRejected(KernelError::MissingContext(missing)))
+                    );
+                    drop(
+                        state
+                            .apply_with_contexts(
+                                Proposal::new(
+                                    EventId::try_new(1, 2).ok()?,
+                                    Command::StartSession {
+                                        session: SessionId::const_new::<1>(),
+                                        workflow: wf,
+                                        initial_context_id: seed_id,
+                                        entry_outcome: tag,
+                                    },
+                                ),
+                                &store,
+                            )
+                            .ok()?,
+                    );
+                    assert_eq!(
+                        state.apply_with_contexts(
+                            Proposal::new(EventId::try_new(1, 3).ok()?, enter_cmd(missing)),
+                            &store,
+                        ),
+                        Err(Refusal::DomainRejected(KernelError::MissingContext(missing)))
+                    );
+                    assert_eq!(
+                        state.apply_with_contexts(
+                            Proposal::new(EventId::try_new(1, 4).ok()?, enter_cmd(seed_id)),
+                            &store,
+                        ),
+                        Err(Refusal::DomainRejected(KernelError::CompositeEntryContextMismatch {
+                            expected: None,
+                            supplied: seed_id,
+                        }))
+                    );
+                    let empty_id = store.intern(Context::empty()).ok()?;
+                    assert_eq!(
+                        state.apply_with_contexts(
+                            Proposal::new(EventId::try_new(1, 5).ok()?, enter_cmd(seed_id)),
+                            &store,
+                        ),
+                        Err(Refusal::DomainRejected(KernelError::CompositeEntryContextMismatch {
+                            expected: Some(empty_id),
+                            supplied: seed_id,
+                        }))
+                    );
+                    let entered = state
+                        .apply_with_contexts(
+                            Proposal::new(EventId::try_new(1, 6).ok()?, enter_cmd(empty_id)),
+                            &store,
+                        )
+                        .ok()?;
+                    assert!(matches!(
+                        entered.payload(),
+                        Fact::CompositeEntered { entry_context_id, .. } if *entry_context_id == empty_id
+                    ));
+                    Some(())
+                });
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn validates_report_success_output_context() {
+                let tag = GuardTag::const_new::<1>();
+                let mut store = ContextStore::<u32>::new();
+                let seed_ctx = Context::try_new(vec![7]).ok().and_then(|c| store.intern(c).ok());
+                let checked = child_atomic_wf().zip(seed_ctx).and_then(|(wf, seed_id)| {
+                    let mut state = ExecutionState::new();
+                    let missing = ContextId::const_new::<99>();
+                    let job = JobId::const_new::<1>();
+                    for (seq, cmd) in [
+                        (
+                            1,
+                            Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: wf,
+                                initial_context_id: seed_id,
+                                entry_outcome: tag,
+                            },
+                        ),
+                        (
+                            2,
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job,
+                                transition: TransitionId::const_new::<1>(),
+                                selected_indices: vec![0],
+                            },
+                        ),
+                        (3, Command::SubmitJob { job }),
+                        (4, Command::MarkRunning { job }),
+                    ] {
+                        drop(
+                            state
+                                .apply_with_contexts(
+                                    Proposal::new(EventId::try_new(1, seq).ok()?, cmd),
+                                    &store,
+                                )
+                                .ok()?,
+                        );
+                    }
+                    assert_eq!(
+                        state.apply_with_contexts(
+                            Proposal::new(
+                                EventId::try_new(1, 5).ok()?,
+                                Command::ReportSuccess {
+                                    job,
+                                    outcome: tag,
+                                    output_context_id: missing,
+                                    proposed_expansion: None,
+                                },
+                            ),
+                            &store,
+                        ),
+                        Err(Refusal::DomainRejected(KernelError::MissingContext(missing)))
+                    );
+                    assert!(
+                        state
+                            .apply_with_contexts(
+                                Proposal::new(
+                                    EventId::try_new(1, 6).ok()?,
+                                    Command::ReportSuccess {
+                                        job,
+                                        outcome: tag,
+                                        output_context_id: seed_id,
+                                        proposed_expansion: None,
+                                    },
+                                ),
+                                &store,
+                            )
+                            .is_ok()
+                    );
+                    Some(())
+                });
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn validates_multi_port_enter_and_reject_admissible_composite() {
+                let mut store = ContextStore::<usize>::new();
+                let seed_id = store.intern(Context::try_new(vec![1]).ok().unwrap_or_default()).ok();
+                let left_id =
+                    store.intern(Context::try_new(vec![1, 2]).ok().unwrap_or_default()).ok();
+                let right_id =
+                    store.intern(Context::try_new(vec![1, 3]).ok().unwrap_or_default()).ok();
+                let joined_id =
+                    store.intern(Context::try_new(vec![1, 2, 3]).ok().unwrap_or_default()).ok();
+                let unrelated_id =
+                    store.intern(Context::try_new(vec![99]).ok().unwrap_or_default()).ok();
+                let checked = two_branch_composite_wf()
+                    .zip(seed_id.zip(left_id).zip(right_id.zip(joined_id)).zip(unrelated_id))
+                    .and_then(|(wf, (((seed, left), (right, joined)), unrelated))| {
+                        let (mut state, mut seq) =
+                            setup_two_branch_ready(wf, &store, seed, left, right)?;
+                        let reject_cmd = Command::RejectCompositeEntry {
+                            parent_scope: ROOT_SCOPE_ID,
+                            transition: TransitionId::const_new::<4>(),
+                            selected_indices: vec![0, 0],
+                            reason:
+                                crate::domain::CompositeEntryRejectionReason::ContextLimitExceeded,
+                        };
+                        seq += 1;
+                        assert_eq!(
+                            state.apply_with_contexts(
+                                Proposal::new(EventId::try_new(1, seq).ok()?, reject_cmd.clone()),
+                                &store,
+                            ),
+                            Err(Refusal::DomainRejected(
+                                KernelError::CompositeEntryStillAdmissible {
+                                    scope: ROOT_SCOPE_ID,
+                                    transition: TransitionId::const_new::<4>(),
+                                }
+                            ))
+                        );
+                        seq += 1;
+                        assert_eq!(
+                            state.apply_with_contexts(
+                                Proposal::new(EventId::try_new(1, seq).ok()?, reject_cmd),
+                                &ContextStore::<usize>::new(),
+                            ),
+                            Err(Refusal::DomainRejected(KernelError::MissingContext(left)))
+                        );
+                        seq += 1;
+                        assert_eq!(
+                            state.apply_with_contexts(
+                                Proposal::new(
+                                    EventId::try_new(1, seq).ok()?,
+                                    Command::EnterComposite {
+                                        parent_scope: ROOT_SCOPE_ID,
+                                        child_scope: ScopeInstanceId::const_new::<2>(),
+                                        transition: TransitionId::const_new::<4>(),
+                                        selected_indices: vec![0, 0],
+                                        entry_context_id: unrelated,
+                                    },
+                                ),
+                                &store,
+                            ),
+                            Err(Refusal::DomainRejected(
+                                KernelError::CompositeEntryContextMismatch {
+                                    expected: Some(joined),
+                                    supplied: unrelated,
+                                }
+                            ))
+                        );
+                        seq += 1;
+                        assert!(
+                            state
+                                .apply_with_contexts(
+                                    Proposal::new(
+                                        EventId::try_new(1, seq).ok()?,
+                                        Command::EnterComposite {
+                                            parent_scope: ROOT_SCOPE_ID,
+                                            child_scope: ScopeInstanceId::const_new::<2>(),
+                                            transition: TransitionId::const_new::<4>(),
+                                            selected_indices: vec![0, 0],
+                                            entry_context_id: joined,
+                                        },
+                                    ),
+                                    &store,
+                                )
+                                .is_ok()
+                        );
+                        assert_ne!(PortKind::Dependency, PortKind::Control);
+                        Some(())
+                    });
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn rejects_overflowing_enter_and_accepts_reject_composite_entry() {
+                let mut ov_store = ContextStore::<usize>::new();
+                let ov_seed = ov_store.intern(Context::empty()).ok();
+                let big_left =
+                    Context::try_new((0..200).collect()).ok().and_then(|c| ov_store.intern(c).ok());
+                let big_right = Context::try_new((200..(200 + MAX_CONTEXT_ITEMS - 100)).collect())
+                    .ok()
+                    .and_then(|c| ov_store.intern(c).ok());
+                let checked = two_branch_composite_wf()
+                    .zip(ov_seed.zip(big_left).zip(big_right))
+                    .and_then(|(wf, ((seed, left), right))| {
+                        let (mut ov_state, mut ov_seq) =
+                            setup_two_branch_ready(wf, &ov_store, seed, left, right)?;
+                        ov_seq += 1;
+                        assert_eq!(
+                            ov_state.apply_with_contexts(
+                                Proposal::new(
+                                    EventId::try_new(1, ov_seq).ok()?,
+                                    Command::EnterComposite {
+                                        parent_scope: ROOT_SCOPE_ID,
+                                        child_scope: ScopeInstanceId::const_new::<2>(),
+                                        transition: TransitionId::const_new::<4>(),
+                                        selected_indices: vec![0, 0],
+                                        entry_context_id: seed,
+                                    },
+                                ),
+                                &ov_store,
+                            ),
+                            Err(Refusal::DomainRejected(KernelError::Context(
+                                ContextError::LimitExceeded
+                            )))
+                        );
+                        ov_seq += 1;
+                        assert!(
+                            ov_state
+                                .apply_with_contexts(
+                                    Proposal::new(
+                                        EventId::try_new(1, ov_seq).ok()?,
+                                        Command::RejectCompositeEntry {
+                                            parent_scope: ROOT_SCOPE_ID,
+                                            transition: TransitionId::const_new::<4>(),
+                                            selected_indices: vec![0, 0],
+                                            reason: crate::domain::CompositeEntryRejectionReason::ContextLimitExceeded,
+                                        },
+                                    ),
+                                    &ov_store,
+                                )
+                                .is_ok()
+                        );
+                        Some(())
+                    });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod apply_with_contexts_and_persist {
+            use symbiote_context::{Context, ContextStore};
+
+            use super::*;
+
+            fn single_atomic_wf() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2],
+                    CapabilityId::const_new::<1>(),
+                )
+                .ok()
+                .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok())
+            }
+
+            #[test]
+            fn rolls_back_on_persist_error_and_skips_persist_on_repeat_ids() {
+                let mut store = ContextStore::<u32>::new();
+                let ctx = store.intern(Context::empty()).ok();
+                let events = EventId::try_new(1, 1).ok().zip(EventId::try_new(1, 2).ok());
+                let checked =
+                    single_atomic_wf().zip(ctx).zip(events).map(|((wf, ctx), (e1, e2))| {
+                        let mut state = ExecutionState::new();
+                        let missing = ContextId::const_new::<99>();
+                        let bad_start = Command::StartSession {
+                            session: SessionId::const_new::<1>(),
+                            workflow: wf.clone(),
+                            initial_context_id: missing,
+                            entry_outcome: GuardTag::const_new::<1>(),
+                        };
+                        let before = state.clone();
+                        assert_eq!(
+                            state.apply_with_contexts_and_persist(
+                                Proposal::new(e1, bad_start.clone()),
+                                &store,
+                                |_| Err("store down"),
+                            ),
+                            Err("store down")
+                        );
+                        assert_eq!(state, before);
+                        assert_eq!(
+                            state.apply_with_contexts_and_persist(
+                                Proposal::new(e1, bad_start.clone()),
+                                &store,
+                                |_| Ok::<(), &'static str>(()),
+                            ),
+                            Ok(Err(Refusal::DomainRejected(KernelError::MissingContext(missing))))
+                        );
+                        assert_eq!(
+                            state.apply_with_contexts_and_persist(
+                                Proposal::new(e1, bad_start),
+                                &store,
+                                |_| Err("must skip"),
+                            ),
+                            Ok(Err(Refusal::RepeatedRejectedId(e1)))
+                        );
+
+                        let good_start = Command::StartSession {
+                            session: SessionId::const_new::<1>(),
+                            workflow: wf,
+                            initial_context_id: ctx,
+                            entry_outcome: GuardTag::const_new::<1>(),
+                        };
+                        let before_good = state.clone();
+                        assert_eq!(
+                            state.apply_with_contexts_and_persist(
+                                Proposal::new(e2, good_start.clone()),
+                                &store,
+                                |_| Err("accept down"),
+                            ),
+                            Err("accept down")
+                        );
+                        assert_eq!(state, before_good);
+                        assert!(matches!(
+                            state.apply_with_contexts_and_persist(
+                                Proposal::new(e2, good_start.clone()),
+                                &store,
+                                |_| Ok::<(), &'static str>(()),
+                            ),
+                            Ok(Ok(_))
+                        ));
+                        assert_eq!(
+                            state.apply_with_contexts_and_persist(
+                                Proposal::new(e2, good_start),
+                                &store,
+                                |_| Err("must skip"),
+                            ),
+                            Ok(Err(Refusal::RepeatedAcceptedId(e2)))
+                        );
+                    });
                 assert_eq!(checked, Some(()));
             }
         }
@@ -3890,6 +4589,250 @@ mod proptests {
                             prop_assert!(state.event_log().contains_rejected(eid));
                             let repeat = state.apply_with_persist(
                                 Proposal::new(eid, Command::SubmitJob { job: JobId::const_new::<1>() }),
+                                |_| Err(()),
+                            );
+                            prop_assert_eq!(repeat, Ok(Err(Refusal::RepeatedRejectedId(eid))));
+                        }
+                    }
+                }
+            }
+        }
+
+        mod apply_with_contexts {
+            use symbiote_context::{Context, ContextStore};
+
+            use super::*;
+            use crate::domain::ScopeInstanceId;
+
+            proptest! {
+                #[test]
+                fn rejects_forged_and_missing_entry_contexts_across_random_items(
+                    a in 0u32..=100,
+                    b in 101u32..=200,
+                    unrelated in 201u32..=300,
+                    use_valid in any::<bool>(),
+                ) {
+                    let p1 = PlaceId::const_new::<1>();
+                    let p2 = PlaceId::const_new::<2>();
+                    let p3 = PlaceId::const_new::<3>();
+                    let p4 = PlaceId::const_new::<4>();
+                    let p5 = PlaceId::const_new::<5>();
+                    let p6 = PlaceId::const_new::<6>();
+                    let child = Transition::try_atomic(
+                        TransitionId::const_new::<1>(),
+                        vec![InputPort::dependency(p1, None)],
+                        vec![p2],
+                        CapabilityId::const_new::<10>(),
+                    )
+                    .ok()
+                    .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                    .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
+                    let parent = child.and_then(|child_wf| {
+                        let t1 = Transition::try_atomic(
+                            TransitionId::const_new::<1>(),
+                            vec![InputPort::dependency(p1, None)],
+                            vec![p2, p3],
+                            CapabilityId::const_new::<1>(),
+                        )
+                        .ok()?;
+                        let t2 = Transition::try_atomic(
+                            TransitionId::const_new::<2>(),
+                            vec![InputPort::dependency(p2, None)],
+                            vec![p4],
+                            CapabilityId::const_new::<2>(),
+                        )
+                        .ok()?;
+                        let t3 = Transition::try_atomic(
+                            TransitionId::const_new::<3>(),
+                            vec![InputPort::dependency(p3, None)],
+                            vec![p5],
+                            CapabilityId::const_new::<3>(),
+                        )
+                        .ok()?;
+                        let t4 = Transition::try_composite(
+                            TransitionId::const_new::<4>(),
+                            vec![InputPort::dependency(p4, None), InputPort::dependency(p5, None)],
+                            vec![p6],
+                            child_wf,
+                        )
+                        .ok()?;
+                        PetriNet::try_new(vec![p1, p2, p3, p4, p5, p6], vec![t1, t2, t3, t4])
+                            .ok()
+                            .and_then(|net| WorkflowNet::try_new(net, p1, p6, Vec::new()).ok())
+                    });
+                    let mut store = ContextStore::<u32>::new();
+                    let ids = Context::try_new(vec![a])
+                        .ok()
+                        .and_then(|c| store.intern(c).ok())
+                        .zip(Context::try_new(vec![a, b]).ok().and_then(|c| store.intern(c).ok()))
+                        .zip(
+                            Context::try_new(vec![a, unrelated])
+                                .ok()
+                                .and_then(|c| store.intern(c).ok()),
+                        )
+                        .zip(
+                            Context::try_new(vec![a, b, unrelated])
+                                .ok()
+                                .and_then(|c| store.intern(c).ok()),
+                        )
+                        .zip(
+                            Context::try_new(vec![unrelated])
+                                .ok()
+                                .and_then(|c| store.intern(c).ok()),
+                        );
+                    if let (Some(wf), Some(((((seed, left), right), joined), forged))) = (parent, ids) {
+                        let tag = GuardTag::const_new::<1>();
+                        let mut state = ExecutionState::new();
+                        let mut seq = 1u64;
+                        if let Ok(e1) = EventId::try_new(1, seq) {
+                            let started = state.apply_with_contexts(
+                                Proposal::new(
+                                    e1,
+                                    Command::StartSession {
+                                        session: SessionId::const_new::<1>(),
+                                        workflow: wf,
+                                        initial_context_id: seed,
+                                        entry_outcome: tag,
+                                    },
+                                ),
+                                &store,
+                            );
+                            prop_assert!(started.is_ok());
+                            for (job_raw, tid_raw, out_ctx) in
+                                [(1u64, 1u16, seed), (2, 2, left), (3, 3, right)]
+                            {
+                                if let (Ok(job), Ok(tid)) =
+                                    (JobId::try_new(job_raw), TransitionId::try_new(tid_raw))
+                                {
+                                    for cmd in [
+                                        Command::CreateJob {
+                                            scope: ROOT_SCOPE_ID,
+                                            job,
+                                            transition: tid,
+                                            selected_indices: vec![0],
+                                        },
+                                        Command::SubmitJob { job },
+                                        Command::MarkRunning { job },
+                                        Command::ReportSuccess {
+                                            job,
+                                            outcome: tag,
+                                            output_context_id: out_ctx,
+                                            proposed_expansion: None,
+                                        },
+                                    ] {
+                                        seq += 1;
+                                        if let Ok(eid) = EventId::try_new(1, seq) {
+                                            let applied = state.apply_with_contexts(
+                                                Proposal::new(eid, cmd),
+                                                &store,
+                                            );
+                                            prop_assert!(applied.is_ok());
+                                        }
+                                    }
+                                }
+                            }
+                            seq += 1;
+                            if let Ok(eid) = EventId::try_new(1, seq) {
+                                let chosen = if use_valid { joined } else { forged };
+                                let res = state.apply_with_contexts(
+                                    Proposal::new(
+                                        eid,
+                                        Command::EnterComposite {
+                                            parent_scope: ROOT_SCOPE_ID,
+                                            child_scope: ScopeInstanceId::const_new::<2>(),
+                                            transition: TransitionId::const_new::<4>(),
+                                            selected_indices: vec![0, 0],
+                                            entry_context_id: chosen,
+                                        },
+                                    ),
+                                    &store,
+                                );
+                                if use_valid {
+                                    prop_assert!(res.is_ok());
+                                } else {
+                                    prop_assert_eq!(
+                                        res,
+                                        Err(Refusal::DomainRejected(
+                                            KernelError::CompositeEntryContextMismatch {
+                                                expected: Some(joined),
+                                                supplied: forged,
+                                            }
+                                        ))
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        mod apply_with_contexts_and_persist {
+            use symbiote_context::{Context, ContextStore};
+
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn failed_persist_preserves_exact_state_for_context_checked_commands(
+                    session_raw in 1u64..=10_000,
+                    seq in 1u64..=10_000,
+                    present_context in any::<bool>(),
+                    fail_persist in any::<bool>(),
+                ) {
+                    let p1 = PlaceId::const_new::<1>();
+                    let p2 = PlaceId::const_new::<2>();
+                    let t1 = TransitionId::const_new::<1>();
+                    let wf = Transition::try_atomic(
+                        t1,
+                        vec![InputPort::dependency(p1, None)],
+                        vec![p2],
+                        CapabilityId::const_new::<1>(),
+                    )
+                    .ok()
+                    .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                    .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
+                    let mut store = ContextStore::<u32>::new();
+                    let interned = store.intern(Context::empty()).ok();
+                    if let (Some(wf), Some(ctx_id), Ok(session), Ok(eid)) = (
+                        wf,
+                        interned,
+                        SessionId::try_new(session_raw),
+                        EventId::try_new(1, seq),
+                    ) {
+                        let mut state = ExecutionState::new();
+                        let before = state.clone();
+                        let target_ctx = if present_context { ctx_id } else { ContextId::const_new::<99>() };
+                        let cmd = Command::StartSession {
+                            session,
+                            workflow: wf,
+                            initial_context_id: target_ctx,
+                            entry_outcome: GuardTag::const_new::<1>(),
+                        };
+                        let res = state.apply_with_contexts_and_persist(
+                            Proposal::new(eid, cmd),
+                            &store,
+                            |_| if fail_persist { Err(()) } else { Ok(()) },
+                        );
+                        if fail_persist {
+                            prop_assert_eq!(res, Err(()));
+                            prop_assert_eq!(state, before);
+                        } else if present_context {
+                            prop_assert!(matches!(res, Ok(Ok(_))));
+                            let repeat = state.apply_with_contexts_and_persist(
+                                Proposal::new(eid, Command::SubmitJob { job: JobId::const_new::<1>() }),
+                                &store,
+                                |_| Err(()),
+                            );
+                            prop_assert_eq!(repeat, Ok(Err(Refusal::RepeatedAcceptedId(eid))));
+                        } else {
+                            prop_assert_eq!(
+                                res,
+                                Ok(Err(Refusal::DomainRejected(KernelError::MissingContext(target_ctx))))
+                            );
+                            let repeat = state.apply_with_contexts_and_persist(
+                                Proposal::new(eid, Command::SubmitJob { job: JobId::const_new::<1>() }),
+                                &store,
                                 |_| Err(()),
                             );
                             prop_assert_eq!(repeat, Ok(Err(Refusal::RepeatedRejectedId(eid))));

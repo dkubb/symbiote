@@ -418,6 +418,13 @@ pub enum KernelError {
         /// Rejected caller-supplied `entry_context_id`.
         supplied: ContextId,
     },
+    /// `RejectCompositeEntry` targeted a composite `Transition` whose `Dependency` `Context` join fits within bounds.
+    CompositeEntryStillAdmissible {
+        /// Target enclosing `ScopeInstanceId`.
+        scope: ScopeInstanceId,
+        /// Composite `TransitionId` whose entry `Context` remains admissible.
+        transition: TransitionId,
+    },
     /// Petri enablement or token selection check failed.
     Petri(FireError),
     /// Requested lifecycle action is invalid for the current [`JobPhase`].
@@ -520,6 +527,12 @@ impl fmt::Display for KernelError {
                 f,
                 "composite entry context {} does not match derived dependency context",
                 supplied.as_inner()
+            ),
+            Self::CompositeEntryStillAdmissible { scope, transition } => write!(
+                f,
+                "composite transition {} in scope {} has an admissible entry context",
+                transition.as_inner(),
+                scope.as_u64()
             ),
             Self::Petri(err) => write!(f, "petri firing error: {err}"),
             Self::InvalidPhaseTransition { job, phase } => {
@@ -841,6 +854,7 @@ mod tests {
                     expected: None,
                     supplied: ContextId::const_new::<2>(),
                 },
+                KernelError::CompositeEntryStillAdmissible { scope, transition: t1 },
                 KernelError::Petri(FireError::UnknownTransition(t1)),
                 KernelError::InvalidPhaseTransition { job, phase: JobPhase::Created },
                 KernelError::CancelAlreadyRequested(job),

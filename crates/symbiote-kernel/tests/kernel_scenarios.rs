@@ -3515,3 +3515,184 @@ fn kernel_15_enter_composite_rejects_forged_single_dependency_context_in_apply_a
     );
     Ok(())
 }
+
+fn two_branch_composite_workflow() -> TestResult<WorkflowNet<CapabilityId, GuardTag>> {
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let p3 = PlaceId::const_new::<3>();
+    let p4 = PlaceId::const_new::<4>();
+    let p5 = PlaceId::const_new::<5>();
+    let p6 = PlaceId::const_new::<6>();
+    let child_wf = single_atomic_workflow(CapabilityId::const_new::<20>(), None)?;
+    Ok(WorkflowNet::try_new(
+        PetriNet::try_new(
+            vec![p1, p2, p3, p4, p5, p6],
+            vec![
+                Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2, p3],
+                    CapabilityId::const_new::<1>(),
+                )?,
+                Transition::try_atomic(
+                    TransitionId::const_new::<2>(),
+                    vec![InputPort::dependency(p2, None)],
+                    vec![p4],
+                    CapabilityId::const_new::<2>(),
+                )?,
+                Transition::try_atomic(
+                    TransitionId::const_new::<3>(),
+                    vec![InputPort::dependency(p3, None)],
+                    vec![p5],
+                    CapabilityId::const_new::<3>(),
+                )?,
+                Transition::try_composite(
+                    TransitionId::const_new::<4>(),
+                    vec![InputPort::dependency(p4, None), InputPort::dependency(p5, None)],
+                    vec![p6],
+                    child_wf,
+                )?,
+            ],
+        )?,
+        p1,
+        p6,
+        Vec::new(),
+    )?)
+}
+
+fn prepare_two_branch_state<Item: Clone + Eq>(
+    store: &ContextStore<Item>,
+    seed_ctx: ContextId,
+    left_ctx: ContextId,
+    right_ctx: ContextId,
+) -> TestResult<(ExecutionState, u64)> {
+    let g1 = GuardTag::const_new::<1>();
+    let mut state = ExecutionState::new();
+    let mut seq = 1u64;
+    let mut apply = |cmd| -> TestResult {
+        let id = EventId::try_new(1, seq)?;
+        seq += 1;
+        state.apply_with_contexts(Proposal::new(id, cmd), store)?;
+        Ok(())
+    };
+    apply(Command::StartSession {
+        session: SessionId::const_new::<15>(),
+        workflow: two_branch_composite_workflow()?,
+        initial_context_id: seed_ctx,
+        entry_outcome: g1,
+    })?;
+    for (job_raw, tid_raw, out_ctx) in [(1, 1, seed_ctx), (2, 2, left_ctx), (3, 3, right_ctx)] {
+        let job = JobId::try_new(job_raw)?;
+        let tid = TransitionId::try_new(tid_raw)?;
+        for cmd in [
+            Command::CreateJob {
+                scope: ROOT_SCOPE_ID,
+                job,
+                transition: tid,
+                selected_indices: vec![0],
+            },
+            Command::SubmitJob { job },
+            Command::MarkRunning { job },
+            Command::ReportSuccess {
+                job,
+                outcome: g1,
+                output_context_id: out_ctx,
+                proposed_expansion: None,
+            },
+        ] {
+            apply(cmd)?;
+        }
+    }
+    Ok((state, seq))
+}
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-15`).
+#[test]
+fn kernel_15_apply_with_contexts_rejects_forged_multi_port_and_zero_port_entries() -> TestResult {
+    let child_scope = ScopeInstanceId::const_new::<2>();
+    let mut store = ContextStore::<&'static str>::new();
+    let seed_ctx = store.intern(Context::try_new(vec!["root"])?)?;
+    let left_ctx = store.intern(Context::try_new(vec!["root", "left"])?)?;
+    let right_ctx = store.intern(Context::try_new(vec!["root", "right"])?)?;
+    let joined_ctx = store.intern(Context::try_new(vec!["root", "left", "right"])?)?;
+    let unrelated_ctx = store.intern(Context::try_new(vec!["unrelated"])?)?;
+
+    let (mut state, mut seq) = prepare_two_branch_state(&store, seed_ctx, left_ctx, right_ctx)?;
+    let mut next_id = || -> TestResult<EventId> {
+        let id = EventId::try_new(1, seq)?;
+        seq += 1;
+        Ok(id)
+    };
+
+    for forged in [unrelated_ctx, left_ctx] {
+        assert_eq!(
+            state.apply_with_contexts(
+                Proposal::new(
+                    next_id()?,
+                    Command::EnterComposite {
+                        parent_scope: ROOT_SCOPE_ID,
+                        child_scope,
+                        transition: TransitionId::const_new::<4>(),
+                        selected_indices: vec![0, 0],
+                        entry_context_id: forged,
+                    },
+                ),
+                &store,
+            ),
+            Err(Refusal::DomainRejected(KernelError::CompositeEntryContextMismatch {
+                expected: Some(joined_ctx),
+                supplied: forged,
+            }))
+        );
+    }
+    assert_eq!(
+        state.apply_with_contexts(
+            Proposal::new(
+                next_id()?,
+                Command::RejectCompositeEntry {
+                    parent_scope: ROOT_SCOPE_ID,
+                    transition: TransitionId::const_new::<4>(),
+                    selected_indices: vec![0, 0],
+                    reason: CompositeEntryRejectionReason::ContextLimitExceeded,
+                },
+            ),
+            &store,
+        ),
+        Err(Refusal::DomainRejected(KernelError::CompositeEntryStillAdmissible {
+            scope: ROOT_SCOPE_ID,
+            transition: TransitionId::const_new::<4>(),
+        }))
+    );
+
+    state.apply_with_contexts(
+        Proposal::new(
+            next_id()?,
+            Command::EnterComposite {
+                parent_scope: ROOT_SCOPE_ID,
+                child_scope,
+                transition: TransitionId::const_new::<4>(),
+                selected_indices: vec![0, 0],
+                entry_context_id: joined_ctx,
+            },
+        ),
+        &store,
+    )?;
+    let child_job = JobId::const_new::<4>();
+    state.apply_with_contexts(
+        Proposal::new(
+            next_id()?,
+            Command::CreateJob {
+                scope: child_scope,
+                job: child_job,
+                transition: TransitionId::const_new::<1>(),
+                selected_indices: vec![0],
+            },
+        ),
+        &store,
+    )?;
+    assert_eq!(
+        state.derive_effective_input(child_job, &store)?.context().items(),
+        &["root", "left", "right"]
+    );
+    Ok(())
+}
