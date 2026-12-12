@@ -5,7 +5,8 @@
 use core::str::FromStr;
 use std::collections::VecDeque;
 use std::fs;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
@@ -737,16 +738,43 @@ fn app_11_run_plan_dry_run_compiles_live_plan_yaml_in_text_and_json() {
 }
 
 static SCENARIO_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+const MAX_SCENARIO_DIR_ATTEMPTS: usize = 64;
 
 struct ScenarioTempDir(PathBuf);
 
 impl ScenarioTempDir {
-    fn new(label: &str) -> Self {
-        let seq = SCENARIO_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir()
-            .join(format!("symbiote-app-scenario-{label}-{}-{seq}", std::process::id()));
-        drop(fs::create_dir_all(&path));
-        Self(path)
+    fn new(label: &str) -> io::Result<Self> {
+        Self::create_in(
+            &std::env::temp_dir(),
+            label,
+            &SCENARIO_DIR_COUNTER,
+            MAX_SCENARIO_DIR_ATTEMPTS,
+        )
+    }
+
+    fn create_in(
+        base: &Path,
+        label: &str,
+        counter: &AtomicU64,
+        max_attempts: usize,
+    ) -> io::Result<Self> {
+        let pid = std::process::id();
+        for _ in 0..max_attempts {
+            let seq = counter.fetch_add(1, Ordering::Relaxed);
+            let path = base.join(format!("symbiote-app-scenario-{label}-{pid}-{seq}"));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "failed to create exclusive scenario temp dir under `{}` after {max_attempts} attempts",
+                base.display()
+            ),
+        ))
     }
 }
 
@@ -847,11 +875,10 @@ tasks:
 
 #[test]
 fn app_12_run_plan_executes_concurrent_diamond_recovers_via_resume_and_reports_status() {
-    let tmp = ScenarioTempDir::new("diamond-resume-status");
-    let plan_file = tmp.0.join("diamond.yaml");
-    assert!(fs::write(&plan_file, DIAMOND_SCENARIO_YAML).is_ok());
-
     let checked = (|| -> Option<()> {
+        let tmp = ScenarioTempDir::new("diamond-resume-status").ok()?;
+        let plan_file = tmp.0.join("diamond.yaml");
+        fs::write(&plan_file, DIAMOND_SCENARIO_YAML).ok()?;
         let plan_str = plan_file.to_str()?;
         let state_dir_path = tmp.0.join("session-state");
         let state_str = state_dir_path.to_str()?;
@@ -940,11 +967,10 @@ fn app_12_run_plan_executes_concurrent_diamond_recovers_via_resume_and_reports_s
 
 #[test]
 fn run_plan_resume_auto_retries_interrupted_synthetic_plan_fork_to_completion() {
-    let tmp = ScenarioTempDir::new("resume-synthetic-fork");
-    let plan_file = tmp.0.join("diamond.yaml");
-    assert!(fs::write(&plan_file, DIAMOND_SCENARIO_YAML).is_ok());
-
     let checked = (|| -> Option<()> {
+        let tmp = ScenarioTempDir::new("resume-synthetic-fork").ok()?;
+        let plan_file = tmp.0.join("diamond.yaml");
+        fs::write(&plan_file, DIAMOND_SCENARIO_YAML).ok()?;
         let plan_path = PlanPath::from_str(plan_file.to_str()?).ok()?;
         let state_dir = StateDirPath::from_str(tmp.0.join("state").to_str()?).ok()?;
 
@@ -1052,11 +1078,10 @@ tasks:
         ("submitted", MaxTicks::const_new::<2>(), JobPhase::Submitted),
         ("running", MaxTicks::const_new::<3>(), JobPhase::Running),
     ] {
-        let tmp = ScenarioTempDir::new(&format!("resume-external-{label}"));
-        let plan_file = tmp.0.join("single.yaml");
-        assert!(fs::write(&plan_file, SINGLE_TASK_YAML).is_ok());
-
         let checked = (|| -> Option<()> {
+            let tmp = ScenarioTempDir::new(&format!("resume-external-{label}")).ok()?;
+            let plan_file = tmp.0.join("single.yaml");
+            fs::write(&plan_file, SINGLE_TASK_YAML).ok()?;
             let plan_path = PlanPath::from_str(plan_file.to_str()?).ok()?;
             let state_dir = StateDirPath::from_str(tmp.0.join("state").to_str()?).ok()?;
 
@@ -1208,9 +1233,9 @@ impl ProcessRunner for ChildScopeSpliceRunner {
 }
 
 fn assert_child_scope_in_doubt_resume(label: &str, child_tr_raw: u16) -> Option<()> {
-    let tmp = ScenarioTempDir::new(&format!("resume-child-scope-{label}"));
+    let tmp = ScenarioTempDir::new(&format!("resume-child-scope-{label}")).ok()?;
     let plan_file = tmp.0.join("diamond.yaml");
-    assert!(fs::write(&plan_file, DIAMOND_SCENARIO_YAML).is_ok());
+    fs::write(&plan_file, DIAMOND_SCENARIO_YAML).ok()?;
 
     let child_tr = TransitionId::try_new(child_tr_raw).ok()?;
     let plan_path = PlanPath::from_str(plan_file.to_str()?).ok()?;
@@ -1374,11 +1399,10 @@ tasks:
         })
     );
 
-    let tmp = ScenarioTempDir::new("worker-mode-scenario");
-    let plan_file = tmp.0.join("edits.yaml");
-    assert!(fs::write(&plan_file, TWO_TASK_YAML).is_ok());
-
     let checked = (|| -> Option<()> {
+        let tmp = ScenarioTempDir::new("worker-mode-scenario").ok()?;
+        let plan_file = tmp.0.join("edits.yaml");
+        fs::write(&plan_file, TWO_TASK_YAML).ok()?;
         let plan_path = PlanPath::from_str(plan_file.to_str()?).ok()?;
         let state_dir = StateDirPath::from_str(tmp.0.join("state").to_str()?).ok()?;
 
@@ -1438,6 +1462,34 @@ tasks:
         assert_eq!(summary.worker_mode, CliExecutionMode::WorkspaceWrite);
         assert!(summary.final_context.items().iter().any(|item| item == "edit-1"));
         assert!(summary.final_context.items().iter().any(|item| item == "edit-2"));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+#[test]
+fn scenario_temp_dir_preserves_preexisting_marker_on_collision_and_early_error() {
+    let checked = (|| -> Option<()> {
+        let sandbox = ScenarioTempDir::new("collision-sandbox").ok()?;
+        let pid = std::process::id();
+        let colliding = sandbox.0.join(format!("symbiote-app-scenario-audit-{pid}-0"));
+        let marker = colliding.join("owner");
+        fs::create_dir(&colliding).ok()?;
+        fs::write(&marker, b"previous owner").ok()?;
+
+        assert!(ScenarioTempDir::create_in(&sandbox.0, "audit", &AtomicU64::new(0), 1).is_err());
+        assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
+
+        let owned = ScenarioTempDir::create_in(&sandbox.0, "audit", &AtomicU64::new(0), 4).ok()?;
+        let owned_path = owned.0.clone();
+        assert_ne!(owned_path, colliding);
+        let plan_file = owned_path.join("bad.yaml");
+        fs::write(&plan_file, "not: [valid").ok()?;
+        let cmd = parse_cli_args(["run-plan", plan_file.to_str()?, "--dry-run"]).ok()?;
+        assert!(execute_command_with(&cmd, FakeProcessRunner::new(), |_| None).is_err());
+        drop(owned);
+        assert!(!owned_path.exists());
+        assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
         Some(())
     })();
     assert_eq!(checked, Some(()));
