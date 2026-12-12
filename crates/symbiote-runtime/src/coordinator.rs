@@ -48,6 +48,13 @@ mod persisted {
             Self { state: ExecutionState::new(), store }
         }
 
+        #[cfg(test)]
+        #[inline]
+        #[must_use]
+        pub(super) const fn with_max_events(store: S, max_events: usize) -> Self {
+            Self { state: ExecutionState::with_max_events(max_events), store }
+        }
+
         #[inline]
         #[must_use]
         pub(super) const fn view(&self) -> ExecutionView<'_> {
@@ -539,13 +546,17 @@ where
         self.env.next_event_id(WORKER_PRODUCER).map_err(RuntimeError::Env).and_then(|event_id| {
             let proposal =
                 Proposal::with_diagnostic(event_id, command, self.env.diagnostic_timestamp());
-            self.persisted.apply_and_persist(proposal).map(|outcome| {
-                self.pending_report = None;
-                match outcome {
-                    PersistedOutcome::Accepted(accepted) => TickOutcome::Progressed(accepted),
-                    PersistedOutcome::Refused { id, refusal } => {
-                        TickOutcome::ReportRefused { id, reason: refusal.to_string() }
-                    }
+            self.persisted.apply_and_persist(proposal).and_then(|outcome| match outcome {
+                PersistedOutcome::Accepted(accepted) => {
+                    self.pending_report = None;
+                    Ok(TickOutcome::Progressed(accepted))
+                }
+                PersistedOutcome::Refused { id, refusal: Refusal::CapacityExceeded } => {
+                    Err(RuntimeError::Refused { id, refusal: Refusal::CapacityExceeded })
+                }
+                PersistedOutcome::Refused { id, refusal } => {
+                    self.pending_report = None;
+                    Ok(TickOutcome::ReportRefused { id, reason: refusal.to_string() })
                 }
             })
         })
@@ -2785,6 +2796,65 @@ mod tests {
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn capacity_exceeded_surfaces_terminal_error_and_retains_pending_report() {
+            let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok();
+            let checked = wf.map(|wf| {
+                // Capacity of 4 accepted events: StartSession, CreateJob, SubmitJob, MarkRunning.
+                let mut coord = Coordinator {
+                    persisted: super::super::PersistedState::with_max_events(
+                        InMemoryEventLogStore::new(),
+                        4,
+                    ),
+                    catalog: InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    worker: MockWorker::default(),
+                    env: DeterministicEnv::new(),
+                    policy: SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    contexts: ContextStore::<String>::new(),
+                    pending_report: None,
+                    pending_dispatch_failure: None,
+                };
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                assert!(
+                    coord
+                        .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                        .is_ok()
+                );
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.view().event_log().len(), 4);
+                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+
+                // Event #5 hits Refusal::CapacityExceeded: must surface RuntimeError::Refused
+                // and retain pending_report instead of dropping it and returning Blocked.
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: vec!["done".to_owned()],
+                    expansion: None,
+                });
+                let first = coord.tick();
+                assert!(matches!(
+                    first,
+                    Err(RuntimeError::Refused { refusal: Refusal::CapacityExceeded, .. })
+                ));
+                assert!(coord.pending_report.is_some());
+                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+
+                // Subsequent tick still surfaces CapacityExceeded rather than falling back to Blocked.
+                let second = coord.tick();
+                assert!(matches!(
+                    second,
+                    Err(RuntimeError::Refused { refusal: Refusal::CapacityExceeded, .. })
+                ));
+                assert!(coord.pending_report.is_some());
             });
             assert_eq!(checked, Some(()));
         }
