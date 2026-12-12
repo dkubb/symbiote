@@ -1,0 +1,25 @@
+//! Lowered Petri execution authority and replayable state kernel for Symbiote.
+//!
+//! This Tier 1b crate defines bounded domain identifiers, closed lifecycle sets,
+//! sealed retry safety evidence, Verus-verified transition laws, witnessed
+//! command admission, and replay-derived execution views.
+
+#![forbid(unsafe_code)]
+
+mod domain;
+mod proofs;
+mod protocol;
+mod state;
+
+pub use crate::domain::{
+    CapabilityId, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase, KernelToken, ROOT_SCOPE_ID,
+    RetrySafetyEvidence, RetrySafetyKind, RevisionId, ScopeInstanceId, SessionId,
+};
+pub use crate::proofs::{
+    LifecycleAction, TransitionOutcome, check_phase_transition, check_revision_strictly_increasing,
+};
+pub use crate::protocol::{
+    Command, CreatedJobSummary, Fact, JobRecord, KernelError, ReadyTransition, ScopeRollup,
+    UnmatchedDataToken,
+};
+pub use crate::state::{ExecutionState, ExecutionView, WitnessedTransition};

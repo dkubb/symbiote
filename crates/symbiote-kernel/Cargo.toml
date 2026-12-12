@@ -1,0 +1,34 @@
+[package]
+name                   = "symbiote-kernel"
+version                = "0.0.0"
+description            = "Lowered Petri execution authority and replayable state kernel for Symbiote."
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+authors.workspace      = true
+publish.workspace      = true
+
+[package.metadata.verus]
+verify = true
+
+[features]
+default  = []
+verus    = ["verin/verus", "symbiote-petri/verus", "symbiote-event-log/verus", "symbiote-context/verus", "dep:vstd"]
+serde    = ["verin/serde", "symbiote-petri/serde", "symbiote-event-log/serde", "symbiote-context/serde", "dep:serde"]
+proptest = ["verin/proptest", "symbiote-petri/proptest", "symbiote-event-log/proptest", "symbiote-context/proptest", "dep:proptest"]
+
+[dependencies]
+symbiote-context   = { path = "../symbiote-context", default-features = false }
+symbiote-event-log = { path = "../symbiote-event-log", default-features = false }
+symbiote-petri     = { path = "../symbiote-petri", default-features = false }
+verin              = { path = "../../../symbiote-2026-dec/.tools/verin-pin", default-features = false }
+vstd               = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["alloc"], optional = true }
+serde              = { version = "1.0", default-features = false, features = ["alloc", "derive"], optional = true }
+proptest           = { version = "1.6", default-features = false, features = ["std"], optional = true }
+
+[dev-dependencies]
+proptest   = { version = "1.6", default-features = false, features = ["std"] }
+serde_json = "1.0"
+
+[lints]
+workspace = true
