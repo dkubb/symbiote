@@ -310,6 +310,29 @@ fn el10_restore_accepted_enforces_causal_invariants() -> Result<(), Box<dyn std:
     Ok(())
 }
 
+#[test]
+fn el11_record_rejected_preserves_disjointness_and_is_idempotent()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut log = EventLog::<TestFact>::new();
+    let accepted_id = EventId::try_new(1, 1)?;
+    let rejected_id = EventId::try_new(2, 1)?;
+
+    log.admit(Proposal::new(accepted_id, TestFact::root("root")), accept_all())?;
+
+    log.record_rejected(rejected_id)?;
+    log.record_rejected(rejected_id)?;
+    assert!(log.contains_rejected(rejected_id));
+    assert!(!log.contains_accepted(rejected_id));
+
+    let reuse = log.admit(Proposal::new(rejected_id, TestFact::root("late")), accept_all());
+    assert_eq!(reuse, Err(Refusal::RepeatedRejectedId(rejected_id)));
+
+    let conflict = log.record_rejected(accepted_id);
+    assert_eq!(conflict, Err(Refusal::RepeatedAcceptedId(accepted_id)));
+    assert!(!log.contains_rejected(accepted_id));
+    Ok(())
+}
+
 #[cfg(feature = "serde")]
 #[test]
 fn accepted_serializes_without_diagnostic_metadata() -> Result<(), Box<dyn std::error::Error>> {

@@ -302,6 +302,25 @@ impl<E> EventLog<E> {
         Ok(self.commit_accepted(id, payload, depth, &cause_indices))
     }
 
+    /// Permanently mark `id` as rejected during durable store recovery.
+    ///
+    /// Recording an already rejected [`EventId`] is idempotent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal::RepeatedAcceptedId`] if `id` already exists in the
+    /// accepted history, preserving accepted-rejected disjointness.
+    pub fn record_rejected(
+        &mut self,
+        id: EventId,
+    ) -> Result<(), Refusal<core::convert::Infallible>> {
+        if self.accepted_index.contains_key(&id) {
+            return Err(Refusal::RepeatedAcceptedId(id));
+        }
+        self.rejected.insert(id);
+        Ok(())
+    }
+
     fn validate_causal<D>(
         &mut self,
         id: EventId,

@@ -78,3 +78,11 @@ Feature: Causal EventLog admission
     When recovery calls EventLog::restore_accepted for root 1:1 and child 2:1 caused by 1:1
     Then EventLog mints sealed Accepted facts with CausalDepth 0 and 1
     And EventLog::restore_accepted refuses a missing cause and consumes that EventId
+
+  @EL-11
+  Scenario: Record rejected EventIds during recovery while preserving disjointness
+    Given an EventLog containing accepted root EventId 1:1
+    When recovery calls EventLog::record_rejected for EventId 2:1 twice
+    Then both calls succeed and EventId 2:1 is permanently rejected
+    And submitting EventId 2:1 returns Refusal::RepeatedRejectedId
+    And calling EventLog::record_rejected for accepted EventId 1:1 returns Refusal::RepeatedAcceptedId
