@@ -6,8 +6,9 @@ use symbiote_atlas::PatternCatalog;
 use symbiote_context::{Context, ContextError, ContextId, ContextStore};
 use symbiote_event_log::{Accepted, EventId, ProducerId, Proposal, Refusal};
 use symbiote_kernel::{
-    CapabilityId, Command, ExecutionView, Fact, FailureKind, JobId, JobPhase, KernelError,
-    KernelToken, ReadyTransition, SessionId, SpliceAdmissibility, UnmatchedDataToken,
+    CapabilityId, Command, CompositeEntryRejectionReason, ExecutionView, Fact, FailureKind, JobId,
+    JobPhase, KernelError, KernelToken, ReadyTransition, SessionId, SpliceAdmissibility,
+    UnmatchedDataToken,
 };
 use symbiote_petri::{GuardTag, PortKind, WorkflowNet};
 use symbiote_scheduler::{
@@ -427,7 +428,9 @@ where
     /// 2. Admit an admissible pending `Splice` under the next strictly greater `RevisionId`,
     ///    or reject an inadmissible pending `Splice` once via [`Command::RejectSplice`].
     /// 3. Exit one ready child composite `ScopeInstance`.
-    /// 4. Enter one ready composite `Transition` with joined `Dependency` `Context`.
+    /// 4. Enter one ready composite `Transition` with joined `Dependency` `Context`,
+    ///    or reject composite entry once via [`Command::RejectCompositeEntry`] when
+    ///    the joined `Dependency` `Context` exceeds `MAX_CONTEXT_ITEMS`.
     /// 5. Materialize one ready atomic `Transition` as a `Created` `Job`.
     /// 6. Run [`plan_submissions`] to submit and dispatch the highest-ranked `Created` `Job`,
     ///    or report `Blocked`, `Stuck`, `Completed`, or `Idle`.
@@ -522,30 +525,38 @@ where
         &mut self,
         ready: ReadyTransition,
     ) -> Result<TickOutcome, RuntimeError> {
-        derive_composite_entry_input(self.persisted.view(), &ready, &self.contexts).and_then(
-            |(entry_context, entry_outcome)| {
-                self.contexts
-                    .intern(entry_context)
-                    .map_err(RuntimeError::Context)
-                    .and_then(|entry_context_id| {
-                        self.env
-                            .next_scope_id()
-                            .map_err(RuntimeError::Env)
-                            .map(|child_scope| (entry_context_id, child_scope))
+        match derive_composite_entry_input(self.persisted.view(), &ready, &self.contexts) {
+            Ok((entry_context, entry_outcome)) => self
+                .contexts
+                .intern(entry_context)
+                .map_err(RuntimeError::Context)
+                .and_then(|entry_context_id| {
+                    self.env
+                        .next_scope_id()
+                        .map_err(RuntimeError::Env)
+                        .map(|child_scope| (entry_context_id, child_scope))
+                })
+                .and_then(|(entry_context_id, child_scope)| {
+                    self.apply_coordinator_command(Command::EnterComposite {
+                        parent_scope: ready.scope,
+                        child_scope,
+                        transition: ready.transition,
+                        selected_indices: ready.selected_indices,
+                        entry_context_id,
+                        entry_outcome,
                     })
-                    .and_then(|(entry_context_id, child_scope)| {
-                        self.apply_coordinator_command(Command::EnterComposite {
-                            parent_scope: ready.scope,
-                            child_scope,
-                            transition: ready.transition,
-                            selected_indices: ready.selected_indices,
-                            entry_context_id,
-                            entry_outcome,
-                        })
-                        .map(TickOutcome::Progressed)
-                    })
-            },
-        )
+                    .map(TickOutcome::Progressed)
+                }),
+            Err(RuntimeError::Context(ContextError::LimitExceeded)) => self
+                .apply_coordinator_command(Command::RejectCompositeEntry {
+                    parent_scope: ready.scope,
+                    transition: ready.transition,
+                    selected_indices: ready.selected_indices,
+                    reason: CompositeEntryRejectionReason::ContextLimitExceeded,
+                })
+                .map(TickOutcome::Progressed),
+            Err(err) => Err(err),
+        }
     }
 
     fn schedule_or_diagnose(&mut self) -> Result<TickOutcome, RuntimeError> {
@@ -751,8 +762,9 @@ mod tests {
     use symbiote_context::{Context, ContextError, ContextStore, MAX_CONTEXT_ITEMS};
     use symbiote_event_log::{EventId, Refusal};
     use symbiote_kernel::{
-        CapabilityId, Fact, FailureKind, JobId, JobPhase, KernelError, KernelToken, ROOT_SCOPE_ID,
-        RetrySafetyEvidence, ScopeInstanceId, SessionId, UnmatchedDataToken,
+        CapabilityId, CompositeEntryRejectionReason, Fact, FailureKind, JobId, JobPhase,
+        KernelError, KernelToken, ROOT_SCOPE_ID, RetrySafetyEvidence, ScopeInstanceId, SessionId,
+        UnmatchedDataToken,
     };
     use symbiote_petri::{
         GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
@@ -2104,6 +2116,139 @@ mod tests {
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        fn overflowing_composite_join_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+            let p1 = PlaceId::const_new::<1>();
+            let p2 = PlaceId::const_new::<2>();
+            let p3 = PlaceId::const_new::<3>();
+            let p4 = PlaceId::const_new::<4>();
+            let p5 = PlaceId::const_new::<5>();
+            let p6 = PlaceId::const_new::<6>();
+            let child_wf = sequence(vec![CapabilityId::const_new::<50>()]).ok();
+            let t1 = Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, None)],
+                vec![p2, p3],
+                CapabilityId::const_new::<1>(),
+            )
+            .ok();
+            let t2 = Transition::try_atomic(
+                TransitionId::const_new::<2>(),
+                vec![InputPort::dependency(p2, None)],
+                vec![p4],
+                CapabilityId::const_new::<2>(),
+            )
+            .ok();
+            let t3 = Transition::try_atomic(
+                TransitionId::const_new::<3>(),
+                vec![InputPort::dependency(p3, None)],
+                vec![p5],
+                CapabilityId::const_new::<3>(),
+            )
+            .ok();
+            let t4 = child_wf.and_then(|c| {
+                Transition::try_composite(
+                    TransitionId::const_new::<4>(),
+                    vec![InputPort::dependency(p4, None), InputPort::dependency(p5, None)],
+                    vec![p6],
+                    c,
+                )
+                .ok()
+            });
+            t1.zip(t2)
+                .zip(t3)
+                .zip(t4)
+                .and_then(|(((t1, t2), t3), t4)| {
+                    PetriNet::try_new(vec![p1, p2, p3, p4, p5, p6], vec![t1, t2, t3, t4]).ok()
+                })
+                .and_then(|net| WorkflowNet::try_new(net, p1, p6, Vec::new()).ok())
+        }
+
+        #[test]
+        fn rejects_overflowing_composite_entry_and_preserves_missing_context() {
+            let checked = overflowing_composite_join_workflow().map(|wf| {
+                let mut coord = make_coordinator(2);
+                let tag = GuardTag::const_new::<1>();
+                assert!(
+                    coord
+                        .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                        .is_ok()
+                );
+
+                // Run t1 -> emits onto p2 and p3; run t2 (+130) and t3 (+130).
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                let j1 = JobId::const_new::<1>();
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: vec!["seed".to_owned()],
+                    expansion: None,
+                });
+                for _ in 0..6 {
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+                let j2 = JobId::const_new::<2>();
+                let j3 = JobId::const_new::<3>();
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j2 });
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j2,
+                    outcome: tag,
+                    context_delta: (0..130).map(|i| format!("a-{i}")).collect(),
+                    expansion: None,
+                });
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j3 });
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j3,
+                    outcome: tag,
+                    context_delta: (0..130).map(|i| format!("b-{i}")).collect(),
+                    expansion: None,
+                });
+                for _ in 0..4 {
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+
+                // Recovering with an empty ContextStore must preserve ready composite tokens.
+                let recovered = Coordinator::recover(
+                    coord.store().clone(),
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                let checked_missing = recovered.ok().map(|mut missing_coord| {
+                    assert!(matches!(
+                        missing_coord.tick(),
+                        Err(RuntimeError::Kernel(KernelError::MissingContext(_)))
+                    ));
+                    assert_eq!(missing_coord.view().ready_composite_entries().len(), 1);
+                });
+                assert_eq!(checked_missing, Some(()));
+
+                // Live coordinator rejects overflowing composite entry once without creating child scope.
+                let outcome = coord.tick();
+                assert!(matches!(
+                    outcome,
+                    Ok(TickOutcome::Progressed(ref accepted))
+                        if matches!(
+                            accepted.payload(),
+                            Fact::CompositeEntryRejected {
+                                parent_scope,
+                                transition,
+                                reason: CompositeEntryRejectionReason::ContextLimitExceeded,
+                                ..
+                            } if *parent_scope == ROOT_SCOPE_ID
+                                && *transition == TransitionId::const_new::<4>()
+                        )
+                ));
+                assert_eq!(coord.view().ready_composite_entries(), Vec::new());
+                assert_eq!(coord.view().scope_rollup().len(), 1);
+                assert_eq!(coord.tick(), Ok(TickOutcome::Idle));
             });
             assert_eq!(checked, Some(()));
         }

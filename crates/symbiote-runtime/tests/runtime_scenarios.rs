@@ -11,9 +11,10 @@ use symbiote_atlas::{
 use symbiote_context::{Context, ContextStore, MAX_CONTEXT_ITEMS};
 use symbiote_event_log::EventId;
 use symbiote_kernel::{
-    CapabilityId, ExecutionState, Fact, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase,
-    ROOT_SCOPE_ID, RetrySafetyEvidence, RevisionId, ScopeDrainState, ScopeInstanceId,
-    ScopeOutputState, SessionId, SpliceRejectionReason,
+    CapabilityId, CompositeEntryRejectionReason, ExecutionState, Fact, FailureKind,
+    INITIAL_REVISION_ID, JobId, JobPhase, KernelError, ROOT_SCOPE_ID, RetrySafetyEvidence,
+    RevisionId, ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId,
+    SpliceRejectionReason,
 };
 use symbiote_petri::{
     GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
@@ -1258,6 +1259,237 @@ fn rt_13_premature_succeeded_with_invalid_payload_refuses_without_killing_active
         });
         tick_progressed(&mut coord, 2);
         assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+        assert_eq!(
+            ExecutionState::replay(coord.store().accepted()).map(|st| st.view().is_root_exited()),
+            Ok(true)
+        );
+    });
+    assert_eq!(checked, Some(()));
+}
+
+fn terminal_side_branch_composite_join_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+    let p_entry = PlaceId::const_new::<1>();
+    let p_main = PlaceId::const_new::<2>();
+    let p_a = PlaceId::const_new::<3>();
+    let p_b = PlaceId::const_new::<4>();
+    let p_join_a = PlaceId::const_new::<5>();
+    let p_join_b = PlaceId::const_new::<6>();
+    let p_exit = PlaceId::const_new::<7>();
+    let p_term = PlaceId::const_new::<8>();
+
+    let child_wf = sequence(vec![CapabilityId::const_new::<50>()]).ok()?;
+    let t_split = Transition::try_atomic(
+        TransitionId::const_new::<1>(),
+        vec![InputPort::dependency(p_entry, None)],
+        vec![p_main, p_a, p_b],
+        CapabilityId::const_new::<1>(),
+    )
+    .ok()?;
+    let t_fill_a = Transition::try_atomic(
+        TransitionId::const_new::<2>(),
+        vec![InputPort::dependency(p_a, None)],
+        vec![p_join_a],
+        CapabilityId::const_new::<2>(),
+    )
+    .ok()?;
+    let t_fill_b = Transition::try_atomic(
+        TransitionId::const_new::<3>(),
+        vec![InputPort::dependency(p_b, None)],
+        vec![p_join_b],
+        CapabilityId::const_new::<3>(),
+    )
+    .ok()?;
+    let t_main = Transition::try_atomic(
+        TransitionId::const_new::<4>(),
+        vec![InputPort::dependency(p_main, None)],
+        vec![p_exit],
+        CapabilityId::const_new::<4>(),
+    )
+    .ok()?;
+    let t_side_comp = Transition::try_composite(
+        TransitionId::const_new::<5>(),
+        vec![InputPort::dependency(p_join_a, None), InputPort::dependency(p_join_b, None)],
+        vec![p_term],
+        child_wf,
+    )
+    .ok()?;
+    let net = PetriNet::try_new(
+        vec![p_entry, p_main, p_a, p_b, p_join_a, p_join_b, p_exit, p_term],
+        vec![t_split, t_fill_a, t_fill_b, t_main, t_side_comp],
+    )
+    .ok()?;
+    WorkflowNet::try_new(net, p_entry, p_exit, vec![p_term]).ok()
+}
+
+/// Bound to `spec/features/runtime.feature` (`@RT-14`).
+#[test]
+fn rt_14_overflowing_terminal_composite_join_isolates_failure_and_completes_main_path() {
+    let checked = terminal_side_branch_composite_join_workflow().map(|wf| {
+        let mut coord = new_coordinator(InMemoryPatternCatalog::new(), 2);
+        let tag = GuardTag::const_new::<1>();
+        assert!(
+            coord.start_session(SessionId::const_new::<15>(), wf, Context::empty(), tag).is_ok()
+        );
+
+        // Run t_split -> emits tokens to p_main, p_a, p_b.
+        tick_progressed(&mut coord, 2);
+        let j_split = JobId::const_new::<1>();
+        coord.worker_mut().reports.push_back(WorkerReport::Started { job: j_split });
+        coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job: j_split,
+            outcome: tag,
+            context_delta: vec!["seed".to_owned()],
+            expansion: None,
+        });
+        tick_progressed(&mut coord, 2);
+
+        // Create j_a, j_b, j_main and submit j_a, j_b (capacity 2 keeps j_main in Created).
+        tick_progressed(&mut coord, 5);
+        let j_a = JobId::const_new::<2>();
+        let j_b = JobId::const_new::<3>();
+        let j_main = JobId::const_new::<4>();
+        assert_eq!(coord.view().job(j_main).map(|r| r.phase), Some(JobPhase::Created));
+
+        // Both side branches emit 130 items each -> joined context is 261 > MAX_CONTEXT_ITEMS (256).
+        coord.worker_mut().reports.push_back(WorkerReport::Started { job: j_a });
+        coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job: j_a,
+            outcome: tag,
+            context_delta: (0..130).map(|i| format!("a-{i}")).collect(),
+            expansion: None,
+        });
+        coord.worker_mut().reports.push_back(WorkerReport::Started { job: j_b });
+        coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job: j_b,
+            outcome: tag,
+            context_delta: (0..130).map(|i| format!("b-{i}")).collect(),
+            expansion: None,
+        });
+        tick_progressed(&mut coord, 4);
+
+        // Recovering with an empty ContextStore returns MissingContext without consuming tokens.
+        let recovered = Coordinator::recover(
+            coord.store().clone(),
+            InMemoryPatternCatalog::new(),
+            ScriptedWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+            ContextStore::<String>::new(),
+        );
+        let checked_rec = recovered.ok().map(|mut rec| {
+            assert!(matches!(
+                rec.tick(),
+                Err(RuntimeError::Kernel(KernelError::MissingContext(_)))
+            ));
+            assert_eq!(rec.view().ready_composite_entries().len(), 1);
+        });
+        assert_eq!(checked_rec, Some(()));
+
+        // Priority 4 rejects the overflowing composite entry once without creating a child scope.
+        let outcome = coord.tick();
+        assert!(matches!(
+            outcome,
+            Ok(TickOutcome::Progressed(ref accepted))
+                if matches!(
+                    accepted.payload(),
+                    Fact::CompositeEntryRejected {
+                        parent_scope,
+                        transition,
+                        reason: CompositeEntryRejectionReason::ContextLimitExceeded,
+                        ..
+                    } if *parent_scope == ROOT_SCOPE_ID
+                        && *transition == TransitionId::const_new::<5>()
+                )
+        ));
+        assert_eq!(coord.view().ready_composite_entries(), Vec::new());
+        assert_eq!(coord.view().scope_rollup().len(), 1);
+        assert_eq!(coord.store().rejected_reasons().len(), 0);
+
+        // Healthy main path now submits, executes, and completes the Session with replay parity.
+        tick_progressed(&mut coord, 1);
+        coord.worker_mut().reports.push_back(WorkerReport::Started { job: j_main });
+        coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job: j_main,
+            outcome: tag,
+            context_delta: vec!["main-ok".to_owned()],
+            expansion: None,
+        });
+        tick_progressed(&mut coord, 2);
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+        assert!(coord.view().scope_rollup().iter().all(|s| {
+            s.output_state == ScopeOutputState::Returned
+                && s.drain_state == ScopeDrainState::Drained
+        }));
+        assert_eq!(
+            ExecutionState::replay(coord.store().accepted()).map(|st| st.view().is_root_exited()),
+            Ok(true)
+        );
+    });
+    assert_eq!(checked, Some(()));
+}
+
+/// Bound to `spec/features/runtime.feature` (`@RT-14`).
+#[test]
+fn rt_14_overflowing_nested_terminal_composite_join_drains_after_exit_composite() {
+    let nested_wf =
+        terminal_side_branch_composite_join_workflow().and_then(|inner| composite_step(inner).ok());
+    let checked = nested_wf.map(|wf| {
+        let mut coord = new_coordinator(InMemoryPatternCatalog::new(), 4);
+        let tag = GuardTag::const_new::<1>();
+        assert!(
+            coord.start_session(SessionId::const_new::<16>(), wf, Context::empty(), tag).is_ok()
+        );
+
+        let mut seen = 0usize;
+        let mut saw_rejected = false;
+        let mut completed = false;
+        for _ in 0..48 {
+            let outcome = coord.tick();
+            assert!(outcome.is_ok(), "unexpected error: {outcome:?}");
+            if let Ok(TickOutcome::Progressed(ref accepted)) = outcome
+                && matches!(
+                    accepted.payload(),
+                    Fact::CompositeEntryRejected {
+                        reason: CompositeEntryRejectionReason::ContextLimitExceeded,
+                        ..
+                    }
+                )
+            {
+                saw_rejected = true;
+            }
+            while coord.worker().dispatched.len() > seen {
+                let dispatched = &coord.worker().dispatched[seen];
+                let job = dispatched.job_id;
+                let cap = *dispatched.input.capability();
+                let delta = if cap == CapabilityId::const_new::<2>() {
+                    (0..130).map(|i| format!("a-{i}")).collect()
+                } else if cap == CapabilityId::const_new::<3>() {
+                    (0..130).map(|i| format!("b-{i}")).collect()
+                } else {
+                    vec![format!("step-{seen}")]
+                };
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job });
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job,
+                    outcome: tag,
+                    context_delta: delta,
+                    expansion: None,
+                });
+                seen += 1;
+            }
+            if outcome.map(|o| o.kind()) == Ok(TickKind::Completed) {
+                completed = true;
+                break;
+            }
+        }
+        assert!(saw_rejected);
+        assert!(completed);
+        assert_eq!(coord.store().rejected_reasons().len(), 0);
+        assert_eq!(coord.view().scope_rollup().len(), 2);
+        assert!(coord.view().scope_rollup().iter().all(|s| {
+            s.output_state == ScopeOutputState::Returned
+                && s.drain_state == ScopeDrainState::Drained
+        }));
         assert_eq!(
             ExecutionState::replay(coord.store().accepted()).map(|st| st.view().is_root_exited()),
             Ok(true)

@@ -135,3 +135,14 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       When WorkerPort emits WorkerReport::Succeeded carrying a missing PatternRef or overflowing Context delta
       Then Coordinator returns TickOutcome::ReportRefused without mutating ContextStore
       And the active Job keeps its pre-report JobPhase until it reconciles to Running and completes the Session
+
+  Rule: Coordinator rejects overflowing composite joins once via RejectCompositeEntry without starving healthy paths
+
+    @RT-14
+    Scenario: Overflowing composite join on a Terminal side-branch rejects cleanly and completes the main path
+      Given a WorkflowNet whose Terminal side-branch joins two branches exceeding MAX_CONTEXT_ITEMS into a Composite Transition alongside a healthy main path to exit
+      When Coordinator::tick processes the ready Composite Transition
+      Then Coordinator emits Command::RejectCompositeEntry with CompositeEntryRejectionReason::ContextLimitExceeded once
+      And the overflowing input Tokens are consumed without creating a child ScopeInstance or refusing an EventId
+      And the healthy main path executes to TickOutcome::Completed both at root and nested inside a composite ScopeInstance with replay parity
+      And when a recovered Coordinator lacks a referenced ContextId, tick returns RuntimeError::Kernel with MissingContext while keeping the composite input Tokens unconsumed

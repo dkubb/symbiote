@@ -175,4 +175,8 @@ vocabulary, enforced mechanically by `cargo xtask verify`.
     revision for pure `Fact::causes()` replay confluence.
     `ScopeAction::RejectCompositeEntry` remains valid in both `Pending` and
     `Returned` scopes so nested `Terminal` side-branches drain cleanly after
-    `ExitComposite`.
+    `ExitComposite`. `Coordinator::tick` catches deterministic
+    `ContextError::LimitExceeded` during composite entry input derivation and
+    emits `Command::RejectCompositeEntry` once (preserving `MissingContext`
+    storage errors without consuming tokens), isolating overflowing `Terminal`
+    composite joins so healthy main workflow paths still complete.
