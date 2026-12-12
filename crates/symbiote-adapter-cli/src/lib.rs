@@ -30,4 +30,4 @@ pub use crate::runner::{
     ProcessOutput, ProcessRunner, ProcessSpawner, ProgramName, ProgramNameError, SpawnedProcess,
     StdProcessRunner, StdSpawnedProcess, ThreadedProcessHandle, ThreadedProcessSpawner, WorkingDir,
 };
-pub use crate::worker::CliWorkerPort;
+pub use crate::worker::{CliWorkerPort, ConcurrentCliWorkerPort};

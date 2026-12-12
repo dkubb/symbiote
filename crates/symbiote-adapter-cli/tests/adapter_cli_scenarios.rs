@@ -3,15 +3,21 @@
 #![forbid(unsafe_code)]
 
 use core::str::FromStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use symbiote_adapter_cli::{
-    CliProviderConfig, CliWorkerPort, CommandArgs, CommandSpec, CommandStdin, ExitCode,
-    FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput, ProcessRunner, ProgramName,
-    PromptText, StdProcessRunner, build_command_spec, provider_response_json_schema,
-    render_job_prompt,
+    CapabilityTaskRouter, CliProviderConfig, CliTaskRoute, CliWorkerPort, CommandArgs, CommandSpec,
+    CommandStdin, ConcurrentCliWorkerPort, ExitCode, FakeProcessRunner, ProcessError, ProcessExit,
+    ProcessOutput, ProcessRunner, ProcessSpawner, ProgramName, PromptText, StdProcessRunner,
+    StdSpawnedProcess, SyntheticOutcome, TaskRoute, WorkingDir, build_command_spec,
+    provider_response_json_schema, render_job_prompt,
 };
 use symbiote_atlas::{
-    InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, sequence,
+    InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, fan_out_join,
+    sequence,
 };
 use symbiote_context::{Context, ContextStore, EffectiveInput};
 use symbiote_kernel::{
@@ -498,6 +504,404 @@ fn acli_08_std_process_runner_handles_stdin_exit_codes_and_spawn_errors() {
                 working_dir: None,
             });
             assert!(matches!(missing, Err(ProcessError::SpawnFailed { .. })));
+        });
+    assert_eq!(checked, Some(()));
+}
+
+fn drive_concurrent_until_terminal<W: symbiote_runtime::WorkerPort<String>>(
+    coord: &mut Coordinator<
+        String,
+        InMemoryEventLogStore,
+        InMemoryPatternCatalog<CapabilityId, GuardTag>,
+        W,
+        DeterministicEnv,
+        CausalFifoRanker,
+    >,
+    timeout: Duration,
+) -> Option<TickOutcome> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let outcome = coord.tick().ok()?;
+        match outcome {
+            TickOutcome::Progressed(_) | TickOutcome::ReportRefused { .. } => {}
+            TickOutcome::Blocked { .. } => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            terminal => return Some(terminal),
+        }
+    }
+}
+
+fn drive_until_blocked<W: symbiote_runtime::WorkerPort<String>>(
+    coord: &mut Coordinator<
+        String,
+        InMemoryEventLogStore,
+        InMemoryPatternCatalog<CapabilityId, GuardTag>,
+        W,
+        DeterministicEnv,
+        CausalFifoRanker,
+    >,
+    max_ticks: usize,
+) -> Option<TickOutcome> {
+    for _ in 0..max_ticks {
+        let outcome = coord.tick().ok()?;
+        match outcome {
+            TickOutcome::Progressed(_) | TickOutcome::ReportRefused { .. } => {}
+            non_progress => return Some(non_progress),
+        }
+    }
+    None
+}
+
+#[derive(Clone)]
+struct BarrierParallelRunner {
+    barrier: Arc<Barrier>,
+    reached_barrier: Arc<AtomicUsize>,
+    gate_rx: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+}
+
+impl ProcessRunner for BarrierParallelRunner {
+    fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+        let _ = self.barrier.wait();
+        let _ = self.reached_barrier.fetch_add(1, Ordering::AcqRel);
+        if let Ok(guard) = self.gate_rx.lock()
+            && let Some(rx) = guard.as_ref()
+        {
+            let _ = rx.recv();
+        }
+        let delta = if spec.stdin.contains("CapabilityId: 2") { "branch-a" } else { "branch-b" };
+        Ok(ProcessOutput {
+            exit: ProcessExit::SUCCESS,
+            stdout: format!(
+                "{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"{{\\\"outcome\\\":1,\\\"context_delta\\\":[\\\"{delta}\\\"]}}\"}}}}"
+            ),
+            stderr: String::new(),
+        })
+    }
+}
+
+/// Bound to `spec/features/adapter-cli.feature` (`@ACLI-09`).
+#[test]
+fn acli_09_concurrent_cli_worker_executes_parallel_jobs_without_blocking_poll() {
+    let checked = fan_out_join(
+        CapabilityId::const_new::<1>(),
+        vec![CapabilityId::const_new::<2>(), CapabilityId::const_new::<3>()],
+        CapabilityId::const_new::<4>(),
+    )
+    .ok()
+    .and_then(|workflow| {
+        let mut router = CapabilityTaskRouter::new();
+        router
+            .insert(
+                CapabilityId::const_new::<1>(),
+                TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>())),
+            )
+            .ok()?;
+        router
+            .insert(
+                CapabilityId::const_new::<4>(),
+                TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>())),
+            )
+            .ok()?;
+
+        let barrier = Arc::new(Barrier::new(2));
+        let reached_barrier = Arc::new(AtomicUsize::new(0));
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let runner = BarrierParallelRunner {
+            barrier,
+            reached_barrier: Arc::clone(&reached_barrier),
+            gate_rx: Arc::new(Mutex::new(Some(gate_rx))),
+        };
+
+        let worker =
+            ConcurrentCliWorkerPort::from_runner(CliProviderConfig::codex(), runner, Vec::new())
+                .with_task_router(router);
+        let mut coord = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            worker,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        drop(
+            coord
+                .start_session(
+                    SessionId::const_new::<90>(),
+                    workflow,
+                    Context::empty(),
+                    GuardTag::const_new::<1>(),
+                )
+                .ok()?,
+        );
+
+        let blocked = drive_until_blocked(&mut coord, 32)?;
+        assert!(matches!(
+            blocked,
+            TickOutcome::Blocked(counts)
+                if counts.admitted().as_usize() == 2 && counts.queued().as_usize() == 0
+        ));
+        assert_eq!(coord.worker().in_flight_count(), 2);
+        assert_eq!(
+            coord.view().job(JobId::const_new::<2>()).map(|r| r.phase),
+            Some(JobPhase::Running)
+        );
+        assert_eq!(
+            coord.view().job(JobId::const_new::<3>()).map(|r| r.phase),
+            Some(JobPhase::Running)
+        );
+
+        // Wait briefly for both worker threads to pass the two-party barrier concurrently.
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while reached_barrier.load(Ordering::Acquire) < 2 && Instant::now() < wait_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(reached_barrier.load(Ordering::Acquire), 2);
+
+        // Release both threads and drive the Session to Completed.
+        drop(gate_tx);
+        let terminal = drive_concurrent_until_terminal(&mut coord, Duration::from_secs(5))?;
+        let TickOutcome::Completed(exit_tokens) = terminal else {
+            return None;
+        };
+        assert_eq!(exit_tokens.len(), 1);
+        let final_ctx = coord.contexts().get(*exit_tokens[0].data())?;
+        assert!(final_ctx.items().iter().any(|entry| entry == "branch-a"));
+        assert!(final_ctx.items().iter().any(|entry| entry == "branch-b"));
+        Some(())
+    });
+    assert_eq!(checked, Some(()));
+}
+
+/// Bound to `spec/features/adapter-cli.feature` (`@ACLI-10`).
+#[test]
+fn acli_10_concurrent_cli_worker_cancels_active_child_while_sibling_succeeds() {
+    struct ShellCancelTestSpawner(StdProcessRunner);
+
+    impl ProcessSpawner for ShellCancelTestSpawner {
+        type Handle = StdSpawnedProcess;
+
+        fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+            let script = if spec.stdin.contains("CapabilityId: 2") {
+                "exec sleep 30"
+            } else {
+                "sleep 0.05; printf '%s' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"{\\\"outcome\\\":1,\\\"context_delta\\\":[\\\"sibling-ok\\\"]}\"}}'"
+            };
+            let program = ProgramName::from_str("/bin/sh")
+                .map_err(|err| ProcessError::IoFailed(err.to_string()))?;
+            let args = CommandArgs::try_new(vec!["-c".to_owned(), script.to_owned()])
+                .map_err(|err| ProcessError::IoFailed(err.to_string()))?;
+            self.0.spawn(&CommandSpec {
+                program,
+                args,
+                stdin: CommandStdin::empty(),
+                working_dir: None,
+            })
+        }
+    }
+
+    let checked = fan_out_join(
+        CapabilityId::const_new::<1>(),
+        vec![CapabilityId::const_new::<2>(), CapabilityId::const_new::<3>()],
+        CapabilityId::const_new::<4>(),
+    )
+    .ok()
+    .and_then(|workflow| {
+        let mut router = CapabilityTaskRouter::new();
+        router
+            .insert(
+                CapabilityId::const_new::<1>(),
+                TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>())),
+            )
+            .ok()?;
+
+        let worker = ConcurrentCliWorkerPort::new(
+            CliProviderConfig::codex(),
+            ShellCancelTestSpawner(StdProcessRunner::new()),
+            Vec::new(),
+        )
+        .with_task_router(router);
+
+        let mut coord = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            worker,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        drop(
+            coord
+                .start_session(
+                    SessionId::const_new::<100>(),
+                    workflow,
+                    Context::empty(),
+                    GuardTag::const_new::<1>(),
+                )
+                .ok()?,
+        );
+
+        let started = Instant::now();
+        let blocked = drive_until_blocked(&mut coord, 32)?;
+        assert!(matches!(
+            blocked,
+            TickOutcome::Blocked(counts)
+                if counts.admitted().as_usize() == 2 && counts.queued().as_usize() == 0
+        ));
+        assert_eq!(
+            coord.view().job(JobId::const_new::<2>()).map(|r| r.phase),
+            Some(JobPhase::Running)
+        );
+        assert_eq!(
+            coord.view().job(JobId::const_new::<3>()).map(|r| r.phase),
+            Some(JobPhase::Running)
+        );
+
+        // Cancel the `sleep 30` child process while the sibling is still running.
+        drop(coord.request_cancel(JobId::const_new::<2>()).ok()?);
+
+        let terminal = drive_concurrent_until_terminal(&mut coord, Duration::from_secs(5))?;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(terminal, TickOutcome::Idle);
+        assert_eq!(
+            coord.view().job(JobId::const_new::<2>()).map(|r| r.phase),
+            Some(JobPhase::Cancelled)
+        );
+        assert_eq!(
+            coord.view().job(JobId::const_new::<3>()).map(|r| r.phase),
+            Some(JobPhase::Succeeded)
+        );
+        assert_eq!(coord.view().admission_count(), 0);
+        Some(())
+    });
+    assert_eq!(checked, Some(()));
+}
+
+#[derive(Clone)]
+struct RecordingConcurrentRunner {
+    recorded: Arc<Mutex<Vec<CommandSpec>>>,
+}
+
+impl ProcessRunner for RecordingConcurrentRunner {
+    fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+        if let Ok(mut guard) = self.recorded.lock() {
+            guard.push(spec.clone());
+        }
+        let tag = if spec.stdin.contains("Task A instructions") { "done-a" } else { "done-b" };
+        Ok(ProcessOutput {
+            exit: ProcessExit::SUCCESS,
+            stdout: format!(
+                "{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"{{\\\"outcome\\\":1,\\\"context_delta\\\":[\\\"{tag}\\\"]}}\"}}}}"
+            ),
+            stderr: String::new(),
+        })
+    }
+}
+
+/// Bound to `spec/features/adapter-cli.feature` (`@ACLI-11`).
+#[test]
+fn acli_11_concurrent_cli_worker_routes_task_instructions_working_dirs_and_synthetics() {
+    let setup = fan_out_join(
+        CapabilityId::const_new::<1>(),
+        vec![CapabilityId::const_new::<10>(), CapabilityId::const_new::<20>()],
+        CapabilityId::const_new::<2>(),
+    )
+    .ok()
+    .zip(PromptText::from_str("Task A instructions").ok())
+    .zip(PromptText::from_str("Task B instructions").ok())
+    .zip(WorkingDir::from_str("/workspace/wt-a").ok())
+    .zip(WorkingDir::from_str("/workspace/wt-b").ok())
+    .zip(Context::try_new(vec!["joined".to_owned()]).ok());
+
+    let checked =
+        setup.and_then(|(((((workflow, instr_a), instr_b), dir_a), dir_b), join_delta)| {
+            let mut router = CapabilityTaskRouter::new();
+            router
+                .insert(
+                    CapabilityId::const_new::<1>(),
+                    TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>())),
+                )
+                .ok()?;
+            router
+                .insert(
+                    CapabilityId::const_new::<2>(),
+                    TaskRoute::Synthetic(SyntheticOutcome::new(
+                        GuardTag::const_new::<1>(),
+                        join_delta,
+                    )),
+                )
+                .ok()?;
+            router
+                .insert(
+                    CapabilityId::const_new::<10>(),
+                    TaskRoute::Cli(
+                        CliTaskRoute::with_instructions(instr_a)
+                            .with_working_dir_override(dir_a.clone()),
+                    ),
+                )
+                .ok()?;
+            router
+                .insert(
+                    CapabilityId::const_new::<20>(),
+                    TaskRoute::Cli(
+                        CliTaskRoute::with_instructions(instr_b)
+                            .with_working_dir_override(dir_b.clone()),
+                    ),
+                )
+                .ok()?;
+
+            let recorded = Arc::new(Mutex::new(Vec::new()));
+            let worker = ConcurrentCliWorkerPort::from_runner(
+                CliProviderConfig::codex(),
+                RecordingConcurrentRunner { recorded: Arc::clone(&recorded) },
+                Vec::new(),
+            )
+            .with_task_router(router);
+
+            let mut coord = Coordinator::new(
+                InMemoryEventLogStore::new(),
+                InMemoryPatternCatalog::new(),
+                worker,
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            drop(
+                coord
+                    .start_session(
+                        SessionId::const_new::<110>(),
+                        workflow,
+                        Context::empty(),
+                        GuardTag::const_new::<1>(),
+                    )
+                    .ok()?,
+            );
+
+            let terminal = drive_concurrent_until_terminal(&mut coord, Duration::from_secs(5))?;
+            let TickOutcome::Completed(exit_tokens) = terminal else {
+                return None;
+            };
+            assert_eq!(exit_tokens.len(), 1);
+            let final_ctx = coord.contexts().get(*exit_tokens[0].data())?;
+            assert!(final_ctx.items().iter().any(|entry| entry == "done-a"));
+            assert!(final_ctx.items().iter().any(|entry| entry == "done-b"));
+            assert!(final_ctx.items().iter().any(|entry| entry == "joined"));
+
+            let specs = recorded.lock().ok()?;
+            // Only the two routed CLI tasks invoked subprocesses; fork and join were synthetic.
+            assert_eq!(specs.len(), 2);
+            assert!(
+                specs.iter().any(|s| s.working_dir == Some(dir_a.clone())
+                    && s.stdin.contains("Task A instructions"))
+            );
+            assert!(
+                specs.iter().any(|s| s.working_dir == Some(dir_b.clone())
+                    && s.stdin.contains("Task B instructions"))
+            );
+            Some(())
         });
     assert_eq!(checked, Some(()));
 }

@@ -1,6 +1,6 @@
 //! `WorkerPort` implementation driving local `agy` and `codex` CLIs through [`ProcessRunner`].
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use symbiote_atlas::PatternId;
 use symbiote_kernel::{FailureKind, JobId};
@@ -12,7 +12,10 @@ use crate::provider::{
     extract_cli_assistant_text,
 };
 use crate::routing::{CapabilityTaskRouter, SyntheticOutcome, TaskRoute, render_routed_job_prompt};
-use crate::runner::{CommandSpec, ProcessOutput, ProcessRunner};
+use crate::runner::{
+    CommandSpec, ProcessOutput, ProcessRunner, ProcessSpawner, SpawnedProcess,
+    ThreadedProcessSpawner,
+};
 
 enum PreparedCliJob {
     Synthetic(SyntheticOutcome),
@@ -230,21 +233,229 @@ impl<R: ProcessRunner> WorkerPort<String> for CliWorkerPort<R> {
     }
 }
 
+#[derive(Debug)]
+enum InFlightCliJob<H> {
+    Process(H),
+    Synthetic(SyntheticOutcome),
+    ImmediateFailure(FailureKind),
+}
+
+/// Non-blocking [`WorkerPort`] adapter executing atomic `Job`s concurrently
+/// through an injectable [`ProcessSpawner`].
+///
+/// [`WorkerPort::dispatch`] queues `Started` and starts background execution
+/// immediately without waiting for completion. [`WorkerPort::poll_report`]
+/// drains queued lifecycle reports and polls active handles via
+/// [`SpawnedProcess::try_wait`] without blocking, returning `None` while all
+/// spawned processes remain active so `Coordinator` can admit parallel work up
+/// to `Capacity(N)` or report `TickOutcome::Blocked`.
+/// [`WorkerPort::send_cancel`] terminates the active handle via
+/// [`SpawnedProcess::kill`] and queues `CancelAcknowledged` followed by
+/// `Failed(Cancelled)`.
+#[derive(Debug)]
+pub struct ConcurrentCliWorkerPort<S: ProcessSpawner> {
+    config: CliProviderConfig,
+    spawner: S,
+    catalog_ids: Vec<PatternId>,
+    task_router: CapabilityTaskRouter,
+    in_flight: BTreeMap<JobId, InFlightCliJob<S::Handle>>,
+    reports: VecDeque<WorkerReport<String>>,
+}
+
+impl<S: ProcessSpawner> ConcurrentCliWorkerPort<S> {
+    /// Construct a [`ConcurrentCliWorkerPort`] with provider configuration, spawner, and catalog IDs.
+    #[must_use]
+    pub const fn new(config: CliProviderConfig, spawner: S, catalog_ids: Vec<PatternId>) -> Self {
+        Self {
+            config,
+            spawner,
+            catalog_ids,
+            task_router: CapabilityTaskRouter::new(),
+            in_flight: BTreeMap::new(),
+            reports: VecDeque::new(),
+        }
+    }
+
+    /// Attach a per-capability [`CapabilityTaskRouter`] to this worker port.
+    #[must_use]
+    pub fn with_task_router(mut self, task_router: CapabilityTaskRouter) -> Self {
+        self.task_router = task_router;
+        self
+    }
+
+    /// Borrow the active [`CliProviderConfig`].
+    #[inline]
+    #[must_use]
+    pub const fn config(&self) -> &CliProviderConfig {
+        &self.config
+    }
+
+    /// Borrow the injected [`ProcessSpawner`].
+    #[inline]
+    #[must_use]
+    pub const fn spawner(&self) -> &S {
+        &self.spawner
+    }
+
+    /// Mutably borrow the injected [`ProcessSpawner`].
+    #[inline]
+    #[must_use]
+    pub const fn spawner_mut(&mut self) -> &mut S {
+        &mut self.spawner
+    }
+
+    /// Return the registered `PatternId` list advertised in rendered instructions.
+    #[inline]
+    #[must_use]
+    pub fn catalog_ids(&self) -> &[PatternId] {
+        &self.catalog_ids
+    }
+
+    /// Replace the advertised `PatternId` list included in subsequent instructions.
+    pub fn set_catalog_ids(&mut self, catalog_ids: Vec<PatternId>) {
+        self.catalog_ids = catalog_ids;
+    }
+
+    /// Borrow the active [`CapabilityTaskRouter`].
+    #[inline]
+    #[must_use]
+    pub const fn task_router(&self) -> &CapabilityTaskRouter {
+        &self.task_router
+    }
+
+    /// Mutably borrow the active [`CapabilityTaskRouter`].
+    #[inline]
+    #[must_use]
+    pub const fn task_router_mut(&mut self) -> &mut CapabilityTaskRouter {
+        &mut self.task_router
+    }
+
+    /// Return the count of currently active in-flight `Job`s.
+    #[inline]
+    #[must_use]
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight.len()
+    }
+}
+
+impl<R: ProcessRunner + Clone + Send + 'static> ConcurrentCliWorkerPort<ThreadedProcessSpawner<R>> {
+    /// Construct a [`ConcurrentCliWorkerPort`] wrapping a cloneable [`ProcessRunner`]
+    /// in a [`ThreadedProcessSpawner`].
+    #[must_use]
+    pub const fn from_runner(
+        config: CliProviderConfig,
+        runner: R,
+        catalog_ids: Vec<PatternId>,
+    ) -> Self {
+        Self::new(config, ThreadedProcessSpawner::new(runner), catalog_ids)
+    }
+}
+
+impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
+    fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+        if self.in_flight.contains_key(&job.job_id) {
+            return Err(WorkerError::DispatchRejected(format!(
+                "job {} is already in flight",
+                job.job_id
+            )));
+        }
+
+        let in_flight_job =
+            match prepare_cli_job(&self.config, &self.catalog_ids, &self.task_router, &job) {
+                Ok(PreparedCliJob::Synthetic(outcome)) => InFlightCliJob::Synthetic(outcome),
+                Ok(PreparedCliJob::Command(spec)) => match self.spawner.spawn(&spec) {
+                    Ok(handle) => InFlightCliJob::Process(handle),
+                    Err(_) => InFlightCliJob::ImmediateFailure(FailureKind::CapabilityError),
+                },
+                Err(reason) => InFlightCliJob::ImmediateFailure(reason),
+            };
+
+        self.reports.push_back(WorkerReport::Started { job: job.job_id });
+        drop(self.in_flight.insert(job.job_id, in_flight_job));
+        Ok(())
+    }
+
+    fn send_cancel(&mut self, job: JobId) {
+        let Some(in_flight_job) = self.in_flight.remove(&job) else {
+            return;
+        };
+        if let InFlightCliJob::Process(mut handle) = in_flight_job {
+            drop(handle.kill());
+        }
+        self.reports.push_back(WorkerReport::CancelAcknowledged { job });
+        self.reports.push_back(WorkerReport::Failed { job, reason: FailureKind::Cancelled });
+    }
+
+    fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+        if let Some(report) = self.reports.pop_front() {
+            return Some(report);
+        }
+
+        let mut completed: Option<(JobId, WorkerReport<String>)> = None;
+        for (&job_id, in_flight_job) in &mut self.in_flight {
+            match in_flight_job {
+                InFlightCliJob::Synthetic(outcome) => {
+                    completed = Some((job_id, synthetic_report(job_id, outcome)));
+                    break;
+                }
+                InFlightCliJob::ImmediateFailure(reason) => {
+                    completed =
+                        Some((job_id, WorkerReport::Failed { job: job_id, reason: *reason }));
+                    break;
+                }
+                InFlightCliJob::Process(handle) => match handle.try_wait() {
+                    Ok(Some(output)) => {
+                        completed = Some((
+                            job_id,
+                            translate_cli_output(self.config.provider, job_id, &output),
+                        ));
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        completed = Some((
+                            job_id,
+                            WorkerReport::Failed {
+                                job: job_id,
+                                reason: FailureKind::CapabilityError,
+                            },
+                        ));
+                        break;
+                    }
+                },
+            }
+        }
+
+        if let Some((job_id, report)) = completed {
+            drop(self.in_flight.remove(&job_id));
+            return Some(report);
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::str::FromStr;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Barrier, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use symbiote_atlas::{PatternId, sequence};
     use symbiote_context::{Context, EffectiveInput};
     use symbiote_kernel::{CapabilityId, FailureKind, JobId, ROOT_SCOPE_ID};
     use symbiote_petri::{GuardTag, TransitionId};
-    use symbiote_runtime::{DispatchedJob, ExpansionProposal, WorkerPort, WorkerReport};
+    use symbiote_runtime::{
+        DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport,
+    };
 
-    use super::CliWorkerPort;
+    use super::{CliWorkerPort, ConcurrentCliWorkerPort};
     use crate::provider::{CliProviderConfig, CliProviderKind, PromptText};
     use crate::routing::{CapabilityTaskRouter, CliTaskRoute, SyntheticOutcome, TaskRoute};
     use crate::runner::{
-        ExitCode, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput, WorkingDir,
+        CommandSpec, ExitCode, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput,
+        ProcessRunner, ProcessSpawner, SpawnedProcess, WorkingDir,
     };
 
     fn make_job(
@@ -498,6 +709,327 @@ mod tests {
                 });
                 assert_eq!(checked, Some(()));
             }
+        }
+    }
+
+    mod concurrent_cli_worker_port {
+        use super::*;
+
+        #[derive(Clone)]
+        struct BarrierCliRunner {
+            barrier: Arc<Barrier>,
+            gate_rx: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+        }
+
+        impl ProcessRunner for BarrierCliRunner {
+            fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                let _ = self.barrier.wait();
+                if let Ok(guard) = self.gate_rx.lock()
+                    && let Some(rx) = guard.as_ref()
+                {
+                    let _ = rx.recv();
+                }
+                let tag = if spec.stdin.contains("CapabilityId: 1") { "job-1" } else { "job-2" };
+                Ok(ProcessOutput {
+                    exit: ProcessExit::SUCCESS,
+                    stdout: format!(
+                        "{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"{{\\\"outcome\\\":1,\\\"context_delta\\\":[\\\"{tag}\\\"]}}\"}}}}"
+                    ),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        #[derive(Debug)]
+        struct ScriptedHandle {
+            ready: Option<Result<ProcessOutput, ProcessError>>,
+            killed: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl SpawnedProcess for ScriptedHandle {
+            fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                match self.ready.take() {
+                    Some(res) => res.map(Some),
+                    None => Ok(None),
+                }
+            }
+
+            fn kill(&mut self) -> Result<(), ProcessError> {
+                self.killed.store(true, std::sync::atomic::Ordering::Release);
+                Ok(())
+            }
+        }
+
+        #[derive(Debug, Default)]
+        struct ScriptedSpawner {
+            next: VecDeque<Result<ScriptedHandle, ProcessError>>,
+        }
+
+        impl ProcessSpawner for ScriptedSpawner {
+            type Handle = ScriptedHandle;
+
+            fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                self.next.pop_front().unwrap_or(Err(ProcessError::NoScriptedResponse))
+            }
+        }
+
+        fn poll_next_report<W: WorkerPort<String>>(
+            port: &mut W,
+            timeout: Duration,
+        ) -> Option<WorkerReport<String>> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                if let Some(report) = port.poll_report() {
+                    return Some(report);
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        #[test]
+        fn exposes_accessors_and_rejects_duplicate_in_flight_job_id() {
+            let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut spawner = ScriptedSpawner::default();
+            spawner.next.push_back(Ok(ScriptedHandle { ready: None, killed: Arc::clone(&killed) }));
+
+            let mut port =
+                ConcurrentCliWorkerPort::new(CliProviderConfig::agy(), spawner, Vec::new());
+            assert_eq!(port.config().provider, CliProviderKind::Agy);
+            assert_eq!(port.catalog_ids(), &[]);
+            assert_eq!(port.task_router().len(), 0);
+            assert_eq!(port.task_router_mut().len(), 0);
+            assert_eq!(port.in_flight_count(), 0);
+            let _ = port.spawner();
+            let _ = port.spawner_mut();
+
+            if let Ok(pid) = PatternId::try_new("core/async".to_owned()) {
+                port.set_catalog_ids(vec![pid.clone()]);
+                assert_eq!(port.catalog_ids(), &[pid]);
+            }
+
+            let job = make_job(JobId::const_new::<1>(), CapabilityId::const_new::<1>(), vec![]);
+            assert_eq!(port.dispatch(job.clone()), Ok(()));
+            assert_eq!(port.in_flight_count(), 1);
+            assert!(matches!(port.dispatch(job), Err(WorkerError::DispatchRejected(_))));
+
+            // Cancel unknown job is a no-op.
+            port.send_cancel(JobId::const_new::<99>());
+            assert!(!killed.load(std::sync::atomic::Ordering::Acquire));
+
+            // Cancel active job calls kill() and duplicate cancel is a no-op.
+            port.send_cancel(JobId::const_new::<1>());
+            port.send_cancel(JobId::const_new::<1>());
+            assert!(killed.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(port.in_flight_count(), 0);
+
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Started { job: JobId::const_new::<1>() })
+            );
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::CancelAcknowledged { job: JobId::const_new::<1>() })
+            );
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed {
+                    job: JobId::const_new::<1>(),
+                    reason: FailureKind::Cancelled,
+                })
+            );
+            assert_eq!(port.poll_report(), None);
+        }
+
+        #[test]
+        fn completes_jobs_out_of_order_and_cancels_remaining_in_flight_job() {
+            let mut spawner = ScriptedSpawner::default();
+            let killed_1 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            spawner
+                .next
+                .push_back(Ok(ScriptedHandle { ready: None, killed: Arc::clone(&killed_1) }));
+            spawner.next.push_back(Ok(ScriptedHandle {
+                ready: Some(Ok(ProcessOutput {
+                    exit: ProcessExit::SUCCESS,
+                    stdout: r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"second-first\"]}"}"#
+                        .to_owned(),
+                    stderr: String::new(),
+                })),
+                killed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }));
+
+            let mut port =
+                ConcurrentCliWorkerPort::new(CliProviderConfig::agy(), spawner, Vec::new());
+
+            assert_eq!(
+                port.dispatch(make_job(
+                    JobId::const_new::<1>(),
+                    CapabilityId::const_new::<1>(),
+                    vec![]
+                )),
+                Ok(())
+            );
+            assert_eq!(
+                port.dispatch(make_job(
+                    JobId::const_new::<2>(),
+                    CapabilityId::const_new::<1>(),
+                    vec![]
+                )),
+                Ok(())
+            );
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Started { job: JobId::const_new::<1>() })
+            );
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Started { job: JobId::const_new::<2>() })
+            );
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Succeeded {
+                    job: JobId::const_new::<2>(),
+                    outcome: GuardTag::const_new::<1>(),
+                    context_delta: vec!["second-first".to_owned()],
+                    expansion: None,
+                })
+            );
+            assert_eq!(port.poll_report(), None);
+
+            port.send_cancel(JobId::const_new::<1>());
+            assert!(killed_1.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::CancelAcknowledged { job: JobId::const_new::<1>() })
+            );
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed {
+                    job: JobId::const_new::<1>(),
+                    reason: FailureKind::Cancelled,
+                })
+            );
+            assert_eq!(port.poll_report(), None);
+        }
+
+        #[test]
+        fn handles_spawn_error_poll_error_and_synthetic_route() {
+            let mut spawner = ScriptedSpawner::default();
+            spawner.next.push_back(Err(ProcessError::SpawnFailed {
+                program: "agy".to_owned(),
+                detail: "missing".to_owned(),
+            }));
+            spawner.next.push_back(Ok(ScriptedHandle {
+                ready: Some(Err(ProcessError::IoFailed("pipe broken".to_owned()))),
+                killed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }));
+
+            let mut router = CapabilityTaskRouter::new();
+            assert_eq!(
+                router.insert(
+                    CapabilityId::const_new::<50>(),
+                    TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<2>())),
+                ),
+                Ok(None)
+            );
+
+            let mut port =
+                ConcurrentCliWorkerPort::new(CliProviderConfig::agy(), spawner, Vec::new())
+                    .with_task_router(router);
+
+            for (job_id, cap_id) in [
+                (JobId::const_new::<3>(), CapabilityId::const_new::<1>()),
+                (JobId::const_new::<4>(), CapabilityId::const_new::<1>()),
+                (JobId::const_new::<5>(), CapabilityId::const_new::<50>()),
+            ] {
+                assert_eq!(port.dispatch(make_job(job_id, cap_id, vec![])), Ok(()));
+                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+            }
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed {
+                    job: JobId::const_new::<3>(),
+                    reason: FailureKind::CapabilityError,
+                })
+            );
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed {
+                    job: JobId::const_new::<4>(),
+                    reason: FailureKind::CapabilityError,
+                })
+            );
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Succeeded {
+                    job: JobId::const_new::<5>(),
+                    outcome: GuardTag::const_new::<2>(),
+                    context_delta: Vec::new(),
+                    expansion: None,
+                })
+            );
+            assert_eq!(port.poll_report(), None);
+        }
+
+        #[test]
+        fn executes_two_barrier_synchronized_jobs_concurrently_without_blocking_poll() {
+            let barrier = Arc::new(Barrier::new(2));
+            let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+            let runner = BarrierCliRunner { barrier, gate_rx: Arc::new(Mutex::new(Some(gate_rx))) };
+
+            let mut port = ConcurrentCliWorkerPort::from_runner(
+                CliProviderConfig::codex(),
+                runner,
+                Vec::new(),
+            );
+
+            assert_eq!(
+                port.dispatch(make_job(
+                    JobId::const_new::<1>(),
+                    CapabilityId::const_new::<1>(),
+                    vec![]
+                )),
+                Ok(())
+            );
+            assert_eq!(
+                port.dispatch(make_job(
+                    JobId::const_new::<2>(),
+                    CapabilityId::const_new::<2>(),
+                    vec![]
+                )),
+                Ok(())
+            );
+
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Started { job: JobId::const_new::<1>() })
+            );
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Started { job: JobId::const_new::<2>() })
+            );
+            assert_eq!(port.in_flight_count(), 2);
+            // Non-blocking poll returns None while both jobs remain gated.
+            assert_eq!(port.poll_report(), None);
+
+            // Release gate: both threads already met at the 2-party barrier.
+            drop(gate_tx);
+
+            let first = poll_next_report(&mut port, Duration::from_secs(5));
+            let second = poll_next_report(&mut port, Duration::from_secs(5));
+            let mut finished_jobs = Vec::new();
+            for report in [first, second] {
+                if let Some(WorkerReport::Succeeded { job, outcome, .. }) = report {
+                    assert_eq!(outcome, GuardTag::const_new::<1>());
+                    finished_jobs.push(job);
+                }
+            }
+            finished_jobs.sort();
+            assert_eq!(finished_jobs, vec![JobId::const_new::<1>(), JobId::const_new::<2>()]);
+            assert_eq!(port.in_flight_count(), 0);
+            assert_eq!(port.poll_report(), None);
         }
     }
 }

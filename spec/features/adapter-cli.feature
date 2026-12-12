@@ -79,3 +79,33 @@ Feature: Local CLI provider adapter for agy and codex
       Then stdin bytes round-trip through stdout with exit code 0
       And non-zero exit codes and stderr bytes return intact in ProcessOutput
       And missing binaries return ProcessError::SpawnFailed
+
+  Rule: ConcurrentCliWorkerPort dispatches and polls multiple CLI Jobs concurrently without blocking
+
+    @ACLI-09
+    Scenario: Coordinator executes two parallel CLI Jobs under Capacity 2 with non-blocking polling
+      Given a parallel WorkflowNet with two ready atomic Transitions and a Coordinator with Capacity 2
+      And a ConcurrentCliWorkerPort backed by a two-party barrier ProcessRunner that completes only when both Jobs execute concurrently
+      When Coordinator ticks while both Jobs remain in flight
+      Then Coordinator admits both Jobs as Running concurrently and returns TickOutcome::Blocked without blocking poll_report
+      And after the barrier releases both Jobs complete and the Session returns Completed with both Context outputs
+
+  Rule: ConcurrentCliWorkerPort terminates active subprocesses on cooperative cancellation
+
+    @ACLI-10
+    Scenario: Coordinator cancels one running CLI subprocess while a concurrent sibling Job succeeds
+      Given a parallel WorkflowNet with two ready atomic Transitions and a Coordinator with Capacity 2
+      And a ConcurrentCliWorkerPort backed by StdProcessRunner running one long-lived child process and one succeeding child process
+      When Coordinator calls request_cancel on the long-lived Job while both Jobs are Running
+      Then ConcurrentCliWorkerPort terminates the cancelled child process and emits CancelAcknowledged and Failed with FailureKind::Cancelled
+      And Coordinator transitions the cancelled Job to JobPhase::Cancelled while the concurrent sibling Job finishes as Succeeded
+
+  Rule: ConcurrentCliWorkerPort routes capabilities to per-task instructions, WorkingDir overrides, and synthetic outcomes
+
+    @ACLI-11
+    Scenario: Coordinator routes parallel tasks to isolated WorkingDir paths and resolves structural fork and join Transitions synthetically
+      Given a fork-join WorkflowNet with structural fork and join Capabilities plus two parallel task Capabilities
+      And a ConcurrentCliWorkerPort configured with a CapabilityTaskRouter mapping fork and join to SyntheticOutcome and each task to distinct instructions and WorkingDir paths
+      When Coordinator drives the Session to Completed
+      Then the structural fork and join Transitions finish without spawning any subprocess
+      And each task subprocess receives its routed instructions and isolated WorkingDir
