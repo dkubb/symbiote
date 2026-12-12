@@ -665,7 +665,7 @@ fn parse_scalar(
     field_indent: usize,
 ) -> Result<String, PlanParseError> {
     let trimmed = raw_val.trim();
-    if let Some(style) = parse_block_scalar_header(trimmed) {
+    if let Some(style) = parse_block_scalar_header(trimmed, line_no)? {
         return parse_block_scalar(cursor, field_indent, style);
     }
     if trimmed.starts_with('\'') {
@@ -694,19 +694,41 @@ enum BlockChomp {
 struct BlockScalarStyle {
     fold: BlockFold,
     chomp: BlockChomp,
+    explicit_indent: Option<usize>,
 }
 
-fn parse_block_scalar_header(trimmed: &str) -> Option<BlockScalarStyle> {
+fn parse_block_scalar_header(
+    trimmed: &str,
+    line_no: usize,
+) -> Result<Option<BlockScalarStyle>, PlanParseError> {
     let token = strip_inline_comment(trimmed);
-    match token {
-        "|" => Some(BlockScalarStyle { fold: BlockFold::Literal, chomp: BlockChomp::Clip }),
-        "|-" => Some(BlockScalarStyle { fold: BlockFold::Literal, chomp: BlockChomp::Strip }),
-        "|+" => Some(BlockScalarStyle { fold: BlockFold::Literal, chomp: BlockChomp::Keep }),
-        ">" => Some(BlockScalarStyle { fold: BlockFold::Folded, chomp: BlockChomp::Clip }),
-        ">-" => Some(BlockScalarStyle { fold: BlockFold::Folded, chomp: BlockChomp::Strip }),
-        ">+" => Some(BlockScalarStyle { fold: BlockFold::Folded, chomp: BlockChomp::Keep }),
-        _ => None,
+    let mut bytes = token.bytes();
+    let fold = match bytes.next() {
+        Some(b'|') => BlockFold::Literal,
+        Some(b'>') => BlockFold::Folded,
+        _ => return Ok(None),
+    };
+
+    let mut chomp: Option<BlockChomp> = None;
+    let mut explicit_indent: Option<usize> = None;
+
+    for b in bytes {
+        match b {
+            b'-' if chomp.is_none() => chomp = Some(BlockChomp::Strip),
+            b'+' if chomp.is_none() => chomp = Some(BlockChomp::Keep),
+            b'1'..=b'9' if explicit_indent.is_none() => {
+                explicit_indent = Some(usize::from(b - b'0'));
+            }
+            _ => {
+                return Err(PlanParseError::YamlSyntax {
+                    line: line_no,
+                    detail: "invalid block scalar header".to_owned(),
+                });
+            }
+        }
     }
+
+    Ok(Some(BlockScalarStyle { fold, chomp: chomp.unwrap_or(BlockChomp::Clip), explicit_indent }))
 }
 
 fn block_line_indent(
@@ -739,7 +761,8 @@ fn parse_block_scalar(
     style: BlockScalarStyle,
 ) -> Result<String, PlanParseError> {
     let mut raw_lines: Vec<String> = Vec::new();
-    let mut content_indent: Option<usize> = None;
+    let mut content_indent: Option<usize> =
+        style.explicit_indent.map(|offset| field_indent + offset);
 
     while let Some((line_no, line_text)) = cursor.peek() {
         if line_text.bytes().all(|b| b == b' ') {
@@ -1193,6 +1216,53 @@ tasks:
     revision: 1111
 ";
             assert_eq!(TaskGraph::from_str(prereqs_eof)?.len(), 1);
+
+            // Explicit block-scalar indentation indicators (`|2-`, `|-2`, `|2+`, `|2`, `>2-`).
+            let explicit_headers = "\
+tasks:
+- id: T-1
+  title: Literal 2-strip
+  description: |2-
+      leading
+    normal
+  status: pending
+- id: T-2
+  title: Literal strip-2
+  description: |-2
+    first
+      indented
+  status: pending
+- id: T-3
+  title: Literal 2-keep
+  description: |2+ # header comment
+    kept
+  status: pending
+- id: T-4
+  title: Folded 2-strip
+  description: >2-
+    alpha
+    beta
+  status: pending
+- id: T-5
+  title: Literal 2-clip
+  description: |2
+    clipped
+  status: pending
+";
+            let exp_graph = TaskGraph::from_str(explicit_headers)?;
+            assert_eq!(exp_graph.len(), 5);
+            assert_eq!(
+                exp_graph
+                    .get(&TaskId::from_str("T-2")?)
+                    .and_then(|t| t.description().map(TaskDescription::as_str)),
+                Some("first\n  indented")
+            );
+            assert_eq!(
+                exp_graph
+                    .get(&TaskId::from_str("T-4")?)
+                    .and_then(|t| t.description().map(TaskDescription::as_str)),
+                Some("alpha beta")
+            );
             Ok(())
         }
     }
@@ -1440,6 +1510,25 @@ tasks:
                     .and_then(|t| t.description().map(|d| d.as_str().to_string()))),
                 Some(String::from("line one\n\tindented tab"))
             );
+        }
+
+        #[test]
+        fn rejects_invalid_block_scalar_headers_and_shallow_explicit_indent() {
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-A\n  title: Task A\n  description: |2-\n   three-spaces\n  status: pending\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 5, .. })
+            ));
+            for bad_header in ["|0", "|10", "|--", "|++", "|bad", ">+-", ">22"] {
+                let doc = format!(
+                    "tasks:\n- id: T-A\n  title: Task A\n  description: {bad_header}\n    body\n  status: pending\n"
+                );
+                assert!(matches!(
+                    TaskGraph::from_str(&doc),
+                    Err(PlanParseError::YamlSyntax { line: 4, .. })
+                ));
+            }
         }
 
         #[test]
