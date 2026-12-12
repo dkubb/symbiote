@@ -1,0 +1,245 @@
+id: pub-struct-bare-string-field
+valid:
+  - |
+    #[verin::domain(bytes(1..=64))]
+    pub struct PatternId(String);
+  - |
+    #[verin::model]
+    pub struct Validated {
+        #[verin(bytes(1..=64))]
+        name: String,
+    }
+  - |
+    pub struct Internal {
+        reason: String,
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        pub struct Helper {
+            pub reason: String,
+        }
+    }
+invalid:
+  - |
+    pub struct Config {
+        pub program: String,
+    }
+  - |
+    pub struct Options {
+        pub model: Option<String>,
+    }
+---
+id: pub-struct-bare-bool-field
+valid:
+  - |
+    pub struct Internal {
+        active: bool,
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        pub struct Helper {
+            pub json: bool,
+        }
+    }
+invalid:
+  - |
+    pub struct DemoOptions {
+        pub chaos: bool,
+    }
+  - |
+    pub struct Flags {
+        pub strict: Option<bool>,
+    }
+---
+id: pub-struct-bare-int-field
+valid:
+  - |
+    #[verin::domain(1..=600)]
+    pub struct TimeoutSecs(u16);
+  - |
+    pub struct Internal {
+        count: usize,
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        pub struct Helper {
+            pub status_code: u16,
+        }
+    }
+invalid:
+  - |
+    pub struct HttpResponse {
+        pub status_code: u16,
+    }
+  - |
+    pub struct ProcessOutput {
+        pub exit_code: i32,
+    }
+  - |
+    pub struct OptionalVersion {
+        pub version: Option<u16>,
+    }
+---
+id: pub-struct-unbounded-collection-field
+valid:
+  - |
+    pub struct Context<T> {
+        items: Vec<T>,
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        pub struct Helper {
+            pub items: Vec<String>,
+        }
+    }
+invalid:
+  - |
+    pub struct CommandSpec {
+        pub args: Vec<String>,
+    }
+  - |
+    pub struct Registry {
+        pub entries: BTreeMap<String, u64>,
+    }
+---
+id: pub-tuple-struct-bare-primitive
+valid:
+  - |
+    #[verin::domain(1..=4096)]
+    pub struct PlaceId(u16);
+  - |
+    pub struct SimSeed(u64);
+  - |
+    #[cfg(test)]
+    mod tests {
+        pub struct TestSeed(pub u64);
+    }
+invalid:
+  - |
+    pub struct SimSeed(pub u64);
+  - |
+    pub struct RawLabel(pub String);
+---
+id: pub-enum-domain-primitive-field
+valid:
+  - |
+    pub enum ParseError {
+        InvalidJson { detail: String },
+    }
+  - |
+    pub enum Command {
+        SubmitJob { job: JobId },
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        pub enum TestCommand {
+            Note { detail: String },
+        }
+    }
+invalid:
+  - |
+    pub enum Command {
+        RecordLateNotification { detail: String },
+    }
+  - |
+    pub enum SessionDisposition {
+        Blocked { admitted_count: usize },
+    }
+---
+id: pub-fn-bool-param
+valid:
+  - |
+    fn helper(flag: bool) {}
+  - |
+    pub fn format_report(mode: OutputFormat) {}
+  - |
+    #[cfg(test)]
+    mod tests {
+        pub fn helper(json: bool) {}
+    }
+invalid:
+  - |
+    pub fn format_report(json: bool) {}
+  - |
+    pub trait Renderer {
+        fn render(&self, pretty: bool);
+    }
+---
+id: pub-fn-bare-string-param
+valid:
+  - |
+    impl FromStr for ModelName {
+        type Err = ();
+        pub fn from_str(raw: &str) -> Result<Self, ()> { Ok(Self) }
+    }
+  - |
+    fn internal_parse(raw: &str) {}
+  - |
+    #[cfg(test)]
+    mod tests {
+        pub fn make_test(name: &str) {}
+    }
+invalid:
+  - |
+    pub fn persist_reason(reason: &str) {}
+  - |
+    pub trait EventLogStore {
+        fn persist_rejected(&mut self, reason: &str);
+    }
+  - |
+    pub fn with_model(model: Option<&str>) {}
+---
+id: pub-fn-duplicate-int-params
+valid:
+  - |
+    pub fn single_int(limit: usize) {}
+  - |
+    pub fn distinct_types(seed: u64, trials: usize) {}
+  - |
+    pub fn typed_bounds(start: SimSeed, count: SeedCount) {}
+  - |
+    #[cfg(test)]
+    mod tests {
+        pub fn swap_ok(a: u64, b: u64) {}
+    }
+invalid:
+  - |
+    pub fn run_seed_sweep(start_seed: u64, count: u64) {}
+  - |
+    pub fn try_from_raw(reorder: u8, in_doubt: u8) {}
+---
+id: secret-field-unredacted
+valid:
+  - |
+    #[derive(Debug)]
+    pub struct PetriState {
+        pub exit_token: KernelToken,
+        pub token_index: usize,
+    }
+  - |
+    pub struct SafeConfig {
+        pub bearer_token: Option<BearerToken>,
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        #[derive(Debug)]
+        pub struct MockCreds {
+            pub api_key: String,
+        }
+    }
+invalid:
+  - |
+    pub struct OpenResponsesConfig {
+        pub bearer_token: Option<String>,
+    }
+  - |
+    #[derive(Debug, Clone)]
+    pub struct LeakingConfig {
+        api_key: SecretWrapper,
+    }
