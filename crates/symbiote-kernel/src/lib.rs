@@ -12,9 +12,10 @@ mod protocol;
 mod state;
 
 pub use crate::domain::{
-    CapabilityId, ExpansionState, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase, KernelToken,
-    ROOT_SCOPE_ID, RetrySafetyEvidence, RetrySafetyKind, RevisionId, ScopeDrainState,
-    ScopeInstanceId, ScopeOutputState, SessionId, SpliceAdmissibility, SpliceRejectionReason,
+    CapabilityId, CompositeEntryRejectionReason, ExpansionState, FailureKind, INITIAL_REVISION_ID,
+    JobId, JobPhase, KernelToken, ROOT_SCOPE_ID, RetrySafetyEvidence, RetrySafetyKind, RevisionId,
+    ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId, SpliceAdmissibility,
+    SpliceRejectionReason,
 };
 pub use crate::proofs::{
     ExpansionAction, LifecycleAction, ScopeAction, ScopeRole, TransitionOutcome,

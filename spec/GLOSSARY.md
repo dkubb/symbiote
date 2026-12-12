@@ -18,6 +18,7 @@ docstrings. Never introduce silent synonyms.
 | `ExpansionState` | Noun | A closed classification (`Pending`, `Admitted`, or `Rejected`) tracking the at-most-once resolution lifecycle of a proposed `Splice` expansion. | `splice_status` |
 | `SpliceAdmissibility` | Noun | A closed classification (`Admissible` or `Inadmissible`) stating whether a pending `Splice` satisfies structural bounds against the active `WorkflowNet`. | `can_splice_flag` |
 | `SpliceRejectionReason` | Noun | A closed domain classification naming the structural bound violated when `Fact::SpliceRejected` declines an inadmissible pending `Splice`. | `splice_error_text` |
+| `CompositeEntryRejectionReason` | Noun | A closed domain classification naming the entry bound violated when `Fact::CompositeEntryRejected` consumes overflowing composite input `Token`s without opening a child `ScopeInstance`. | `composite_error_text` |
 | `EventId` | Noun | A unique `(ProducerId, LocalSeq)` event identifier with no cross-producer total order. | `log_id`, `record_id` |
 | `EventLog` | Noun | The append-only causal history of `Accepted` facts and permanently consumed rejected `EventId`s, with zero semantic wall clock. | `ledger`, `journal`, `audit_trail` |
 | `Proposal` | Noun | An untrusted input claim submitted for admission with a fresh `EventId` and optional diagnostic metadata. | `request`, `envelope` |

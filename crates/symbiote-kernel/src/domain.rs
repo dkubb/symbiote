@@ -187,6 +187,15 @@ impl From<SpliceError> for SpliceRejectionReason {
     }
 }
 
+/// Closed classification of why entering a composite `Transition` was rejected.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CompositeEntryRejectionReason {
+    /// Joining `Dependency` input `Context`s exceeded `MAX_CONTEXT_ITEMS`.
+    #[verin(wire = "context_limit_exceeded")]
+    ContextLimitExceeded,
+}
+
 /// Closed classification of a non-success `Job` termination reason.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -497,9 +506,10 @@ mod tests {
     use verin::ClosedSet;
 
     use super::{
-        CapabilityId, ExpansionState, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase,
-        ROOT_SCOPE_ID, RetrySafetyEvidence, RetrySafetyKind, RevisionId, ScopeDrainState,
-        ScopeInstanceId, ScopeOutputState, SessionId, SpliceAdmissibility, SpliceRejectionReason,
+        CapabilityId, CompositeEntryRejectionReason, ExpansionState, FailureKind,
+        INITIAL_REVISION_ID, JobId, JobPhase, ROOT_SCOPE_ID, RetrySafetyEvidence, RetrySafetyKind,
+        RevisionId, ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId,
+        SpliceAdmissibility, SpliceRejectionReason,
     };
 
     const MAX_I64_U64: u64 = 9_223_372_036_854_775_807;
@@ -724,6 +734,30 @@ mod tests {
     }
 
     #[test]
+    fn composite_entry_rejection_reason_closed_set_round_trips() {
+        assert_eq!(
+            CompositeEntryRejectionReason::members(),
+            &[CompositeEntryRejectionReason::ContextLimitExceeded]
+        );
+        for (idx, &reason) in CompositeEntryRejectionReason::members().iter().enumerate() {
+            assert_eq!(reason.index(), idx);
+            assert_eq!(*reason.refined_index().as_inner(), idx);
+            assert_eq!(CompositeEntryRejectionReason::verus_from_index(idx), Some(reason));
+            assert_eq!(CompositeEntryRejectionReason::parse(reason.as_str()), Ok(reason));
+            assert_eq!(CompositeEntryRejectionReason::from_str(reason.as_str()), Ok(reason));
+            assert_eq!(
+                CompositeEntryRejectionReason::verus_parse_bytes(reason.as_str().as_bytes()),
+                Some(reason)
+            );
+            assert_eq!(reason.to_string(), reason.as_str());
+        }
+        assert_eq!(CompositeEntryRejectionReason::verus_from_index(1), None);
+        assert_eq!(CompositeEntryRejectionReason::verus_parse_bytes(b"unknown"), None);
+        assert!(CompositeEntryRejectionReason::parse("unknown").is_err());
+        assert!(CompositeEntryRejectionReason::from_str("unknown").is_err());
+    }
+
+    #[test]
     fn failure_kind_and_retry_safety_evidence_round_trip() {
         assert_eq!(FailureKind::members().len(), 4);
         for (idx, &kind) in FailureKind::members().iter().enumerate() {
@@ -804,6 +838,13 @@ mod tests {
             serde_json::from_str::<SpliceRejectionReason>(&rejection_json)?,
             rejection_reason
         );
+
+        let composite_reason = CompositeEntryRejectionReason::ContextLimitExceeded;
+        let composite_json = serde_json::to_string(&composite_reason)?;
+        assert_eq!(
+            serde_json::from_str::<CompositeEntryRejectionReason>(&composite_json)?,
+            composite_reason
+        );
         Ok(())
     }
 
@@ -822,9 +863,9 @@ mod proptests {
     use proptest::prelude::*;
 
     use super::{
-        CapabilityId, ExpansionState, JobId, RetrySafetyEvidence, RetrySafetyKind, RevisionId,
-        ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId, SpliceAdmissibility,
-        SpliceRejectionReason,
+        CapabilityId, CompositeEntryRejectionReason, ExpansionState, JobId, RetrySafetyEvidence,
+        RetrySafetyKind, RevisionId, ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId,
+        SpliceAdmissibility, SpliceRejectionReason,
     };
 
     const MAX_I64_U64: u64 = 9_223_372_036_854_775_807;
@@ -903,6 +944,18 @@ mod proptests {
             if let Some(reason) = parsed {
                 prop_assert_eq!(
                     SpliceRejectionReason::verus_parse_bytes(reason.as_str().as_bytes()),
+                    Some(reason)
+                );
+            }
+        }
+
+        #[test]
+        fn composite_entry_rejection_reason_index_round_trips(idx in 0usize..=3) {
+            let parsed = CompositeEntryRejectionReason::verus_from_index(idx);
+            prop_assert_eq!(parsed.is_some(), idx == 0);
+            if let Some(reason) = parsed {
+                prop_assert_eq!(
+                    CompositeEntryRejectionReason::verus_parse_bytes(reason.as_str().as_bytes()),
                     Some(reason)
                 );
             }
