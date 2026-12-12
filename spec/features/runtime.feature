@@ -119,13 +119,13 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
   Rule: Coordinator derives EffectiveInput before SubmitJob and retires overflowing joins cleanly
 
     @RT-12
-    Scenario: Coordinator retires an overflowing fan-in Job from Created and preserves Created on missing Context
+    Scenario: Coordinator retires an overflowing fan-in Job from Created and rejects incomplete ContextStore recovery
       Given a fan-out-join WorkflowNet whose parallel branches emit Dependency Contexts exceeding MAX_CONTEXT_ITEMS
       When Coordinator::tick prepares to submit the joined Created Job
       Then Coordinator derives EffectiveInput before Command::SubmitJob
       And Coordinator admits Fact::JobFailed with FailureKind::ValidationRejected from Created with zero leaked admission capacity
       And subsequent ticks return TickOutcome::Idle without dispatching the Job or looping
-      And when a recovered Coordinator lacks a referenced ContextId, tick returns RuntimeError::Kernel while keeping the Job in Created
+      And when Coordinator::recover receives a ContextStore missing a referenced ContextId, recovery fails closed with RuntimeError::IncompleteContextRecovery
 
   Rule: Coordinator refuses premature Succeeded reports on non-Running Jobs without failing them
 
@@ -145,4 +145,13 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       Then Coordinator emits Command::RejectCompositeEntry with CompositeEntryRejectionReason::ContextLimitExceeded once
       And the overflowing input Tokens are consumed without creating a child ScopeInstance or refusing an EventId
       And the healthy main path executes to TickOutcome::Completed both at root and nested inside a composite ScopeInstance with replay parity
-      And when a recovered Coordinator lacks a referenced ContextId, tick returns RuntimeError::Kernel with MissingContext while keeping the composite input Tokens unconsumed
+      And when Coordinator::recover receives a ContextStore missing a referenced ContextId, recovery fails closed with RuntimeError::IncompleteContextRecovery
+
+  Rule: Coordinator::recover rejects incomplete ContextStore snapshots before allocating new ContextIds
+
+    @RT-15
+    Scenario: Coordinator::recover fails closed when a stale ContextStore lacks a ContextId referenced by accepted Facts
+      Given a fan-out-join Session where two parallel branches share ContextId 1 and the left branch persists JobSucceeded under ContextId 2
+      When Coordinator::recover receives an earlier ContextStore snapshot that lacks ContextId 2
+      Then Coordinator::recover returns RuntimeError::IncompleteContextRecovery for ContextId 2 before constructing a Coordinator
+      And recovering with the complete ContextStore preserves the left branch result and joins both branches cleanly

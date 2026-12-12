@@ -8,13 +8,12 @@ use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, composite_step,
     fan_out_join, sequence, with_terminal_branch,
 };
-use symbiote_context::{Context, ContextStore, MAX_CONTEXT_ITEMS};
+use symbiote_context::{Context, ContextId, ContextStore, MAX_CONTEXT_ITEMS};
 use symbiote_event_log::EventId;
 use symbiote_kernel::{
     CapabilityId, CompositeEntryRejectionReason, ExecutionState, Fact, FailureKind,
-    INITIAL_REVISION_ID, JobId, JobPhase, KernelError, ROOT_SCOPE_ID, RetrySafetyEvidence,
-    RevisionId, ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId,
-    SpliceRejectionReason,
+    INITIAL_REVISION_ID, JobId, JobPhase, ROOT_SCOPE_ID, RetrySafetyEvidence, RevisionId,
+    ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId, SpliceRejectionReason,
 };
 use symbiote_petri::{
     GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
@@ -1178,7 +1177,7 @@ fn rt_12_fan_in_context_overflow_retires_created_job_and_missing_context_preserv
     });
     assert_eq!(checked, Some(()));
 
-    // Missing ContextId in recovered Coordinator keeps Created job untouched with zero admission units.
+    // Missing ContextId in recovered ContextStore fails closed immediately.
     let linear = sequence(vec![CapabilityId::const_new::<1>()]).ok();
     let checked_missing = linear.map(|wf| {
         let mut orig = new_coordinator(InMemoryPatternCatalog::new(), 2);
@@ -1190,20 +1189,16 @@ fn rt_12_fan_in_context_overflow_retires_created_job_and_missing_context_preserv
 
         let recovered = Coordinator::recover(
             orig.store().clone(),
-            InMemoryPatternCatalog::new(),
+            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
             ScriptedWorker::default(),
             DeterministicEnv::new(),
             SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
             ContextStore::<String>::new(),
         );
-        let checked_rec = recovered.ok().map(|mut rec| {
-            let j1 = JobId::const_new::<1>();
-            assert!(matches!(rec.tick(), Err(RuntimeError::Kernel(_))));
-            assert_eq!(rec.view().job(j1).map(|r| r.phase), Some(JobPhase::Created));
-            assert_eq!(rec.view().admission_count(), 0);
-            assert_eq!(rec.worker().dispatched.len(), 0);
-        });
-        assert_eq!(checked_rec, Some(()));
+        assert_eq!(
+            recovered.err(),
+            Some(RuntimeError::IncompleteContextRecovery(ContextId::const_new::<1>()))
+        );
     });
     assert_eq!(checked_missing, Some(()));
 }
@@ -1367,23 +1362,19 @@ fn rt_14_overflowing_terminal_composite_join_isolates_failure_and_completes_main
         });
         tick_progressed(&mut coord, 4);
 
-        // Recovering with an empty ContextStore returns MissingContext without consuming tokens.
+        // Recovering with an empty ContextStore fails closed with IncompleteContextRecovery.
         let recovered = Coordinator::recover(
             coord.store().clone(),
-            InMemoryPatternCatalog::new(),
+            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
             ScriptedWorker::default(),
             DeterministicEnv::new(),
             SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
             ContextStore::<String>::new(),
         );
-        let checked_rec = recovered.ok().map(|mut rec| {
-            assert!(matches!(
-                rec.tick(),
-                Err(RuntimeError::Kernel(KernelError::MissingContext(_)))
-            ));
-            assert_eq!(rec.view().ready_composite_entries().len(), 1);
-        });
-        assert_eq!(checked_rec, Some(()));
+        assert_eq!(
+            recovered.err(),
+            Some(RuntimeError::IncompleteContextRecovery(ContextId::const_new::<1>()))
+        );
 
         // Priority 4 rejects the overflowing composite entry once without creating a child scope.
         let outcome = coord.tick();
@@ -1494,6 +1485,98 @@ fn rt_14_overflowing_nested_terminal_composite_join_drains_after_exit_composite(
             ExecutionState::replay(coord.store().accepted()).map(|st| st.view().is_root_exited()),
             Ok(true)
         );
+    });
+    assert_eq!(checked, Some(()));
+}
+
+/// Bound to `spec/features/runtime.feature` (`@RT-15`).
+#[test]
+fn rt_15_incomplete_context_recovery_fails_closed_before_context_id_reallocation() {
+    let wf = fan_out_join(
+        CapabilityId::const_new::<1>(),
+        vec![CapabilityId::const_new::<2>(), CapabilityId::const_new::<3>()],
+        CapabilityId::const_new::<4>(),
+    )
+    .ok();
+    let init = Context::try_new(vec!["goal".to_owned()]).ok();
+    let checked = wf.zip(init).map(|(wf, init_ctx)| {
+        let mut coord = new_coordinator(InMemoryPatternCatalog::new(), 2);
+        let tag = GuardTag::const_new::<1>();
+        assert!(coord.start_session(SessionId::const_new::<17>(), wf, init_ctx, tag).is_ok());
+
+        // Fork job 1 finishes with empty delta so both branches share ContextId(1).
+        tick_progressed(&mut coord, 2);
+        let j1 = JobId::const_new::<1>();
+        coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+        coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job: j1,
+            outcome: tag,
+            context_delta: Vec::new(),
+            expansion: None,
+        });
+        tick_progressed(&mut coord, 6);
+
+        // Snapshot ContextStore before left branch interns ContextId(2).
+        let stale_contexts = coord.contexts().clone();
+        let j2 = JobId::const_new::<2>();
+        coord.worker_mut().reports.push_back(WorkerReport::Started { job: j2 });
+        coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job: j2,
+            outcome: tag,
+            context_delta: vec!["left-branch".to_owned()],
+            expansion: None,
+        });
+        tick_progressed(&mut coord, 2);
+
+        // Stale ContextStore fails closed immediately before any new ContextId allocation.
+        let stale_rec = Coordinator::recover(
+            coord.store().clone(),
+            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+            ScriptedWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+            stale_contexts,
+        );
+        assert_eq!(
+            stale_rec.err(),
+            Some(RuntimeError::IncompleteContextRecovery(ContextId::const_new::<2>()))
+        );
+
+        // Complete ContextStore recovers and preserves both branches through join to Completed.
+        let full_rec = Coordinator::recover(
+            coord.store().clone(),
+            InMemoryPatternCatalog::new(),
+            ScriptedWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+            coord.contexts().clone(),
+        );
+        let joined = full_rec.ok().map(|mut rec| {
+            let j3 = JobId::const_new::<3>();
+            rec.worker_mut().reports.push_back(WorkerReport::Started { job: j3 });
+            rec.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                job: j3,
+                outcome: tag,
+                context_delta: vec!["right-branch".to_owned()],
+                expansion: None,
+            });
+            tick_progressed(&mut rec, 4);
+            assert_eq!(
+                rec.worker().dispatched[0].input.context().items(),
+                &["goal".to_owned(), "left-branch".to_owned(), "right-branch".to_owned()]
+            );
+            let j4 = JobId::const_new::<4>();
+            rec.worker_mut().reports.push_back(WorkerReport::Started { job: j4 });
+            rec.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                job: j4,
+                outcome: tag,
+                context_delta: vec!["joined".to_owned()],
+                expansion: None,
+            });
+            tick_progressed(&mut rec, 2);
+            assert_eq!(rec.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+        });
+        assert_eq!(joined, Some(()));
     });
     assert_eq!(checked, Some(()));
 }
