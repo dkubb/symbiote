@@ -294,6 +294,16 @@ name = "symbiote"
 version = "0.0.0"
 dependencies = [
  "proptest",
+ "serde_json",
+ "symbiote-adapter-cli",
+ "symbiote-adapter-llm",
+ "symbiote-atlas",
+ "symbiote-context",
+ "symbiote-kernel",
+ "symbiote-petri",
+ "symbiote-runtime",
+ "symbiote-scheduler",
+ "symbiote-sim",
  "verin",
 ]
 
