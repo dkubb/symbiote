@@ -959,6 +959,9 @@ fn parse_block_scalar(
         }
         let base_indent = if let Some(ci) = content_indent {
             if indent < ci {
+                if line_text[indent..].starts_with('#') {
+                    break;
+                }
                 return Err(PlanParseError::YamlSyntax {
                     line: line_no,
                     detail: "inconsistent indentation inside block scalar".to_owned(),
@@ -1922,6 +1925,47 @@ tasks:
 
             let cr_doc = "tasks:\r- id: T-1\r  title: CR task\r  status: pending";
             assert_eq!(TaskGraph::from_str(cr_doc)?.len(), 1);
+            Ok(())
+        }
+
+        #[test]
+        fn allows_dedented_comment_lines_terminating_block_scalars() -> TestResult {
+            let doc = "\
+tasks:
+- id: T-A
+  title: Auto-indented block with trail comment
+  description: |
+      # Heading stays content
+      Six-space content
+    # Dedented comment terminates block scalar
+  status: pending
+- id: T-B
+  title: Explicit-indent block with trail comment
+  description: |4
+      Explicit content
+    # Dedented comment terminates explicit block scalar
+  status: pending
+";
+            let graph = TaskGraph::from_str(doc)?;
+            assert_eq!(
+                graph
+                    .get(&TaskId::from_str("T-A")?)
+                    .and_then(|t| t.description().map(TaskDescription::as_str)),
+                Some("# Heading stays content\nSix-space content")
+            );
+            assert_eq!(
+                graph
+                    .get(&TaskId::from_str("T-B")?)
+                    .and_then(|t| t.description().map(TaskDescription::as_str)),
+                Some("Explicit content")
+            );
+            // Content cannot resume after a terminating dedented comment.
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-C\n  title: Bad resume\n  description: |\n      Six-space content\n    # Terminates\n      Resumed content\n  status: pending\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 7, .. })
+            ));
             Ok(())
         }
     }
