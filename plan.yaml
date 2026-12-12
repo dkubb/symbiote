@@ -420,18 +420,19 @@ tasks:
 - id: T-ADAPTER-ASYNC
   title: Make CliWorkerPort and OpenResponsesWorkerPort non-blocking with concurrent dispatch
   description: 'Maturity: publishable. Fix Codex #2 non-blocking port contract finding and unlock parallel subagent execution up to Capacity(N): separate background execution from poll_report in symbiote-adapter-cli and symbiote-adapter-llm (injectable concurrent runner/transport with non-blocking try_recv polling, real cancellation support, deterministic FakeProcessRunner/FakeHttpTransport compatibility, and per-capability task prompt/WorkingDir routing so agy/codex workers run concurrently in isolated 1:1 worktrees).'
-  status: active
+  status: completed
   assignee: antigravity:worker-adapter-async
   depends_on:
   - T-BUG-RUNTIME-CODEX
   git_branch: dkubb/change/adapter-async
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-adapter-async
-  git_base_revision: 6bdb92ecc350c0fccf2518840b6f67152c9cadc8
-  git_head_revision: 6bdb92ecc350c0fccf2518840b6f67152c9cadc8
+  git_base_revision: f42392b63fc1e35636e0077e86dedb3dfd9aeab9
+  git_head_revision: 49bdf082df9a5ec05dd60639dbef4b565958d3d4
+  evidence: 'HEAD 49bdf082df9a5ec05dd60639dbef4b565958d3d4: 6 atomic commits adding ProcessSpawner/StdSpawnedProcess (non-blocking try_wait, pipe threads, real Child::kill() proven on sleep 30 in @ACLI-10), CapabilityTaskRouter (SyntheticOutcome + isolated WorkingDir in @ACLI-11), ConcurrentCliWorkerPort (@ACLI-09), HttpTransportSpawner/CurlSpawnedRequest, and ConcurrentOpenResponsesWorkerPort (@ALLM-09..10); #![forbid(unsafe_code)], zero new primitive-audit warnings, 96.92% line coverage across both adapters; cargo xtask ci + deny PASS.'
 - id: T-DDD-SEMANTIC-AUDIT
   title: Tighten core DDD abstractions and simplify public interfaces
   description: 'Post-bugfix DDD semantic tightening and API simplification: review WitnessedTransition, RetrySafetyEvidence, EffectiveInput, ScopeInstance (including multi-token child exit parity/fail-closed contract from scope-retirement sweep), and SessionDisposition (including explicit all_scopes_drained gate in Coordinator::schedule_or_diagnose, BlockedCounts hardening with symbiote-runtime, and residual pre-split wording cleanup in app.feature/docstrings). Simplify public APIs where semantics are clearer and verify with Verus + cargo xtask ci.'
-  status: active
+  status: completed
   assignee: antigravity:worker-ddd-semantic-audit
   depends_on:
   - T-BUG-PERSIST-ATOMICITY
@@ -446,8 +447,9 @@ tasks:
   - T-BUG-RUNTIME-CODEX
   git_branch: dkubb/change/ddd-semantic-audit
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-ddd-semantic-audit
-  git_base_revision: e40ec522d34bde1099c0e79b7c523405cf104944
-  git_head_revision: e40ec522d34bde1099c0e79b7c523405cf104944
+  git_base_revision: e29bdaa3270372e661801a4500d361eb84fe3261
+  git_head_revision: f42392b63fc1e35636e0077e86dedb3dfd9aeab9
+  evidence: 'HEAD f42392b63fc1e35636e0077e86dedb3dfd9aeab9: 17 atomic commits sealing WitnessedTransition pub(crate) non-Clone, wrapping RetrySafetyEvidence in NonZeroU64 RetryWitnessId with compile-time Option niche proofs and snake_case wire tags, unifying derive_composite_entry_input in kernel, forwarding all child exit tokens (monotone Pending->Returned), introducing Verus-verified BlockedCounts (symbiote-scheduler 0 primitive-audit findings), explicit is_all_scopes_drained gate, and Codex Pass #2 fixes; 689 Verus proofs/0 errors; 100% production line coverage in kernel and runtime; cargo xtask ci + deny PASS.'
 - id: T-PLAN-TO-PETRI
   title: Design and prototype plan.yaml to WorkflowNet translator for self-hosted execution
   description: 'Maturity: publishable. Add Tier 2 crate crates/symbiote-plan translating a dag-chart plan.yaml task DAG into a validated symbiote-petri WorkflowNet + deterministic CapabilityId-to-TaskBinding catalog (filtering runnable pending/active subgraph, preserving exact depends_on fan-out/fan-in joins with explicit Dependency/Control ports, cycle/missing-dep fail-closed validation, Verus structural proofs where applicable) so Symbiote can execute and monitor task DAGs as a network of subagents.'
@@ -466,8 +468,8 @@ tasks:
 - id: T-SDLC-RATCHET-W2
   title: Ratchet xtask coverage 4-axis Gate Honesty and update verin feature requests
   description: 'Post-Wave-2 SDLC Ratchet ratified by symbiote-plan SDLC worker: (1) make cargo xtask coverage clean stale profraw and fail non-zero on any missed 4-axis metric by default (explicit opt-in flag for temporary baseline); (2) add .load_snapshot().unwrap_or_default(), StateFingerprint::from_view .sort(), and skills/ frontmatter/naming/link checks to cargo xtask verify, and fix remaining prod try_new(...).unwrap_or_default()/unwrap_or(...) sites in session.rs and provider.rs; (3) verify opt-in cargo xtask dst-cov (isolated target dir, landed in T-DST-GEN-VARIANCE); (4) refine rules/ast-grep/primitive-obsession.yml (*Error exemption on pub-struct-bare-int-field, and *Dto allowlist scoped strictly to explicit gateway modules gateway.rs/envelope.rs, not repo-wide); (5) file NonZero* Request #7 in docs/verin-feature-requests.md (keeping Verus trait parity checked via cargo xtask verus feature combinations rather than regex).'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: active
+  assignee: antigravity:worker-sdlc-ratchet-w2
   depends_on:
   - T-DDD-SEMANTIC-AUDIT
 - id: T-SIM-STORE-FAULTS
@@ -498,8 +500,8 @@ tasks:
 - id: T-STORE-DURABLE
   title: Add durable on-disk EventLogStore and ContextStore for crash-safe CLI sessions
   description: 'Maturity: publishable. Add atomic append-only JSONL FileEventLogStore and durable FileContextStore in symbiote-runtime (fsync + atomic rename, exact snapshot parity, Coordinator::recover IncompleteContextRecovery compatibility, and crash-restart tests) so symbiote run-plan survives process restarts and exposes inspectable on-disk session state.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: active
+  assignee: antigravity:worker-store-durable
   depends_on:
   - T-DDD-SEMANTIC-AUDIT
 - id: T-RUN-PLAN-CLI
