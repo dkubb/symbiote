@@ -16,6 +16,7 @@ mod oracle;
 mod rng;
 mod scenario;
 mod scheduler_stress;
+mod sweep;
 mod worker;
 
 #[cfg(feature = "adapters")]
@@ -57,4 +58,5 @@ pub use crate::scheduler_stress::{
     DifferentialPolicyReport, EXPECTED_SCHEDULER_CONTEXT, PolicyRunReport, RankerKind,
     STRESS_CAPACITIES, SchedulerStressScenario, run_scheduler_stress_scenario,
 };
+pub use crate::sweep::{ContinuousSweepMetrics, run_continuous_sweep};
 pub use crate::worker::{CancelRaceMode, CapabilityBehavior, SimWorker};

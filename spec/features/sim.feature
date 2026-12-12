@@ -122,3 +122,12 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       And non-zero exits, spawn failures, provider errors, and HTTP 429 or 500 fail side-branch Jobs with FailureKind::CapabilityError while HTTP 408 and transport timeouts fail with FailureKind::TimedOut
       And pre-execution request_cancel admits JobCancelled with zero subprocess or HTTP calls
       And every Session completes with the exact canonical Context and passes causal replay confluence
+
+  Rule: Continuous multi-scenario chaos sweeps verify every simulation world end to end
+
+    @SIM-13
+    Scenario: Continuous chaos sweep runs every scenario track with per-tick invariants and replay confluence
+      Given FaultProfile::chaos across DemoScenario, DeepHierarchyScenario, GuardedBranchingScenario, SchedulerStressScenario, ArtifactStore chaos, and CLI and OpenResponses adapter chaos
+      When run_continuous_sweep executes consecutive seeds across every scenario track
+      Then every seed satisfies every InvariantOracle check, exact canonical Context or Stuck diagnosis, and randomized Kahn causal replay confluence
+      And aggregate ContinuousSweepMetrics confirm crashes, retries, cancel races, splices, Stuck diagnoses, Blocked ticks, and adapter and ArtifactStore faults all execute cleanly

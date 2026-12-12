@@ -18,9 +18,9 @@ use symbiote_sim::{
     EXPECTED_ADAPTER_CONTEXT, EXPECTED_DEEP_HIERARCHY_CONTEXT, EXPECTED_DEMO_CONTEXT,
     EXPECTED_GUARDED_CONTEXT, EXPECTED_SCHEDULER_CONTEXT, FaultProfile, GuardedOutcome,
     InvariantOracle, Percent, SimSeed, SimWorker, TAG_CONTROL_DENY, TAG_PATH_UNMATCHED,
-    run_artifact_store_chaos, run_cli_adapter_chaos, run_deep_hierarchy_scenario,
-    run_guarded_branching_scenario, run_hierarchical_splice_demo, run_llm_adapter_chaos,
-    run_scheduler_stress_scenario, run_seed_sweep, verify_replay_confluence,
+    run_artifact_store_chaos, run_cli_adapter_chaos, run_continuous_sweep,
+    run_deep_hierarchy_scenario, run_guarded_branching_scenario, run_hierarchical_splice_demo,
+    run_llm_adapter_chaos, run_scheduler_stress_scenario, run_seed_sweep, verify_replay_confluence,
 };
 
 fn canonical_context() -> Vec<String> {
@@ -530,4 +530,73 @@ fn sim_12_cli_and_openresponses_adapters_survive_seeded_chaos_and_coordinator_re
     assert!(llm_cap > 0);
     assert!(llm_timeout > 0);
     assert!(llm_cancel > 0);
+}
+
+/// Bound to `spec/features/sim.feature` (`@SIM-13`).
+#[test]
+fn sim_13_continuous_multi_scenario_sweep_verifies_all_worlds_under_chaos() {
+    let result = run_continuous_sweep(500, 10, 4, FaultProfile::chaos());
+    assert_eq!(
+        result.map(|m| {
+            assert_eq!(m.seed_count, 10);
+            assert_eq!(m.total_sessions, 120);
+            assert_eq!(m.total_splices_admitted, 70);
+            assert_eq!(m.total_stuck_diagnosed, 4);
+            assert!(m.total_crashes_recovered > 0);
+            assert!(m.total_retries_executed > 0);
+            assert!(m.total_cancel_races > 0);
+            assert!(m.total_blocked_ticks > 0);
+            assert!(m.total_adapter_validation_failures > 0);
+            assert!(m.total_adapter_capability_failures > 0);
+            assert!(m.total_adapter_timeout_failures > 0);
+            assert!(m.total_adapter_cancelled_jobs > 0);
+            assert_eq!(m.total_artifact_faults_verified, 500);
+            assert!(m.total_confluence_trials_passed >= 480);
+        }),
+        Ok(())
+    );
+}
+
+/// High-seed continuous stress sweep across 500 consecutive chaos seeds covering every scenario.
+///
+/// Run explicitly via:
+/// `cargo test -p symbiote-sim stress_500_seeds_all_scenarios -- --ignored --nocapture`
+#[test]
+#[ignore = "500-seed continuous DST stress sweep; invoke with --ignored"]
+fn stress_500_seeds_all_scenarios() {
+    let result = run_continuous_sweep(1, 500, 4, FaultProfile::chaos());
+    assert_eq!(
+        result.map(|m| {
+            println!("=== 500-SEED CONTINUOUS DST SWEEP METRICS ===");
+            println!("seeds:                      {}", m.seed_count);
+            println!("total_sessions:             {}", m.total_sessions);
+            println!("total_ticks:                {}", m.total_ticks);
+            println!("total_crashes_recovered:    {}", m.total_crashes_recovered);
+            println!("total_splices_admitted:     {}", m.total_splices_admitted);
+            println!("total_retries_executed:     {}", m.total_retries_executed);
+            println!("total_cancel_races:         {}", m.total_cancel_races);
+            println!("total_stuck_diagnosed:      {}", m.total_stuck_diagnosed);
+            println!("total_blocked_ticks:        {}", m.total_blocked_ticks);
+            println!("adapter_validation_fails:   {}", m.total_adapter_validation_failures);
+            println!("adapter_capability_fails:   {}", m.total_adapter_capability_failures);
+            println!("adapter_timeout_fails:      {}", m.total_adapter_timeout_failures);
+            println!("adapter_cancelled_jobs:     {}", m.total_adapter_cancelled_jobs);
+            println!("artifact_faults_verified:   {}", m.total_artifact_faults_verified);
+            println!("confluence_trials_passed:   {}", m.total_confluence_trials_passed);
+            assert_eq!(m.total_sessions, 6000);
+            assert_eq!(m.total_splices_admitted, 3500);
+            assert_eq!(m.total_stuck_diagnosed, 200);
+            assert_eq!(m.total_artifact_faults_verified, 25_000);
+            assert!(m.total_crashes_recovered > 0);
+            assert!(m.total_retries_executed > 0);
+            assert!(m.total_cancel_races > 0);
+            assert!(m.total_blocked_ticks > 0);
+            assert!(m.total_adapter_validation_failures > 0);
+            assert!(m.total_adapter_capability_failures > 0);
+            assert!(m.total_adapter_timeout_failures > 0);
+            assert!(m.total_adapter_cancelled_jobs > 0);
+            assert!(m.total_confluence_trials_passed >= 24_000);
+        }),
+        Ok(())
+    );
 }
