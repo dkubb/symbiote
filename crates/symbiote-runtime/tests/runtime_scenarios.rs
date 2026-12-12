@@ -1103,3 +1103,106 @@ fn rt_11_oversized_terminal_side_branch_splice_rejects_and_completes_session() {
     });
     assert_eq!(checked, Some(()));
 }
+
+/// Bound to `spec/features/runtime.feature` (`@RT-12`).
+#[test]
+fn rt_12_fan_in_context_overflow_retires_created_job_and_missing_context_preserves_created() {
+    let wf = fan_out_join(
+        CapabilityId::const_new::<1>(),
+        vec![CapabilityId::const_new::<2>(), CapabilityId::const_new::<3>()],
+        CapabilityId::const_new::<4>(),
+    )
+    .ok();
+    let checked = wf.map(|wf| {
+        let mut coord = new_coordinator(InMemoryPatternCatalog::new(), 2);
+        let tag = GuardTag::const_new::<1>();
+        assert!(
+            coord.start_session(SessionId::const_new::<12>(), wf, Context::empty(), tag).is_ok()
+        );
+
+        // Fork job 1 finishes, then branches 2 and 3 emit contexts totaling 300 > MAX_CONTEXT_ITEMS (256).
+        tick_progressed(&mut coord, 2);
+        let j1 = JobId::const_new::<1>();
+        coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+        coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job: j1,
+            outcome: tag,
+            context_delta: Vec::new(),
+            expansion: None,
+        });
+        tick_progressed(&mut coord, 6);
+
+        let j2 = JobId::const_new::<2>();
+        let j3 = JobId::const_new::<3>();
+        coord.worker_mut().reports.push_back(WorkerReport::Started { job: j2 });
+        coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job: j2,
+            outcome: tag,
+            context_delta: (0..180).map(|i| format!("left-{i}")).collect(),
+            expansion: None,
+        });
+        coord.worker_mut().reports.push_back(WorkerReport::Started { job: j3 });
+        coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job: j3,
+            outcome: tag,
+            context_delta: (0..120).map(|i| format!("right-{i}")).collect(),
+            expansion: None,
+        });
+        // Four worker reports + CreateJob(4).
+        tick_progressed(&mut coord, 5);
+
+        let j4 = JobId::const_new::<4>();
+        assert_eq!(coord.view().job(j4).map(|r| r.phase), Some(JobPhase::Created));
+        let dispatched_before = coord.worker().dispatched.len();
+
+        let outcome = coord.tick();
+        assert!(matches!(
+            outcome,
+            Ok(TickOutcome::Progressed(ref accepted))
+                if matches!(
+                    accepted.payload(),
+                    Fact::JobFailed { job, reason: FailureKind::ValidationRejected, .. }
+                        if *job == j4
+                )
+        ));
+        assert_eq!(coord.view().job(j4).map(|r| r.phase), Some(JobPhase::Failed));
+        assert_eq!(coord.view().admission_count(), 0);
+        assert_eq!(coord.worker().dispatched.len(), dispatched_before);
+        assert_eq!(coord.tick(), Ok(TickOutcome::Idle));
+        assert_eq!(
+            ExecutionState::replay(coord.store().accepted())
+                .map(|st| st.view().job(j4).map(|r| r.phase)),
+            Ok(Some(JobPhase::Failed))
+        );
+    });
+    assert_eq!(checked, Some(()));
+
+    // Missing ContextId in recovered Coordinator keeps Created job untouched with zero admission units.
+    let linear = sequence(vec![CapabilityId::const_new::<1>()]).ok();
+    let checked_missing = linear.map(|wf| {
+        let mut orig = new_coordinator(InMemoryPatternCatalog::new(), 2);
+        let tag = GuardTag::const_new::<1>();
+        assert!(
+            orig.start_session(SessionId::const_new::<13>(), wf, Context::empty(), tag).is_ok()
+        );
+        tick_progressed(&mut orig, 1);
+
+        let recovered = Coordinator::recover(
+            orig.store().clone(),
+            InMemoryPatternCatalog::new(),
+            ScriptedWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+            ContextStore::<String>::new(),
+        );
+        let checked_rec = recovered.ok().map(|mut rec| {
+            let j1 = JobId::const_new::<1>();
+            assert!(matches!(rec.tick(), Err(RuntimeError::Kernel(_))));
+            assert_eq!(rec.view().job(j1).map(|r| r.phase), Some(JobPhase::Created));
+            assert_eq!(rec.view().admission_count(), 0);
+            assert_eq!(rec.worker().dispatched.len(), 0);
+        });
+        assert_eq!(checked_rec, Some(()));
+    });
+    assert_eq!(checked_missing, Some(()));
+}

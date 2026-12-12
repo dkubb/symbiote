@@ -115,3 +115,14 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       And pending_expansions becomes empty so subsequent ticks return TickOutcome::Idle instead of retrying infinitely
       And when two parallel Jobs propose individually valid expansions whose combined places exceed MAX_PLACES, Coordinator admits the first under RevisionId 2 and rejects the second cleanly
       And when a Terminal side-branch proposes an oversized expansion, Coordinator rejects it and still completes the Session with replay parity
+
+  Rule: Coordinator derives EffectiveInput before SubmitJob and retires overflowing joins cleanly
+
+    @RT-12
+    Scenario: Coordinator retires an overflowing fan-in Job from Created and preserves Created on missing Context
+      Given a fan-out-join WorkflowNet whose parallel branches emit Dependency Contexts exceeding MAX_CONTEXT_ITEMS
+      When Coordinator::tick prepares to submit the joined Created Job
+      Then Coordinator derives EffectiveInput before Command::SubmitJob
+      And Coordinator admits Fact::JobFailed with FailureKind::ValidationRejected from Created with zero leaked admission capacity
+      And subsequent ticks return TickOutcome::Idle without dispatching the Job or looping
+      And when a recovered Coordinator lacks a referenced ContextId, tick returns RuntimeError::Kernel while keeping the Job in Created

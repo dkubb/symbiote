@@ -570,23 +570,31 @@ where
     }
 
     fn submit_and_dispatch(&mut self, job_id: JobId) -> Result<TickOutcome, RuntimeError> {
+        let (scope, transition) = self
+            .persisted
+            .view()
+            .job(job_id)
+            .map(|rec| (rec.scope, rec.transition))
+            .ok_or(RuntimeError::Kernel(KernelError::UnknownJob(job_id)))?;
+
+        let input = match self.persisted.derive_effective_input(job_id, &self.contexts) {
+            Ok(input) => input,
+            Err(KernelError::Context(ContextError::LimitExceeded)) => {
+                return self
+                    .apply_coordinator_command(Command::ReportFailure {
+                        job: job_id,
+                        reason: FailureKind::ValidationRejected,
+                    })
+                    .map(TickOutcome::Progressed);
+            }
+            Err(err) => return Err(RuntimeError::Kernel(err)),
+        };
+
         self.apply_coordinator_command(Command::SubmitJob { job: job_id }).and_then(|accepted| {
-            self.persisted
-                .derive_effective_input(job_id, &self.contexts)
-                .map_err(RuntimeError::Kernel)
-                .and_then(|input| {
-                    self.persisted
-                        .view()
-                        .job(job_id)
-                        .ok_or(RuntimeError::Kernel(KernelError::UnknownJob(job_id)))
-                        .map(|rec| (rec.scope, rec.transition, input))
-                })
-                .and_then(|(scope, transition, input)| {
-                    self.worker
-                        .dispatch(DispatchedJob { job_id, scope, transition, input })
-                        .map_err(RuntimeError::Worker)
-                        .map(|()| TickOutcome::Progressed(accepted))
-                })
+            self.worker
+                .dispatch(DispatchedJob { job_id, scope, transition, input })
+                .map_err(RuntimeError::Worker)
+                .map(|()| TickOutcome::Progressed(accepted))
         })
     }
 }
@@ -1883,6 +1891,130 @@ mod tests {
                     assert!(recovered.is_ok());
                 });
             assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn retires_created_job_on_join_context_overflow() {
+            let join_wf = symbiote_atlas::fan_out_join(
+                CapabilityId::const_new::<1>(),
+                vec![CapabilityId::const_new::<2>(), CapabilityId::const_new::<3>()],
+                CapabilityId::const_new::<4>(),
+            )
+            .ok();
+            let checked_overflow = join_wf.map(|wf| {
+                let mut coord = make_coordinator(2);
+                let tag = GuardTag::const_new::<1>();
+                assert!(
+                    coord
+                        .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                        .is_ok()
+                );
+
+                // Fork job 1 completes.
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                let j1 = JobId::const_new::<1>();
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: Vec::new(),
+                    expansion: None,
+                });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                // Create and submit branch jobs 2 and 3.
+                for _ in 0..4 {
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+                let j2 = JobId::const_new::<2>();
+                let j3 = JobId::const_new::<3>();
+                let left_items: Vec<String> = (0..180).map(|i| format!("l-{i}")).collect();
+                let right_items: Vec<String> = (0..120).map(|i| format!("r-{i}")).collect();
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j2 });
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j2,
+                    outcome: tag,
+                    context_delta: left_items,
+                    expansion: None,
+                });
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j3 });
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j3,
+                    outcome: tag,
+                    context_delta: right_items,
+                    expansion: None,
+                });
+                for _ in 0..4 {
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+
+                // Create join job 4 (Created), then tick retires it as Failed(ValidationRejected)
+                // without submitting, dispatching, leaking capacity, or looping.
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                let j4 = JobId::const_new::<4>();
+                assert_eq!(coord.view().job(j4).map(|r| r.phase), Some(JobPhase::Created));
+                let dispatched_before = coord.worker().dispatched.len();
+
+                let fail_tick = coord.tick();
+                assert!(matches!(
+                    fail_tick,
+                    Ok(TickOutcome::Progressed(ref accepted))
+                        if matches!(
+                            accepted.payload(),
+                            Fact::JobFailed {
+                                job,
+                                reason: FailureKind::ValidationRejected,
+                                ..
+                            } if *job == j4
+                        )
+                ));
+                assert_eq!(coord.view().job(j4).map(|r| r.phase), Some(JobPhase::Failed));
+                assert_eq!(coord.view().admission_count(), 0);
+                assert_eq!(coord.worker().dispatched.len(), dispatched_before);
+                assert_eq!(coord.tick(), Ok(TickOutcome::Idle));
+                assert_eq!(coord.tick(), Ok(TickOutcome::Idle));
+            });
+            assert_eq!(checked_overflow, Some(()));
+        }
+
+        #[test]
+        fn keeps_created_job_on_missing_context_during_submit() {
+            let linear_wf = sequence(vec![CapabilityId::const_new::<1>()]).ok();
+            let checked_missing = linear_wf.map(|wf| {
+                let mut orig = make_coordinator(2);
+                let tag = GuardTag::const_new::<1>();
+                assert!(
+                    orig.start_session(SessionId::const_new::<2>(), wf, Context::empty(), tag)
+                        .is_ok()
+                );
+                // CreateJob(1) only.
+                assert_eq!(orig.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                let recovered = Coordinator::recover(
+                    orig.store().clone(),
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                let checked_rec = recovered.ok().map(|mut coord| {
+                    let j1 = JobId::const_new::<1>();
+                    assert_eq!(
+                        coord.tick(),
+                        Err(RuntimeError::Kernel(KernelError::MissingContext(
+                            symbiote_context::ContextId::const_new::<1>()
+                        )))
+                    );
+                    assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Created));
+                    assert_eq!(coord.view().admission_count(), 0);
+                    assert_eq!(coord.worker().dispatched.len(), 0);
+                });
+                assert_eq!(checked_rec, Some(()));
+            });
+            assert_eq!(checked_missing, Some(()));
         }
     }
 }
