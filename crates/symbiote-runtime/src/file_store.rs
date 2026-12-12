@@ -112,6 +112,7 @@ impl FileEventLogStore {
             .open(&path)
             .map_err(|err| io_backend_error("open event log", &path, &err))?;
         acquire_exclusive_lock(&file, &path)?;
+        sync_dir(&dir)?;
         let replayed =
             parse_event_log_reader(BufReader::new(&file), &path, MAX_EVENT_LOG_LINE_BYTES)?;
 
@@ -216,6 +217,22 @@ fn acquire_exclusive_lock(file: &File, path: &Path) -> Result<(), StoreError> {
             path.display()
         ))
     })
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> Result<(), StoreError> {
+    File::open(dir)
+        .and_then(|dir_file| dir_file.sync_all())
+        .map_err(|err| io_backend_error("sync directory", dir, &err))
+}
+
+#[cfg(not(unix))]
+const fn sync_dir(_dir: &Path) -> Result<(), StoreError> {
+    Ok(())
+}
+
+fn parent_dir_or_dot(path: &Path) -> &Path {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
 }
 
 fn ensure_session_dir(dir: &Path) -> Result<(), StoreError> {
@@ -389,8 +406,7 @@ fn resolve_context_target(path: &Path) -> Result<(&Path, &str), StoreError> {
             path.display()
         )));
     };
-    let parent =
-        path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let parent = parent_dir_or_dot(path);
     Ok((parent, file_name))
 }
 
@@ -462,7 +478,7 @@ fn write_sync_and_rename(
         drop(fs::remove_file(tmp_path));
         return Err(io_backend_error("atomically rename context store", target_path, &err));
     }
-    Ok(())
+    sync_dir(parent_dir_or_dot(target_path))
 }
 
 fn load_context_store_with_limit<Item: serde::de::DeserializeOwned>(
@@ -601,7 +617,7 @@ mod tests {
         CONTEXTS_FILE_NAME, EVENT_LOG_FILE_NAME, FileEventLogStore, SessionPersistence,
         append_and_sync, encode_context_snapshot, encode_jsonl_line, load_context_store,
         load_context_store_with_limit, parse_event_log_reader, resolve_context_target,
-        save_context_store, write_sync_and_rename, write_temp_and_rename,
+        save_context_store, sync_dir, write_sync_and_rename, write_temp_and_rename,
     };
     use crate::event_store::{EventLogSnapshot, EventLogStore, StoreError};
 
@@ -792,6 +808,13 @@ mod tests {
                 ));
                 drop(locked);
                 assert!(FileEventLogStore::open(lock_dir.path()).is_ok());
+
+                // Containing directory sync succeeds on existing dir and fails closed on missing dir.
+                assert_eq!(sync_dir(lock_dir.path()), Ok(()));
+                assert!(matches!(
+                    sync_dir(&lock_dir.path().join("nonexistent-subdir")),
+                    Err(StoreError::Backend(_))
+                ));
 
                 // Read error during replay fails closed.
                 assert!(matches!(
