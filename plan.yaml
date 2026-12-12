@@ -372,14 +372,22 @@ tasks:
 - id: T-BUG-REPORT-DURABILITY
   title: Fix Coordinator report buffering, pre-flight input check, and repeat refusal persistence
   description: 'Confirmed sibling bugs from independent T-BUG-PERSIST-ATOMICITY and T-BUG-SPLICE-ADMISSION sweeps: (1) handle_worker_report destructively pops WorkerReport before apply_and_persist -> buffer single-slot pending_report cleared only after Ok; (2) submit_and_dispatch runs derive_effective_input after SubmitJob -> compute DispatchedJob before SubmitJob AND emit Command::ReportFailure(ValidationRejected) from Created on ContextError::LimitExceeded so it cannot retry-loop; (3) EventLog::admit_with_persist invokes persist on non-mutating RepeatedAcceptedId/RepeatedRejectedId refusals -> skip persist for repeat refusals per @EL-04; (4) translate_worker_success guards phase == JobPhase::Running before catalog/context work so premature Succeeded returns ReportRefused; (5) check/harden enter_ready_composite ContextError::LimitExceeded and synchronous WorkerError::DispatchRejected so neither wedges/starves.'
-  status: active
+  status: completed
   assignee: antigravity:worker-bug-report-durability
   depends_on:
   - T-BUG-LATE-NOTIF-CONFLUENCE
   git_branch: dkubb/fix/report-durability
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-report-durability
-  git_base_revision: 8fa739266493fdffebd3aa328bf8580b3036af4e
-  git_head_revision: 8fa739266493fdffebd3aa328bf8580b3036af4e
+  git_base_revision: 06804411b8361630752ed73b0a5a86d3135a0ce6
+  git_head_revision: 74d7afc87f3ba63727a6f4f43ee2cc9b9c21ebc9
+  evidence: 'HEAD 74d7afc87f3ba63727a6f4f43ee2cc9b9c21ebc9: 5 atomic commits skipping persist on repeat refusals (@EL-04, @KERNEL-02), buffering pending_report across transient StoreError (@RT-09), pre-flighting derive_effective_input with Created->ValidationRejected retirement on overflow (@RT-12), and guarding translate_worker_success on Running phase (@RT-13); 99.93% line coverage across event-log/kernel/runtime; cargo xtask ci + deny + primitive-audit PASS.'
+- id: T-BUG-COMPOSITE-JOIN-OVERFLOW
+  title: Fix Coordinator wedge on multi-input Composite join ContextError::LimitExceeded
+  description: 'Confirmed bug discovered by Continuous DST Hunter (SimSeed(1), clean profile) and independent splice-admission sweep: when a multi-input Composite transition''s joined Dependency Context exceeds MAX_CONTEXT_ITEMS (256) — even on a non-returning Terminal side-branch — Coordinator::enter_ready_composite returns Err(RuntimeError::Context(ContextError::LimitExceeded)) without consuming tokens, permanently wedging Priority 4 of Coordinator::tick() and starving healthy main workflow paths. Introduce a clean kernel-level composite-entry rejection command/fact (Command::RejectCompositeEntry / Fact::CompositeEntryRejected) with Verus proofs, pure-Fact::causes() replay confluence, and Coordinator handling so overflowing composite joins fail closed once while preserving Terminal side-branch isolation.'
+  status: active
+  assignee: antigravity:worker-bug-composite-join-overflow
+  depends_on:
+  - T-BUG-REPORT-DURABILITY
 - id: T-DDD-SEMANTIC-AUDIT
   title: Tighten core DDD abstractions and simplify public interfaces
   description: 'Post-bugfix DDD semantic tightening and API simplification: review WitnessedTransition, RetrySafetyEvidence, EffectiveInput, ScopeInstance (including multi-token child exit parity/fail-closed contract from scope-retirement sweep), and SessionDisposition (including explicit all_scopes_drained gate in Coordinator::schedule_or_diagnose, BlockedCounts hardening with symbiote-runtime, and residual pre-split wording cleanup in app.feature/docstrings). Simplify public APIs where semantics are clearer and verify with Verus + cargo xtask ci.'
@@ -393,6 +401,7 @@ tasks:
   - T-BUG-LATE-NOTIF-CONFLUENCE
   - T-BUG-REPORT-DURABILITY
   - T-BUG-MARKING-CANONICAL
+  - T-BUG-COMPOSITE-JOIN-OVERFLOW
 - id: T-PLAN-TO-PETRI
   title: Design and prototype plan.yaml to WorkflowNet translator for self-hosted execution
   description: 'Maturity: provisional. Translate a dag-chart plan.yaml task graph into a validated symbiote-petri WorkflowNet so Symbiote can execute and monitor task DAGs as a network of subagents.'
@@ -407,8 +416,8 @@ tasks:
 - id: T-SIM-STORE-FAULTS
   title: Add EventLogStore parity oracle and transient store-fault injection to symbiote-sim
   description: 'Confirmed hardening gaps from independent sibling sweeps: (1) add per-tick check_store_parity verifying EventLogStore::load_snapshot() == view.event_log(); (2) replace silent .load_snapshot().unwrap_or_default() across symbiote-sim and apps/symbiote; (3) add FaultyEventLogStore transient write-failure injection with retry-to-completion verification in DST chaos sweeps; (4) fix adapter_chaos.rs:484 treating TickOutcome::Blocked as fatal and add async empty-poll chaos coverage; (5) add oversized-inline splice rejection fault mode + splices_rejected metric in DST sweeps.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: active
+  assignee: antigravity:worker-sim-store-faults
   depends_on:
   - T-BUG-REPORT-DURABILITY
   - T-BUG-MARKING-CANONICAL
