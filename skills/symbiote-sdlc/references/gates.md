@@ -30,8 +30,10 @@ Rules:
 
 ## 2. Development and Commit Strategies
 
-Published history must meet the `publishable` bar, while in-progress work on an
-unshared task branch may choose either workflow strategy:
+Published history on `main` (the true branch) must always meet the
+`publishable` bar (zero `[WIP]` or `fixup!` commits, per-commit diff-scoped
+RTI, full `HEAD` gates, and reconciled `plan.yaml`). In-progress work on
+unshared task branches may use any of three strategies:
 
 1. **Strategy A — Direct Atomic Loop**: work step by step and create an
    `atomic-changes` commit whenever verified progress is made and diff-scoped
@@ -51,6 +53,28 @@ unshared task branch may choose either workflow strategy:
        re-run full `HEAD` gates. Cross-check and reconcile `plan.yaml`
        (`git_head_revision`, `git_prerequisites`, task IDs, and `evidence`)
        against the new atomic commits.
+1. **Strategy C — `trailblazer` Pipelined Lanes** (compose the `trailblazer`
+   skill for full lane mechanics):
+    1. **Trailblazer lane (fast foreground)**: outlines feature shapes,
+       Gherkin-first specs, `verin` types, and happy-path plus design-defining
+       boundary tests at inner-loop speed. Never blocked by slow coverage,
+       mutation, or drift sweeps (while still respecting safety, repo rules,
+       and lane worktree isolation).
+    1. **Trailing review and verification lane**: runs 1–2 background read-only
+       reviewers (e.g., `codex` CLI Astra 6.3 xhigh on fast) and mid-tier gates
+       behind the trailblazer, returning findings and OID-targeted fixes.
+    1. **Fixup and backfill lane**: fills slow-gate gaps in its own worktree
+       (100.00% 4-axis coverage, `mod proptests`, diff-scoped RTI mutation
+       survivors, `@TAG` parity, and cross-cutting corrections) as OID-targeted
+       `fixup!` commits.
+    1. **Fold and atomic reconstruction lane**: folds audited fixups or
+       rewrites `[WIP]` commits into canonical `atomic-changes` history with a
+       byte-identical final tree, passing per-commit diff-scoped RTI and full
+       `HEAD` gates.
+    1. **Integration coordinator**: advances `main` promptly and only to
+       folded, per-commit-proven atomic commits (zero `[WIP]` or `fixup!`
+       commits), then reconciles `plan.yaml` so the trailblazer rebases onto
+       freshly proven history.
 
 ## 3. Environment Configuration (OSS-Safe)
 

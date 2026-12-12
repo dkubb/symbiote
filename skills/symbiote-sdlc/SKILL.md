@@ -106,6 +106,9 @@ Compose these existing skills for their owned methods:
   communicates its intent to a fresh lower-power agent.
 - `codex-coordination` — delegating bounded tasks or read-only trailing code
   reviews to `codex` CLI subagents in the background.
+- `trailblazer` — running Symbiote development as pipelined parallel worktree
+  lanes (fast foreground trailblazer lane plus trailing review, verification,
+  fixup/backfill, fold, and integration lanes).
 
 Load these local references when needed:
 
@@ -114,8 +117,8 @@ Load these local references when needed:
   `#![forbid(unsafe_code)]`, Clippy baseline, `mado` Markdown lint, TCB
   manifest, and CI SHA pinning.
 - [`references/gates.md`](references/gates.md) — exact trigger-to-gate matrix,
-  Direct Atomic vs. `[WIP]`-to-atomic commit strategies, Gate Honesty rules,
-  RTI test layout, and failure diagnosis.
+  Direct Atomic, `[WIP]`-to-atomic, and `trailblazer` lane strategies, Gate
+  Honesty rules, RTI test layout, and failure diagnosis.
 - [`references/triad-and-glossary.md`](references/triad-and-glossary.md) —
   lockstep rules for Glossary, Gherkin-first STE specs, `verin` + Verus (with
   sparing Lean at edges), Rust docstrings, tiering by maturity, and
@@ -190,12 +193,13 @@ and apply the triad according to task maturity and boundary criticality:
   checkpoints, enforce diff-scoped RTI on every `publishable` commit, and run
   full `HEAD` gates (including enforcing 100.00% 4-axis coverage) prior to push
   or integration.
-- Choose either commit strategy in [`references/gates.md`](references/gates.md):
-  commit verified atomic slices directly as RTI passes, or iterate with `[WIP]`
-  checkpoints and rewrite into canonical `atomic-changes` commits before
-  publishing (preserving `HEAD`, passing per-commit diff-scoped RTI, folding
-  any `HEAD` failure into its introducing commit via rebase, and reconciling
-  `plan.yaml`).
+- Choose the commit strategy in [`references/gates.md`](references/gates.md)
+  that fits the task: Direct Atomic commits as RTI passes, `[WIP]` checkpoints
+  rewritten into atomic commits before publishing, or `trailblazer` pipelined
+  lanes where a fast foreground trailblazer advances feature shapes while
+  trailing subagents fill verification, coverage, RTI, and fold gaps behind it
+  before advancing `main` (always preserving `HEAD`, passing per-commit
+  diff-scoped RTI, and reconciling `plan.yaml`).
 - Never weaken gates, skip required checks, or redefine acceptance criteria to
   force a pass.
 - Keep product commits and SDLC/SOP commits strictly separate.
