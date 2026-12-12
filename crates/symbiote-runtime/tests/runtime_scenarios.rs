@@ -31,10 +31,14 @@ struct ScriptedWorker {
     dispatched: Vec<DispatchedJob<String>>,
     cancelled: Vec<JobId>,
     reports: VecDeque<WorkerReport<String>>,
+    reject_dispatch: Option<String>,
 }
 
 impl WorkerPort<String> for ScriptedWorker {
     fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+        if let Some(reason) = &self.reject_dispatch {
+            return Err(WorkerError::DispatchRejected(reason.clone()));
+        }
         self.dispatched.push(job);
         Ok(())
     }
@@ -1577,6 +1581,71 @@ fn rt_15_incomplete_context_recovery_fails_closed_before_context_id_reallocation
             assert_eq!(rec.tick().map(|o| o.kind()), Ok(TickKind::Completed));
         });
         assert_eq!(joined, Some(()));
+    });
+    assert_eq!(checked, Some(()));
+}
+
+/// Bound to `spec/features/runtime.feature` (`@RT-16`).
+#[test]
+fn rt_16_dispatch_rejection_releases_admission_capacity_for_queued_siblings() {
+    let wf = fan_out_join(
+        CapabilityId::const_new::<1>(),
+        vec![CapabilityId::const_new::<2>(), CapabilityId::const_new::<3>()],
+        CapabilityId::const_new::<4>(),
+    )
+    .ok();
+    let checked = wf.map(|wf| {
+        let mut coord = new_coordinator(InMemoryPatternCatalog::new(), 1);
+        let tag = GuardTag::const_new::<1>();
+        assert!(
+            coord.start_session(SessionId::const_new::<18>(), wf, Context::empty(), tag).is_ok()
+        );
+
+        // Fork job 1 succeeds and materializes two queued branch jobs (2 and 3) under Capacity 1.
+        tick_progressed(&mut coord, 2);
+        let j1 = JobId::const_new::<1>();
+        coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+        coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job: j1,
+            outcome: tag,
+            context_delta: Vec::new(),
+            expansion: None,
+        });
+        tick_progressed(&mut coord, 4);
+
+        // First queued branch job hits WorkerError::DispatchRejected and frees admission capacity.
+        coord.worker_mut().reject_dispatch = Some("worker offline".to_owned());
+        assert_eq!(
+            coord.tick(),
+            Err(RuntimeError::Worker(WorkerError::DispatchRejected("worker offline".to_owned())))
+        );
+        let j2 = JobId::const_new::<2>();
+        let j3 = JobId::const_new::<3>();
+        assert_eq!(coord.view().job(j2).map(|r| r.phase), Some(JobPhase::Failed));
+        assert_eq!(coord.view().admission_count(), 0);
+        assert!(matches!(
+            coord.view().event_log().accepted().last().map(symbiote_event_log::Accepted::payload),
+            Some(Fact::JobFailed { job, reason: FailureKind::CapabilityError, .. }) if *job == j2
+        ));
+
+        // Clearing reject_dispatch lets queued sibling job 3 dispatch and succeed without starvation.
+        coord.worker_mut().reject_dispatch = None;
+        tick_progressed(&mut coord, 1);
+        assert_eq!(coord.view().job(j3).map(|r| r.phase), Some(JobPhase::Submitted));
+        coord.worker_mut().reports.push_back(WorkerReport::Started { job: j3 });
+        coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job: j3,
+            outcome: tag,
+            context_delta: vec!["branch-3".to_owned()],
+            expansion: None,
+        });
+        tick_progressed(&mut coord, 2);
+        assert_eq!(coord.view().job(j3).map(|r| r.phase), Some(JobPhase::Succeeded));
+        assert_eq!(
+            ExecutionState::replay(coord.store().accepted())
+                .map(|st| st.view().job(j2).map(|r| r.phase)),
+            Ok(Some(JobPhase::Failed))
+        );
     });
     assert_eq!(checked, Some(()));
 }

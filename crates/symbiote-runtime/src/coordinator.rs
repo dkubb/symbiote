@@ -232,6 +232,7 @@ pub struct Coordinator<Item, S, P, W, E, R = CausalFifoRanker> {
     policy: SchedulerPolicy<R>,
     contexts: ContextStore<Item>,
     pending_report: Option<WorkerReport<Item>>,
+    pending_dispatch_failure: Option<JobId>,
 }
 
 impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R> {
@@ -254,6 +255,7 @@ impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R> {
             policy,
             contexts,
             pending_report: None,
+            pending_dispatch_failure: None,
         }
     }
 
@@ -334,7 +336,16 @@ where
         let persisted = PersistedState::recover(store)?;
         verify_recovered_contexts(persisted.view(), &contexts)?;
         env.advance_past_state(&persisted.view());
-        Ok(Self { persisted, catalog, worker, env, policy, contexts, pending_report: None })
+        Ok(Self {
+            persisted,
+            catalog,
+            worker,
+            env,
+            policy,
+            contexts,
+            pending_report: None,
+            pending_dispatch_failure: None,
+        })
     }
 
     /// Start a new `Session`, interning `initial_context` and persisting [`Fact::SessionStarted`].
@@ -446,6 +457,15 @@ where
     /// Returns [`RuntimeError`] when persistence, identifier allocation, context
     /// derivation, or worker dispatch fails.
     pub fn tick(&mut self) -> Result<TickOutcome, RuntimeError> {
+        if let Some(job) = self.pending_dispatch_failure {
+            let accepted = self.apply_coordinator_command(Command::ReportFailure {
+                job,
+                reason: FailureKind::CapabilityError,
+            })?;
+            self.pending_dispatch_failure = None;
+            return Ok(TickOutcome::Progressed(accepted));
+        }
+
         if self.pending_report.is_none() {
             self.pending_report = self.worker.poll_report();
         }
@@ -611,12 +631,20 @@ where
             Err(err) => return Err(RuntimeError::Kernel(err)),
         };
 
-        self.apply_coordinator_command(Command::SubmitJob { job: job_id }).and_then(|accepted| {
-            self.worker
-                .dispatch(DispatchedJob { job_id, scope, transition, input })
-                .map_err(RuntimeError::Worker)
-                .map(|()| TickOutcome::Progressed(accepted))
-        })
+        let accepted = self.apply_coordinator_command(Command::SubmitJob { job: job_id })?;
+        match self.worker.dispatch(DispatchedJob { job_id, scope, transition, input }) {
+            Ok(()) => Ok(TickOutcome::Progressed(accepted)),
+            Err(worker_err) => {
+                if let Err(persist_err) = self.apply_coordinator_command(Command::ReportFailure {
+                    job: job_id,
+                    reason: FailureKind::CapabilityError,
+                }) {
+                    self.pending_dispatch_failure = Some(job_id);
+                    return Err(persist_err);
+                }
+                Err(RuntimeError::Worker(worker_err))
+            }
+        }
     }
 }
 
@@ -2559,6 +2587,158 @@ mod tests {
                 );
                 assert_eq!(exhausted.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
                 assert!(exhausted.pending_report.is_some());
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn dispatch_rejection_releases_capacity_so_queued_sibling_runs() {
+            let wf = symbiote_atlas::fan_out_join(
+                CapabilityId::const_new::<1>(),
+                vec![CapabilityId::const_new::<2>(), CapabilityId::const_new::<3>()],
+                CapabilityId::const_new::<4>(),
+            )
+            .ok();
+            let checked = wf.map(|wf| {
+                let mut coord = make_coordinator(1);
+                let tag = GuardTag::const_new::<1>();
+                assert!(
+                    coord
+                        .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                        .is_ok()
+                );
+
+                // Fork job 1 completes and queues two branch jobs (2 and 3) at capacity 1.
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                let j1 = JobId::const_new::<1>();
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: Vec::new(),
+                    expansion: None,
+                });
+                // Started(j1), Succeeded(j1), CreateJob(j2), CreateJob(j3).
+                for _ in 0..4 {
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+
+                // First queued branch job 2 hits DispatchRejected.
+                coord.worker_mut().reject_dispatch = Some("offline".to_owned());
+                assert_eq!(
+                    coord.tick(),
+                    Err(RuntimeError::Worker(WorkerError::DispatchRejected("offline".to_owned())))
+                );
+                let j2 = JobId::const_new::<2>();
+                let j3 = JobId::const_new::<3>();
+                assert_eq!(coord.view().job(j2).map(|r| r.phase), Some(JobPhase::Failed));
+                assert_eq!(coord.view().admission_count(), 0);
+
+                // Clearing reject_dispatch allows queued sibling job 3 to submit and complete.
+                coord.worker_mut().reject_dispatch = None;
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.view().job(j3).map(|r| r.phase), Some(JobPhase::Submitted));
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j3 });
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j3,
+                    outcome: tag,
+                    context_delta: vec!["sibling-ok".to_owned()],
+                    expansion: None,
+                });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.view().job(j3).map(|r| r.phase), Some(JobPhase::Succeeded));
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn dispatch_rejection_retains_pending_failure_across_transient_store_error() {
+            struct CountdownFailStore {
+                inner: InMemoryEventLogStore,
+                fail_on_accept: usize,
+            }
+
+            impl EventLogStore for CountdownFailStore {
+                fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+                    self.inner.load_snapshot()
+                }
+
+                fn persist_accepted(
+                    &mut self,
+                    event: &symbiote_event_log::Accepted<Fact>,
+                ) -> Result<(), StoreError> {
+                    if self.fail_on_accept > 0 {
+                        self.fail_on_accept -= 1;
+                        if self.fail_on_accept == 0 {
+                            return Err(StoreError::Backend("transient failure write".to_owned()));
+                        }
+                    }
+                    self.inner.persist_accepted(event)
+                }
+
+                fn persist_rejected(
+                    &mut self,
+                    id: EventId,
+                    reason: &str,
+                ) -> Result<(), StoreError> {
+                    self.inner.persist_rejected(id, reason)
+                }
+            }
+
+            let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok();
+            let checked = wf.map(|wf| {
+                // 1=StartSession, 2=CreateJob, 3=SubmitJob, 4=ReportFailure(FAIL once).
+                let mut coord = Coordinator::new(
+                    CountdownFailStore { inner: InMemoryEventLogStore::new(), fail_on_accept: 4 },
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    MockWorker {
+                        reject_dispatch: Some("offline".to_owned()),
+                        ..MockWorker::default()
+                    },
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                let tag = GuardTag::const_new::<1>();
+                assert!(
+                    coord
+                        .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                        .is_ok()
+                );
+                assert!(coord.store().load_snapshot().is_ok());
+                if let Ok(eid) = EventId::try_new(9, 1) {
+                    assert_eq!(coord.store_mut().persist_rejected(eid, "noop"), Ok(()));
+                }
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(
+                    coord.tick(),
+                    Err(RuntimeError::Store(StoreError::Backend(
+                        "transient failure write".to_owned()
+                    )))
+                );
+                let j1 = JobId::const_new::<1>();
+                assert_eq!(coord.pending_dispatch_failure, Some(j1));
+                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Submitted));
+
+                // Next tick flushes pending_dispatch_failure and releases admission capacity.
+                let flush = coord.tick();
+                assert!(matches!(
+                    flush,
+                    Ok(TickOutcome::Progressed(ref accepted))
+                        if matches!(
+                            accepted.payload(),
+                            Fact::JobFailed {
+                                job,
+                                reason: FailureKind::CapabilityError,
+                                ..
+                            } if *job == j1
+                        )
+                ));
+                assert_eq!(coord.pending_dispatch_failure, None);
+                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Failed));
+                assert_eq!(coord.view().admission_count(), 0);
             });
             assert_eq!(checked, Some(()));
         }

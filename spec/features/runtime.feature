@@ -155,3 +155,12 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       When Coordinator::recover receives an earlier ContextStore snapshot that lacks ContextId 2
       Then Coordinator::recover returns RuntimeError::IncompleteContextRecovery for ContextId 2 before constructing a Coordinator
       And recovering with the complete ContextStore preserves the left branch result and joins both branches cleanly
+
+  Rule: Worker dispatch rejection terminates the Submitted Job and releases admission capacity
+
+    @RT-16
+    Scenario: DispatchRejected fails the Submitted Job with CapabilityError so queued siblings execute without starvation
+      Given a fan-out-join Session with SchedulerPolicy Capacity 1 and two queued branch Jobs
+      When WorkerPort::dispatch returns WorkerError::DispatchRejected for the first branch Job
+      Then Coordinator persists Fact::JobFailed with FailureKind::CapabilityError and returns RuntimeError::Worker
+      And admission capacity drops to zero so clearing the dispatch rejection lets the queued sibling Job execute to Succeeded
