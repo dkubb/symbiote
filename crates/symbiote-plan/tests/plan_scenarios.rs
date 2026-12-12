@@ -197,12 +197,23 @@ tasks:
   - id: T-ROOT
     revision: 1234567
     first_consumer: 1234567
+- id: T-FAILED
+  title: Failed sibling task
+  status: error
+  error: \"failed gate\"
+  evidence: 'gate exited with 1'
+  git_base_revision: 1111111
+  git_head_revision: 2222222
 ...
 "
         .to_owned(),
     )?;
     let graph = parse_plan_yaml(&valid)?;
-    assert_eq!(graph.len(), 2);
+    assert_eq!(graph.len(), 3);
+    assert_eq!(
+        graph.get(&TaskId::from_str("T-FAILED")?).map(PlanTask::status),
+        Some(TaskStatus::Error)
+    );
     assert_eq!(
         graph.get(&TaskId::from_str("T-ROOT")?).map(|t| t.title().as_str()),
         Some("Root with 'single quotes'")

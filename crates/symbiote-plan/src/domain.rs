@@ -115,7 +115,13 @@ pub enum PlanStepKind {
     PlanJoin,
 }
 
-/// Validated `dag-chart` task definition with bounded domain fields.
+/// Validated `dag-chart` task definition with bounded execution-planning fields.
+///
+/// Retains `id`, `title`, `description`, `status`, `depends_on`, `git_branch`,
+/// `git_worktree_path`, and `assignee`. Auxiliary `dag-chart` audit metadata
+/// (`error`, `evidence`, `git_base_revision`, `git_head_revision`, and
+/// `git_prerequisites`) is validated during YAML parsing and omitted from
+/// compiled execution plans.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]

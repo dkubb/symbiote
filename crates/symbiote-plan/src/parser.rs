@@ -142,9 +142,12 @@ impl FromStr for TaskGraph {
 ///
 /// Enforces strict fail-closed parsing over the `dag-chart` `tasks:` schema:
 /// supports plain, single-quoted (`''`), double-quoted, and block (`|` / `>`)
-/// scalars, inline and block `depends_on` sequences, and `git_prerequisites`
-/// metadata while rejecting unknown keys, duplicate fields, missing required
-/// fields, malformed syntax, and task count overflows.
+/// scalars, inline and block `depends_on` sequences, and auxiliary `dag-chart`
+/// metadata (`error`, `evidence`, `git_base_revision`, `git_head_revision`, and
+/// `git_prerequisites`) while rejecting unknown keys, duplicate fields, missing
+/// required fields, malformed syntax, and task or dependency overflows.
+/// Execution fields are retained on each [`PlanTask`]; auxiliary audit fields
+/// are validated and not carried into `WorkflowNet` execution.
 ///
 /// # Errors
 ///
@@ -460,6 +463,7 @@ fn canonical_field_name(key: &str) -> Option<&'static str> {
         "git_branch" => Some("git_branch"),
         "git_worktree_path" => Some("git_worktree_path"),
         "assignee" => Some("assignee"),
+        "error" => Some("error"),
         "evidence" => Some("evidence"),
         "git_base_revision" => Some("git_base_revision"),
         "git_head_revision" => Some("git_head_revision"),
@@ -556,8 +560,17 @@ fn parse_task_field(
                 }
             })?);
         }
-        "evidence" | "git_base_revision" | "git_head_revision" => {
-            let _ignored = parse_scalar(cursor, line_no, raw_val, field_indent)?;
+        "error" | "evidence" => {
+            let val = parse_scalar(cursor, line_no, raw_val, field_indent)?;
+            let _validated = TaskDescription::try_new(val).map_err(|err| {
+                PlanParseError::InvalidFieldValue { line: line_no, field, detail: err.to_string() }
+            })?;
+        }
+        "git_base_revision" | "git_head_revision" => {
+            let val = parse_scalar(cursor, line_no, raw_val, field_indent)?;
+            let _validated = TaskBranch::try_new(val).map_err(|err| {
+                PlanParseError::InvalidFieldValue { line: line_no, field, detail: err.to_string() }
+            })?;
         }
         _ => {
             // `git_prerequisites`: validate block or empty inline sequence and ignore metadata.
@@ -1444,6 +1457,7 @@ tasks:
       Gamma
 
     status: error
+    error: \"failed gate\"
     depends_on: [T-1, T-2]
 ";
             let yaml = PlanYaml::try_new(indented.into())?;
@@ -1791,6 +1805,30 @@ tasks:
                     "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  assignee: ''\n"
                 ),
                 Err(PlanParseError::InvalidFieldValue { field: "assignee", .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: error\n  error: ''\n"
+                ),
+                Err(PlanParseError::InvalidFieldValue { field: "error", .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: completed\n  evidence: ''\n"
+                ),
+                Err(PlanParseError::InvalidFieldValue { field: "evidence", .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_base_revision: ''\n"
+                ),
+                Err(PlanParseError::InvalidFieldValue { field: "git_base_revision", .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  git_head_revision: \"bad\\nrev\"\n"
+                ),
+                Err(PlanParseError::InvalidFieldValue { field: "git_head_revision", .. })
             ));
             assert!(matches!(
                 TaskGraph::from_str(
