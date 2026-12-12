@@ -429,6 +429,13 @@ tasks:
   git_base_revision: f42392b63fc1e35636e0077e86dedb3dfd9aeab9
   git_head_revision: 49bdf082df9a5ec05dd60639dbef4b565958d3d4
   evidence: 'HEAD 49bdf082df9a5ec05dd60639dbef4b565958d3d4: 6 atomic commits adding ProcessSpawner/StdSpawnedProcess (non-blocking try_wait, pipe threads, real Child::kill() proven on sleep 30 in @ACLI-10), CapabilityTaskRouter (SyntheticOutcome + isolated WorkingDir in @ACLI-11), ConcurrentCliWorkerPort (@ACLI-09), HttpTransportSpawner/CurlSpawnedRequest, and ConcurrentOpenResponsesWorkerPort (@ALLM-09..10); #![forbid(unsafe_code)], zero new primitive-audit warnings, 96.92% line coverage across both adapters; cargo xtask ci + deny PASS.'
+- id: T-BUG-ADAPTER-ASYNC-HARDEN
+  title: Harden async adapter pipe polling, cancel failures, context framing, and BlockedCounts
+  description: 'Confirmed findings from Codex Pass #4 review of T-ADAPTER-ASYNC and T-DDD-SEMANTIC-AUDIT: (1) deliver stdout/stderr pipe buffers over non-blocking channels in StdSpawnedProcess::try_wait so inherited grandchild FDs never block poll_report(); (2) surface kill()/cancel() errors honestly in ConcurrentCliWorkerPort and ConcurrentOpenResponsesWorkerPort instead of fabricating CancelAcknowledged+Cancelled on failure; (3) wrap untrusted upstream context items as structured JSON data inside render_job_prompt / render_routed_job_prompt rather than verbatim raw lines; (4) document/share runner state in ThreadedProcessSpawner / ThreadedHttpTransportSpawner; (5) avoid silent 65536 truncation in BlockedCounts / plan_submissions for enlarged custom EventLogs.'
+  status: active
+  assignee: antigravity:worker-bug-adapter-async-harden
+  depends_on:
+  - T-ADAPTER-ASYNC
 - id: T-DDD-SEMANTIC-AUDIT
   title: Tighten core DDD abstractions and simplify public interfaces
   description: 'Post-bugfix DDD semantic tightening and API simplification: review WitnessedTransition, RetrySafetyEvidence, EffectiveInput, ScopeInstance (including multi-token child exit parity/fail-closed contract from scope-retirement sweep), and SessionDisposition (including explicit all_scopes_drained gate in Coordinator::schedule_or_diagnose, BlockedCounts hardening with symbiote-runtime, and residual pre-split wording cleanup in app.feature/docstrings). Simplify public APIs where semantics are clearer and verify with Verus + cargo xtask ci.'
@@ -453,7 +460,7 @@ tasks:
 - id: T-PLAN-TO-PETRI
   title: Design and prototype plan.yaml to WorkflowNet translator for self-hosted execution
   description: 'Maturity: publishable. Add Tier 2 crate crates/symbiote-plan translating a dag-chart plan.yaml task DAG into a validated symbiote-petri WorkflowNet + deterministic CapabilityId-to-TaskBinding catalog (filtering runnable pending/active subgraph, preserving exact depends_on fan-out/fan-in joins with explicit Dependency/Control ports, cycle/missing-dep fail-closed validation, Verus structural proofs where applicable) so Symbiote can execute and monitor task DAGs as a network of subagents.'
-  status: active
+  status: completed
   assignee: antigravity:worker-plan-to-petri
   depends_on:
   - T-KERNEL-CAUSAL
@@ -463,8 +470,9 @@ tasks:
   - T-BUG-ASYNC-BLOCKED
   git_branch: dkubb/add/plan-to-petri
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-plan-to-petri
-  git_base_revision: 6bdb92ecc350c0fccf2518840b6f67152c9cadc8
-  git_head_revision: 6bdb92ecc350c0fccf2518840b6f67152c9cadc8
+  git_base_revision: e5571ccd3041c05bd01fa6b757d81715de1fbef1
+  git_head_revision: 7b3e6e6eb881e8c6b305abe22a062ba639cc4984
+  evidence: 'HEAD 7b3e6e6eb881e8c6b305abe22a062ba639cc4984: 7 atomic commits adding #![no_std]+alloc zero-new-dep crate crates/symbiote-plan (strict YAML parser, acyclic TaskGraph + PlanFilter, WorkflowNet compiler with 1-in/1-out edge places + PlanStepKind, @PLAN-01..08 including live plan.yaml dogfood); 148 Verus proofs/0 errors (837 total across workspace), 100% fn & prod line coverage, 0 primitive-audit findings; cargo xtask ci + deny PASS.'
 - id: T-SDLC-RATCHET-W2
   title: Ratchet xtask coverage 4-axis Gate Honesty and update verin feature requests
   description: 'Post-Wave-2 SDLC Ratchet ratified by symbiote-plan SDLC worker: (1) make cargo xtask coverage clean stale profraw and fail non-zero on any missed 4-axis metric by default (explicit opt-in flag for temporary baseline); (2) add .load_snapshot().unwrap_or_default(), StateFingerprint::from_view .sort(), and skills/ frontmatter/naming/link checks to cargo xtask verify, and fix remaining prod try_new(...).unwrap_or_default()/unwrap_or(...) sites in session.rs and provider.rs; (3) verify opt-in cargo xtask dst-cov (isolated target dir, landed in T-DST-GEN-VARIANCE); (4) refine rules/ast-grep/primitive-obsession.yml (*Error exemption on pub-struct-bare-int-field, and *Dto allowlist scoped strictly to explicit gateway modules gateway.rs/envelope.rs, not repo-wide); (5) file NonZero* Request #7 in docs/verin-feature-requests.md (keeping Verus trait parity checked via cargo xtask verus feature combinations rather than regex).'
@@ -472,6 +480,10 @@ tasks:
   assignee: antigravity:worker-sdlc-ratchet-w2
   depends_on:
   - T-DDD-SEMANTIC-AUDIT
+  git_branch: dkubb/add/sdlc-ratchet-w2
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-sdlc-ratchet-w2
+  git_base_revision: e5571ccd3041c05bd01fa6b757d81715de1fbef1
+  git_head_revision: e5571ccd3041c05bd01fa6b757d81715de1fbef1
 - id: T-SIM-STORE-FAULTS
   title: Add EventLogStore parity oracle and transient store-fault injection to symbiote-sim
   description: 'Confirmed hardening gaps from independent sibling sweeps: (1) add per-tick check_store_parity verifying EventLogStore::load_snapshot() == view.event_log(); (2) replace silent .load_snapshot().unwrap_or_default() across symbiote-sim and apps/symbiote; (3) add FaultyEventLogStore transient write-failure injection with retry-to-completion verification in DST chaos sweeps; (4) fix adapter_chaos.rs:484 treating TickOutcome::Blocked as fatal and add async empty-poll chaos coverage; (5) add oversized-inline splice rejection fault mode + splices_rejected metric in DST sweeps.'
@@ -504,6 +516,10 @@ tasks:
   assignee: antigravity:worker-store-durable
   depends_on:
   - T-DDD-SEMANTIC-AUDIT
+  git_branch: dkubb/add/store-durable
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-store-durable
+  git_base_revision: e5571ccd3041c05bd01fa6b757d81715de1fbef1
+  git_head_revision: e5571ccd3041c05bd01fa6b757d81715de1fbef1
 - id: T-RUN-PLAN-CLI
   title: Add symbiote run-plan and status CLI commands for self-hosted agy DAG execution
   description: 'Maturity: publishable. Wire symbiote-plan, durable FileEventLogStore/FileContextStore, and non-blocking CliWorkerPort into apps/symbiote (symbiote run-plan <plan.yaml> [--provider agy|codex] [--capacity N] [--state-dir DIR] [--dry-run] [--json], plus symbiote status <state-dir>) with live structured NDJSON tick/event monitoring so a coordinator can observe, steer, and dogfood Symbiote driving agy CLI workers on real plan.yaml tasks.'
@@ -513,6 +529,7 @@ tasks:
   - T-PLAN-TO-PETRI
   - T-ADAPTER-ASYNC
   - T-STORE-DURABLE
+  - T-BUG-ADAPTER-ASYNC-HARDEN
 - id: T-VERIFY-RATCHET
   title: Add SDLC mechanical checks to xtask verify and fix cargo-deny
   description: 'Maturity: publishable. Promote overnight SDLC ratchet candidates into xtask verify: glossary forbidden-synonym check parsed from spec/GLOSSARY.md, OSS hardcoded personal-path check (/Users/, /home/), Verus cross-crate feature-forwarding check, mod-tests-before-proptests check, and fix .cargo/deny.toml so cargo xtask deny passes green.'
