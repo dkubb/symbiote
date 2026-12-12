@@ -10,7 +10,7 @@ use symbiote_kernel::{
     SpliceAdmissibility, UnmatchedDataToken,
 };
 use symbiote_petri::{GuardTag, Marking, WorkflowNet};
-use symbiote_runtime::EventLogSnapshot;
+use symbiote_runtime::{EventLogSnapshot, EventLogStore, StoreError};
 use symbiote_scheduler::Capacity;
 
 use crate::rng::{SimRng, SimSeed};
@@ -34,6 +34,13 @@ pub enum OracleError {
         /// Name of the first differing observable field.
         field: &'static str,
     },
+    /// Loading an [`EventLogSnapshot`] from [`EventLogStore`] failed.
+    StoreLoadFailed(StoreError),
+    /// Persisted [`EventLogSnapshot`] diverged from the live [`ExecutionView`] event log.
+    StoreSnapshotMismatch {
+        /// Description of the differing store-parity surface (`accepted`, `rejected`, or `rejected_duplicates`).
+        detail: &'static str,
+    },
 }
 
 impl fmt::Display for OracleError {
@@ -48,6 +55,12 @@ impl fmt::Display for OracleError {
             Self::ReplayFailed(err) => write!(f, "replay verification failed: {err}"),
             Self::StateMismatch { field } => {
                 write!(f, "state fingerprint mismatch on field `{field}`")
+            }
+            Self::StoreLoadFailed(err) => {
+                write!(f, "event log store snapshot load failed: {err}")
+            }
+            Self::StoreSnapshotMismatch { detail } => {
+                write!(f, "event log store snapshot diverged from live state on `{detail}`")
             }
         }
     }
@@ -179,6 +192,19 @@ impl InvariantOracle {
         check_step_invariants(view, capacity)
     }
 
+    /// Verify `EventLogStore` snapshot parity against the live [`ExecutionView`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OracleError::StoreLoadFailed`] if snapshot loading fails, or
+    /// [`OracleError::StoreSnapshotMismatch`] if persisted events diverge from `view`.
+    pub fn check_store_parity(
+        view: &ExecutionView<'_>,
+        store: &impl EventLogStore,
+    ) -> Result<(), OracleError> {
+        check_store_parity(view, store)
+    }
+
     /// Verify that `trials` random valid causal linearizations of `snapshot.accepted`
     /// replay to an identical [`StateFingerprint`].
     ///
@@ -300,6 +326,32 @@ pub fn check_step_invariants(
         })
 }
 
+/// Verify that `store.load_snapshot()` succeeds and matches the live `view`
+/// across both accepted `Fact` sequence and permanently rejected `EventId` set.
+///
+/// # Errors
+///
+/// Returns [`OracleError::StoreLoadFailed`] when `store.load_snapshot()` fails,
+/// or [`OracleError::StoreSnapshotMismatch`] when the loaded snapshot diverges
+/// from `view.event_log()`.
+pub fn check_store_parity(
+    view: &ExecutionView<'_>,
+    store: &impl EventLogStore,
+) -> Result<(), OracleError> {
+    let snapshot = store.load_snapshot().map_err(OracleError::StoreLoadFailed)?;
+    if snapshot.accepted.as_slice() != view.event_log().accepted() {
+        return Err(OracleError::StoreSnapshotMismatch { detail: "accepted" });
+    }
+    let rejected_set: BTreeSet<EventId> = snapshot.rejected.iter().copied().collect();
+    if rejected_set.len() != snapshot.rejected.len() {
+        return Err(OracleError::StoreSnapshotMismatch { detail: "rejected_duplicates" });
+    }
+    if &rejected_set != view.event_log().rejected() {
+        return Err(OracleError::StoreSnapshotMismatch { detail: "rejected" });
+    }
+    Ok(())
+}
+
 /// Generate `trials` randomized valid causal linearizations of `snapshot.accepted`
 /// using Kahn's topological sort with [`SimRng`] tie-breaking and verify that every
 /// linearization replays to the exact same [`StateFingerprint`].
@@ -409,12 +461,13 @@ mod tests {
         ScopeInstanceId, ScopeOutputState, ScopeRollup, SessionId,
     };
     use symbiote_petri::{GuardTag, TransitionId};
-    use symbiote_runtime::EventLogSnapshot;
+    use symbiote_runtime::{EventLogSnapshot, EventLogStore, InMemoryEventLogStore, StoreError};
     use symbiote_scheduler::Capacity;
 
     use super::{
         InvariantOracle, OracleError, StateFingerprint, check_disjoint_event_ids,
-        check_fingerprint_match, check_step_invariants, verify_replay_confluence,
+        check_fingerprint_match, check_step_invariants, check_store_parity,
+        verify_replay_confluence,
     };
 
     fn apply_seq(cmds: Vec<(u16, u64, Command)>) -> Option<ExecutionState> {
@@ -586,6 +639,8 @@ mod tests {
                     OracleError::AcceptedRejectedOverlap(eid),
                     OracleError::ReplayFailed(KernelError::SessionNotStarted),
                     OracleError::StateMismatch { field: "admission_count" },
+                    OracleError::StoreLoadFailed(StoreError::Backend("io failed".to_owned())),
+                    OracleError::StoreSnapshotMismatch { detail: "accepted" },
                 ];
                 for err in cases {
                     assert_eq!(err.clone(), err);
@@ -593,6 +648,100 @@ mod tests {
                     assert_ne!(err.to_string(), "");
                 }
             });
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod check_store_parity {
+        use symbiote_event_log::Accepted;
+        use symbiote_kernel::Fact;
+
+        use super::*;
+
+        struct StaticSnapshotStore(Result<EventLogSnapshot, StoreError>);
+
+        impl EventLogStore for StaticSnapshotStore {
+            fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+                self.0.clone()
+            }
+
+            fn persist_accepted(&mut self, _event: &Accepted<Fact>) -> Result<(), StoreError> {
+                Ok(())
+            }
+
+            fn persist_rejected(&mut self, _id: EventId, _reason: &str) -> Result<(), StoreError> {
+                Ok(())
+            }
+        }
+
+        #[test]
+        fn passes_on_exact_match_and_detects_load_error_and_all_divergences() {
+            let checked = build_fork_join_state()
+                .zip(EventId::try_new(2, 99).ok())
+                .zip(EventId::try_new(2, 100).ok())
+                .map(|((mut state, rej_a), rej_b)| {
+                    // Add two rejected EventIds to live state.
+                    assert!(state.restore_rejected(rej_a).is_ok());
+                    assert!(state.restore_rejected(rej_b).is_ok());
+
+                    // Build matching InMemoryEventLogStore (with rejected IDs in reverse order).
+                    let mut store = InMemoryEventLogStore::new();
+                    for accepted in state.view().event_log().accepted() {
+                        assert_eq!(store.persist_accepted(accepted), Ok(()));
+                    }
+                    assert_eq!(store.persist_rejected(rej_b, "late"), Ok(()));
+                    assert_eq!(store.persist_rejected(rej_a, "stale"), Ok(()));
+
+                    assert_eq!(check_store_parity(&state.view(), &store), Ok(()));
+                    assert_eq!(InvariantOracle::check_store_parity(&state.view(), &store), Ok(()));
+
+                    // Load failure surfaces as StoreLoadFailed.
+                    let load_err = StoreError::Backend("disk offline".to_owned());
+                    let failing = StaticSnapshotStore(Err(load_err.clone()));
+                    assert_eq!(
+                        check_store_parity(&state.view(), &failing),
+                        Err(OracleError::StoreLoadFailed(load_err))
+                    );
+
+                    // Accepted divergence surfaces as StoreSnapshotMismatch { detail: "accepted" }.
+                    let base_snap = store.load_snapshot();
+                    assert!(base_snap.is_ok());
+                    if let Ok(base_snap) = base_snap {
+                        let mut missing_accepted = base_snap.clone();
+                        drop(missing_accepted.accepted.pop());
+                        assert_eq!(
+                            check_store_parity(
+                                &state.view(),
+                                &StaticSnapshotStore(Ok(missing_accepted))
+                            ),
+                            Err(OracleError::StoreSnapshotMismatch { detail: "accepted" })
+                        );
+
+                        // Duplicate rejected ID surfaces as StoreSnapshotMismatch { detail: "rejected_duplicates" }.
+                        let mut dup_rejected = base_snap.clone();
+                        dup_rejected.rejected.push(rej_a);
+                        assert_eq!(
+                            check_store_parity(
+                                &state.view(),
+                                &StaticSnapshotStore(Ok(dup_rejected))
+                            ),
+                            Err(OracleError::StoreSnapshotMismatch {
+                                detail: "rejected_duplicates"
+                            })
+                        );
+
+                        // Missing rejected ID surfaces as StoreSnapshotMismatch { detail: "rejected" }.
+                        let mut missing_rejected = base_snap;
+                        let _ = missing_rejected.rejected.pop();
+                        assert_eq!(
+                            check_store_parity(
+                                &state.view(),
+                                &StaticSnapshotStore(Ok(missing_rejected))
+                            ),
+                            Err(OracleError::StoreSnapshotMismatch { detail: "rejected" })
+                        );
+                    }
+                });
             assert_eq!(checked, Some(()));
         }
     }
@@ -2213,6 +2362,64 @@ mod proptests {
                         prop_assert_eq!(rep.trials_passed, 6);
                     }
                 }
+            }
+        }
+    }
+
+    mod check_store_parity {
+        use std::collections::BTreeSet;
+
+        use symbiote_event_log::{Accepted, EventId};
+        use symbiote_kernel::{ExecutionState, Fact};
+        use symbiote_runtime::{EventLogSnapshot, EventLogStore, StoreError};
+
+        use super::super::check_store_parity;
+        use super::*;
+
+        struct SnapshotStub(EventLogSnapshot);
+
+        impl EventLogStore for SnapshotStub {
+            fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+                Ok(self.0.clone())
+            }
+
+            fn persist_accepted(&mut self, _event: &Accepted<Fact>) -> Result<(), StoreError> {
+                Ok(())
+            }
+
+            fn persist_rejected(&mut self, _id: EventId, _reason: &str) -> Result<(), StoreError> {
+                Ok(())
+            }
+        }
+
+        proptest! {
+            #[test]
+            fn passes_iff_rejected_ids_are_unique_and_equal_live_set(
+                live_seqs in prop::collection::vec(1u64..=16, 0..=8),
+                snap_seqs in prop::collection::vec(1u64..=16, 0..=8),
+            ) {
+                let mut state = ExecutionState::new();
+                let mut live_set = BTreeSet::new();
+                for seq in live_seqs {
+                    if let Ok(id) = EventId::try_new(2, seq) {
+                        let _ = live_set.insert(id);
+                        let _ = state.restore_rejected(id);
+                    }
+                }
+                let snap_rejected: Vec<EventId> = snap_seqs
+                    .into_iter()
+                    .filter_map(|seq| EventId::try_new(2, seq).ok())
+                    .collect();
+                let snap_set: BTreeSet<EventId> = snap_rejected.iter().copied().collect();
+                let no_dups = snap_set.len() == snap_rejected.len();
+                let store = SnapshotStub(EventLogSnapshot {
+                    accepted: Vec::new(),
+                    rejected: snap_rejected,
+                });
+                prop_assert_eq!(
+                    check_store_parity(&state.view(), &store).is_ok(),
+                    no_dups && snap_set == live_set
+                );
             }
         }
     }
