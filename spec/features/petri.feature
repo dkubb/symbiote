@@ -80,8 +80,8 @@ Feature: Constrained Colored PetriNet and Hierarchical WorkflowNet
       When neither transition writes to the other transition's input places and both fire with fixed indices in either order
       Then both orders produce identical canonical Markings and token counts at every Place
       When one transition writes a smaller Token to the other transition's input Place
-      Then fixed-index firing diverges on Token identity while multiset counts remain equal
-      And value-selected firing produces identical canonical Markings in either order
+      Then fixed-index firing can diverge on Token identity or fail guard matching at index 0 when the smaller Token carries a different GuardTag
+      And value-selected firing and multiset counts still commute to identical canonical Markings in either order
 
   Rule: Splice immutably installs a validated child WorkflowNet with fresh identifiers
 

@@ -712,6 +712,41 @@ fn petri_10_input_disjoint_transitions_commute() -> TestResult {
     assert_eq!(val_ab.marking(), val_ba.marking());
     assert_eq!(val_ab.consumed(), &[existing_b]);
     assert_eq!(after_b.consumed(), &[existing_b]);
+
+    // Guarded cross-write: writing a smaller token with a different guard breaks index-0 matching,
+    // while value-selected firing and multiset counts still commute identically.
+    let guarded_net = PetriNet::try_new(
+        vec![p(1), p(2), p(3)],
+        vec![
+            Transition::try_atomic(t(1), vec![dep_un(p(1))], vec![p(2)], "write_p2")?,
+            Transition::try_atomic(
+                t(2),
+                vec![InputPort::dependency(p(2), Some(g(1)))],
+                vec![p(3)],
+                "read_p2_g1",
+            )?,
+        ],
+    )?;
+    let smaller_g2 = ColoredToken::new(10u32, 10u32, g(2));
+    let after_g_a = guarded_net.fire(&cross_m0, t(1), &[0], &smaller_g2)?;
+    assert_eq!(
+        guarded_net.fire(after_g_a.marking(), t(2), &[0], &emitted_b),
+        Err(FireError::GuardMismatch { place: p(2), port_index: 0 })
+    );
+    let idx_g_b = after_g_a
+        .marking()
+        .tokens_at(p(2))
+        .iter()
+        .position(|tok| *tok == existing_b)
+        .ok_or("existing_b missing after guarded cross-write")?;
+    let g_ab = guarded_net.fire(after_g_a.marking(), t(2), &[idx_g_b], &emitted_b)?;
+    let g_ba = guarded_net.fire(
+        guarded_net.fire(&cross_m0, t(2), &[0], &emitted_b)?.marking(),
+        t(1),
+        &[0],
+        &smaller_g2,
+    )?;
+    assert_eq!(g_ab.marking(), g_ba.marking());
     Ok(())
 }
 
