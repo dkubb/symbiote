@@ -10,12 +10,12 @@ use core::hash::{Hash, Hasher};
 use core::ops::Deref;
 use core::str::FromStr;
 use std::collections::VecDeque;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, TryRecvError};
-use std::thread::{self, JoinHandle};
+use std::thread;
 
 /// Maximum number of command-line arguments permitted in [`CommandArgs`].
 pub const MAX_COMMAND_ARGS: usize = 128;
@@ -25,6 +25,12 @@ pub const MAX_COMMAND_ARGS: usize = 128;
 /// Sized strictly above the worst-case escaped `curl -K -` stdin config
 /// carrying maximum-size `EndpointUrl`, `MAX_HTTP_HEADERS`, and `HttpBody`.
 pub const MAX_COMMAND_STDIN_BYTES: usize = 4_194_304;
+
+/// Maximum captured byte length permitted per child output stream (`4 MiB`).
+///
+/// Prevents an unbounded child writing infinite `stdout` or `stderr` from
+/// causing unbounded buffer allocation while draining background pipes.
+pub const MAX_PROCESS_OUTPUT_BYTES: usize = 4_194_304;
 
 #[verin::domain(normalize(trim_ascii), bytes(1..=256), printable_line)]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -551,26 +557,80 @@ fn status_to_process_exit(status: ExitStatus) -> ProcessExit {
         .map_or(ProcessExit::Signaled, ProcessExit::Exited)
 }
 
-fn spawn_pipe_reader<R: io::Read + Send + 'static>(
-    mut pipe: R,
-) -> io::Result<JoinHandle<io::Result<Vec<u8>>>> {
-    thread::Builder::new().spawn(move || {
-        let mut buf = Vec::new();
-        pipe.read_to_end(&mut buf).map(|_| buf)
-    })
+fn read_bounded_stream<R: io::Read>(mut pipe: R, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX).saturating_add(1);
+    let _ = pipe.by_ref().take(limit).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("process output stream exceeded {max_bytes} byte limit"),
+        ));
+    }
+    Ok(buf)
 }
 
-fn join_pipe_reader(
-    reader: Option<JoinHandle<io::Result<Vec<u8>>>>,
+fn spawn_pipe_reader<R: io::Read + Send + 'static>(
+    pipe: R,
+) -> io::Result<mpsc::Receiver<io::Result<Vec<u8>>>> {
+    let (tx, rx) = mpsc::sync_channel::<io::Result<Vec<u8>>>(1);
+    let _handle = thread::Builder::new().spawn(move || {
+        let result = read_bounded_stream(pipe, MAX_PROCESS_OUTPUT_BYTES);
+        drop(tx.send(result));
+    })?;
+    Ok(rx)
+}
+
+fn spawn_stdin_writer<W: io::Write + Send + 'static>(
+    mut stdin_pipe: W,
+    payload: Vec<u8>,
+) -> io::Result<mpsc::Receiver<io::Result<()>>> {
+    let (tx, rx) = mpsc::sync_channel::<io::Result<()>>(1);
+    let _handle = thread::Builder::new().spawn(move || {
+        let result = stdin_pipe.write_all(&payload);
+        drop(stdin_pipe);
+        drop(tx.send(result));
+    })?;
+    Ok(rx)
+}
+
+enum StreamSlot<T> {
+    Pending(mpsc::Receiver<io::Result<T>>),
+    Ready(io::Result<T>),
+}
+
+fn poll_stream_slot<T>(
+    slot: &mut Option<StreamSlot<T>>,
     stream_name: &str,
-) -> Result<Vec<u8>, ProcessError> {
-    let Some(handle) = reader else {
-        return Ok(Vec::new());
-    };
-    handle
-        .join()
-        .map_err(|_| ProcessError::IoFailed(format!("{stream_name} reader thread panicked")))?
-        .map_err(|err| ProcessError::IoFailed(err.to_string()))
+) -> Result<bool, ProcessError> {
+    match slot {
+        None | Some(StreamSlot::Ready(_)) => Ok(true),
+        Some(StreamSlot::Pending(rx)) => match rx.try_recv() {
+            Ok(result) => {
+                *slot = Some(StreamSlot::Ready(result));
+                Ok(true)
+            }
+            Err(TryRecvError::Empty) => Ok(false),
+            Err(TryRecvError::Disconnected) => {
+                *slot = None;
+                Err(ProcessError::IoFailed(format!("{stream_name} stream thread disconnected")))
+            }
+        },
+    }
+}
+
+fn take_ready_bytes(slot: &mut Option<StreamSlot<Vec<u8>>>) -> Result<Vec<u8>, ProcessError> {
+    match slot.take() {
+        Some(StreamSlot::Ready(Ok(bytes))) => Ok(bytes),
+        Some(StreamSlot::Ready(Err(err))) => Err(ProcessError::IoFailed(err.to_string())),
+        _ => Ok(Vec::new()),
+    }
+}
+
+enum ChildLifecycle {
+    Running(Child),
+    Exited(ExitStatus),
+    Completed,
 }
 
 /// Production [`ProcessRunner`] and [`ProcessSpawner`] backed by [`std::process::Command`].
@@ -618,20 +678,31 @@ impl ProcessRunner for StdProcessRunner {
 
 /// Live OS child process handle returned by [`StdProcessRunner::spawn`].
 ///
-/// Drains `stdout` and `stderr` on background threads to prevent OS pipe-buffer
-/// deadlocks, polls exit status without blocking via [`Child::try_wait`], and
-/// terminates plus reaps the child process on [`SpawnedProcess::kill`] or drop.
+/// Drains `stdout` and `stderr` on background threads into bounded buffers
+/// capped at [`MAX_PROCESS_OUTPUT_BYTES`] to prevent OS pipe-buffer deadlocks
+/// and unbounded buffer growth, polls both exit status and pipe completion
+/// without blocking via [`SpawnedProcess::try_wait`], and terminates plus
+/// reaps the child process (detaching streams cleanly) on
+/// [`SpawnedProcess::kill`] or drop.
 pub struct StdSpawnedProcess {
-    child: Option<Child>,
-    stdin_writer: Option<JoinHandle<io::Result<()>>>,
-    stdout_reader: Option<JoinHandle<io::Result<Vec<u8>>>>,
-    stderr_reader: Option<JoinHandle<io::Result<Vec<u8>>>>,
+    lifecycle: ChildLifecycle,
+    stdin_state: Option<StreamSlot<()>>,
+    stdout_state: Option<StreamSlot<Vec<u8>>>,
+    stderr_state: Option<StreamSlot<Vec<u8>>>,
+}
+
+impl StdSpawnedProcess {
+    fn clear_streams(&mut self) {
+        self.stdin_state = None;
+        self.stdout_state = None;
+        self.stderr_state = None;
+    }
 }
 
 impl fmt::Debug for StdSpawnedProcess {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StdSpawnedProcess")
-            .field("active", &self.child.is_some())
+            .field("active", &!matches!(self.lifecycle, ChildLifecycle::Completed))
             .finish_non_exhaustive()
     }
 }
@@ -643,29 +714,61 @@ fn kill_and_reap(child: &mut Child) {
 
 impl SpawnedProcess for StdSpawnedProcess {
     fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
-        let Some(child) = self.child.as_mut() else {
-            return Err(ProcessError::IoFailed("process handle already completed".to_owned()));
-        };
-        let Some(status) =
-            child.try_wait().map_err(|err| ProcessError::IoFailed(err.to_string()))?
-        else {
-            return Ok(None);
-        };
-        self.child = None;
-
-        if let Some(writer) = self.stdin_writer.take() {
-            let write_result = writer
-                .join()
-                .map_err(|_| ProcessError::IoFailed("stdin writer thread panicked".to_owned()))?;
-            if let Err(err) = write_result
-                && err.kind() != io::ErrorKind::BrokenPipe
-            {
-                return Err(ProcessError::IoFailed(err.to_string()));
+        let status = match &mut self.lifecycle {
+            ChildLifecycle::Completed => {
+                return Err(ProcessError::IoFailed("process handle already completed".to_owned()));
             }
+            ChildLifecycle::Exited(status) => *status,
+            ChildLifecycle::Running(child) => {
+                let Some(status) =
+                    child.try_wait().map_err(|err| ProcessError::IoFailed(err.to_string()))?
+                else {
+                    return Ok(None);
+                };
+                self.lifecycle = ChildLifecycle::Exited(status);
+                status
+            }
+        };
+
+        let stdin_ready = match poll_stream_slot(&mut self.stdin_state, "stdin") {
+            Ok(ready) => ready,
+            Err(err) => {
+                self.lifecycle = ChildLifecycle::Completed;
+                self.clear_streams();
+                return Err(err);
+            }
+        };
+        let stdout_ready = match poll_stream_slot(&mut self.stdout_state, "stdout") {
+            Ok(ready) => ready,
+            Err(err) => {
+                self.lifecycle = ChildLifecycle::Completed;
+                self.clear_streams();
+                return Err(err);
+            }
+        };
+        let stderr_ready = match poll_stream_slot(&mut self.stderr_state, "stderr") {
+            Ok(ready) => ready,
+            Err(err) => {
+                self.lifecycle = ChildLifecycle::Completed;
+                self.clear_streams();
+                return Err(err);
+            }
+        };
+
+        if !stdin_ready || !stdout_ready || !stderr_ready {
+            return Ok(None);
         }
 
-        let stdout_bytes = join_pipe_reader(self.stdout_reader.take(), "stdout")?;
-        let stderr_bytes = join_pipe_reader(self.stderr_reader.take(), "stderr")?;
+        self.lifecycle = ChildLifecycle::Completed;
+        if let Some(StreamSlot::Ready(Err(err))) = self.stdin_state.take()
+            && err.kind() != io::ErrorKind::BrokenPipe
+        {
+            self.clear_streams();
+            return Err(ProcessError::IoFailed(err.to_string()));
+        }
+
+        let stdout_bytes = take_ready_bytes(&mut self.stdout_state)?;
+        let stderr_bytes = take_ready_bytes(&mut self.stderr_state)?;
 
         Ok(Some(ProcessOutput {
             exit: status_to_process_exit(status),
@@ -675,7 +778,9 @@ impl SpawnedProcess for StdSpawnedProcess {
     }
 
     fn kill(&mut self) -> Result<(), ProcessError> {
-        if let Some(mut child) = self.child.take() {
+        let prev = core::mem::replace(&mut self.lifecycle, ChildLifecycle::Completed);
+        self.clear_streams();
+        if let ChildLifecycle::Running(mut child) = prev {
             if let Err(err) = child.kill()
                 && err.kind() != io::ErrorKind::InvalidInput
             {
@@ -684,9 +789,6 @@ impl SpawnedProcess for StdSpawnedProcess {
             }
             drop(child.wait());
         }
-        self.stdin_writer = None;
-        self.stdout_reader = None;
-        self.stderr_reader = None;
         Ok(())
     }
 }
@@ -707,16 +809,14 @@ impl ProcessSpawner for StdProcessRunner {
             detail: err.to_string(),
         })?;
 
-        let stdin_writer = match child.stdin.take() {
-            Some(mut stdin_pipe) if !spec.stdin.is_empty() => {
+        let stdin_state = match child.stdin.take() {
+            Some(stdin_pipe) if !spec.stdin.is_empty() => {
                 let payload = spec.stdin.as_bytes().to_vec();
-                let handle = thread::Builder::new()
-                    .spawn(move || stdin_pipe.write_all(&payload))
-                    .map_err(|err| {
+                let rx = spawn_stdin_writer(stdin_pipe, payload).map_err(|err| {
                     kill_and_reap(&mut child);
                     ProcessError::IoFailed(err.to_string())
                 })?;
-                Some(handle)
+                Some(StreamSlot::Pending(rx))
             }
             other => {
                 drop(other);
@@ -724,23 +824,28 @@ impl ProcessSpawner for StdProcessRunner {
             }
         };
 
-        let stdout_reader = match child.stdout.take() {
-            Some(pipe) => Some(spawn_pipe_reader(pipe).map_err(|err| {
+        let stdout_state = match child.stdout.take() {
+            Some(pipe) => Some(StreamSlot::Pending(spawn_pipe_reader(pipe).map_err(|err| {
                 kill_and_reap(&mut child);
                 ProcessError::IoFailed(err.to_string())
-            })?),
+            })?)),
             None => None,
         };
 
-        let stderr_reader = match child.stderr.take() {
-            Some(pipe) => Some(spawn_pipe_reader(pipe).map_err(|err| {
+        let stderr_state = match child.stderr.take() {
+            Some(pipe) => Some(StreamSlot::Pending(spawn_pipe_reader(pipe).map_err(|err| {
                 kill_and_reap(&mut child);
                 ProcessError::IoFailed(err.to_string())
-            })?),
+            })?)),
             None => None,
         };
 
-        Ok(StdSpawnedProcess { child: Some(child), stdin_writer, stdout_reader, stderr_reader })
+        Ok(StdSpawnedProcess {
+            lifecycle: ChildLifecycle::Running(child),
+            stdin_state,
+            stdout_state,
+            stderr_state,
+        })
     }
 }
 
@@ -1287,6 +1392,102 @@ mod tests {
                         ));
                     },
                 );
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn try_wait_stays_non_blocking_while_grandchild_holds_stdout_open() {
+                let mut spawner = StdProcessRunner::new();
+                let spec =
+                    sample_spec("/bin/sh", &["-c", "(sleep 0.35; printf done) & exit 0"], "");
+                let checked = spec.map(|grandchild_spec| {
+                    let child_handle = spawner.spawn(&grandchild_spec);
+                    assert!(child_handle.is_ok());
+                    if let Ok(mut handle) = child_handle {
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        let mut max_poll = Duration::ZERO;
+                        let mut observed_pending = 0usize;
+                        let mut final_output = None;
+                        while Instant::now() < deadline {
+                            let poll_started = Instant::now();
+                            let polled = handle.try_wait();
+                            let elapsed = poll_started.elapsed();
+                            if elapsed > max_poll {
+                                max_poll = elapsed;
+                            }
+                            match polled {
+                                Ok(None) => {
+                                    observed_pending += 1;
+                                    thread::sleep(Duration::from_millis(10));
+                                }
+                                Ok(Some(output)) => {
+                                    final_output = Some(output);
+                                    break;
+                                }
+                                Err(err) => {
+                                    assert_eq!(
+                                        Err::<ProcessOutput, _>(err),
+                                        Ok(ProcessOutput {
+                                            exit: ProcessExit::SUCCESS,
+                                            stdout: String::new(),
+                                            stderr: String::new(),
+                                        })
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                        assert!(observed_pending >= 5, "expected multiple non-blocking polls");
+                        assert!(
+                            max_poll < Duration::from_millis(150),
+                            "single try_wait blocked for {max_poll:?} while grandchild held stdout"
+                        );
+                        assert_eq!(
+                            final_output,
+                            Some(ProcessOutput {
+                                exit: ProcessExit::SUCCESS,
+                                stdout: "done".to_owned(),
+                                stderr: String::new(),
+                            })
+                        );
+                    }
+
+                    // Calling kill() while an exited parent's grandchild still holds stdout
+                    // detaches immediately without blocking.
+                    let cancel_handle = spawner.spawn(&grandchild_spec);
+                    assert!(cancel_handle.is_ok());
+                    if let Ok(mut handle) = cancel_handle {
+                        thread::sleep(Duration::from_millis(50));
+                        assert_eq!(handle.try_wait(), Ok(None));
+                        let kill_started = Instant::now();
+                        assert_eq!(handle.kill(), Ok(()));
+                        assert!(kill_started.elapsed() < Duration::from_millis(120));
+                        assert!(handle.try_wait().is_err());
+                    }
+                });
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn rejects_child_output_exceeding_max_process_output_bytes() {
+                let mut spawner = StdProcessRunner::new();
+                // 65 * 64 KiB = 4_259_840 bytes > MAX_PROCESS_OUTPUT_BYTES (4_194_304).
+                let spec = sample_spec(
+                    "/bin/sh",
+                    &["-c", "dd if=/dev/zero bs=65536 count=65 2>/dev/null"],
+                    "",
+                );
+                let checked = spec.map(|overflow_spec| {
+                    let child_handle = spawner.spawn(&overflow_spec);
+                    assert!(child_handle.is_ok());
+                    if let Ok(mut handle) = child_handle {
+                        let outcome = poll_until_done(&mut handle, Duration::from_secs(5));
+                        assert!(matches!(
+                            outcome,
+                            Err(ProcessError::IoFailed(ref detail)) if detail.contains("byte limit")
+                        ));
+                    }
+                });
                 assert_eq!(checked, Some(()));
             }
         }
