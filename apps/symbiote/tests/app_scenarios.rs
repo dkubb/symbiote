@@ -1,0 +1,408 @@
+//! Executable behavioral scenarios bound 1:1 to `spec/features/app.feature`.
+
+#![forbid(unsafe_code)]
+
+use core::str::FromStr;
+use std::process::Command;
+
+use serde_json::{Value, json};
+use symbiote::{
+    CliParseError, GoalText, MaxTicks, ProviderChoice, execute_command_with,
+    execute_session_with_worker, parse_cli_args, resolve_openresponses_config, run_cli,
+    starter_catalog_ids,
+};
+use symbiote_adapter_cli::FakeProcessRunner;
+use symbiote_adapter_llm::{FakeHttpTransport, OpenResponsesWorkerPort};
+use symbiote_kernel::{ROOT_SCOPE_ID, RevisionId};
+use symbiote_sim::EXPECTED_DEMO_CONTEXT;
+
+fn canonical_context() -> Vec<String> {
+    EXPECTED_DEMO_CONTEXT.iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-01`).
+#[test]
+fn app_01_clean_demo_emits_human_readable_metrics_scope_rollup_and_canonical_context() {
+    let result = run_cli(["demo"]);
+    assert!(result.is_ok());
+    if let Ok(text) = result {
+        assert!(text.contains("seed: 1"));
+        assert!(text.contains("splices_admitted: 2"));
+        assert!(text.contains("crashes_recovered: 0"));
+        assert!(text.contains("retries_executed: 0"));
+        assert!(text.contains("confluence_trials_passed: 12"));
+        assert!(text.contains("scope=1 parent=root revision=3 open_jobs=0"));
+        assert!(text.contains("scope=2 parent=1"));
+        let expected_joined = format!("final_context: [{}]", EXPECTED_DEMO_CONTEXT.join(", "));
+        assert!(text.contains(&expected_joined));
+    }
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-02`).
+#[test]
+fn app_02_chaos_json_demo_emits_structured_metrics_scope_rollup_and_canonical_context() {
+    let result = run_cli(["demo", "--seed", "7", "--chaos", "--json"]);
+    assert!(result.is_ok());
+    if let Ok(raw) = result {
+        let parsed = serde_json::from_str::<Value>(&raw);
+        assert!(parsed.is_ok());
+        if let Ok(val) = parsed {
+            assert_eq!(val["seed"], 7);
+            assert!(val["ticks"].as_u64().is_some_and(|n| n > 0));
+            assert!(val["accepted_events"].as_u64().is_some_and(|n| n > 0));
+            assert!(val["rejected_events"].is_u64());
+            assert_eq!(val["splices_admitted"], 2);
+            assert!(val["retries_executed"].is_u64());
+            assert!(val["crashes_recovered"].is_u64());
+            assert_eq!(val["confluence_trials_passed"], 12);
+
+            let scopes = val["scope_rollup"].as_array();
+            assert_eq!(scopes.map(Vec::len), Some(2));
+            if let Some(arr) = scopes {
+                assert!(arr.iter().all(|s| s["exited"] == true && s["open_jobs"] == 0));
+            }
+
+            let items: Vec<String> = val["final_context"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                .collect();
+            assert_eq!(items, canonical_context());
+        }
+    }
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-03`).
+#[test]
+fn app_03_dst_multi_seed_chaos_sweep_reports_zero_oracle_failures_in_text_and_json() {
+    let text_res = run_cli(["dst", "--start-seed", "1", "--seeds", "5"]);
+    assert!(text_res.is_ok());
+    if let Ok(text) = text_res {
+        assert!(text.contains("start_seed: 1"));
+        assert!(text.contains("seeds_executed: 5"));
+        assert!(text.contains("oracle_failures: 0"));
+        assert!(text.contains("total_splices_admitted: 10"));
+    }
+
+    let json_res = run_cli(["dst", "--start-seed", "1", "--seeds", "5", "--json"]);
+    assert!(json_res.is_ok());
+    if let Ok(raw) = json_res {
+        let parsed = serde_json::from_str::<Value>(&raw);
+        assert!(parsed.is_ok());
+        if let Ok(val) = parsed {
+            assert_eq!(val["start_seed"], 1);
+            assert_eq!(val["seeds_executed"], 5);
+            assert_eq!(val["oracle_failures"], 0);
+            assert_eq!(val["total_splices_admitted"], 10);
+            assert_eq!(val["reports"].as_array().map(Vec::len), Some(5));
+        }
+    }
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-04`).
+#[test]
+fn app_04_schema_emits_pretty_provider_response_json_schema() {
+    let res = run_cli(["schema"]);
+    assert!(res.is_ok());
+    if let Ok(raw) = res {
+        assert!(raw.contains('\n'));
+        let parsed = serde_json::from_str::<Value>(&raw);
+        assert!(parsed.is_ok());
+        if let Ok(val) = parsed {
+            assert_eq!(val["type"], "object");
+            assert!(val["properties"]["outcome"].is_object());
+            assert!(val["properties"]["context_delta"].is_object());
+            assert!(val["properties"]["expansion"].is_object());
+            assert!(val["$defs"].is_object());
+        }
+    }
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-05`).
+#[test]
+fn app_05_run_wires_agy_and_codex_with_fake_process_runner_and_pattern_ref_splices() {
+    // 1. agy splicing `remediation` from starter PatternCatalog.
+    let mut agy_runner = FakeProcessRunner::new();
+    agy_runner.push_stdout(
+        json!({
+            "status": "SUCCESS",
+            "structured_output": {
+                "outcome": 1,
+                "context_delta": ["agy-plan"],
+                "expansion": { "PatternRef": { "id": "remediation", "version": 1 } }
+            }
+        })
+        .to_string(),
+    );
+    agy_runner.push_stdout(
+        json!({
+            "status": "SUCCESS",
+            "structured_output": { "outcome": 1, "context_delta": ["agy-remediate"] }
+        })
+        .to_string(),
+    );
+    agy_runner.push_stdout(
+        json!({
+            "status": "SUCCESS",
+            "structured_output": { "outcome": 1, "context_delta": ["agy-verify"] }
+        })
+        .to_string(),
+    );
+
+    let agy_cmd = parse_cli_args(["run", "--provider", "agy", "--goal", "ship app", "--json"]);
+    assert!(agy_cmd.is_ok());
+    if let Ok(cmd) = agy_cmd {
+        let out = execute_command_with(&cmd, agy_runner, |_| None);
+        assert!(out.is_ok());
+        if let Ok(raw) = out {
+            let parsed = serde_json::from_str::<Value>(&raw);
+            assert!(parsed.is_ok());
+            if let Ok(val) = parsed {
+                assert_eq!(val["provider"], "agy");
+                assert_eq!(val["splices_admitted"], 1);
+                assert_eq!(val["scope_rollup"][0]["revision"], 2);
+                assert_eq!(val["scope_rollup"][0]["exited"], true);
+                assert_eq!(
+                    val["final_context"],
+                    json!(["ship app", "agy-plan", "agy-remediate", "agy-verify"])
+                );
+            }
+        }
+    }
+
+    // 2. codex splicing `fan-out-implement` (draft -> [code, tests] -> integrate) before Verify.
+    let mut codex_runner = FakeProcessRunner::new();
+    let codex_steps = [
+        json!({
+            "outcome": 1,
+            "context_delta": ["codex-plan"],
+            "expansion": { "PatternRef": { "id": "fan-out-implement", "version": 1 } }
+        }),
+        json!({ "outcome": 1, "context_delta": ["draft"] }),
+        json!({ "outcome": 1, "context_delta": ["code"] }),
+        json!({ "outcome": 1, "context_delta": ["tests"] }),
+        json!({ "outcome": 1, "context_delta": ["integrate"] }),
+        json!({ "outcome": 1, "context_delta": ["codex-verify"] }),
+    ];
+    for payload in codex_steps {
+        codex_runner.push_stdout(
+            json!({
+                "type": "item.completed",
+                "item": { "type": "agent_message", "text": payload.to_string() }
+            })
+            .to_string(),
+        );
+    }
+
+    let codex_cmd = parse_cli_args(["run", "--provider", "codex", "--goal", "ship app", "--json"]);
+    assert!(codex_cmd.is_ok());
+    if let Ok(cmd) = codex_cmd {
+        let out = execute_command_with(&cmd, codex_runner, |_| None);
+        assert!(out.is_ok());
+        if let Ok(raw) = out {
+            let parsed = serde_json::from_str::<Value>(&raw);
+            assert!(parsed.is_ok());
+            if let Ok(val) = parsed {
+                assert_eq!(val["provider"], "codex");
+                assert_eq!(val["splices_admitted"], 1);
+                assert_eq!(
+                    val["final_context"],
+                    json!([
+                        "ship app",
+                        "codex-plan",
+                        "draft",
+                        "code",
+                        "tests",
+                        "integrate",
+                        "codex-verify"
+                    ])
+                );
+            }
+        }
+    }
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-06`).
+#[test]
+fn app_06_run_wires_openresponses_over_fake_http_transport_and_curl_without_leaking_secrets() {
+    // 1. Direct injectable execute_session_with_worker over FakeHttpTransport.
+    let cmd = parse_cli_args(["run", "--provider", "openresponses", "--goal", "verify llm"]);
+    assert!(cmd.is_ok());
+    if let Ok(symbiote::CliCommand::Run(opts)) = cmd {
+        let env_fn = |key: &str| match key {
+            "OPENRESPONSES_BASE_URL" => Some("https://api.example.com/v1".to_owned()),
+            "OPENRESPONSES_MODEL" => Some("gpt-5.4".to_owned()),
+            "OPENRESPONSES_API_KEY" => Some("sk-app-scenario-secret".to_owned()),
+            _ => None,
+        };
+        let cfg = resolve_openresponses_config(&opts, env_fn);
+        assert!(cfg.is_ok());
+        if let Ok(resolved) = cfg {
+            let mut transport = FakeHttpTransport::new();
+            for note in ["http-plan", "http-verify"] {
+                transport.push_json_ok(
+                    json!({
+                        "id": "resp-1",
+                        "status": "completed",
+                        "output": [{
+                            "type": "message",
+                            "content": [{
+                                "type": "output_text",
+                                "text": json!({ "outcome": 1, "context_delta": [note] }).to_string()
+                            }]
+                        }]
+                    })
+                    .to_string(),
+                );
+            }
+            let worker = OpenResponsesWorkerPort::new(resolved, transport, starter_catalog_ids());
+            let goal = GoalText::from_str("verify llm");
+            assert!(goal.is_ok());
+            if let Ok(g) = goal {
+                let summary = execute_session_with_worker(
+                    ProviderChoice::OpenResponses,
+                    &g,
+                    MaxTicks::const_new::<64>(),
+                    worker,
+                );
+                assert!(summary.is_ok());
+                if let Ok(rep) = summary {
+                    assert_eq!(rep.provider, ProviderChoice::OpenResponses);
+                    assert_eq!(rep.final_context, vec!["verify llm", "http-plan", "http-verify"]);
+                    assert_eq!(rep.scope_rollup[0].scope_id, ROOT_SCOPE_ID);
+                    assert_eq!(rep.scope_rollup[0].revision, RevisionId::const_new::<1>());
+                    assert!(rep.scope_rollup[0].exited);
+                }
+            }
+        }
+    }
+
+    // 2. End-to-end execute_command_with over CurlHttpTransport<FakeProcessRunner>.
+    let mut curl_runner = FakeProcessRunner::new();
+    for note in ["curl-plan", "curl-verify"] {
+        let body = json!({
+            "id": "resp-curl",
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "content": [{
+                    "type": "output_text",
+                    "text": json!({ "outcome": 1, "context_delta": [note] }).to_string()
+                }]
+            }]
+        });
+        curl_runner.push_stdout(format!("{body}\n200"));
+    }
+    let run_cmd =
+        parse_cli_args(["run", "--provider", "openresponses", "--goal", "verify curl", "--json"]);
+    assert!(run_cmd.is_ok());
+    if let Ok(parsed_cmd) = run_cmd {
+        let output = execute_command_with(&parsed_cmd, curl_runner, |key| match key {
+            "OPENAI_BASE_URL" => Some("https://openai.example.com/v1".to_owned()),
+            "OPENRESPONSES_MODEL" => Some("gpt-5.4".to_owned()),
+            "OPENAI_API_KEY" => Some("sk-never-leak-me".to_owned()),
+            _ => None,
+        });
+        assert!(output.is_ok());
+        if let Ok(raw) = output {
+            assert!(!raw.contains("sk-never-leak-me"));
+            let val = serde_json::from_str::<Value>(&raw);
+            assert!(val.is_ok());
+            if let Ok(v) = val {
+                assert_eq!(v["provider"], "openresponses");
+                assert_eq!(v["final_context"], json!(["verify curl", "curl-plan", "curl-verify"]));
+            }
+        }
+    }
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-07`).
+#[test]
+fn app_07_invalid_flags_domain_violations_and_secret_cli_flags_fail_closed() {
+    assert_eq!(parse_cli_args(Vec::<String>::new()), Err(CliParseError::MissingSubcommand));
+    assert_eq!(
+        parse_cli_args(["bogus"]),
+        Err(CliParseError::UnknownSubcommand("bogus".to_owned()))
+    );
+    assert_eq!(
+        parse_cli_args(["demo", "--unknown"]),
+        Err(CliParseError::UnknownFlag("--unknown".to_owned()))
+    );
+    assert!(matches!(
+        parse_cli_args(["dst", "--seeds", "0"]),
+        Err(CliParseError::InvalidFlagValue { flag: "--seeds", .. })
+    ));
+    assert_eq!(
+        parse_cli_args(["run", "--provider", "openresponses", "--goal", "g", "--api-key", "sk-x"]),
+        Err(CliParseError::SecretFlagForbidden("--api-key".to_owned()))
+    );
+    assert_eq!(
+        parse_cli_args([
+            "run",
+            "--provider",
+            "agy",
+            "--goal",
+            "g",
+            "--base-url",
+            "https://api.example.com/v1",
+        ]),
+        Err(CliParseError::UnsupportedFlagForProvider {
+            flag: "--base-url",
+            provider: ProviderChoice::Agy,
+        })
+    );
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-08`).
+#[test]
+fn app_08_live_symbiote_binary_executes_demo_dst_schema_and_rejects_invalid_flags() {
+    let bin = env!("CARGO_BIN_EXE_symbiote");
+
+    let demo = Command::new(bin).arg("demo").output();
+    assert!(demo.is_ok());
+    if let Ok(out) = demo {
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("splices_admitted: 2"));
+        assert!(stdout.contains("confluence_trials_passed: 12"));
+    }
+
+    let chaos_json = Command::new(bin).args(["demo", "--chaos", "--json"]).output();
+    assert!(chaos_json.is_ok());
+    if let Ok(out) = chaos_json {
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let parsed = serde_json::from_str::<Value>(&stdout);
+        assert!(parsed.is_ok());
+        if let Ok(val) = parsed {
+            assert_eq!(val["splices_admitted"], 2);
+            assert_eq!(val["confluence_trials_passed"], 12);
+        }
+    }
+
+    let dst = Command::new(bin).args(["dst", "--seeds", "3"]).output();
+    assert!(dst.is_ok());
+    if let Ok(out) = dst {
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("seeds_executed: 3"));
+        assert!(stdout.contains("oracle_failures: 0"));
+    }
+
+    let schema = Command::new(bin).arg("schema").output();
+    assert!(schema.is_ok());
+    if let Ok(out) = schema {
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(serde_json::from_str::<Value>(&stdout).is_ok());
+    }
+
+    let bad = Command::new(bin).args(["demo", "--not-a-flag"]).output();
+    assert!(bad.is_ok());
+    if let Ok(out) = bad {
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("unknown flag `--not-a-flag`"));
+    }
+}

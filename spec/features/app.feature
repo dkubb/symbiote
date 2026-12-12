@@ -1,0 +1,77 @@
+Feature: Symbiote thin composition root CLI binary
+  The apps/symbiote package composes symbiote-runtime, symbiote-sim,
+  symbiote-atlas, symbiote-adapter-cli, and symbiote-adapter-llm into a thin
+  CLI binary with fail-closed verin argument parsing and zero domain logic.
+
+  Rule: The demo subcommand executes the clean hierarchical Splice simulation
+
+    @APP-01
+    Scenario: Clean demo emits human-readable metrics, ScopeRollup, and canonical Context
+      Given the symbiote CLI invoked with the demo subcommand and default options
+      When run_cli executes symbiote_sim::run_hierarchical_splice_demo with seed 1 and FaultProfile::clean
+      Then the output reports seed 1, two admitted Splices, zero crashes recovered, and twelve passed replay-confluence trials
+      And the output displays hierarchical ScopeRollup lines for both root and child ScopeInstances
+      And the output lists the exact canonical Context sequence at root exit
+
+  Rule: The demo subcommand supports chaos injection and JSON output
+
+    @APP-02
+    Scenario: Chaos JSON demo emits structured metrics, ScopeRollup, and canonical Context
+      Given the symbiote CLI invoked with demo --seed 7 --chaos --json
+      When run_cli executes symbiote_sim::run_hierarchical_splice_demo under FaultProfile::chaos
+      Then the output decodes as valid JSON containing seed, ticks, accepted_events, rejected_events, splices_admitted, retries_executed, crashes_recovered, and confluence_trials_passed
+      And the scope_rollup array lists both exited ScopeInstances with zero open Jobs
+      And the final_context array equals the exact canonical Context sequence
+
+  Rule: The dst subcommand executes a multi-seed chaos sweep with zero oracle failures
+
+    @APP-03
+    Scenario: Multi-seed chaos sweep verifies replay confluence across all seeds in text and JSON
+      Given the symbiote CLI invoked with dst --start-seed 1 --seeds 5 in text and JSON modes
+      When run_cli executes symbiote_sim::run_seed_sweep under FaultProfile::chaos
+      Then both outputs report five executed seeds, zero oracle_failures, and ten total admitted Splices
+      And the JSON reports array contains one complete report per seed
+
+  Rule: The schema subcommand emits the structured provider response JSON Schema
+
+    @APP-04
+    Scenario: Schema output provides pretty JSON for structured-output provider integration
+      Given the symbiote CLI invoked with the schema subcommand
+      When run_cli formats symbiote_adapter_cli::provider_response_json_schema
+      Then the output decodes as a pretty-printed JSON object schema with root type object
+      And the schema exposes outcome, context_delta, expansion, and WorkflowNet definitions
+
+  Rule: The run subcommand wires agy and codex through CliWorkerPort and starter PatternCatalog
+
+    @APP-05
+    Scenario: Injectable FakeProcessRunner executes agy and codex Sessions with dynamic PatternRef Splices
+      Given run invocations for agy and codex with a valid goal and pre-registered remediation and fan-out-implement Patterns
+      When execute_command_with drives Coordinator through Plan, a spliced PatternRef Transition, and Verify over FakeProcessRunner
+      Then Coordinator admits the dynamic PatternRef Splice under a strictly greater RevisionId
+      And both providers complete with the accumulated Context and exited root ScopeRollup
+
+  Rule: The run subcommand wires openresponses with environment-resolved credentials
+
+    @APP-06
+    Scenario: Injectable FakeHttpTransport and CurlHttpTransport execute openresponses Sessions without exposing secrets
+      Given a run invocation for openresponses with OPENRESPONSES_BASE_URL, OPENRESPONSES_MODEL, and OPENRESPONSES_API_KEY
+      When execute_session_with_worker and execute_command_with drive Coordinator over FakeHttpTransport and CurlHttpTransport
+      Then the Session completes with the accumulated Context and exited root ScopeRollup
+      And the bearer credential never appears in CLI flags, curl argv, or rendered output
+
+  Rule: CLI argument parsing fails closed on invalid or secret flags
+
+    @APP-07
+    Scenario: Invalid subcommands, out-of-bounds values, secret CLI flags, and mismatched provider flags fail closed
+      Given malformed CLI argument vectors containing missing subcommands, unknown flags, zero seeds, secret flags, or base-url on a CLI provider
+      When parse_cli_args validates each invocation
+      Then parse_cli_args returns the matching typed CliParseError without starting any Session
+
+  Rule: The compiled symbiote binary executes CLI subcommands end-to-end
+
+    @APP-08
+    Scenario: Live symbiote executable completes demo, chaos JSON demo, dst, and schema and rejects invalid flags
+      Given the compiled symbiote executable binary
+      When the test process runs demo, demo --chaos --json, dst --seeds 3, schema, and an unknown flag
+      Then all four valid subcommands exit with code 0 and emit valid output
+      And the unknown flag invocation exits with a non-zero code and prints a diagnostic error
