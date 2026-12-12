@@ -278,14 +278,15 @@ tasks:
 - id: T-BUG-CANCEL-CONFLUENCE
   title: Fix Submitted-phase CancelRequested replay confluence bug in symbiote-kernel
   description: 'Confirmed DST bug from T-DST-CONTINUOUS: when CancelRequested fires during JobPhase::Submitted concurrently with JobRunning, replaying [..., e_sub, e_run, e_creq] fails with KernelError::ReplayLogMismatch because validate_request_cancel recomputes causes from mutable job_state.latest_event. Follow surface-hardening failure-to-rule: prevent-by-design fix, minimal regression test, Verus proof/invariant update, and sibling sweep across all Fact validators that read latest_event.'
-  status: active
+  status: completed
   assignee: antigravity:sweep-cancel-confluence
   depends_on:
   - T-KERNEL-CAUSAL
   git_branch: dkubb/fix/cancel-confluence-sweep
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-sweep-cancel-confluence
-  git_base_revision: 16faa0bdafd6fb21441dfb3c4b1ba312a34ca014
-  git_head_revision: 16faa0bdafd6fb21441dfb3c4b1ba312a34ca014
+  git_base_revision: b4d8b5ab6a7a19ddb99c63a3551b6f280c666282
+  git_head_revision: 5867359373fa8eb545a802d630dfb438f8def2a3
+  evidence: 'HEAD 5867359373fa8eb545a802d630dfb438f8def2a3: un-ignored submitted_phase_cancel_replays_confluently_across_concurrent_job_running (passes cleanly after T-KERNEL-CAUSAL 369094a); independent 16-variant Fact audit uncovered 3 sibling replay-confluence classes with 5 verified failing reproducers in symbiote-sim/src/oracle.rs -> linked Sibling Bug 1 (child-scope exit vs concurrent ops) to T-BUG-SCOPE-RETIREMENT, added T-BUG-SPLICE-CAUSALITY and T-BUG-LATE-NOTIF-CONFLUENCE.'
 - id: T-BUG-PERSIST-ATOMICITY
   title: Fix split-brain live state on EventLogStore write failure
   description: 'Confirmed advisory audit bug (audit_failed_append): Coordinator mutates ExecutionState before EventLogStore::persist_accepted succeeds, leaving a live session that dispatches jobs and produces unreplayable history (UnknownScope). Follow surface-hardening failure-to-rule: introduce staged prepare/persist/commit on ExecutionState so failed store writes never mutate live state, add audit_failed_append regression test, and sibling-sweep all Coordinator persistence paths (start_session, tick, request_cancel, retry_job, persist_rejected).'
@@ -303,7 +304,7 @@ tasks:
     first_consumer: 80bb2dc77061cff1ab4b7b65bfb1d534b4cc03c7
 - id: T-BUG-SCOPE-RETIREMENT
   title: Separate output return from scope retirement for nested Terminal branches
-  description: 'Confirmed advisory audit bug (audit_nested_terminal): ExitComposite conflates returning a child WorkflowNet exit result with retiring the child ScopeInstance, causing non-returning Terminal side-branches inside composite transitions to disappear unexecuted. Separate result_returned from scope retirement in symbiote-kernel and symbiote-runtime, update docs/architecture.md and spec/GLOSSARY.md, add Verus proofs if applicable, and add audit_nested_terminal regression test.'
+  description: 'Confirmed advisory audit bug (audit_nested_terminal) + Sibling Bug 1 from T-BUG-CANCEL-CONFLUENCE sweep: ExitComposite conflates returning a child WorkflowNet exit result with retiring the child ScopeInstance, causing non-returning Terminal side-branches inside composite transitions to disappear unexecuted AND causing concurrent same-scope JobCreated/CompositeEntered/SpliceAdmitted to fail replay with ScopeAlreadyExited. Separate output_returned from scope retirement in symbiote-kernel and symbiote-runtime, update docs/architecture.md and spec/GLOSSARY.md, update Verus proofs, add audit_nested_terminal regression test, and un-ignore all 3 child_scope_exit_replays_confluently_across_concurrent_* tests in symbiote-sim/src/oracle.rs.'
   status: pending
   assignee: https://github.com/dkubb
   depends_on:
@@ -315,6 +316,20 @@ tasks:
   assignee: https://github.com/dkubb
   depends_on:
   - T-KERNEL-CAUSAL
+- id: T-BUG-SPLICE-CAUSALITY
+  title: Fix pre-splice JobCreated/CompositeEntered pure-causes replay confluence
+  description: 'Confirmed Sibling Bug 2 from T-BUG-CANCEL-CONFLUENCE sweep: pre-splice JobCreated and CompositeEntered read mutable scope.active_revision and scope.latest_structural_event without advancing structural causality, so replaying [..., SpliceAdmitted, JobCreated] fails ReplayLogMismatch under pure Fact::causes() (currently masked by synthetic Section 2 in symbiote-sim/src/oracle.rs). Fix in symbiote-kernel (prevent-by-design causal tracking or revision-pinned replay), remove synthetic Section 2 workaround from oracle.rs, un-ignore pre_splice_job_created_replays_confluently_under_pure_fact_causes, and run independent sibling sweep.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-BUG-SPLICE-ADMISSION
+- id: T-BUG-LATE-NOTIF-CONFLUENCE
+  title: Canonicalize concurrent LateNotificationRecorded ordering in ExecutionState
+  description: 'Confirmed Sibling Bug 3 from T-BUG-CANCEL-CONFLUENCE sweep: concurrent LateNotificationRecorded facts on the same terminal Job commute in EventLog::is_valid_causal_order yet append in arrival order to job.late_notifications, diverging ExecutionView::late_notifications across valid linearizations. Canonicalize late_notifications ordering by EventId (or causal chain) in symbiote-kernel, add late_notifications to StateFingerprint in symbiote-sim/src/oracle.rs, un-ignore concurrent_late_notifications_converge_to_identical_view, and run independent sibling sweep.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-BUG-SPLICE-CAUSALITY
 - id: T-DDD-SEMANTIC-AUDIT
   title: Tighten core DDD abstractions and simplify public interfaces
   description: Review and tighten WitnessedTransition, RetrySafetyEvidence, EffectiveInput, ScopeInstance, and SessionDisposition so each represents precisely what its name promises with minimal public surface before adding new functionality.
@@ -325,6 +340,7 @@ tasks:
   - T-BUG-SCOPE-RETIREMENT
   - T-BUG-SPLICE-ADMISSION
   - T-BUG-CANCEL-CONFLUENCE
+  - T-BUG-LATE-NOTIF-CONFLUENCE
 - id: T-PLAN-TO-PETRI
   title: Design and prototype plan.yaml to WorkflowNet translator for self-hosted execution
   description: 'Maturity: provisional. Translate a dag-chart plan.yaml task graph into a validated symbiote-petri WorkflowNet so Symbiote can execute and monitor task DAGs as a network of subagents.'
