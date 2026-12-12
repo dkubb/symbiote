@@ -10,7 +10,7 @@ use symbiote_kernel::{
     JobPhase, KernelError, KernelToken, ReadyTransition, SessionId, SpliceAdmissibility,
     UnmatchedDataToken,
 };
-use symbiote_petri::{GuardTag, PortKind, WorkflowNet};
+use symbiote_petri::{GuardTag, WorkflowNet};
 use symbiote_scheduler::{
     BlockedCounts, CausalFifoRanker, Ranker, SchedulerPolicy, SessionDisposition, plan_submissions,
 };
@@ -561,10 +561,10 @@ where
         &mut self,
         ready: ReadyTransition,
     ) -> Result<TickOutcome, RuntimeError> {
-        match derive_composite_entry_input(self.persisted.view(), &ready, &self.contexts) {
-            Ok((entry_context, entry_outcome)) => self
+        match self.persisted.view().derive_composite_entry_input(&ready, &self.contexts) {
+            Ok(entry) => self
                 .contexts
-                .intern(entry_context)
+                .intern(entry.context)
                 .map_err(RuntimeError::Context)
                 .and_then(|entry_context_id| {
                     self.env
@@ -579,11 +579,11 @@ where
                         transition: ready.transition,
                         selected_indices: ready.selected_indices,
                         entry_context_id,
-                        entry_outcome,
+                        entry_outcome: entry.outcome,
                     })
                     .map(TickOutcome::Progressed)
                 }),
-            Err(RuntimeError::Context(ContextError::LimitExceeded)) => self
+            Err(KernelError::Context(ContextError::LimitExceeded)) => self
                 .apply_coordinator_command(Command::RejectCompositeEntry {
                     parent_scope: ready.scope,
                     transition: ready.transition,
@@ -591,7 +591,7 @@ where
                     reason: CompositeEntryRejectionReason::ContextLimitExceeded,
                 })
                 .map(TickOutcome::Progressed),
-            Err(err) => Err(err),
+            Err(err) => Err(RuntimeError::Kernel(err)),
         }
     }
 
@@ -780,67 +780,6 @@ where
     let output_context_id = contexts.intern(extended).map_err(RuntimeError::Context)?;
 
     Ok(Command::ReportSuccess { job, outcome, output_context_id, proposed_expansion })
-}
-
-fn derive_composite_entry_input<Item: Clone + Eq>(
-    view: ExecutionView<'_>,
-    ready: &ReadyTransition,
-    contexts: &ContextStore<Item>,
-) -> Result<(Context<Item>, GuardTag), RuntimeError> {
-    view.scope_workflow(ready.scope)
-        .ok_or(RuntimeError::Kernel(KernelError::UnknownScope(ready.scope)))
-        .and_then(|workflow| {
-            workflow.net().transition(ready.transition).ok_or(RuntimeError::Kernel(
-                KernelError::ExpectedCompositeTransition(ready.transition),
-            ))
-        })
-        .and_then(|transition| {
-            view.scope_marking(ready.scope)
-                .ok_or(RuntimeError::Kernel(KernelError::UnknownScope(ready.scope)))
-                .and_then(|marking| {
-                    transition
-                        .inputs()
-                        .iter()
-                        .zip(ready.selected_indices.iter())
-                        .try_fold(
-                            (Vec::new(), None),
-                            |(mut dep_contexts, mut outcome), (port, &idx)| {
-                                marking
-                                    .tokens_at(port.place())
-                                    .get(idx)
-                                    .copied()
-                                    .ok_or(RuntimeError::Kernel(KernelError::UnknownScope(
-                                        ready.scope,
-                                    )))
-                                    .and_then(|token| {
-                                        let _ = outcome.get_or_insert(*token.tag());
-                                        if port.kind() == PortKind::Dependency {
-                                            let ctx_id = *token.data();
-                                            contexts
-                                                .get(ctx_id)
-                                                .ok_or(RuntimeError::Kernel(
-                                                    KernelError::MissingContext(ctx_id),
-                                                ))
-                                                .map(|ctx| dep_contexts.push(ctx))
-                                        } else {
-                                            Ok(())
-                                        }
-                                    })
-                                    .map(|()| (dep_contexts, outcome))
-                            },
-                        )
-                        .and_then(|(dep_contexts, entry_outcome)| {
-                            let joined = if dep_contexts.is_empty() {
-                                Ok(Context::empty())
-                            } else {
-                                Context::join(&dep_contexts).map_err(RuntimeError::Context)
-                            };
-                            joined.map(|ctx| {
-                                (ctx, entry_outcome.unwrap_or(GuardTag::const_new::<1>()))
-                            })
-                        })
-                })
-        })
 }
 
 #[cfg(test)]
