@@ -13,6 +13,7 @@ mod boundary_chaos;
 mod deep_hierarchy;
 mod fault;
 mod guarded_branching;
+mod nested_terminal_chaos;
 mod oracle;
 mod rng;
 mod scenario;
@@ -61,6 +62,16 @@ pub use crate::guarded_branching::{
     EXPECTED_GUARDED_CONTEXT, GuardedBranchReport, GuardedBranchingScenario, GuardedOutcome,
     TAG_CONTROL_ALLOW, TAG_CONTROL_DENY, TAG_PATH_ALPHA, TAG_PATH_BETA, TAG_PATH_GAMMA,
     TAG_PATH_UNMATCHED, run_guarded_branching_scenario,
+};
+pub use crate::nested_terminal_chaos::{
+    CAP_NT_BAD_BRANCH_A, CAP_NT_BAD_BRANCH_B, CAP_NT_L1_FINISH, CAP_NT_L1_ISOLATED_SIDE,
+    CAP_NT_L1_START, CAP_NT_L2_BAD_SPLICE, CAP_NT_L2_FORK, CAP_NT_L2_SIDE_SPLICE_CHECK,
+    CAP_NT_L2_SIDE_STEP, CAP_NT_L2_SIDE_TERM, CAP_NT_L2_SPLICED_CHILD_TERM,
+    CAP_NT_L2_TERM_SPLICE_CHECK, CAP_NT_ROOT_FINISH, CAP_NT_ROOT_SIDE, CAP_NT_ROOT_START,
+    CAP_NT_TERM_COMP_SIDE, CAP_NT_TERM_COMP_SPLICE, CAP_NT_TERM_COMP_START, CAP_NT_TERM_INNER_FORK,
+    CAP_NT_TERM_INNER_SIDE, CAP_NT_TERM_INNER_SPLICE, EXPECTED_NESTED_TERMINAL_CONTEXT,
+    NestedTerminalChaosScenario, NestedTerminalReport, PATTERN_NT_L2_SIDE_SPLICE,
+    run_nested_terminal_chaos_scenario,
 };
 pub use crate::oracle::{
     ConfluenceReport, InvariantOracle, OracleError, StateFingerprint, check_disjoint_event_ids,
