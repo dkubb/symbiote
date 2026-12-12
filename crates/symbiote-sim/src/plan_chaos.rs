@@ -139,41 +139,27 @@ pub fn generate_random_task_graph(seed: u64) -> Option<TaskGraph> {
 }
 
 /// Render `task_graph` into valid `dag-chart` YAML exercising plain, single-quoted,
-/// double-quoted, block (`|` / `>`) scalars, inline and block `depends_on` lists,
-/// and auxiliary `dag-chart` audit metadata (`evidence`, `git_base_revision`,
+/// double-quoted, block (`|` / `>` with strip/clip/keep chomping and explicit
+/// indentation) scalars, document markers, inline and block `depends_on` lists,
+/// and auxiliary `dag-chart` audit metadata (`error`, `evidence`, `git_base_revision`,
 /// `git_head_revision`, `git_prerequisites`).
 #[must_use]
 pub fn render_task_graph_yaml(task_graph: &TaskGraph, seed: u64) -> String {
     let mut rng = SimRng::from_u64(seed ^ 0xbf58_476d_1ce4_e5b9);
-    let mut out = String::from("# generated dag-chart plan\ntasks:\n");
+    let mut out = String::new();
+    if rng.chance_percent(50) {
+        let _ = writeln!(out, "---");
+    }
+    let _ = writeln!(out, "# generated dag-chart plan");
+    let _ = writeln!(out, "tasks:");
     for (idx, task) in task_graph.tasks().iter().enumerate() {
         let _ = writeln!(out, "  - id: {}", task.id().as_str());
-        match (idx + rng.next_usize_below(3)) % 3 {
-            0 => {
-                let _ = writeln!(out, "    title: {}", task.title().as_str());
-            }
-            1 => {
-                let _ = writeln!(out, "    title: '{}'", task.title().as_str());
-            }
-            _ => {
-                let _ = writeln!(out, "    title: \"{}\"", task.title().as_str());
-            }
-        }
-        let _ = writeln!(out, "    status: {}", task.status().as_str());
+        render_task_title(&mut out, task.title().as_str(), idx, &mut rng);
+        let _ = writeln!(out, "    status: {} # status comment", task.status().as_str());
         if let Some(desc) = task.description() {
-            if rng.chance_percent(50) {
-                let _ = writeln!(out, "    description: |");
-                for line in desc.as_str().lines() {
-                    let _ = writeln!(out, "      {line}");
-                }
-            } else {
-                let _ = writeln!(out, "    description: >");
-                for line in desc.as_str().lines() {
-                    let _ = writeln!(out, "      {line}");
-                }
-            }
+            render_task_description(&mut out, desc.as_str(), idx, &mut rng);
         }
-        render_depends_on(&mut out, task.depends_on(), rng.chance_percent(50));
+        render_depends_on(&mut out, task.depends_on(), &mut rng);
         if let Some(branch) = task.git_branch() {
             let _ = writeln!(out, "    git_branch: {}", branch.as_str());
         }
@@ -181,23 +167,94 @@ pub fn render_task_graph_yaml(task_graph: &TaskGraph, seed: u64) -> String {
             let _ = writeln!(out, "    git_worktree_path: {}", wt.as_str());
         }
         if let Some(assignee) = task.assignee() {
-            let _ = writeln!(out, "    assignee: {}", assignee.as_str());
+            if rng.chance_percent(35) {
+                let _ = writeln!(out, "    assignee:");
+                let _ = writeln!(out, "      {}", assignee.as_str());
+            } else {
+                let _ = writeln!(out, "    assignee: {}", assignee.as_str());
+            }
         }
-        if rng.chance_percent(30) {
-            let _ = writeln!(out, "    evidence: \"verified by sim\"");
-            let _ =
-                writeln!(out, "    git_base_revision: 0123456789abcdef0123456789abcdef01234567");
-            let _ = writeln!(
-                out,
-                "    git_head_revision: fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
-            );
-            let _ = writeln!(out, "    git_prerequisites: []");
-        }
+        render_audit_metadata(&mut out, task.depends_on(), task.status(), &mut rng);
+    }
+    if rng.chance_percent(50) {
+        let _ = writeln!(out, "...");
     }
     out
 }
 
-fn render_depends_on(out: &mut String, deps: &[TaskId], use_inline: bool) {
+fn render_task_title(out: &mut String, title: &str, idx: usize, rng: &mut SimRng) {
+    match (idx + rng.next_usize_below(4)) % 4 {
+        0 => {
+            let _ = writeln!(out, "    title: {title}");
+        }
+        1 => {
+            let _ = writeln!(out, "    title: '{title}' # single quoted");
+        }
+        2 => {
+            let _ = writeln!(out, "    title: \"{title}\" # double quoted");
+        }
+        _ => {
+            let _ = writeln!(out, "    title:");
+            let _ = writeln!(out, "      \"{title}\"");
+        }
+    }
+}
+
+fn render_task_description(out: &mut String, desc: &str, idx: usize, rng: &mut SimRng) {
+    let headers = ["|", "|-", "|+", ">", ">-", ">+", "|2", ">2"];
+    let header = headers[(idx + rng.next_usize_below(headers.len())) % headers.len()];
+    let _ = writeln!(out, "    description: {header}");
+    for (line_idx, line) in desc.lines().enumerate() {
+        if line_idx == 1 && header.starts_with('>') {
+            let _ = writeln!(out);
+            let _ = writeln!(out, "        {line}");
+        } else {
+            let _ = writeln!(out, "      {line}");
+        }
+    }
+    if header.ends_with('+') {
+        let _ = writeln!(out);
+    }
+}
+
+fn render_audit_metadata(out: &mut String, deps: &[TaskId], status: TaskStatus, rng: &mut SimRng) {
+    if status == TaskStatus::Error && rng.chance_percent(50) {
+        let _ = writeln!(out, "    error: \"transient \\\"failure\\\"\\nretryable\"");
+    }
+    if !rng.chance_percent(40) {
+        return;
+    }
+    let _ = writeln!(out, "    evidence: 'verified''s ok \\n trace'");
+    let _ = writeln!(out, "    git_base_revision: 0123456789abcdef0123456789abcdef01234567");
+    let _ = writeln!(
+        out,
+        "    git_head_revision: fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+    );
+    if let Some(first_dep) = deps.first()
+        && rng.chance_percent(60)
+    {
+        let _ = writeln!(out, "    git_prerequisites:");
+        if rng.chance_percent(50) {
+            let _ = writeln!(out, "      - id: {}", first_dep.as_str());
+            let _ = writeln!(out, "        revision: 0123456789abcdef0123456789abcdef01234567");
+            let _ = writeln!(
+                out,
+                "        first_consumer: fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+            );
+        } else {
+            let _ = writeln!(out, "      -");
+            let _ = writeln!(out, "        id: '{}'", first_dep.as_str());
+            let _ = writeln!(out, "        revision: \"0123456789abcdef0123456789abcdef01234567\"");
+            let _ =
+                writeln!(out, "        first_consumer: 0123456789abcdef0123456789abcdef01234567");
+        }
+    } else {
+        let _ = writeln!(out, "    git_prerequisites: []");
+    }
+}
+
+fn render_depends_on(out: &mut String, deps: &[TaskId], rng: &mut SimRng) {
+    let use_inline = rng.chance_percent(50);
     if deps.is_empty() {
         if use_inline {
             let _ = writeln!(out, "    depends_on: []");
@@ -205,7 +262,15 @@ fn render_depends_on(out: &mut String, deps: &[TaskId], use_inline: bool) {
         return;
     }
     if use_inline {
-        let joined: Vec<&str> = deps.iter().map(TaskId::as_str).collect();
+        let joined: Vec<String> = deps
+            .iter()
+            .enumerate()
+            .map(|(i, dep)| match i % 3 {
+                0 => dep.as_str().to_owned(),
+                1 => format!("'{}'", dep.as_str()),
+                _ => format!("\"{}\"", dep.as_str()),
+            })
+            .collect();
         let _ = writeln!(out, "    depends_on: [{}]", joined.join(", "));
     } else {
         let _ = writeln!(out, "    depends_on:");
@@ -215,26 +280,51 @@ fn render_depends_on(out: &mut String, deps: &[TaskId], use_inline: bool) {
     }
 }
 
+const HOSTILE_PLAN_YAMLS: &[&str] = &[
+    "",
+    "# comment only\n",
+    "  indented_top: 1\n",
+    "other_key: 1\n",
+    "tasks: scalar_not_seq\n",
+    "tasks:\n  not_a_dash\n",
+    "tasks:\n  - id: T-1\n    status: pending\n",
+    "tasks:\n  - id: T-1\n    title: A\n    status: invalid_status\n",
+    "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    unknown_field: 42\n",
+    "tasks:\n  - id: T-1\n    title: A\n    title: B\n    status: pending\n",
+    "tasks:\n  - id: T-1\n    title: \"unclosed\n    status: pending\n",
+    "tasks:\n  - id: T-1\n    title: 'unclosed\n    status: pending\n",
+    "tasks:\n  - id: T-1\n    title: \"bad\"trailing\n    status: pending\n",
+    "tasks:\n  - id: T-1\n    title: 'bad'trailing\n    status: pending\n",
+    "tasks:\n  - id: T-1\n    title: \"\\uZZZZ\"\n    status: pending\n",
+    "tasks:\n  - id: T-1\n    title: \"\\q\"\n    status: pending\n",
+    "tasks:\n  - id: T-1\n    title: |0\n      bad\n    status: pending\n",
+    "tasks:\n  - id: T-1\n    title: |2\n     underindented\n    status: pending\n",
+    "tasks:\n\t- id: T-1\n",
+    "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    depends_on: [T-1]\n",
+    "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    depends_on: [\"unterminated]\n",
+    "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    depends_on: [T-MISSING]\n",
+    "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    depends_on: [T-2]\n  - id: T-2\n    title: B\n    status: pending\n    depends_on: [T-1]\n",
+    "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    git_base_revision: abc1234\n",
+    "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    git_prerequisites: inline_bad\n",
+    "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    git_prerequisites:\n      not_dash: 1\n",
+    "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    git_prerequisites:\n      - id: T-0\n",
+    "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    git_prerequisites:\n      - id: T-0\n        extra: 1\n        revision: 0123456789abcdef0123456789abcdef01234567\n        first_consumer: 0123456789abcdef0123456789abcdef01234567\n",
+    "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    git_prerequisites:\n      - id: T-0\n        id: T-0\n        revision: 0123456789abcdef0123456789abcdef01234567\n        first_consumer: 0123456789abcdef0123456789abcdef01234567\n",
+    "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    git_prerequisites:\n      - id: T-0\n        revision: short\n        first_consumer: 0123456789abcdef0123456789abcdef01234567\n",
+    "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    git_prerequisites:\n      - id: T-0\n        revision: 0123456789abcdef0123456789abcdef01234567\n        first_consumer: 0123456789abcdef0123456789abcdef01234567\n      - id: T-0\n        revision: 0123456789abcdef0123456789abcdef01234567\n        first_consumer: 0123456789abcdef0123456789abcdef01234567\n",
+    "tasks: []\ntrailing_key: 1\n",
+    "tasks: []\n  trailing_indented\n",
+    "tasks:\n  - id: T-1\n    : missing_key\n",
+    "tasks:\n  - id: T-1\n    title:no_space_after_colon\n",
+];
+
 fn fuzz_hostile_yaml_and_graphs(seed: u64, valid_yaml: &str) -> (usize, usize) {
     let mut rng = SimRng::from_u64(seed ^ 0x517c_c1b7_2722_0a95);
-    let hostile_yamls = [
-        "",
-        "other_key: 1\n",
-        "tasks:\n  - id: T-1\n    status: pending\n",
-        "tasks:\n  - id: T-1\n    title: A\n    status: invalid_status\n",
-        "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    unknown_field: 42\n",
-        "tasks:\n  - id: T-1\n    title: A\n    title: B\n    status: pending\n",
-        "tasks:\n  - id: T-1\n    title: \"unclosed\n    status: pending\n",
-        "tasks:\n  - id: T-1\n    title: \"\\uZZZZ\"\n    status: pending\n",
-        "tasks:\n\t- id: T-1\n",
-        "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    depends_on: [T-1]\n",
-        "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    depends_on: [T-MISSING]\n",
-        "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    depends_on: [T-2]\n  - id: T-2\n    title: B\n    status: pending\n    depends_on: [T-1]\n",
-        "tasks:\n  - id: T-1\n    title: A\n    status: pending\n    git_base_revision: abc1234\n",
-    ];
     let mut yaml_rejected = 0usize;
-    for raw in hostile_yamls {
-        if TaskGraph::from_str(raw).is_err() {
+    for raw in HOSTILE_PLAN_YAMLS {
+        if let Err(err) = TaskGraph::from_str(raw)
+            && !err.to_string().is_empty()
+        {
             yaml_rejected += 1;
         }
     }
@@ -244,7 +334,9 @@ fn fuzz_hostile_yaml_and_graphs(seed: u64, valid_yaml: &str) -> (usize, usize) {
         let cut = 1 + rng.next_usize_below(bytes.len() - 1);
         let mut mutated = String::from_utf8_lossy(&bytes[..cut]).into_owned();
         mutated.push_str("\n  - id: bad id!\n    bogus: [");
-        if TaskGraph::from_str(&mutated).is_err() {
+        if let Err(err) = TaskGraph::from_str(&mutated)
+            && !err.to_string().is_empty()
+        {
             yaml_rejected += 1;
         }
     }
@@ -518,7 +610,9 @@ pub fn run_plan_to_petri_chaos(seed: u64) -> Result<PlanChaosReport, SimError> {
         .map_err(|_| SimError::SessionDidNotComplete(TickKind::Idle))?;
     let parsed = parse_plan_yaml(&plan_yaml)
         .map_err(|_| SimError::Oracle(OracleError::StateMismatch { field: "plan_yaml_parse" }))?;
-    if parsed.len() != graph.len() {
+    let from_yaml = TaskGraph::from_yaml(&plan_yaml)
+        .map_err(|_| SimError::Oracle(OracleError::StateMismatch { field: "plan_from_yaml" }))?;
+    if parsed != from_yaml || parsed.len() != graph.len() {
         return Err(SimError::Oracle(OracleError::StateMismatch { field: "plan_yaml_task_count" }));
     }
 
@@ -631,7 +725,7 @@ mod tests {
                 if let Ok(rep) = res {
                     assert!(rep.differential_capacity_verified);
                     assert!(rep.compiled_tasks >= 1);
-                    assert!(rep.yaml_faults_rejected >= 12);
+                    assert!(rep.yaml_faults_rejected >= 34);
                     assert_eq!(rep.graph_faults_rejected, 3);
                     assert!(rep.confluence_trials_passed >= 14);
                     match rep.filter {
@@ -708,6 +802,27 @@ mod proptests {
                             prop_assert!(compiled.is_ok());
                         }
                     }
+                }
+            }
+        }
+
+        #[cfg(feature = "proptest")]
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(16))]
+
+            #[test]
+            fn shared_arb_task_graph_round_trips_rich_yaml_and_compiles(
+                graph in symbiote_plan::arb_task_graph(8),
+                filter in symbiote_plan::arb_plan_filter(),
+                render_seed in any::<u64>(),
+            ) {
+                let yaml = render_task_graph_yaml(&graph, render_seed);
+                let parsed: Result<symbiote_plan::TaskGraph, _> = yaml.parse();
+                prop_assert!(parsed.is_ok(), "shared arb_task_graph yaml failed parse: {parsed:?}");
+                if let Ok(parsed_graph) = parsed {
+                    prop_assert_eq!(parsed_graph.len(), graph.len());
+                    let compiled = parsed_graph.compile(filter);
+                    prop_assert_eq!(compiled.is_ok(), !parsed_graph.filter(filter).is_empty());
                 }
             }
         }
