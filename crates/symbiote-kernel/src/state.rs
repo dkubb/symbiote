@@ -4781,6 +4781,7 @@ mod tests {
                 let p7 = PlaceId::const_new::<7>();
                 let p8 = PlaceId::const_new::<8>();
                 let p9 = PlaceId::const_new::<9>();
+                let p10 = PlaceId::const_new::<10>();
 
                 let inner_wf = Transition::try_atomic(
                     TransitionId::const_new::<1>(),
@@ -4794,7 +4795,7 @@ mod tests {
                 let child_wf = Transition::try_atomic(
                     TransitionId::const_new::<1>(),
                     vec![InputPort::dependency(p1, None)],
-                    vec![p2, p3, p4, p8],
+                    vec![p2, p3, p10, p8],
                     CapabilityId::const_new::<1>(),
                 )
                 .ok()
@@ -4834,10 +4835,19 @@ mod tests {
                     )
                     .ok(),
                 )
-                .and_then(|((((t1, t2), t3), t4), t5)| {
+                .zip(
+                    Transition::try_atomic(
+                        TransitionId::const_new::<6>(),
+                        vec![InputPort::dependency(p10, None)],
+                        vec![p4],
+                        CapabilityId::const_new::<6>(),
+                    )
+                    .ok(),
+                )
+                .and_then(|(((((t1, t2), t3), t4), t5), t6)| {
                     PetriNet::try_new(
-                        vec![p1, p2, p3, p4, p5, p6, p7, p8, p9],
-                        vec![t1, t2, t3, t4, t5],
+                        vec![p1, p2, p3, p4, p5, p6, p7, p8, p9, p10],
+                        vec![t1, t2, t3, t4, t5, t6],
                     )
                     .ok()
                 })
@@ -4856,6 +4866,7 @@ mod tests {
 
             fn apply_ev(
                 state: &mut ExecutionState,
+                contexts: &symbiote_context::ContextStore<u64>,
                 seq: &mut u64,
                 producer: u16,
                 command: Command,
@@ -4863,12 +4874,16 @@ mod tests {
                 *seq += 1;
                 EventId::try_new(producer, *seq)
                     .ok()
-                    .and_then(|eid| state.apply(Proposal::new(eid, command)).ok())
+                    .and_then(|eid| {
+                        state.apply_with_contexts(Proposal::new(eid, command), contexts).ok()
+                    })
                     .map(|accepted| accepted.id())
             }
 
+            #[allow(clippy::too_many_arguments)]
             fn run_child_job(
                 state: &mut ExecutionState,
+                contexts: &symbiote_context::ContextStore<u64>,
                 seq: &mut u64,
                 child_scope: ScopeInstanceId,
                 job: JobId,
@@ -4879,6 +4894,7 @@ mod tests {
                 let tag = GuardTag::const_new::<1>();
                 let _ = apply_ev(
                     state,
+                    contexts,
                     seq,
                     1,
                     Command::CreateJob {
@@ -4888,10 +4904,11 @@ mod tests {
                         selected_indices: vec![0],
                     },
                 )?;
-                let _ = apply_ev(state, seq, 1, Command::SubmitJob { job })?;
-                let _ = apply_ev(state, seq, 2, Command::MarkRunning { job })?;
+                let _ = apply_ev(state, contexts, seq, 1, Command::SubmitJob { job })?;
+                let _ = apply_ev(state, contexts, seq, 2, Command::MarkRunning { job })?;
                 apply_ev(
                     state,
+                    contexts,
                     seq,
                     2,
                     Command::ReportSuccess {
@@ -4903,7 +4920,11 @@ mod tests {
                 )
             }
 
-            fn assert_confluent_tail(state: &ExecutionState, child_scope: ScopeInstanceId) {
+            fn assert_confluent_tail(
+                state: &ExecutionState,
+                contexts: &symbiote_context::ContextStore<u64>,
+                child_scope: ScopeInstanceId,
+            ) {
                 let accepted = state.event_log().accepted();
                 let n = accepted.len();
                 let prefix = &accepted[..n - 3];
@@ -4917,7 +4938,7 @@ mod tests {
                 ] {
                     let mut perm = prefix.to_vec();
                     perm.extend(tail);
-                    let replayed = ExecutionState::replay(&perm).ok();
+                    let replayed = ExecutionState::replay_with_contexts(&perm, contexts).ok();
                     assert!(replayed.is_some());
                     if let Some(replayed_state) = replayed {
                         assert_eq!(
@@ -4945,21 +4966,38 @@ mod tests {
 
                 let mut invalid = prefix.to_vec();
                 invalid.extend([ev_splice, ev_rej, ev_exit]);
-                assert!(ExecutionState::replay(&invalid).is_err());
+                assert!(ExecutionState::replay_with_contexts(&invalid, contexts).is_err());
             }
 
-            fn setup_confluence_state(
-                child_scope: ScopeInstanceId,
-            ) -> Option<(ExecutionState, u64, EventId, EventId, EventId, EventId)> {
+            struct ConfluenceFixture {
+                state: ExecutionState,
+                contexts: symbiote_context::ContextStore<u64>,
+                seq: u64,
+                ctx_left: ContextId,
+                ctx_right: ContextId,
+                enter_ev: EventId,
+                left_ok: EventId,
+                right_ok: EventId,
+                splice_res: EventId,
+            }
+
+            fn setup_confluence_state(child_scope: ScopeInstanceId) -> Option<ConfluenceFixture> {
                 let (parent_wf, splice_wf) = confluence_workflows()?;
-                let ctx = ContextId::const_new::<1>();
-                let ctx2 = ContextId::const_new::<2>();
+                let mut contexts = symbiote_context::ContextStore::<u64>::new();
+                let ctx = contexts.intern(symbiote_context::Context::empty()).ok()?;
+                let ctx_left = symbiote_context::Context::try_new((1u64..=129).collect())
+                    .ok()
+                    .and_then(|c| contexts.intern(c).ok())?;
+                let ctx_right = symbiote_context::Context::try_new((1001u64..=1128).collect())
+                    .ok()
+                    .and_then(|c| contexts.intern(c).ok())?;
                 let tag = GuardTag::const_new::<1>();
                 let mut state = ExecutionState::new();
                 let mut seq = 0u64;
 
                 let _ = apply_ev(
                     &mut state,
+                    &contexts,
                     &mut seq,
                     1,
                     Command::StartSession {
@@ -4971,6 +5009,7 @@ mod tests {
                 )?;
                 let enter_ev = apply_ev(
                     &mut state,
+                    &contexts,
                     &mut seq,
                     1,
                     Command::EnterComposite {
@@ -4981,8 +5020,9 @@ mod tests {
                         entry_context_id: ctx,
                     },
                 )?;
-                let fork_ok = run_child_job(
+                let _ = run_child_job(
                     &mut state,
+                    &contexts,
                     &mut seq,
                     child_scope,
                     JobId::const_new::<1>(),
@@ -4992,6 +5032,7 @@ mod tests {
                 )?;
                 let _ = run_child_job(
                     &mut state,
+                    &contexts,
                     &mut seq,
                     child_scope,
                     JobId::const_new::<2>(),
@@ -5001,6 +5042,7 @@ mod tests {
                 )?;
                 let splice_res = run_child_job(
                     &mut state,
+                    &contexts,
                     &mut seq,
                     child_scope,
                     JobId::const_new::<3>(),
@@ -5008,79 +5050,105 @@ mod tests {
                     ctx,
                     Some(splice_wf),
                 )?;
-                let branch_ok = run_child_job(
+                let left_ok = run_child_job(
                     &mut state,
+                    &contexts,
+                    &mut seq,
+                    child_scope,
+                    JobId::const_new::<5>(),
+                    TransitionId::const_new::<6>(),
+                    ctx_left,
+                    None,
+                )?;
+                let right_ok = run_child_job(
+                    &mut state,
+                    &contexts,
                     &mut seq,
                     child_scope,
                     JobId::const_new::<4>(),
                     TransitionId::const_new::<5>(),
-                    ctx2,
+                    ctx_right,
                     None,
                 )?;
-                Some((state, seq, enter_ev, fork_ok, branch_ok, splice_res))
+                Some(ConfluenceFixture {
+                    state,
+                    contexts,
+                    seq,
+                    ctx_left,
+                    ctx_right,
+                    enter_ev,
+                    left_ok,
+                    right_ok,
+                    splice_res,
+                })
             }
 
             #[test]
             fn tracks_structural_readers_and_replays_confluently_across_causal_linearizations() {
                 let child_scope = ScopeInstanceId::const_new::<2>();
-                let checked = setup_confluence_state(child_scope).and_then(
-                    |(mut state, mut seq, enter_ev, fork_ok, branch_ok, splice_res)| {
-                        let ctx = ContextId::const_new::<1>();
-                        let ctx2 = ContextId::const_new::<2>();
-                        let tag = GuardTag::const_new::<1>();
+                let checked = setup_confluence_state(child_scope).and_then(|mut fixture| {
+                    let tag = GuardTag::const_new::<1>();
 
-                        seq += 1;
-                        let rej_id = EventId::try_new(4, seq).ok()?;
-                        let rej_accepted = state
-                            .apply(Proposal::new(
+                    fixture.seq += 1;
+                    let rej_id = EventId::try_new(4, fixture.seq).ok()?;
+                    let rej_accepted = fixture
+                        .state
+                        .apply_with_contexts(
+                            Proposal::new(
                                 rej_id,
                                 Command::RejectCompositeEntry {
                                     parent_scope: child_scope,
                                     transition: TransitionId::const_new::<4>(),
                                     selected_indices: vec![0, 0],
                                 },
-                            ))
-                            .ok()?;
-                        assert_eq!(
-                            rej_accepted.payload(),
-                            &Fact::CompositeEntryRejected {
-                                parent_scope: child_scope,
-                                parent_revision: INITIAL_REVISION_ID,
-                                transition: TransitionId::const_new::<4>(),
-                                consumed_tokens: vec![
-                                    KernelToken::new(fork_ok, ctx, tag),
-                                    KernelToken::new(branch_ok, ctx2, tag),
-                                ],
-                                reason: CompositeEntryRejectionReason::ContextLimitExceeded,
-                                causes: vec![fork_ok, branch_ok, enter_ev],
-                            }
-                        );
-                        let rej_ev = rej_accepted.id();
+                            ),
+                            &fixture.contexts,
+                        )
+                        .ok()?;
+                    assert_eq!(
+                        rej_accepted.payload(),
+                        &Fact::CompositeEntryRejected {
+                            parent_scope: child_scope,
+                            parent_revision: INITIAL_REVISION_ID,
+                            transition: TransitionId::const_new::<4>(),
+                            consumed_tokens: vec![
+                                KernelToken::new(fixture.left_ok, fixture.ctx_left, tag),
+                                KernelToken::new(fixture.right_ok, fixture.ctx_right, tag),
+                            ],
+                            reason: CompositeEntryRejectionReason::ContextLimitExceeded,
+                            causes: vec![fixture.left_ok, fixture.right_ok, fixture.enter_ev],
+                        }
+                    );
+                    let rej_ev = rej_accepted.id();
 
-                        let _ = apply_ev(
-                            &mut state,
-                            &mut seq,
-                            3,
-                            Command::ExitComposite { child_scope, exit_token_index: 0 },
-                        )?;
-                        seq += 1;
-                        let splice_id = EventId::try_new(5, seq).ok()?;
-                        let splice_accepted = state
-                            .apply(Proposal::new(
+                    let _ = apply_ev(
+                        &mut fixture.state,
+                        &fixture.contexts,
+                        &mut fixture.seq,
+                        3,
+                        Command::ExitComposite { child_scope, exit_token_index: 0 },
+                    )?;
+                    fixture.seq += 1;
+                    let splice_id = EventId::try_new(5, fixture.seq).ok()?;
+                    let splice_accepted = fixture
+                        .state
+                        .apply_with_contexts(
+                            Proposal::new(
                                 splice_id,
                                 Command::AdmitSplice {
                                     scope: child_scope,
-                                    source_result_event: splice_res,
+                                    source_result_event: fixture.splice_res,
                                     new_revision: RevisionId::const_new::<2>(),
                                 },
-                            ))
-                            .ok()?;
-                        assert!(splice_accepted.payload().causes().contains(&rej_ev));
+                            ),
+                            &fixture.contexts,
+                        )
+                        .ok()?;
+                    assert!(splice_accepted.payload().causes().contains(&rej_ev));
 
-                        assert_confluent_tail(&state, child_scope);
-                        Some(())
-                    },
-                );
+                    assert_confluent_tail(&fixture.state, &fixture.contexts, child_scope);
+                    Some(())
+                });
                 assert_eq!(checked, Some(()));
             }
         }

@@ -3117,17 +3117,18 @@ fn returned_child_confluence_workflow()
     let p7 = PlaceId::const_new::<7>();
     let p8 = PlaceId::const_new::<8>();
     let p9 = PlaceId::const_new::<9>();
+    let p10 = PlaceId::const_new::<10>();
 
     let inner_wf = single_atomic_workflow(CapabilityId::const_new::<50>(), None)?;
     let splice_wf = single_atomic_workflow(CapabilityId::const_new::<60>(), None)?;
     let child_wf = WorkflowNet::try_new(
         PetriNet::try_new(
-            vec![p1, p2, p3, p4, p5, p6, p7, p8, p9],
+            vec![p1, p2, p3, p4, p5, p6, p7, p8, p9, p10],
             vec![
                 Transition::try_atomic(
                     TransitionId::const_new::<1>(),
                     vec![InputPort::dependency(p1, None)],
-                    vec![p2, p3, p4, p8],
+                    vec![p2, p3, p10, p8],
                     CapabilityId::const_new::<1>(),
                 )?,
                 Transition::try_atomic(
@@ -3154,6 +3155,12 @@ fn returned_child_confluence_workflow()
                     vec![p9],
                     CapabilityId::const_new::<5>(),
                 )?,
+                Transition::try_atomic(
+                    TransitionId::const_new::<6>(),
+                    vec![InputPort::dependency(p10, None)],
+                    vec![p4],
+                    CapabilityId::const_new::<6>(),
+                )?,
             ],
         )?,
         p1,
@@ -3179,6 +3186,7 @@ fn returned_child_confluence_workflow()
 
 fn assert_confluent_replay_permutations(
     state: &ExecutionState,
+    contexts: &ContextStore<u64>,
     child_scope: ScopeInstanceId,
 ) -> TestResult {
     let accepted = state.event_log().accepted();
@@ -3195,7 +3203,7 @@ fn assert_confluent_replay_permutations(
     ] {
         let mut perm = prefix.to_vec();
         perm.extend(tail);
-        let replayed = ExecutionState::replay(&perm)?;
+        let replayed = ExecutionState::replay_with_contexts(&perm, contexts)?;
         assert_eq!(replayed.view().scope_rollup(), state.view().scope_rollup());
         assert_eq!(
             replayed.view().scope_marking(child_scope),
@@ -3214,7 +3222,7 @@ fn assert_confluent_replay_permutations(
     // Replaying splice before rej must fail because splice causally depends on rej.
     let mut bad = prefix.to_vec();
     bad.extend([ev_splice, ev_rej, ev_exit]);
-    assert!(ExecutionState::replay(&bad).is_err());
+    assert!(ExecutionState::replay_with_contexts(&bad, contexts).is_err());
     Ok(())
 }
 
@@ -3222,27 +3230,34 @@ fn assert_confluent_replay_permutations(
 #[test]
 fn kernel_14_reject_composite_entry_in_returned_child_scope_and_splice_confluence() -> TestResult {
     let (parent_wf, splice_wf) = returned_child_confluence_workflow()?;
-    let ctx = ContextId::const_new::<1>();
+    let mut store = ContextStore::<u64>::new();
+    let ctx = store.intern(Context::empty())?;
+    let ctx_left = store.intern(Context::try_new((1u64..=129).collect())?)?;
+    let ctx_right = store.intern(Context::try_new((1001u64..=1128).collect())?)?;
     let tag = GuardTag::const_new::<1>();
     let child_scope = ScopeInstanceId::const_new::<2>();
     let mut state = ExecutionState::new();
     let mut seq = 0u64;
-    let mut next_ev = |producer: u16| -> TestResult<EventId> {
-        seq += 1;
-        Ok(EventId::try_new(producer, seq)?)
-    };
+    let mut apply_cmd =
+        |st: &mut ExecutionState, producer: u16, cmd: Command| -> TestResult<EventId> {
+            seq += 1;
+            let eid = EventId::try_new(producer, seq)?;
+            Ok(st.apply_with_contexts(Proposal::new(eid, cmd), &store)?.id())
+        };
 
-    state.apply(Proposal::new(
-        next_ev(1)?,
+    let _ = apply_cmd(
+        &mut state,
+        1,
         Command::StartSession {
             session: SessionId::const_new::<15>(),
             workflow: parent_wf,
             initial_context_id: ctx,
             entry_outcome: tag,
         },
-    ))?;
-    state.apply(Proposal::new(
-        next_ev(1)?,
+    )?;
+    let _ = apply_cmd(
+        &mut state,
+        1,
         Command::EnterComposite {
             parent_scope: ROOT_SCOPE_ID,
             child_scope,
@@ -3250,68 +3265,73 @@ fn kernel_14_reject_composite_entry_in_returned_child_scope_and_splice_confluenc
             selected_indices: vec![0],
             entry_context_id: ctx,
         },
-    ))?;
+    )?;
 
-    // Execute T1 (fork), T2 (exit), T3 (splice proposal), and T5 (distinct branch context for T4).
-    let ctx2 = ContextId::const_new::<2>();
-    for (job_raw, tid_raw, out_ctx, exp) in
-        [(1, 1, ctx, None), (2, 2, ctx, None), (3, 3, ctx, Some(splice_wf)), (4, 5, ctx2, None)]
-    {
+    // Execute T1 (fork), T2 (exit), T3 (splice proposal), T6 (left 129 items), and T5 (right 128 items).
+    for (job_raw, tid_raw, out_ctx, exp) in [
+        (1, 1, ctx, None),
+        (2, 2, ctx, None),
+        (3, 3, ctx, Some(splice_wf)),
+        (5, 6, ctx_left, None),
+        (4, 5, ctx_right, None),
+    ] {
         let job = JobId::try_new(job_raw)?;
-        state.apply(Proposal::new(
-            next_ev(1)?,
+        let _ = apply_cmd(
+            &mut state,
+            1,
             Command::CreateJob {
                 scope: child_scope,
                 job,
                 transition: TransitionId::try_new(tid_raw)?,
                 selected_indices: vec![0],
             },
-        ))?;
-        state.apply(Proposal::new(next_ev(1)?, Command::SubmitJob { job }))?;
-        state.apply(Proposal::new(next_ev(2)?, Command::MarkRunning { job }))?;
-        state.apply(Proposal::new(
-            next_ev(2)?,
+        )?;
+        let _ = apply_cmd(&mut state, 1, Command::SubmitJob { job })?;
+        let _ = apply_cmd(&mut state, 2, Command::MarkRunning { job })?;
+        let _ = apply_cmd(
+            &mut state,
+            2,
             Command::ReportSuccess {
                 job,
                 outcome: tag,
                 output_context_id: out_ctx,
                 proposed_expansion: exp,
             },
-        ))?;
+        )?;
     }
     let splice_source_ev = state.view().pending_expansions()[0].1;
 
     // Return child exit output first so child_scope is ScopeOutputState::Returned.
-    state.apply(Proposal::new(
-        next_ev(3)?,
-        Command::ExitComposite { child_scope, exit_token_index: 0 },
-    ))?;
+    let _ = apply_cmd(&mut state, 3, Command::ExitComposite { child_scope, exit_token_index: 0 })?;
     assert_eq!(state.view().scope_output_state(child_scope), Some(ScopeOutputState::Returned));
 
     // RejectCompositeEntry succeeds in the Returned child scope and registers as structural reader.
-    let rej_ev = state
-        .apply(Proposal::new(
-            next_ev(4)?,
-            Command::RejectCompositeEntry {
-                parent_scope: child_scope,
-                transition: TransitionId::const_new::<4>(),
-                selected_indices: vec![0, 0],
-            },
-        ))?
-        .id();
+    let rej_ev = apply_cmd(
+        &mut state,
+        4,
+        Command::RejectCompositeEntry {
+            parent_scope: child_scope,
+            transition: TransitionId::const_new::<4>(),
+            selected_indices: vec![0, 0],
+        },
+    )?;
 
     // Same-scope AdmitSplice cites rej_ev in its causes for pure Fact::causes() confluence.
-    let splice_accepted = state.apply(Proposal::new(
-        next_ev(5)?,
-        Command::AdmitSplice {
-            scope: child_scope,
-            source_result_event: splice_source_ev,
-            new_revision: RevisionId::const_new::<2>(),
-        },
-    ))?;
+    seq += 1;
+    let splice_accepted = state.apply_with_contexts(
+        Proposal::new(
+            EventId::try_new(5, seq)?,
+            Command::AdmitSplice {
+                scope: child_scope,
+                source_result_event: splice_source_ev,
+                new_revision: RevisionId::const_new::<2>(),
+            },
+        ),
+        &store,
+    )?;
     assert!(splice_accepted.payload().causes().contains(&rej_ev));
 
-    assert_confluent_replay_permutations(&state, child_scope)
+    assert_confluent_replay_permutations(&state, &store, child_scope)
 }
 
 fn double_exit_composite_workflow() -> TestResult<WorkflowNet<CapabilityId, GuardTag>> {
