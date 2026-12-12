@@ -3,17 +3,24 @@
 #![forbid(unsafe_code)]
 
 use core::str::FromStr;
+use std::collections::VecDeque;
 use std::process::Command;
 
 use serde_json::{Value, json};
 use symbiote::{
-    CliParseError, GoalText, MaxTicks, ProviderChoice, execute_command_with,
-    execute_session_with_worker, parse_cli_args, resolve_openresponses_config, run_cli,
-    starter_catalog_ids,
+    AppError, CAP_PLAN, CAP_REMEDIATE, CliParseError, GoalText, MaxTicks, ProviderChoice,
+    execute_command_with, execute_session_with_worker, parse_cli_args,
+    resolve_openresponses_config, run_cli, starter_catalog_ids,
 };
 use symbiote_adapter_cli::FakeProcessRunner;
 use symbiote_adapter_llm::{FakeHttpTransport, OpenResponsesWorkerPort};
-use symbiote_kernel::{ROOT_SCOPE_ID, RevisionId};
+use symbiote_kernel::{FailureKind, JobId, ROOT_SCOPE_ID, RevisionId};
+use symbiote_petri::{
+    GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
+};
+use symbiote_runtime::{
+    DispatchedJob, ExpansionProposal, TickKind, WorkerError, WorkerPort, WorkerReport,
+};
 use symbiote_sim::EXPECTED_DEMO_CONTEXT;
 
 fn canonical_context() -> Vec<String> {
@@ -413,5 +420,153 @@ fn app_08_live_symbiote_binary_executes_demo_dst_schema_and_rejects_invalid_flag
         assert!(!out.status.success());
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("unknown flag `--not-a-flag`"));
+    }
+}
+
+enum AsyncWorkerMode {
+    CompleteAfterEmptyPolls(usize),
+    StayBlocked,
+    FailJob,
+    EmitUnmatchedGuard,
+}
+
+struct AsyncScenarioWorker {
+    mode: AsyncWorkerMode,
+    pending: VecDeque<Option<WorkerReport<String>>>,
+}
+
+impl AsyncScenarioWorker {
+    const fn new(mode: AsyncWorkerMode) -> Self {
+        Self { mode, pending: VecDeque::new() }
+    }
+
+    fn guarded_child_workflow() -> Option<WorkflowNet<symbiote_kernel::CapabilityId, GuardTag>> {
+        let p1 = PlaceId::const_new::<1>();
+        let p2 = PlaceId::const_new::<2>();
+        let tr = Transition::try_atomic(
+            TransitionId::const_new::<1>(),
+            vec![InputPort::dependency(p1, Some(GuardTag::const_new::<2>()))],
+            vec![p2],
+            CAP_REMEDIATE,
+        )
+        .ok()?;
+        let net = PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?;
+        WorkflowNet::try_new(net, p1, p2, Vec::new()).ok()
+    }
+}
+
+impl WorkerPort<String> for AsyncScenarioWorker {
+    fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+        let job_id = job.job_id;
+        self.pending.push_back(Some(WorkerReport::Started { job: job_id }));
+        match self.mode {
+            AsyncWorkerMode::CompleteAfterEmptyPolls(empty_polls) => {
+                let note = if *job.input.capability() == CAP_PLAN {
+                    "delayed-plan".to_owned()
+                } else {
+                    "delayed-verify".to_owned()
+                };
+                for _ in 0..empty_polls {
+                    self.pending.push_back(None);
+                }
+                self.pending.push_back(Some(WorkerReport::Succeeded {
+                    job: job_id,
+                    outcome: GuardTag::const_new::<1>(),
+                    context_delta: vec![note],
+                    expansion: None,
+                }));
+            }
+            AsyncWorkerMode::StayBlocked => {}
+            AsyncWorkerMode::FailJob => {
+                self.pending.push_back(None);
+                self.pending.push_back(Some(WorkerReport::Failed {
+                    job: job_id,
+                    reason: FailureKind::CapabilityError,
+                }));
+            }
+            AsyncWorkerMode::EmitUnmatchedGuard => {
+                self.pending.push_back(None);
+                self.pending.push_back(Some(WorkerReport::Succeeded {
+                    job: job_id,
+                    outcome: GuardTag::const_new::<1>(),
+                    context_delta: vec!["unmatched".to_owned()],
+                    expansion: Self::guarded_child_workflow().map(ExpansionProposal::Inline),
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    fn send_cancel(&mut self, _job: JobId) {}
+
+    fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+        self.pending.pop_front().flatten()
+    }
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-09`).
+#[test]
+fn app_09_async_worker_polls_through_blocked_ticks_and_fails_closed_on_budget_stuck_or_idle() {
+    let goal = GoalText::from_str("async scenario");
+    assert!(goal.is_ok());
+    if let Ok(g) = goal {
+        // 1. One or more empty polls between Started and Succeeded complete cleanly.
+        for empty_polls in [0usize, 1, 4] {
+            let summary = execute_session_with_worker(
+                ProviderChoice::Codex,
+                &g,
+                MaxTicks::const_new::<128>(),
+                AsyncScenarioWorker::new(AsyncWorkerMode::CompleteAfterEmptyPolls(empty_polls)),
+            );
+            assert!(summary.is_ok());
+            if let Ok(rep) = summary {
+                assert_eq!(rep.provider, ProviderChoice::Codex);
+                assert_eq!(
+                    rep.final_context.items(),
+                    ["async scenario", "delayed-plan", "delayed-verify"]
+                );
+                assert_eq!(rep.scope_rollup.len(), 1);
+                assert_eq!(rep.scope_rollup[0].scope_id, ROOT_SCOPE_ID);
+                assert_eq!(
+                    rep.scope_rollup[0].output_state,
+                    symbiote_kernel::ScopeOutputState::Returned
+                );
+                assert_eq!(
+                    rep.scope_rollup[0].drain_state,
+                    symbiote_kernel::ScopeDrainState::Drained
+                );
+            }
+        }
+
+        // 2. Remaining Blocked past MaxTicks returns AppError::TickBudgetExceeded.
+        assert_eq!(
+            execute_session_with_worker(
+                ProviderChoice::Codex,
+                &g,
+                MaxTicks::const_new::<10>(),
+                AsyncScenarioWorker::new(AsyncWorkerMode::StayBlocked),
+            ),
+            Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<10>() })
+        );
+
+        // 3. Terminal Stuck and Idle still halt immediately.
+        assert_eq!(
+            execute_session_with_worker(
+                ProviderChoice::Codex,
+                &g,
+                MaxTicks::const_new::<32>(),
+                AsyncScenarioWorker::new(AsyncWorkerMode::EmitUnmatchedGuard),
+            ),
+            Err(AppError::SessionHalted(TickKind::Stuck))
+        );
+        assert_eq!(
+            execute_session_with_worker(
+                ProviderChoice::Codex,
+                &g,
+                MaxTicks::const_new::<32>(),
+                AsyncScenarioWorker::new(AsyncWorkerMode::FailJob),
+            ),
+            Err(AppError::SessionHalted(TickKind::Idle))
+        );
     }
 }

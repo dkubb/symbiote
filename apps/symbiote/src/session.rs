@@ -341,6 +341,10 @@ where
 /// `DeterministicEnv`, and `SchedulerPolicy` into a `Coordinator` and execute a
 /// `Session` against any injectable [`WorkerPort`].
 ///
+/// Continues polling across non-terminal `TickOutcome::Blocked` ticks while
+/// admitted `Job`s remain in flight until root `exit`, a terminal halt,
+/// or `max_ticks` exhaustion.
+///
 /// # Errors
 ///
 /// Returns [`AppError`] if `Coordinator` fails, the `Session` halts in a
@@ -407,8 +411,10 @@ pub fn execute_session_with_worker<W: WorkerPort<String>>(
                     scope_rollup,
                 });
             }
-            TickOutcome::Progressed(_) | TickOutcome::ReportRefused { .. } => {}
-            TickOutcome::Blocked { .. } | TickOutcome::Stuck(_) | TickOutcome::Idle => {
+            TickOutcome::Progressed(_)
+            | TickOutcome::ReportRefused { .. }
+            | TickOutcome::Blocked { .. } => {}
+            TickOutcome::Stuck(_) | TickOutcome::Idle => {
                 return Err(AppError::SessionHalted(outcome.kind()));
             }
         }
@@ -432,15 +438,20 @@ mod tests {
     };
     use symbiote_atlas::{PatternCatalog, PatternId, PatternVersion};
     use symbiote_kernel::{JobId, KernelError, ROOT_SCOPE_ID, RevisionId, ScopeRollup};
+    use symbiote_petri::{
+        GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
+    };
     use symbiote_runtime::{
-        DispatchedJob, RuntimeError, TickKind, WorkerError, WorkerPort, WorkerReport,
+        DispatchedJob, ExpansionProposal, RuntimeError, TickKind, WorkerError, WorkerPort,
+        WorkerReport,
     };
     use symbiote_sim::SimError;
 
     use super::{
-        AppError, EventCount, MAX_SCOPE_ROLLUPS, PATTERN_FAN_OUT_IMPLEMENT, PATTERN_REMEDIATION,
-        ScopeRollupList, build_cli_provider_config, build_starter_catalog, build_starter_workflow,
-        execute_session_with_worker, resolve_openresponses_config, starter_catalog_ids,
+        AppError, CAP_PLAN, CAP_REMEDIATE, EventCount, MAX_SCOPE_ROLLUPS,
+        PATTERN_FAN_OUT_IMPLEMENT, PATTERN_REMEDIATION, ScopeRollupList, build_cli_provider_config,
+        build_starter_catalog, build_starter_workflow, execute_session_with_worker,
+        resolve_openresponses_config, starter_catalog_ids,
     };
     use crate::cli::{CliParseError, GoalText, MaxTicks, OutputFormat, ProviderChoice, RunOptions};
 
@@ -517,6 +528,7 @@ mod tests {
                     field: "base_url",
                     detail: "unsupported scheme".to_owned(),
                 },
+                AppError::SessionHalted(TickKind::Stuck),
                 AppError::SessionHalted(TickKind::Idle),
                 AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<10>() },
             ];
@@ -721,6 +733,8 @@ mod tests {
     }
 
     mod execute_session_with_worker {
+        use std::collections::VecDeque;
+
         use super::*;
 
         struct RejectingWorker;
@@ -734,6 +748,92 @@ mod tests {
 
             fn poll_report(&mut self) -> Option<WorkerReport<String>> {
                 None
+            }
+        }
+
+        struct DelayedWorker {
+            empty_polls: usize,
+            complete_jobs: bool,
+            pending: VecDeque<Option<WorkerReport<String>>>,
+        }
+
+        impl DelayedWorker {
+            const fn new(empty_polls: usize, complete_jobs: bool) -> Self {
+                Self { empty_polls, complete_jobs, pending: VecDeque::new() }
+            }
+        }
+
+        impl WorkerPort<String> for DelayedWorker {
+            fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+                let job_id = job.job_id;
+                let note = if *job.input.capability() == CAP_PLAN {
+                    "async-plan".to_owned()
+                } else {
+                    "async-verify".to_owned()
+                };
+                self.pending.push_back(Some(WorkerReport::Started { job: job_id }));
+                for _ in 0..self.empty_polls {
+                    self.pending.push_back(None);
+                }
+                if self.complete_jobs {
+                    self.pending.push_back(Some(WorkerReport::Succeeded {
+                        job: job_id,
+                        outcome: GuardTag::const_new::<1>(),
+                        context_delta: vec![note],
+                        expansion: None,
+                    }));
+                }
+                Ok(())
+            }
+
+            fn send_cancel(&mut self, _job: JobId) {}
+
+            fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+                self.pending.pop_front().flatten()
+            }
+        }
+
+        struct StuckWorker {
+            pending: VecDeque<WorkerReport<String>>,
+        }
+
+        impl StuckWorker {
+            const fn new() -> Self {
+                Self { pending: VecDeque::new() }
+            }
+
+            fn guarded_child_workflow()
+            -> Option<WorkflowNet<symbiote_kernel::CapabilityId, GuardTag>> {
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let tr = Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, Some(GuardTag::const_new::<2>()))],
+                    vec![p2],
+                    CAP_REMEDIATE,
+                )
+                .ok()?;
+                let net = PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?;
+                WorkflowNet::try_new(net, p1, p2, Vec::new()).ok()
+            }
+        }
+
+        impl WorkerPort<String> for StuckWorker {
+            fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+                self.pending.push_back(WorkerReport::Started { job: job.job_id });
+                self.pending.push_back(WorkerReport::Succeeded {
+                    job: job.job_id,
+                    outcome: GuardTag::const_new::<1>(),
+                    context_delta: vec!["unmatched".to_owned()],
+                    expansion: Self::guarded_child_workflow().map(ExpansionProposal::Inline),
+                });
+                Ok(())
+            }
+
+            fn send_cancel(&mut self, _job: JobId) {}
+
+            fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+                self.pending.pop_front()
             }
         }
 
@@ -907,6 +1007,17 @@ mod tests {
                     Err(AppError::SessionHalted(TickKind::Idle))
                 );
 
+                // Unmatched guarded Token halts immediately with TickKind::Stuck.
+                assert_eq!(
+                    execute_session_with_worker(
+                        ProviderChoice::Agy,
+                        &g,
+                        MaxTicks::const_new::<32>(),
+                        StuckWorker::new(),
+                    ),
+                    Err(AppError::SessionHalted(TickKind::Stuck))
+                );
+
                 // Worker dispatch rejection surfaces as AppError::Runtime(RuntimeError::Worker(_)).
                 assert_eq!(
                     execute_session_with_worker(
@@ -922,20 +1033,79 @@ mod tests {
             });
             assert_eq!(checked, Some(()));
         }
+
+        #[test]
+        fn continues_polling_through_blocked_ticks_until_completion_or_budget() {
+            let goal = GoalText::from_str("async work").ok();
+            let checked = goal.map(|g| {
+                // One or more empty polls between Started and Succeeded complete cleanly.
+                for empty_polls in [0usize, 1, 3] {
+                    let expected_ticks = 9 + 2 * empty_polls;
+                    let exact_budget = MaxTicks::try_new(expected_ticks).ok();
+                    let tight_budget = MaxTicks::try_new(expected_ticks - 1).ok();
+                    assert!(exact_budget.is_some());
+                    assert!(tight_budget.is_some());
+
+                    if let Some(budget) = exact_budget {
+                        let result = execute_session_with_worker(
+                            ProviderChoice::Codex,
+                            &g,
+                            budget,
+                            DelayedWorker::new(empty_polls, true),
+                        );
+                        assert!(result.is_ok(), "empty_polls={empty_polls}, result={result:?}");
+                        if let Ok(summary) = result {
+                            assert_eq!(summary.ticks, budget);
+                            assert_eq!(
+                                summary.final_context.items(),
+                                ["async work", "async-plan", "async-verify"]
+                            );
+                        }
+                    }
+
+                    if let Some(budget) = tight_budget {
+                        let exceeded = execute_session_with_worker(
+                            ProviderChoice::Codex,
+                            &g,
+                            budget,
+                            DelayedWorker::new(empty_polls, true),
+                        );
+                        assert_eq!(exceeded, Err(AppError::TickBudgetExceeded { limit: budget }));
+                    }
+                }
+
+                // Staying Blocked past max_ticks returns TickBudgetExceeded, not SessionHalted.
+                let stalled = execute_session_with_worker(
+                    ProviderChoice::Codex,
+                    &g,
+                    MaxTicks::const_new::<8>(),
+                    DelayedWorker::new(0, false),
+                );
+                assert_eq!(
+                    stalled,
+                    Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<8>() })
+                );
+            });
+            assert_eq!(checked, Some(()));
+        }
     }
 }
 
 #[cfg(test)]
 mod proptests {
     use core::str::FromStr;
+    use std::collections::VecDeque;
 
     use proptest::prelude::*;
     use serde_json::json;
     use symbiote_adapter_cli::{CliProviderKind, CliWorkerPort, FakeProcessRunner, ModelName};
     use symbiote_adapter_llm::EndpointUrl;
+    use symbiote_kernel::JobId;
+    use symbiote_petri::GuardTag;
+    use symbiote_runtime::{DispatchedJob, WorkerError, WorkerPort, WorkerReport};
 
     use super::{
-        EventCount, build_cli_provider_config, execute_session_with_worker,
+        AppError, CAP_PLAN, EventCount, build_cli_provider_config, execute_session_with_worker,
         resolve_openresponses_config, starter_catalog_ids,
     };
     use crate::cli::{GoalText, MaxTicks, OutputFormat, ProviderChoice, RunOptions};
@@ -991,6 +1161,60 @@ mod proptests {
     mod execute_session_with_worker {
         use super::*;
 
+        struct PropDelayedWorker {
+            empty_polls: usize,
+            complete_jobs: bool,
+            plan_note: String,
+            verify_note: String,
+            pending: VecDeque<Option<WorkerReport<String>>>,
+        }
+
+        impl PropDelayedWorker {
+            const fn new(
+                empty_polls: usize,
+                complete_jobs: bool,
+                plan_note: String,
+                verify_note: String,
+            ) -> Self {
+                Self {
+                    empty_polls,
+                    complete_jobs,
+                    plan_note,
+                    verify_note,
+                    pending: VecDeque::new(),
+                }
+            }
+        }
+
+        impl WorkerPort<String> for PropDelayedWorker {
+            fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+                let note = if *job.input.capability() == CAP_PLAN {
+                    self.plan_note.clone()
+                } else {
+                    self.verify_note.clone()
+                };
+                self.pending.push_back(Some(WorkerReport::Started { job: job.job_id }));
+                for _ in 0..self.empty_polls {
+                    self.pending.push_back(None);
+                }
+                if self.complete_jobs {
+                    self.pending.push_back(Some(WorkerReport::Succeeded {
+                        job: job.job_id,
+                        outcome: GuardTag::const_new::<1>(),
+                        context_delta: vec![note],
+                        expansion: None,
+                    }));
+                }
+                Ok(())
+            }
+
+            fn send_cancel(&mut self, _job: JobId) {}
+
+            fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+                self.pending.pop_front().flatten()
+            }
+        }
+
         proptest! {
             #[test]
             fn accumulates_goal_and_provider_deltas_in_order(
@@ -1039,6 +1263,64 @@ mod proptests {
                         );
                         prop_assert_eq!(summary.splices_admitted, EventCount::const_new::<0>());
                     }
+                }
+            }
+
+            #[test]
+            fn polls_through_any_bounded_empty_polls_and_enforces_tick_budget(
+                empty_polls in 0usize..=12,
+                goal_raw in "[a-zA-Z0-9_-]{1,16}",
+                plan_note in "[a-zA-Z0-9_-]{1,12}",
+                verify_note in "[a-zA-Z0-9_-]{1,12}",
+            ) {
+                if let Ok(goal) = GoalText::try_new(goal_raw.clone()) {
+                    let expected_ticks = 9 + 2 * empty_polls;
+                    if let Ok(exact_budget) = MaxTicks::try_new(expected_ticks) {
+                        let res = execute_session_with_worker(
+                            ProviderChoice::Codex,
+                            &goal,
+                            exact_budget,
+                            PropDelayedWorker::new(
+                                empty_polls,
+                                true,
+                                plan_note.clone(),
+                                verify_note.clone(),
+                            ),
+                        );
+                        prop_assert!(res.is_ok());
+                        if let Ok(summary) = res {
+                            prop_assert_eq!(summary.ticks, exact_budget);
+                            prop_assert_eq!(
+                                summary.final_context.items(),
+                                &[goal_raw, plan_note.clone(), verify_note.clone()]
+                            );
+                        }
+                    }
+
+                    if let Ok(short_budget) = MaxTicks::try_new(expected_ticks - 1) {
+                        let exceeded = execute_session_with_worker(
+                            ProviderChoice::Codex,
+                            &goal,
+                            short_budget,
+                            PropDelayedWorker::new(empty_polls, true, plan_note, verify_note),
+                        );
+                        prop_assert_eq!(
+                            exceeded,
+                            Err(AppError::TickBudgetExceeded { limit: short_budget })
+                        );
+                    }
+
+                    let stalled_budget = MaxTicks::const_new::<6>();
+                    let stalled = execute_session_with_worker(
+                        ProviderChoice::Codex,
+                        &goal,
+                        stalled_budget,
+                        PropDelayedWorker::new(empty_polls, false, String::new(), String::new()),
+                    );
+                    prop_assert_eq!(
+                        stalled,
+                        Err(AppError::TickBudgetExceeded { limit: stalled_budget })
+                    );
                 }
             }
         }
