@@ -12,8 +12,9 @@ use symbiote_context::{Context, ContextId, ContextStore, MAX_CONTEXT_ITEMS};
 use symbiote_event_log::EventId;
 use symbiote_kernel::{
     CapabilityId, CompositeEntryRejectionReason, ExecutionState, Fact, FailureKind,
-    INITIAL_REVISION_ID, JobId, JobPhase, ROOT_SCOPE_ID, RetrySafetyEvidence, RevisionId,
-    ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId, SpliceRejectionReason,
+    INITIAL_REVISION_ID, JobId, JobPhase, ROOT_SCOPE_ID, RetrySafetyEvidence, RetryWitnessId,
+    RevisionId, ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId,
+    SpliceRejectionReason,
 };
 use symbiote_petri::{
     GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
@@ -410,7 +411,7 @@ fn rt_05_in_doubt_reconciliation_retry_evidence_and_late_notification_isolation(
         coord.worker_mut().reports.push_back(WorkerReport::InDoubt { job: j1 });
         coord.worker_mut().reports.push_back(WorkerReport::RetryEvidence {
             job: j1,
-            evidence: RetrySafetyEvidence::typed_semantics(42),
+            evidence: RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<42>()),
         });
         assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
         let evidence_tick = coord.tick();

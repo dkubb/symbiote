@@ -539,8 +539,8 @@ mod tests {
     use symbiote_event_log::{EventId, Proposal};
     use symbiote_kernel::{
         CapabilityId, Command, ExecutionState, FailureKind, INITIAL_REVISION_ID, JobId,
-        KernelError, ROOT_SCOPE_ID, RetrySafetyEvidence, RevisionId, ScopeDrainState,
-        ScopeInstanceId, ScopeOutputState, ScopeRollup, SessionId,
+        KernelError, ROOT_SCOPE_ID, RetrySafetyEvidence, RetryWitnessId, RevisionId,
+        ScopeDrainState, ScopeInstanceId, ScopeOutputState, ScopeRollup, SessionId,
     };
     use symbiote_petri::{GuardTag, TransitionId};
     use symbiote_runtime::{EventLogSnapshot, EventLogStore, InMemoryEventLogStore, StoreError};
@@ -686,7 +686,14 @@ mod tests {
             (1, 3, create_cmd(c_scope, j1, TransitionId::const_new::<1>(), vec![0])),
             (1, 4, Command::SubmitJob { job: j1 }),
             (2, 1, Command::MarkInDoubt { job: j1 }),
-            (2, 2, evid_cmd(j1, RetrySafetyEvidence::typed_semantics(1))),
+            (
+                2,
+                2,
+                evid_cmd(
+                    j1,
+                    RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>()),
+                ),
+            ),
             (1, 5, Command::RetryJob { superseded: j1, replacement: j2, evidence_event: evid_id }),
             (1, 6, Command::SubmitJob { job: j2 }),
             (2, 3, Command::MarkRunning { job: j2 }),
@@ -695,14 +702,28 @@ mod tests {
             (1, 8, create_cmd(c_scope, j3, TransitionId::const_new::<2>(), vec![0])),
             (1, 9, Command::SubmitJob { job: j3 }),
             (2, 5, Command::MarkInDoubt { job: j3 }),
-            (2, 6, evid_cmd(j3, RetrySafetyEvidence::explicit_policy(9))),
+            (
+                2,
+                6,
+                evid_cmd(
+                    j3,
+                    RetrySafetyEvidence::explicit_policy(RetryWitnessId::const_new::<9>()),
+                ),
+            ),
             (2, 7, Command::ReconcileRunning { job: j3 }),
             (2, 8, succeed_cmd(j3, ctx, tag, Some(e2))),
             (1, 10, splice_cmd(c_scope, succ_j3, RevisionId::const_new::<3>())),
             (1, 11, create_cmd(c_scope, j4, TransitionId::const_new::<3>(), vec![0])),
             (1, 12, Command::SubmitJob { job: j4 }),
             (2, 9, Command::MarkInDoubt { job: j4 }),
-            (2, 10, evid_cmd(j4, RetrySafetyEvidence::explicit_policy(10))),
+            (
+                2,
+                10,
+                evid_cmd(
+                    j4,
+                    RetrySafetyEvidence::explicit_policy(RetryWitnessId::const_new::<10>()),
+                ),
+            ),
             (2, 11, Command::ReportFailure { job: j4, reason: FailureKind::TimedOut }),
         ])
     }

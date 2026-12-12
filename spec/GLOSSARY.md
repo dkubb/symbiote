@@ -36,7 +36,7 @@ docstrings. Never introduce silent synonyms.
 | `Command` | Noun | An untrusted runtime or executor action submitted to the kernel for validation into a `WitnessedTransition`. | `action`, `intent` |
 | `WitnessedTransition` | Noun | A sealed, invariant-checked transition step produced only by kernel validation before firing the lowered `PetriNet`. | `checked_cmd`, `verified_op` |
 | `Fact` | Noun | A minimal domain event recorded in the `EventLog` after a `WitnessedTransition` fires. | `entry`, `record` |
-| `RetrySafetyEvidence` | Noun | A sealed proof witness authorizing retry of an `InDoubt` `Job`. | `retry_flag`, `safe_hint` |
+| `RetrySafetyEvidence` | Noun | A typed retry-authorization attestation recorded in the causal `EventLog` before retrying an `InDoubt` `Job`. | `retry_flag`, `safe_hint` |
 | `Scheduler` | Noun | A pure read-only policy component that computes `SessionDisposition` and ranks `Created` `Job`s by `(rank, causal_depth, job_id)`. | `planner`, `dispatcher` |
 | `SessionDisposition` | Noun | The four-state scheduler output: `Selected`, `Blocked`, `Stuck`, or `Waiting`. | `sched_result`, `status` |
 | `Pattern` | Noun | A named, validated, externalized `WorkflowNet` stored in a `PatternCatalog` for human or model reuse. | `template`, `blueprint` |

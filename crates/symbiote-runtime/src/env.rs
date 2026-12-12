@@ -261,7 +261,7 @@ mod tests {
     use symbiote_event_log::{EventId, LocalSeq, ProducerId, Proposal};
     use symbiote_kernel::{
         CapabilityId, Command, ExecutionState, JobId, ROOT_SCOPE_ID, RetrySafetyEvidence,
-        RevisionId, ScopeInstanceId, SessionId,
+        RetryWitnessId, RevisionId, ScopeInstanceId, SessionId,
     };
     use symbiote_petri::{GuardTag, TransitionId};
 
@@ -335,7 +335,7 @@ mod tests {
                 6,
                 Command::RecordRetryEvidence {
                     job: job1,
-                    evidence: RetrySafetyEvidence::typed_semantics(1),
+                    evidence: RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>()),
                 },
             ),
             (

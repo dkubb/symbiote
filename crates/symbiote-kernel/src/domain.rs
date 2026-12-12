@@ -1,6 +1,8 @@
-//! Bounded `verin` domain types, closed sets, and sealed retry evidence for `symbiote-kernel`.
+//! Bounded `verin` domain types, closed sets, and retry-authorization attestations for `symbiote-kernel`.
 
 use core::fmt;
+use core::num::NonZeroU64;
+use core::str::FromStr;
 
 use symbiote_context::ContextId;
 use symbiote_event_log::EventId;
@@ -224,30 +226,150 @@ pub enum FailureKind {
     Cancelled,
 }
 
+/// Closed error classification when constructing a [`RetryWitnessId`] outside `1..=9223372036854775807`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RetryWitnessIdError {
+    /// Raw value was zero, violating non-zero layout bounds.
+    #[verin(wire = "zero")]
+    Zero,
+    /// Raw value exceeded `9_223_372_036_854_775_807` (`i64::MAX`).
+    #[verin(wire = "exceeds_max")]
+    ExceedsMax,
+    /// Text input could not be parsed as an unsigned 64-bit integer.
+    #[verin(wire = "invalid_syntax")]
+    InvalidSyntax,
+}
+
+impl core::error::Error for RetryWitnessIdError {}
+
+/// Bounded positive identifier for a retry-authorization witness in `1..=9223372036854775807`.
+///
+/// Backed by [`NonZeroU64`] so zero is unrepresentable in layout representation and
+/// `Option<RetryWitnessId>` occupies the exact same 8 bytes as `u64`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RetryWitnessId(NonZeroU64);
+
+const _: () = assert!(core::mem::size_of::<RetryWitnessId>() == core::mem::size_of::<u64>());
+const _: () =
+    assert!(core::mem::size_of::<Option<RetryWitnessId>>() == core::mem::size_of::<u64>());
+
+impl RetryWitnessId {
+    /// Maximum representable [`RetryWitnessId`] (`9223372036854775807`, `i64::MAX`).
+    pub const MAX: Self = Self::const_new::<9_223_372_036_854_775_807>();
+
+    /// Construct a validated [`RetryWitnessId`] at compile time in `1..=9223372036854775807`.
+    #[inline]
+    #[must_use]
+    pub const fn const_new<const N: u64>() -> Self {
+        const {
+            #[allow(clippy::panic)]
+            match Self::try_new(N) {
+                Ok(id) => id,
+                Err(_) => {
+                    core::panic!("RetryWitnessId constant must be in 1..=9223372036854775807")
+                }
+            }
+        }
+    }
+
+    /// Construct a [`RetryWitnessId`] when `raw` lies in `1..=9223372036854775807`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RetryWitnessIdError::Zero`] when `raw == 0` or
+    /// [`RetryWitnessIdError::ExceedsMax`] when `raw > 9_223_372_036_854_775_807`.
+    #[inline]
+    pub const fn try_new(raw: u64) -> Result<Self, RetryWitnessIdError> {
+        if raw > 9_223_372_036_854_775_807 {
+            return Err(RetryWitnessIdError::ExceedsMax);
+        }
+        match NonZeroU64::new(raw) {
+            Some(nz) => Ok(Self(nz)),
+            None => Err(RetryWitnessIdError::Zero),
+        }
+    }
+
+    /// Return the underlying raw `u64` value in `1..=9223372036854775807`.
+    #[inline]
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0.get()
+    }
+
+    /// Return the underlying [`NonZeroU64`] value.
+    #[inline]
+    #[must_use]
+    pub const fn as_non_zero(self) -> NonZeroU64 {
+        self.0
+    }
+}
+
+impl fmt::Display for RetryWitnessId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl FromStr for RetryWitnessId {
+    type Err = RetryWitnessIdError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        raw.parse::<u64>().map_err(|_| RetryWitnessIdError::InvalidSyntax).and_then(Self::try_new)
+    }
+}
+
+impl TryFrom<u64> for RetryWitnessId {
+    type Error = RetryWitnessIdError;
+
+    #[inline]
+    fn try_from(raw: u64) -> Result<Self, Self::Error> {
+        Self::try_new(raw)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for RetryWitnessId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.as_u64().serialize(serializer)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for RetryWitnessId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = u64::deserialize(deserializer)?;
+        Self::try_new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Closed classification of accepted [`RetrySafetyEvidence`] sources.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RetrySafetyKind {
-    /// Evidence derived from typed idempotency or pure operation semantics.
+    /// Attestation grounded in typed idempotency or pure operation semantics.
     #[verin(wire = "typed_semantics")]
     TypedSemantics,
-    /// Evidence derived from an explicit authorization policy rule.
+    /// Attestation grounded in an explicit authorization policy rule.
     #[verin(wire = "explicit_policy")]
     ExplicitPolicy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case", deny_unknown_fields))]
 enum RetrySafetyWitness {
-    TypedSemantics(u64),
-    ExplicitPolicy(u64),
+    TypedSemantics(RetryWitnessId),
+    ExplicitPolicy(RetryWitnessId),
 }
 
-/// Sealed proof witness authorizing retry of an `InDoubt` `Job`.
+/// Typed retry-authorization attestation recorded in the causal `EventLog`
+/// before retrying an `InDoubt` `Job`.
 ///
-/// Callers must construct an explicit typed semantics or policy witness; a raw
-/// boolean cannot construct this type.
+/// Callers must supply a bounded typed-semantics or policy [`RetryWitnessId`];
+/// a raw boolean or zero identifier cannot construct this type. The kernel
+/// records and audits this attestation in the causal log rather than verifying
+/// external worker idempotency itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
@@ -255,22 +377,27 @@ pub struct RetrySafetyEvidence {
     witness: RetrySafetyWitness,
 }
 
+const _: () = assert!(
+    core::mem::size_of::<Option<RetrySafetyEvidence>>()
+        == core::mem::size_of::<RetrySafetyEvidence>()
+);
+
 impl RetrySafetyEvidence {
-    /// Construct evidence grounded in typed operation semantics.
+    /// Construct an attestation grounded in typed operation semantics.
     #[inline]
     #[must_use]
-    pub const fn typed_semantics(proof_id: u64) -> Self {
-        Self { witness: RetrySafetyWitness::TypedSemantics(proof_id) }
+    pub const fn typed_semantics(witness_id: RetryWitnessId) -> Self {
+        Self { witness: RetrySafetyWitness::TypedSemantics(witness_id) }
     }
 
-    /// Construct evidence grounded in an explicit retry policy.
+    /// Construct an attestation grounded in an explicit retry policy.
     #[inline]
     #[must_use]
-    pub const fn explicit_policy(policy_id: u64) -> Self {
-        Self { witness: RetrySafetyWitness::ExplicitPolicy(policy_id) }
+    pub const fn explicit_policy(witness_id: RetryWitnessId) -> Self {
+        Self { witness: RetrySafetyWitness::ExplicitPolicy(witness_id) }
     }
 
-    /// Return the [`RetrySafetyKind`] of this witness.
+    /// Return the [`RetrySafetyKind`] of this attestation.
     #[inline]
     #[must_use]
     pub const fn kind(self) -> RetrySafetyKind {
@@ -280,10 +407,10 @@ impl RetrySafetyEvidence {
         }
     }
 
-    /// Return the numeric proof or policy identifier recorded in this witness.
+    /// Return the bounded [`RetryWitnessId`] recorded in this attestation.
     #[inline]
     #[must_use]
-    pub const fn proof_id(self) -> u64 {
+    pub const fn witness_id(self) -> RetryWitnessId {
         match self.witness {
             RetrySafetyWitness::TypedSemantics(id) | RetrySafetyWitness::ExplicitPolicy(id) => id,
         }
@@ -292,7 +419,7 @@ impl RetrySafetyEvidence {
 
 impl fmt::Display for RetrySafetyEvidence {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}", self.kind().as_str(), self.proof_id())
+        write!(f, "{}:{}", self.kind().as_str(), self.witness_id())
     }
 }
 
@@ -533,8 +660,8 @@ mod tests {
     use super::{
         CapabilityId, CompositeEntryRejectionReason, ExpansionState, FailureKind,
         INITIAL_REVISION_ID, JobId, JobPhase, ROOT_SCOPE_ID, RetrySafetyEvidence, RetrySafetyKind,
-        RevisionId, ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId,
-        SpliceAdmissibility, SpliceRejectionReason,
+        RetryWitnessId, RetryWitnessIdError, RevisionId, ScopeDrainState, ScopeInstanceId,
+        ScopeOutputState, SessionId, SpliceAdmissibility, SpliceRejectionReason,
     };
 
     const MAX_I64_U64: u64 = 9_223_372_036_854_775_807;
@@ -820,13 +947,44 @@ mod tests {
         assert!(RetrySafetyKind::parse("other").is_err());
         assert!(RetrySafetyKind::from_str("other").is_err());
 
-        let typed = RetrySafetyEvidence::typed_semantics(42);
-        let policy = RetrySafetyEvidence::explicit_policy(99);
+        assert_eq!(RetryWitnessIdError::members().len(), 3);
+        for (idx, &err) in RetryWitnessIdError::members().iter().enumerate() {
+            assert_eq!(err.index(), idx);
+            assert_eq!(*err.refined_index().as_inner(), idx);
+            assert_eq!(RetryWitnessIdError::verus_from_index(idx), Some(err));
+            assert_eq!(RetryWitnessIdError::parse(err.as_str()), Ok(err));
+            assert_eq!(RetryWitnessIdError::from_str(err.as_str()), Ok(err));
+            assert_eq!(RetryWitnessIdError::verus_parse_bytes(err.as_str().as_bytes()), Some(err));
+            assert_eq!(err.to_string(), err.as_str());
+        }
+        assert_eq!(RetryWitnessIdError::verus_from_index(3), None);
+        assert_eq!(RetryWitnessIdError::verus_parse_bytes(b"other"), None);
+        assert!(RetryWitnessIdError::parse("other").is_err());
+        assert!(RetryWitnessIdError::from_str("other").is_err());
+
+        assert_eq!(RetryWitnessId::try_new(0), Err(RetryWitnessIdError::Zero));
+        assert_eq!(RetryWitnessId::try_new(MAX_I64_U64 + 1), Err(RetryWitnessIdError::ExceedsMax));
+        assert_eq!(RetryWitnessId::from_str("0"), Err(RetryWitnessIdError::Zero));
+        assert_eq!(
+            RetryWitnessId::from_str("9223372036854775808"),
+            Err(RetryWitnessIdError::ExceedsMax)
+        );
+        assert_eq!(RetryWitnessId::from_str("bad"), Err(RetryWitnessIdError::InvalidSyntax));
+        assert_eq!(RetryWitnessId::try_from(42u64).map(RetryWitnessId::as_u64), Ok(42));
+        assert_eq!(RetryWitnessId::from_str("42").map(RetryWitnessId::as_u64), Ok(42));
+        assert_eq!(RetryWitnessId::MAX.as_u64(), MAX_I64_U64);
+        assert_eq!(RetryWitnessId::const_new::<42>().as_non_zero().get(), 42);
+        assert_eq!(RetryWitnessId::const_new::<42>().to_string(), "42");
+
+        let w42 = RetryWitnessId::const_new::<42>();
+        let w99 = RetryWitnessId::const_new::<99>();
+        let typed = RetrySafetyEvidence::typed_semantics(w42);
+        let policy = RetrySafetyEvidence::explicit_policy(w99);
         assert_eq!(typed.kind(), RetrySafetyKind::TypedSemantics);
-        assert_eq!(typed.proof_id(), 42);
+        assert_eq!(typed.witness_id(), w42);
         assert_eq!(typed.to_string(), "typed_semantics:42");
         assert_eq!(policy.kind(), RetrySafetyKind::ExplicitPolicy);
-        assert_eq!(policy.proof_id(), 99);
+        assert_eq!(policy.witness_id(), w99);
         assert_eq!(policy.to_string(), "explicit_policy:99");
         assert_ne!(typed, policy);
     }
@@ -834,11 +992,26 @@ mod tests {
     #[cfg(feature = "serde")]
     #[test]
     fn domain_types_serde_round_trip() -> Result<(), Box<dyn std::error::Error>> {
-        let evidence = RetrySafetyEvidence::typed_semantics(11);
+        let evidence = RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<11>());
         let json = serde_json::to_string(&evidence)?;
+        assert_eq!(json, r#"{"typed_semantics":11}"#);
         let decoded: RetrySafetyEvidence = serde_json::from_str(&json)?;
         assert_eq!(decoded, evidence);
+
+        let policy = RetrySafetyEvidence::explicit_policy(RetryWitnessId::const_new::<7>());
+        let policy_json = serde_json::to_string(&policy)?;
+        assert_eq!(policy_json, r#"{"explicit_policy":7}"#);
+        assert_eq!(serde_json::from_str::<RetrySafetyEvidence>(&policy_json)?, policy);
+
         assert!(serde_json::from_str::<RetrySafetyEvidence>("true").is_err());
+        assert!(serde_json::from_str::<RetrySafetyEvidence>(r#"{"typed_semantics":0}"#).is_err());
+        assert!(
+            serde_json::from_str::<RetrySafetyEvidence>(
+                r#"{"explicit_policy":9223372036854775808}"#
+            )
+            .is_err()
+        );
+        assert!(serde_json::from_str::<RetrySafetyEvidence>(r#"{"TypedSemantics":11}"#).is_err());
 
         let phase = JobPhase::CancelObserved;
         let phase_json = serde_json::to_string(&phase)?;
@@ -895,8 +1068,8 @@ mod proptests {
 
     use super::{
         CapabilityId, CompositeEntryRejectionReason, ExpansionState, JobId, RetrySafetyEvidence,
-        RetrySafetyKind, RevisionId, ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId,
-        SpliceAdmissibility, SpliceRejectionReason,
+        RetrySafetyKind, RetryWitnessId, RevisionId, ScopeDrainState, ScopeInstanceId,
+        ScopeOutputState, SessionId, SpliceAdmissibility, SpliceRejectionReason,
     };
 
     const MAX_I64_U64: u64 = 9_223_372_036_854_775_807;
@@ -917,14 +1090,20 @@ mod proptests {
         }
 
         #[test]
-        fn retry_safety_evidence_preserves_kind_and_id(id in any::<u64>()) {
-            let typed = RetrySafetyEvidence::typed_semantics(id);
-            prop_assert_eq!(typed.kind(), RetrySafetyKind::TypedSemantics);
-            prop_assert_eq!(typed.proof_id(), id);
+        fn retry_safety_evidence_preserves_kind_and_id(raw in any::<u64>()) {
+            let expected = (1..=MAX_I64_U64).contains(&raw);
+            let parsed = RetryWitnessId::try_new(raw);
+            prop_assert_eq!(parsed.is_ok(), expected);
+            if let Ok(id) = parsed {
+                prop_assert_eq!(id.as_u64(), raw);
+                let typed = RetrySafetyEvidence::typed_semantics(id);
+                prop_assert_eq!(typed.kind(), RetrySafetyKind::TypedSemantics);
+                prop_assert_eq!(typed.witness_id(), id);
 
-            let policy = RetrySafetyEvidence::explicit_policy(id);
-            prop_assert_eq!(policy.kind(), RetrySafetyKind::ExplicitPolicy);
-            prop_assert_eq!(policy.proof_id(), id);
+                let policy = RetrySafetyEvidence::explicit_policy(id);
+                prop_assert_eq!(policy.kind(), RetrySafetyKind::ExplicitPolicy);
+                prop_assert_eq!(policy.witness_id(), id);
+            }
         }
 
         #[test]

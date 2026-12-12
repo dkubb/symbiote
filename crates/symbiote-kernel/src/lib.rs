@@ -13,9 +13,9 @@ mod state;
 
 pub use crate::domain::{
     CapabilityId, CompositeEntryRejectionReason, ExpansionState, FailureKind, INITIAL_REVISION_ID,
-    JobId, JobPhase, KernelToken, ROOT_SCOPE_ID, RetrySafetyEvidence, RetrySafetyKind, RevisionId,
-    ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId, SpliceAdmissibility,
-    SpliceRejectionReason,
+    JobId, JobPhase, KernelToken, ROOT_SCOPE_ID, RetrySafetyEvidence, RetrySafetyKind,
+    RetryWitnessId, RetryWitnessIdError, RevisionId, ScopeDrainState, ScopeInstanceId,
+    ScopeOutputState, SessionId, SpliceAdmissibility, SpliceRejectionReason,
 };
 pub use crate::proofs::{
     ExpansionAction, LifecycleAction, ScopeAction, ScopeRole, TransitionOutcome,

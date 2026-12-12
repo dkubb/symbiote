@@ -862,8 +862,8 @@ mod tests {
     use symbiote_event_log::{EventId, Refusal};
     use symbiote_kernel::{
         CapabilityId, CompositeEntryRejectionReason, Fact, FailureKind, JobId, JobPhase,
-        KernelError, KernelToken, ROOT_SCOPE_ID, RetrySafetyEvidence, ScopeInstanceId, SessionId,
-        UnmatchedDataToken,
+        KernelError, KernelToken, ROOT_SCOPE_ID, RetrySafetyEvidence, RetryWitnessId,
+        ScopeInstanceId, SessionId, UnmatchedDataToken,
     };
     use symbiote_petri::{
         GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
@@ -1313,74 +1313,85 @@ mod tests {
             .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
 
             let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok();
-            let checked = wf.zip(stuck_wf).map(|(wf, stuck_wf)| {
-                let tag = GuardTag::const_new::<1>();
+            let checked =
+                wf.zip(stuck_wf).map(|(wf, stuck_wf)| {
+                    let tag = GuardTag::const_new::<1>();
 
-                // Stuck check.
-                let mut stuck_coord = make_coordinator(2);
-                assert!(
-                    stuck_coord
-                        .start_session(SessionId::const_new::<1>(), stuck_wf, Context::empty(), tag)
-                        .is_ok()
-                );
-                assert_eq!(stuck_coord.tick().map(|o| o.kind()), Ok(TickKind::Stuck));
+                    // Stuck check.
+                    let mut stuck_coord = make_coordinator(2);
+                    assert!(
+                        stuck_coord
+                            .start_session(
+                                SessionId::const_new::<1>(),
+                                stuck_wf,
+                                Context::empty(),
+                                tag
+                            )
+                            .is_ok()
+                    );
+                    assert_eq!(stuck_coord.tick().map(|o| o.kind()), Ok(TickKind::Stuck));
 
-                // Cancel race + InDoubt + Reconciled + Retry + LateNotification.
-                let mut coord = make_coordinator(2);
-                assert!(
+                    // Cancel race + InDoubt + Reconciled + Retry + LateNotification.
+                    let mut coord = make_coordinator(2);
+                    assert!(
+                        coord
+                            .start_session(SessionId::const_new::<2>(), wf, Context::empty(), tag)
+                            .is_ok()
+                    );
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    let j1 = JobId::const_new::<1>();
+                    coord.worker_mut().reports.push_back(WorkerReport::InDoubt { job: j1 });
+                    coord.worker_mut().reports.push_back(WorkerReport::RetryEvidence {
+                        job: j1,
+                        evidence: RetrySafetyEvidence::explicit_policy(
+                            RetryWitnessId::const_new::<5>(),
+                        ),
+                    });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    let ev_id = coord
+                        .view()
+                        .event_log()
+                        .accepted()
+                        .last()
+                        .map(symbiote_event_log::Accepted::id);
+                    assert_eq!(ev_id.map(|id| coord.retry_job(j1, id).is_ok()), Some(true));
+                    coord.worker_mut().reports.push_back(WorkerReport::LateNotification {
+                        job: j1,
+                        detail: "predecessor resurfaced".to_owned(),
+                    });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.view().late_notifications(j1).len(), 1);
+
+                    // Replacement job 2 submits, goes InDoubt, reconciles, receives cancel, refuses success, cancels.
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    let j2 = JobId::const_new::<2>();
+                    coord.worker_mut().reports.push_back(WorkerReport::InDoubt { job: j2 });
+                    coord.worker_mut().reports.push_back(WorkerReport::Reconciled { job: j2 });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert!(coord.request_cancel(j2).is_ok());
+                    assert_eq!(coord.worker().cancelled, vec![j2]);
                     coord
-                        .start_session(SessionId::const_new::<2>(), wf, Context::empty(), tag)
-                        .is_ok()
-                );
-                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                let j1 = JobId::const_new::<1>();
-                coord.worker_mut().reports.push_back(WorkerReport::InDoubt { job: j1 });
-                coord.worker_mut().reports.push_back(WorkerReport::RetryEvidence {
-                    job: j1,
-                    evidence: RetrySafetyEvidence::explicit_policy(5),
+                        .worker_mut()
+                        .reports
+                        .push_back(WorkerReport::CancelAcknowledged { job: j2 });
+                    coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                        job: j2,
+                        outcome: tag,
+                        context_delta: Vec::new(),
+                        expansion: None,
+                    });
+                    coord.worker_mut().reports.push_back(WorkerReport::Failed {
+                        job: j2,
+                        reason: FailureKind::Cancelled,
+                    });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.view().job(j2).map(|r| r.phase), Some(JobPhase::Cancelled));
                 });
-                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                let ev_id = coord
-                    .view()
-                    .event_log()
-                    .accepted()
-                    .last()
-                    .map(symbiote_event_log::Accepted::id);
-                assert_eq!(ev_id.map(|id| coord.retry_job(j1, id).is_ok()), Some(true));
-                coord.worker_mut().reports.push_back(WorkerReport::LateNotification {
-                    job: j1,
-                    detail: "predecessor resurfaced".to_owned(),
-                });
-                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.view().late_notifications(j1).len(), 1);
-
-                // Replacement job 2 submits, goes InDoubt, reconciles, receives cancel, refuses success, cancels.
-                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                let j2 = JobId::const_new::<2>();
-                coord.worker_mut().reports.push_back(WorkerReport::InDoubt { job: j2 });
-                coord.worker_mut().reports.push_back(WorkerReport::Reconciled { job: j2 });
-                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert!(coord.request_cancel(j2).is_ok());
-                assert_eq!(coord.worker().cancelled, vec![j2]);
-                coord.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged { job: j2 });
-                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
-                    job: j2,
-                    outcome: tag,
-                    context_delta: Vec::new(),
-                    expansion: None,
-                });
-                coord
-                    .worker_mut()
-                    .reports
-                    .push_back(WorkerReport::Failed { job: j2, reason: FailureKind::Cancelled });
-                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
-                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.view().job(j2).map(|r| r.phase), Some(JobPhase::Cancelled));
-            });
             assert_eq!(checked, Some(()));
         }
 
@@ -1721,85 +1732,91 @@ mod tests {
 
         #[test]
         fn mid_session_persist_failures_leave_state_consistent_with_store() {
-            let checked = sequence(vec![CapabilityId::const_new::<1>()]).ok().map(|wf| {
-                let tag = GuardTag::const_new::<1>();
-                let mut coord = Coordinator::new(
-                    FailingStore::new(false, false, false),
-                    InMemoryPatternCatalog::new(),
-                    MockWorker::default(),
-                    DeterministicEnv::new(),
-                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
-                    ContextStore::<String>::new(),
-                );
-                assert!(
-                    coord
-                        .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
-                        .is_ok()
-                );
+            let checked =
+                sequence(vec![CapabilityId::const_new::<1>()]).ok().map(|wf| {
+                    let tag = GuardTag::const_new::<1>();
+                    let mut coord = Coordinator::new(
+                        FailingStore::new(false, false, false),
+                        InMemoryPatternCatalog::new(),
+                        MockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                        ContextStore::<String>::new(),
+                    );
+                    assert!(
+                        coord
+                            .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                            .is_ok()
+                    );
 
-                // Fail CreateJob persistence -> no job created, store replay matches live state.
-                coord.store_mut().fail_accept = true;
-                assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
-                assert_eq!(coord.view().event_log().accepted().len(), 1);
-                assert_eq!(coord.store().inner.accepted().len(), 1);
+                    // Fail CreateJob persistence -> no job created, store replay matches live state.
+                    coord.store_mut().fail_accept = true;
+                    assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
+                    assert_eq!(coord.view().event_log().accepted().len(), 1);
+                    assert_eq!(coord.store().inner.accepted().len(), 1);
 
-                // Recover CreateJob, then fail SubmitJob persistence -> no dispatch, phase stays Created.
-                coord.store_mut().fail_accept = false;
-                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                let job = JobId::const_new::<2>();
-                assert_eq!(coord.view().job(job).map(|r| r.phase), Some(JobPhase::Created));
+                    // Recover CreateJob, then fail SubmitJob persistence -> no dispatch, phase stays Created.
+                    coord.store_mut().fail_accept = false;
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    let job = JobId::const_new::<2>();
+                    assert_eq!(coord.view().job(job).map(|r| r.phase), Some(JobPhase::Created));
 
-                coord.store_mut().fail_accept = true;
-                assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
-                assert_eq!(coord.view().job(job).map(|r| r.phase), Some(JobPhase::Created));
-                assert_eq!(coord.worker().dispatched.len(), 0);
+                    coord.store_mut().fail_accept = true;
+                    assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
+                    assert_eq!(coord.view().job(job).map(|r| r.phase), Some(JobPhase::Created));
+                    assert_eq!(coord.worker().dispatched.len(), 0);
 
-                // Recover SubmitJob -> dispatches job; fail request_cancel -> no send_cancel.
-                coord.store_mut().fail_accept = false;
-                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.worker().dispatched.len(), 1);
+                    // Recover SubmitJob -> dispatches job; fail request_cancel -> no send_cancel.
+                    coord.store_mut().fail_accept = false;
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.worker().dispatched.len(), 1);
 
-                coord.store_mut().fail_accept = true;
-                assert!(matches!(coord.request_cancel(job), Err(RuntimeError::Store(_))));
-                assert_eq!(coord.worker().cancelled.len(), 0);
-                assert_eq!(coord.view().job(job).map(|r| r.cancel_requested), Some(false));
+                    coord.store_mut().fail_accept = true;
+                    assert!(matches!(coord.request_cancel(job), Err(RuntimeError::Store(_))));
+                    assert_eq!(coord.worker().cancelled.len(), 0);
+                    assert_eq!(coord.view().job(job).map(|r| r.cancel_requested), Some(false));
 
-                // Move InDoubt + RetryEvidence, fail retry_job -> phase stays InDoubt.
-                coord.store_mut().fail_accept = false;
-                coord.worker_mut().reports.push_back(WorkerReport::InDoubt { job });
-                coord.worker_mut().reports.push_back(WorkerReport::RetryEvidence {
-                    job,
-                    evidence: RetrySafetyEvidence::typed_semantics(7),
-                });
-                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                let retry_checked = coord
-                    .view()
-                    .event_log()
-                    .accepted()
-                    .last()
-                    .map(symbiote_event_log::Accepted::id)
-                    .map(|evidence_event| {
-                        coord.store_mut().fail_accept = true;
-                        assert!(matches!(
-                            coord.retry_job(job, evidence_event),
-                            Err(RuntimeError::Store(_))
-                        ));
-                        assert_eq!(coord.view().job(job).map(|r| r.phase), Some(JobPhase::InDoubt));
-
-                        coord.store_mut().fail_accept = false;
-                        assert!(coord.retry_job(job, evidence_event).is_ok());
+                    // Move InDoubt + RetryEvidence, fail retry_job -> phase stays InDoubt.
+                    coord.store_mut().fail_accept = false;
+                    coord.worker_mut().reports.push_back(WorkerReport::InDoubt { job });
+                    coord.worker_mut().reports.push_back(WorkerReport::RetryEvidence {
+                        job,
+                        evidence: RetrySafetyEvidence::typed_semantics(
+                            RetryWitnessId::const_new::<7>(),
+                        ),
                     });
-                assert_eq!(retry_checked, Some(()));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    let retry_checked = coord
+                        .view()
+                        .event_log()
+                        .accepted()
+                        .last()
+                        .map(symbiote_event_log::Accepted::id)
+                        .map(|evidence_event| {
+                            coord.store_mut().fail_accept = true;
+                            assert!(matches!(
+                                coord.retry_job(job, evidence_event),
+                                Err(RuntimeError::Store(_))
+                            ));
+                            assert_eq!(
+                                coord.view().job(job).map(|r| r.phase),
+                                Some(JobPhase::InDoubt)
+                            );
 
-                // Store history replays cleanly to exact live accepted count.
-                let replayed =
-                    symbiote_kernel::ExecutionState::replay(coord.store().inner.accepted());
-                assert_eq!(
-                    replayed.map(|st| st.view().event_log().accepted().len()),
-                    Ok(coord.view().event_log().accepted().len())
-                );
-            });
+                            coord.store_mut().fail_accept = false;
+                            assert!(coord.retry_job(job, evidence_event).is_ok());
+                        });
+                    assert_eq!(retry_checked, Some(()));
+
+                    // Store history replays cleanly to exact live accepted count.
+                    let replayed =
+                        symbiote_kernel::ExecutionState::replay(coord.store().inner.accepted());
+                    assert_eq!(
+                        replayed.map(|st| st.view().event_log().accepted().len()),
+                        Ok(coord.view().event_log().accepted().len())
+                    );
+                });
             assert_eq!(checked, Some(()));
         }
 

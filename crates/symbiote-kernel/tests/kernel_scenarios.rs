@@ -11,8 +11,8 @@ use symbiote_event_log::{
 use symbiote_kernel::{
     CapabilityId, Command, CompositeEntryRejectionReason, ExecutionState, Fact, FailureKind,
     INITIAL_REVISION_ID, JobId, JobPhase, KernelError, KernelToken, ROOT_SCOPE_ID,
-    RetrySafetyEvidence, RevisionId, ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId,
-    SpliceAdmissibility, SpliceRejectionReason,
+    RetrySafetyEvidence, RetryWitnessId, RevisionId, ScopeDrainState, ScopeInstanceId,
+    ScopeOutputState, SessionId, SpliceAdmissibility, SpliceRejectionReason,
 };
 use symbiote_petri::{
     FireError, GuardTag, InputPort, PetriNet, PlaceId, PortKind, SpliceError, Transition,
@@ -1485,7 +1485,7 @@ fn kernel_07_in_doubt_reconcile_retry_evidence_and_late_notifications() -> TestR
     let evidence_j1 = d
         .ok(Command::RecordRetryEvidence {
             job: j1,
-            evidence: RetrySafetyEvidence::explicit_policy(7),
+            evidence: RetrySafetyEvidence::explicit_policy(RetryWitnessId::const_new::<7>()),
         })?
         .id();
     let reconciled_j1 = d.ok(Command::ReconcileRunning { job: j1 })?;
@@ -1524,7 +1524,7 @@ fn kernel_07_in_doubt_reconcile_retry_evidence_and_late_notifications() -> TestR
     let evidence_ev = d
         .ok(Command::RecordRetryEvidence {
             job: j2,
-            evidence: RetrySafetyEvidence::typed_semantics(42),
+            evidence: RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<42>()),
         })?
         .id();
     let retried =
@@ -1562,7 +1562,7 @@ fn kernel_07_unknown_job_and_phase_rejections() -> TestResult {
         Command::SubmitJob { job: unknown },
         Command::RecordRetryEvidence {
             job: unknown,
-            evidence: RetrySafetyEvidence::typed_semantics(1),
+            evidence: RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>()),
         },
         Command::RetryJob { superseded: unknown, replacement: j0, evidence_event: ev(1, 1)? },
         Command::RequestCancel { job: unknown },
@@ -1609,7 +1609,7 @@ fn kernel_07_unknown_job_and_phase_rejections() -> TestResult {
     assert_eq!(
         d.reject(Command::RecordRetryEvidence {
             job: j0,
-            evidence: RetrySafetyEvidence::explicit_policy(1),
+            evidence: RetrySafetyEvidence::explicit_policy(RetryWitnessId::const_new::<1>()),
         })?,
         Refusal::DomainRejected(KernelError::InvalidPhaseTransition {
             job: j0,
@@ -1773,7 +1773,7 @@ fn kernel_09_full_replay_equivalence() -> TestResult {
     let ev_retry = d
         .ok(Command::RecordRetryEvidence {
             job: j4,
-            evidence: RetrySafetyEvidence::explicit_policy(9),
+            evidence: RetrySafetyEvidence::explicit_policy(RetryWitnessId::const_new::<9>()),
         })?
         .id();
     d.ok(Command::RetryJob { superseded: j4, replacement: j5, evidence_event: ev_retry })?;

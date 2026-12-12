@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use symbiote_atlas::{PatternId, sequence};
-use symbiote_kernel::{CapabilityId, FailureKind, JobId, RetrySafetyEvidence, ScopeInstanceId};
+use symbiote_kernel::{
+    CapabilityId, FailureKind, JobId, RetrySafetyEvidence, RetryWitnessId, ScopeInstanceId,
+};
 use symbiote_petri::{GuardTag, MAX_PLACES, TransitionId};
 use symbiote_runtime::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};
 
@@ -396,11 +398,13 @@ impl SimWorker {
             }
             InFlightPhase::InDoubt { will_retry: true } => {
                 let mut batch = self.hostile_probes_for_in_doubt(job_id);
+                let witness_id = RetryWitnessId::try_new(job_id.as_u64())
+                    .unwrap_or(RetryWitnessId::const_new::<1>());
                 let evidence = if self.rng.chance_percent(50) {
                     self.explicit_policy_retries += 1;
-                    RetrySafetyEvidence::explicit_policy(job_id.as_u64())
+                    RetrySafetyEvidence::explicit_policy(witness_id)
                 } else {
-                    RetrySafetyEvidence::typed_semantics(job_id.as_u64())
+                    RetrySafetyEvidence::typed_semantics(witness_id)
                 };
                 batch.push(WorkerReport::RetryEvidence { job: job_id, evidence });
                 entry.phase = InFlightPhase::AwaitingRetry;
@@ -494,7 +498,10 @@ impl SimWorker {
             1 => WorkerReport::Reconciled { job: job_id },
             2 => WorkerReport::RetryEvidence {
                 job: job_id,
-                evidence: RetrySafetyEvidence::explicit_policy(job_id.as_u64()),
+                evidence: RetrySafetyEvidence::explicit_policy(
+                    RetryWitnessId::try_new(job_id.as_u64())
+                        .unwrap_or(RetryWitnessId::const_new::<1>()),
+                ),
             },
             3 => WorkerReport::CancelAcknowledged { job: job_id },
             _ => WorkerReport::LateNotification {
@@ -539,7 +546,10 @@ impl SimWorker {
             3 => WorkerReport::Reconciled { job: job_id },
             4 => WorkerReport::RetryEvidence {
                 job: job_id,
-                evidence: RetrySafetyEvidence::typed_semantics(job_id.as_u64()),
+                evidence: RetrySafetyEvidence::typed_semantics(
+                    RetryWitnessId::try_new(job_id.as_u64())
+                        .unwrap_or(RetryWitnessId::const_new::<1>()),
+                ),
             },
             5 => WorkerReport::LateNotification {
                 job: job_id,

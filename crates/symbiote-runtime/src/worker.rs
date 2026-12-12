@@ -95,11 +95,11 @@ pub enum WorkerReport<Item> {
         /// Target `JobId`.
         job: JobId,
     },
-    /// Worker or policy supplied sealed [`RetrySafetyEvidence`] for an `InDoubt` `Job`.
+    /// Worker or policy supplied typed [`RetrySafetyEvidence`] for an `InDoubt` `Job`.
     RetryEvidence {
         /// Target `JobId`.
         job: JobId,
-        /// Sealed retry safety proof witness.
+        /// Typed retry-authorization attestation.
         evidence: RetrySafetyEvidence,
     },
     /// Worker observed an active cooperative cancellation signal (`AcknowledgeCancel`).
@@ -160,7 +160,9 @@ mod tests {
         InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, sequence,
     };
     use symbiote_context::{Context, EffectiveInput};
-    use symbiote_kernel::{CapabilityId, FailureKind, JobId, ROOT_SCOPE_ID, RetrySafetyEvidence};
+    use symbiote_kernel::{
+        CapabilityId, FailureKind, JobId, ROOT_SCOPE_ID, RetrySafetyEvidence, RetryWitnessId,
+    };
     use symbiote_petri::{GuardTag, TransitionId};
 
     use super::{DispatchedJob, ExpansionProposal, WorkerError, WorkerReport};
@@ -248,7 +250,7 @@ mod tests {
                 WorkerReport::Reconciled { job },
                 WorkerReport::RetryEvidence {
                     job,
-                    evidence: RetrySafetyEvidence::typed_semantics(7),
+                    evidence: RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<7>()),
                 },
                 WorkerReport::CancelAcknowledged { job },
                 WorkerReport::Succeeded {

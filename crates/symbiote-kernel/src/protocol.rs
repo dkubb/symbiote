@@ -97,7 +97,7 @@ pub enum Command {
     RecordRetryEvidence {
         /// Target `InDoubt` `JobId`.
         job: JobId,
-        /// Sealed retry safety proof witness.
+        /// Typed retry-authorization attestation.
         evidence: RetrySafetyEvidence,
     },
     /// Supersede an `InDoubt` `Job` into `Retried` and materialize a fresh replacement `Job`.
@@ -264,7 +264,7 @@ pub enum Fact {
     RetryEvidenceRecorded {
         /// Target `InDoubt` `JobId`.
         job: JobId,
-        /// Accepted sealed retry safety witness.
+        /// Accepted typed retry-authorization attestation.
         evidence: RetrySafetyEvidence,
         /// Causal ancestor `EventId`s.
         causes: Vec<EventId>,
@@ -666,8 +666,8 @@ mod tests {
     use super::{Fact, KernelError};
     use crate::domain::{
         CapabilityId, CompositeEntryRejectionReason, FailureKind, INITIAL_REVISION_ID, JobId,
-        JobPhase, KernelToken, ROOT_SCOPE_ID, RetrySafetyEvidence, RevisionId, SessionId,
-        SpliceRejectionReason,
+        JobPhase, KernelToken, ROOT_SCOPE_ID, RetrySafetyEvidence, RetryWitnessId, RevisionId,
+        SessionId, SpliceRejectionReason,
     };
 
     fn sample_facts_for_causes(
@@ -727,7 +727,7 @@ mod tests {
             Fact::JobInDoubt { job, causes: vec![e1] },
             Fact::RetryEvidenceRecorded {
                 job,
-                evidence: RetrySafetyEvidence::typed_semantics(7),
+                evidence: RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<7>()),
                 causes: vec![e1],
             },
             Fact::JobRetried {

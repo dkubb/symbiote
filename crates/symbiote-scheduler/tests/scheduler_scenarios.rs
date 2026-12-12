@@ -8,7 +8,7 @@ use symbiote_context::ContextId;
 use symbiote_event_log::{CausalDepth, EventId, Proposal};
 use symbiote_kernel::{
     CapabilityId, Command, CreatedJobSummary, ExecutionState, INITIAL_REVISION_ID, JobId,
-    ROOT_SCOPE_ID, RetrySafetyEvidence, ScopeInstanceId, SessionId,
+    ROOT_SCOPE_ID, RetrySafetyEvidence, RetryWitnessId, ScopeInstanceId, SessionId,
 };
 use symbiote_petri::{
     GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
@@ -250,7 +250,7 @@ fn sched_04_plan_submissions_blocks_across_all_admitted_phases() -> TestResult {
     // Retrying InDoubt J2 frees 1 admission unit and creates replacement J5.
     let ev_evidence = drv.ok(Command::RecordRetryEvidence {
         job: JobId::const_new::<2>(),
-        evidence: RetrySafetyEvidence::typed_semantics(7),
+        evidence: RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<7>()),
     })?;
     let _ = drv.ok(Command::RetryJob {
         superseded: JobId::const_new::<2>(),

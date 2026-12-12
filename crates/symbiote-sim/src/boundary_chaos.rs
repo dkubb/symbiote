@@ -9,8 +9,8 @@ use symbiote_context::{Context, ContextStore, MAX_CONTEXT_ITEMS};
 use symbiote_event_log::EventId;
 use symbiote_kernel::{
     CapabilityId, CompositeEntryRejectionReason, ExecutionView, Fact, FailureKind, JobId, JobPhase,
-    KernelError, ROOT_SCOPE_ID, RetrySafetyEvidence, ScopeDrainState, ScopeInstanceId,
-    ScopeOutputState, ScopeRollup, SessionId, SpliceRejectionReason,
+    KernelError, ROOT_SCOPE_ID, RetrySafetyEvidence, RetryWitnessId, ScopeDrainState,
+    ScopeInstanceId, ScopeOutputState, ScopeRollup, SessionId, SpliceRejectionReason,
 };
 use symbiote_petri::{
     GuardTag, InputPort, MAX_PLACES, MAX_TRANSITIONS, PetriNet, PlaceId, Transition, TransitionId,
@@ -2144,7 +2144,10 @@ impl AdversarialLoopWorker {
                     entry.phase = LoopJobPhase::AwaitingRetry;
                     batches.push(vec![WorkerReport::RetryEvidence {
                         job: job_id,
-                        evidence: RetrySafetyEvidence::typed_semantics(job_id.as_u64()),
+                        evidence: RetrySafetyEvidence::typed_semantics(
+                            RetryWitnessId::try_new(job_id.as_u64())
+                                .unwrap_or(RetryWitnessId::const_new::<1>()),
+                        ),
                     }]);
                     next_in_flight.push(entry);
                 }
