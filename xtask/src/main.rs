@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod coverage;
 mod primitive_audit;
 mod verify_checks;
 
@@ -118,7 +119,7 @@ fn dispatch(cmd: TaskCommand, repo_root: &Path, extra_args: &[String]) -> Result
         TaskCommand::DocBuild => run_doc_build(repo_root),
         TaskCommand::Verify => run_verify(repo_root),
         TaskCommand::Verus => run_verus(repo_root),
-        TaskCommand::Coverage => run_coverage(repo_root),
+        TaskCommand::Coverage => coverage::run(repo_root, extra_args),
         TaskCommand::DstCov => run_dst_coverage(repo_root, extra_args),
         TaskCommand::Deny => run_deny(repo_root),
         TaskCommand::Rti => run_rti(repo_root, false, extra_args),
@@ -148,7 +149,7 @@ fn run_rti(repo_root: &Path, all_functions: bool, extra_args: &[String]) -> Resu
     run_status(repo_root, &rti_bin, &arg_refs, &[])
 }
 
-fn run_status(
+pub(crate) fn run_status(
     repo_root: &Path,
     program: &str,
     args: &[&str],
@@ -226,15 +227,6 @@ fn run_doc_build(repo_root: &Path) -> Result<(), String> {
         "cargo",
         &["doc", "--no-deps", "--workspace"],
         &[("RUSTDOCFLAGS", "-D warnings".to_owned())],
-    )
-}
-
-fn run_coverage(repo_root: &Path) -> Result<(), String> {
-    run_status(
-        repo_root,
-        "cargo",
-        &["llvm-cov", "--workspace", "--all-targets", "--summary-only"],
-        &[],
     )
 }
 
