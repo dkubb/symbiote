@@ -7,8 +7,8 @@ use symbiote_context::ContextStore;
 use symbiote_event_log::{Accepted, CausalRecord, EventId};
 use symbiote_kernel::{
     CapabilityId, CreatedJobSummary, ExecutionState, ExecutionView, Fact, JobId, JobRecord,
-    KernelError, KernelToken, ReadyTransition, ScopeInstanceId, ScopeRollup, SessionId,
-    SpliceAdmissibility, UnmatchedDataToken,
+    KernelError, KernelToken, ReadyTransition, RetrySafetyEvidence, ScopeInstanceId, ScopeRollup,
+    SessionId, SpliceAdmissibility, UnmatchedDataToken,
 };
 use symbiote_petri::{GuardTag, Marking, WorkflowNet};
 use symbiote_runtime::{EventLogSnapshot, EventLogStore, StoreError};
@@ -110,6 +110,9 @@ pub struct StateFingerprint {
     pub jobs: BTreeMap<JobId, JobRecord>,
     /// Recorded late-notification `EventId`s per `JobId` as exposed by [`ExecutionView::late_notifications`].
     pub late_notifications: BTreeMap<JobId, Vec<EventId>>,
+    /// Recorded retry-safety evidence per `JobId` (`EventId -> RetrySafetyEvidence`)
+    /// governing which `EventId`s authorize `Command::RetryJob`.
+    pub retry_evidence_events: BTreeMap<JobId, BTreeMap<EventId, RetrySafetyEvidence>>,
 }
 
 impl StateFingerprint {
@@ -136,6 +139,8 @@ impl StateFingerprint {
             .collect();
         let mut jobs = BTreeMap::new();
         let mut late_notifications = BTreeMap::new();
+        let mut retry_evidence_events: BTreeMap<JobId, BTreeMap<EventId, RetrySafetyEvidence>> =
+            BTreeMap::new();
         for event in view.event_log().accepted() {
             match event.payload() {
                 Fact::JobCreated { job, .. } | Fact::JobRetried { replacement: job, .. } => {
@@ -145,6 +150,12 @@ impl StateFingerprint {
                 }
                 Fact::LateNotificationRecorded { job, .. } => {
                     drop(late_notifications.insert(*job, view.late_notifications(*job).to_vec()));
+                }
+                Fact::RetryEvidenceRecorded { job, evidence, .. } => {
+                    let _ = retry_evidence_events
+                        .entry(*job)
+                        .or_default()
+                        .insert(event.id(), *evidence);
                 }
                 _ => {}
             }
@@ -165,6 +176,7 @@ impl StateFingerprint {
             scope_workflows,
             jobs,
             late_notifications,
+            retry_evidence_events,
         }
     }
 }
@@ -363,6 +375,9 @@ pub fn check_fingerprint_match(
     }
     if expected.late_notifications != actual.late_notifications {
         return Err(OracleError::StateMismatch { field: "late_notifications" });
+    }
+    if expected.retry_evidence_events != actual.retry_evidence_events {
+        return Err(OracleError::StateMismatch { field: "retry_evidence_events" });
     }
     Ok(())
 }
@@ -1203,6 +1218,7 @@ mod tests {
                 scope_workflows: BTreeMap::new(),
                 jobs: BTreeMap::new(),
                 late_notifications: BTreeMap::new(),
+                retry_evidence_events: BTreeMap::new(),
             }
         }
 
@@ -2813,6 +2829,77 @@ mod tests {
                         && rep.fingerprint.ready_composite_entries.is_empty()
             ));
         }
+
+        #[test]
+        fn distinguishes_histories_differing_only_by_retry_evidence_event_id() {
+            let build_in_doubt_history = |evidence_seq: u64| -> Option<ExecutionState> {
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let job = JobId::const_new::<1>();
+                let evidence = RetrySafetyEvidence::typed_semantics(
+                    symbiote_kernel::RetryWitnessId::const_new::<7>(),
+                );
+                let mut state = ExecutionState::new();
+                for (prod, seq, cmd) in [
+                    (
+                        1u16,
+                        1u64,
+                        Command::StartSession {
+                            session: SessionId::const_new::<1>(),
+                            workflow: wf,
+                            initial_context_id: ContextId::const_new::<1>(),
+                            entry_outcome: GuardTag::const_new::<1>(),
+                        },
+                    ),
+                    (
+                        1,
+                        2,
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job,
+                            transition: TransitionId::const_new::<1>(),
+                            selected_indices: vec![0],
+                        },
+                    ),
+                    (1, 3, Command::SubmitJob { job }),
+                    (2, 1, Command::MarkInDoubt { job }),
+                    (2, evidence_seq, Command::RecordRetryEvidence { job, evidence }),
+                ] {
+                    let eid = EventId::try_new(prod, seq).ok()?;
+                    drop(state.apply(Proposal::new(eid, cmd)).ok()?);
+                }
+                Some(state)
+            };
+
+            let res = build_in_doubt_history(10).zip(build_in_doubt_history(11)).and_then(
+                |(mut hist_a, mut hist_b)| {
+                    let fp_a = StateFingerprint::from_view(&hist_a.view());
+                    let fp_b = StateFingerprint::from_view(&hist_b.view());
+                    let mismatch = check_fingerprint_match(&fp_a, &fp_b);
+
+                    let retry_ev = EventId::try_new(1, 4).ok()?;
+                    let ev_10 = EventId::try_new(2, 10).ok()?;
+                    let retry_cmd = Command::RetryJob {
+                        superseded: JobId::const_new::<1>(),
+                        replacement: JobId::const_new::<2>(),
+                        evidence_event: ev_10,
+                    };
+                    let a_retry = hist_a.apply(Proposal::new(retry_ev, retry_cmd.clone()));
+                    let b_retry = hist_b.apply(Proposal::new(retry_ev, retry_cmd));
+                    Some((fp_a, fp_b, mismatch, a_retry, b_retry))
+                },
+            );
+
+            assert!(matches!(
+                res,
+                Some((
+                    ref fp_a,
+                    ref fp_b,
+                    Err(OracleError::StateMismatch { field: "retry_evidence_events" }),
+                    Ok(_),
+                    Err(_),
+                )) if fp_a != fp_b
+            ));
+        }
     }
 }
 
@@ -2892,6 +2979,7 @@ mod proptests {
                     scope_workflows: BTreeMap::new(),
                     jobs: BTreeMap::new(),
                     late_notifications: lhs_late,
+                    retry_evidence_events: BTreeMap::new(),
                 };
                 let rhs = StateFingerprint {
                     session_id: None,
@@ -2909,6 +2997,7 @@ mod proptests {
                     scope_workflows: BTreeMap::new(),
                     jobs: BTreeMap::new(),
                     late_notifications: rhs_late,
+                    retry_evidence_events: BTreeMap::new(),
                 };
                 prop_assert_eq!(check_fingerprint_match(&lhs, &rhs).is_ok(), lhs == rhs);
             }
