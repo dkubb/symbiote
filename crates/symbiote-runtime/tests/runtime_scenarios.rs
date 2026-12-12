@@ -11,8 +11,9 @@ use symbiote_atlas::{
 use symbiote_context::{Context, ContextStore};
 use symbiote_event_log::EventId;
 use symbiote_kernel::{
-    CapabilityId, ExecutionState, Fact, FailureKind, JobId, JobPhase, ROOT_SCOPE_ID,
-    RetrySafetyEvidence, RevisionId, ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId,
+    CapabilityId, ExecutionState, Fact, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase,
+    ROOT_SCOPE_ID, RetrySafetyEvidence, RevisionId, ScopeDrainState, ScopeInstanceId,
+    ScopeOutputState, SessionId, SpliceRejectionReason,
 };
 use symbiote_petri::{
     GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
@@ -787,4 +788,209 @@ fn rt_10_nested_composite_executes_terminal_side_branch_identically_to_root() {
         });
         assert_eq!(checked, Some(()));
     }
+}
+
+/// Bound to `spec/features/runtime.feature` (`@RT-11`).
+#[test]
+fn rt_11_oversized_inline_splice_rejects_once_and_halts_cleanly() {
+    let parent = sequence(vec![CapabilityId::const_new::<1>()]).ok();
+    let child = sequence(vec![CapabilityId::const_new::<2>(); 255]).ok();
+    let init = Context::try_new(vec!["goal".to_owned()]).ok();
+    let checked = parent.zip(child).zip(init).map(|((parent, child), init_ctx)| {
+        let mut coord = new_coordinator(InMemoryPatternCatalog::new(), 2);
+        let tag = GuardTag::const_new::<1>();
+        let job = JobId::const_new::<1>();
+        assert!(coord.start_session(SessionId::const_new::<1>(), parent, init_ctx, tag).is_ok());
+
+        tick_progressed(&mut coord, 2);
+        coord.worker_mut().reports.push_back(WorkerReport::Started { job });
+        coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job,
+            outcome: tag,
+            context_delta: Vec::new(),
+            expansion: Some(ExpansionProposal::Inline(child)),
+        });
+        tick_progressed(&mut coord, 2);
+        assert_eq!(coord.view().pending_expansions().len(), 1);
+
+        // Next tick resolves the oversized pending expansion via Fact::SpliceRejected.
+        let rejected_tick = coord.tick();
+        assert!(matches!(
+            rejected_tick,
+            Ok(TickOutcome::Progressed(ref accepted))
+                if matches!(
+                    accepted.payload(),
+                    Fact::SpliceRejected {
+                        scope,
+                        reason: SpliceRejectionReason::PlaceLimitExceeded,
+                        ..
+                    } if *scope == ROOT_SCOPE_ID
+                )
+        ));
+        assert_eq!(coord.view().pending_expansions(), Vec::new());
+        assert_eq!(coord.view().scope_revision(ROOT_SCOPE_ID), Some(INITIAL_REVISION_ID));
+        assert_eq!(coord.store().rejected_reasons().len(), 0);
+
+        // Subsequent ticks halt cleanly in Idle instead of retrying infinitely.
+        for _ in 0..3 {
+            assert_eq!(coord.tick(), Ok(TickOutcome::Idle));
+        }
+        assert_eq!(coord.store().rejected_reasons().len(), 0);
+        assert_eq!(
+            ExecutionState::replay(coord.store().accepted())
+                .map(|st| st.view().pending_expansions()),
+            Ok(Vec::new())
+        );
+    });
+    assert_eq!(checked, Some(()));
+}
+
+/// Bound to `spec/features/runtime.feature` (`@RT-11`).
+#[test]
+fn rt_11_concurrent_splice_overflow_admits_first_and_rejects_second_cleanly() {
+    let wf = fan_out_join(
+        CapabilityId::const_new::<1>(),
+        vec![CapabilityId::const_new::<2>(), CapabilityId::const_new::<3>()],
+        CapabilityId::const_new::<4>(),
+    )
+    .ok();
+    let exp_a = sequence(vec![CapabilityId::const_new::<10>(); 130]).ok();
+    let exp_b = sequence(vec![CapabilityId::const_new::<11>(); 130]).ok();
+    let init = Context::try_new(vec!["goal".to_owned()]).ok();
+    let checked = wf.zip(exp_a.zip(exp_b)).zip(init).map(|((wf, (exp_a, exp_b)), init_ctx)| {
+        let mut coord = new_coordinator(InMemoryPatternCatalog::new(), 4);
+        let tag = GuardTag::const_new::<1>();
+        assert!(coord.start_session(SessionId::const_new::<2>(), wf, init_ctx, tag).is_ok());
+
+        // Fork job 1 completes and enables parallel branch jobs 2 and 3.
+        tick_progressed(&mut coord, 2);
+        let j1 = JobId::const_new::<1>();
+        coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+        coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job: j1,
+            outcome: tag,
+            context_delta: Vec::new(),
+            expansion: None,
+        });
+        tick_progressed(&mut coord, 2);
+
+        // Create and submit both parallel jobs 2 and 3.
+        tick_progressed(&mut coord, 4);
+        let j2 = JobId::const_new::<2>();
+        let j3 = JobId::const_new::<3>();
+        coord.worker_mut().reports.push_back(WorkerReport::Started { job: j2 });
+        coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job: j2,
+            outcome: tag,
+            context_delta: Vec::new(),
+            expansion: Some(ExpansionProposal::Inline(exp_a)),
+        });
+        coord.worker_mut().reports.push_back(WorkerReport::Started { job: j3 });
+        coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job: j3,
+            outcome: tag,
+            context_delta: Vec::new(),
+            expansion: Some(ExpansionProposal::Inline(exp_b)),
+        });
+        tick_progressed(&mut coord, 4);
+        assert_eq!(coord.view().pending_expansions().len(), 2);
+
+        // First pending expansion is admitted at RevisionId 2; second overflows and is rejected.
+        let first_resolution = coord.tick();
+        assert!(matches!(
+            first_resolution,
+            Ok(TickOutcome::Progressed(ref accepted))
+                if matches!(accepted.payload(), Fact::SpliceAdmitted { .. })
+        ));
+        let second_resolution = coord.tick();
+        assert!(matches!(
+            second_resolution,
+            Ok(TickOutcome::Progressed(ref accepted))
+                if matches!(
+                    accepted.payload(),
+                    Fact::SpliceRejected {
+                        scope,
+                        reason: SpliceRejectionReason::PlaceLimitExceeded,
+                        ..
+                    } if *scope == ROOT_SCOPE_ID
+                )
+        ));
+        assert_eq!(coord.view().pending_expansions(), Vec::new());
+        assert_eq!(coord.view().scope_revision(ROOT_SCOPE_ID), Some(RevisionId::const_new::<2>()));
+        assert_eq!(coord.store().rejected_reasons().len(), 0);
+
+        // The admitted branch still progresses immediately without being wedged.
+        tick_progressed(&mut coord, 2);
+        assert_eq!(coord.worker().dispatched.len(), 4);
+        assert_eq!(
+            ExecutionState::replay(coord.store().accepted())
+                .map(|st| st.view().scope_revision(ROOT_SCOPE_ID)),
+            Ok(Some(RevisionId::const_new::<2>()))
+        );
+    });
+    assert_eq!(checked, Some(()));
+}
+
+/// Bound to `spec/features/runtime.feature` (`@RT-11`).
+#[test]
+fn rt_11_oversized_terminal_side_branch_splice_rejects_and_completes_session() {
+    let wf =
+        with_terminal_branch(CapabilityId::const_new::<1>(), CapabilityId::const_new::<2>()).ok();
+    let oversized = sequence(vec![CapabilityId::const_new::<9>(); 255]).ok();
+    let init = Context::try_new(vec!["goal".to_owned()]).ok();
+    let checked = wf.zip(oversized).zip(init).map(|((wf, oversized), init_ctx)| {
+        let mut coord = new_coordinator(InMemoryPatternCatalog::new(), 2);
+        let tag = GuardTag::const_new::<1>();
+        assert!(coord.start_session(SessionId::const_new::<3>(), wf, init_ctx, tag).is_ok());
+
+        let mut seen = 0usize;
+        let mut saw_splice_rejected = false;
+        let mut completed = false;
+        let mut expansion_slot = Some(oversized);
+        for _ in 0..32 {
+            let outcome = coord.tick();
+            assert!(outcome.is_ok());
+            if let Ok(TickOutcome::Progressed(ref accepted)) = outcome
+                && matches!(
+                    accepted.payload(),
+                    Fact::SpliceRejected { reason: SpliceRejectionReason::PlaceLimitExceeded, .. }
+                )
+            {
+                saw_splice_rejected = true;
+            }
+            if coord.worker().dispatched.len() > seen {
+                let dispatched = &coord.worker().dispatched[seen];
+                let job = dispatched.job_id;
+                let is_side = *dispatched.input.capability() == CapabilityId::const_new::<2>();
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job });
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job,
+                    outcome: tag,
+                    context_delta: vec![format!("step-{seen}")],
+                    expansion: if is_side {
+                        expansion_slot.take().map(ExpansionProposal::Inline)
+                    } else {
+                        None
+                    },
+                });
+                seen += 1;
+            }
+            if outcome.map(|o| o.kind()) == Ok(TickKind::Completed) {
+                completed = true;
+                break;
+            }
+        }
+        assert!(saw_splice_rejected);
+        assert!(completed);
+        assert_eq!(coord.store().rejected_reasons().len(), 0);
+        assert!(coord.view().scope_rollup().iter().all(|s| {
+            s.output_state == ScopeOutputState::Returned
+                && s.drain_state == ScopeDrainState::Drained
+        }));
+        assert_eq!(
+            ExecutionState::replay(coord.store().accepted()).map(|st| st.view().is_root_exited()),
+            Ok(true)
+        );
+    });
+    assert_eq!(checked, Some(()));
 }

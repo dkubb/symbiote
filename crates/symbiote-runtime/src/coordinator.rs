@@ -7,7 +7,7 @@ use symbiote_context::{Context, ContextError, ContextId, ContextStore};
 use symbiote_event_log::{Accepted, EventId, ProducerId, Proposal, Refusal};
 use symbiote_kernel::{
     CapabilityId, Command, ExecutionView, Fact, FailureKind, JobId, KernelError, KernelToken,
-    ReadyTransition, SessionId, UnmatchedDataToken,
+    ReadyTransition, SessionId, SpliceAdmissibility, UnmatchedDataToken,
 };
 use symbiote_petri::{GuardTag, PortKind, WorkflowNet};
 use symbiote_scheduler::{
@@ -415,7 +415,8 @@ where
     ///
     /// Follows strict step priority:
     /// 1. Poll one [`WorkerReport`] from [`WorkerPort`] and admit or refuse cleanly.
-    /// 2. Admit one pending `Splice` expansion under the next strictly greater `RevisionId`.
+    /// 2. Admit an admissible pending `Splice` under the next strictly greater `RevisionId`,
+    ///    or reject an inadmissible pending `Splice` once via [`Command::RejectSplice`].
     /// 3. Exit one ready child composite `ScopeInstance`.
     /// 4. Enter one ready composite `Transition` with joined `Dependency` `Context`.
     /// 5. Materialize one ready atomic `Transition` as a `Created` `Job`.
@@ -434,16 +435,27 @@ where
         if let Some((scope, source_result_event)) =
             self.persisted.view().pending_expansions().into_iter().next()
         {
-            return self.env.next_revision_id().map_err(RuntimeError::Env).and_then(
-                |new_revision| {
-                    self.apply_coordinator_command(Command::AdmitSplice {
-                        scope,
-                        source_result_event,
-                        new_revision,
-                    })
-                    .map(TickOutcome::Progressed)
-                },
-            );
+            return match self
+                .persisted
+                .view()
+                .pending_splice_admissibility(scope, source_result_event)
+            {
+                Some(SpliceAdmissibility::Inadmissible) => self
+                    .apply_coordinator_command(Command::RejectSplice { scope, source_result_event })
+                    .map(TickOutcome::Progressed),
+                Some(SpliceAdmissibility::Admissible) | None => {
+                    self.env.next_revision_id().map_err(RuntimeError::Env).and_then(
+                        |new_revision| {
+                            self.apply_coordinator_command(Command::AdmitSplice {
+                                scope,
+                                source_result_event,
+                                new_revision,
+                            })
+                            .map(TickOutcome::Progressed)
+                        },
+                    )
+                }
+            };
         }
 
         if let Some((child_scope, exit_token_index)) =

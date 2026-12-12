@@ -103,3 +103,14 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       Then every nesting depth dispatches and completes both the main Job and the Terminal side-branch Job before TickOutcome::Completed
       And each nested child ScopeInstance reports ScopeOutputState::Returned with ScopeDrainState::Active while draining its side-branch
       And every ScopeInstance reports ScopeOutputState::Returned and ScopeDrainState::Drained at Completed with replay parity
+
+  Rule: Coordinator resolves inadmissible pending Splices once via RejectSplice without looping
+
+    @RT-11
+    Scenario: Coordinator rejects oversized and concurrently overflowing pending Splices cleanly
+      Given a Coordinator executing a Session whose Job succeeds with an oversized Inline expansion exceeding MAX_PLACES
+      When Coordinator::tick resolves that pending expansion
+      Then Coordinator admits Fact::SpliceRejected with PlaceLimitExceeded and zero refused EventIds
+      And pending_expansions becomes empty so subsequent ticks return TickOutcome::Idle instead of retrying infinitely
+      And when two parallel Jobs propose individually valid expansions whose combined places exceed MAX_PLACES, Coordinator admits the first under RevisionId 2 and rejects the second cleanly
+      And when a Terminal side-branch proposes an oversized expansion, Coordinator rejects it and still completes the Session with replay parity

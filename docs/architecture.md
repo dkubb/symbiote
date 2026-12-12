@@ -157,4 +157,7 @@ vocabulary, enforced mechanically by `cargo xtask verify`.
     tokens emitted and no revision mutation. Same-scope `SpliceAdmitted` cites
     prior `SpliceRejected` facts at the superseded revision so single,
     concurrent-overflow, and pre-splice rejections replay confluently under
-    pure `Fact::causes()`.
+    pure `Fact::causes()`. `Coordinator::tick` inspects
+    `ExecutionView::pending_splice_admissibility` before allocating a
+    `RevisionId` and emits `Command::RejectSplice` for inadmissible pending
+    expansions so runtime ticks resolve every proposal once without looping.
