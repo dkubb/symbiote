@@ -7,7 +7,7 @@ publish      = false
 license      = "MIT OR Apache-2.0"
 
 [dependencies]
-verin = { path = "../../vs-next", default-features = false }
+verin = { path = "../../symbiote-2026-dec/.tools/verin-pin", default-features = false }
 
 [lints.rust]
 unsafe_code             = "forbid"
