@@ -114,6 +114,24 @@ pub enum ScopeDrainState {
     Drained,
 }
 
+/// Closed lifecycle state of a proposed dynamic `Splice` expansion.
+///
+/// Every pending expansion resolves at most once into either `Admitted` or
+/// `Rejected`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ExpansionState {
+    /// Proposed expansion waiting for structural admission or rejection.
+    #[verin(wire = "pending")]
+    Pending,
+    /// Terminal state after `Fact::SpliceAdmitted` installed the child `WorkflowNet`.
+    #[verin(wire = "admitted")]
+    Admitted,
+    /// Terminal state after `Fact::SpliceRejected` declined an inadmissible expansion.
+    #[verin(wire = "rejected")]
+    Rejected,
+}
+
 /// Closed classification of a non-success `Job` termination reason.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -304,6 +322,33 @@ verin::verus! {
         }
     }
 
+    impl ExpansionState {
+        /// Specification predicate: `true` when this expansion has reached a terminal resolution.
+        pub open spec fn spec_is_resolved(self) -> bool {
+            matches!(self, ExpansionState::Admitted | ExpansionState::Rejected)
+        }
+
+        /// Return `true` when this expansion has reached `Admitted` or `Rejected`.
+        #[inline]
+        #[must_use]
+        pub const fn is_resolved(self) -> (out: bool)
+            ensures
+                out == self.spec_is_resolved(),
+        {
+            matches!(self, Self::Admitted | Self::Rejected)
+        }
+
+        /// Return `true` when this expansion is still awaiting admission or rejection.
+        #[inline]
+        #[must_use]
+        pub const fn is_pending(self) -> (out: bool)
+            ensures
+                out == !self.spec_is_resolved(),
+        {
+            !self.is_resolved()
+        }
+    }
+
     impl JobPhase {
         /// Specification predicate: `true` when this phase holds one admission capacity unit.
         pub open spec fn spec_is_admitted(self) -> bool {
@@ -379,9 +424,9 @@ mod tests {
     use verin::ClosedSet;
 
     use super::{
-        CapabilityId, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase, ROOT_SCOPE_ID,
-        RetrySafetyEvidence, RetrySafetyKind, RevisionId, ScopeDrainState, ScopeInstanceId,
-        ScopeOutputState, SessionId,
+        CapabilityId, ExpansionState, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase,
+        ROOT_SCOPE_ID, RetrySafetyEvidence, RetrySafetyKind, RevisionId, ScopeDrainState,
+        ScopeInstanceId, ScopeOutputState, SessionId,
     };
 
     const MAX_I64_U64: u64 = 9_223_372_036_854_775_807;
@@ -506,6 +551,29 @@ mod tests {
     }
 
     #[test]
+    fn expansion_state_closed_set_and_predicates() {
+        assert_eq!(ExpansionState::members().len(), 3);
+        for (idx, &state) in ExpansionState::members().iter().enumerate() {
+            assert_eq!(state.index(), idx);
+            assert_eq!(*state.refined_index().as_inner(), idx);
+            assert_eq!(ExpansionState::verus_from_index(idx), Some(state));
+            assert_eq!(ExpansionState::parse(state.as_str()), Ok(state));
+            assert_eq!(ExpansionState::from_str(state.as_str()), Ok(state));
+            assert_eq!(ExpansionState::verus_parse_bytes(state.as_str().as_bytes()), Some(state));
+            assert_eq!(state.to_string(), state.as_str());
+            assert_eq!(state.is_pending(), !state.is_resolved());
+        }
+        assert_eq!(ExpansionState::verus_from_index(3), None);
+        assert_eq!(ExpansionState::verus_parse_bytes(b"unknown"), None);
+        assert!(ExpansionState::parse("unknown").is_err());
+        assert!(ExpansionState::from_str("unknown").is_err());
+        assert!(ExpansionState::Pending.is_pending());
+        assert!(!ExpansionState::Pending.is_resolved());
+        assert!(ExpansionState::Admitted.is_resolved());
+        assert!(ExpansionState::Rejected.is_resolved());
+    }
+
+    #[test]
     fn failure_kind_and_retry_safety_evidence_round_trip() {
         assert_eq!(FailureKind::members().len(), 4);
         for (idx, &kind) in FailureKind::members().iter().enumerate() {
@@ -568,6 +636,10 @@ mod tests {
         let drain_state = ScopeDrainState::Drained;
         let drain_json = serde_json::to_string(&drain_state)?;
         assert_eq!(serde_json::from_str::<ScopeDrainState>(&drain_json)?, drain_state);
+
+        let expansion_state = ExpansionState::Rejected;
+        let expansion_json = serde_json::to_string(&expansion_state)?;
+        assert_eq!(serde_json::from_str::<ExpansionState>(&expansion_json)?, expansion_state);
         Ok(())
     }
 
@@ -586,8 +658,8 @@ mod proptests {
     use proptest::prelude::*;
 
     use super::{
-        CapabilityId, JobId, RetrySafetyEvidence, RetrySafetyKind, RevisionId, ScopeDrainState,
-        ScopeInstanceId, ScopeOutputState, SessionId,
+        CapabilityId, ExpansionState, JobId, RetrySafetyEvidence, RetrySafetyKind, RevisionId,
+        ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId,
     };
 
     const MAX_I64_U64: u64 = 9_223_372_036_854_775_807;
@@ -633,6 +705,17 @@ mod proptests {
             prop_assert_eq!(parsed.is_some(), idx < 2);
             if let Some(state) = parsed {
                 prop_assert_eq!(state.is_drained(), state == ScopeDrainState::Drained);
+            }
+        }
+
+        #[test]
+        fn expansion_state_index_and_predicates_match(idx in 0usize..=5) {
+            let parsed = ExpansionState::verus_from_index(idx);
+            prop_assert_eq!(parsed.is_some(), idx < 3);
+            if let Some(state) = parsed {
+                let resolved = matches!(state, ExpansionState::Admitted | ExpansionState::Rejected);
+                prop_assert_eq!(state.is_resolved(), resolved);
+                prop_assert_eq!(state.is_pending(), !resolved);
             }
         }
     }
