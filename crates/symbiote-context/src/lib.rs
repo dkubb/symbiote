@@ -320,12 +320,22 @@ verin::verus! {
 pub enum ContextStoreError {
     /// Snapshot contained duplicate entries for the same [`ContextId`].
     DuplicateId(ContextId),
+    /// Restored next allocation watermark is not strictly greater than the highest stored [`ContextId`].
+    NextIdNotPastMax {
+        /// Highest stored [`ContextId`] in the snapshot.
+        max_id: ContextId,
+        /// Invalid proposed next allocation [`ContextId`].
+        next_id: ContextId,
+    },
 }
 
 impl core::fmt::Display for ContextStoreError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::DuplicateId(id) => write!(f, "duplicate context id {id}"),
+            Self::NextIdNotPastMax { max_id, next_id } => {
+                write!(f, "next context id {next_id} must exceed maximum stored id {max_id}")
+            }
         }
     }
 }
@@ -369,6 +379,13 @@ impl<Item> ContextStore<Item> {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Returns the next [`ContextId`] to be allocated, or `None` when exhausted.
+    #[inline]
+    #[must_use]
+    pub const fn next_id(&self) -> Option<ContextId> {
+        self.next_id
     }
 
     /// Returns the [`Context`] associated with `id`, if present.
@@ -431,19 +448,49 @@ impl<Item> ContextStore<Item> {
     pub fn from_entries(
         entries: impl IntoIterator<Item = (ContextId, Context<Item>)>,
     ) -> Result<Self, ContextStoreError> {
-        let mut map = BTreeMap::new();
-        for (id, ctx) in entries {
-            if map.contains_key(&id) {
-                return Err(ContextStoreError::DuplicateId(id));
-            }
-            drop(map.insert(id, ctx));
-        }
+        let map = collect_unique_entries(entries)?;
         let next_id =
             map.keys().next_back().copied().map_or(Some(ContextId::const_new::<1>()), |max_id| {
                 ContextId::try_new(max_id.into_inner() + 1).ok()
             });
         Ok(Self { entries: map, next_id })
     }
+
+    /// Restores a [`ContextStore`] from explicit `(ContextId, Context)` pairs
+    /// and an explicit `next_id` allocation watermark.
+    ///
+    /// Preserves custom start identifiers even when `entries` is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContextStoreError::DuplicateId`] when `entries` contains two
+    /// pairs with the same [`ContextId`], or [`ContextStoreError::NextIdNotPastMax`]
+    /// when `next_id` is `Some(candidate)` with `candidate <= max_id`.
+    pub fn from_entries_with_next_id(
+        entries: impl IntoIterator<Item = (ContextId, Context<Item>)>,
+        next_id: Option<ContextId>,
+    ) -> Result<Self, ContextStoreError> {
+        let map = collect_unique_entries(entries)?;
+        if let (Some(&max_id), Some(candidate)) = (map.keys().next_back(), next_id)
+            && candidate <= max_id
+        {
+            return Err(ContextStoreError::NextIdNotPastMax { max_id, next_id: candidate });
+        }
+        Ok(Self { entries: map, next_id })
+    }
+}
+
+fn collect_unique_entries<Item>(
+    entries: impl IntoIterator<Item = (ContextId, Context<Item>)>,
+) -> Result<BTreeMap<ContextId, Context<Item>>, ContextStoreError> {
+    let mut map = BTreeMap::new();
+    for (id, ctx) in entries {
+        if map.contains_key(&id) {
+            return Err(ContextStoreError::DuplicateId(id));
+        }
+        drop(map.insert(id, ctx));
+    }
+    Ok(map)
 }
 
 impl<Item> Default for ContextStore<Item> {
@@ -904,11 +951,51 @@ mod tests {
             assert_eq!(at_max.intern(c2.clone()), Err(ContextError::LimitExceeded));
 
             // Duplicate ContextId fails closed with ContextStoreError::DuplicateId.
-            let dup = ContextStore::from_entries(vec![(id2, c1), (id2, c2)]);
+            let dup = ContextStore::from_entries(vec![(id2, c1.clone()), (id2, c2.clone())]);
             assert_eq!(dup, Err(ContextStoreError::DuplicateId(id2)));
             if let Err(err) = dup {
                 assert_eq!(err.to_string(), "duplicate context id 2");
             }
+
+            // Explicit watermark preserves empty custom start_id and rejects watermarks <= max_id.
+            let mut empty_custom: ContextStore<u64> =
+                ContextStore::from_entries_with_next_id(Vec::new(), Some(id7)).ok()?;
+            assert_eq!(empty_custom.next_id(), Some(id7));
+            assert_eq!(empty_custom.intern(c1.clone()), Ok(id7));
+            assert_eq!(empty_custom.next_id(), Some(ContextId::const_new::<8>()));
+
+            let mut exhausted_empty: ContextStore<u64> =
+                ContextStore::from_entries_with_next_id(Vec::new(), None).ok()?;
+            assert_eq!(exhausted_empty.next_id(), None);
+            assert_eq!(exhausted_empty.intern(c1.clone()), Err(ContextError::LimitExceeded));
+
+            let valid_gap = ContextStore::from_entries_with_next_id(
+                vec![(id2, c1.clone())],
+                Some(ContextId::const_new::<10>()),
+            )
+            .ok()?;
+            assert_eq!(valid_gap.next_id(), Some(ContextId::const_new::<10>()));
+
+            let bad_watermark =
+                ContextStore::from_entries_with_next_id(vec![(id7, c2.clone())], Some(id7));
+            assert_eq!(
+                bad_watermark,
+                Err(ContextStoreError::NextIdNotPastMax { max_id: id7, next_id: id7 })
+            );
+            if let Err(err) = bad_watermark {
+                assert!(err.to_string().contains("must exceed maximum stored id 7"));
+            }
+            assert_eq!(
+                ContextStore::from_entries_with_next_id(vec![(id7, c2)], Some(id2)),
+                Err(ContextStoreError::NextIdNotPastMax { max_id: id7, next_id: id2 })
+            );
+            assert_eq!(
+                ContextStore::from_entries_with_next_id(
+                    vec![(id2, c1.clone()), (id2, c1)],
+                    Some(id7)
+                ),
+                Err(ContextStoreError::DuplicateId(id2))
+            );
             Some(())
         })();
         assert_eq!(checked, Some(()));
