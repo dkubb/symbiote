@@ -141,11 +141,12 @@ into deterministic lints as soon as they earn their cost:
   lint suppressions fail automatically once fixed. For substantial inherited
   debt, keep an explicit finite allow-list while failing all new violations,
   and remove allow-list entries as soon as they stop firing.
-- **No silent fallback evasion**: never bypass `clippy::unwrap_used` or
-  `expect_used` (especially in tests) with silent `.ok().unwrap_or(dummy)`
-  fallbacks that turn invalid inputs into arbitrary defaults. Return `Result`
-  with `?` or fail loudly, and graduate recurring evasion patterns into
-  `dylint` checks.
+- **No silent fallback or error swallowing**: never swallow a fallible `Result`
+  (such as `EventLogStore::load_snapshot()` or domain `try_new` constructors)
+  with `.unwrap_or_default()`, `.unwrap_or(dummy)`, or `.ok().unwrap_or(...)`
+  in production code or tests to evade `clippy::unwrap_used` or mask invalid
+  state. Propagate errors with `?` or fail loudly, and graduate recurring
+  patterns into `cargo xtask verify` and `dylint` checks.
 - **Graduate custom preferences into `dylint`**: when a ratified preference or
   domain-specific invariant cannot be expressed cleanly via Rust types or
   built-in Clippy lints, implement it as a custom `dylint` lint.

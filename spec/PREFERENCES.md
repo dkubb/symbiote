@@ -46,7 +46,8 @@ Verus gates over time.
 - **Prefer `#[expect(..., reason = "...")]` over bare `#[allow(...)]`:** Use
     Rust 2024 `#[expect]` with an explicit reason so stale lint suppressions
     fail automatically once the underlying issue is removed.
-- **No silent fallback evasion:** Never bypass `clippy::unwrap_used` or
-    `expect_used` (especially in tests) with silent `.ok().unwrap_or(dummy)`
-    fallbacks that mask invalid inputs. Return `Result` with `?` or fail
-    loudly.
+- **No silent fallback or error swallowing:** Never swallow a fallible `Result`
+    (such as `EventLogStore::load_snapshot()` or domain `try_new` constructors)
+    with `.unwrap_or_default()`, `.unwrap_or(dummy)`, or `.ok().unwrap_or(...)`
+    in production code or tests to bypass `clippy::unwrap_used` or mask invalid
+    state. Propagate errors with `?` or fail loudly.
