@@ -1942,6 +1942,181 @@ fn rt_19_mark_in_doubt_guards_pending_report_and_worker_owned_jobs() {
     assert_eq!(checked, Some(()));
 }
 
+/// Bound to `spec/features/runtime.feature` (`@RT-20`).
+#[test]
+fn rt_20_recovered_unowned_cancel_observed_finalizes_to_cancelled_without_in_doubt() {
+    let checked = (|| -> Option<()> {
+        let wf = fan_out_join(
+            CapabilityId::const_new::<1>(),
+            vec![CapabilityId::const_new::<2>(), CapabilityId::const_new::<3>()],
+            CapabilityId::const_new::<4>(),
+        )
+        .ok()?;
+        let tag = GuardTag::const_new::<1>();
+        let j1 = JobId::const_new::<1>();
+        let j2 = JobId::const_new::<2>();
+        let j3 = JobId::const_new::<3>();
+
+        // 1. Run fork j1 to Succeeded so parallel branches j2 and j3 are created at capacity 1.
+        //    Move j2 into CancelObserved and crash before JobCancelled persists.
+        let mut before = new_coordinator(InMemoryPatternCatalog::new(), 1);
+        before.start_session(SessionId::const_new::<32>(), wf, Context::empty(), tag).ok()?;
+        tick_progressed(&mut before, 2);
+        before.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+        before.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job: j1,
+            outcome: tag,
+            context_delta: Vec::new(),
+            expansion: None,
+        });
+        tick_progressed(&mut before, 5);
+        assert_eq!(before.view().job(j2).map(|r| r.phase), Some(JobPhase::Submitted));
+        assert_eq!(before.view().job(j3).map(|r| r.phase), Some(JobPhase::Created));
+        before.worker_mut().reports.push_back(WorkerReport::Started { job: j2 });
+        tick_progressed(&mut before, 1);
+        before.request_cancel(j2).ok()?;
+        before.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged { job: j2 });
+        tick_progressed(&mut before, 1);
+        assert_eq!(before.view().job(j2).map(|r| r.phase), Some(JobPhase::CancelObserved));
+
+        // 2. Recover with WorkerJobOwnership::Owned -> delivers worker's TimedOut failure.
+        let mut owned_worker = DurableAckWorker::default();
+        owned_worker
+            .reports
+            .push_back(WorkerReport::Failed { job: j2, reason: FailureKind::TimedOut });
+        let mut owned_after = Coordinator::recover(
+            before.store().clone(),
+            InMemoryPatternCatalog::new(),
+            owned_worker,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            before.contexts().clone(),
+        )
+        .ok()?;
+        let timed_out = owned_after.tick().ok()?;
+        assert!(matches!(
+            timed_out,
+            TickOutcome::Progressed(ref acc)
+                if matches!(
+                    acc.payload(),
+                    Fact::JobFailed { job, reason: FailureKind::TimedOut, .. } if *job == j2
+                )
+        ));
+
+        // 3. Recover with WorkerJobOwnership::Unknown -> emits Fact::JobCancelled directly
+        //    without entering InDoubt, releases capacity 1, and lets queued sibling j3 submit.
+        let mut orphan_after = Coordinator::recover(
+            before.store().clone(),
+            InMemoryPatternCatalog::new(),
+            ScriptedWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            before.contexts().clone(),
+        )
+        .ok()?;
+        let cancelled = orphan_after.tick().ok()?;
+        assert!(matches!(
+            cancelled,
+            TickOutcome::Progressed(ref acc)
+                if matches!(acc.payload(), Fact::JobCancelled { job, .. } if *job == j2)
+        ));
+        assert_eq!(orphan_after.view().job(j2).map(|r| r.phase), Some(JobPhase::Cancelled));
+        assert_eq!(orphan_after.view().admission_count(), 0);
+        assert!(
+            !orphan_after
+                .view()
+                .event_log()
+                .accepted()
+                .iter()
+                .any(|acc| matches!(acc.payload(), Fact::JobInDoubt { .. }))
+        );
+        tick_progressed(&mut orphan_after, 1);
+        assert_eq!(orphan_after.view().job(j3).map(|r| r.phase), Some(JobPhase::Submitted));
+        assert_eq!(
+            ExecutionState::replay(orphan_after.store().accepted()).map(|st| st
+                .view()
+                .event_log()
+                .accepted()
+                .to_vec()),
+            Ok(orphan_after.view().event_log().accepted().to_vec())
+        );
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+/// Bound to `spec/features/runtime.feature` (`@RT-20`).
+#[test]
+fn rt_20_direct_record_retry_evidence_and_retry_job_completes_recovered_in_doubt_session() {
+    let checked = (|| -> Option<()> {
+        let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+        let init_ctx = Context::try_new(vec!["goal".to_owned()]).ok()?;
+        let tag = GuardTag::const_new::<1>();
+        let j1 = JobId::const_new::<1>();
+        let j2 = JobId::const_new::<2>();
+
+        let mut before = new_coordinator(InMemoryPatternCatalog::new(), 1);
+        before.start_session(SessionId::const_new::<33>(), wf, init_ctx, tag).ok()?;
+        tick_progressed(&mut before, 2);
+        before.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+        tick_progressed(&mut before, 1);
+        assert_eq!(before.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+
+        // Crash and recover with an empty unowned worker.
+        let mut after = Coordinator::recover(
+            before.store().clone(),
+            InMemoryPatternCatalog::new(),
+            ScriptedWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            before.contexts().clone(),
+        )
+        .ok()?;
+        let marked = after.tick().ok()?;
+        assert!(matches!(
+            marked,
+            TickOutcome::Progressed(ref acc)
+                if matches!(acc.payload(), Fact::JobInDoubt { job, .. } if *job == j1)
+        ));
+
+        // Production callers supply RetrySafetyEvidence directly via Coordinator::record_retry_evidence.
+        let evidence = RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<20>());
+        let recorded = after.record_retry_evidence(j1, evidence).ok()?;
+        assert!(matches!(
+            recorded.payload(),
+            Fact::RetryEvidenceRecorded { job, evidence: ev, .. }
+                if *job == j1 && *ev == evidence
+        ));
+        after.retry_job(j1, recorded.id()).ok()?;
+        tick_progressed(&mut after, 1);
+        after.worker_mut().reports.push_back(WorkerReport::Started { job: j2 });
+        after.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job: j2,
+            outcome: tag,
+            context_delta: vec!["direct-evidence-ok".to_owned()],
+            expansion: None,
+        });
+        tick_progressed(&mut after, 2);
+        let items = match after.tick().ok()? {
+            TickOutcome::Completed(toks) => {
+                after.contexts().get(*toks.first()?.data())?.items().to_vec()
+            }
+            _ => return None,
+        };
+        assert_eq!(items, vec!["goal".to_owned(), "direct-evidence-ok".to_owned()]);
+        assert_eq!(
+            ExecutionState::replay(after.store().accepted()).map(|st| st
+                .view()
+                .event_log()
+                .accepted()
+                .to_vec()),
+            Ok(after.view().event_log().accepted().to_vec())
+        );
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
 #[cfg(feature = "serde")]
 mod durable_persistence_scenarios {
     use std::fs;
@@ -2375,6 +2550,75 @@ mod durable_persistence_scenarios {
                 _ => return None,
             };
             assert_eq!(items, vec!["goal".to_owned(), "disk-retried".to_owned()]);
+            let live_accepted = after.view().event_log().accepted().to_vec();
+            drop(after);
+            let final_snap = persistence.open_event_log().ok()?.load_snapshot().ok()?;
+            assert_eq!(
+                ExecutionState::replay(&final_snap.accepted).map(|st| st
+                    .view()
+                    .event_log()
+                    .accepted()
+                    .to_vec()),
+                Ok(live_accepted)
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    /// Bound to `spec/features/runtime.feature` (`@RT-20`).
+    #[test]
+    fn rt_20_disk_session_persistence_recovers_orphaned_cancel_observed_to_cancelled() {
+        let dir = TempSessionDir::new("rt20-disk-cancel-observed");
+        let checked = (|| -> Option<()> {
+            let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+            let init_ctx = Context::try_new(vec!["goal".to_owned()]).ok()?;
+            let tag = GuardTag::const_new::<1>();
+            let j1 = JobId::const_new::<1>();
+
+            let persistence = SessionPersistence::open(dir.path()).ok()?;
+            let (ctx_log, contexts) = persistence.open_context_log::<String>().ok()?;
+            let mut before = Coordinator::with_context_sink(
+                persistence.open_event_log().ok()?,
+                InMemoryPatternCatalog::new(),
+                ScriptedWorker::default(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                contexts,
+                ctx_log,
+            );
+            before.start_session(SessionId::const_new::<34>(), wf, init_ctx, tag).ok()?;
+            assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            before.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+            assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            before.request_cancel(j1).ok()?;
+            before.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged { job: j1 });
+            assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            assert_eq!(before.view().job(j1).map(|r| r.phase), Some(JobPhase::CancelObserved));
+            drop(before);
+
+            let (reopened_ctx_log, reopened_contexts) =
+                persistence.open_context_log::<String>().ok()?;
+            let mut after = Coordinator::recover_with_context_sink(
+                persistence.open_event_log().ok()?,
+                InMemoryPatternCatalog::new(),
+                ScriptedWorker::default(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                reopened_contexts,
+                reopened_ctx_log,
+            )
+            .ok()?;
+            let cancelled = after.tick().ok()?;
+            assert!(matches!(
+                cancelled,
+                TickOutcome::Progressed(ref acc)
+                    if matches!(acc.payload(), Fact::JobCancelled { job, .. } if *job == j1)
+            ));
+            assert_eq!(after.view().job(j1).map(|r| r.phase), Some(JobPhase::Cancelled));
+            assert_eq!(after.view().admission_count(), 0);
+            assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Idle));
             let live_accepted = after.view().event_log().accepted().to_vec();
             drop(after);
             let final_snap = persistence.open_event_log().ok()?.load_snapshot().ok()?;

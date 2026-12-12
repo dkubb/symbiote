@@ -633,8 +633,10 @@ where
     ///    via [`Command::ReportFailure`] with [`FailureKind::CapabilityError`].
     /// 1. Poll one [`WorkerReport`] via [`WorkerPort::poll_durable_report`], admit or refuse
     ///    cleanly, and acknowledge via [`WorkerPort::acknowledge_report`] only after persistence.
-    /// 2. Reconcile any recovered `Submitted` or `Running` `Job` whose [`WorkerPort::job_ownership`]
-    ///    reports [`crate::WorkerJobOwnership::Unknown`] via [`Command::MarkInDoubt`].
+    /// 2. Reconcile any recovered `Submitted`, `Running`, or `CancelObserved` `Job` whose
+    ///    [`WorkerPort::job_ownership`] reports [`crate::WorkerJobOwnership::Unknown`] via
+    ///    [`Command::MarkInDoubt`] (`Submitted` or `Running`) or
+    ///    [`Command::ReportFailure`] with [`FailureKind::Cancelled`] (`CancelObserved`).
     /// 3. Admit an admissible pending `Splice` under the next strictly greater `RevisionId`,
     ///    or reject an inadmissible pending `Splice` once via [`Command::RejectSplice`].
     /// 4. Exit one ready child composite `ScopeInstance`.
@@ -675,8 +677,8 @@ where
             return self.admit_pending_worker_command(report_job, command);
         }
 
-        if let Some(job) = self.next_unowned_recovered_job() {
-            let accepted = self.apply_coordinator_command(Command::MarkInDoubt { job })?;
+        if let Some((job, command)) = self.next_unowned_recovered_job() {
+            let accepted = self.apply_coordinator_command(command)?;
             let _ = self.recovered_jobs.remove(&job);
             return Ok(TickOutcome::Progressed(accepted));
         }
@@ -731,15 +733,16 @@ where
         self.schedule_or_diagnose()
     }
 
-    fn next_unowned_recovered_job(&mut self) -> Option<JobId> {
+    fn next_unowned_recovered_job(&mut self) -> Option<(JobId, Command)> {
         let view = self.persisted.view();
-        self.recovered_jobs.retain(|job| {
-            matches!(
-                view.job(*job).map(|rec| rec.phase),
-                Some(JobPhase::Submitted | JobPhase::Running)
-            )
-        });
-        self.recovered_jobs.iter().copied().find(|&job| !self.worker.job_ownership(job).is_owned())
+        self.recovered_jobs.retain(|job| recovered_reconcile_command(view, *job).is_some());
+        self.recovered_jobs.iter().copied().find_map(|job| {
+            if self.worker.job_ownership(job).is_owned() {
+                None
+            } else {
+                recovered_reconcile_command(view, job).map(|cmd| (job, cmd))
+            }
+        })
     }
 
     fn admit_pending_worker_command(
@@ -853,14 +856,21 @@ where
     }
 }
 
+fn recovered_reconcile_command(view: ExecutionView<'_>, job: JobId) -> Option<Command> {
+    match view.job(job).map(|rec| rec.phase) {
+        Some(JobPhase::Submitted | JobPhase::Running) => Some(Command::MarkInDoubt { job }),
+        Some(JobPhase::CancelObserved) => {
+            Some(Command::ReportFailure { job, reason: FailureKind::Cancelled })
+        }
+        _ => None,
+    }
+}
+
 fn collect_recovered_active_jobs(view: ExecutionView<'_>) -> BTreeSet<JobId> {
     let mut active = BTreeSet::new();
     for accepted in view.event_log().accepted() {
         if let Fact::JobSubmitted { job, .. } = accepted.payload()
-            && matches!(
-                view.job(*job).map(|rec| rec.phase),
-                Some(JobPhase::Submitted | JobPhase::Running)
-            )
+            && recovered_reconcile_command(view, *job).is_some()
         {
             let _ = active.insert(*job);
         }
@@ -3995,6 +4005,108 @@ mod tests {
             assert_eq!(checked, Some(()));
         }
 
+        #[test]
+        fn recovered_coordinator_reconciles_unowned_cancel_observed_to_cancelled_without_in_doubt()
+        {
+            let checked = (|| -> Option<()> {
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+
+                let mut before = Coordinator::new(
+                    FailingStore::new(false, false, false),
+                    InMemoryPatternCatalog::new(),
+                    DurableMockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::new(),
+                );
+                before
+                    .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                    .ok()?;
+                assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                before.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                drop(before.request_cancel(j1).ok()?);
+                before.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged { job: j1 });
+                assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(before.view().job(j1).map(|r| r.phase), Some(JobPhase::CancelObserved));
+
+                // 1. Recover with worker still owning j1 -> stays Blocked in CancelObserved until
+                //    worker delivers its own terminal failure report (e.g. TimedOut).
+                let mut owned_after = Coordinator::recover(
+                    before.store().inner.clone(),
+                    InMemoryPatternCatalog::new(),
+                    before.worker().clone(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    before.contexts().clone(),
+                )
+                .ok()?;
+                assert_eq!(owned_after.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
+                assert_eq!(
+                    owned_after.view().job(j1).map(|r| r.phase),
+                    Some(JobPhase::CancelObserved)
+                );
+                owned_after
+                    .worker_mut()
+                    .reports
+                    .push_back(WorkerReport::Failed { job: j1, reason: FailureKind::TimedOut });
+                let timed_out = owned_after.tick().ok()?;
+                assert!(matches!(
+                    timed_out,
+                    TickOutcome::Progressed(ref acc)
+                        if matches!(
+                            acc.payload(),
+                            Fact::JobFailed { job, reason: FailureKind::TimedOut, .. } if *job == j1
+                        )
+                ));
+                assert_eq!(owned_after.view().admission_count(), 0);
+
+                // 2. Recover with fresh empty worker (WorkerJobOwnership::Unknown) and transient
+                //    store fault -> retries cleanly and emits Fact::JobCancelled directly without
+                //    ever entering InDoubt or violating ObservedCancellationForbidsSuccess.
+                let mut flaky_store = FailingStore::new(false, true, false);
+                flaky_store.inner = before.store().inner.clone();
+                let mut orphan_after = Coordinator::recover(
+                    flaky_store,
+                    InMemoryPatternCatalog::new(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    before.contexts().clone(),
+                )
+                .ok()?;
+                assert!(matches!(orphan_after.tick(), Err(RuntimeError::Store(_))));
+                assert_eq!(
+                    orphan_after.view().job(j1).map(|r| r.phase),
+                    Some(JobPhase::CancelObserved)
+                );
+
+                orphan_after.store_mut().fail_accept = false;
+                let cancelled = orphan_after.tick().ok()?;
+                assert!(matches!(
+                    cancelled,
+                    TickOutcome::Progressed(ref acc)
+                        if matches!(acc.payload(), Fact::JobCancelled { job, .. } if *job == j1)
+                ));
+                assert_eq!(orphan_after.view().job(j1).map(|r| r.phase), Some(JobPhase::Cancelled));
+                assert_eq!(orphan_after.view().admission_count(), 0);
+                assert!(
+                    !orphan_after
+                        .view()
+                        .event_log()
+                        .accepted()
+                        .iter()
+                        .any(|acc| matches!(acc.payload(), Fact::JobInDoubt { .. }))
+                );
+                assert_eq!(orphan_after.tick().map(|o| o.kind()), Ok(TickKind::Idle));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
         mod mark_in_doubt {
             use super::*;
 
@@ -4268,8 +4380,8 @@ mod proptests {
     use symbiote_context::{Context, ContextStore};
     use symbiote_event_log::EventId;
     use symbiote_kernel::{
-        CapabilityId, ExecutionState, Fact, JobId, JobPhase, RetrySafetyEvidence, RetryWitnessId,
-        SessionId,
+        CapabilityId, ExecutionState, Fact, FailureKind, JobId, JobPhase, RetrySafetyEvidence,
+        RetryWitnessId, SessionId,
     };
     use symbiote_petri::GuardTag;
     use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
@@ -4619,6 +4731,89 @@ mod proptests {
                                 prop_assert!(completed);
                             }
                         }
+                        prop_assert_eq!(
+                            ExecutionState::replay(after.store().accepted())
+                                .map(|st| st.view().event_log().accepted().to_vec()),
+                            Ok(after.view().event_log().accepted().to_vec())
+                        );
+                    }
+                }
+            }
+
+            #[test]
+            fn recovered_cancel_observed_reconciles_to_cancelled_when_unowned_or_waits_when_owned(
+                cap_raw in 1u16..=64,
+                retain_worker in any::<bool>(),
+            ) {
+                if let Ok(cap) = CapabilityId::try_new(cap_raw)
+                    && let Ok(wf) = sequence(vec![cap])
+                {
+                    let tag = GuardTag::const_new::<1>();
+                    let j1 = JobId::const_new::<1>();
+                    let mut before = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::new(),
+                        PropDurableWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::<u16>::new(),
+                    );
+                    prop_assert!(before.start_session(
+                        SessionId::const_new::<1>(),
+                        wf,
+                        Context::empty(),
+                        tag,
+                    ).is_ok());
+                    prop_assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    prop_assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    prop_assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    prop_assert!(before.request_cancel(j1).is_ok());
+                    // Replace queued Succeeded with CancelAcknowledged so Job enters CancelObserved.
+                    before.worker_mut().reports.clear();
+                    before
+                        .worker_mut()
+                        .reports
+                        .push_back(WorkerReport::CancelAcknowledged { job: j1 });
+                    prop_assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    prop_assert_eq!(
+                        before.view().job(j1).map(|r| r.phase),
+                        Some(JobPhase::CancelObserved)
+                    );
+
+                    let mut recovered_worker = PropDurableWorker::default();
+                    if retain_worker {
+                        recovered_worker.owned = true;
+                        recovered_worker.reports.push_back(WorkerReport::Failed {
+                            job: j1,
+                            reason: FailureKind::TimedOut,
+                        });
+                    }
+                    let recovered = Coordinator::recover(
+                        before.store().clone(),
+                        InMemoryPatternCatalog::new(),
+                        recovered_worker,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        before.contexts().clone(),
+                    );
+                    prop_assert!(recovered.is_ok());
+                    if let Ok(mut after) = recovered {
+                        let outcome = after.tick();
+                        prop_assert_eq!(outcome.as_ref().map(TickOutcome::kind), Ok(TickKind::Progressed));
+                        let expected_phase = if retain_worker {
+                            JobPhase::Failed
+                        } else {
+                            JobPhase::Cancelled
+                        };
+                        prop_assert_eq!(after.view().job(j1).map(|r| r.phase), Some(expected_phase));
+                        prop_assert_eq!(after.view().admission_count(), 0);
+                        let saw_in_doubt = after
+                            .view()
+                            .event_log()
+                            .accepted()
+                            .iter()
+                            .any(|acc| matches!(acc.payload(), Fact::JobInDoubt { .. }));
+                        prop_assert!(!saw_in_doubt);
                         prop_assert_eq!(
                             ExecutionState::replay(after.store().accepted())
                                 .map(|st| st.view().event_log().accepted().to_vec()),

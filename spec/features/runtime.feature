@@ -195,3 +195,14 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       When a caller invokes Coordinator::mark_in_doubt for that Job
       Then Coordinator fails closed with PendingWorkerReport or WorkerStillOwnsJob without mutating the JobPhase
       And the subsequent Coordinator::tick persists the buffered WorkerReport::Succeeded and completes the Session with replay parity
+
+  Rule: Coordinator reconciles unowned recovered CancelObserved Jobs to Cancelled and supports direct RetrySafetyEvidence ingress
+
+    @RT-20
+    Scenario: Recovered unowned CancelObserved Jobs finalize to Fact::JobCancelled without entering InDoubt while direct record_retry_evidence authorizes InDoubt retries
+      Given a Session whose Running Job enters CancelObserved after request_cancel and WorkerReport::CancelAcknowledged before a crash
+      When Coordinator recovers with WorkerJobOwnership::Owned
+      Then Coordinator::tick preserves CancelObserved until the worker delivers its terminal failure report
+      When Coordinator recovers with WorkerJobOwnership::Unknown on InMemoryEventLogStore or on-disk SessionPersistence
+      Then Coordinator::tick emits Fact::JobCancelled directly without entering InDoubt or violating ObservedCancellationForbidsSuccess and releases admission capacity
+      And when an orphaned Running Job enters InDoubt on recovery, invoking Coordinator::record_retry_evidence and Coordinator::retry_job directly completes the Session with replay parity
