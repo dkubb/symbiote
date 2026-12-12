@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use symbiote_context::{Context, ContextId, ContextStore};
-use symbiote_event_log::{Accepted, CausalDepth, DEFAULT_MAX_EVENTS, EventId, EventLog};
+use symbiote_event_log::{Accepted, CausalDepth, DEFAULT_MAX_EVENTS, EventId, EventLog, Proposal};
 use symbiote_kernel::Fact;
 
 use crate::event_store::{ContextStoreSink, EventLogSnapshot, EventLogStore, StoreError};
@@ -70,10 +70,8 @@ enum EventLogLine {
 }
 
 struct ReplayedLog {
-    accepted: Vec<Accepted<Fact>>,
-    accepted_ids: BTreeSet<EventId>,
+    causal_log: EventLog<Fact>,
     rejected: Vec<(EventId, String)>,
-    rejected_ids: BTreeSet<EventId>,
     rejected_reason_bytes: usize,
     committed_len: u64,
 }
@@ -81,10 +79,8 @@ struct ReplayedLog {
 impl ReplayedLog {
     const fn empty() -> Self {
         Self {
-            accepted: Vec::new(),
-            accepted_ids: BTreeSet::new(),
+            causal_log: EventLog::new(),
             rejected: Vec::new(),
-            rejected_ids: BTreeSet::new(),
             rejected_reason_bytes: 0,
             committed_len: 0,
         }
@@ -108,10 +104,8 @@ pub struct FileEventLogStore {
     max_line_bytes: usize,
     max_rejected_events: usize,
     max_rejected_reason_bytes: usize,
-    accepted: Vec<Accepted<Fact>>,
-    accepted_ids: BTreeSet<EventId>,
+    causal_log: EventLog<Fact>,
     rejected: Vec<(EventId, String)>,
-    rejected_ids: BTreeSet<EventId>,
     rejected_reason_bytes: usize,
 }
 
@@ -159,10 +153,8 @@ impl FileEventLogStore {
             max_line_bytes: MAX_EVENT_LOG_LINE_BYTES,
             max_rejected_events: MAX_REJECTED_EVENTS,
             max_rejected_reason_bytes: MAX_REJECTED_REASON_TOTAL_BYTES,
-            accepted: replayed.accepted,
-            accepted_ids: replayed.accepted_ids,
+            causal_log: replayed.causal_log,
             rejected: replayed.rejected,
-            rejected_ids: replayed.rejected_ids,
             rejected_reason_bytes: replayed.rejected_reason_bytes,
         })
     }
@@ -205,7 +197,7 @@ impl FileEventLogStore {
             TrailingLinePolicy::IgnoreIncomplete,
         )?;
         Ok(EventLogSnapshot {
-            accepted: replayed.accepted,
+            accepted: replayed.causal_log.accepted().to_vec(),
             rejected: replayed.rejected.into_iter().map(|(id, _)| id).collect(),
         })
     }
@@ -267,7 +259,7 @@ impl FileEventLogStore {
     #[inline]
     #[must_use]
     pub fn accepted(&self) -> &[Accepted<Fact>] {
-        &self.accepted
+        self.causal_log.accepted()
     }
 
     /// Borrow all durably persisted `(EventId, reason)` refusal pairs in append order.
@@ -281,7 +273,7 @@ impl FileEventLogStore {
     #[inline]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.accepted.is_empty() && self.rejected.is_empty()
+        self.causal_log.is_empty() && self.rejected.is_empty()
     }
 
     /// Return `true` when a failed write rollback poisoned this store against further mutations.
@@ -295,7 +287,7 @@ impl FileEventLogStore {
 impl EventLogStore for FileEventLogStore {
     fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
         Ok(EventLogSnapshot {
-            accepted: self.accepted.clone(),
+            accepted: self.causal_log.accepted().to_vec(),
             rejected: self.rejected.iter().map(|(id, _)| *id).collect(),
         })
     }
@@ -303,21 +295,45 @@ impl EventLogStore for FileEventLogStore {
     fn persist_accepted(&mut self, event: &Accepted<Fact>) -> Result<(), StoreError> {
         self.ensure_not_poisoned()?;
         let id = event.id();
-        if self.accepted_ids.contains(&id) || self.rejected_ids.contains(&id) {
+        if self.causal_log.contains_accepted(id) || self.causal_log.contains_rejected(id) {
             return Err(StoreError::DuplicateEvent(id));
         }
-        self.persist_line(&EventLogLineRef::Accepted { event })?;
-        let _ = self.accepted_ids.insert(id);
-        self.accepted.push(event.clone());
+        let expected_depth = event.depth();
+        let path = &self.path;
+        let max_line_bytes = self.max_line_bytes;
+        let file = &mut self.file;
+        let committed_len = &mut self.committed_len;
+        let poisoned_reason = &mut self.poisoned_reason;
+        drop(self.causal_log.admit_with_persist(
+            Proposal::new(id, event.payload().clone()),
+            |_, _| Ok::<(), core::convert::Infallible>(()),
+            |decision| match decision {
+                Ok(validated) => {
+                    if validated.depth() != expected_depth {
+                        return Err(StoreError::Backend(format!(
+                            "causal depth mismatch for {id} in `{}`: expected {}, got {expected_depth}",
+                            path.display(),
+                            validated.depth(),
+                        )));
+                    }
+                    let line = encode_jsonl_line(&EventLogLineRef::Accepted { event }, max_line_bytes)?;
+                    append_file_bytes(file, committed_len, poisoned_reason, path, &line)
+                }
+                Err((_, refusal)) => Err(StoreError::Backend(format!(
+                    "invalid causal event {id} in `{}`: {refusal}",
+                    path.display(),
+                ))),
+            },
+        )?);
         Ok(())
     }
 
     fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
         self.ensure_not_poisoned()?;
-        if self.accepted_ids.contains(&id) {
+        if self.causal_log.contains_accepted(id) {
             return Err(StoreError::DuplicateEvent(id));
         }
-        if self.rejected_ids.contains(&id) {
+        if self.causal_log.contains_rejected(id) {
             return Ok(());
         }
         let next_reason_bytes = check_rejected_bounds(
@@ -328,10 +344,33 @@ impl EventLogStore for FileEventLogStore {
             self.max_rejected_reason_bytes,
         )?;
         self.persist_line(&EventLogLineRef::Rejected { id, reason })?;
-        let _ = self.rejected_ids.insert(id);
+        let _ = self.causal_log.record_rejected(id);
         self.rejected.push((id, reason.to_owned()));
         self.rejected_reason_bytes = next_reason_bytes;
         Ok(())
+    }
+}
+
+fn append_file_bytes(
+    file: &mut LockedFile,
+    committed_len: &mut u64,
+    poisoned_reason: &mut Option<String>,
+    path: &Path,
+    line: &[u8],
+) -> Result<(), StoreError> {
+    match append_with_rollback(file.as_file_mut(), *committed_len, path, |f| {
+        f.write_all(line).and_then(|()| f.sync_data())
+    }) {
+        Ok(()) => {
+            *committed_len =
+                committed_len.saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX));
+            Ok(())
+        }
+        Err(AppendRollbackError::RolledBack(err)) => Err(err),
+        Err(AppendRollbackError::Poisoned(err)) => {
+            *poisoned_reason = Some(err.to_string());
+            Err(err)
+        }
     }
 }
 
@@ -488,7 +527,6 @@ fn parse_event_log_reader_with_policy<R: BufRead>(
     trailing_policy: TrailingLinePolicy,
 ) -> Result<ReplayedLog, StoreError> {
     let mut replayed = ReplayedLog::empty();
-    let mut causal_log: EventLog<Fact> = EventLog::new();
     let mut line_num = 0usize;
 
     while let Some(line) =
@@ -505,8 +543,8 @@ fn parse_event_log_reader_with_policy<R: BufRead>(
         })?;
         match parsed {
             EventLogLine::Accepted { event } => {
-                if replayed.accepted_ids.contains(&event.id)
-                    || replayed.rejected_ids.contains(&event.id)
+                if replayed.causal_log.contains_accepted(event.id)
+                    || replayed.causal_log.contains_rejected(event.id)
                 {
                     return Err(StoreError::Backend(format!(
                         "duplicate event id {} in `{}` line {line_num}",
@@ -514,8 +552,10 @@ fn parse_event_log_reader_with_policy<R: BufRead>(
                         path.display()
                     )));
                 }
-                let restored =
-                    causal_log.restore_accepted(event.id, event.payload).map_err(|refusal| {
+                let restored = replayed
+                    .causal_log
+                    .restore_accepted(event.id, event.payload)
+                    .map_err(|refusal| {
                         StoreError::Backend(format!(
                             "invalid causal event {} in `{}` line {line_num}: {refusal}",
                             event.id,
@@ -531,11 +571,11 @@ fn parse_event_log_reader_with_policy<R: BufRead>(
                         event.depth
                     )));
                 }
-                let _ = replayed.accepted_ids.insert(event.id);
-                replayed.accepted.push(restored);
             }
             EventLogLine::Rejected { id, reason } => {
-                if replayed.accepted_ids.contains(&id) || replayed.rejected_ids.contains(&id) {
+                if replayed.causal_log.contains_accepted(id)
+                    || replayed.causal_log.contains_rejected(id)
+                {
                     return Err(StoreError::Backend(format!(
                         "duplicate rejected event id {id} in `{}` line {line_num}",
                         path.display()
@@ -548,8 +588,7 @@ fn parse_event_log_reader_with_policy<R: BufRead>(
                     limits.rejected_events,
                     limits.rejected_reason_bytes,
                 )?;
-                let _ = causal_log.record_rejected(id);
-                let _ = replayed.rejected_ids.insert(id);
+                let _ = replayed.causal_log.record_rejected(id);
                 replayed.rejected.push((id, reason));
             }
         }
@@ -1540,6 +1579,124 @@ mod tests {
                     reopened.persist_accepted(&ev_conflict),
                     Err(StoreError::DuplicateEvent(ev_conflict.id()))
                 );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn rejects_missing_cause_child_without_writing() {
+            let checked = (|| -> Option<()> {
+                let (ev1, ev2) = sample_two_accepted()?;
+                let dir = TempSessionDir::new("event-log-foreign-causal").ok()?;
+                let mut store = FileEventLogStore::open(dir.path()).ok()?;
+
+                assert!(matches!(
+                    store.persist_accepted(&ev2),
+                    Err(StoreError::Backend(msg)) if msg.contains("invalid causal event")
+                ));
+                assert!(store.is_empty());
+                assert_eq!(fs::metadata(store.path()).ok()?.len(), 0);
+
+                assert_eq!(store.persist_accepted(&ev1), Ok(()));
+                assert_eq!(store.persist_accepted(&ev2), Ok(()));
+                drop(store);
+                let reopened = FileEventLogStore::open(dir.path()).ok()?;
+                assert_eq!(reopened.accepted(), &[ev1, ev2]);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        fn mint_root_and_child(
+            root_id: EventId,
+            child_id: EventId,
+        ) -> Option<(Accepted<Fact>, Accepted<Fact>)> {
+            let p1 = PlaceId::const_new::<1>();
+            let p2 = PlaceId::const_new::<2>();
+            let t1 = TransitionId::const_new::<1>();
+            let wf = WorkflowNet::try_new(
+                PetriNet::try_new(
+                    vec![p1, p2],
+                    vec![
+                        Transition::try_atomic(
+                            t1,
+                            vec![InputPort::dependency(p1, None)],
+                            vec![p2],
+                            CapabilityId::const_new::<1>(),
+                        )
+                        .ok()?,
+                    ],
+                )
+                .ok()?,
+                p1,
+                p2,
+                Vec::new(),
+            )
+            .ok()?;
+
+            let mut state = ExecutionState::new();
+            let root = state
+                .apply(Proposal::new(
+                    root_id,
+                    Command::StartSession {
+                        session: SessionId::const_new::<1>(),
+                        workflow: wf,
+                        initial_context_id: ContextId::const_new::<1>(),
+                        entry_outcome: GuardTag::const_new::<1>(),
+                    },
+                ))
+                .ok()?;
+            let child = state
+                .apply(Proposal::new(
+                    child_id,
+                    Command::CreateJob {
+                        scope: ROOT_SCOPE_ID,
+                        job: JobId::const_new::<1>(),
+                        transition: t1,
+                        selected_indices: vec![0],
+                    },
+                ))
+                .ok()?;
+            Some((root, child))
+        }
+
+        #[test]
+        fn rejects_depth_mismatch_and_non_monotonic_clock_without_writing() {
+            let checked = (|| -> Option<()> {
+                let (dest_root, dest_child) = mint_root_and_child(
+                    EventId::try_new(1, 5).ok()?,
+                    EventId::try_new(2, 1).ok()?,
+                )?;
+                let (_, foreign_depth_child) = mint_root_and_child(
+                    EventId::try_new(2, 1).ok()?,
+                    EventId::try_new(2, 2).ok()?,
+                )?;
+                let (_, foreign_clock_child) = mint_root_and_child(
+                    EventId::try_new(2, 1).ok()?,
+                    EventId::try_new(1, 4).ok()?,
+                )?;
+
+                let dir = TempSessionDir::new("event-log-depth-clock").ok()?;
+                let mut store = FileEventLogStore::open(dir.path()).ok()?;
+                assert_eq!(store.persist_accepted(&dest_root), Ok(()));
+                assert_eq!(store.persist_accepted(&dest_child), Ok(()));
+                let committed_bytes = fs::metadata(store.path()).ok()?.len();
+
+                assert!(matches!(
+                    store.persist_accepted(&foreign_depth_child),
+                    Err(StoreError::Backend(msg)) if msg.contains("causal depth mismatch")
+                ));
+                assert!(matches!(
+                    store.persist_accepted(&foreign_clock_child),
+                    Err(StoreError::Backend(msg)) if msg.contains("invalid causal event")
+                ));
+                assert_eq!(store.accepted(), &[dest_root.clone(), dest_child.clone()]);
+                assert_eq!(fs::metadata(store.path()).ok()?.len(), committed_bytes);
+                drop(store);
+
+                let reopened = FileEventLogStore::open(dir.path()).ok()?;
+                assert_eq!(reopened.accepted(), &[dest_root, dest_child]);
                 Some(())
             })();
             assert_eq!(checked, Some(()));
