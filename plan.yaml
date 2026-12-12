@@ -396,14 +396,15 @@ tasks:
 - id: T-BUG-KERNEL-CODEX
   title: 'Fix Codex kernel/petri findings: factorial matching, replay integrity, revision exhaustion, PETRI-10'
   description: 'Confirmed High/Medium findings from Codex (gpt-6.3-astra) trailing review: (1) replace factorial 20! backtracking in search_matching_indices (kernel/state.rs:1996-2025) with polynomial per-place multiplicity/guarded-demand check + reservation selection; (2) add ExecutionState::replay_with_max_events and verify reconstructed Accepted<Fact> matches recorded causal_depth (kernel/state.rs:368-382); (3) add SpliceRejectionReason::RevisionSpaceExhausted and include revision availability in Verus check_expansion_resolution (kernel/state.rs:1070-1135, proofs.rs:626-660); (4) tighten PETRI-10 commutation contract for canonical Marking and prove exact fresh-ID allocation cardinality in symbiote-petri/src/proofs.rs:490-499 eliminating fallback to original IDs.'
-  status: active
+  status: completed
   assignee: antigravity:worker-bug-kernel-codex
   depends_on:
   - T-BUG-COMPOSITE-JOIN-OVERFLOW
   git_branch: dkubb/fix/kernel-codex
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-kernel-codex
-  git_base_revision: c4b27cf5eb4b9b72c9369f4e6f11e2e4051dac2a
-  git_head_revision: c4b27cf5eb4b9b72c9369f4e6f11e2e4051dac2a
+  git_base_revision: 6fce561c4d8f1ed4e26919bfb84ccb5e6c077fda
+  git_head_revision: 4ee3bb4182e387a2595146f1c9bf514352027a78
+  evidence: 'HEAD 4ee3bb4182e387a2595146f1c9bf514352027a78: 6 atomic commits replacing factorial find_matching_indices with polynomial guard-reservation matcher, enforcing CausalDepth + replay_with_max_events, proving RevisionSpaceExhausted Verus law (kernel 226 verified), tightening PETRI-10 commutation, and proving fresh-ID pigeonhole cardinality (petri 83 verified, eliminating all 5 unwrap_or fallbacks); 662 total Verus proofs/0 errors; petri 100% cov & 0 primitive-audit findings; cargo xtask ci + deny PASS.'
 - id: T-BUG-RUNTIME-CODEX
   title: 'Fix Codex runtime/adapter/app findings: recovery context check, dispatch leak, report guards, bounds'
   description: 'Confirmed High/Medium/Low findings from Codex (gpt-6.3-astra) trailing review: (1) verify all EventLog-referenced ContextIds exist in ContextStore during Coordinator::recover (fail closed before interning); (2) make translate_worker_success fallible so MissingContext propagates while retaining pending_report; (3) emit terminal FailureKind::CapabilityError on definite WorkerError::DispatchRejected so Submitted admission capacity cannot leak; (4) guard worker-originated WorkerReport::Failed to admitted phases only (never killing Created jobs); (5) treat EventLog CapacityExceeded as terminal RuntimeError preserving pending_report; (6) align CommandStdin vs HttpBody curl framing bound, validate responses_url() eagerly in OpenResponsesConfig, and raise ScopeRollupList bound / handle multiple exit tokens in apps/symbiote.'
