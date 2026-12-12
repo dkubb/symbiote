@@ -1,0 +1,72 @@
+Feature: Plan YAML to Validated WorkflowNet Compilation
+
+  Rule: Plan domain types and closed sets enforce bounded invariants
+
+    @PLAN-01
+    Scenario: Plan domain wrappers and closed sets enforce bounds and wire values
+      Given bounded PlanYaml, TaskId, TaskTitle, TaskDescription, TaskBranch, TaskWorktreePath, and TaskAssignee inputs
+      And closed sets TaskStatus, PlanFilter, and PlanStepKind
+      When domain construction and closed-set parsing run
+      Then valid inputs normalize and succeed within byte and alphabet bounds
+      And empty, oversized, or disallowed inputs fail closed
+      And every closed-set variant round-trips across wire strings and indices
+
+  Rule: TaskGraph enforces strict acyclic DAG invariants and subgraph filtering
+
+    @PLAN-02
+    Scenario: TaskGraph rejects duplicate IDs, self-dependencies, unknown dependencies, and cycles
+      Given task lists containing duplicate TaskId values, self-dependencies, duplicate dependencies, unknown dependencies, or a dependency cycle
+      When TaskGraph validation runs on each task list
+      Then validation fails closed with the matching TaskGraphError variant
+
+    @PLAN-03
+    Scenario: TaskGraph::filter extracts deterministic All, Runnable, and PendingOnly subgraphs
+      Given a validated TaskGraph with Completed, Active, Pending, and Error tasks connected by dependencies
+      When TaskGraph::filter runs for All, Runnable, and PendingOnly
+      Then All retains every PlanTask and every dependency
+      And Runnable retains Active and Pending tasks whose prerequisites are Completed or Runnable while excluding Error-blocked tasks
+      And PendingOnly retains Pending tasks whose prerequisites are Completed or PendingOnly while excluding Active-blocked and Error-blocked tasks
+
+  Rule: Pure-Rust YAML parsing enforces the strict dag-chart plan schema
+
+    @PLAN-04
+    Scenario: parse_plan_yaml parses valid dag-chart YAML and fails closed on invalid input
+      Given valid YAML containing plain, single-quoted, double-quoted, and block scalars plus depends_on and git_prerequisites
+      And invalid YAML missing tasks or containing unknown fields, duplicate fields, or syntax errors
+      When parse_plan_yaml runs on each document
+      Then valid YAML produces a topologically ordered TaskGraph preserving all task fields
+      And every malformed or unknown-field YAML document fails closed with PlanParseError
+
+  Rule: CompiledPlan produces a conflict-resolved WorkflowNet and complete TaskBinding catalog
+
+    @PLAN-05
+    Scenario: Single-root single-leaf diamond TaskGraph compiles with zero synthetic transitions
+      Given a diamond TaskGraph with one root, two parallel middle tasks, and one join leaf
+      When TaskGraph::compile runs with PlanFilter::All
+      Then CompiledPlan builds a validated WorkflowNet with 6 places, 4 transitions, and zero synthetic fork or join transitions
+      And every internal dependency edge owns a dedicated Place guaranteeing ConflictsResolved
+      And the join leaf reads its Dependency input ports in declared depends_on order
+
+    @PLAN-06
+    Scenario: Multi-root multi-leaf TaskGraph inserts PlanFork and PlanJoin with deterministic bindings
+      Given a TaskGraph with multiple roots and multiple leaves
+      When TaskGraph::compile runs with PlanFilter::All
+      Then CompiledPlan inserts PlanFork on CAP_PLAN_FORK and PlanJoin on CAP_PLAN_JOIN
+      And every atomic Transition CapabilityId maps 1:1 to a TaskBinding with deterministic canonical topological IDs
+      And TaskBinding::kind distinguishes synthetic PlanFork and PlanJoin transitions from Task transitions
+
+    @PLAN-07
+    Scenario: Compilation rejects empty subgraphs and Petri capacity overflows fail-closed
+      Given a TaskGraph with zero matching tasks under PlanFilter::Runnable and oversized DAGs exceeding Petri capacity bounds
+      When TaskGraph::compile runs on each case
+      Then empty subgraphs fail with EmptySubgraph
+      And oversized DAGs fail closed with PlaceLimitExceeded, TransitionLimitExceeded, InputPortLimitExceeded, or OutputPortLimitExceeded
+
+  Rule: Live repository plan.yaml compiles and executes end-to-end
+
+    @PLAN-08
+    Scenario: Repository plan.yaml parses, compiles, and fires from entry to exit
+      Given the repository live plan.yaml document
+      When parse_plan_yaml parses plan.yaml and TaskGraph::compile compiles Runnable and All subgraphs
+      Then both compiled WorkflowNets pass WorkflowNet validation with complete TaskBinding catalogs
+      And firing every Transition in topological order delivers one Token to exit with zero residual Tokens elsewhere
