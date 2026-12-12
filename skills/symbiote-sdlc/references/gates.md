@@ -12,14 +12,15 @@ commit, PR handoff, or periodic drift audit.
 | **`provisional` / `[WIP]` checkpoint** (exploratory or in-progress commit on an unshared task branch) | Fast dev loop only: `cargo xtask fmt-check`, `cargo xtask check`, `cargo xtask lint`, targeted `cargo xtask test`, `cargo xtask docs` (if Markdown changed). | `coverage`, `rti --mutate`, `rti-all`, `mutants`, `dst`, `fuzz`. |
 | **`publishable` commit** (every retained atomic commit ready for publication) | 1. Fast dev loop: `cargo xtask fmt-check`, `cargo xtask lint`, `cargo xtask verify`, `cargo xtask docs` (if Markdown changed). 2. Formal checks: `cargo xtask verus` (if domain types or proofs changed) and sparing Lean check (if Lean changed). 3. Diff-scoped RTI: `cargo xtask rti` (or `"$RTI_BIN" --coverage --mutate`) on added/changed production functions (0 survivors). | Full-workspace `rti-all`, full-workspace `mutants`, `dst`, `fuzz` (unless explicitly requested). |
 | **Pre-push / PR / milestone `HEAD` gate** (branch ready to push or integrate into `main`) | Full `HEAD` bar: `cargo xtask ci`, `cargo xtask coverage` (enforcing 100.00% 4-axis with non-zero exit on misses), `cargo xtask doc-build`, `cargo xtask deny`, `cargo xtask verus`, sparing Lean (where adopted), zero `[WIP]` commits, valid `Task:` trailers, and reconciled `plan.yaml`. | Heavy fuzzing or full-workspace mutation sweeps inside `cargo xtask ci`. |
-| **Periodic / explicit deep audit** (drift check, release hardening, or requested audit) | `cargo xtask rti-all`, `cargo xtask mutants`, `cargo xtask dst`, `cargo xtask fuzz` (and `verus-mutants` or Lean mutation where adopted). | Never run on every edit or wire into ordinary `cargo xtask ci`. |
+| **Periodic / explicit deep audit** (drift check, DST plateau check, release hardening, or requested audit) | `cargo xtask rti-all`, `cargo xtask mutants`, `cargo xtask dst`, `cargo xtask dst-cov` (isolated target dir to measure DST coverage plateaus), `cargo xtask fuzz` (and `verus-mutants` or Lean mutation where adopted). | Never run on every edit or wire into ordinary `cargo xtask ci`. |
 
 Rules:
 
 - **Gate honesty**: a command is only a gate when it exits non-zero on
-  threshold violation (for example, `cargo xtask coverage` must parse
-  `--json --summary-only` and fail on any missed region, function, line, or
-  branch rather than only printing a summary).
+  threshold violation by default (for example, `cargo xtask coverage` must
+  parse `--json --summary-only` and fail non-zero on any missed region,
+  function, line, or branch by default, requiring an explicit opt-in flag for
+  any temporary ratified relaxation).
 - **Completion evidence**: every `publishable` task's `plan.yaml` evidence must
   report exact executed results for `ci`, 4-axis `coverage`, `verus`, and
   diff-scoped `rti` (0 survivors), or cite an explicit ratified exception.
