@@ -779,10 +779,14 @@ tasks:
 - id: T-BUG-RESUME-BASE-PATH
   title: Pin canonical execution base directory on run-plan resume and fix CLI diagnostics
   description: 'Astra Deep Audit High #2 + CLI diagnostics + Verin-Comparison Ledger + Codex Pass 13: (1) canonicalize/pin the execution base directory before route creation and plan_bindings.json comparison so resuming a relative plan.yaml from a different working directory fails closed instead of running tasks in the wrong workspace, AND ensure unmatched/spliced CLI jobs never inherit an arbitrary process CWD under WorkspaceWrite (pin to canonical base dir or fail closed); (2) fix the symbiote run stuck diagnostic wording when root exited with an active side branch; (3) stop echoing dummy inline secret values in CLI parse error messages and stop echoing raw rejected provider payload content into stderr NDJSON diagnostics; (4) fix JobFailed fallback telemetry wording so pre-dispatch ValidationRejected (e.g. context join overflow) is not mislabeled as output validation failure; (5) replace panicking println!/eprintln! in apps/symbiote/src/main.rs with fallible writes and explicit broken-pipe exit policy.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: active
+  assignee: antigravity:worker-resume-base-path
   depends_on:
   - T-DOGFOOD-CLI-UX
+  git_branch: dkubb/fix/resume-base-path
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-resume-base-path
+  git_base_revision: 1e5302096273e7dddc043548fc0e1d20d4cb0449
+  git_head_revision: 1e5302096273e7dddc043548fc0e1d20d4cb0449
 - id: T-BUG-WORKER-POLL-AND-IO-PARITY
   title: Preserve live process ownership across poll I/O errors and align sync vs concurrent runner bounds
   description: 'Astra Deep Audit High #3 + Finding #7 + Codex Pass 13 + Codex --output-schema: (1) separate uncertain try_wait I/O failures from confirmed process exit in ConcurrentCliWorkerPort (Running/Stopping/Exited) so failed kill() followed by a poll I/O error never drops the live handle or releases scheduler capacity; (2) align synchronous StdProcessRunner::run and concurrent StdSpawnedProcess on exact MAX_PROCESS_OUTPUT_BYTES (4 MiB), broken-pipe stdin errors, and consistent ProcessError::IoFailed failure classification (not spawn_failed vs poll_failed); (3) fix CurlHttpTransport prepare_threaded delegation; (4) wire codex exec --output-schema <FILE> using an exclusively owned RAII temp JSON schema file (from provider_response_json_schema(), compatible with OpenAI strict schema rules) and reserve --json-schema, --json-schema=*, --output-schema, and --output-schema=* in ExtraCliArgs; (5) tighten CliFailureDiagnostic so contradictory (class, exit) states are unrepresentable, reject embedded newlines in CliFailureSummary, and evict oldest recorded diagnostics (FIFO) rather than lowest JobId.'
