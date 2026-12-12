@@ -10,12 +10,13 @@ use symbiote_petri::{
 };
 
 use crate::domain::{
-    CapabilityId, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase, KernelToken, ROOT_SCOPE_ID,
-    RetrySafetyEvidence, RevisionId, ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId,
+    CapabilityId, ExpansionState, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase, KernelToken,
+    ROOT_SCOPE_ID, RetrySafetyEvidence, RevisionId, ScopeDrainState, ScopeInstanceId,
+    ScopeOutputState, SessionId, SpliceAdmissibility, SpliceRejectionReason,
 };
 use crate::proofs::{
-    LifecycleAction, ScopeAction, ScopeRole, check_phase_transition,
-    check_revision_strictly_increasing, check_scope_action,
+    ExpansionAction, LifecycleAction, ScopeAction, ScopeRole, check_expansion_resolution,
+    check_phase_transition, check_revision_strictly_increasing, check_scope_action,
 };
 use crate::protocol::{
     Command, CreatedJobSummary, Fact, JobRecord, KernelError, ReadyTransition, ScopeRollup,
@@ -38,6 +39,7 @@ struct ScopeState {
     prior_workflows: BTreeMap<RevisionId, WorkflowNet<CapabilityId, GuardTag>>,
     marking: Marking<KernelToken>,
     latest_structural_event: EventId,
+    rejected_splices_at_current_revision: BTreeSet<EventId>,
     output_state: ScopeOutputState,
 }
 
@@ -150,6 +152,10 @@ enum TransitionEffect {
         job: JobId,
     },
     AdmitSplice(AdmitSpliceEffect),
+    RejectSplice {
+        scope: ScopeInstanceId,
+        source_result_event: EventId,
+    },
 }
 
 /// Sealed, invariant-checked transition witness minted only by kernel validation.
@@ -475,6 +481,9 @@ impl ExecutionState {
             }
             Command::AdmitSplice { scope, source_result_event, new_revision } => {
                 self.validate_admit_splice(event_id, scope, source_result_event, new_revision)
+            }
+            Command::RejectSplice { scope, source_result_event } => {
+                self.validate_reject_splice(event_id, scope, source_result_event)
             }
         }
     }
@@ -982,14 +991,22 @@ impl ExecutionState {
                 proposed: new_revision,
             });
         }
-        let spliced = scope_state
-            .active_workflow
-            .splice(pending.transition, &pending.child_workflow)
-            .map_err(KernelError::SpliceRejected)?;
+        let (admissibility, spliced) =
+            match scope_state.active_workflow.splice(pending.transition, &pending.child_workflow) {
+                Ok(spliced) => (SpliceAdmissibility::Admissible, Ok(spliced)),
+                Err(err) => (SpliceAdmissibility::Inadmissible, Err(err)),
+            };
+        let _ = check_expansion_resolution(
+            ExpansionState::Pending,
+            admissibility,
+            ExpansionAction::Admit,
+        );
+        let spliced = spliced.map_err(KernelError::SpliceRejected)?;
         let forwarded_token =
             KernelToken::new(source_result_event, pending.output_context_id, pending.outcome);
         let mut raw_causes = vec![source_result_event, scope_state.latest_structural_event];
         raw_causes.extend(self.latest_revision_event);
+        raw_causes.extend(scope_state.rejected_splices_at_current_revision.iter().copied());
         let causes = dedup_causes(&raw_causes);
         let fact = Fact::SpliceAdmitted { scope, source_result_event, new_revision, causes };
         Ok(WitnessedTransition {
@@ -1005,8 +1022,57 @@ impl ExecutionState {
         })
     }
 
+    fn validate_reject_splice(
+        &self,
+        event_id: EventId,
+        scope: ScopeInstanceId,
+        source_result_event: EventId,
+    ) -> Result<WitnessedTransition, KernelError> {
+        let scope_state = self.scope(scope)?;
+        let Some(pending) = self.pending_expansions.get(&source_result_event) else {
+            return Err(KernelError::PendingExpansionNotFound { scope, source_result_event });
+        };
+        if pending.scope != scope {
+            return Err(KernelError::PendingExpansionNotFound { scope, source_result_event });
+        }
+        let (admissibility, rejection_reason) =
+            match scope_state.active_workflow.splice(pending.transition, &pending.child_workflow) {
+                Ok(_) => (SpliceAdmissibility::Admissible, None),
+                Err(err) => (
+                    SpliceAdmissibility::Inadmissible,
+                    Some(SpliceRejectionReason::from_splice_error(err)),
+                ),
+            };
+        let Some((ExpansionState::Rejected, reason)) = check_expansion_resolution(
+            ExpansionState::Pending,
+            admissibility,
+            ExpansionAction::Reject,
+        )
+        .zip(rejection_reason) else {
+            return Err(KernelError::SpliceStillAdmissible { scope, source_result_event });
+        };
+        let causes = dedup_causes(&[source_result_event, scope_state.latest_structural_event]);
+        let fact = Fact::SpliceRejected { scope, source_result_event, reason, causes };
+        Ok(WitnessedTransition {
+            event_id,
+            fact,
+            effect: TransitionEffect::RejectSplice { scope, source_result_event },
+        })
+    }
+
     fn scope(&self, scope: ScopeInstanceId) -> Result<&ScopeState, KernelError> {
         self.scopes.get(&scope).ok_or(KernelError::UnknownScope(scope))
+    }
+
+    fn job_running_command(&self, job: JobId) -> Result<Command, KernelError> {
+        let Some(job_state) = self.jobs.get(&job) else {
+            return Err(KernelError::UnknownJob(job));
+        };
+        if job_state.record.phase == JobPhase::InDoubt {
+            Ok(Command::ReconcileRunning { job })
+        } else {
+            Ok(Command::MarkRunning { job })
+        }
     }
 
     fn command_from_fact(&self, event_id: EventId, fact: &Fact) -> Result<Command, KernelError> {
@@ -1060,16 +1126,7 @@ impl ExecutionState {
                 Ok(Command::ExitComposite { child_scope: *child_scope, exit_token_index })
             }
             Fact::JobSubmitted { job, .. } => Ok(Command::SubmitJob { job: *job }),
-            Fact::JobRunning { job, .. } => {
-                let Some(job_state) = self.jobs.get(job) else {
-                    return Err(KernelError::UnknownJob(*job));
-                };
-                if job_state.record.phase == JobPhase::InDoubt {
-                    Ok(Command::ReconcileRunning { job: *job })
-                } else {
-                    Ok(Command::MarkRunning { job: *job })
-                }
-            }
+            Fact::JobRunning { job, .. } => self.job_running_command(*job),
             Fact::JobInDoubt { job, .. } => Ok(Command::MarkInDoubt { job: *job }),
             Fact::RetryEvidenceRecorded { job, evidence, .. } => {
                 Ok(Command::RecordRetryEvidence { job: *job, evidence: *evidence })
@@ -1107,6 +1164,10 @@ impl ExecutionState {
                     new_revision: *new_revision,
                 })
             }
+            Fact::SpliceRejected { scope, source_result_event, .. } => Ok(Command::RejectSplice {
+                scope: *scope,
+                source_result_event: *source_result_event,
+            }),
         }
     }
 
@@ -1257,6 +1318,9 @@ impl ExecutionState {
                 });
             }
             TransitionEffect::AdmitSplice(eff) => self.apply_admit_splice(event_id, eff),
+            TransitionEffect::RejectSplice { scope, source_result_event } => {
+                self.apply_reject_splice(event_id, scope, source_result_event);
+            }
         }
     }
 
@@ -1280,6 +1344,7 @@ impl ExecutionState {
                 prior_workflows: BTreeMap::new(),
                 marking,
                 latest_structural_event: event_id,
+                rejected_splices_at_current_revision: BTreeSet::new(),
                 output_state: ScopeOutputState::Pending,
             },
         ));
@@ -1304,6 +1369,7 @@ impl ExecutionState {
                 prior_workflows: BTreeMap::new(),
                 marking: child_marking,
                 latest_structural_event: event_id,
+                rejected_splices_at_current_revision: BTreeSet::new(),
                 output_state: ScopeOutputState::Pending,
             },
         ));
@@ -1363,7 +1429,20 @@ impl ExecutionState {
             drop(scope_state.prior_workflows.insert(prev_rev, prev_wf));
             scope_state.active_revision = eff.new_revision;
             scope_state.latest_structural_event = event_id;
+            scope_state.rejected_splices_at_current_revision.clear();
             scope_state.marking.push(spliced_entry, eff.forwarded_token);
+        });
+    }
+
+    fn apply_reject_splice(
+        &mut self,
+        event_id: EventId,
+        scope: ScopeInstanceId,
+        source_result_event: EventId,
+    ) {
+        drop(self.pending_expansions.remove(&source_result_event));
+        let _ = self.scopes.entry(scope).and_modify(|scope_state| {
+            let _ = scope_state.rejected_splices_at_current_revision.insert(event_id);
         });
     }
 }
@@ -1435,13 +1514,34 @@ impl<'a> ExecutionView<'a> {
         ready
     }
 
-    /// Return all pending `(ScopeInstanceId, EventId)` expansions awaiting `AdmitSplice`.
+    /// Return all pending `(ScopeInstanceId, EventId)` expansions awaiting `AdmitSplice` or `RejectSplice`.
     #[must_use]
     pub fn pending_expansions(&self) -> Vec<(ScopeInstanceId, EventId)> {
         let mut out: Vec<(ScopeInstanceId, EventId)> =
             self.state.pending_expansions.iter().map(|(&eid, p)| (p.scope, eid)).collect();
         out.sort();
         out
+    }
+
+    /// Check whether a pending `Splice` in `scope` is currently admissible against the active `WorkflowNet`.
+    ///
+    /// Returns `None` when `scope` does not exist or `source_result_event` is not a
+    /// pending expansion owned by `scope`.
+    #[must_use]
+    pub fn pending_splice_admissibility(
+        &self,
+        scope: ScopeInstanceId,
+        source_result_event: EventId,
+    ) -> Option<SpliceAdmissibility> {
+        let scope_state = self.state.scopes.get(&scope)?;
+        let pending = self.state.pending_expansions.get(&source_result_event)?;
+        if pending.scope != scope {
+            return None;
+        }
+        match scope_state.active_workflow.splice(pending.transition, &pending.child_workflow) {
+            Ok(_) => Some(SpliceAdmissibility::Admissible),
+            Err(_) => Some(SpliceAdmissibility::Inadmissible),
+        }
     }
 
     /// Return all data tokens sitting on places where every outgoing arc is guarded
@@ -2256,6 +2356,145 @@ mod tests {
                 assert_eq!(checked, Some(()));
             }
         }
+
+        mod pending_splice_admissibility {
+            use super::*;
+            use crate::domain::{ScopeInstanceId, SpliceAdmissibility};
+
+            fn linear_workflow(
+                steps: usize,
+                cap: CapabilityId,
+            ) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+                let mut places = Vec::with_capacity(steps + 1);
+                for idx in 1..=(steps + 1) {
+                    places.push(PlaceId::try_new(u16::try_from(idx).ok()?).ok()?);
+                }
+                let mut transitions = Vec::with_capacity(steps);
+                for idx in 0..steps {
+                    let tid = TransitionId::try_new(u16::try_from(idx + 1).ok()?).ok()?;
+                    transitions.push(
+                        Transition::try_atomic(
+                            tid,
+                            vec![InputPort::dependency(places[idx], None)],
+                            vec![places[idx + 1]],
+                            cap,
+                        )
+                        .ok()?,
+                    );
+                }
+                let net = PetriNet::try_new(places.clone(), transitions).ok()?;
+                WorkflowNet::try_new(net, places[0], places[steps], Vec::new()).ok()
+            }
+
+            fn state_with_running_job(
+                root_wf: WorkflowNet<CapabilityId, GuardTag>,
+            ) -> Option<(ExecutionState, EventId, EventId)> {
+                let e1 = EventId::try_new(1, 1).ok()?;
+                let e2 = EventId::try_new(1, 2).ok()?;
+                let e3 = EventId::try_new(1, 3).ok()?;
+                let e4 = EventId::try_new(1, 4).ok()?;
+                let e5 = EventId::try_new(1, 5).ok()?;
+                let j1 = JobId::const_new::<1>();
+                let mut state = ExecutionState::new();
+                drop(
+                    state
+                        .apply(Proposal::new(
+                            e1,
+                            Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: root_wf,
+                                initial_context_id: ContextId::const_new::<1>(),
+                                entry_outcome: GuardTag::const_new::<1>(),
+                            },
+                        ))
+                        .ok()?,
+                );
+                drop(
+                    state
+                        .apply(Proposal::new(
+                            e2,
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job: j1,
+                                transition: TransitionId::const_new::<1>(),
+                                selected_indices: vec![0],
+                            },
+                        ))
+                        .ok()?,
+                );
+                drop(state.apply(Proposal::new(e3, Command::SubmitJob { job: j1 })).ok()?);
+                drop(state.apply(Proposal::new(e4, Command::MarkRunning { job: j1 })).ok()?);
+                Some((state, e1, e5))
+            }
+
+            #[test]
+            fn classifies_admissible_inadmissible_and_missing_pending_splices() {
+                let root_wf = linear_workflow(1, CapabilityId::const_new::<1>());
+                let small_wf = linear_workflow(1, CapabilityId::const_new::<2>());
+                let oversized_wf = linear_workflow(255, CapabilityId::const_new::<3>());
+                let checked = root_wf
+                    .and_then(state_with_running_job)
+                    .zip(small_wf.zip(oversized_wf))
+                    .map(|((mut st_ok, e1, e5), (small_wf, oversized_wf))| {
+                        let ctx = ContextId::const_new::<1>();
+                        let tag = GuardTag::const_new::<1>();
+                        let j1 = JobId::const_new::<1>();
+                        let mut st_bad = st_ok.clone();
+
+                        assert_eq!(
+                            st_ok.view().pending_splice_admissibility(ROOT_SCOPE_ID, e5),
+                            None
+                        );
+                        assert!(
+                            st_ok
+                                .apply(Proposal::new(
+                                    e5,
+                                    Command::ReportSuccess {
+                                        job: j1,
+                                        outcome: tag,
+                                        output_context_id: ctx,
+                                        proposed_expansion: Some(small_wf),
+                                    },
+                                ))
+                                .is_ok()
+                        );
+                        assert_eq!(
+                            st_ok.view().pending_splice_admissibility(ROOT_SCOPE_ID, e5),
+                            Some(SpliceAdmissibility::Admissible)
+                        );
+                        assert_eq!(
+                            st_ok.view().pending_splice_admissibility(ROOT_SCOPE_ID, e1),
+                            None
+                        );
+                        assert_eq!(
+                            st_ok.view().pending_splice_admissibility(
+                                ScopeInstanceId::const_new::<2>(),
+                                e5
+                            ),
+                            None
+                        );
+
+                        assert!(
+                            st_bad
+                                .apply(Proposal::new(
+                                    e5,
+                                    Command::ReportSuccess {
+                                        job: j1,
+                                        outcome: tag,
+                                        output_context_id: ctx,
+                                        proposed_expansion: Some(oversized_wf),
+                                    },
+                                ))
+                                .is_ok()
+                        );
+                        assert_eq!(
+                            st_bad.view().pending_splice_admissibility(ROOT_SCOPE_ID, e5),
+                            Some(SpliceAdmissibility::Inadmissible)
+                        );
+                    });
+                assert_eq!(checked, Some(()));
+            }
+        }
     }
 }
 
@@ -2544,6 +2783,88 @@ mod proptests {
                             prop_assert_eq!(view.scope_workflow(other_scope), None);
                             prop_assert_eq!(view.scope_output_state(other_scope), None);
                         }
+                    }
+                }
+            }
+        }
+
+        mod pending_splice_admissibility {
+            use super::*;
+            use crate::domain::SpliceAdmissibility;
+
+            proptest! {
+                #[test]
+                fn returns_none_for_unknown_scope_or_non_pending_event(
+                    other_scope_raw in 2u64..=10_000,
+                    non_pending_seq in 10u64..=10_000,
+                ) {
+                    let p1 = PlaceId::const_new::<1>();
+                    let p2 = PlaceId::const_new::<2>();
+                    let t1 = TransitionId::const_new::<1>();
+                    let wf = Transition::try_atomic(
+                        t1,
+                        vec![InputPort::dependency(p1, None)],
+                        vec![p2],
+                        CapabilityId::const_new::<1>(),
+                    )
+                    .ok()
+                    .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                    .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
+                    if let (Some(wf), Ok(e1), Ok(e2), Ok(e3), Ok(e4), Ok(e5), Ok(other_ev), Ok(other_scope)) = (
+                        wf,
+                        EventId::try_new(1, 1),
+                        EventId::try_new(1, 2),
+                        EventId::try_new(1, 3),
+                        EventId::try_new(1, 4),
+                        EventId::try_new(1, 5),
+                        EventId::try_new(1, non_pending_seq),
+                        ScopeInstanceId::try_new(other_scope_raw),
+                    ) {
+                        let ctx = ContextId::const_new::<1>();
+                        let tag = GuardTag::const_new::<1>();
+                        let job = JobId::const_new::<1>();
+                        let mut state = ExecutionState::new();
+                        let started = state.apply(Proposal::new(
+                            e1,
+                            Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: wf.clone(),
+                                initial_context_id: ctx,
+                                entry_outcome: tag,
+                            },
+                        ));
+                        let created = state.apply(Proposal::new(
+                            e2,
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job,
+                                transition: t1,
+                                selected_indices: vec![0],
+                            },
+                        ));
+                        let submitted = state.apply(Proposal::new(e3, Command::SubmitJob { job }));
+                        let running = state.apply(Proposal::new(e4, Command::MarkRunning { job }));
+                        let succeeded = state.apply(Proposal::new(
+                            e5,
+                            Command::ReportSuccess {
+                                job,
+                                outcome: tag,
+                                output_context_id: ctx,
+                                proposed_expansion: Some(wf),
+                            },
+                        ));
+                        prop_assert!(started.is_ok());
+                        prop_assert!(created.is_ok());
+                        prop_assert!(submitted.is_ok());
+                        prop_assert!(running.is_ok());
+                        prop_assert!(succeeded.is_ok());
+                        let view = state.view();
+                        prop_assert_eq!(
+                            view.pending_splice_admissibility(ROOT_SCOPE_ID, e5),
+                            Some(SpliceAdmissibility::Admissible)
+                        );
+                        prop_assert_eq!(view.pending_splice_admissibility(other_scope, e5), None);
+                        prop_assert_eq!(view.pending_splice_admissibility(ROOT_SCOPE_ID, other_ev), None);
                     }
                 }
             }

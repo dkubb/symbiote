@@ -144,3 +144,17 @@ vocabulary, enforced mechanically by `cargo xtask verify`.
 - **Verus primary, Lean sparing:** Core domain types, bounds, and state-machine
     laws are proved directly in Rust via `verin` and Verus; sparing Lean models
     are reserved for cross-cutting edge laws where needed.
+- **At-most-once pending `Splice` resolution:** Every proposed dynamic
+    expansion enters `ExpansionState::Pending` and resolves at most once into
+    either `ExpansionState::Admitted` (`Command::AdmitSplice` ->
+    `Fact::SpliceAdmitted`) or `ExpansionState::Rejected`
+    (`Command::RejectSplice` -> `Fact::SpliceRejected` carrying a closed
+    `SpliceRejectionReason`). Kernel validation verifies structural
+    `SpliceAdmissibility` directly against the scope's active `WorkflowNet`
+    before admitting either outcome: admissible proposals reject
+    `RejectSplice` fail-closed (`KernelError::SpliceStillAdmissible`), while
+    inadmissible proposals clear from `pending_expansions` with zero data
+    tokens emitted and no revision mutation. Same-scope `SpliceAdmitted` cites
+    prior `SpliceRejected` facts at the superseded revision so single,
+    concurrent-overflow, and pre-splice rejections replay confluently under
+    pure `Fact::causes()`.

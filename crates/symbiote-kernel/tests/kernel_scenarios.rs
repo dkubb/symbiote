@@ -11,7 +11,7 @@ use symbiote_event_log::{
 use symbiote_kernel::{
     CapabilityId, Command, ExecutionState, Fact, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase,
     KernelError, KernelToken, ROOT_SCOPE_ID, RetrySafetyEvidence, RevisionId, ScopeDrainState,
-    ScopeInstanceId, ScopeOutputState, SessionId,
+    ScopeInstanceId, ScopeOutputState, SessionId, SpliceAdmissibility, SpliceRejectionReason,
 };
 use symbiote_petri::{
     FireError, GuardTag, InputPort, PetriNet, PlaceId, PortKind, SpliceError, Transition,
@@ -2183,6 +2183,357 @@ fn kernel_12_child_scope_continues_remaining_work_after_output_return() -> TestR
     let mut replayed = ExecutionState::replay(d.state.event_log().accepted())?;
     for &rejected_id in d.state.event_log().rejected() {
         replayed.restore_rejected(rejected_id)?;
+    }
+    assert_eq!(replayed, d.state);
+    Ok(())
+}
+
+fn linear_chain_workflow(
+    steps: usize,
+    cap: CapabilityId,
+) -> Result<WorkflowNet<CapabilityId, GuardTag>, Box<dyn core::error::Error>> {
+    let mut places = Vec::with_capacity(steps + 1);
+    for idx in 1..=(steps + 1) {
+        places.push(PlaceId::try_new(u16::try_from(idx)?)?);
+    }
+    let mut transitions = Vec::with_capacity(steps);
+    for idx in 0..steps {
+        let tid = TransitionId::try_new(u16::try_from(idx + 1)?)?;
+        transitions.push(Transition::try_atomic(
+            tid,
+            vec![InputPort::dependency(places[idx], None)],
+            vec![places[idx + 1]],
+            cap,
+        )?);
+    }
+    let net = PetriNet::try_new(places.clone(), transitions)?;
+    Ok(WorkflowNet::try_new(net, places[0], places[steps], Vec::new())?)
+}
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-13`).
+#[test]
+fn kernel_13_reject_splice_clears_inadmissible_expansion_and_enforces_at_most_once() -> TestResult {
+    let ctx1 = ContextId::const_new::<1>();
+    let tag = GuardTag::const_new::<1>();
+
+    // 1. Oversized inline expansion exceeding MAX_PLACES (2 + 255 = 257 > 256).
+    let root_wf = linear_chain_workflow(1, CapabilityId::const_new::<1>())?;
+    let oversized_wf = linear_chain_workflow(255, CapabilityId::const_new::<2>())?;
+    let mut d = Driver::new();
+    let start_ev = d.start(1, root_wf.clone(), ctx1, tag)?.id();
+    let j1 = JobId::const_new::<1>();
+    d.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: j1,
+        transition: TransitionId::const_new::<1>(),
+        selected_indices: vec![0],
+    })?;
+    d.ok(Command::SubmitJob { job: j1 })?;
+    d.ok(Command::MarkRunning { job: j1 })?;
+    let res_ev = d
+        .ok(Command::ReportSuccess {
+            job: j1,
+            outcome: tag,
+            output_context_id: ctx1,
+            proposed_expansion: Some(oversized_wf),
+        })?
+        .id();
+    assert_eq!(d.state.view().pending_expansions(), vec![(ROOT_SCOPE_ID, res_ev)]);
+    assert_eq!(
+        d.state.view().pending_splice_admissibility(ROOT_SCOPE_ID, res_ev),
+        Some(SpliceAdmissibility::Inadmissible)
+    );
+    assert_eq!(d.state.view().scope_rollup()[0].drain_state, ScopeDrainState::Active);
+
+    // Wrong scope or unknown scope rejects cleanly before removing the pending expansion.
+    assert_eq!(
+        d.reject(Command::RejectSplice {
+            scope: ScopeInstanceId::const_new::<99>(),
+            source_result_event: res_ev,
+        })?,
+        Refusal::DomainRejected(KernelError::UnknownScope(ScopeInstanceId::const_new::<99>()))
+    );
+
+    // RejectSplice resolves the inadmissible pending expansion atomically with zero data tokens.
+    let rejected =
+        d.ok(Command::RejectSplice { scope: ROOT_SCOPE_ID, source_result_event: res_ev })?;
+    assert_eq!(
+        rejected.payload(),
+        &Fact::SpliceRejected {
+            scope: ROOT_SCOPE_ID,
+            source_result_event: res_ev,
+            reason: SpliceRejectionReason::PlaceLimitExceeded,
+            causes: vec![res_ev, start_ev],
+        }
+    );
+    assert_eq!(d.state.view().pending_expansions(), Vec::new());
+    assert_eq!(d.state.view().scope_revision(ROOT_SCOPE_ID), Some(INITIAL_REVISION_ID));
+    assert_eq!(d.state.view().scope_workflow(ROOT_SCOPE_ID), Some(&root_wf));
+    assert!(!d.state.view().is_root_exited());
+    assert_eq!(d.state.view().scope_rollup()[0].drain_state, ScopeDrainState::Drained);
+
+    // At-most-once resolution: re-rejecting or admitting fails with PendingExpansionNotFound.
+    assert_eq!(
+        d.reject(Command::RejectSplice { scope: ROOT_SCOPE_ID, source_result_event: res_ev })?,
+        Refusal::DomainRejected(KernelError::PendingExpansionNotFound {
+            scope: ROOT_SCOPE_ID,
+            source_result_event: res_ev,
+        })
+    );
+    assert_eq!(
+        d.reject(Command::AdmitSplice {
+            scope: ROOT_SCOPE_ID,
+            source_result_event: res_ev,
+            new_revision: RevisionId::const_new::<2>(),
+        })?,
+        Refusal::DomainRejected(KernelError::PendingExpansionNotFound {
+            scope: ROOT_SCOPE_ID,
+            source_result_event: res_ev,
+        })
+    );
+
+    let mut replayed = ExecutionState::replay(d.state.event_log().accepted())?;
+    for &rej in d.state.event_log().rejected() {
+        replayed.restore_rejected(rej)?;
+    }
+    assert_eq!(replayed, d.state);
+    Ok(())
+}
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-13`).
+#[test]
+fn kernel_13_reject_splice_forbids_admissible_and_handles_concurrent_overflow() -> TestResult {
+    let ctx1 = ContextId::const_new::<1>();
+    let tag = GuardTag::const_new::<1>();
+
+    // Parallel fork/join with two 130-step expansions: each fits alone (6 + 130 = 136 <= 256),
+    // but admitting the first makes the second overflow (136 + 130 = 266 > 256).
+    let wf = parallel_two_branch_workflow()?;
+    let exp_a = linear_chain_workflow(130, CapabilityId::const_new::<20>())?;
+    let exp_b = linear_chain_workflow(130, CapabilityId::const_new::<21>())?;
+    let mut d = Driver::new();
+    d.start(2, wf, ctx1, tag)?;
+    d.run_atomic(
+        ROOT_SCOPE_ID,
+        JobId::const_new::<1>(),
+        TransitionId::const_new::<1>(),
+        vec![0],
+        tag,
+        ctx1,
+    )?;
+
+    let j_a = JobId::const_new::<2>();
+    let j_b = JobId::const_new::<3>();
+    d.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: j_a,
+        transition: TransitionId::const_new::<2>(),
+        selected_indices: vec![0],
+    })?;
+    d.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: j_b,
+        transition: TransitionId::const_new::<3>(),
+        selected_indices: vec![0],
+    })?;
+    d.ok(Command::SubmitJob { job: j_a })?;
+    d.ok(Command::MarkRunning { job: j_a })?;
+    d.ok(Command::SubmitJob { job: j_b })?;
+    d.ok(Command::MarkRunning { job: j_b })?;
+
+    let ev_a = d
+        .ok(Command::ReportSuccess {
+            job: j_a,
+            outcome: tag,
+            output_context_id: ctx1,
+            proposed_expansion: Some(exp_a),
+        })?
+        .id();
+    let ev_b = d
+        .ok(Command::ReportSuccess {
+            job: j_b,
+            outcome: tag,
+            output_context_id: ctx1,
+            proposed_expansion: Some(exp_b),
+        })?
+        .id();
+
+    // Both expansions are admissible before the first splice lands: RejectSplice must fail closed.
+    assert_eq!(
+        d.state.view().pending_splice_admissibility(ROOT_SCOPE_ID, ev_a),
+        Some(SpliceAdmissibility::Admissible)
+    );
+    assert_eq!(
+        d.state.view().pending_splice_admissibility(ROOT_SCOPE_ID, ev_b),
+        Some(SpliceAdmissibility::Admissible)
+    );
+    assert_eq!(
+        d.reject(Command::RejectSplice { scope: ROOT_SCOPE_ID, source_result_event: ev_b })?,
+        Refusal::DomainRejected(KernelError::SpliceStillAdmissible {
+            scope: ROOT_SCOPE_ID,
+            source_result_event: ev_b,
+        })
+    );
+
+    // Admit expansion A at RevisionId 2; expansion B now exceeds MAX_PLACES.
+    let admit_a = d
+        .ok(Command::AdmitSplice {
+            scope: ROOT_SCOPE_ID,
+            source_result_event: ev_a,
+            new_revision: RevisionId::const_new::<2>(),
+        })?
+        .id();
+    assert_eq!(
+        d.state.view().pending_splice_admissibility(ROOT_SCOPE_ID, ev_b),
+        Some(SpliceAdmissibility::Inadmissible)
+    );
+
+    let reject_b =
+        d.ok(Command::RejectSplice { scope: ROOT_SCOPE_ID, source_result_event: ev_b })?;
+    assert_eq!(
+        reject_b.payload(),
+        &Fact::SpliceRejected {
+            scope: ROOT_SCOPE_ID,
+            source_result_event: ev_b,
+            reason: SpliceRejectionReason::PlaceLimitExceeded,
+            causes: vec![ev_b, admit_a],
+        }
+    );
+    assert_eq!(d.state.view().pending_expansions(), Vec::new());
+
+    let mut replayed = ExecutionState::replay(d.state.event_log().accepted())?;
+    for &rej in d.state.event_log().rejected() {
+        replayed.restore_rejected(rej)?;
+    }
+    assert_eq!(replayed, d.state);
+    Ok(())
+}
+
+fn composite_with_terminal_branch_workflow() -> TestResult<WorkflowNet<CapabilityId, GuardTag>> {
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let p3 = PlaceId::const_new::<3>();
+    let p4 = PlaceId::const_new::<4>();
+    let p5 = PlaceId::const_new::<5>();
+    let child_net = PetriNet::try_new(
+        vec![p1, p2, p3, p4, p5],
+        vec![
+            Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, None)],
+                vec![p2, p3],
+                CapabilityId::const_new::<1>(),
+            )?,
+            Transition::try_atomic(
+                TransitionId::const_new::<2>(),
+                vec![InputPort::dependency(p2, None)],
+                vec![p4],
+                CapabilityId::const_new::<2>(),
+            )?,
+            Transition::try_atomic(
+                TransitionId::const_new::<3>(),
+                vec![InputPort::dependency(p3, None)],
+                vec![p5],
+                CapabilityId::const_new::<3>(),
+            )?,
+        ],
+    )?;
+    let child_wf = WorkflowNet::try_new(child_net, p1, p4, vec![p5])?;
+    Ok(WorkflowNet::try_new(
+        PetriNet::try_new(
+            vec![p1, p2],
+            vec![Transition::try_composite(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, None)],
+                vec![p2],
+                child_wf,
+            )?],
+        )?,
+        p1,
+        p2,
+        Vec::new(),
+    )?)
+}
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-13`).
+#[test]
+fn kernel_13_reject_splice_checks_wrong_scope_and_drains_returned_child_scope() -> TestResult {
+    let ctx1 = ContextId::const_new::<1>();
+    let tag = GuardTag::const_new::<1>();
+    let parent_wf = composite_with_terminal_branch_workflow()?;
+    let oversized_wf = linear_chain_workflow(255, CapabilityId::const_new::<9>())?;
+
+    let mut d = Driver::new();
+    d.start(3, parent_wf, ctx1, tag)?;
+    let child_scope = ScopeInstanceId::const_new::<2>();
+    d.ok(Command::EnterComposite {
+        parent_scope: ROOT_SCOPE_ID,
+        child_scope,
+        transition: TransitionId::const_new::<1>(),
+        selected_indices: vec![0],
+        entry_context_id: ctx1,
+        entry_outcome: tag,
+    })?;
+    d.run_atomic(
+        child_scope,
+        JobId::const_new::<1>(),
+        TransitionId::const_new::<1>(),
+        vec![0],
+        tag,
+        ctx1,
+    )?;
+    d.run_atomic(
+        child_scope,
+        JobId::const_new::<2>(),
+        TransitionId::const_new::<2>(),
+        vec![0],
+        tag,
+        ctx1,
+    )?;
+    // Return child exit output first so child scope is ScopeOutputState::Returned.
+    d.ok(Command::ExitComposite { child_scope, exit_token_index: 0 })?;
+
+    let j_side = JobId::const_new::<3>();
+    d.ok(Command::CreateJob {
+        scope: child_scope,
+        job: j_side,
+        transition: TransitionId::const_new::<3>(),
+        selected_indices: vec![0],
+    })?;
+    d.ok(Command::SubmitJob { job: j_side })?;
+    d.ok(Command::MarkRunning { job: j_side })?;
+    let side_ev = d
+        .ok(Command::ReportSuccess {
+            job: j_side,
+            outcome: tag,
+            output_context_id: ctx1,
+            proposed_expansion: Some(oversized_wf),
+        })?
+        .id();
+
+    // Wrong scope returns None from pending_splice_admissibility and rejects with PendingExpansionNotFound.
+    assert_eq!(d.state.view().pending_splice_admissibility(ROOT_SCOPE_ID, side_ev), None);
+    assert_eq!(
+        d.reject(Command::RejectSplice { scope: ROOT_SCOPE_ID, source_result_event: side_ev })?,
+        Refusal::DomainRejected(KernelError::PendingExpansionNotFound {
+            scope: ROOT_SCOPE_ID,
+            source_result_event: side_ev,
+        })
+    );
+    assert_eq!(d.state.view().scope_rollup()[1].output_state, ScopeOutputState::Returned);
+    assert_eq!(d.state.view().scope_rollup()[1].drain_state, ScopeDrainState::Active);
+
+    // RejectSplice succeeds after ExitComposite and drains both child and root scopes.
+    d.ok(Command::RejectSplice { scope: child_scope, source_result_event: side_ev })?;
+    let rollup = d.state.view().scope_rollup();
+    assert_eq!(rollup[1].output_state, ScopeOutputState::Returned);
+    assert_eq!(rollup[1].drain_state, ScopeDrainState::Drained);
+    assert_eq!(rollup[0].output_state, ScopeOutputState::Returned);
+    assert_eq!(rollup[0].drain_state, ScopeDrainState::Drained);
+
+    let mut replayed = ExecutionState::replay(d.state.event_log().accepted())?;
+    for &rej in d.state.event_log().rejected() {
+        replayed.restore_rejected(rej)?;
     }
     assert_eq!(replayed, d.state);
     Ok(())

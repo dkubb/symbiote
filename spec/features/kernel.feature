@@ -152,3 +152,14 @@ Feature: Lowered Petri execution authority and replayable kernel state
       And scope_rollup reports ScopeOutputState::Returned and ScopeDrainState::Active for the child and root ScopeInstances
       And CreateJob, AdmitSplice, EnterComposite, and unmatched_guarded_tokens continue to operate in that child ScopeInstance
       And ExecutionState::replay reproduces an identical ExecutionState across all admitted Facts
+
+  Rule: Inadmissible pending Splices resolve at most once via RejectSplice without mutating state
+
+    @KERNEL-13
+    Scenario: RejectSplice clears inadmissible pending expansions and forbids rejecting admissible ones
+      Given a ScopeInstance with pending Splice expansions including an oversized expansion and two concurrently overflowing expansions
+      When ExecutionView::pending_splice_admissibility inspects each pending expansion
+      Then admissible expansions report SpliceAdmissibility::Admissible and fail RejectSplice with KernelError::SpliceStillAdmissible
+      And inadmissible expansions report SpliceAdmissibility::Inadmissible and admit Fact::SpliceRejected with SpliceRejectionReason
+      And Fact::SpliceRejected removes the pending expansion, emits zero data Tokens, leaves active RevisionId unchanged, and rejects repeat AdmitSplice or RejectSplice with PendingExpansionNotFound
+      And ExecutionState::replay reproduces an identical ExecutionState across single, concurrent-overflow, and post-ExitComposite SpliceRejected histories

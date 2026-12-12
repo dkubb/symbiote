@@ -435,6 +435,10 @@ mod tests {
         Command::AdmitSplice { scope, source_result_event, new_revision }
     }
 
+    fn reject_splice_cmd(scope: ScopeInstanceId, source_result_event: EventId) -> Command {
+        Command::RejectSplice { scope, source_result_event }
+    }
+
     fn build_retry_splice_state() -> Option<ExecutionState> {
         let wf = sequence(vec![CapabilityId::const_new::<2>()])
             .ok()
@@ -1134,6 +1138,185 @@ mod tests {
                     )
                 });
             assert!(matches!(checked, Some((Ok(ref a), Ok(ref b))) if a == b));
+        }
+
+        #[test]
+        fn splice_rejected_after_concurrent_overflow_replays_confluently() {
+            let wf = fan_out_join(
+                CapabilityId::const_new::<1>(),
+                vec![CapabilityId::const_new::<2>(), CapabilityId::const_new::<3>()],
+                CapabilityId::const_new::<4>(),
+            )
+            .ok();
+            let exp_a = sequence(vec![CapabilityId::const_new::<10>(); 130]).ok();
+            let exp_b = sequence(vec![CapabilityId::const_new::<11>(); 130]).ok();
+            let ctx = ContextId::const_new::<1>();
+            let tag = GuardTag::const_new::<1>();
+            let j1 = JobId::const_new::<1>();
+            let j2 = JobId::const_new::<2>();
+            let j3 = JobId::const_new::<3>();
+            let succ_j2 = EventId::try_new(2, 4).ok();
+            let succ_j3 = EventId::try_new(2, 6).ok();
+
+            let checked = wf
+                .zip(exp_a.zip(exp_b))
+                .zip(succ_j2.zip(succ_j3))
+                .and_then(|((wf, (exp_a, exp_b)), (succ_j2, succ_j3))| {
+                    apply_seq(vec![
+                        (
+                            1,
+                            1,
+                            Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: wf,
+                                initial_context_id: ctx,
+                                entry_outcome: tag,
+                            },
+                        ),
+                        (
+                            1,
+                            2,
+                            create_cmd(ROOT_SCOPE_ID, j1, TransitionId::const_new::<1>(), vec![0]),
+                        ),
+                        (1, 3, Command::SubmitJob { job: j1 }),
+                        (2, 1, Command::MarkRunning { job: j1 }),
+                        (2, 2, succeed_cmd(j1, ctx, tag, None)),
+                        (
+                            1,
+                            4,
+                            create_cmd(ROOT_SCOPE_ID, j2, TransitionId::const_new::<2>(), vec![0]),
+                        ),
+                        (
+                            1,
+                            5,
+                            create_cmd(ROOT_SCOPE_ID, j3, TransitionId::const_new::<3>(), vec![0]),
+                        ),
+                        (1, 6, Command::SubmitJob { job: j2 }),
+                        (1, 7, Command::SubmitJob { job: j3 }),
+                        (2, 3, Command::MarkRunning { job: j2 }),
+                        (2, 4, succeed_cmd(j2, ctx, tag, Some(exp_a))),
+                        (2, 5, Command::MarkRunning { job: j3 }),
+                        (2, 6, succeed_cmd(j3, ctx, tag, Some(exp_b))),
+                        (1, 8, splice_cmd(ROOT_SCOPE_ID, succ_j2, RevisionId::const_new::<2>())),
+                        (1, 9, reject_splice_cmd(ROOT_SCOPE_ID, succ_j3)),
+                    ])
+                })
+                .map(|st| {
+                    let snapshot = EventLogSnapshot {
+                        accepted: st.view().event_log().accepted().to_vec(),
+                        rejected: Vec::new(),
+                    };
+                    verify_replay_confluence(&snapshot, 17, 16)
+                });
+            assert!(matches!(checked, Some(Ok(ref rep)) if rep.trials_passed == 16));
+        }
+
+        #[test]
+        fn splice_rejected_before_same_scope_splice_and_concurrent_rejections_replay_confluently() {
+            // Three parallel branches:
+            // - branch 1 (t2) proposes an oversized expansion rejected at rev 1
+            // - branch 2 (t3) proposes an oversized expansion rejected at rev 1 (concurrent with branch 1!)
+            // - branch 3 (t4) proposes a small expansion admitted at rev 2 (must cite both rejections!)
+            let wf = fan_out_join(
+                CapabilityId::const_new::<1>(),
+                vec![
+                    CapabilityId::const_new::<2>(),
+                    CapabilityId::const_new::<3>(),
+                    CapabilityId::const_new::<4>(),
+                ],
+                CapabilityId::const_new::<5>(),
+            )
+            .ok();
+            let oversized_1 = sequence(vec![CapabilityId::const_new::<10>(); 255]).ok();
+            let oversized_2 = sequence(vec![CapabilityId::const_new::<11>(); 255]).ok();
+            let small = sequence(vec![CapabilityId::const_new::<12>()]).ok();
+            let ctx = ContextId::const_new::<1>();
+            let tag = GuardTag::const_new::<1>();
+            let j1 = JobId::const_new::<1>();
+            let j2 = JobId::const_new::<2>();
+            let j3 = JobId::const_new::<3>();
+            let j4 = JobId::const_new::<4>();
+            let succ_j2 = EventId::try_new(2, 4).ok();
+            let succ_j3 = EventId::try_new(2, 6).ok();
+            let succ_j4 = EventId::try_new(2, 8).ok();
+
+            let checked = wf
+                .zip(oversized_1.zip(oversized_2).zip(small))
+                .zip(succ_j2.zip(succ_j3).zip(succ_j4))
+                .and_then(|((wf, ((ov1, ov2), small)), ((s2, s3), s4))| {
+                    apply_seq(vec![
+                        (
+                            1,
+                            1,
+                            Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: wf,
+                                initial_context_id: ctx,
+                                entry_outcome: tag,
+                            },
+                        ),
+                        (
+                            1,
+                            2,
+                            create_cmd(ROOT_SCOPE_ID, j1, TransitionId::const_new::<1>(), vec![0]),
+                        ),
+                        (1, 3, Command::SubmitJob { job: j1 }),
+                        (2, 1, Command::MarkRunning { job: j1 }),
+                        (2, 2, succeed_cmd(j1, ctx, tag, None)),
+                        (
+                            1,
+                            4,
+                            create_cmd(ROOT_SCOPE_ID, j2, TransitionId::const_new::<2>(), vec![0]),
+                        ),
+                        (
+                            1,
+                            5,
+                            create_cmd(ROOT_SCOPE_ID, j3, TransitionId::const_new::<3>(), vec![0]),
+                        ),
+                        (
+                            1,
+                            6,
+                            create_cmd(ROOT_SCOPE_ID, j4, TransitionId::const_new::<4>(), vec![0]),
+                        ),
+                        (1, 7, Command::SubmitJob { job: j2 }),
+                        (1, 8, Command::SubmitJob { job: j3 }),
+                        (1, 9, Command::SubmitJob { job: j4 }),
+                        (2, 3, Command::MarkRunning { job: j2 }),
+                        (2, 4, succeed_cmd(j2, ctx, tag, Some(ov1))),
+                        (2, 5, Command::MarkRunning { job: j3 }),
+                        (2, 6, succeed_cmd(j3, ctx, tag, Some(ov2))),
+                        (2, 7, Command::MarkRunning { job: j4 }),
+                        (2, 8, succeed_cmd(j4, ctx, tag, Some(small))),
+                        // Two concurrent SpliceRejected from distinct producers at rev 1:
+                        (3, 1, reject_splice_cmd(ROOT_SCOPE_ID, s2)),
+                        (4, 1, reject_splice_cmd(ROOT_SCOPE_ID, s3)),
+                        // Followed by SpliceAdmitted at rev 2 in the same scope:
+                        (1, 10, splice_cmd(ROOT_SCOPE_ID, s4, RevisionId::const_new::<2>())),
+                    ])
+                })
+                .map(|st| {
+                    let orig = st.view().event_log().accepted().to_vec();
+                    // Explicitly swap the two concurrent SpliceRejected events and verify
+                    // pure Fact::causes() replay produces an identical StateFingerprint.
+                    let mut swapped = orig.clone();
+                    let len = swapped.len();
+                    swapped.swap(len - 3, len - 2);
+                    let swapped_ids: Vec<EventId> =
+                        swapped.iter().map(symbiote_event_log::Accepted::id).collect();
+                    assert!(st.event_log().is_valid_causal_order(&swapped_ids));
+                    let replayed_swapped = ExecutionState::replay(&swapped);
+                    assert!(replayed_swapped.is_ok());
+                    if let Ok(replayed_st) = replayed_swapped {
+                        assert_eq!(
+                            StateFingerprint::from_view(&replayed_st.view()),
+                            StateFingerprint::from_view(&st.view())
+                        );
+                    }
+
+                    let snapshot = EventLogSnapshot { accepted: orig, rejected: Vec::new() };
+                    verify_replay_confluence(&snapshot, 23, 24)
+                });
+            assert!(matches!(checked, Some(Ok(ref rep)) if rep.trials_passed == 24));
         }
     }
 }

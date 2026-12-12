@@ -10,7 +10,7 @@ use symbiote_petri::{
 
 use crate::domain::{
     CapabilityId, FailureKind, JobId, JobPhase, KernelToken, RetrySafetyEvidence, RevisionId,
-    ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId,
+    ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId, SpliceRejectionReason,
 };
 
 /// Untrusted runtime or executor `Command` submitted to the kernel for validation.
@@ -140,6 +140,13 @@ pub enum Command {
         source_result_event: EventId,
         /// Strictly greater `RevisionId` to assign to the spliced `WorkflowNet`.
         new_revision: RevisionId,
+    },
+    /// Reject an inadmissible pending `Splice`, clearing it without mutating the `WorkflowNet`.
+    RejectSplice {
+        /// Target `ScopeInstanceId` owning the pending expansion.
+        scope: ScopeInstanceId,
+        /// Accepted `EventId` of the `JobSucceeded` fact carrying the proposed expansion.
+        source_result_event: EventId,
     },
 }
 
@@ -309,6 +316,17 @@ pub enum Fact {
         /// Causal ancestor `EventId`s.
         causes: Vec<EventId>,
     },
+    /// Pending `Splice` rejected after structural validation failed, emitting zero data tokens.
+    SpliceRejected {
+        /// Target `ScopeInstanceId` whose active `WorkflowNet` rejected the expansion.
+        scope: ScopeInstanceId,
+        /// Accepted `JobSucceeded` event that supplied the inadmissible child `WorkflowNet`.
+        source_result_event: EventId,
+        /// Closed structural [`SpliceRejectionReason`] derived by kernel validation.
+        reason: SpliceRejectionReason,
+        /// Causal ancestor `EventId`s.
+        causes: Vec<EventId>,
+    },
 }
 
 impl CausalRecord for Fact {
@@ -329,7 +347,8 @@ impl CausalRecord for Fact {
             | Self::JobFailed { causes, .. }
             | Self::JobCancelled { causes, .. }
             | Self::LateNotificationRecorded { causes, .. }
-            | Self::SpliceAdmitted { causes, .. } => causes,
+            | Self::SpliceAdmitted { causes, .. }
+            | Self::SpliceRejected { causes, .. } => causes,
         }
     }
 }
@@ -418,6 +437,13 @@ pub enum KernelError {
     },
     /// `WorkflowNet::splice` rejected the proposed child expansion.
     SpliceRejected(SpliceError),
+    /// `RejectSplice` targeted a pending expansion that currently satisfies `WorkflowNet::splice`.
+    SpliceStillAdmissible {
+        /// Target `ScopeInstanceId`.
+        scope: ScopeInstanceId,
+        /// Pending expansion source result `EventId` that remains admissible.
+        source_result_event: EventId,
+    },
     /// Referenced `ContextId` is missing from the supplied `ContextStore`.
     MissingContext(ContextId),
     /// `Context::join` returned a bounded context error.
@@ -492,6 +518,11 @@ impl fmt::Display for KernelError {
                 current.as_u64()
             ),
             Self::SpliceRejected(err) => write!(f, "workflow splice rejected: {err}"),
+            Self::SpliceStillAdmissible { scope, source_result_event } => write!(
+                f,
+                "pending expansion {source_result_event} in scope {} is still structurally admissible",
+                scope.as_u64()
+            ),
             Self::MissingContext(id) => {
                 write!(f, "context {} is missing from context store", id.as_inner())
             }
@@ -612,7 +643,7 @@ mod tests {
     use super::{Fact, KernelError};
     use crate::domain::{
         CapabilityId, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase, KernelToken,
-        ROOT_SCOPE_ID, RetrySafetyEvidence, RevisionId, SessionId,
+        ROOT_SCOPE_ID, RetrySafetyEvidence, RevisionId, SessionId, SpliceRejectionReason,
     };
 
     #[test]
@@ -700,6 +731,12 @@ mod tests {
                     new_revision: RevisionId::const_new::<2>(),
                     causes: vec![e1, e2],
                 },
+                Fact::SpliceRejected {
+                    scope: ROOT_SCOPE_ID,
+                    source_result_event: e2,
+                    reason: SpliceRejectionReason::PlaceLimitExceeded,
+                    causes: vec![e1, e2],
+                },
             ];
 
             assert_eq!(facts[0].causes(), &[]);
@@ -748,6 +785,7 @@ mod tests {
                     proposed: INITIAL_REVISION_ID,
                 },
                 KernelError::SpliceRejected(SpliceError::UnknownTargetTransition(t1)),
+                KernelError::SpliceStillAdmissible { scope, source_result_event: e1 },
                 KernelError::MissingContext(ContextId::const_new::<1>()),
                 KernelError::Context(ContextError::LimitExceeded),
                 KernelError::ReplayLogMismatch(e1),
@@ -771,6 +809,21 @@ mod tests {
         let encoded = serde_json::to_string(&cmd)?;
         let decoded: Command = serde_json::from_str(&encoded)?;
         assert_eq!(decoded, cmd);
+
+        let e1 = EventId::try_new(1, 1)?;
+        let e2 = EventId::try_new(2, 1)?;
+        let reject_cmd = Command::RejectSplice { scope: ROOT_SCOPE_ID, source_result_event: e2 };
+        let reject_cmd_json = serde_json::to_string(&reject_cmd)?;
+        assert_eq!(serde_json::from_str::<Command>(&reject_cmd_json)?, reject_cmd);
+
+        let reject_fact = Fact::SpliceRejected {
+            scope: ROOT_SCOPE_ID,
+            source_result_event: e2,
+            reason: SpliceRejectionReason::PlaceLimitExceeded,
+            causes: vec![e2, e1],
+        };
+        let reject_fact_json = serde_json::to_string(&reject_fact)?;
+        assert_eq!(serde_json::from_str::<Fact>(&reject_fact_json)?, reject_fact);
         Ok(())
     }
 }
