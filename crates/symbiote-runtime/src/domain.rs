@@ -7,6 +7,27 @@
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ArtifactDigest(String);
 
+/// Closed five-state availability taxonomy for an artifact lookup.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ArtifactStatus {
+    /// Artifact bytes are present and valid.
+    #[verin(wire = "available")]
+    Available,
+    /// Artifact cannot be fetched right now; a later lookup may succeed.
+    #[verin(wire = "transiently_unavailable")]
+    TransientlyUnavailable,
+    /// Artifact is permanently absent from storage.
+    #[verin(wire = "durably_missing")]
+    DurablyMissing,
+    /// Stored artifact failed integrity or format validation.
+    #[verin(wire = "invalid")]
+    Invalid,
+    /// Artifact was intentionally removed by redaction policy.
+    #[verin(wire = "redacted")]
+    Redacted,
+}
+
 /// Compute the 32-character lowercase hexadecimal FNV-1a 128-bit digest for `bytes`.
 #[must_use]
 pub fn fnv1a_128_hex(bytes: &[u8]) -> String {
@@ -57,15 +78,37 @@ verin::verus! {
             self.as_str().as_bytes()[0]
         }
     }
+
+    impl ArtifactStatus {
+        /// Return `true` when the artifact payload is [`ArtifactStatus::Available`].
+        #[inline]
+        #[must_use]
+        pub const fn is_available(self) -> (out: bool)
+            ensures
+                out <==> matches!(self, ArtifactStatus::Available),
+        {
+            matches!(self, Self::Available)
+        }
+
+        /// Return `true` when the lookup failure is transient and safe to retry.
+        #[inline]
+        #[must_use]
+        pub const fn is_retryable(self) -> (out: bool)
+            ensures
+                out <==> matches!(self, ArtifactStatus::TransientlyUnavailable),
+        {
+            matches!(self, Self::TransientlyUnavailable)
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use core::str::FromStr;
 
-    use verin::DomainType;
+    use verin::{ClosedSet, DomainType};
 
-    use super::{ArtifactDigest, fnv1a_128_hex};
+    use super::{ArtifactDigest, ArtifactStatus, fnv1a_128_hex};
 
     mod fnv1a_128_hex {
         use super::*;
@@ -145,13 +188,87 @@ mod tests {
             assert!(serde_json::from_str::<ArtifactDigest>("123").is_err());
         }
     }
+
+    mod artifact_status {
+        use super::*;
+
+        #[test]
+        fn enforces_five_state_closed_set_wire_round_trip() {
+            assert_eq!(
+                ArtifactStatus::members(),
+                &[
+                    ArtifactStatus::Available,
+                    ArtifactStatus::TransientlyUnavailable,
+                    ArtifactStatus::DurablyMissing,
+                    ArtifactStatus::Invalid,
+                    ArtifactStatus::Redacted,
+                ]
+            );
+            for (idx, &status) in ArtifactStatus::members().iter().enumerate() {
+                assert_eq!(status.index(), idx);
+                assert_eq!(*status.refined_index().as_inner(), idx);
+                assert_eq!(ArtifactStatus::verus_from_index(idx), Some(status));
+                assert_eq!(ArtifactStatus::parse(status.as_str()), Ok(status));
+                assert_eq!(ArtifactStatus::from_str(status.as_str()), Ok(status));
+                assert_eq!(
+                    ArtifactStatus::verus_parse_bytes(status.as_str().as_bytes()),
+                    Some(status)
+                );
+                assert_eq!(status.to_string(), status.as_str());
+            }
+            assert_eq!(ArtifactStatus::verus_from_index(5), None);
+            assert_eq!(ArtifactStatus::verus_parse_bytes(b"unknown"), None);
+            assert!(ArtifactStatus::parse("unknown").is_err());
+            assert!(ArtifactStatus::from_str("unknown").is_err());
+        }
+
+        mod is_available {
+            use super::*;
+
+            #[test]
+            fn returns_true_only_for_available() {
+                assert!(ArtifactStatus::Available.is_available());
+                assert!(!ArtifactStatus::TransientlyUnavailable.is_available());
+                assert!(!ArtifactStatus::DurablyMissing.is_available());
+                assert!(!ArtifactStatus::Invalid.is_available());
+                assert!(!ArtifactStatus::Redacted.is_available());
+            }
+        }
+
+        mod is_retryable {
+            use super::*;
+
+            #[test]
+            fn returns_true_only_for_transiently_unavailable() {
+                assert!(!ArtifactStatus::Available.is_retryable());
+                assert!(ArtifactStatus::TransientlyUnavailable.is_retryable());
+                assert!(!ArtifactStatus::DurablyMissing.is_retryable());
+                assert!(!ArtifactStatus::Invalid.is_retryable());
+                assert!(!ArtifactStatus::Redacted.is_retryable());
+            }
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn round_trips_json_and_rejects_unknown_wire_values() {
+            for &status in ArtifactStatus::members() {
+                let encoded = serde_json::to_string(&status);
+                assert!(encoded.is_ok());
+                if let Ok(json) = encoded {
+                    assert_eq!(serde_json::from_str::<ArtifactStatus>(&json).ok(), Some(status));
+                }
+            }
+            assert!(serde_json::from_str::<ArtifactStatus>("\"unknown\"").is_err());
+        }
+    }
 }
 
 #[cfg(test)]
 mod proptests {
     use proptest::prelude::*;
+    use verin::ClosedSet;
 
-    use super::{ArtifactDigest, fnv1a_128_hex};
+    use super::{ArtifactDigest, ArtifactStatus, fnv1a_128_hex};
 
     mod fnv1a_128_hex {
         use super::*;
@@ -210,6 +327,51 @@ mod proptests {
                     let expected = raw.as_bytes()[0];
                     let digest = ArtifactDigest::try_new(raw);
                     prop_assert_eq!(digest.as_ref().map(ArtifactDigest::first_hex_byte), Ok(expected));
+                }
+            }
+        }
+    }
+
+    mod artifact_status {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn index_and_wire_representation_round_trip(idx in 0usize..5) {
+                let status = ArtifactStatus::members()[idx];
+                prop_assert_eq!(status.index(), idx);
+                prop_assert_eq!(ArtifactStatus::verus_from_index(idx), Some(status));
+                prop_assert_eq!(ArtifactStatus::parse(status.as_str()), Ok(status));
+                prop_assert_eq!(
+                    ArtifactStatus::verus_parse_bytes(status.as_str().as_bytes()),
+                    Some(status)
+                );
+            }
+        }
+
+        mod is_available {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_available_variant(idx in 0usize..5) {
+                    let status = ArtifactStatus::members()[idx];
+                    prop_assert_eq!(status.is_available(), status == ArtifactStatus::Available);
+                }
+            }
+        }
+
+        mod is_retryable {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_transiently_unavailable_variant(idx in 0usize..5) {
+                    let status = ArtifactStatus::members()[idx];
+                    prop_assert_eq!(
+                        status.is_retryable(),
+                        status == ArtifactStatus::TransientlyUnavailable
+                    );
                 }
             }
         }
