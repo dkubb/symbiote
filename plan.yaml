@@ -665,6 +665,14 @@ tasks:
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-adapter-cli-exec-mode
   git_base_revision: b816e1f73d08c302e31b3aea760f2662faee5b2e
   git_head_revision: b816e1f73d08c302e31b3aea760f2662faee5b2e
+- id: T-BUG-PLAN-RUNNER-SCOPE-LOOKUP
+  title: Fix scope-blind TransitionId lookup forging RetrySafetyEvidence in run-plan
+  description: 'Confirmed production bug from Continuous DST Hunter Wave 7 (surface-hardening): classify_admitted_jobs (apps/symbiote/src/plan_runner.rs:787-805) and job_fact_progress_json (547-568) look up compiled.binding_for_transition(record.transition) without verifying record.scope == ROOT_SCOPE_ID and record.capability == binding.capability_id(). A spliced child-scope external job at TransitionId(1) collides with root PlanFork(TransitionId(1)), causing run-plan --resume to forge RetrySafetyEvidence::typed_semantics and silently re-execute a non-idempotent external job, and misattributes child-scope JobCreated / InDoubtJobSummary task_ids. Fix: add scope-checked compiled_binding_for_job helper requiring scope == ROOT_SCOPE_ID (and capability match in classify_admitted_jobs), include scope on InDoubtJobSummary if helpful, and add an integration test proving a crashed spliced child-scope TransitionId(1) job halts fail-closed with AppError::JobsInDoubt on --resume without forging retry evidence.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-RUN-PLAN-CLI
+  - T-ADAPTER-CLI-EXEC-MODE
 - id: T-VERIFY-RATCHET
   title: Add SDLC mechanical checks to xtask verify and fix cargo-deny
   description: 'Maturity: publishable. Promote overnight SDLC ratchet candidates into xtask verify: glossary forbidden-synonym check parsed from spec/GLOSSARY.md, OSS hardcoded personal-path check (/Users/, /home/), Verus cross-crate feature-forwarding check, mod-tests-before-proptests check, and fix .cargo/deny.toml so cargo xtask deny passes green.'
