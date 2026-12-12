@@ -237,8 +237,6 @@ impl<Item: Clone + PartialEq + Eq> Context<Item> {
 /// metadata so equal capabilities with equal [`Context`] values share one key.
 #[cfg(not(all(feature = "verus", verus_keep_ghost)))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct EffectiveInput<Cap, Item> {
     capability: Cap,
     context: Context<Item>,
@@ -459,6 +457,53 @@ impl<'de, Item: serde::Deserialize<'de>> serde::Deserialize<'de> for Context<Ite
         deserializer.deserialize_seq(BoundedItemsVisitor(core::marker::PhantomData))
     }
 }
+
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize)]
+#[serde(rename = "EffectiveInput")]
+struct EffectiveInputWireRef<'a, Cap, Item> {
+    capability: &'a Cap,
+    context: &'a Context<Item>,
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+#[serde(rename = "EffectiveInput", deny_unknown_fields)]
+struct EffectiveInputWire<Cap, Item> {
+    capability: Cap,
+    context: Context<Item>,
+}
+
+#[cfg(feature = "serde")]
+impl<Cap: serde::Serialize, Item: serde::Serialize> serde::Serialize for EffectiveInput<Cap, Item> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        EffectiveInputWireRef { capability: &self.capability, context: &self.context }
+            .serialize(serializer)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de, Cap: serde::Deserialize<'de>, Item: serde::Deserialize<'de>> serde::Deserialize<'de>
+    for EffectiveInput<Cap, Item>
+{
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = EffectiveInputWire::<Cap, Item>::deserialize(deserializer)?;
+        Ok(Self { capability: wire.capability, context: wire.context })
+    }
+}
+
+#[cfg(feature = "serde")]
+const _: () = {
+    trait AssertSerde: serde::Serialize + for<'de> serde::Deserialize<'de> {
+        const OK: () = ();
+    }
+    impl<T: serde::Serialize + for<'de> serde::Deserialize<'de>> AssertSerde for T {}
+
+    let () = <ContextId as AssertSerde>::OK;
+    let () = <ContextError as AssertSerde>::OK;
+    let () = <Context<u64> as AssertSerde>::OK;
+    let () = <EffectiveInput<u32, u64> as AssertSerde>::OK;
+};
 
 #[cfg(feature = "proptest")]
 impl<Item> proptest::arbitrary::Arbitrary for Context<Item>
@@ -802,8 +847,9 @@ mod tests {
             .map(|ctx| EffectiveInput::new(7_u32, ctx))
             .and_then(|key| {
                 serde_json::to_string(&key).ok().map(|json| {
+                    let exact = json == r#"{"capability":7,"context":[10,20]}"#;
                     let decoded = serde_json::from_str::<EffectiveInput<u32, u64>>(&json).ok();
-                    decoded == Some(key)
+                    exact && decoded == Some(key)
                 })
             });
         assert_eq!(key_json, Some(true));
