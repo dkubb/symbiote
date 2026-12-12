@@ -39,6 +39,7 @@ pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
     check_tests_before_proptests(repo_root)?;
     check_verus_feature_forwarding(repo_root)?;
     check_no_load_snapshot_unwrap_or_default(repo_root)?;
+    check_no_oracle_fingerprint_sort(repo_root)?;
     Ok(())
 }
 
@@ -973,6 +974,131 @@ fn find_load_snapshot_unwrap_or_default(source: &str) -> Option<usize> {
     None
 }
 
+/// Ban `.sort*()` and `.sort_unstable*()` inside `StateFingerprint::from_view`
+/// in `crates/symbiote-sim/src/oracle.rs` so the oracle never masks
+/// arrival-order divergence by sorting views.
+pub(crate) fn check_no_oracle_fingerprint_sort(repo_root: &Path) -> Result<(), String> {
+    let oracle_path = repo_root.join("crates/symbiote-sim/src/oracle.rs");
+    let content = fs::read_to_string(&oracle_path)
+        .map_err(|err| format!("failed to read `{}`: {err}", oracle_path.display()))?;
+    check_no_oracle_fingerprint_sort_in_source(&content)
+        .map_err(|err| format!("{err} in `{}`", oracle_path.display()))
+}
+
+fn check_no_oracle_fingerprint_sort_in_source(source: &str) -> Result<(), String> {
+    const FORBIDDEN_SORT_METHODS: &[&str] = &[
+        "sort",
+        "sort_by",
+        "sort_by_key",
+        "sort_by_cached_key",
+        "sort_unstable",
+        "sort_unstable_by",
+        "sort_unstable_by_key",
+    ];
+
+    let tokens = tokenize_rust_code(source);
+    let body_range = find_method_body_tokens(&tokens, "StateFingerprint", "from_view")
+        .ok_or_else(|| "could not locate `impl StateFingerprint { fn from_view }`".to_owned())?;
+
+    let body = &tokens[body_range];
+    for idx in 0..body.len() {
+        if body[idx].0 == SimpleToken::Dot
+            && let Some((SimpleToken::Ident(method), line)) = body.get(idx + 1)
+            && FORBIDDEN_SORT_METHODS.contains(&method.as_str())
+            && matches!(
+                body.get(idx + 2).map(|(tok, _)| tok),
+                Some(SimpleToken::LParen | SimpleToken::Other)
+            )
+        {
+            return Err(format!(
+                "forbidden `.{method}()` inside `StateFingerprint::from_view` at line {line}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn find_method_body_tokens(
+    tokens: &[(SimpleToken, usize)],
+    impl_type: &str,
+    fn_name: &str,
+) -> Option<std::ops::Range<usize>> {
+    let mut i = 0;
+    while i < tokens.len() {
+        if matches!(&tokens[i].0, SimpleToken::Ident(kw) if kw == "impl")
+            && matches!(tokens.get(i + 1).map(|(t, _)| t), Some(SimpleToken::Ident(ty)) if ty == impl_type)
+        {
+            let mut j = i + 2;
+            while j < tokens.len() && tokens[j].0 != SimpleToken::LBrace {
+                j += 1;
+            }
+            if let Some(impl_end) = find_matching_brace(tokens, j) {
+                if let Some(range) = find_fn_body_in_block(tokens, j + 1, impl_end, fn_name) {
+                    return Some(range);
+                }
+                i = impl_end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_fn_body_in_block(
+    tokens: &[(SimpleToken, usize)],
+    start: usize,
+    end: usize,
+    fn_name: &str,
+) -> Option<std::ops::Range<usize>> {
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < end {
+        match &tokens[i].0 {
+            SimpleToken::LBrace => depth += 1,
+            SimpleToken::RBrace => depth = depth.saturating_sub(1),
+            SimpleToken::Ident(kw)
+                if depth == 0
+                    && kw == "fn"
+                    && matches!(tokens.get(i + 1).map(|(t, _)| t), Some(SimpleToken::Ident(name)) if name == fn_name) =>
+            {
+                let mut j = i + 2;
+                while j < end && tokens[j].0 != SimpleToken::LBrace {
+                    j += 1;
+                }
+                if j < end
+                    && let Some(body_end) = find_matching_brace(tokens, j)
+                {
+                    return Some((j + 1)..body_end);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_matching_brace(tokens: &[(SimpleToken, usize)], open_idx: usize) -> Option<usize> {
+    if tokens.get(open_idx).map(|(t, _)| t) != Some(&SimpleToken::LBrace) {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (idx, (tok, _)) in tokens.iter().enumerate().skip(open_idx) {
+        match tok {
+            SimpleToken::LBrace => depth += 1,
+            SimpleToken::RBrace => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -981,7 +1107,8 @@ mod tests {
 
     use super::{
         CONTEXT_SENSITIVE_SYNONYMS, check_glossary_forbidden_synonyms,
-        check_no_load_snapshot_unwrap_or_default, check_no_personal_paths,
+        check_no_load_snapshot_unwrap_or_default, check_no_oracle_fingerprint_sort,
+        check_no_oracle_fingerprint_sort_in_source, check_no_personal_paths,
         check_tests_before_proptests, check_tests_before_proptests_in_source,
         check_verus_feature_forwarding, extract_rust_doc_comment_line,
         find_glossary_synonym_in_line, find_load_snapshot_unwrap_or_default,
@@ -1385,6 +1512,52 @@ symbiote-kernel = { path = "../symbiote-kernel" }
             "fn bad(s: &S) { let _ = s.load_snapshot().unwrap_or_default(); }\n",
         )?;
         assert!(check_no_load_snapshot_unwrap_or_default(&dir.path).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn oracle_fingerprint_sort_check_rejects_sort_inside_from_view_only() -> Result<(), String> {
+        let clean = "\
+impl StateFingerprint {
+    pub fn from_view(view: &ExecutionView<'_>) -> Self {
+        // Never call items.sort() or items.sort_unstable() here.
+        let _ = \"items.sort()\";
+        Self { items: view.items() }
+    }
+    pub fn helper(mut xs: Vec<u32>) -> Vec<u32> {
+        xs.sort();
+        xs
+    }
+}
+";
+        assert_eq!(check_no_oracle_fingerprint_sort_in_source(clean), Ok(()));
+
+        for bad_call in [
+            "xs.sort();",
+            "xs.sort_unstable();",
+            "xs.sort_by(|a, b| a.cmp(b));",
+            "xs.sort_unstable_by_key(|x| *x);",
+        ] {
+            let bad = format!(
+                "impl StateFingerprint {{\n    pub fn from_view() -> Self {{\n        {bad_call}\n        Self\n    }}\n}}\n"
+            );
+            assert!(
+                check_no_oracle_fingerprint_sort_in_source(&bad).is_err(),
+                "expected failure for `{bad_call}`"
+            );
+        }
+
+        assert!(check_no_oracle_fingerprint_sort_in_source("struct Other;").is_err());
+
+        let dir = TempDir::new("oracle-sort")?;
+        dir.write("crates/symbiote-sim/src/oracle.rs", clean)?;
+        assert_eq!(check_no_oracle_fingerprint_sort(&dir.path), Ok(()));
+
+        dir.write(
+            "crates/symbiote-sim/src/oracle.rs",
+            "impl StateFingerprint { pub fn from_view() { xs.sort_unstable(); } }\n",
+        )?;
+        assert!(check_no_oracle_fingerprint_sort(&dir.path).is_err());
         Ok(())
     }
 }
