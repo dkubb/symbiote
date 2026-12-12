@@ -90,18 +90,23 @@ background (`daas`: seek perspectives that challenge shared assumptions):
   `data-modelling`, Gherkin/Verus contracts, `spec/GLOSSARY.md`, and
   `spec/PREFERENCES.md`, widening to surrounding invariants when a seam could
   be affected.
-- **Advisory output and pre-publication barrier**: reviewers return prioritized,
-  evidence-backed findings, counterexamples, and questions rather than silently
-  changing code or taking control of `plan.yaml`. Triage every finding before
-  pushing or closing the milestone:
-    1. **Unshared branch defect**: reproduce, fold the fix into the commit that
-       introduced it during rebase/atomic normalization, and re-run diff-scoped
-       RTI and `HEAD` gates.
-    1. **Defect already on `main`**: record a tracked `Fix` task in `plan.yaml`
+- **Advisory output, immediate plan capture, and pre-publication barrier**:
+  reviewers return prioritized, evidence-backed findings, counterexamples, and
+  questions rather than silently changing code or taking control of `plan.yaml`.
+  As soon as any bug, weakness, or gap is found and verified (by a reviewer,
+  worker, gate, or audit), immediately add it as a tracked task in `plan.yaml`
+  with exact reproduction evidence and prerequisites so volatile chat context
+  never has to remember it. Triage every finding before pushing or closing the
+  milestone:
+    1. **Unshared branch defect**: record in `plan.yaml` if not fixed
+       immediately, reproduce, fold the fix into the commit that introduced it
+       during rebase/atomic normalization, and re-run diff-scoped RTI and
+       `HEAD` gates.
+    1. **Defect already on `main`**: keep the tracked `Fix` task in `plan.yaml`
        and repair it in its own atomic commit.
-    1. **Recurring pattern or taste distinction**: log it as a candidate
-       preference, `xtask verify` check, or `dylint` lint for the next
-       `T-RATCHET-*` task.
+    1. **Recurring pattern or taste distinction**: record it in `plan.yaml` as
+       a candidate preference, `xtask verify` check, or `dylint` lint for the
+       next `T-RATCHET-*` task.
 
 ## 6. Recording engineering preferences (`spec/PREFERENCES.md`)
 

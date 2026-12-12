@@ -182,6 +182,10 @@ and apply the triad according to task maturity and boundary criticality:
   in `cargo xtask`. When an invariant cannot be checked deterministically,
   document it explicitly in a skill, checklist, or `spec/PREFERENCES.md` and
   state whether it is enforced in pre-work context, post-work review, or both.
+- **Capture verified issues immediately in `plan.yaml`**: as soon as any bug,
+  weakness, coverage/RTI gap, or spec mismatch is found and verified (by a
+  worker, gate, audit, or trailing reviewer), add it to `plan.yaml` with its
+  evidence and prerequisites instead of tracking it in chat context.
 - **Treat disagreement as signal**: if Gherkin, Verus/Lean, and Rust disagree,
   do not silently bend one to match another. Capture the exact ambiguity and
   escalate it as a question task or planner query.
@@ -238,6 +242,8 @@ Load [`references/recursive-ratchet.md`](references/recursive-ratchet.md):
 - Published commits contain zero `[WIP]` subjects, pass `atomic-changes` and
   `Task:` trailer validation, and match reconciled `plan.yaml` entries.
 - Every claim matches executed verification evidence and exact commit OIDs.
+- Every verified bug, weakness, or spec mismatch discovered during work or
+  review was added to `plan.yaml` rather than left in volatile chat context.
 - Parent Q&A gaps were folded back into durable specs or task docs.
 - Every new or changed artifact class (code, specs, skills, docs, configs)
   asked *"How do we verify this deterministically?"* and placed each invariant
