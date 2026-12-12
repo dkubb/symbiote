@@ -5,7 +5,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use symbiote_adapter_cli::{PromptText, parse_provider_response, render_job_prompt};
 use symbiote_atlas::PatternId;
 use symbiote_kernel::{FailureKind, JobId};
-use symbiote_runtime::{DispatchedJob, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport};
+use symbiote_runtime::{
+    DispatchedJob, SessionBinding, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
+    WorkerSessionSlot,
+};
 
 use crate::config::OpenResponsesConfig;
 use crate::gateway::{
@@ -91,6 +94,7 @@ pub struct OpenResponsesWorkerPort<T> {
     config: OpenResponsesConfig,
     transport: T,
     catalog_ids: Vec<PatternId>,
+    session: WorkerSessionSlot,
     pending: VecDeque<DispatchedJob<String>>,
     reports: VecDeque<WorkerReport<String>>,
     unacked_report: Option<WorkerReport<String>>,
@@ -109,6 +113,7 @@ impl<T> OpenResponsesWorkerPort<T> {
             config,
             transport,
             catalog_ids,
+            session: WorkerSessionSlot::new(),
             pending: VecDeque::new(),
             reports: VecDeque::new(),
             unacked_report: None,
@@ -232,6 +237,14 @@ impl<T: HttpTransport> WorkerPort<String> for OpenResponsesWorkerPort<T> {
             WorkerJobOwnership::Unknown
         }
     }
+
+    fn session_binding(&self) -> Option<SessionBinding> {
+        self.session.binding()
+    }
+
+    fn bind_session(&mut self, binding: SessionBinding) -> Result<(), SessionBinding> {
+        self.session.bind_or_verify(binding)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,6 +280,7 @@ pub struct ConcurrentOpenResponsesWorkerPort<S: HttpTransportSpawner> {
     config: OpenResponsesConfig,
     spawner: S,
     catalog_ids: Vec<PatternId>,
+    session: WorkerSessionSlot,
     in_flight: BTreeMap<JobId, InFlightHttpJob<S::Handle>>,
     reports: VecDeque<WorkerReport<String>>,
     unacked_report: Option<WorkerReport<String>>,
@@ -280,6 +294,7 @@ impl<S: HttpTransportSpawner> ConcurrentOpenResponsesWorkerPort<S> {
             config,
             spawner,
             catalog_ids,
+            session: WorkerSessionSlot::new(),
             in_flight: BTreeMap::new(),
             reports: VecDeque::new(),
             unacked_report: None,
@@ -468,6 +483,14 @@ impl<S: HttpTransportSpawner> WorkerPort<String> for ConcurrentOpenResponsesWork
         } else {
             WorkerJobOwnership::Unknown
         }
+    }
+
+    fn session_binding(&self) -> Option<SessionBinding> {
+        self.session.binding()
+    }
+
+    fn bind_session(&mut self, binding: SessionBinding) -> Result<(), SessionBinding> {
+        self.session.bind_or_verify(binding)
     }
 }
 
@@ -1268,6 +1291,42 @@ mod tests {
             });
             assert_eq!(checked, Some(()));
         }
+
+        #[test]
+        fn both_llm_ports_bind_session_once_and_reject_mismatches() {
+            let checked = sample_config(false).map(|cfg| {
+                let b_a = symbiote_runtime::SessionBinding::new(
+                    symbiote_kernel::SessionId::const_new::<41>(),
+                    symbiote_runtime::SessionOriginDigest::from_bytes(b"llm-a"),
+                );
+                let b_b = symbiote_runtime::SessionBinding::new(
+                    symbiote_kernel::SessionId::const_new::<42>(),
+                    symbiote_runtime::SessionOriginDigest::from_bytes(b"llm-b"),
+                );
+
+                let mut sync_port =
+                    OpenResponsesWorkerPort::new(cfg.clone(), FakeHttpTransport::new(), Vec::new());
+                assert_eq!(sync_port.session_binding(), None);
+                assert_eq!(sync_port.bind_session(b_a), Ok(()));
+                assert_eq!(sync_port.session_binding(), Some(b_a));
+                assert_eq!(sync_port.bind_session(b_a), Ok(()));
+                assert_eq!(sync_port.bind_session(b_b), Err(b_a));
+                assert_eq!(sync_port.session_binding(), Some(b_a));
+
+                let mut conc_port = ConcurrentOpenResponsesWorkerPort::from_transport(
+                    cfg,
+                    FakeHttpTransport::new(),
+                    Vec::new(),
+                );
+                assert_eq!(conc_port.session_binding(), None);
+                assert_eq!(conc_port.bind_session(b_a), Ok(()));
+                assert_eq!(conc_port.session_binding(), Some(b_a));
+                assert_eq!(conc_port.bind_session(b_a), Ok(()));
+                assert_eq!(conc_port.bind_session(b_b), Err(b_a));
+                assert_eq!(conc_port.session_binding(), Some(b_a));
+            });
+            assert_eq!(checked, Some(()));
+        }
     }
 }
 
@@ -1459,6 +1518,60 @@ mod proptests {
                         prop_assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Owned);
                         port.acknowledge_report(job_id);
                         prop_assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Unknown);
+                    }
+                }
+            }
+
+            #[test]
+            fn both_ports_enforce_write_once_session_binding(
+                sid_a_raw in 1u64..=10_000,
+                sid_b_raw in 1u64..=10_000,
+                digest_a in any::<u128>(),
+                digest_b in any::<u128>(),
+                use_concurrent in any::<bool>(),
+            ) {
+                if let (Ok(url), Ok(model), Ok(sid_a), Ok(sid_b)) = (
+                    EndpointUrl::try_new("https://api.example.com/v1".to_owned()),
+                    ModelName::try_new("gpt-5.4".to_owned()),
+                    symbiote_kernel::SessionId::try_new(sid_a_raw),
+                    symbiote_kernel::SessionId::try_new(sid_b_raw),
+                ) {
+                    let cfg = OpenResponsesConfig::new(url, model);
+                    let b_a = symbiote_runtime::SessionBinding::new(
+                        sid_a,
+                        symbiote_runtime::SessionOriginDigest::from_u128(digest_a),
+                    );
+                    let b_b = symbiote_runtime::SessionBinding::new(
+                        sid_b,
+                        symbiote_runtime::SessionOriginDigest::from_u128(digest_b),
+                    );
+                    if use_concurrent {
+                        let mut port = ConcurrentOpenResponsesWorkerPort::from_transport(
+                            cfg,
+                            FakeHttpTransport::new(),
+                            Vec::new(),
+                        );
+                        prop_assert_eq!(port.session_binding(), None);
+                        prop_assert_eq!(port.bind_session(b_a), Ok(()));
+                        prop_assert_eq!(port.session_binding(), Some(b_a));
+                        prop_assert_eq!(port.bind_session(b_a), Ok(()));
+                        prop_assert_eq!(
+                            port.bind_session(b_b),
+                            if b_a == b_b { Ok(()) } else { Err(b_a) }
+                        );
+                        prop_assert_eq!(port.session_binding(), Some(b_a));
+                    } else {
+                        let mut port =
+                            OpenResponsesWorkerPort::new(cfg, FakeHttpTransport::new(), Vec::new());
+                        prop_assert_eq!(port.session_binding(), None);
+                        prop_assert_eq!(port.bind_session(b_a), Ok(()));
+                        prop_assert_eq!(port.session_binding(), Some(b_a));
+                        prop_assert_eq!(port.bind_session(b_a), Ok(()));
+                        prop_assert_eq!(
+                            port.bind_session(b_b),
+                            if b_a == b_b { Ok(()) } else { Err(b_a) }
+                        );
+                        prop_assert_eq!(port.session_binding(), Some(b_a));
                     }
                 }
             }
