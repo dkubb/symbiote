@@ -1,4 +1,4 @@
-//! Pure read-only capacity `Scheduler` over `ExecutionView`.
+//! Pure read-only capacity `Scheduler` over [`symbiote_kernel::ExecutionView`].
 //!
 //! This Tier 1c crate defines bounded `Scheduler` domain types, Verus-verified
 //! admission bounds and tie-breaking proofs, deterministic `Ranker` policies,
@@ -7,9 +7,11 @@
 #![forbid(unsafe_code)]
 
 mod domain;
+mod policy;
 mod proofs;
 
 pub use crate::domain::{Capacity, DispositionKind};
+pub use crate::policy::{CausalFifoRanker, Ranker};
 pub use crate::proofs::{
     classify_disposition, compare_tie_break, remaining_capacity, selected_count,
 };

@@ -360,6 +360,9 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "symbiote-event-log",
+ "symbiote-kernel",
+ "symbiote-petri",
  "verin",
  "vstd",
 ]
