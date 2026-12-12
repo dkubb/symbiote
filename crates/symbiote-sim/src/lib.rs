@@ -12,6 +12,7 @@ mod adapter_chaos;
 mod boundary_chaos;
 mod deep_hierarchy;
 mod fault;
+mod generator;
 mod guarded_branching;
 mod nested_terminal_chaos;
 mod oracle;
@@ -58,6 +59,12 @@ pub use crate::deep_hierarchy::{
 pub use crate::fault::{FaultProfile, Percent, PercentError};
 #[cfg(any(test, feature = "proptest"))]
 pub use crate::fault::{arb_fault_profile_bimodal, arb_percent_bimodal};
+pub use crate::generator::{
+    GEN_CAPACITIES, GEN_DIRECT_EXIT_PATTERN, GEN_TERMINAL_SPLICE_PATTERN, GeneratedChaosReport,
+    GeneratedWorld, compose_serial, generate_world, run_generated_workflow_chaos,
+};
+#[cfg(any(test, feature = "proptest"))]
+pub use crate::generator::{arb_capacity, arb_generated_world, arb_ranker_kind, arb_workflow_net};
 pub use crate::guarded_branching::{
     BranchSelection, CAP_GUARD_DEP_WORK, CAP_GUARD_ENTRY, CAP_GUARD_MERGE, CAP_GUARD_PATH_ALPHA,
     CAP_GUARD_PATH_BETA, CAP_GUARD_PATH_GAMMA, CAP_GUARD_ROUTER, CAP_GUARD_SINK,
