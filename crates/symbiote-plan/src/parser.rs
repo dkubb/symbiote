@@ -651,7 +651,7 @@ fn parse_depends_on_field(
         };
         check_depends_on_cap(builder.depends_on.len(), item_line)?;
         cursor.advance();
-        let val = parse_scalar(cursor, item_line, raw_item, expected_indent)?;
+        let val = parse_scalar(cursor, item_line, raw_item, expected_indent + 2)?;
         push_depends_on_item(val, item_line, &mut builder.depends_on)?;
     }
 
@@ -689,26 +689,86 @@ fn validate_plain_scalar_body(segment: &str, line_no: usize) -> Result<(), PlanP
     Ok(())
 }
 
+fn push_flow_line_break(out: &mut String, blank_lines: usize) {
+    if blank_lines == 0 {
+        out.push(' ');
+    } else {
+        for _ in 0..blank_lines {
+            out.push('\n');
+        }
+    }
+}
+
+fn parse_plain_scalar(
+    cursor: &mut LineCursor<'_>,
+    line_no: usize,
+    trimmed: &str,
+    field_indent: usize,
+) -> Result<String, PlanParseError> {
+    let (first, had_comment) = strip_inline_comment_flagged(trimmed);
+    validate_plain_scalar_start(first, line_no)?;
+    validate_plain_scalar_body(first, line_no)?;
+    if first.is_empty() || had_comment {
+        return Ok(first.to_owned());
+    }
+
+    let mut out = first.to_owned();
+    loop {
+        let saved_pos = cursor.pos;
+        let mut blanks = 0usize;
+        while let Some((_, line_text)) = cursor.peek() {
+            if line_text.trim().is_empty() {
+                blanks += 1;
+                cursor.advance();
+            } else {
+                break;
+            }
+        }
+        let Some((cont_line, line_text)) = cursor.peek() else {
+            cursor.pos = saved_pos;
+            break;
+        };
+        let stripped = line_text.trim();
+        if stripped == "..." || stripped == "---" || stripped.starts_with('#') {
+            cursor.pos = saved_pos;
+            break;
+        }
+        let indent = leading_spaces(line_text, cont_line)?;
+        if indent <= field_indent {
+            cursor.pos = saved_pos;
+            break;
+        }
+        let (segment, seg_comment) = strip_inline_comment_flagged(line_text[indent..].trim_end());
+        validate_plain_scalar_body(segment, cont_line)?;
+        cursor.advance();
+        push_flow_line_break(&mut out, blanks);
+        out.push_str(segment);
+        if seg_comment {
+            break;
+        }
+    }
+
+    Ok(out)
+}
+
 fn parse_scalar(
     cursor: &mut LineCursor<'_>,
     line_no: usize,
     raw_val: &str,
     field_indent: usize,
 ) -> Result<String, PlanParseError> {
-    let trimmed = raw_val.trim();
+    let start_trimmed = raw_val.trim_start();
+    if start_trimmed.starts_with('\'') {
+        return parse_single_quoted(cursor, start_trimmed, line_no, field_indent);
+    }
+    if start_trimmed.starts_with('"') {
+        return parse_double_quoted(cursor, start_trimmed, line_no, field_indent);
+    }
+    let trimmed = start_trimmed.trim_end();
     if let Some(style) = parse_block_scalar_header(trimmed, line_no)? {
         return parse_block_scalar(cursor, field_indent, style);
     }
-    if trimmed.starts_with('\'') {
-        return parse_single_quoted(trimmed, line_no);
-    }
-    if trimmed.starts_with('"') {
-        return parse_double_quoted(trimmed, line_no);
-    }
-    let plain = strip_inline_comment(trimmed);
-    validate_plain_scalar_start(plain, line_no)?;
-    validate_plain_scalar_body(plain, line_no)?;
-    Ok(plain.to_owned())
+    parse_plain_scalar(cursor, line_no, trimmed, field_indent)
 }
 
 #[derive(Clone, Copy)]
@@ -890,93 +950,192 @@ fn parse_block_scalar(
     Ok(out)
 }
 
-fn parse_single_quoted(input: &str, line_no: usize) -> Result<String, PlanParseError> {
-    let mut chars = input[1..].char_indices().peekable();
-    let mut out = String::new();
-
-    while let Some((rel_idx, ch)) = chars.next() {
-        if ch == '\'' {
-            if chars.peek().is_some_and(|&(_, next_ch)| next_ch == '\'') {
-                let _ = chars.next();
-                out.push('\'');
-                continue;
-            }
-            let trailing = input[1 + rel_idx + 1..].trim();
-            if !trailing.is_empty() && !trailing.starts_with('#') {
-                return Err(PlanParseError::YamlSyntax {
-                    line: line_no,
-                    detail: "unexpected trailing characters after single-quoted scalar".to_owned(),
-                });
-            }
-            return Ok(out);
+fn next_quoted_continuation<'a>(
+    cursor: &mut LineCursor<'a>,
+    field_indent: usize,
+    start_line: usize,
+    unterminated_detail: &str,
+) -> Result<(usize, usize, &'a str), PlanParseError> {
+    let mut blanks = 0usize;
+    while let Some((_, line_text)) = cursor.peek() {
+        if line_text.trim().is_empty() {
+            blanks += 1;
+            cursor.advance();
+        } else {
+            break;
         }
-        out.push(ch);
     }
-
-    Err(PlanParseError::YamlSyntax {
-        line: line_no,
-        detail: "unterminated single-quoted scalar".to_owned(),
-    })
+    let Some((next_line, line_text)) = cursor.peek() else {
+        return Err(PlanParseError::YamlSyntax {
+            line: start_line,
+            detail: unterminated_detail.to_owned(),
+        });
+    };
+    let trimmed = line_text.trim();
+    if trimmed == "..." || trimmed == "---" {
+        return Err(PlanParseError::YamlSyntax {
+            line: start_line,
+            detail: unterminated_detail.to_owned(),
+        });
+    }
+    let indent = leading_spaces(line_text, next_line)?;
+    if indent <= field_indent {
+        return Err(PlanParseError::YamlSyntax {
+            line: start_line,
+            detail: unterminated_detail.to_owned(),
+        });
+    }
+    cursor.advance();
+    Ok((next_line, blanks, &line_text[indent..]))
 }
 
-fn parse_double_quoted(input: &str, line_no: usize) -> Result<String, PlanParseError> {
-    let mut chars = input[1..].char_indices();
+fn parse_single_quoted(
+    cursor: &mut LineCursor<'_>,
+    input: &str,
+    start_line: usize,
+    field_indent: usize,
+) -> Result<String, PlanParseError> {
+    let mut current = &input[1..];
+    let mut current_line = start_line;
     let mut out = String::new();
 
-    while let Some((rel_idx, ch)) = chars.next() {
-        match ch {
-            '"' => {
-                let trailing = input[1 + rel_idx + 1..].trim();
+    loop {
+        let mut chars = current.char_indices().peekable();
+        while let Some((rel_idx, ch)) = chars.next() {
+            if ch == '\'' {
+                if chars.peek().is_some_and(|&(_, next_ch)| next_ch == '\'') {
+                    let _ = chars.next();
+                    out.push('\'');
+                    continue;
+                }
+                let trailing = current[rel_idx + 1..].trim();
                 if !trailing.is_empty() && !trailing.starts_with('#') {
                     return Err(PlanParseError::YamlSyntax {
-                        line: line_no,
-                        detail: "unexpected trailing characters after double-quoted scalar"
+                        line: current_line,
+                        detail: "unexpected trailing characters after single-quoted scalar"
                             .to_owned(),
                     });
                 }
                 return Ok(out);
             }
-            '\\' => {
-                let Some((_, escaped)) = chars.next() else {
-                    return Err(PlanParseError::YamlSyntax {
-                        line: line_no,
-                        detail: "unterminated escape sequence in double-quoted scalar".to_owned(),
-                    });
-                };
-                match escaped {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    _ => {
-                        return Err(PlanParseError::YamlSyntax {
-                            line: line_no,
-                            detail: alloc::format!(
-                                "unsupported escape sequence `\\{escaped}` in double-quoted scalar"
-                            ),
-                        });
-                    }
-                }
-            }
-            other => out.push(other),
+            out.push(ch);
         }
-    }
 
-    Err(PlanParseError::YamlSyntax {
-        line: line_no,
-        detail: "unterminated double-quoted scalar".to_owned(),
-    })
+        while out.ends_with(' ') || out.ends_with('\t') {
+            let _ = out.pop();
+        }
+        let (next_line, blanks, next_slice) = next_quoted_continuation(
+            cursor,
+            field_indent,
+            start_line,
+            "unterminated single-quoted scalar",
+        )?;
+        push_flow_line_break(&mut out, blanks);
+        current = next_slice;
+        current_line = next_line;
+    }
 }
 
-fn strip_inline_comment(input: &str) -> &str {
+fn parse_double_quoted(
+    cursor: &mut LineCursor<'_>,
+    input: &str,
+    start_line: usize,
+    field_indent: usize,
+) -> Result<String, PlanParseError> {
+    let mut current = &input[1..];
+    let mut current_line = start_line;
+    let mut out = String::new();
+
+    loop {
+        let mut chars = current.char_indices();
+        let mut raw_trailing_ws = 0usize;
+        let mut escaped_break = false;
+
+        while let Some((rel_idx, ch)) = chars.next() {
+            match ch {
+                '"' => {
+                    let trailing = current[rel_idx + 1..].trim();
+                    if !trailing.is_empty() && !trailing.starts_with('#') {
+                        return Err(PlanParseError::YamlSyntax {
+                            line: current_line,
+                            detail: "unexpected trailing characters after double-quoted scalar"
+                                .to_owned(),
+                        });
+                    }
+                    return Ok(out);
+                }
+                '\\' => {
+                    raw_trailing_ws = 0;
+                    let Some((_, escaped)) = chars.next() else {
+                        escaped_break = true;
+                        break;
+                    };
+                    match escaped {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        _ => {
+                            return Err(PlanParseError::YamlSyntax {
+                                line: current_line,
+                                detail: alloc::format!(
+                                    "unsupported escape sequence `\\{escaped}` in double-quoted scalar"
+                                ),
+                            });
+                        }
+                    }
+                }
+                ' ' | '\t' => {
+                    out.push(ch);
+                    raw_trailing_ws += 1;
+                }
+                other => {
+                    out.push(other);
+                    raw_trailing_ws = 0;
+                }
+            }
+        }
+
+        if escaped_break {
+            let (next_line, blanks, next_slice) = next_quoted_continuation(
+                cursor,
+                field_indent,
+                current_line,
+                "unterminated escape sequence in double-quoted scalar",
+            )?;
+            for _ in 0..blanks {
+                out.push('\n');
+            }
+            current = next_slice;
+            current_line = next_line;
+        } else {
+            out.truncate(out.len() - raw_trailing_ws);
+            let (next_line, blanks, next_slice) = next_quoted_continuation(
+                cursor,
+                field_indent,
+                start_line,
+                "unterminated double-quoted scalar",
+            )?;
+            push_flow_line_break(&mut out, blanks);
+            current = next_slice;
+            current_line = next_line;
+        }
+    }
+}
+
+fn strip_inline_comment_flagged(input: &str) -> (&str, bool) {
     let bytes = input.as_bytes();
     for (idx, &b) in bytes.iter().enumerate() {
         if b == b'#' && (idx == 0 || bytes[idx - 1].is_ascii_whitespace()) {
-            return input[..idx].trim_end();
+            return (input[..idx].trim_end(), true);
         }
     }
-    input.trim_end()
+    (input.trim_end(), false)
+}
+
+fn strip_inline_comment(input: &str) -> &str {
+    strip_inline_comment_flagged(input).0
 }
 
 fn parse_inline_depends_item(
@@ -992,10 +1151,11 @@ fn parse_inline_depends_item(
         });
     }
     check_depends_on_cap(out.len(), line_no)?;
+    let mut empty_cursor = LineCursor { lines: Vec::new(), pos: 0 };
     let parsed = if part.starts_with('\'') {
-        parse_single_quoted(part, line_no)?
+        parse_single_quoted(&mut empty_cursor, part, line_no, 0)?
     } else if part.starts_with('"') {
-        parse_double_quoted(part, line_no)?
+        parse_double_quoted(&mut empty_cursor, part, line_no, 0)?
     } else {
         if part.bytes().any(|b| matches!(b, b'[' | b']' | b'{' | b'}')) {
             return Err(PlanParseError::YamlSyntax {
@@ -1382,6 +1542,79 @@ tasks:
             );
             Ok(())
         }
+
+        #[test]
+        fn parses_multiline_plain_single_quoted_and_double_quoted_scalars() -> TestResult {
+            let doc = "\
+tasks:
+- id: T-PLAIN
+  title: Wrapped plain
+    title # ends plain
+  description: First paragraph
+    continues here
+
+    second paragraph
+  status: pending
+- id: T-SINGLE
+  title: 'Single quoted   
+    title'
+  description: 'Line one
+    line two
+
+    it''s paragraph two'
+  status: pending
+- id: T-DOUBLE
+  title: \"Double quoted   
+    title\"
+  description: \"Part one
+    part two
+
+    joined\\
+    word\\
+
+    after escaped blank\"
+  status: pending
+- id: T-EOF
+  status: pending
+  title: Ends at EOF
+";
+            let graph = TaskGraph::from_str(doc)?;
+            let plain = graph.get(&TaskId::from_str("T-PLAIN")?).ok_or("missing T-PLAIN")?;
+            assert_eq!(plain.title().as_str(), "Wrapped plain title");
+            assert_eq!(
+                plain.description().map(TaskDescription::as_str),
+                Some("First paragraph continues here\nsecond paragraph")
+            );
+
+            let single = graph.get(&TaskId::from_str("T-SINGLE")?).ok_or("missing T-SINGLE")?;
+            assert_eq!(single.title().as_str(), "Single quoted title");
+            assert_eq!(
+                single.description().map(TaskDescription::as_str),
+                Some("Line one line two\nit's paragraph two")
+            );
+
+            let dbl = graph.get(&TaskId::from_str("T-DOUBLE")?).ok_or("missing T-DOUBLE")?;
+            assert_eq!(dbl.title().as_str(), "Double quoted title");
+            assert_eq!(
+                dbl.description().map(TaskDescription::as_str),
+                Some("Part one part two\njoinedword\nafter escaped blank")
+            );
+
+            // Plain scalar followed by blank line then `# comment` or `...` stops cleanly.
+            let plain_before_comment = "\
+tasks:
+- id: T-1
+  title: Plain before comment
+
+  # comment
+  status: pending
+
+...
+";
+            let g2 = TaskGraph::from_str(plain_before_comment)?;
+            assert_eq!(g2.tasks()[0].title().as_str(), "Plain before comment");
+            Ok(())
+        }
     }
 
     mod invalid_documents {
@@ -1480,6 +1713,10 @@ tasks:
             ));
             assert!(matches!(
                 TaskGraph::from_str("tasks:\n- id: T-1\n  title: ''\n  status: pending\n"),
+                Err(PlanParseError::InvalidFieldValue { field: "title", .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str("tasks:\n- id: T-1\n  title:\n  status: pending\n"),
                 Err(PlanParseError::InvalidFieldValue { field: "title", .. })
             ));
             assert!(matches!(
@@ -1627,6 +1864,37 @@ tasks:
                     .and_then(|t| t.description().map(|d| d.as_str().to_string()))),
                 Some(String::from("line one\n\tindented tab"))
             );
+        }
+
+        #[test]
+        fn rejects_malformed_multiline_continuations() {
+            // Misindented sibling mapping key must not be absorbed into a multiline plain scalar.
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-A\n  title: Task A\n    depends_on: [MISSING]\n  status: pending\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 4, .. })
+            ));
+            // Unterminated single-quoted scalar hitting `...`, `---`, or EOF fails cleanly.
+            assert!(matches!(
+                TaskGraph::from_str("tasks:\n- id: T-1\n  title: 'unterminated\n...\n"),
+                Err(PlanParseError::YamlSyntax { line: 3, .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str("tasks:\n- id: T-1\n  title: 'unterminated\n---\n"),
+                Err(PlanParseError::YamlSyntax { line: 3, .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str("tasks:\n- id: T-1\n  title: 'unterminated\n"),
+                Err(PlanParseError::YamlSyntax { line: 3, .. })
+            ));
+            // Escaped newline hitting sibling indent fails closed.
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: \"escaped\\\n  status: pending\"\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 3, .. })
+            ));
         }
 
         #[test]
