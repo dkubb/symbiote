@@ -619,7 +619,7 @@ tasks:
 - id: T-BUG-CONTEXT-MONOTONE-CODEX
   title: Enforce monotonic output context prefix, FileContextLog bijection, and checked oracle replay
   description: 'Trailing Codex Pass #9 follow-ups on T-BUG-COMPOSITE-ENTRY-AUTH (surface-hardening): (1) require derived job input context to be a prefix of output_context_id in ExecutionState::apply_with_contexts and replay_with_contexts (monotonic append-only context invariant); (2) reject duplicate serialized Context values before appending in FileContextLog::persist_context so write-side matches reopen bijection; (3) tighten ContextStore::from_entries / from_entries_with_next_id / find_id bounds from PartialEq to Eq; (4) fix symbiote-sim oracle CompositeEntryRejected confluence fixture to use divergent branches exceeding 256 joined items with replay_with_contexts; (5) add Verus proof for composite entry outcome derivation consistency.'
-  status: active
+  status: completed
   assignee: antigravity:worker-bug-context-monotone-codex
   depends_on:
   - T-BUG-COMPOSITE-ENTRY-AUTH
@@ -627,7 +627,7 @@ tasks:
   git_branch: dkubb/fix/context-monotone-codex
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-context-monotone-codex
   git_base_revision: 65c5f4b4cde4483be4829a68efc9c1906a20558e
-  git_head_revision: 65c5f4b4cde4483be4829a68efc9c1906a20558e
+  git_head_revision: 15012d21d76798b61617c7415fbaa0a7367b4a6e
 - id: T-BUG-RECOVERY-CANCEL-CODEX
   title: Harden Coordinator recovery against pending_report mark_in_doubt, orphaned CancelObserved, and evidence ingress
   description: 'Trailing Codex Pass #11 findings on T-BUG-REPORT-ACK-RECOVERY (surface-hardening): (1) guard Coordinator::mark_in_doubt against pending_report and worker-owned jobs so buffered JobSucceeded cannot be discarded; (2) reconcile recovered unowned CancelObserved jobs cleanly to Failed(Cancelled) without violating Verus ObservedCancellationForbidsSuccess (never returning to InDoubt); (3) expose Coordinator::record_retry_evidence(job, evidence) as a public coordinator method symmetric with mark_in_doubt/retry_job so production callers can supply RetrySafetyEvidence directly; (4) ensure adapter_chaos delay wrapper delegates through poll_durable_report/acknowledge_report instead of masking underlying adapter retention.'
