@@ -315,6 +315,23 @@ verin::verus! {
     }
 }
 
+/// Typed error returned when restoring a [`ContextStore`] snapshot fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ContextStoreError {
+    /// Snapshot contained duplicate entries for the same [`ContextId`].
+    DuplicateId(ContextId),
+}
+
+impl core::fmt::Display for ContextStoreError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::DuplicateId(id) => write!(f, "duplicate context id {id}"),
+        }
+    }
+}
+
+impl Error for ContextStoreError {}
+
 /// Pure in-memory registry mapping [`ContextId`] handles to [`Context`] values.
 ///
 /// Identifiers allocate deterministically in ascending order, and identical
@@ -391,6 +408,41 @@ impl<Item> ContextStore<Item> {
         self.next_id = ContextId::try_new(id.into_inner() + 1).ok();
         drop(self.entries.insert(id, context));
         Ok(id)
+    }
+
+    /// Exports all `(ContextId, Context)` pairs in ascending [`ContextId`] order.
+    #[must_use]
+    pub fn entries(&self) -> Vec<(ContextId, Context<Item>)>
+    where
+        Item: Clone,
+    {
+        self.entries.iter().map(|(&id, ctx)| (id, ctx.clone())).collect()
+    }
+
+    /// Restores a [`ContextStore`] from explicit `(ContextId, Context)` pairs.
+    ///
+    /// Preserves every exact [`ContextId`] assignment and advances the next
+    /// allocation identifier strictly past the maximum restored [`ContextId`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContextStoreError::DuplicateId`] when `entries` contains two
+    /// pairs with the same [`ContextId`].
+    pub fn from_entries(
+        entries: impl IntoIterator<Item = (ContextId, Context<Item>)>,
+    ) -> Result<Self, ContextStoreError> {
+        let mut map = BTreeMap::new();
+        for (id, ctx) in entries {
+            if map.contains_key(&id) {
+                return Err(ContextStoreError::DuplicateId(id));
+            }
+            drop(map.insert(id, ctx));
+        }
+        let next_id =
+            map.keys().next_back().copied().map_or(Some(ContextId::const_new::<1>()), |max_id| {
+                ContextId::try_new(max_id.into_inner() + 1).ok()
+            });
+        Ok(Self { entries: map, next_id })
     }
 }
 
@@ -562,8 +614,8 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{
-        Context, ContextError, ContextId, ContextStore, EffectiveInput, MAX_CONTEXT_ITEMS,
-        common_prefix_len,
+        Context, ContextError, ContextId, ContextStore, ContextStoreError, EffectiveInput,
+        MAX_CONTEXT_ITEMS, common_prefix_len,
     };
 
     /// Bound to `spec/features/context.feature` (`@CTX-001`).
@@ -825,6 +877,43 @@ mod tests {
         assert_eq!(checked, Some(()));
     }
 
+    #[test]
+    fn context_store_entries_and_from_entries_preserve_ids_and_reject_duplicates() {
+        let checked = (|| -> Option<()> {
+            let empty: ContextStore<u64> = ContextStore::from_entries(Vec::new()).ok()?;
+            assert!(empty.is_empty());
+            assert_eq!(empty.entries(), Vec::new());
+
+            let c1 = Context::try_new(vec![1_u64]).ok()?;
+            let c2 = Context::try_new(vec![2_u64]).ok()?;
+            let c3 = Context::try_new(vec![3_u64]).ok()?;
+
+            // Out-of-order input with gaps restores sorted entries and advances next_id past max.
+            let id2 = ContextId::const_new::<2>();
+            let id7 = ContextId::const_new::<7>();
+            let mut restored =
+                ContextStore::from_entries(vec![(id7, c2.clone()), (id2, c1.clone())]).ok()?;
+            assert_eq!(restored.entries(), vec![(id2, c1.clone()), (id7, c2.clone())]);
+            assert_eq!(restored.intern(c1.clone()), Ok(id2));
+            assert_eq!(restored.intern(c3), Ok(ContextId::const_new::<8>()));
+
+            // Exhausted max ContextId restores with next_id = None.
+            let max_id = ContextId::const_new::<9_223_372_036_854_775_807>();
+            let mut at_max = ContextStore::from_entries(vec![(max_id, c1.clone())]).ok()?;
+            assert_eq!(at_max.intern(c1.clone()), Ok(max_id));
+            assert_eq!(at_max.intern(c2.clone()), Err(ContextError::LimitExceeded));
+
+            // Duplicate ContextId fails closed with ContextStoreError::DuplicateId.
+            let dup = ContextStore::from_entries(vec![(id2, c1), (id2, c2)]);
+            assert_eq!(dup, Err(ContextStoreError::DuplicateId(id2)));
+            if let Err(err) = dup {
+                assert_eq!(err.to_string(), "duplicate context id 2");
+            }
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
     #[cfg(feature = "serde")]
     #[test]
     fn context_and_id_serde_round_trip_and_dos_cap() {
@@ -970,6 +1059,36 @@ mod tests {
                     prop_assert_eq!(first, second);
                     prop_assert_eq!(first.ok().and_then(|id| store.get(id)), Some(&ctx));
                     prop_assert_eq!(store.find_id(&ctx), first.ok());
+                }
+            }
+        }
+
+        #[test]
+        fn prop_context_store_entries_round_trip_and_advance_watermark(
+            pairs in prop::collection::btree_map(
+                1_u64..=1024,
+                prop::collection::vec(0_u8..4, 0..=8),
+                0..=12,
+            ),
+        ) {
+            let entries: Vec<(ContextId, Context<u8>)> = pairs
+                .into_iter()
+                .filter_map(|(raw_id, items)| {
+                    ContextId::try_new(raw_id).ok().zip(Context::try_new(items).ok())
+                })
+                .collect();
+            let restored = ContextStore::from_entries(entries.clone());
+            prop_assert!(restored.is_ok());
+            if let Ok(mut store) = restored {
+                prop_assert_eq!(store.entries(), entries.clone());
+                let max_id = entries.iter().map(|(id, _)| id.into_inner()).max().unwrap_or(0);
+                let fresh_ctx = Context::try_new(vec![99_u8]);
+                if let Ok(fresh) = fresh_ctx {
+                    let allocated = store.intern(fresh);
+                    prop_assert_eq!(
+                        allocated.map(ContextId::into_inner),
+                        Ok(max_id + 1)
+                    );
                 }
             }
         }
