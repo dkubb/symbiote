@@ -15,12 +15,14 @@ use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 use symbiote_sim::{
     BranchSelection, CAP_PLAN, CAP_SCHED_B1, CAP_SCHED_B2, CAP_SCHED_B3, CAP_SCHED_B4,
     CAP_SCHED_JOIN, CAP_SCHED_START, CancelRaceMode, CapabilityBehavior, DemoScenario,
-    EXPECTED_ADAPTER_CONTEXT, EXPECTED_DEEP_HIERARCHY_CONTEXT, EXPECTED_DEMO_CONTEXT,
-    EXPECTED_GUARDED_CONTEXT, EXPECTED_SCHEDULER_CONTEXT, FaultProfile, GuardedOutcome,
-    InvariantOracle, Percent, SimSeed, SimWorker, TAG_CONTROL_DENY, TAG_PATH_UNMATCHED,
-    run_artifact_store_chaos, run_cli_adapter_chaos, run_concurrent_splice_overflow_chaos,
-    run_continuous_sweep, run_deep_hierarchy_scenario, run_generated_workflow_chaos,
-    run_guarded_branching_scenario, run_hierarchical_splice_demo, run_llm_adapter_chaos,
+    EXPECTED_ADAPTER_CONTEXT, EXPECTED_CONCURRENT_CONTEXT, EXPECTED_DEEP_HIERARCHY_CONTEXT,
+    EXPECTED_DEMO_CONTEXT, EXPECTED_GUARDED_CONTEXT, EXPECTED_SCHEDULER_CONTEXT, FaultProfile,
+    GuardedOutcome, InvariantOracle, Percent, SimSeed, SimWorker, TAG_CONTROL_DENY,
+    TAG_PATH_UNMATCHED, run_artifact_store_chaos, run_cli_adapter_chaos,
+    run_concurrent_cli_adapter_chaos, run_concurrent_llm_adapter_chaos,
+    run_concurrent_splice_overflow_chaos, run_continuous_sweep, run_deep_hierarchy_scenario,
+    run_file_store_chaos, run_generated_workflow_chaos, run_guarded_branching_scenario,
+    run_hierarchical_splice_demo, run_llm_adapter_chaos, run_plan_to_petri_chaos,
     run_scheduler_stress_scenario, run_seed_sweep, verify_replay_confluence,
 };
 
@@ -553,10 +555,10 @@ fn sim_13_continuous_multi_scenario_sweep_verifies_all_worlds_under_chaos() {
     assert_eq!(
         result.map(|m| {
             assert_eq!(m.seed_count, 10);
-            assert_eq!(m.total_sessions, 210);
+            assert_eq!(m.total_sessions, 262);
             assert!(m.total_splices_admitted >= 220);
             assert!(m.total_splices_rejected >= 30);
-            assert_eq!(m.total_composite_entry_rejections, 20);
+            assert!(m.total_composite_entry_rejections >= 20);
             assert_eq!(m.total_stuck_diagnosed, 4);
             assert!(m.total_crashes_recovered > 0);
             assert!(m.total_store_faults_recovered > 0);
@@ -570,7 +572,9 @@ fn sim_13_continuous_multi_scenario_sweep_verifies_all_worlds_under_chaos() {
             assert_eq!(m.total_artifact_faults_verified, 500);
             assert!(m.total_reports_refused > 0);
             assert_eq!(m.total_generated_differential_verified, 10);
-            assert!(m.total_confluence_trials_passed >= 920);
+            assert_eq!(m.total_plans_verified, 10);
+            assert_eq!(m.total_file_store_runs_verified, 1);
+            assert!(m.total_confluence_trials_passed >= 1300);
         }),
         Ok(())
     );
@@ -606,15 +610,19 @@ fn stress_500_seeds_all_scenarios() {
             println!("artifact_faults_verified:   {}", m.total_artifact_faults_verified);
             println!("reports_refused:            {}", m.total_reports_refused);
             println!("generated_diff_verified:    {}", m.total_generated_differential_verified);
+            println!("plans_verified:             {}", m.total_plans_verified);
+            println!("file_store_runs_verified:   {}", m.total_file_store_runs_verified);
             println!("confluence_trials_passed:   {}", m.total_confluence_trials_passed);
-            assert_eq!(m.total_sessions, 10_500);
+            assert_eq!(m.total_sessions, 13_100);
             assert!(m.total_splices_admitted >= 11_000);
             assert!(m.total_splices_rejected >= 1500);
-            assert_eq!(m.total_composite_entry_rejections, 1000);
+            assert!(m.total_composite_entry_rejections >= 1000);
             assert_eq!(m.total_stuck_diagnosed, 200);
             assert_eq!(m.total_artifact_faults_verified, 25_000);
             assert!(m.total_reports_refused > 0);
             assert_eq!(m.total_generated_differential_verified, 500);
+            assert_eq!(m.total_plans_verified, 500);
+            assert_eq!(m.total_file_store_runs_verified, 50);
             assert!(m.total_crashes_recovered > 0);
             assert!(m.total_store_faults_recovered > 0);
             assert!(m.total_retries_executed > 0);
@@ -624,7 +632,7 @@ fn stress_500_seeds_all_scenarios() {
             assert!(m.total_adapter_capability_failures > 0);
             assert!(m.total_adapter_timeout_failures > 0);
             assert!(m.total_adapter_cancelled_jobs > 0);
-            assert!(m.total_confluence_trials_passed >= 46_000);
+            assert!(m.total_confluence_trials_passed >= 65_000);
         }),
         Ok(())
     );
@@ -729,4 +737,109 @@ fn sim_16_parametric_generated_worlds_preserve_differential_policy_and_confluenc
     assert!(total_crashes > 0);
     assert!(total_store_faults > 0);
     assert!(total_confluence >= 960);
+}
+
+/// Bound to `spec/features/sim.feature` (`@SIM-17`).
+#[test]
+fn sim_17_plan_to_petri_chaos_compiles_and_converges_across_filters_and_capacities() {
+    let mut saw_fork = false;
+    let mut saw_join = false;
+    let mut total_yaml_faults = 0usize;
+    let mut total_graph_faults = 0usize;
+    let mut total_crashes = 0usize;
+
+    for seed in 1u64..=32 {
+        let rep = run_plan_to_petri_chaos(seed);
+        assert!(rep.is_ok(), "plan chaos seed {seed} failed: {rep:?}");
+        if let Ok(r) = rep {
+            assert!(r.differential_capacity_verified);
+            assert!(r.compiled_tasks >= 1);
+            assert!(r.confluence_trials_passed >= 14);
+            saw_fork |= r.has_plan_fork;
+            saw_join |= r.has_plan_join;
+            total_yaml_faults += r.yaml_faults_rejected;
+            total_graph_faults += r.graph_faults_rejected;
+            total_crashes += r.crashes_recovered;
+        }
+    }
+
+    assert!(saw_fork);
+    assert!(saw_join);
+    assert!(total_yaml_faults >= 384);
+    assert_eq!(total_graph_faults, 96);
+    assert!(total_crashes > 0);
+}
+
+/// Bound to `spec/features/sim.feature` (`@SIM-18`).
+#[test]
+fn sim_18_durable_file_store_chaos_matches_memory_and_rejects_corruptions() {
+    let expected = canonical_context();
+    let mut total_reopens = 0usize;
+    let mut total_refused = 0usize;
+
+    for seed in 1u64..=8 {
+        let rep = run_file_store_chaos(seed, FaultProfile::chaos());
+        assert!(rep.is_ok(), "file store chaos seed {seed} failed: {rep:?}");
+        if let Ok(r) = rep {
+            assert!(r.in_memory_parity_verified);
+            assert!(r.contexts_snapshot_round_trip_verified);
+            assert_eq!(r.splices_admitted, 2);
+            assert_eq!(r.corruption_probes_rejected, 15);
+            assert_eq!(r.confluence_trials_passed, 8);
+            assert_eq!(r.final_context_items, expected);
+            total_reopens += r.disk_reopens;
+            total_refused += r.reports_refused;
+        }
+    }
+
+    assert!(total_reopens > 0);
+    assert!(total_refused > 0);
+}
+
+/// Bound to `spec/features/sim.feature` (`@SIM-19`).
+#[test]
+fn sim_19_concurrent_adapters_handle_parallel_execution_router_and_cancel_pending_retries() {
+    use symbiote_adapter_cli::CliProviderKind;
+
+    let expected: Vec<String> =
+        EXPECTED_CONCURRENT_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
+    for provider in [CliProviderKind::Agy, CliProviderKind::Codex] {
+        let mut peak = 0usize;
+        let mut retries = 0usize;
+        let mut cancelled = 0usize;
+        for seed in 1u64..=12 {
+            let rep = run_concurrent_cli_adapter_chaos(seed, provider, FaultProfile::chaos());
+            assert!(rep.is_ok(), "concurrent cli seed {seed} failed: {rep:?}");
+            if let Ok(r) = rep {
+                assert_eq!(r.final_context_items, expected);
+                assert!(r.threaded_spawner_verified);
+                assert_eq!(r.confluence_trials_passed, 8);
+                peak = peak.max(r.peak_in_flight);
+                retries += r.cancel_retry_faults_injected;
+                cancelled += r.cancelled_jobs;
+            }
+        }
+        assert!(peak >= 2);
+        assert!(retries > 0);
+        assert!(cancelled > 0);
+    }
+
+    let mut llm_peak = 0usize;
+    let mut llm_retries = 0usize;
+    let mut llm_cancelled = 0usize;
+    for seed in 1u64..=12 {
+        let rep = run_concurrent_llm_adapter_chaos(seed, FaultProfile::chaos());
+        assert!(rep.is_ok(), "concurrent llm seed {seed} failed: {rep:?}");
+        if let Ok(r) = rep {
+            assert_eq!(r.final_context_items, expected);
+            assert!(r.threaded_spawner_verified);
+            assert_eq!(r.confluence_trials_passed, 8);
+            llm_peak = llm_peak.max(r.peak_in_flight);
+            llm_retries += r.cancel_retry_faults_injected;
+            llm_cancelled += r.cancelled_jobs;
+        }
+    }
+    assert!(llm_peak >= 2);
+    assert!(llm_retries > 0);
+    assert!(llm_cancelled > 0);
 }

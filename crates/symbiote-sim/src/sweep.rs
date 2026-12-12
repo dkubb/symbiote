@@ -17,6 +17,7 @@ use crate::guarded_branching::{
 };
 use crate::nested_terminal_chaos::{EXPECTED_NESTED_TERMINAL_CONTEXT, NestedTerminalChaosScenario};
 use crate::oracle::OracleError;
+use crate::plan_chaos::run_plan_to_petri_chaos;
 use crate::rng::SimSeed;
 use crate::scenario::{
     DemoScenario, EXPECTED_DEMO_CONTEXT, SimError, run_concurrent_splice_overflow_with_trials,
@@ -28,6 +29,12 @@ use crate::adapter_chaos::{
     EXPECTED_ADAPTER_CONTEXT, run_artifact_store_chaos, run_cli_adapter_chaos,
     run_llm_adapter_chaos,
 };
+#[cfg(feature = "adapters")]
+use crate::concurrent_adapter_chaos::{
+    EXPECTED_CONCURRENT_CONTEXT, run_concurrent_cli_adapter_chaos, run_concurrent_llm_adapter_chaos,
+};
+#[cfg(feature = "file-store")]
+use crate::file_store_chaos::run_file_store_chaos;
 
 /// Aggregate deterministic metrics collected across a multi-scenario chaos sweep.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +81,10 @@ pub struct ContinuousSweepMetrics {
     pub total_reports_refused: usize,
     /// Total parametric generated worlds verified for differential `(Capacity, Ranker)` equivalence.
     pub total_generated_differential_verified: usize,
+    /// Total randomized `TaskGraph` plans compiled and verified across differential capacities.
+    pub total_plans_verified: usize,
+    /// Total durable on-disk `SessionPersistence` chaos runs verified against in-memory parity.
+    pub total_file_store_runs_verified: usize,
     /// Total randomized Kahn causal linearizations verified by `verify_replay_confluence`.
     pub total_confluence_trials_passed: usize,
 }
@@ -102,6 +113,8 @@ impl ContinuousSweepMetrics {
             total_artifact_faults_verified: 0,
             total_reports_refused: 0,
             total_generated_differential_verified: 0,
+            total_plans_verified: 0,
+            total_file_store_runs_verified: 0,
             total_confluence_trials_passed: 0,
         }
     }
@@ -200,6 +213,11 @@ pub fn run_continuous_sweep(
         }
 
         run_expanded_chaos_tracks(seed, confluence_trials, profile, &mut metrics)?;
+
+        #[cfg(feature = "file-store")]
+        if offset.is_multiple_of(10) {
+            run_file_store_track(raw_seed, profile, &mut metrics)?;
+        }
 
         #[cfg(feature = "adapters")]
         run_adapter_tracks(raw_seed, profile, &mut metrics)?;
@@ -343,9 +361,42 @@ fn run_generated_chaos_track(
     metrics.total_store_faults_recovered += gen_rep.store_faults_recovered;
     metrics.total_splices_admitted += gen_rep.splices_admitted;
     metrics.total_splices_rejected += gen_rep.splices_rejected;
+    metrics.total_composite_entry_rejections += gen_rep.composite_entry_rejections;
     metrics.total_reports_refused += gen_rep.reports_refused;
     metrics.total_generated_differential_verified += 1;
     metrics.total_confluence_trials_passed += gen_rep.confluence_trials_passed;
+
+    let plan_rep = run_plan_to_petri_chaos(seed.as_u64())?;
+    if !plan_rep.differential_capacity_verified {
+        return Err(SimError::Oracle(OracleError::StateMismatch { field: "plan_to_petri_chaos" }));
+    }
+    metrics.total_sessions += 2;
+    metrics.total_ticks += plan_rep.ticks;
+    metrics.total_crashes_recovered += plan_rep.crashes_recovered;
+    metrics.total_store_faults_recovered += plan_rep.store_faults_recovered;
+    metrics.total_reports_refused += plan_rep.reports_refused;
+    metrics.total_plans_verified += 1;
+    metrics.total_confluence_trials_passed += plan_rep.confluence_trials_passed;
+    Ok(())
+}
+
+#[cfg(feature = "file-store")]
+fn run_file_store_track(
+    raw_seed: u64,
+    profile: FaultProfile,
+    metrics: &mut ContinuousSweepMetrics,
+) -> Result<(), SimError> {
+    let fs_rep = run_file_store_chaos(raw_seed, profile)?;
+    if !fs_rep.in_memory_parity_verified || !fs_rep.contexts_snapshot_round_trip_verified {
+        return Err(SimError::Oracle(OracleError::StateMismatch { field: "file_store_chaos" }));
+    }
+    metrics.total_sessions += 2;
+    metrics.total_ticks += fs_rep.ticks;
+    metrics.total_crashes_recovered += fs_rep.disk_reopens;
+    metrics.total_splices_admitted += fs_rep.splices_admitted;
+    metrics.total_reports_refused += fs_rep.reports_refused;
+    metrics.total_file_store_runs_verified += 1;
+    metrics.total_confluence_trials_passed += fs_rep.confluence_trials_passed;
     Ok(())
 }
 
@@ -411,7 +462,40 @@ fn run_adapter_tracks(
         return Err(SimError::Oracle(OracleError::StateMismatch { field: "llm_adapter" }));
     }
     record_adapter_metrics(&llm_rep, metrics);
+
+    let expected_conc: Vec<String> =
+        EXPECTED_CONCURRENT_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
+    for provider in [CliProviderKind::Agy, CliProviderKind::Codex] {
+        let conc_cli = run_concurrent_cli_adapter_chaos(raw_seed, provider, profile)?;
+        if conc_cli.final_context_items != expected_conc {
+            return Err(SimError::Oracle(OracleError::StateMismatch {
+                field: "concurrent_cli_adapter",
+            }));
+        }
+        record_concurrent_metrics(&conc_cli, metrics);
+    }
+    let conc_llm = run_concurrent_llm_adapter_chaos(raw_seed, profile)?;
+    if conc_llm.final_context_items != expected_conc {
+        return Err(SimError::Oracle(OracleError::StateMismatch {
+            field: "concurrent_llm_adapter",
+        }));
+    }
+    record_concurrent_metrics(&conc_llm, metrics);
     Ok(())
+}
+
+#[cfg(feature = "adapters")]
+const fn record_concurrent_metrics(
+    rep: &crate::concurrent_adapter_chaos::ConcurrentAdapterChaosReport,
+    metrics: &mut ContinuousSweepMetrics,
+) {
+    metrics.total_sessions += 1;
+    metrics.total_ticks += rep.ticks;
+    metrics.total_blocked_ticks += rep.blocked_ticks;
+    metrics.total_crashes_recovered += rep.crashes_recovered;
+    metrics.total_store_faults_recovered += rep.store_faults_recovered;
+    metrics.total_adapter_cancelled_jobs += rep.cancelled_jobs;
+    metrics.total_confluence_trials_passed += rep.confluence_trials_passed;
 }
 
 #[cfg(feature = "adapters")]
@@ -449,15 +533,15 @@ mod tests {
                     assert_eq!(m.start_seed, SimSeed(1));
                     assert_eq!(m.seed_count, 10);
                     assert_eq!(m.confluence_trials_per_run, 4);
-                    // Per seed: 1 demo + 1 deep + 1 overflow + 1 guarded + 6 scheduler + 1 nested-terminal
-                    // + 5 boundary tracks + 2 generated differential sessions + 3 adapters = 21 sessions.
-                    assert_eq!(m.total_sessions, 210);
+                    // Per seed: 21 prior tracks + 2 plan-to-Petri differential + 3 concurrent adapters
+                    // = 26 sessions/seed, plus 2 file-store parity sessions on every 10th seed = 262.
+                    assert_eq!(m.total_sessions, 262);
                     assert!(m.total_ticks > 1000);
                     assert!(m.total_crashes_recovered > 0);
                     assert!(m.total_store_faults_recovered > 0);
                     assert!(m.total_splices_admitted >= 220);
                     assert!(m.total_splices_rejected >= 30);
-                    assert_eq!(m.total_composite_entry_rejections, 20);
+                    assert!(m.total_composite_entry_rejections >= 20);
                     assert!(m.total_retries_executed > 0);
                     assert!(m.total_cancel_races > 0);
                     assert_eq!(m.total_stuck_diagnosed, 4);
@@ -469,7 +553,9 @@ mod tests {
                     assert_eq!(m.total_artifact_faults_verified, 500);
                     assert!(m.total_reports_refused > 0);
                     assert_eq!(m.total_generated_differential_verified, 10);
-                    assert!(m.total_confluence_trials_passed >= 920);
+                    assert_eq!(m.total_plans_verified, 10);
+                    assert_eq!(m.total_file_store_runs_verified, 1);
+                    assert!(m.total_confluence_trials_passed >= 1300);
                 }),
                 Ok(())
             );

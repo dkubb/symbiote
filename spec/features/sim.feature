@@ -161,3 +161,30 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       Then every JobSubmitted tick passes verify_ranked_prefix and every tick preserves step invariants and EventLogStore parity
       And every generated world matches its clean alternate-policy reference Context at root exit
       And every mid-flight and final EventLogSnapshot passes exhaustive fifteen-field StateFingerprint replay confluence
+
+  Rule: Compiled TaskGraph plans execute confluently across filters, capacities, and YAML fuzzing
+
+    @SIM-17
+    Scenario: Randomized TaskGraph plans round-trip YAML, compile to WorkflowNets, and preserve capacity equivalence
+      Given a seeded acyclic TaskGraph generator covering chains, diamonds, multi-root forks, multi-leaf joins, mixed TaskStatus values, and hostile YAML mutations
+      When run_plan_to_petri_chaos parses YAML, rejects malformed YAML and invalid task structures fail-closed, compiles filtered subgraphs, and executes them under bimodal faults and differential capacities
+      Then every compiled WorkflowNet completes identically across Capacity 1 and Capacity 4
+      And every EventLogSnapshot passes context-verified replay_with_contexts confluence
+
+  Rule: Durable on-disk SessionPersistence preserves in-memory parity and fails closed on corruption
+
+    @SIM-18
+    Scenario: FileEventLogStore and FileContextLog survive mid-flight disk reopens and reject on-disk corruption
+      Given a DemoScenario backed by real on-disk SessionPersistence with FileEventLogStore and FileContextLog
+      When run_file_store_chaos drops and reopens Coordinator mid-flight, saves and reloads contexts.json, and injects torn lines, unknown fields, duplicates, and OS lock contention
+      Then the reopened disk stores match an InMemoryEventLogStore twin identically and pass replay_with_contexts confluence
+      And every corruption and lock-contention probe fails closed without corrupting durable state
+
+  Rule: Concurrent CLI and OpenResponses adapters preserve parallel execution and CancelPending retries
+
+    @SIM-19
+    Scenario: ConcurrentCliWorkerPort and ConcurrentOpenResponsesWorkerPort survive parallel polling, routing, and cancel retries
+      Given a three-way parallel WorkflowNet with three isolated Terminal side-branches and a CapabilityTaskRouter mixing synthetic and routed CLI capabilities
+      When run_concurrent_cli_adapter_chaos and run_concurrent_llm_adapter_chaos inject transient kill and cancel errors, spawn failures, mid-flight Coordinator::recover, and threaded spawner runs
+      Then multiple Jobs execute concurrently in flight while CancelPending retries terminate cleanly on subsequent ticks
+      And every Session completes with the exact canonical Context and passes replay_with_contexts confluence
