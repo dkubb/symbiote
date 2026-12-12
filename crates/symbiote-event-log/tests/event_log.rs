@@ -370,6 +370,118 @@ fn el12_snapshot_ids_round_trips_through_recovery() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
+#[test]
+fn admit_with_persist_leaves_log_unchanged_when_persistence_fails()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut log = EventLog::<TestFact>::new();
+    let e1 = EventId::try_new(1, 1)?;
+    let e2 = EventId::try_new(1, 2)?;
+    let e3 = EventId::try_new(1, 3)?;
+    let missing = EventId::try_new(9, 1)?;
+
+    // Failed persist on acceptance leaves EventLog completely unchanged.
+    let before_accept = log.clone();
+    let mut seen_accepted = Vec::new();
+    let err = log.admit_with_persist(
+        Proposal::with_diagnostic(e1, TestFact::root("one"), DiagnosticTimestamp::new(42)),
+        accept_all(),
+        |decision| match decision {
+            Ok(acc) => {
+                seen_accepted.push(acc.clone());
+                Err("disk full")
+            }
+            Err(_) => Err("unexpected reject"),
+        },
+    );
+    assert_eq!(err, Err("disk full"));
+    assert_eq!(seen_accepted.len(), 1);
+    assert_eq!(seen_accepted[0].id(), e1);
+    assert_eq!(log, before_accept);
+
+    // Succeeding persist on acceptance commits the exact Accepted fact.
+    let mut persisted_accepted = Vec::new();
+    let outcome = log.admit_with_persist(
+        Proposal::with_diagnostic(e1, TestFact::root("one"), DiagnosticTimestamp::new(99)),
+        accept_all(),
+        |decision| match decision {
+            Ok(acc) => {
+                persisted_accepted.push(acc.clone());
+                Ok::<(), &str>(())
+            }
+            Err(_) => Err("unexpected reject hook"),
+        },
+    )?;
+    let accepted = outcome?;
+    assert_eq!(persisted_accepted, vec![accepted.clone()]);
+    assert_eq!(log.get(e1), Some(&accepted));
+
+    // Failed persist on domain rejection leaves rejected set unchanged.
+    let before_domain_reject = log.clone();
+    let domain_err = log.admit_with_persist(
+        Proposal::new(e2, TestFact::root("blocked")),
+        |_log, _payload| Err("policy"),
+        |decision| {
+            assert_eq!(decision, Err((e2, &Refusal::DomainRejected("policy"))));
+            Err("reject write failed")
+        },
+    );
+    assert_eq!(domain_err, Err("reject write failed"));
+    assert_eq!(log, before_domain_reject);
+    assert!(!log.contains_rejected(e2));
+
+    // Succeeding persist on domain rejection consumes e2.
+    let domain_refused = log.admit_with_persist(
+        Proposal::new(e2, TestFact::root("blocked")),
+        |_log, _payload| Err("policy"),
+        |decision| {
+            assert_eq!(decision, Err((e2, &Refusal::DomainRejected("policy"))));
+            Ok::<(), &str>(())
+        },
+    )?;
+    assert_eq!(domain_refused, Err(Refusal::DomainRejected("policy")));
+    assert!(log.contains_rejected(e2));
+
+    // Failed persist on causal refusal leaves rejected set unchanged.
+    let before_causal_reject = log.clone();
+    let causal_err = log.admit_with_persist(
+        Proposal::new(e3, TestFact::with_causes("bad", vec![missing])),
+        accept_all(),
+        |decision| {
+            assert_eq!(decision, Err((e3, &Refusal::MissingCause(missing))));
+            Err("causal reject write failed")
+        },
+    );
+    assert_eq!(causal_err, Err("causal reject write failed"));
+    assert_eq!(log, before_causal_reject);
+    assert!(!log.contains_rejected(e3));
+
+    // RepeatedAcceptedId and RepeatedRejectedId invoke persist and preserve disjointness.
+    let dup_acc = log.admit_with_persist(
+        Proposal::new(e1, TestFact::root("dup")),
+        accept_all(),
+        |decision| {
+            assert_eq!(decision, Err((e1, &Refusal::RepeatedAcceptedId(e1))));
+            Ok::<(), &str>(())
+        },
+    )?;
+    assert_eq!(dup_acc, Err(Refusal::RepeatedAcceptedId(e1)));
+    assert!(log.contains_accepted(e1));
+    assert!(!log.contains_rejected(e1));
+
+    let dup_rej = log.admit_with_persist(
+        Proposal::new(e2, TestFact::root("dup-rej")),
+        accept_all(),
+        |decision| {
+            assert_eq!(decision, Err((e2, &Refusal::RepeatedRejectedId(e2))));
+            Ok::<(), &str>(())
+        },
+    )?;
+    assert_eq!(dup_rej, Err(Refusal::RepeatedRejectedId(e2)));
+    assert!(log.contains_rejected(e2));
+
+    Ok(())
+}
+
 #[cfg(feature = "serde")]
 #[test]
 fn snapshot_ids_serde_round_trips() -> Result<(), Box<dyn std::error::Error>> {

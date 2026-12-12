@@ -295,15 +295,55 @@ impl<E> EventLog<E> {
     where
         E: CausalRecord + Clone,
     {
+        let Ok(outcome) = self.admit_with_persist(proposal, domain_check, |_| {
+            Ok::<(), core::convert::Infallible>(())
+        });
+        outcome
+    }
+
+    /// Validate a [`Proposal`], invoke `persist` with the sealed [`Accepted`]
+    /// fact or `(EventId, &Refusal)` before mutating this [`EventLog`], and
+    /// finalize the admission or refusal only when `persist` returns `Ok(())`.
+    ///
+    /// Diagnostic metadata on `proposal` is stripped before minting an
+    /// [`Accepted`] fact. If `persist` returns `Err(err)`, this [`EventLog`]
+    /// remains unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(err)` when `persist` fails.
+    /// Returns `Ok(Err(refusal))` when causal or domain checks reject the
+    /// proposal and `persist` succeeds.
+    pub fn admit_with_persist<Diag, D, PErr>(
+        &mut self,
+        proposal: Proposal<E, Diag>,
+        domain_check: impl FnOnce(&Self, &E) -> Result<(), D>,
+        persist: impl FnOnce(Result<&Accepted<E>, (EventId, &Refusal<D>)>) -> Result<(), PErr>,
+    ) -> Result<Result<Accepted<E>, Refusal<D>>, PErr>
+    where
+        E: CausalRecord + Clone,
+    {
         let Proposal { id, payload, diagnostic: _ } = proposal;
-        let (cause_indices, depth) = self.validate_causal(id, &payload)?;
+        match self.check_causal(id, &payload) {
+            Ok((cause_indices, depth)) => {
+                if let Err(domain_err) = domain_check(self, &payload) {
+                    let refusal = Refusal::DomainRejected(domain_err);
+                    persist(Err((id, &refusal)))?;
+                    self.rejected.insert(id);
+                    return Ok(Err(refusal));
+                }
 
-        if let Err(domain_err) = domain_check(self, &payload) {
-            self.rejected.insert(id);
-            return Err(Refusal::DomainRejected(domain_err));
+                let accepted = Accepted::new(id, payload, depth);
+                persist(Ok(&accepted))?;
+                self.commit_prepared_accepted(accepted.clone(), &cause_indices);
+                Ok(Ok(accepted))
+            }
+            Err(refusal) => {
+                persist(Err((id, &refusal)))?;
+                self.record_fresh_refusal(id, &refusal);
+                Ok(Err(refusal))
+            }
         }
-
-        Ok(self.commit_accepted(id, payload, depth, &cause_indices))
     }
 
     /// Re-verify causal invariants and mint a sealed [`Accepted`] fact during
@@ -322,8 +362,17 @@ impl<E> EventLog<E> {
     where
         E: CausalRecord + Clone,
     {
-        let (cause_indices, depth) = self.validate_causal(id, &payload)?;
-        Ok(self.commit_accepted(id, payload, depth, &cause_indices))
+        match self.check_causal(id, &payload) {
+            Ok((cause_indices, depth)) => {
+                let accepted = Accepted::new(id, payload, depth);
+                self.commit_prepared_accepted(accepted.clone(), &cause_indices);
+                Ok(accepted)
+            }
+            Err(refusal) => {
+                self.record_fresh_refusal(id, &refusal);
+                Err(refusal)
+            }
+        }
     }
 
     /// Permanently mark `id` as rejected during durable store recovery.
@@ -354,8 +403,8 @@ impl<E> EventLog<E> {
         }
     }
 
-    fn validate_causal<D>(
-        &mut self,
+    fn check_causal<D>(
+        &self,
         id: EventId,
         payload: &E,
     ) -> Result<(Vec<usize>, CausalDepth), Refusal<D>>
@@ -369,7 +418,6 @@ impl<E> EventLog<E> {
             return Err(Refusal::RepeatedRejectedId(id));
         }
         if self.accepted.len() >= self.max_events {
-            self.rejected.insert(id);
             return Err(Refusal::CapacityExceeded);
         }
 
@@ -379,14 +427,12 @@ impl<E> EventLog<E> {
 
         for &cause_id in causes {
             let Some(&cause_idx) = self.accepted_index.get(&cause_id) else {
-                self.rejected.insert(id);
                 return Err(Refusal::MissingCause(cause_id));
             };
 
             if let Some(&ancestor) = self.causal_clocks[cause_idx].get(id.producer())
                 && *ancestor.seq() >= *id.seq()
             {
-                self.rejected.insert(id);
                 return Err(Refusal::NonMonotonicProducerCause { proposed: id, cause: ancestor });
             }
 
@@ -395,30 +441,25 @@ impl<E> EventLog<E> {
         }
 
         let Some(depth) = compute_next_depth(&cause_depths) else {
-            self.rejected.insert(id);
             return Err(Refusal::CapacityExceeded);
         };
 
         Ok((cause_indices, depth))
     }
 
-    fn commit_accepted(
-        &mut self,
-        id: EventId,
-        payload: E,
-        depth: CausalDepth,
-        cause_indices: &[usize],
-    ) -> Accepted<E>
-    where
-        E: Clone,
-    {
+    fn record_fresh_refusal<D>(&mut self, id: EventId, refusal: &Refusal<D>) {
+        if !matches!(refusal, Refusal::RepeatedAcceptedId(_) | Refusal::RepeatedRejectedId(_)) {
+            self.rejected.insert(id);
+        }
+    }
+
+    fn commit_prepared_accepted(&mut self, accepted: Accepted<E>, cause_indices: &[usize]) {
+        let id = accepted.id();
         let clock = merge_causal_clock(&self.causal_clocks, cause_indices, id);
-        let accepted = Accepted::new(id, payload, depth);
         let next_idx = self.accepted.len();
-        self.accepted.push(accepted.clone());
+        self.accepted.push(accepted);
         self.accepted_index.insert(id, next_idx);
         self.causal_clocks.push(clock);
-        accepted
     }
 }
 
