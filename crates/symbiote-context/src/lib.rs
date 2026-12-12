@@ -231,10 +231,12 @@ impl<Item: Clone + PartialEq + Eq> Context<Item> {
     }
 }
 
-/// Content-addressed `(capability, Context)` input key.
+/// Structural value-equality (`Eq + Hash`) `(capability, Context)` input key.
 ///
-/// This key deliberately excludes runtime attempt identifiers and timing
-/// metadata so equal capabilities with equal [`Context`] values share one key.
+/// Equality and hashing compare the capability and bounded [`Context`] by
+/// value rather than storing a cryptographic digest, deliberately excluding
+/// runtime attempt identifiers and timing metadata so equal capabilities with
+/// equal [`Context`] values share one key.
 #[cfg(not(all(feature = "verus", verus_keep_ghost)))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EffectiveInput<Cap, Item> {
@@ -244,10 +246,12 @@ pub struct EffectiveInput<Cap, Item> {
 
 #[cfg(all(feature = "verus", verus_keep_ghost))]
 vstd::prelude::verus! {
-    /// Content-addressed `(capability, Context)` input key.
+    /// Structural value-equality (`Eq + Hash`) `(capability, Context)` input key.
     ///
-    /// This key deliberately excludes runtime attempt identifiers and timing
-    /// metadata so equal capabilities with equal [`Context`] values share one key.
+    /// Equality and hashing compare the capability and bounded [`Context`] by
+    /// value rather than storing a cryptographic digest, deliberately excluding
+    /// runtime attempt identifiers and timing metadata so equal capabilities with
+    /// equal [`Context`] values share one key.
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
     pub struct EffectiveInput<Cap, Item> {
         capability: Cap,
