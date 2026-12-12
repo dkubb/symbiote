@@ -5,6 +5,8 @@
 
 #![forbid(unsafe_code)]
 
+use core::fmt;
+
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::View;
 
@@ -21,6 +23,27 @@ pub struct ProducerId(u16);
 #[verin::domain(1..=9223372036854775807)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LocalSeq(u64);
+
+/// Unique `(ProducerId, LocalSeq)` event identifier.
+///
+/// Structural tuple ordering supports deterministic storage keys only.
+/// This type defines no cross-producer causal order.
+#[verin::model]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EventId {
+    /// Producer that emitted this event (`1..=65535`).
+    #[verin(1..=65535)]
+    producer: u16,
+    /// Per-producer sequence number (`1..=9223372036854775807`).
+    #[verin(1..=9223372036854775807)]
+    seq: u64,
+}
+
+impl fmt::Display for EventId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.producer(), self.seq())
+    }
+}
 
 verin::verus! {
     impl ProducerId {
@@ -62,6 +85,31 @@ verin::verus! {
             } else {
                 None
             }
+        }
+    }
+
+    impl EventId {
+        /// Return `true` when both identifiers belong to the same producer.
+        #[inline]
+        #[must_use]
+        pub const fn same_producer(self, other: Self) -> (out: bool)
+            ensures
+                out <==> (self.spec_producer() == other.spec_producer()),
+        {
+            *self.producer() == *other.producer()
+        }
+
+        /// Return `true` when `self` precedes `other` on the same producer.
+        #[inline]
+        #[must_use]
+        pub const fn precedes_same_producer(self, other: Self) -> (out: bool)
+            ensures
+                out <==> (
+                    self.spec_producer() == other.spec_producer()
+                    && self.spec_seq() < other.spec_seq()
+                ),
+        {
+            *self.producer() == *other.producer() && *self.seq() < *other.seq()
         }
     }
 }
