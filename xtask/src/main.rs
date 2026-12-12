@@ -41,6 +41,9 @@ enum TaskCommand {
     /// Run LLVM-cov coverage summary across the workspace.
     #[verin(wire = "coverage")]
     Coverage,
+    /// Run opt-in DST-only LLVM-cov coverage across production crates.
+    #[verin(wire = "dst-cov")]
+    DstCov,
     /// Run `cargo-deny` supply-chain checks.
     #[verin(wire = "deny")]
     Deny,
@@ -116,6 +119,7 @@ fn dispatch(cmd: TaskCommand, repo_root: &Path, extra_args: &[String]) -> Result
         TaskCommand::Verify => run_verify(repo_root),
         TaskCommand::Verus => run_verus(repo_root),
         TaskCommand::Coverage => run_coverage(repo_root),
+        TaskCommand::DstCov => run_dst_coverage(repo_root, extra_args),
         TaskCommand::Deny => run_deny(repo_root),
         TaskCommand::Rti => run_rti(repo_root, false, extra_args),
         TaskCommand::RtiAll => run_rti(repo_root, true, extra_args),
@@ -232,6 +236,138 @@ fn run_coverage(repo_root: &Path) -> Result<(), String> {
         &["llvm-cov", "--workspace", "--all-targets", "--summary-only"],
         &[],
     )
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct CovCounts {
+    regions_total: u64,
+    regions_missed: u64,
+    functions_total: u64,
+    functions_missed: u64,
+    lines_total: u64,
+    lines_missed: u64,
+}
+
+impl CovCounts {
+    const fn add(&mut self, other: Self) {
+        self.regions_total += other.regions_total;
+        self.regions_missed += other.regions_missed;
+        self.functions_total += other.functions_total;
+        self.functions_missed += other.functions_missed;
+        self.lines_total += other.lines_total;
+        self.lines_missed += other.lines_missed;
+    }
+
+    fn format_pct(total: u64, missed: u64) -> String {
+        if total == 0 {
+            return "100.00%".to_owned();
+        }
+        let covered = total.saturating_sub(missed);
+        let bps = u128::from(covered).saturating_mul(10_000) / u128::from(total);
+        let whole = bps / 100;
+        let frac = bps % 100;
+        format!("{whole}.{frac:02}%")
+    }
+}
+
+fn parse_llvm_cov_summary_line(line: &str) -> Option<(String, CovCounts)> {
+    let cols: Vec<&str> = line.split_whitespace().collect();
+    if cols.len() < 10 {
+        return None;
+    }
+    let path = cols[0];
+    let normalized = path.split("crates/").nth(1).unwrap_or(path);
+    let crate_name = normalized
+        .split('/')
+        .next()
+        .filter(|name| name.starts_with("symbiote-") && *name != "symbiote-sim")?;
+    let counts = CovCounts {
+        regions_total: cols[1].parse().ok()?,
+        regions_missed: cols[2].parse().ok()?,
+        functions_total: cols[4].parse().ok()?,
+        functions_missed: cols[5].parse().ok()?,
+        lines_total: cols[7].parse().ok()?,
+        lines_missed: cols[8].parse().ok()?,
+    };
+    Some((crate_name.to_owned(), counts))
+}
+
+fn aggregate_dst_coverage_by_crate(summary: &str) -> Vec<(String, CovCounts)> {
+    let mut per_crate: std::collections::BTreeMap<String, CovCounts> =
+        std::collections::BTreeMap::new();
+    for line in summary.lines() {
+        if let Some((name, counts)) = parse_llvm_cov_summary_line(line) {
+            per_crate.entry(name).or_default().add(counts);
+        }
+    }
+    per_crate.into_iter().collect()
+}
+
+fn run_dst_coverage(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
+    let target_dir = repo_root.join("target").join("dst-cov");
+    let target_env = target_dir.to_string_lossy().into_owned();
+
+    let mut run_args = vec![
+        "llvm-cov".to_owned(),
+        "--no-report".to_owned(),
+        "-p".to_owned(),
+        "symbiote-sim".to_owned(),
+        "--test".to_owned(),
+        "sim_scenarios".to_owned(),
+    ];
+    if !extra_args.is_empty() {
+        run_args.push("--".to_owned());
+        run_args.extend(extra_args.iter().cloned());
+    }
+    let run_arg_refs: Vec<&str> = run_args.iter().map(String::as_str).collect();
+    run_status(repo_root, "cargo", &run_arg_refs, &[("CARGO_TARGET_DIR", target_env.clone())])?;
+
+    let report_args = [
+        "llvm-cov",
+        "report",
+        "--summary-only",
+        "--ignore-filename-regex",
+        r"(crates/symbiote-sim/|apps/|tests/|\.tools/)",
+    ];
+    let output = Command::new("cargo")
+        .current_dir(repo_root)
+        .env("CARGO_TARGET_DIR", &target_env)
+        .args(report_args)
+        .output()
+        .map_err(|err| format!("failed to spawn `cargo llvm-cov report`: {err}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        eprint!("{stderr}");
+        return Err(format!("`cargo llvm-cov report` exited with {}", output.status));
+    }
+
+    let rows = aggregate_dst_coverage_by_crate(&stdout);
+    let mut total = CovCounts::default();
+    println!("=== DST-ONLY PRODUCTION COVERAGE (symbiote-sim --test sim_scenarios) ===");
+    println!("{:<24} {:>10} {:>10} {:>10}", "Crate", "Regions", "Functions", "Lines");
+    println!("{}", "-".repeat(58));
+    for (name, counts) in &rows {
+        total.add(*counts);
+        println!(
+            "{:<24} {:>10} {:>10} {:>10}",
+            name,
+            CovCounts::format_pct(counts.regions_total, counts.regions_missed),
+            CovCounts::format_pct(counts.functions_total, counts.functions_missed),
+            CovCounts::format_pct(counts.lines_total, counts.lines_missed),
+        );
+    }
+    println!("{}", "-".repeat(58));
+    println!(
+        "{:<24} {:>10} {:>10} {:>10}  (lines: {}/{})",
+        "TOTAL",
+        CovCounts::format_pct(total.regions_total, total.regions_missed),
+        CovCounts::format_pct(total.functions_total, total.functions_missed),
+        CovCounts::format_pct(total.lines_total, total.lines_missed),
+        total.lines_total.saturating_sub(total.lines_missed),
+        total.lines_total,
+    );
+    Ok(())
 }
 
 fn run_deny(repo_root: &Path) -> Result<(), String> {
@@ -591,8 +727,8 @@ fn run_verus_for_features(
 #[cfg(test)]
 mod tests {
     use super::{
-        TaskCommand, contains_identifier_word, find_forbidden_rust_pattern, has_manifest_feature,
-        parse_package_name,
+        CovCounts, TaskCommand, aggregate_dst_coverage_by_crate, contains_identifier_word,
+        find_forbidden_rust_pattern, has_manifest_feature, parse_package_name,
     };
 
     #[test]
@@ -625,6 +761,33 @@ mod tests {
         let dep_only = "[package]\nname = \"b\"\n[features]\n# serde = []\nverus = []\n[dependencies]\nserde = \"1.0\"\n";
         assert!(!has_manifest_feature(dep_only, "serde"));
         assert!(has_manifest_feature(dep_only, "verus"));
+    }
+
+    #[test]
+    fn aggregates_dst_coverage_per_production_crate() {
+        let sample = "\
+Filename                                  Regions    Missed Regions     Cover   Functions  Missed Functions  Executed       Lines      Missed Lines     Cover\n\
+------------------------------------------------------------------------------------------------------------------------------------------------------------\n\
+crates/symbiote-kernel/src/domain.rs          100                20    80.00%          10                 2    80.00%          50                10    80.00%\n\
+symbiote-kernel/src/state.rs                  200                50    75.00%          20                 5    75.00%         150                30    80.00%\n\
+symbiote-sim/src/oracle.rs                    300                 0   100.00%          30                 0   100.00%         200                 0   100.00%\n\
+TOTAL                                         600                70    88.33%          60                 7    88.33%         400                40    90.00%\n";
+        let rows = aggregate_dst_coverage_by_crate(sample);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "symbiote-kernel");
+        assert_eq!(
+            rows[0].1,
+            CovCounts {
+                regions_total: 300,
+                regions_missed: 70,
+                functions_total: 30,
+                functions_missed: 7,
+                lines_total: 200,
+                lines_missed: 40,
+            }
+        );
+        assert_eq!(CovCounts::format_pct(200, 40), "80.00%");
+        assert_eq!(CovCounts::format_pct(0, 0), "100.00%");
     }
 
     #[test]
