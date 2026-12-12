@@ -1036,6 +1036,33 @@ fn parse_single_quoted(
     }
 }
 
+fn decode_hex_unicode(
+    chars: &mut core::str::CharIndices<'_>,
+    digits: usize,
+    line_no: usize,
+) -> Result<char, PlanParseError> {
+    let mut value = 0u32;
+    for _ in 0..digits {
+        let Some((_, hex_ch)) = chars.next() else {
+            return Err(PlanParseError::YamlSyntax {
+                line: line_no,
+                detail: "truncated Unicode escape in double-quoted scalar".to_owned(),
+            });
+        };
+        let Some(nibble) = hex_ch.to_digit(16) else {
+            return Err(PlanParseError::YamlSyntax {
+                line: line_no,
+                detail: "invalid hex digit in Unicode escape".to_owned(),
+            });
+        };
+        value = (value << 4) | nibble;
+    }
+    char::from_u32(value).ok_or_else(|| PlanParseError::YamlSyntax {
+        line: line_no,
+        detail: "Unicode escape is not a valid scalar value".to_owned(),
+    })
+}
+
 fn parse_double_quoted(
     cursor: &mut LineCursor<'_>,
     input: &str,
@@ -1073,9 +1100,12 @@ fn parse_double_quoted(
                     match escaped {
                         '"' => out.push('"'),
                         '\\' => out.push('\\'),
+                        '/' => out.push('/'),
                         'n' => out.push('\n'),
                         'r' => out.push('\r'),
                         't' => out.push('\t'),
+                        'u' => out.push(decode_hex_unicode(&mut chars, 4, current_line)?),
+                        'U' => out.push(decode_hex_unicode(&mut chars, 8, current_line)?),
                         _ => {
                             return Err(PlanParseError::YamlSyntax {
                                 line: current_line,
@@ -1613,6 +1643,21 @@ tasks:
 ";
             let g2 = TaskGraph::from_str(plain_before_comment)?;
             assert_eq!(g2.tasks()[0].title().as_str(), "Plain before comment");
+
+            // Unicode and slash escapes inside double-quoted scalars.
+            let unicode_doc = "\
+tasks:
+- id: T-UNI
+  title: \"\\u0041\\/ok\"
+  description: \"\\u0041\\u2014ok\\/\\U0001F680\"
+  status: pending
+";
+            let uni = TaskGraph::from_str(unicode_doc)?;
+            assert_eq!(uni.tasks()[0].title().as_str(), "A/ok");
+            assert_eq!(
+                uni.tasks()[0].description().map(TaskDescription::as_str),
+                Some("A\u{2014}ok/\u{1F680}")
+            );
             Ok(())
         }
     }
@@ -1864,6 +1909,20 @@ tasks:
                     .and_then(|t| t.description().map(|d| d.as_str().to_string()))),
                 Some(String::from("line one\n\tindented tab"))
             );
+        }
+
+        #[test]
+        fn rejects_invalid_unicode_escapes() {
+            for bad in ["\"\\u12", "\"\\u123G\"", "\"\\uD800\"", "\"\\U00110000\""] {
+                let doc = format!("tasks:\n- id: T-1\n  title: {bad}\n  status: pending\n");
+                assert!(
+                    matches!(
+                        TaskGraph::from_str(&doc),
+                        Err(PlanParseError::YamlSyntax { line: 3, .. })
+                    ),
+                    "expected YamlSyntax for `{bad}`"
+                );
+            }
         }
 
         #[test]
