@@ -755,6 +755,46 @@ fn block_line_indent(
     Ok(count)
 }
 
+fn is_more_indented(line: &str) -> bool {
+    line.starts_with(' ') || line.starts_with('\t')
+}
+
+fn fold_block_lines(raw_lines: &[String]) -> String {
+    let mut folded = String::new();
+    let mut prev_more_indented: Option<bool> = None;
+    let mut pending_blanks = 0usize;
+
+    for line in raw_lines {
+        if line.is_empty() {
+            pending_blanks += 1;
+            continue;
+        }
+        let curr_more = is_more_indented(line);
+        if let Some(prev_more) = prev_more_indented {
+            if prev_more || curr_more {
+                for _ in 0..=pending_blanks {
+                    folded.push('\n');
+                }
+            } else if pending_blanks == 0 {
+                folded.push(' ');
+            } else {
+                for _ in 0..pending_blanks {
+                    folded.push('\n');
+                }
+            }
+        } else {
+            for _ in 0..pending_blanks {
+                folded.push('\n');
+            }
+        }
+        folded.push_str(line);
+        prev_more_indented = Some(curr_more);
+        pending_blanks = 0;
+    }
+
+    folded
+}
+
 fn parse_block_scalar(
     cursor: &mut LineCursor<'_>,
     field_indent: usize,
@@ -798,20 +838,7 @@ fn parse_block_scalar(
 
     let mut out = match style.fold {
         BlockFold::Literal => raw_lines.join("\n"),
-        BlockFold::Folded => {
-            let mut folded = String::new();
-            for (idx, line) in raw_lines.iter().enumerate() {
-                if idx > 0 {
-                    if line.is_empty() {
-                        folded.push('\n');
-                    } else if !raw_lines[idx - 1].is_empty() {
-                        folded.push(' ');
-                    }
-                }
-                folded.push_str(line);
-            }
-            folded
-        }
+        BlockFold::Folded => fold_block_lines(&raw_lines),
     };
 
     if !out.is_empty() {
@@ -1262,6 +1289,54 @@ tasks:
                     .get(&TaskId::from_str("T-4")?)
                     .and_then(|t| t.description().map(TaskDescription::as_str)),
                 Some("alpha beta")
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn preserves_newlines_around_more_indented_lines_in_folded_scalars() -> TestResult {
+            let doc = "\
+tasks:
+- id: T-SPEC
+  title: YAML 1.2 folded spec example
+  description: >-
+
+    folded
+    line
+
+    next
+    line
+      * bullet
+
+      * list
+      * lines
+
+    last
+    line
+  status: pending
+- id: T-CMD
+  title: Folded command lines
+  description: >-
+    Run command:
+      cargo xtask ci
+    \tcargo xtask deny
+    Then verify:
+
+      git status
+  status: pending
+";
+            let graph = TaskGraph::from_str(doc)?;
+            let spec = graph.get(&TaskId::from_str("T-SPEC")?).ok_or("missing T-SPEC")?;
+            assert_eq!(
+                spec.description().map(TaskDescription::as_str),
+                Some("folded line\nnext line\n  * bullet\n\n  * list\n  * lines\n\nlast line")
+            );
+            let cmd = graph.get(&TaskId::from_str("T-CMD")?).ok_or("missing T-CMD")?;
+            assert_eq!(
+                cmd.description().map(TaskDescription::as_str),
+                Some(
+                    "Run command:\n  cargo xtask ci\n\tcargo xtask deny\nThen verify:\n\n  git status"
+                )
             );
             Ok(())
         }
