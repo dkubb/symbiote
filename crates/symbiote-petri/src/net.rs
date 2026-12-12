@@ -188,6 +188,16 @@ impl<A, G> Transition<A, G> {
     pub const fn is_composite(&self) -> bool {
         matches!(self.body, TransitionBody::Composite(_))
     }
+
+    /// Construct a `Transition` from parts already validated by `splice`.
+    pub(crate) const fn from_spliced_parts(
+        id: TransitionId,
+        inputs: Vec<InputPort<G>>,
+        outputs: Vec<PlaceId>,
+        body: TransitionBody<A, G>,
+    ) -> Self {
+        Self { id, inputs, outputs, body }
+    }
 }
 
 /// Rejection returned when a `PetriNet` violates bounds, declaration, or `ConflictsResolved`.
@@ -398,6 +408,14 @@ impl<A, G> PetriNet<A, G> {
     /// Iterate over every `Transition` that writes to `place`.
     pub fn transitions_writing(&self, place: PlaceId) -> impl Iterator<Item = &Transition<A, G>> {
         self.transitions.iter().filter(move |t| t.outputs().contains(&place))
+    }
+
+    /// Construct a `PetriNet` from parts already validated by `splice`.
+    pub(crate) const fn from_spliced_parts(
+        places: Vec<PlaceId>,
+        transitions: Vec<Transition<A, G>>,
+    ) -> Self {
+        Self { places, transitions }
     }
 }
 

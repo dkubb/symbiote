@@ -242,6 +242,15 @@ impl<A, G> WorkflowNet<A, G> {
     pub fn initial_marking<T>(&self, entry_token: T) -> Marking<T> {
         Marking::with_token(self.entry(), entry_token)
     }
+
+    /// Construct a `WorkflowNet` from parts already validated by `splice`.
+    pub(crate) const fn from_spliced_parts(
+        net: PetriNet<A, G>,
+        endpoints: WorkflowEndpoints,
+        terminals: Vec<PlaceId>,
+    ) -> Self {
+        Self { net, endpoints, terminals }
+    }
 }
 
 fn verify_forward_reachability<A, G>(

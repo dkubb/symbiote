@@ -15,6 +15,7 @@ mod marking;
 mod net;
 mod port;
 mod proofs;
+mod splice;
 mod token;
 mod workflow;
 
@@ -28,5 +29,6 @@ pub use crate::net::{
     Transition, TransitionBody, TransitionError,
 };
 pub use crate::port::InputPort;
+pub use crate::splice::{PlaceMap, SpliceError, SplicedWorkflowNet, TransitionMap};
 pub use crate::token::{ColoredToken, GuardedToken};
 pub use crate::workflow::{WorkflowNet, WorkflowNetError};

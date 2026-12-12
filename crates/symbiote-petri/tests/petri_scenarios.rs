@@ -7,7 +7,7 @@ use std::error::Error;
 use proptest::prelude::*;
 use symbiote_petri::{
     ColoredToken, FireError, GuardTag, InputPort, MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, MAX_PLACES,
-    MAX_TRANSITIONS, Marking, PetriNet, PetriNetError, PlaceId, PortKind, Transition,
+    MAX_TRANSITIONS, Marking, PetriNet, PetriNetError, PlaceId, PortKind, SpliceError, Transition,
     TransitionBody, TransitionError, TransitionId, WorkflowNet, WorkflowNetError,
 };
 
@@ -700,6 +700,292 @@ proptest! {
                     for place in [p(1), p(2), p(3), p(4)] {
                         prop_assert_eq!(ab.marking().count_at(place), ba.marking().count_at(place));
                     }
+                }
+            }
+        }
+    }
+}
+
+/// Scenario `@PETRI-11`: `Splice` installs a child `WorkflowNet` with fresh IDs and preserves invariants.
+#[test]
+fn petri_11_splice_installs_child_workflow_and_preserves_invariants() -> TestResult {
+    // Parent: P1 --T1(g1)--> P2 --T3--> P3 (exit); P1 --T2(g2)--> P4 (terminal).
+    let pt1 = Transition::try_atomic(
+        t(1),
+        vec![InputPort::dependency(p(1), Some(g(1)))],
+        vec![p(2)],
+        "p1",
+    )?;
+    let pt2 =
+        Transition::try_atomic(t(2), vec![InputPort::control(p(1), Some(g(2)))], vec![p(4)], "p2")?;
+    let pt3 = Transition::try_atomic(t(3), vec![dep_un(p(2))], vec![p(3)], "p3")?;
+    let parent_net = PetriNet::try_new(vec![p(1), p(2), p(3), p(4)], vec![pt1, pt2.clone(), pt3])?;
+    let parent = WorkflowNet::try_new(parent_net, p(1), p(3), vec![p(4)])?;
+
+    // Child (intentionally reusing PlaceId 1..=4 and TransitionId 1..=3 to prove collision-free remapping!):
+    // P1 --T1--> P2; P2 --T2(g1)--> P3 (exit); P2 --T3(g2)--> P4 (child terminal).
+    let ct1 = Transition::try_atomic(t(1), vec![dep_un(p(1))], vec![p(2)], "c1")?;
+    let ct2 = Transition::try_atomic(
+        t(2),
+        vec![InputPort::dependency(p(2), Some(g(1)))],
+        vec![p(3)],
+        "c2",
+    )?;
+    let ct3 =
+        Transition::try_atomic(t(3), vec![InputPort::control(p(2), Some(g(2)))], vec![p(4)], "c3")?;
+    let child_net = PetriNet::try_new(vec![p(1), p(2), p(3), p(4)], vec![ct1, ct2, ct3])?;
+    let child = WorkflowNet::try_new(child_net, p(1), p(3), vec![p(4)])?;
+
+    let spliced = parent.splice(t(1), &child)?;
+    let spliced_entry = spliced.spliced_entry();
+    assert_eq!(spliced.place_map().get(&p(1)), Some(&spliced_entry));
+    assert_eq!(spliced.place_map().len(), 3);
+    assert_eq!(spliced.transition_map().len(), 3);
+
+    // Every allocated fresh place and transition ID is disjoint from parent IDs.
+    for &fresh_p in spliced.place_map().values() {
+        assert!(!parent.net().has_place(fresh_p));
+    }
+    for &fresh_t in spliced.transition_map().values() {
+        assert!(parent.net().transition(fresh_t).is_none());
+    }
+
+    let wf = spliced.workflow();
+    // Target T1 now writes to spliced_entry; sibling T2 is untouched.
+    assert_eq!(wf.net().transition(t(1)).map(Transition::outputs), Some(&[spliced_entry][..]));
+    assert_eq!(wf.net().transition(t(2)), Some(&pt2));
+
+    // Re-validate independently through `PetriNet::try_new` + `WorkflowNet::try_new`!
+    let re_net = PetriNet::try_new(wf.net().places().to_vec(), wf.net().transitions().to_vec())?;
+    let re_wf = WorkflowNet::try_new(re_net, wf.entry(), wf.exit(), wf.terminals().to_vec())?;
+    assert_eq!(&re_wf, wf);
+
+    // Execute end-to-end firing through T1 -> spliced child -> T3 -> exit!
+    let tok_g1 = ColoredToken::new(1u32, 1u32, g(1));
+    let m0 = wf.initial_marking(tok_g1);
+    let m1 = wf.fire(&m0, t(1), &[0], &tok_g1)?.into_parts().0;
+    assert_eq!(m1.count_at(spliced_entry), 1);
+
+    let mapped_ct1 = spliced.transition_map().get(&t(1)).copied().unwrap_or(t(1));
+    let mapped_ct2 = spliced.transition_map().get(&t(2)).copied().unwrap_or(t(2));
+    let m2 = wf.fire(&m1, mapped_ct1, &[0], &tok_g1)?.into_parts().0;
+    let m3 = wf.fire(&m2, mapped_ct2, &[0], &tok_g1)?.into_parts().0;
+    assert_eq!(m3.count_at(p(2)), 1);
+    let m4 = wf.fire(&m3, t(3), &[0], &tok_g1)?.into_parts().0;
+    assert_eq!(m4.count_at(wf.exit()), 1);
+
+    // Verify `into_parts` and `into_workflow` accessors.
+    let wf_clone = spliced.clone().into_workflow();
+    let (wf_parts, se, pm, tm) = spliced.into_parts();
+    assert_eq!(wf_parts, wf_clone);
+    assert_eq!(se, spliced_entry);
+    assert_eq!(pm.len(), 3);
+    assert_eq!(tm.len(), 3);
+    Ok(())
+}
+
+/// Scenario `@PETRI-12`: `Splice` rejects unknown targets, bound overflows, and `Terminal` in-degree violations.
+#[test]
+fn petri_12_splice_rejects_invalid_cases() -> TestResult {
+    let simple_wf = || -> Result<WorkflowNet<&'static str>, Box<dyn Error>> {
+        let tr = Transition::try_atomic(t(1), vec![dep_un(p(1))], vec![p(2)], "x")?;
+        let net = PetriNet::try_new(vec![p(1), p(2)], vec![tr])?;
+        Ok(WorkflowNet::try_new(net, p(1), p(2), vec![])?)
+    };
+
+    // UnknownTargetTransition
+    let err_unknown = simple_wf()?.splice(t(99), &simple_wf()?);
+    assert_eq!(err_unknown, Err(SpliceError::UnknownTargetTransition(t(99))));
+    assert!(SpliceError::UnknownTargetTransition(t(99)).to_string().contains("not declared"));
+
+    // TerminalInDegreeExceeded: parent T2 writes to Terminal P3; child has 2 writers to child.exit.
+    let pt1 = Transition::try_atomic(
+        t(1),
+        vec![InputPort::dependency(p(1), Some(g(1)))],
+        vec![p(2)],
+        "ok",
+    )?;
+    let pt2 = Transition::try_atomic(
+        t(2),
+        vec![InputPort::control(p(1), Some(g(2)))],
+        vec![p(3)],
+        "term",
+    )?;
+    let p_net = PetriNet::try_new(vec![p(1), p(2), p(3)], vec![pt1, pt2])?;
+    let p_wf = WorkflowNet::try_new(p_net, p(1), p(2), vec![p(3)])?;
+
+    let ct1 = Transition::try_atomic(
+        t(1),
+        vec![InputPort::dependency(p(1), Some(g(1)))],
+        vec![p(2)],
+        "c1",
+    )?;
+    let ct2 = Transition::try_atomic(
+        t(2),
+        vec![InputPort::dependency(p(1), Some(g(2)))],
+        vec![p(2)],
+        "c2",
+    )?;
+    let c_net = PetriNet::try_new(vec![p(1), p(2)], vec![ct1, ct2])?;
+    let c_wf = WorkflowNet::try_new(c_net, p(1), p(2), vec![])?;
+
+    let err_term = p_wf.splice(t(2), &c_wf);
+    assert_eq!(err_term, Err(SpliceError::TerminalInDegreeExceeded { place: p(3), in_degree: 2 }));
+    assert!(
+        SpliceError::TerminalInDegreeExceeded { place: p(3), in_degree: 2 }
+            .to_string()
+            .contains("in-degree 2")
+    );
+
+    // Splicing onto a parent Terminal SUCCEEDS when child.exit has exact in-degree 1.
+    let ok_term = p_wf.splice(t(2), &simple_wf()?)?;
+    assert!(ok_term.workflow().is_terminal(p(3)));
+    Ok(())
+}
+
+/// Scenario `@PETRI-12` (part 2): `Splice` rejects place, transition, and output bound overflows.
+#[test]
+fn petri_12_splice_rejects_bound_overflows() -> TestResult {
+    let simple_wf = || -> Result<WorkflowNet<&'static str>, Box<dyn Error>> {
+        let tr = Transition::try_atomic(t(1), vec![dep_un(p(1))], vec![p(2)], "x")?;
+        let net = PetriNet::try_new(vec![p(1), p(2)], vec![tr])?;
+        Ok(WorkflowNet::try_new(net, p(1), p(2), vec![])?)
+    };
+
+    // OutputPortLimitExceeded: parent T1 has 40 outputs, child T1 writes child.exit twice -> 80 > 64.
+    let big_outs: Vec<PlaceId> = (2..=41).map(p).collect();
+    let mut big_places = vec![p(1)];
+    big_places.extend_from_slice(&big_outs);
+    let mut big_transitions =
+        vec![Transition::try_atomic(t(1), vec![dep_un(p(1))], big_outs, "fan")?];
+    let join_inputs: Vec<InputPort> = (2..=41).map(|i| dep_un(p(i))).collect();
+    big_places.push(p(42));
+    big_transitions.push(Transition::try_atomic(t(2), join_inputs, vec![p(42)], "join")?);
+    let big_parent =
+        WorkflowNet::try_new(PetriNet::try_new(big_places, big_transitions)?, p(1), p(42), vec![])?;
+
+    let double_exit_child_tr =
+        Transition::try_atomic(t(1), vec![dep_un(p(1))], vec![p(2), p(2)], "dup_exit")?;
+    let double_exit_child = WorkflowNet::try_new(
+        PetriNet::try_new(vec![p(1), p(2)], vec![double_exit_child_tr])?,
+        p(1),
+        p(2),
+        vec![],
+    )?;
+    let err_out = big_parent.splice(t(1), &double_exit_child);
+    assert_eq!(
+        err_out,
+        Err(SpliceError::OutputPortLimitExceeded {
+            transition: t(1),
+            count: 80,
+            max: MAX_OUTPUT_PLACES,
+        })
+    );
+    assert!(
+        SpliceError::OutputPortLimitExceeded {
+            transition: t(1),
+            count: 80,
+            max: MAX_OUTPUT_PLACES,
+        }
+        .to_string()
+        .contains("output count 80")
+    );
+
+    // PlaceLimitExceeded: build a chain with MAX_PLACES (256) places and splice a 2-place child.
+    let chain_places: Vec<PlaceId> =
+        (1..=u16::try_from(MAX_PLACES).unwrap_or(256)).map(p).collect();
+    let chain_transitions: Vec<Transition<&str>> = (1..u16::try_from(MAX_PLACES).unwrap_or(256))
+        .filter_map(|i| Transition::try_atomic(t(i), vec![dep_un(p(i))], vec![p(i + 1)], "s").ok())
+        .collect();
+    let max_place_wf = WorkflowNet::try_new(
+        PetriNet::try_new(chain_places, chain_transitions)?,
+        p(1),
+        p(u16::try_from(MAX_PLACES).unwrap_or(256)),
+        vec![],
+    )?;
+    let err_places = max_place_wf.splice(t(1), &simple_wf()?);
+    assert_eq!(
+        err_places,
+        Err(SpliceError::PlaceLimitExceeded { total: MAX_PLACES + 1, max: MAX_PLACES })
+    );
+    assert!(
+        SpliceError::PlaceLimitExceeded { total: MAX_PLACES + 1, max: MAX_PLACES }
+            .to_string()
+            .contains("spliced place count")
+    );
+
+    // TransitionLimitExceeded: 2 places with MAX_TRANSITIONS guarded branches, splice 1-transition child.
+    let many_tr: Vec<Transition<&str>> = (1..=u16::try_from(MAX_TRANSITIONS).unwrap_or(256))
+        .filter_map(|i| {
+            Transition::try_atomic(
+                t(i),
+                vec![InputPort::dependency(p(1), Some(g(i)))],
+                vec![p(2)],
+                "b",
+            )
+            .ok()
+        })
+        .collect();
+    let max_tr_wf =
+        WorkflowNet::try_new(PetriNet::try_new(vec![p(1), p(2)], many_tr)?, p(1), p(2), vec![])?;
+    let err_tr = max_tr_wf.splice(t(1), &simple_wf()?);
+    assert_eq!(
+        err_tr,
+        Err(SpliceError::TransitionLimitExceeded {
+            total: MAX_TRANSITIONS + 1,
+            max: MAX_TRANSITIONS,
+        })
+    );
+    assert!(
+        SpliceError::TransitionLimitExceeded { total: MAX_TRANSITIONS + 1, max: MAX_TRANSITIONS }
+            .to_string()
+            .contains("spliced transition count")
+    );
+    Ok(())
+}
+
+proptest! {
+    #[test]
+    fn prop_splice_preserves_validity_and_disjoint_ids(
+        parent_base in 1u16..=500,
+        child_base in 1u16..=500,
+    ) {
+        let p_in = p(parent_base);
+        let p_mid = p(parent_base + 1);
+        let p_out = p(parent_base + 2);
+        let pt1 = Transition::try_atomic(t(parent_base), vec![dep_un(p_in)], vec![p_mid], "a");
+        let pt2 = Transition::try_atomic(t(parent_base + 1), vec![dep_un(p_mid)], vec![p_out], "b");
+
+        let c_in = p(child_base);
+        let c_mid = p(child_base + 1);
+        let c_out = p(child_base + 2);
+        let ct1 = Transition::try_atomic(t(child_base), vec![dep_un(c_in)], vec![c_mid], "c1");
+        let ct2 = Transition::try_atomic(t(child_base + 1), vec![dep_un(c_mid)], vec![c_out], "c2");
+
+        if let (Ok(pt1), Ok(pt2), Ok(ct1), Ok(ct2)) = (pt1, pt2, ct1, ct2)
+            && let Ok(pnet) = PetriNet::try_new(vec![p_in, p_mid, p_out], vec![pt1, pt2])
+            && let Ok(cnet) = PetriNet::try_new(vec![c_in, c_mid, c_out], vec![ct1, ct2])
+            && let Ok(pwf) = WorkflowNet::try_new(pnet, p_in, p_out, vec![])
+            && let Ok(cwf) = WorkflowNet::try_new(cnet, c_in, c_out, vec![])
+        {
+            let res = pwf.splice(t(parent_base), &cwf);
+            prop_assert!(res.is_ok());
+            if let Ok(spliced) = res {
+                let wf = spliced.workflow();
+                for &fp in spliced.place_map().values() {
+                    prop_assert!(!pwf.net().has_place(fp));
+                }
+                for &ft in spliced.transition_map().values() {
+                    prop_assert!(pwf.net().transition(ft).is_none());
+                }
+                let re_net = PetriNet::try_new(
+                    wf.net().places().to_vec(),
+                    wf.net().transitions().to_vec(),
+                );
+                prop_assert!(re_net.is_ok());
+                if let Ok(rn) = re_net {
+                    let re_wf = WorkflowNet::try_new(rn, wf.entry(), wf.exit(), wf.terminals().to_vec());
+                    prop_assert!(re_wf.is_ok());
                 }
             }
         }

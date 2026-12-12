@@ -1,7 +1,8 @@
 //! Verus-verified structural kernels and formal proofs for `symbiote-petri`.
 
+use alloc::vec::Vec;
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::{Map, Seq, int, nat};
+use vstd::prelude::{Map, Seq, int, nat, old};
 
 /// Flattened input-arc tuple `(transition_idx, place_raw, guard_class)` for Verus checking.
 pub(crate) type RawInputArc = (usize, u16, Option<usize>);
@@ -402,6 +403,202 @@ verin::verus! {
             fire_count_preservation(m_a, in_b, out_b, p);
             fire_count_preservation(m, in_b, out_b, p);
             fire_count_preservation(m_b, in_a, out_a, p);
+        };
+    }
+
+    /// Check whether `needle` appears in `haystack[lo..hi]` with logarithmic stack depth.
+    fn contains_in_range(haystack: &[u16], lo: usize, hi: usize, needle: u16) -> (out: bool)
+        requires
+            lo <= hi <= haystack@.len(),
+        ensures
+            out <==> (
+                exists|i: int| lo <= i < hi && (#[trigger] haystack@[i]) == needle
+            ),
+        decreases hi - lo,
+    {
+        let len = hi - lo;
+        if len == 0 {
+            return false;
+        }
+        if len == 1 {
+            return haystack[lo] == needle;
+        }
+        let mid = lo + len / 2;
+        if contains_in_range(haystack, lo, mid, needle) {
+            return true;
+        }
+        contains_in_range(haystack, mid, hi, needle)
+    }
+
+    /// Check whether `needle` appears anywhere in `haystack`.
+    pub(crate) fn slice_contains_u16(haystack: &[u16], needle: u16) -> (out: bool)
+        ensures
+            out <==> (
+                exists|i: int| 0 <= i < haystack@.len() && (#[trigger] haystack@[i]) == needle
+            ),
+    {
+        contains_in_range(haystack, 0, haystack.len(), needle)
+    }
+
+    /// Specification predicate: all elements in `ids` lie in `1..=max_id`, are strictly
+    /// increasing (hence pairwise distinct), and are disjoint from `existing`.
+    pub open spec fn spec_fresh_ids(ids: Seq<u16>, existing: Seq<u16>, max_id: u16) -> bool {
+        (forall|k: int| 0 <= k < ids.len() ==> 1 <= (#[trigger] ids[k]) <= max_id)
+            && (forall|a: int, b: int|
+                0 <= a < b < ids.len() ==> (#[trigger] ids[a]) < (#[trigger] ids[b]))
+            && (forall|k: int, e: int|
+                0 <= k < ids.len() && 0 <= e < existing.len()
+                ==> (#[trigger] ids[k]) != (#[trigger] existing[e]))
+    }
+
+    /// Collect up to `target_count` fresh `u16` IDs from `[lo..=hi]` disjoint from `existing`.
+    fn collect_fresh_u16_in_range(
+        existing: &[u16],
+        lo: u16,
+        hi: u16,
+        target_count: usize,
+        max_id: u16,
+        out: &mut Vec<u16>,
+    )
+        requires
+            1 <= lo <= hi <= max_id,
+            old(out)@.len() <= target_count,
+            spec_fresh_ids(old(out)@, existing@, max_id),
+            forall|k: int| 0 <= k < old(out)@.len() ==> (#[trigger] old(out)@[k]) < lo,
+        ensures
+            final(out)@.len() <= target_count,
+            final(out)@.len() >= old(out)@.len(),
+            spec_fresh_ids(final(out)@, existing@, max_id),
+            forall|k: int| 0 <= k < final(out)@.len() ==> (#[trigger] final(out)@[k]) <= hi,
+        decreases hi - lo,
+    {
+        if out.len() == target_count {
+            return;
+        }
+        if lo == hi {
+            if !slice_contains_u16(existing, lo) {
+                out.push(lo);
+            }
+            return;
+        }
+        let mid = lo + (hi - lo) / 2;
+        collect_fresh_u16_in_range(existing, lo, mid, target_count, max_id, out);
+        collect_fresh_u16_in_range(existing, mid + 1, hi, target_count, max_id, out);
+    }
+
+    /// Allocate up to `count` fresh strictly increasing IDs in `1..=max_id` disjoint from `existing`.
+    pub(crate) fn allocate_fresh_u16_ids(
+        existing: &[u16],
+        count: usize,
+        max_id: u16,
+    ) -> (out: Vec<u16>)
+        requires
+            max_id >= 1,
+        ensures
+            out@.len() <= count,
+            spec_fresh_ids(out@, existing@, max_id),
+    {
+        let mut fresh = Vec::with_capacity(count);
+        collect_fresh_u16_in_range(existing, 1, max_id, count, max_id, &mut fresh);
+        fresh
+    }
+
+    /// Remap a child input arc through injective `place_map` and `trans_map`.
+    pub open spec fn spec_remap_arc(
+        arc: RawInputArc,
+        trans_map: Map<usize, usize>,
+        place_map: Map<u16, u16>,
+    ) -> RawInputArc {
+        (trans_map[arc.0], place_map[arc.1], arc.2)
+    }
+
+    /// Prove that `splice` with injective fresh `place_map` and `trans_map` disjoint from
+    /// parent IDs preserves both fresh-ID disjointness and `ConflictsResolved`.
+    pub proof fn splice_preserves_conflicts_resolved(
+        parent_arcs: Seq<RawInputArc>,
+        child_arcs: Seq<RawInputArc>,
+        trans_map: Map<usize, usize>,
+        place_map: Map<u16, u16>,
+    )
+        requires
+            spec_arcs_conflict_resolved(parent_arcs),
+            spec_arcs_conflict_resolved(child_arcs),
+            // Every child arc's transition and place are in the map domains.
+            forall|k: int|
+                0 <= k < child_arcs.len() ==> (
+                    trans_map.dom().contains((#[trigger] child_arcs[k]).0)
+                    && place_map.dom().contains(child_arcs[k].1)
+                ),
+            // Fresh place_map is injective on child places.
+            forall|a: int, b: int|
+                0 <= a < child_arcs.len() && 0 <= b < child_arcs.len()
+                && place_map[(#[trigger] child_arcs[a]).1] == place_map[(#[trigger] child_arcs[b]).1]
+                ==> child_arcs[a].1 == child_arcs[b].1,
+            // Fresh trans_map is injective on child transitions.
+            forall|a: int, b: int|
+                0 <= a < child_arcs.len() && 0 <= b < child_arcs.len()
+                && trans_map[(#[trigger] child_arcs[a]).0] == trans_map[(#[trigger] child_arcs[b]).0]
+                ==> child_arcs[a].0 == child_arcs[b].0,
+            // Fresh child places and transitions are disjoint from all parent arcs.
+            forall|p_idx: int, c_idx: int|
+                0 <= p_idx < parent_arcs.len() && 0 <= c_idx < child_arcs.len()
+                ==> (
+                    place_map[(#[trigger] child_arcs[c_idx]).1] != (#[trigger] parent_arcs[p_idx]).1
+                    && trans_map[child_arcs[c_idx].0] != parent_arcs[p_idx].0
+                ),
+        ensures
+            ({
+                let remapped = Seq::new(
+                    child_arcs.len(),
+                    |k: int| spec_remap_arc(child_arcs[k], trans_map, place_map),
+                );
+                let combined = parent_arcs + remapped;
+                (forall|p_idx: int, c_idx: int|
+                    0 <= p_idx < parent_arcs.len() && 0 <= c_idx < remapped.len()
+                    ==> (
+                        (#[trigger] remapped[c_idx]).1 != (#[trigger] parent_arcs[p_idx]).1
+                        && remapped[c_idx].0 != parent_arcs[p_idx].0
+                    ))
+                && spec_arcs_conflict_resolved(combined)
+            }),
+    {
+        let remapped = Seq::new(
+            child_arcs.len(),
+            |k: int| spec_remap_arc(child_arcs[k], trans_map, place_map),
+        );
+        let combined = parent_arcs + remapped;
+        let p_len = parent_arcs.len();
+
+        assert forall|i: int, j: int|
+            0 <= i < combined.len() && 0 <= j < combined.len()
+            implies !spec_pair_has_conflict(#[trigger] combined[i], #[trigger] combined[j])
+        by {
+            if i < p_len && j < p_len {
+                assert(combined[i] == parent_arcs[i]);
+                assert(combined[j] == parent_arcs[j]);
+                assert(!spec_pair_has_conflict(parent_arcs[i], parent_arcs[j]));
+            } else if i >= p_len && j >= p_len {
+                let ci = i - p_len;
+                let cj = j - p_len;
+                assert(combined[i] == remapped[ci]);
+                assert(combined[j] == remapped[cj]);
+                if combined[i].0 != combined[j].0 && combined[i].1 == combined[j].1 {
+                    assert(place_map[child_arcs[ci].1] == place_map[child_arcs[cj].1]);
+                    assert(child_arcs[ci].1 == child_arcs[cj].1);
+                    assert(child_arcs[ci].0 != child_arcs[cj].0);
+                    assert(!spec_pair_has_conflict(child_arcs[ci], child_arcs[cj]));
+                }
+            } else if i < p_len && j >= p_len {
+                let cj = j - p_len;
+                assert(combined[i] == parent_arcs[i]);
+                assert(combined[j] == remapped[cj]);
+                assert(place_map[child_arcs[cj].1] != parent_arcs[i].1);
+            } else {
+                let ci = i - p_len;
+                assert(combined[i] == remapped[ci]);
+                assert(combined[j] == parent_arcs[j]);
+                assert(place_map[child_arcs[ci].1] != parent_arcs[j].1);
+            }
         };
     }
 }

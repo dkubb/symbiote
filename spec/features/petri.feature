@@ -80,3 +80,23 @@ Feature: Constrained Colored PetriNet and Hierarchical WorkflowNet
       When both transitions fire in either order
       Then both orders produce identical token counts at every Place
 
+  Rule: Splice immutably installs a validated child WorkflowNet with fresh identifiers
+
+    @PETRI-11
+    Scenario: Splice installs a child WorkflowNet into target continuation and preserves invariants
+      Given a valid parent WorkflowNet with target Transition T1 and sibling Transition T2
+      And a valid child WorkflowNet with internal places, guarded branches, and a Terminal
+      When Splice installs the child WorkflowNet on target T1
+      Then Splice allocates fresh non-colliding PlaceId and TransitionId values
+      And T1 writes to the remapped child entry Place
+      And child exit writers forward onto T1's original output places
+      And sibling Transition T2 remains untouched
+      And the resulting WorkflowNet preserves ConflictsResolved and all WorkflowNet invariants
+
+    @PETRI-12
+    Scenario: Splice rejects unknown targets, bound overflows, and Terminal in-degree violations
+      Given parent and child WorkflowNets that trigger unknown target, place limit, transition limit, output limit, or Terminal in-degree violations
+      When Splice runs on each invalid case
+      Then Splice returns the matching SpliceError
+
+
