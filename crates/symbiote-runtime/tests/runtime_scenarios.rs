@@ -25,7 +25,9 @@ use symbiote_runtime::{
     InMemoryEventLogStore, RuntimeError, StoreError, TickKind, TickOutcome, WorkerError,
     WorkerPort, WorkerReport,
 };
-use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
+use symbiote_scheduler::{
+    AdmissionCount, BlockedCounts, Capacity, CausalFifoRanker, CreatedJobCount, SchedulerPolicy,
+};
 
 #[derive(Debug, Default)]
 struct ScriptedWorker {
@@ -581,7 +583,7 @@ fn rt_08_coordinator_surfaces_idle_blocked_and_stuck_dispositions() {
     let checked = parallel.zip(stuck_wf).map(|(par_wf, stuck_wf)| {
         let tag = GuardTag::const_new::<1>();
 
-        // Capacity 1 on two parallel branch jobs => Blocked { admitted_count: 1, queued_count: 1 }.
+        // Capacity 1 on two parallel branch jobs => Blocked(BlockedCounts { admitted: 1, queued: 1 }).
         let mut cap1 = new_coordinator(InMemoryPatternCatalog::new(), 1);
         assert!(
             cap1.start_session(SessionId::const_new::<8>(), par_wf, Context::empty(), tag).is_ok()
@@ -603,7 +605,15 @@ fn rt_08_coordinator_surfaces_idle_blocked_and_stuck_dispositions() {
         assert_eq!(cap1.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
         assert_eq!(cap1.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
         assert_eq!(cap1.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-        assert_eq!(cap1.tick(), Ok(TickOutcome::Blocked { admitted_count: 1, queued_count: 1 }));
+        assert_eq!(
+            cap1.tick().ok(),
+            BlockedCounts::try_new(
+                AdmissionCount::const_new::<1>(),
+                CreatedJobCount::const_new::<1>(),
+            )
+            .ok()
+            .map(TickOutcome::Blocked)
+        );
 
         // Unmatched guarded token => Stuck.
         let mut stuck = new_coordinator(InMemoryPatternCatalog::new(), 2);

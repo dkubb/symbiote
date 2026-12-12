@@ -387,7 +387,7 @@ impl GuardedBranchingScenario {
                     )?;
                 }
                 TickOutcome::ReportRefused { .. } => {}
-                TickOutcome::Blocked { .. } | TickOutcome::Idle => {
+                TickOutcome::Blocked(_) | TickOutcome::Idle => {
                     if !coord.worker().has_pending_work() {
                         return Err(SimError::SessionDidNotComplete(outcome.kind()));
                     }

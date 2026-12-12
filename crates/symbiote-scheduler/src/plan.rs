@@ -4,8 +4,8 @@
 use symbiote_kernel::{CreatedJobSummary, ExecutionView, JobId, UnmatchedDataToken};
 
 use crate::domain::{
-    AdmissionCount, AvailableCapacity, CreatedJobCount, CreatedQueueState, DispositionKind,
-    ReadyWorkState, UnmatchedTokenState,
+    AdmissionCount, AvailableCapacity, BlockedCounts, CreatedJobCount, CreatedQueueState,
+    DispositionKind, ReadyWorkState, UnmatchedTokenState,
 };
 use crate::policy::{Ranker, SchedulerPolicy};
 use crate::proofs::{classify_disposition, remaining_capacity, selected_count};
@@ -18,12 +18,7 @@ pub enum SessionDisposition {
     /// within remaining admission capacity.
     Selected(Vec<JobId>),
     /// New submissions are blocked by exhausted capacity or active admitted `Job`s.
-    Blocked {
-        /// Count of admitted `Job`s (`Submitted`, `Running`, `InDoubt`, `CancelObserved`).
-        admitted_count: usize,
-        /// Count of queued `Created` `Job`s awaiting submission.
-        queued_count: usize,
-    },
+    Blocked(BlockedCounts),
     /// Unmatched guarded `Token`s exist with zero `Created` `Job`s, zero admitted `Job`s,
     /// zero ready transitions, and zero pending expansions.
     Stuck(Vec<UnmatchedDataToken>),
@@ -39,7 +34,7 @@ impl SessionDisposition {
     pub const fn kind(&self) -> DispositionKind {
         match self {
             Self::Selected(_) => DispositionKind::Selected,
-            Self::Blocked { .. } => DispositionKind::Blocked,
+            Self::Blocked(_) => DispositionKind::Blocked,
             Self::Stuck(_) => DispositionKind::Stuck,
             Self::Waiting => DispositionKind::Waiting,
         }
@@ -99,19 +94,23 @@ pub fn plan_submissions<R: Ranker>(
         if unmatched.is_empty() { UnmatchedTokenState::None } else { UnmatchedTokenState::Present };
     let ready_work = if has_ready_work { ReadyWorkState::Available } else { ReadyWorkState::None };
 
-    match classify_disposition(created_queue, available, admitted, unmatched_tokens, ready_work) {
-        DispositionKind::Selected => {
-            let count = selected_count(policy.capacity(), admitted, created_count);
-            let mut ranked = rank_created_jobs(&created, policy.ranker());
-            ranked.truncate(count);
-            SessionDisposition::Selected(ranked)
+    if let Ok(counts) = BlockedCounts::try_new(admitted, created_count) {
+        match classify_disposition(created_queue, available, admitted, unmatched_tokens, ready_work)
+        {
+            DispositionKind::Selected => {
+                let count = selected_count(policy.capacity(), admitted, created_count);
+                let mut ranked = rank_created_jobs(&created, policy.ranker());
+                ranked.truncate(count);
+                SessionDisposition::Selected(ranked)
+            }
+            _ => SessionDisposition::Blocked(counts),
         }
-        DispositionKind::Blocked => SessionDisposition::Blocked {
-            admitted_count: admitted_raw,
-            queued_count: created.len(),
-        },
-        DispositionKind::Stuck => SessionDisposition::Stuck(unmatched),
-        DispositionKind::Waiting => SessionDisposition::Waiting,
+    } else {
+        match classify_disposition(created_queue, available, admitted, unmatched_tokens, ready_work)
+        {
+            DispositionKind::Stuck => SessionDisposition::Stuck(unmatched),
+            _ => SessionDisposition::Waiting,
+        }
     }
 }
 
@@ -484,7 +483,9 @@ mod tests {
         single_atomic_workflow,
     };
     use super::{SessionDisposition, plan_submissions, rank_created_jobs, verify_ranked_prefix};
-    use crate::domain::{Capacity, DispositionKind};
+    use crate::domain::{
+        AdmissionCount, BlockedCounts, Capacity, CreatedJobCount, DispositionKind,
+    };
     use crate::policy::{CapabilityPriorityRanker, CausalFifoRanker, Ranker, SchedulerPolicy};
 
     fn summary(job_id: u64, capability: u16, depth: u32) -> CreatedJobSummary {
@@ -517,24 +518,29 @@ mod tests {
             #[test]
             fn maps_every_variant_to_matching_disposition_kind() {
                 let selected = SessionDisposition::Selected(vec![JobId::const_new::<1>()]);
-                let blocked = SessionDisposition::Blocked { admitted_count: 1, queued_count: 2 };
-                let checked = EventId::try_new(1, 1).ok().map(|eid| {
-                    let tok = UnmatchedDataToken {
-                        scope: ROOT_SCOPE_ID,
-                        place: PlaceId::const_new::<1>(),
-                        token_index: 0,
-                        token: KernelToken::new(
-                            eid,
-                            ContextId::const_new::<1>(),
-                            GuardTag::const_new::<1>(),
-                        ),
-                    };
-                    let stuck = SessionDisposition::Stuck(vec![tok]);
-                    assert_eq!(stuck.kind(), DispositionKind::Stuck);
-                });
+                let blocked_counts = BlockedCounts::try_new(
+                    AdmissionCount::const_new::<1>(),
+                    CreatedJobCount::const_new::<2>(),
+                );
+                let checked =
+                    EventId::try_new(1, 1).ok().zip(blocked_counts.ok()).map(|(eid, counts)| {
+                        let blocked = SessionDisposition::Blocked(counts);
+                        assert_eq!(blocked.kind(), DispositionKind::Blocked);
+                        let tok = UnmatchedDataToken {
+                            scope: ROOT_SCOPE_ID,
+                            place: PlaceId::const_new::<1>(),
+                            token_index: 0,
+                            token: KernelToken::new(
+                                eid,
+                                ContextId::const_new::<1>(),
+                                GuardTag::const_new::<1>(),
+                            ),
+                        };
+                        let stuck = SessionDisposition::Stuck(vec![tok]);
+                        assert_eq!(stuck.kind(), DispositionKind::Stuck);
+                    });
                 assert_eq!(checked, Some(()));
                 assert_eq!(selected.kind(), DispositionKind::Selected);
-                assert_eq!(blocked.kind(), DispositionKind::Blocked);
                 assert_eq!(SessionDisposition::Waiting.kind(), DispositionKind::Waiting);
             }
         }
@@ -542,17 +548,25 @@ mod tests {
         #[cfg(feature = "serde")]
         #[test]
         fn round_trips_json_for_all_variants() {
-            let cases = [
-                SessionDisposition::Selected(vec![JobId::const_new::<2>()]),
-                SessionDisposition::Blocked { admitted_count: 1, queued_count: 3 },
-                SessionDisposition::Waiting,
-            ];
-            for case in cases {
-                let round_tripped = serde_json::to_string(&case)
-                    .ok()
-                    .and_then(|json| serde_json::from_str::<SessionDisposition>(&json).ok());
-                assert_eq!(round_tripped, Some(case));
-            }
+            let blocked = BlockedCounts::try_new(
+                AdmissionCount::const_new::<1>(),
+                CreatedJobCount::const_new::<3>(),
+            )
+            .ok();
+            let checked = blocked.map(|counts| {
+                let cases = [
+                    SessionDisposition::Selected(vec![JobId::const_new::<2>()]),
+                    SessionDisposition::Blocked(counts),
+                    SessionDisposition::Waiting,
+                ];
+                for case in cases {
+                    let round_tripped = serde_json::to_string(&case)
+                        .ok()
+                        .and_then(|json| serde_json::from_str::<SessionDisposition>(&json).ok());
+                    assert_eq!(round_tripped, Some(case));
+                }
+            });
+            assert_eq!(checked, Some(()));
         }
     }
 
@@ -629,8 +643,12 @@ mod tests {
                         SessionDisposition::Selected(vec![JobId::const_new::<4>()])
                     );
                     assert_eq!(
-                        plan_submissions(&two_admitted.view(), &cap_prio_2),
-                        SessionDisposition::Blocked { admitted_count: 2, queued_count: 1 }
+                        Ok(plan_submissions(&two_admitted.view(), &cap_prio_2)),
+                        BlockedCounts::try_new(
+                            AdmissionCount::const_new::<2>(),
+                            CreatedJobCount::const_new::<1>(),
+                        )
+                        .map(SessionDisposition::Blocked)
                     );
                 });
             assert_eq!(checked, Some(()));
@@ -867,7 +885,9 @@ mod proptests {
 
     use super::test_support::{build_parallel_state, build_ready_work_state};
     use super::{SessionDisposition, plan_submissions, rank_created_jobs, verify_ranked_prefix};
-    use crate::domain::{AdmissionCount, Capacity, CreatedJobCount, DispositionKind};
+    use crate::domain::{
+        AdmissionCount, BlockedCounts, Capacity, CreatedJobCount, DispositionKind,
+    };
     use crate::policy::{CapabilityPriorityRanker, CausalFifoRanker, SchedulerPolicy};
     use crate::proofs::selected_count;
 
@@ -881,14 +901,18 @@ mod proptests {
                 #[test]
                 fn matches_variant_discriminant(
                     variant in 0u8..4,
-                    admitted in 0usize..=16,
+                    admitted in 1usize..=16,
                     queued in 0usize..=16,
                 ) {
+                    let counts = AdmissionCount::try_new(admitted)
+                        .ok()
+                        .zip(CreatedJobCount::try_new(queued).ok())
+                        .and_then(|(a, q)| BlockedCounts::try_new(a, q).ok());
                     let disp = match variant {
                         0 => SessionDisposition::Selected(vec![JobId::const_new::<1>()]),
-                        1 => SessionDisposition::Blocked {
-                            admitted_count: admitted,
-                            queued_count: queued,
+                        1 => match counts {
+                            Some(c) => SessionDisposition::Blocked(c),
+                            None => SessionDisposition::Waiting,
                         },
                         2 => SessionDisposition::Stuck(
                             EventId::try_new(1, 1)
@@ -910,7 +934,7 @@ mod proptests {
                     };
                     let expected = match &disp {
                         SessionDisposition::Selected(_) => DispositionKind::Selected,
-                        SessionDisposition::Blocked { .. } => DispositionKind::Blocked,
+                        SessionDisposition::Blocked(_) => DispositionKind::Blocked,
                         SessionDisposition::Stuck(_) => DispositionKind::Stuck,
                         SessionDisposition::Waiting => DispositionKind::Waiting,
                     };
@@ -1037,13 +1061,12 @@ mod proptests {
                         };
 
                         if expected_selected == 0 {
-                            assert_eq!(
-                                disp,
-                                SessionDisposition::Blocked {
-                                    admitted_count: admitted,
-                                    queued_count: created.len(),
-                                }
-                            );
+                            let expected = AdmissionCount::try_new(admitted)
+                                .ok()
+                                .zip(CreatedJobCount::try_new(created.len()).ok())
+                                .and_then(|(a, q)| BlockedCounts::try_new(a, q).ok())
+                                .map(SessionDisposition::Blocked);
+                            assert_eq!(Some(disp), expected);
                         }
                     });
                 prop_assert_eq!(checked, Some(()));

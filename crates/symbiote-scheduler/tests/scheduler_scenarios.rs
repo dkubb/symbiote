@@ -14,8 +14,9 @@ use symbiote_petri::{
     GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
 };
 use symbiote_scheduler::{
-    CapabilityPriorityRanker, Capacity, CausalFifoRanker, DispositionKind, SchedulerPolicy,
-    SessionDisposition, plan_submissions, rank_created_jobs, verify_ranked_prefix,
+    AdmissionCount, BlockedCounts, CapabilityPriorityRanker, Capacity, CausalFifoRanker,
+    CreatedJobCount, DispositionKind, SchedulerPolicy, SessionDisposition, plan_submissions,
+    rank_created_jobs, verify_ranked_prefix,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -244,7 +245,10 @@ fn sched_04_plan_submissions_blocks_across_all_admitted_phases() -> TestResult {
     // Both InDoubt and CancelObserved count as admitted -> capacity 2 full, J4 queued.
     assert_eq!(
         plan_submissions(&drv.state.view(), &policy_cap2),
-        SessionDisposition::Blocked { admitted_count: 2, queued_count: 1 }
+        SessionDisposition::Blocked(BlockedCounts::try_new(
+            AdmissionCount::const_new::<2>(),
+            CreatedJobCount::const_new::<1>(),
+        )?)
     );
 
     // Retrying InDoubt J2 frees 1 admission unit and creates replacement J5.
@@ -268,7 +272,10 @@ fn sched_04_plan_submissions_blocks_across_all_admitted_phases() -> TestResult {
     let policy_cap10 = SchedulerPolicy::new(Capacity::const_new::<10>(), CausalFifoRanker);
     assert_eq!(
         plan_submissions(&drv.state.view(), &policy_cap10),
-        SessionDisposition::Blocked { admitted_count: 3, queued_count: 0 }
+        SessionDisposition::Blocked(BlockedCounts::try_new(
+            AdmissionCount::const_new::<3>(),
+            CreatedJobCount::const_new::<0>(),
+        )?)
     );
     Ok(())
 }

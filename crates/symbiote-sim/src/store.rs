@@ -398,7 +398,7 @@ mod tests {
                             }
                         }
                         Ok(TickOutcome::ReportRefused { .. }) => {}
-                        Ok(TickOutcome::Blocked { .. }) => {
+                        Ok(TickOutcome::Blocked(_)) => {
                             let _ = coord.worker_mut().step_delivery();
                         }
                         other => {

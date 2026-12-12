@@ -602,7 +602,7 @@ where
                 _ => {}
             },
             TickOutcome::ReportRefused { .. } => {}
-            TickOutcome::Blocked { .. } => {
+            TickOutcome::Blocked(_) => {
                 stats.blocked_ticks += 1;
             }
             TickOutcome::Stuck(_) | TickOutcome::Idle => {

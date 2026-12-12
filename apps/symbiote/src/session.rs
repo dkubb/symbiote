@@ -422,7 +422,7 @@ pub fn execute_session_with_worker<W: WorkerPort<String>>(
             }
             TickOutcome::Progressed(_)
             | TickOutcome::ReportRefused { .. }
-            | TickOutcome::Blocked { .. } => {}
+            | TickOutcome::Blocked(_) => {}
             TickOutcome::Stuck(_) => return Err(AppError::SessionHalted(HaltKind::Stuck)),
             TickOutcome::Idle => return Err(AppError::SessionHalted(HaltKind::Idle)),
         }

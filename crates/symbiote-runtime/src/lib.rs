@@ -15,6 +15,7 @@ mod event_store;
 mod worker;
 
 pub use symbiote_atlas::PatternCatalog;
+pub use symbiote_scheduler::BlockedCounts;
 
 pub use crate::artifact_store::{
     ArtifactLookup, ArtifactStore, ArtifactStoreError, DEFAULT_MAX_ARTIFACT_BYTES,

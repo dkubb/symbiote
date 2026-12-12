@@ -138,7 +138,7 @@ fn sim_03_in_doubt_reconciliation_guarded_retry_and_late_notification_isolation(
                     Fact::LateNotificationRecorded { .. } => saw_late = true,
                     _ => {}
                 },
-                Ok(TickOutcome::Blocked { .. }) => {
+                Ok(TickOutcome::Blocked(_)) => {
                     let _ = coord.worker_mut().step_delivery();
                 }
                 _ => {}
@@ -281,7 +281,7 @@ fn sim_06_malformed_pattern_ref_fails_closed_with_validation_rejected_and_isolat
         );
         for _ in 0..16 {
             match coord.tick() {
-                Ok(TickOutcome::Blocked { .. }) => {
+                Ok(TickOutcome::Blocked(_)) => {
                     let _ = coord.worker_mut().step_delivery();
                 }
                 Ok(TickOutcome::Idle | TickOutcome::Completed(_)) => break,

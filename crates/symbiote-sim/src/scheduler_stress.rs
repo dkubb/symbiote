@@ -243,7 +243,9 @@ impl SchedulerStressScenario {
                             )?;
                         }
                         TickOutcome::ReportRefused { .. } => {}
-                        TickOutcome::Blocked { admitted_count, queued_count } => {
+                        TickOutcome::Blocked(counts) => {
+                            let admitted_count = counts.admitted().as_usize();
+                            let queued_count = counts.queued().as_usize();
                             stats.blocked_ticks += 1;
                             if admitted_count == capacity.as_usize() && queued_count > 0 {
                                 stats.saturated_blocked_ticks += 1;
