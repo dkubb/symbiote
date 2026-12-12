@@ -186,3 +186,12 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       When Coordinator crashes and resumes via Coordinator::recover with a non-retaining WorkerPort or a fresh empty WorkerPort on on-disk SessionPersistence
       Then Coordinator::tick detects WorkerJobOwnership::Unknown and emits Fact::JobInDoubt for the orphaned Running Job instead of stranding in Blocked
       And supplying RetrySafetyEvidence and invoking retry_job completes the Session with replay parity
+
+  Rule: Coordinator guards mark_in_doubt against buffered reports and owned worker Jobs
+
+    @RT-19
+    Scenario: Coordinator rejects mark_in_doubt while a pending WorkerReport or WorkerJobOwnership::Owned exists
+      Given a Session whose Running Job has either a buffered pending_report after a StoreError or WorkerJobOwnership::Owned on WorkerPort
+      When a caller invokes Coordinator::mark_in_doubt for that Job
+      Then Coordinator fails closed with PendingWorkerReport or WorkerStillOwnsJob without mutating the JobPhase
+      And the subsequent Coordinator::tick persists the buffered WorkerReport::Succeeded and completes the Session with replay parity

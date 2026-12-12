@@ -1861,6 +1861,87 @@ fn rt_18_failed_terminal_report_append_recovers_via_durable_ack_or_marks_unowned
     assert_eq!(checked, Some(()));
 }
 
+/// Bound to `spec/features/runtime.feature` (`@RT-19`).
+#[test]
+fn rt_19_mark_in_doubt_guards_pending_report_and_worker_owned_jobs() {
+    let checked = (|| -> Option<()> {
+        let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+        let tag = GuardTag::const_new::<1>();
+        let j1 = JobId::const_new::<1>();
+
+        // Part 1: Buffered pending_report after StoreError blocks mark_in_doubt and completes.
+        let mut buffered = Coordinator::new(
+            FailOnJobSucceededStore { inner: InMemoryEventLogStore::new(), fail_once: true },
+            InMemoryPatternCatalog::new(),
+            ScriptedWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        buffered
+            .start_session(SessionId::const_new::<30>(), wf.clone(), Context::empty(), tag)
+            .ok()?;
+        assert_eq!(buffered.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(buffered.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        buffered.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+        assert_eq!(buffered.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        buffered.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job: j1,
+            outcome: tag,
+            context_delta: vec!["buffered-ok".to_owned()],
+            expansion: None,
+        });
+        assert!(matches!(buffered.tick(), Err(RuntimeError::Store(_))));
+        assert_eq!(buffered.mark_in_doubt(j1), Err(RuntimeError::PendingWorkerReport(j1)));
+        assert_eq!(buffered.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+        assert_eq!(buffered.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(buffered.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+        assert_eq!(
+            ExecutionState::replay(buffered.store().inner.accepted()).map(|st| st
+                .view()
+                .event_log()
+                .accepted()
+                .to_vec()),
+            Ok(buffered.view().event_log().accepted().to_vec())
+        );
+
+        // Part 2: WorkerJobOwnership::Owned blocks mark_in_doubt and delivers JobSucceeded cleanly.
+        let mut owned = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            DurableAckWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        owned.start_session(SessionId::const_new::<31>(), wf, Context::empty(), tag).ok()?;
+        assert_eq!(owned.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(owned.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        owned.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+        assert_eq!(owned.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        owned.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job: j1,
+            outcome: tag,
+            context_delta: vec!["owned-ok".to_owned()],
+            expansion: None,
+        });
+        assert_eq!(owned.mark_in_doubt(j1), Err(RuntimeError::WorkerStillOwnsJob(j1)));
+        assert_eq!(owned.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+        assert_eq!(owned.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(owned.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+        assert_eq!(
+            ExecutionState::replay(owned.store().accepted()).map(|st| st
+                .view()
+                .event_log()
+                .accepted()
+                .to_vec()),
+            Ok(owned.view().event_log().accepted().to_vec())
+        );
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
 #[cfg(feature = "serde")]
 mod durable_persistence_scenarios {
     use std::fs;

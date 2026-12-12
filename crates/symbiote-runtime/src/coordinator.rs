@@ -174,6 +174,10 @@ pub enum RuntimeError {
     EventLogCapacityExceeded,
     /// A rejected worker dispatch must be flushed via [`Coordinator::tick`] before issuing direct mutations.
     PendingDispatchFailure(JobId),
+    /// A buffered [`WorkerReport`] must be flushed via [`Coordinator::tick`] before marking a `Job` `InDoubt`.
+    PendingWorkerReport(JobId),
+    /// [`WorkerPort::job_ownership`] still reports [`crate::WorkerJobOwnership::Owned`] for this `Job`.
+    WorkerStillOwnsJob(JobId),
 }
 
 impl fmt::Display for RuntimeError {
@@ -199,6 +203,14 @@ impl fmt::Display for RuntimeError {
                 "pending dispatch failure for job {} must be flushed via tick before direct commands",
                 job.as_u64()
             ),
+            Self::PendingWorkerReport(job) => write!(
+                f,
+                "pending worker report for job {} must be flushed via tick before marking a job in doubt",
+                job.as_u64()
+            ),
+            Self::WorkerStillOwnsJob(job) => {
+                write!(f, "worker still owns job {} and cannot be marked in doubt", job.as_u64())
+            }
         }
     }
 }
@@ -496,7 +508,7 @@ where
             .inspect(|_| self.worker.send_cancel(job))
     }
 
-    /// Mark a `Submitted` or `Running` `Job` as `InDoubt`, persisting [`Fact::JobInDoubt`].
+    /// Mark an unowned `Submitted` or `Running` `Job` as `InDoubt`, persisting [`Fact::JobInDoubt`].
     ///
     /// Enables a recovered [`Coordinator`] whose process crashed while a `Job` was
     /// `Submitted` or `Running` to move any unowned `Job` into `InDoubt` for
@@ -504,10 +516,21 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`RuntimeError`] if a pending dispatch failure awaits cleanup, ID allocation,
-    /// kernel admission, or persistence fails.
-    pub fn mark_in_doubt(&mut self, job: JobId) -> Result<Accepted<Fact>, RuntimeError> {
+    /// Returns [`RuntimeError`] if a pending dispatch failure awaits cleanup, a buffered
+    /// [`WorkerReport`] awaits persistence, [`WorkerPort::job_ownership`] still reports
+    /// [`crate::WorkerJobOwnership::Owned`] for `job`, or ID allocation, kernel admission,
+    /// or persistence fails.
+    pub fn mark_in_doubt(&mut self, job: JobId) -> Result<Accepted<Fact>, RuntimeError>
+    where
+        W: WorkerPort<Item>,
+    {
         self.ensure_no_pending_dispatch_failure()?;
+        if let Some(report) = self.pending_report.as_ref() {
+            return Err(RuntimeError::PendingWorkerReport(report.job_id()));
+        }
+        if self.worker.job_ownership(job).is_owned() {
+            return Err(RuntimeError::WorkerStillOwnsJob(job));
+        }
         let accepted = self.apply_coordinator_command(Command::MarkInDoubt { job })?;
         let _ = self.recovered_jobs.remove(&job);
         Ok(accepted)
@@ -1095,6 +1118,8 @@ mod tests {
                     ),
                     RuntimeError::EventLogCapacityExceeded,
                     RuntimeError::PendingDispatchFailure(JobId::const_new::<1>()),
+                    RuntimeError::PendingWorkerReport(JobId::const_new::<2>()),
+                    RuntimeError::WorkerStillOwnsJob(JobId::const_new::<3>()),
                 ];
                 for err in cases {
                     assert_eq!(err.clone(), err);
@@ -3970,6 +3995,177 @@ mod tests {
             assert_eq!(checked, Some(()));
         }
 
+        mod mark_in_doubt {
+            use super::*;
+
+            #[test]
+            fn rejects_mark_in_doubt_while_pending_report_or_worker_owns_job() {
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let tag = GuardTag::const_new::<1>();
+                    let j1 = JobId::const_new::<1>();
+
+                    // 1. Buffered pending_report (non-owning MockWorker after StoreError).
+                    let mut coord = Coordinator::new(
+                        FailingStore::new(false, false, false),
+                        InMemoryPatternCatalog::new(),
+                        MockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::new(),
+                    );
+                    drop(
+                        coord
+                            .start_session(
+                                SessionId::const_new::<1>(),
+                                wf.clone(),
+                                Context::empty(),
+                                tag,
+                            )
+                            .ok()?,
+                    );
+                    // Created job refuses mark_in_doubt via kernel.
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert!(matches!(coord.mark_in_doubt(j1), Err(RuntimeError::Refused { .. })));
+
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: tag,
+                        context_delta: vec!["buffered".to_owned()],
+                        expansion: None,
+                    });
+                    coord.store_mut().fail_accept = true;
+                    assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
+                    assert!(coord.pending_report.is_some());
+                    coord.store_mut().fail_accept = false;
+
+                    // Must fail closed with PendingWorkerReport so buffered JobSucceeded is preserved.
+                    assert_eq!(coord.mark_in_doubt(j1), Err(RuntimeError::PendingWorkerReport(j1)));
+                    assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+
+                    // 2. Worker-owned job (DurableMockWorker with unpolled JobSucceeded).
+                    let mut owned_coord = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::new(),
+                        DurableMockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::new(),
+                    );
+                    drop(
+                        owned_coord
+                            .start_session(
+                                SessionId::const_new::<2>(),
+                                wf.clone(),
+                                Context::empty(),
+                                tag,
+                            )
+                            .ok()?,
+                    );
+                    assert_eq!(owned_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(owned_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    owned_coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                    assert_eq!(owned_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    owned_coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: tag,
+                        context_delta: vec!["owned".to_owned()],
+                        expansion: None,
+                    });
+                    assert_eq!(owned_coord.worker().job_ownership(j1), WorkerJobOwnership::Owned);
+
+                    assert_eq!(
+                        owned_coord.mark_in_doubt(j1),
+                        Err(RuntimeError::WorkerStillOwnsJob(j1))
+                    );
+                    assert_eq!(
+                        owned_coord.view().job(j1).map(|r| r.phase),
+                        Some(JobPhase::Running)
+                    );
+                    assert_eq!(owned_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(
+                        owned_coord.view().job(j1).map(|r| r.phase),
+                        Some(JobPhase::Succeeded)
+                    );
+                    assert_eq!(owned_coord.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn blocks_on_pending_dispatch_failure_and_clears_recovered_jobs_after_persist() {
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let tag = GuardTag::const_new::<1>();
+                    let j1 = JobId::const_new::<1>();
+
+                    // 1. Pending dispatch failure blocks mark_in_doubt before kernel admission.
+                    let mut fail_dispatch = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::new(),
+                        MockWorker {
+                            reject_dispatch: Some("offline".to_owned()),
+                            ..MockWorker::default()
+                        },
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::new(),
+                    );
+                    drop(
+                        fail_dispatch
+                            .start_session(SessionId::const_new::<3>(), wf, Context::empty(), tag)
+                            .ok()?,
+                    );
+                    assert_eq!(fail_dispatch.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert!(matches!(fail_dispatch.tick(), Err(RuntimeError::Worker(_))));
+                    assert_eq!(
+                        fail_dispatch.mark_in_doubt(j1),
+                        Err(RuntimeError::PendingDispatchFailure(j1))
+                    );
+
+                    // 4. Recovered unowned job: store failure rolls back, success clears recovered_jobs
+                    //    so ReconcileRunning stays Running on subsequent ticks instead of re-entering InDoubt.
+                    let mut rec_store = FailingStore::new(false, false, false);
+                    rec_store.inner = fail_dispatch.store().clone();
+                    rec_store.fail_accept = true;
+                    let mut recovered = Coordinator::recover(
+                        rec_store,
+                        InMemoryPatternCatalog::new(),
+                        MockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        fail_dispatch.contexts().clone(),
+                    )
+                    .ok()?;
+                    assert!(matches!(recovered.mark_in_doubt(j1), Err(RuntimeError::Store(_))));
+                    assert_eq!(
+                        recovered.view().job(j1).map(|r| r.phase),
+                        Some(JobPhase::Submitted)
+                    );
+
+                    recovered.store_mut().fail_accept = false;
+                    let marked = recovered.mark_in_doubt(j1).ok()?;
+                    assert!(matches!(marked.payload(), Fact::JobInDoubt { job, .. } if *job == j1));
+                    assert_eq!(recovered.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+                    recovered.worker_mut().reports.push_back(WorkerReport::Reconciled { job: j1 });
+                    assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(recovered.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                    // If mark_in_doubt failed to clear recovered_jobs, this tick would emit JobInDoubt!
+                    assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
+                    assert_eq!(recovered.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
+
         mod record_retry_evidence {
             use super::*;
 
@@ -4433,6 +4629,152 @@ mod proptests {
             }
         }
 
+        mod mark_in_doubt {
+            use super::*;
+
+            #[derive(Default)]
+            struct PropRejectWorker {
+                reject_dispatch: bool,
+                reports: VecDeque<WorkerReport<u16>>,
+            }
+
+            impl WorkerPort<u16> for PropRejectWorker {
+                fn dispatch(&mut self, _job: DispatchedJob<u16>) -> Result<(), WorkerError> {
+                    if self.reject_dispatch {
+                        return Err(WorkerError::DispatchRejected("offline".to_owned()));
+                    }
+                    Ok(())
+                }
+
+                fn send_cancel(&mut self, _job: JobId) {}
+
+                fn poll_report(&mut self) -> Option<WorkerReport<u16>> {
+                    self.reports.pop_front()
+                }
+            }
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(32))]
+
+                #[test]
+                fn enforces_pending_report_ownership_dispatch_and_recovery_cleanup(
+                    cap_raw in 1u16..=64,
+                    mark_running_first in any::<bool>(),
+                ) {
+                    if let Ok(cap) = CapabilityId::try_new(cap_raw)
+                        && let Ok(wf) = sequence(vec![cap])
+                    {
+                        let tag = GuardTag::const_new::<1>();
+                        let j1 = JobId::const_new::<1>();
+
+                        // 1. Owned job rejects mark_in_doubt with WorkerStillOwnsJob and completes cleanly.
+                        let mut owned = Coordinator::new(
+                            InMemoryEventLogStore::new(),
+                            InMemoryPatternCatalog::new(),
+                            PropDurableWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::<u16>::new(),
+                        );
+                        prop_assert!(owned.start_session(
+                            SessionId::const_new::<1>(),
+                            wf.clone(),
+                            Context::empty(),
+                            tag,
+                        ).is_ok());
+                        prop_assert_eq!(owned.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        prop_assert_eq!(owned.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        if mark_running_first {
+                            prop_assert_eq!(owned.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        }
+                        prop_assert_eq!(
+                            owned.mark_in_doubt(j1),
+                            Err(RuntimeError::WorkerStillOwnsJob(j1))
+                        );
+
+                        // 2. Buffered pending_report rejects mark_in_doubt with PendingWorkerReport
+                        //    and completes cleanly once retried.
+                        let mut pending = Coordinator::new(
+                            TransientFaultStore {
+                                inner: InMemoryEventLogStore::new(),
+                                fail_next: false,
+                            },
+                            InMemoryPatternCatalog::new(),
+                            AutoWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::<u16>::new(),
+                        );
+                        prop_assert!(pending.start_session(
+                            SessionId::const_new::<2>(),
+                            wf.clone(),
+                            Context::empty(),
+                            tag,
+                        ).is_ok());
+                        prop_assert_eq!(pending.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        prop_assert_eq!(pending.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        prop_assert_eq!(pending.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        pending.store_mut().fail_next = true;
+                        prop_assert!(matches!(pending.tick(), Err(RuntimeError::Store(_))));
+                        prop_assert_eq!(
+                            pending.mark_in_doubt(j1),
+                            Err(RuntimeError::PendingWorkerReport(j1))
+                        );
+                        prop_assert_eq!(pending.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        prop_assert_eq!(pending.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+
+                        // 3. PendingDispatchFailure blocks mark_in_doubt; after crash recovery with
+                        //    an unowned worker, mark_in_doubt persists JobInDoubt and removes j1
+                        //    from recovered_jobs so Reconciled stays Running.
+                        let mut rejecting = Coordinator::new(
+                            InMemoryEventLogStore::new(),
+                            InMemoryPatternCatalog::new(),
+                            PropRejectWorker { reject_dispatch: true, reports: VecDeque::new() },
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::<u16>::new(),
+                        );
+                        prop_assert!(rejecting.start_session(
+                            SessionId::const_new::<3>(),
+                            wf,
+                            Context::empty(),
+                            tag,
+                        ).is_ok());
+                        prop_assert_eq!(rejecting.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        prop_assert!(matches!(rejecting.tick(), Err(RuntimeError::Worker(_))));
+                        prop_assert_eq!(
+                            rejecting.mark_in_doubt(j1),
+                            Err(RuntimeError::PendingDispatchFailure(j1))
+                        );
+
+                        let recovered = Coordinator::recover(
+                            rejecting.store().clone(),
+                            InMemoryPatternCatalog::new(),
+                            PropRejectWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            rejecting.contexts().clone(),
+                        );
+                        prop_assert!(recovered.is_ok());
+                        if let Ok(mut rec) = recovered {
+                            let marked = rec.mark_in_doubt(j1);
+                            let is_in_doubt = matches!(
+                                marked,
+                                Ok(ref acc)
+                                    if matches!(acc.payload(), Fact::JobInDoubt { job, .. } if *job == j1)
+                            );
+                            prop_assert!(is_in_doubt);
+                            prop_assert_eq!(rec.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+                            rec.worker_mut().reports.push_back(WorkerReport::Reconciled { job: j1 });
+                            prop_assert_eq!(rec.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                            prop_assert_eq!(rec.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
+                            prop_assert_eq!(rec.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                        }
+                    }
+                }
+            }
+        }
+
         mod record_retry_evidence {
             use super::*;
 
@@ -4456,7 +4798,7 @@ mod proptests {
                         let mut coord = Coordinator::new(
                             InMemoryEventLogStore::new(),
                             InMemoryPatternCatalog::new(),
-                            PropDurableWorker::default(),
+                            AutoWorker::default(),
                             DeterministicEnv::new(),
                             SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
                             ContextStore::new(),
