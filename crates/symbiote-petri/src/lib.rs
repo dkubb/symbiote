@@ -9,8 +9,10 @@
 
 mod id;
 mod port;
+mod token;
 
 pub use crate::id::{
     GuardTag, PlaceId, PortKind, TransitionId, WorkflowEndpoints, WorkflowEndpointsError,
 };
 pub use crate::port::InputPort;
+pub use crate::token::{ColoredToken, GuardedToken};
