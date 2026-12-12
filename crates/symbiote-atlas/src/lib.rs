@@ -21,6 +21,8 @@ pub use crate::combinators::{
     sequence_place_count, with_terminal_branch,
 };
 pub use crate::id::{PatternId, PatternVersion};
+#[cfg(feature = "serde")]
+pub use crate::pattern::PatternSerializeError;
 #[cfg(feature = "schemars")]
 pub use crate::pattern::pattern_json_schema;
-pub use crate::pattern::{Pattern, PatternJson};
+pub use crate::pattern::{MAX_PATTERN_JSON_BYTES, Pattern, PatternJson};

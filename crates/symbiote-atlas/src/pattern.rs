@@ -1,10 +1,15 @@
 //! Named, versioned, validated externalized `WorkflowNet` `Pattern` wrapper and JSON Schema export.
 
 use alloc::string::String;
+#[cfg(feature = "serde")]
+use core::fmt;
 
 use symbiote_petri::{GuardTag, WorkflowNet};
 
 use crate::id::{PatternId, PatternVersion};
+
+/// Maximum permitted UTF-8 byte length for a serialized [`PatternJson`] document (`1 MiB`).
+pub const MAX_PATTERN_JSON_BYTES: usize = 1_048_576;
 
 /// Bounded UTF-8 JSON document string representing a serialized [`Pattern`].
 ///
@@ -13,6 +18,43 @@ use crate::id::{PatternId, PatternVersion};
 #[verin::domain(normalize(trim_ascii), bytes(2..=1_048_576))]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PatternJson(String);
+
+/// Error returned when serializing a [`Pattern`] into a bounded [`PatternJson`] document.
+#[cfg(feature = "serde")]
+#[derive(Debug)]
+pub enum PatternSerializeError {
+    /// Underlying JSON serialization failed.
+    Serialize(serde_json::Error),
+    /// Serialized UTF-8 JSON length exceeded [`MAX_PATTERN_JSON_BYTES`].
+    ExceedsMaxBytes {
+        /// Actual serialized UTF-8 byte length.
+        actual: usize,
+        /// Maximum permitted byte length ([`MAX_PATTERN_JSON_BYTES`]).
+        limit: usize,
+    },
+}
+
+#[cfg(feature = "serde")]
+impl fmt::Display for PatternSerializeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Serialize(err) => write!(f, "failed to serialize pattern JSON: {err}"),
+            Self::ExceedsMaxBytes { actual, limit } => {
+                write!(f, "serialized pattern JSON of {actual} bytes exceeds maximum {limit} bytes")
+            }
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl core::error::Error for PatternSerializeError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Serialize(err) => Some(err),
+            Self::ExceedsMaxBytes { .. } => None,
+        }
+    }
+}
 
 /// Named, versioned, validated externalized `WorkflowNet` stored in a `PatternCatalog`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,18 +108,25 @@ impl<A, G> Pattern<A, G> {
         (self.id, self.version, self.workflow)
     }
 
-    /// Serialize this `Pattern` to a JSON string.
+    /// Serialize this `Pattern` into a bounded [`PatternJson`] document.
     ///
     /// # Errors
     ///
-    /// Returns [`serde_json::Error`] when serializing `A` or `G` fails.
+    /// Returns [`PatternSerializeError::Serialize`] when serializing `A` or `G` fails,
+    /// or [`PatternSerializeError::ExceedsMaxBytes`] when the compact JSON exceeds
+    /// [`MAX_PATTERN_JSON_BYTES`].
     #[cfg(feature = "serde")]
-    pub fn to_json(&self) -> Result<String, serde_json::Error>
+    pub fn to_json(&self) -> Result<PatternJson, PatternSerializeError>
     where
         A: serde::Serialize,
         G: serde::Serialize,
     {
-        serde_json::to_string(self)
+        let json = serde_json::to_string(self).map_err(PatternSerializeError::Serialize)?;
+        let actual = json.len();
+        PatternJson::try_new(json).map_err(|_| PatternSerializeError::ExceedsMaxBytes {
+            actual,
+            limit: MAX_PATTERN_JSON_BYTES,
+        })
     }
 
     /// Deserialize and validate a `Pattern` from a bounded [`PatternJson`] payload.
@@ -181,6 +230,8 @@ mod tests {
 
     #[cfg(feature = "schemars")]
     use super::pattern_json_schema;
+    #[cfg(feature = "serde")]
+    use super::{MAX_PATTERN_JSON_BYTES, PatternSerializeError};
     use super::{Pattern, PatternJson};
     use crate::id::{PatternId, PatternVersion};
 
@@ -270,13 +321,123 @@ mod tests {
                 let pattern = Pattern::new(pid, version, workflow);
                 let json = pattern.to_json();
                 assert!(json.is_ok());
-                let decoded = json
-                    .ok()
-                    .and_then(|s| PatternJson::try_new(s).ok())
-                    .and_then(|pj| Pattern::<String>::from_json(&pj).ok());
+                let decoded = json.ok().and_then(|pj| Pattern::<String>::from_json(&pj).ok());
                 assert_eq!(decoded, Some(pattern));
             });
             assert_eq!(round_trip, Some(()));
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn to_json_enforces_max_bytes_and_serialize_errors() {
+            use alloc::vec::Vec;
+            use core::error::Error as _;
+
+            struct FailingAction;
+            impl serde::Serialize for FailingAction {
+                fn serialize<S: serde::Serializer>(
+                    &self,
+                    _serializer: S,
+                ) -> Result<S::Ok, S::Error> {
+                    Err(serde::ser::Error::custom("cannot serialize action"))
+                }
+            }
+
+            let checked = (|| -> Option<()> {
+                let id = PatternId::try_new("demo".to_owned()).ok()?;
+                let ver = PatternVersion::const_new::<1>();
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let tr = Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::<GuardTag>::dependency(p1, None)],
+                    vec![p2],
+                    FailingAction,
+                )
+                .ok()?;
+                let fail_wf = WorkflowNet::try_new(
+                    PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?,
+                    p1,
+                    p2,
+                    Vec::new(),
+                )
+                .ok()?;
+                let err = Pattern::new(id.clone(), ver, fail_wf).to_json();
+                assert!(matches!(err, Err(PatternSerializeError::Serialize(_))));
+                if let Err(e) = err {
+                    assert!(e.to_string().contains("failed to serialize pattern JSON"));
+                    assert!(e.source().is_some());
+                }
+
+                let oversized_wf = sample_workflow(&"x".repeat(MAX_PATTERN_JSON_BYTES))?;
+                let size_err = Pattern::new(id, ver, oversized_wf).to_json();
+                assert!(matches!(
+                    size_err,
+                    Err(PatternSerializeError::ExceedsMaxBytes {
+                        actual,
+                        limit: MAX_PATTERN_JSON_BYTES,
+                    }) if actual > MAX_PATTERN_JSON_BYTES
+                ));
+                if let Err(e) = size_err {
+                    assert!(e.to_string().contains("exceeds maximum"));
+                    assert!(e.source().is_none());
+                }
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn to_json_round_trips_exact_cap_and_96_composite_witness() {
+            use alloc::vec::Vec;
+
+            let checked = (|| -> Option<()> {
+                let id = PatternId::try_new("demo".to_owned()).ok()?;
+                let ver = PatternVersion::const_new::<1>();
+
+                // Accepted 1 MiB exact boundary document must round-trip without inflation.
+                let base_pj = Pattern::new(id.clone(), ver, sample_workflow("")?).to_json().ok()?;
+                let pad_len = MAX_PATTERN_JSON_BYTES - base_pj.as_str().len();
+                let exact_pat =
+                    Pattern::new(id.clone(), ver, sample_workflow(&"a".repeat(pad_len))?);
+                let exact_pj = exact_pat.to_json().ok()?;
+                assert_eq!(exact_pj.as_str().len(), MAX_PATTERN_JSON_BYTES);
+                assert_eq!(Pattern::<String>::from_json(&exact_pj).ok(), Some(exact_pat));
+
+                // Astra's 96-composite x 100-atomic witness must stay under 1 MiB and round-trip.
+                let child_wf = crate::sequence(vec![1001u16; 100]).ok()?;
+                let n = 96u16;
+                let ps: Vec<PlaceId> =
+                    (1..=n + 1).filter_map(|i| PlaceId::try_new(i).ok()).collect();
+                let steps: Vec<Transition<u16>> = (1..=n)
+                    .filter_map(|i| {
+                        Transition::try_composite(
+                            TransitionId::try_new(i).ok()?,
+                            vec![InputPort::dependency(ps[usize::from(i - 1)], None)],
+                            vec![ps[usize::from(i)]],
+                            child_wf.clone(),
+                        )
+                        .ok()
+                    })
+                    .collect();
+                let wf = WorkflowNet::try_new(
+                    PetriNet::try_new(ps.clone(), steps).ok()?,
+                    ps[0],
+                    ps[usize::from(n)],
+                    Vec::new(),
+                )
+                .ok()?;
+                let pat = Pattern::new(id, ver, wf);
+                let pj = pat.to_json().ok()?;
+                assert!(!pj.as_str().contains("\"guard\":null"));
+                assert!(pj.as_str().len() <= MAX_PATTERN_JSON_BYTES);
+                let decoded = Pattern::<u16>::from_json(&pj).ok()?;
+                assert_eq!(decoded, pat);
+                assert_eq!(decoded.to_json().ok(), Some(pj));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
         }
 
         #[cfg(feature = "serde")]
@@ -464,9 +625,7 @@ mod proptests {
                     let pattern = Pattern::new(id, ver, wf);
                     let encoded = pattern.to_json();
                     prop_assert!(encoded.is_ok());
-                    if let Ok(json) = encoded
-                        && let Ok(pj) = PatternJson::try_new(json)
-                    {
+                    if let Ok(pj) = encoded {
                         let decoded = Pattern::<String>::from_json(&pj);
                         prop_assert_eq!(decoded.ok(), Some(pattern));
                     }

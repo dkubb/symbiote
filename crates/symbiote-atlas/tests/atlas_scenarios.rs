@@ -81,9 +81,40 @@ fn atlas_04_pattern_json_round_trip() -> TestResult {
         wf,
     );
 
-    let json = PatternJson::try_new(pattern.to_json()?)?;
+    let json = pattern.to_json()?;
     let decoded = Pattern::<String>::from_json(&json)?;
     assert_eq!(decoded, pattern);
+
+    // 96-composite x 100-atomic pattern round-trips cleanly within PatternJson's 1 MiB cap.
+    let child = sequence(vec![1001u16; 100])?;
+    let n = 96u16;
+    let ps: Vec<PlaceId> = (1..=n + 1).map(PlaceId::try_new).collect::<Result<Vec<_>, _>>()?;
+    let steps: Vec<Transition<u16>> = (1..=n)
+        .map(|i| {
+            Transition::try_composite(
+                TransitionId::try_new(i)?,
+                vec![InputPort::dependency(ps[usize::from(i - 1)], None)],
+                vec![ps[usize::from(i)]],
+                child.clone(),
+            )
+            .map_err(Box::<dyn Error>::from)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let large_wf = WorkflowNet::try_new(
+        PetriNet::try_new(ps.clone(), steps)?,
+        ps[0],
+        ps[usize::from(n)],
+        Vec::new(),
+    )?;
+    let large_pattern = Pattern::new(
+        PatternId::try_new("core/large_composite".to_owned())?,
+        PatternVersion::const_new::<1>(),
+        large_wf,
+    );
+    let large_json = large_pattern.to_json()?;
+    let large_decoded = Pattern::<u16>::from_json(&large_json)?;
+    assert_eq!(large_decoded, large_pattern);
+    assert_eq!(large_decoded.to_json()?, large_json);
     Ok(())
 }
 
@@ -277,7 +308,7 @@ fn atlas_10_composite_step_combinator() -> TestResult {
     assert_eq!(pattern.id().as_str(), "core/nested_review");
     #[cfg(feature = "serde")]
     {
-        let json = PatternJson::try_new(pattern.to_json()?)?;
+        let json = pattern.to_json()?;
         assert_eq!(Pattern::<String>::from_json(&json)?, pattern);
     }
     Ok(())
