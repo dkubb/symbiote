@@ -463,6 +463,23 @@ verin::verus! {
         {
             self.as_u64() < 9_223_372_036_854_775_807
         }
+
+        /// Return the next strictly greater `RevisionId`, or `None` at [`Self::MAX`].
+        #[inline]
+        #[must_use]
+        pub fn next(self) -> (out: Option<Self>)
+            ensures
+                self.spec_has_next() <==> out is Some,
+                out matches Some(next) ==> (next@ == self@ + 1 && next@ <= 9_223_372_036_854_775_807),
+                out is None ==> self@ == 9_223_372_036_854_775_807,
+        {
+            let raw = self.as_u64();
+            if raw < 9_223_372_036_854_775_807 {
+                Self::try_new(raw + 1).ok()
+            } else {
+                None
+            }
+        }
     }
 
     impl JobId {
@@ -835,7 +852,9 @@ mod tests {
     fn splice_rejection_reason_closed_set_and_splice_error_mapping() {
         assert_eq!(SpliceRejectionReason::members().len(), 6);
         assert!(RevisionId::const_new::<1>().has_next());
+        assert_eq!(RevisionId::const_new::<1>().next(), Some(RevisionId::const_new::<2>()));
         assert!(!RevisionId::MAX.has_next());
+        assert_eq!(RevisionId::MAX.next(), None);
         assert_eq!(
             SpliceRejectionReason::RevisionSpaceExhausted.as_str(),
             "revision_space_exhausted"
@@ -1079,7 +1098,11 @@ mod proptests {
         fn u64_domain_ids_match_positive_i64_range(raw in any::<u64>()) {
             let expected = (1..=MAX_I64_U64).contains(&raw);
             prop_assert_eq!(SessionId::try_new(raw).is_ok(), expected);
-            prop_assert_eq!(RevisionId::try_new(raw).is_ok(), expected);
+            let rev = RevisionId::try_new(raw);
+            prop_assert_eq!(rev.is_ok(), expected);
+            if let Ok(r) = rev {
+                prop_assert_eq!(r.next().map(RevisionId::as_u64), (raw < MAX_I64_U64).then_some(raw + 1));
+            }
             prop_assert_eq!(JobId::try_new(raw).is_ok(), expected);
             prop_assert_eq!(ScopeInstanceId::try_new(raw).is_ok(), expected);
         }
