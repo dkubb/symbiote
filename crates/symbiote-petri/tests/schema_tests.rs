@@ -5,7 +5,7 @@
 
 use schemars::JsonSchema;
 use serde_json::{Map, Value, json};
-use symbiote_petri::{GuardTag, PetriNet, Transition, WorkflowNet};
+use symbiote_petri::{ColoredToken, GuardTag, InputPort, PetriNet, Transition, WorkflowNet};
 
 fn resolve_def<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
     let name = reference.strip_prefix("#/$defs/")?;
@@ -353,5 +353,77 @@ fn mixed_workflow_net_pairs_generate_distinct_defs_and_validate_both_orders() {
         assert!(serde_json::from_value::<NumStr>(json!([num_wf, str_wf])).is_ok());
         assert!(serde_json::from_value::<GuardMix>(json!([tag_wf, bool_wf])).is_ok());
         assert!(serde_json::from_value::<GuardMix>(json!([tag_wf, tag_wf])).is_err());
+    }
+}
+
+#[test]
+fn all_petri_object_schemas_close_additional_properties_without_serde() {
+    let port_schema = schemars::schema_for!(InputPort<GuardTag>);
+    assert_eq!(
+        port_schema.as_value().get("additionalProperties").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert!(validate_schema(
+        &port_schema,
+        &json!({"place": 1, "kind": "dependency", "guard": null})
+    ));
+    assert!(!validate_schema(
+        &port_schema,
+        &json!({"place": 1, "kind": "dependency", "guard": null, "extra": true})
+    ));
+
+    let token_schema = schemars::schema_for!(ColoredToken<u64, String, GuardTag>);
+    assert_eq!(
+        token_schema.as_value().get("additionalProperties").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert!(validate_schema(&token_schema, &json!({"origin": 1, "data": "ctx", "tag": 1})));
+    assert!(!validate_schema(
+        &token_schema,
+        &json!({"origin": 1, "data": "ctx", "tag": 1, "extra": true})
+    ));
+
+    let tr_schema = schemars::schema_for!(Transition<String, GuardTag>);
+    assert_eq!(
+        tr_schema.as_value().get("additionalProperties").and_then(Value::as_bool),
+        Some(false)
+    );
+    let mut tr_extra = sample_transition_json(&json!("work"), &json!(null));
+    if let Some(obj) = tr_extra.as_object_mut() {
+        drop(obj.insert("extra".to_owned(), json!(1)));
+    }
+    assert!(!validate_schema(&tr_schema, &tr_extra));
+
+    let net_schema = schemars::schema_for!(PetriNet<String, GuardTag>);
+    assert_eq!(
+        net_schema.as_value().get("additionalProperties").and_then(Value::as_bool),
+        Some(false)
+    );
+    let mut net_extra = sample_petri_net_json(&json!("work"), &json!(null));
+    if let Some(obj) = net_extra.as_object_mut() {
+        drop(obj.insert("extra".to_owned(), json!(1)));
+    }
+    assert!(!validate_schema(&net_schema, &net_extra));
+
+    let wf_schema = schemars::schema_for!(WorkflowNet<String, GuardTag>);
+    assert_eq!(
+        wf_schema.as_value().get("additionalProperties").and_then(Value::as_bool),
+        Some(false)
+    );
+    let mut wf_extra = sample_workflow_json(&json!("work"), &json!(null));
+    if let Some(obj) = wf_extra.as_object_mut() {
+        drop(obj.insert("extra".to_owned(), json!(1)));
+    }
+    assert!(!validate_schema(&wf_schema, &wf_extra));
+
+    let defs = wf_schema.as_value().get("$defs").and_then(Value::as_object);
+    for def_name in ["InputPort", "PetriNet", "Transition"] {
+        assert_eq!(
+            defs.and_then(|m| m.get(def_name))
+                .and_then(|s| s.get("additionalProperties"))
+                .and_then(Value::as_bool),
+            Some(false),
+            "expected additionalProperties: false on $defs/{def_name}"
+        );
     }
 }

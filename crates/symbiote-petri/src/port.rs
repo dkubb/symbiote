@@ -7,6 +7,7 @@ use crate::id::{GuardTag, PlaceId, PortKind};
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schemars", schemars(deny_unknown_fields))]
 pub struct InputPort<G = GuardTag> {
     place: PlaceId,
     kind: PortKind,

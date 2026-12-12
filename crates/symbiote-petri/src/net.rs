@@ -488,6 +488,7 @@ fn validate_conflicts_resolved<A, G: Eq>(
     )
 )]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schemars", schemars(deny_unknown_fields))]
 #[cfg_attr(
     not(feature = "serde"),
     expect(dead_code, reason = "fields exist to derive JsonSchema when serde is disabled")
@@ -543,6 +544,7 @@ where
     )
 )]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schemars", schemars(deny_unknown_fields))]
 #[cfg_attr(
     not(feature = "serde"),
     expect(dead_code, reason = "fields exist to derive JsonSchema when serde is disabled")
