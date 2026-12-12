@@ -30,6 +30,8 @@ an optional `verus` feature wired to `verin/verus` and `vstd`.
     same-producer causal monotonicity, and view-independent `causal_depth`.
 - **`symbiote-context`:** Bounded `Context`, longest-common-prefix
     deduplication, declared port-order preservation, and join bound safety.
+- **`symbiote-atlas`:** Bounded normalized `PatternId`, overflow-safe
+    `PatternVersion`, and combinator place and transition capacity bounds.
 - **`symbiote-kernel`:** Lowering safety (only `Succeed` emits data tokens),
     `ObservedNoSuccess` after cancellation acknowledgment, `RetryAfterEvidence`
     requirement, and revision-transport preservation of open jobs.

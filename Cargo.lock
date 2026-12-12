@@ -294,6 +294,19 @@ name = "symbiote"
 version = "0.0.0"
 
 [[package]]
+name = "symbiote-atlas"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "schemars",
+ "serde",
+ "serde_json",
+ "symbiote-petri",
+ "verin",
+ "vstd",
+]
+
+[[package]]
 name = "symbiote-context"
 version = "0.0.0"
 dependencies = [
