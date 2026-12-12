@@ -10,6 +10,8 @@
 #[cfg(feature = "adapters")]
 mod adapter_chaos;
 mod boundary_chaos;
+#[cfg(feature = "adapters")]
+mod concurrent_adapter_chaos;
 mod deep_hierarchy;
 mod fault;
 #[cfg(feature = "file-store")]
@@ -33,6 +35,14 @@ pub use crate::adapter_chaos::{
     CAP_ADAPTER_SPLICE, CAP_ADAPTER_VERIFY, EXPECTED_ADAPTER_CONTEXT, build_adapter_chaos_catalog,
     build_adapter_chaos_workflow, run_artifact_store_chaos, run_cli_adapter_chaos,
     run_llm_adapter_chaos,
+};
+
+#[cfg(feature = "adapters")]
+pub use crate::concurrent_adapter_chaos::{
+    CAP_CONC_FORK, CAP_CONC_JOIN, CAP_CONC_SIDE_1, CAP_CONC_SIDE_2, CAP_CONC_SIDE_3,
+    CAP_CONC_WORK_A, CAP_CONC_WORK_B, CAP_CONC_WORK_C, ConcurrentAdapterChaosReport,
+    EXPECTED_CONCURRENT_CONTEXT, build_concurrent_adapter_workflow,
+    run_concurrent_cli_adapter_chaos, run_concurrent_llm_adapter_chaos,
 };
 
 pub use crate::boundary_chaos::{

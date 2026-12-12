@@ -1,0 +1,1120 @@
+//! Concurrent `ConcurrentCliWorkerPort` and `ConcurrentOpenResponsesWorkerPort`
+//! chaos scenarios exercising true parallel in-flight execution, `CancelPending`
+//! retry loops, `CapabilityTaskRouter` synthetic and routed CLI execution,
+//! threaded spawners, `FaultyEventLogStore`, mid-flight `Coordinator::recover`,
+//! and context-verified replay confluence.
+
+use core::cell::RefCell;
+use core::str::FromStr;
+use std::collections::{BTreeSet, VecDeque};
+use std::rc::Rc;
+
+use serde_json::json;
+use symbiote_adapter_cli::{
+    CapabilityTaskRouter, CliProviderConfig, CliProviderKind, CliTaskRoute, CommandSpec,
+    ConcurrentCliWorkerPort, ExitCode, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput,
+    ProcessSpawner, PromptText, SpawnedProcess, SyntheticOutcome, TaskRoute,
+    ThreadedProcessSpawner, WorkingDir,
+};
+use symbiote_adapter_llm::{
+    BearerToken, ConcurrentOpenResponsesWorkerPort, EndpointUrl, FakeHttpTransport, HttpRequest,
+    HttpResponse, HttpStatusCode, HttpTransportSpawner, ModelName, OpenResponsesConfig,
+    SpawnedHttpRequest, ThreadedHttpTransportSpawner, TransportError,
+};
+use symbiote_atlas::{InMemoryPatternCatalog, PatternId};
+use symbiote_context::{Context, ContextStore};
+use symbiote_kernel::{CapabilityId, Fact, JobId, SessionId};
+use symbiote_petri::{
+    GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
+};
+use symbiote_runtime::{
+    Coordinator, DeterministicEnv, DispatchedJob, EventLogStore, InMemoryEventLogStore,
+    RuntimeError, TickKind, TickOutcome, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
+};
+use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
+
+use crate::fault::FaultProfile;
+use crate::oracle::{
+    OracleError, check_step_invariants_with_contexts, check_store_parity,
+    verify_replay_confluence_with_contexts,
+};
+use crate::rng::{SimRng, SimSeed};
+use crate::scenario::SimError;
+use crate::store::{
+    FaultyEventLogStore, retry_store_write, start_session_with_retries, step_tick_with_store_parity,
+};
+
+/// Capability identifier for the concurrent adapter fork `Transition`.
+pub const CAP_CONC_FORK: CapabilityId = CapabilityId::const_new::<501>();
+/// Capability identifier for parallel main branch A (routed with custom instructions + working dir).
+pub const CAP_CONC_WORK_A: CapabilityId = CapabilityId::const_new::<502>();
+/// Capability identifier for parallel main branch B (routed with working dir override).
+pub const CAP_CONC_WORK_B: CapabilityId = CapabilityId::const_new::<503>();
+/// Capability identifier for parallel main branch C (unrouted default CLI/HTTP prompt).
+pub const CAP_CONC_WORK_C: CapabilityId = CapabilityId::const_new::<504>();
+/// Capability identifier for the concurrent adapter join `Transition`.
+pub const CAP_CONC_JOIN: CapabilityId = CapabilityId::const_new::<505>();
+/// Capability identifier for isolated `Terminal` side-branch 1 (`CancelPending` retry target).
+pub const CAP_CONC_SIDE_1: CapabilityId = CapabilityId::const_new::<511>();
+/// Capability identifier for isolated `Terminal` side-branch 2 (spawn / transport error target).
+pub const CAP_CONC_SIDE_2: CapabilityId = CapabilityId::const_new::<512>();
+/// Capability identifier for isolated `Terminal` side-branch 3 (natural finish during `CancelPending`).
+pub const CAP_CONC_SIDE_3: CapabilityId = CapabilityId::const_new::<513>();
+
+/// Canonical root `exit` `Context` produced by concurrent CLI and `OpenResponses` chaos runs.
+pub const EXPECTED_CONCURRENT_CONTEXT: [&str; 6] =
+    ["goal", "fork", "work-a", "work-b", "work-c", "join"];
+
+const MAX_CONC_TICKS: usize = 1024;
+const MAX_CONC_CRASHES: usize = 8;
+
+/// Verification summary returned by [`run_concurrent_cli_adapter_chaos`] and
+/// [`run_concurrent_llm_adapter_chaos`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConcurrentAdapterChaosReport {
+    /// Seed controlling latency, cancel-retry counts, fault arms, and crash timing.
+    pub seed: SimSeed,
+    /// Total `Coordinator::tick` calls executed.
+    pub ticks: usize,
+    /// Peak simultaneously in-flight jobs observed inside the concurrent worker port.
+    pub peak_in_flight: usize,
+    /// Count of `TickOutcome::Blocked` polling ticks observed while background jobs executed.
+    pub blocked_ticks: usize,
+    /// Count of transient `kill()` / `cancel()` errors injected to force `CancelPending` retries.
+    pub cancel_retry_faults_injected: usize,
+    /// Mid-flight `Coordinator::recover` crashes survived.
+    pub crashes_recovered: usize,
+    /// Transient `EventLogStore` persistence faults survived.
+    pub store_faults_recovered: usize,
+    /// Count of `Fact::JobCancelled` admissions.
+    pub cancelled_jobs: usize,
+    /// Count of `Fact::JobFailed` admissions (any `FailureKind`).
+    pub failed_jobs: usize,
+    /// Whether the threaded spawner smoke check (`ThreadedProcessSpawner` / `ThreadedHttpTransportSpawner`) passed.
+    pub threaded_spawner_verified: bool,
+    /// Randomized causal linearizations verified via `verify_replay_confluence_with_contexts`.
+    pub confluence_trials_passed: usize,
+    /// Final `Context` items carried by the root `exit` `Token`.
+    pub final_context_items: Vec<String>,
+}
+
+/// Build the 3-way parallel + 3-side-branch `WorkflowNet` for concurrent adapter chaos.
+#[must_use]
+pub fn build_concurrent_adapter_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+    let p_entry = PlaceId::const_new::<1>();
+    let alpha_in = PlaceId::const_new::<2>();
+    let beta_in = PlaceId::const_new::<3>();
+    let gamma_in = PlaceId::const_new::<4>();
+    let alpha_out = PlaceId::const_new::<5>();
+    let beta_out = PlaceId::const_new::<6>();
+    let gamma_out = PlaceId::const_new::<7>();
+    let p_exit = PlaceId::const_new::<8>();
+    let p_s1_in = PlaceId::const_new::<9>();
+    let p_s1_term = PlaceId::const_new::<10>();
+    let p_s2_in = PlaceId::const_new::<11>();
+    let p_s2_term = PlaceId::const_new::<12>();
+    let p_s3_in = PlaceId::const_new::<13>();
+    let p_s3_term = PlaceId::const_new::<14>();
+
+    let t_fork = Transition::try_atomic(
+        TransitionId::const_new::<1>(),
+        vec![InputPort::dependency(p_entry, None)],
+        vec![alpha_in, beta_in, gamma_in, p_s1_in, p_s2_in, p_s3_in],
+        CAP_CONC_FORK,
+    )
+    .ok()?;
+    let t_alpha = Transition::try_atomic(
+        TransitionId::const_new::<2>(),
+        vec![InputPort::dependency(alpha_in, None)],
+        vec![alpha_out],
+        CAP_CONC_WORK_A,
+    )
+    .ok()?;
+    let t_beta = Transition::try_atomic(
+        TransitionId::const_new::<3>(),
+        vec![InputPort::dependency(beta_in, None)],
+        vec![beta_out],
+        CAP_CONC_WORK_B,
+    )
+    .ok()?;
+    let t_gamma = Transition::try_atomic(
+        TransitionId::const_new::<4>(),
+        vec![InputPort::dependency(gamma_in, None)],
+        vec![gamma_out],
+        CAP_CONC_WORK_C,
+    )
+    .ok()?;
+    let t_join = Transition::try_atomic(
+        TransitionId::const_new::<5>(),
+        vec![
+            InputPort::dependency(alpha_out, None),
+            InputPort::dependency(beta_out, None),
+            InputPort::dependency(gamma_out, None),
+        ],
+        vec![p_exit],
+        CAP_CONC_JOIN,
+    )
+    .ok()?;
+    let t_s1 = Transition::try_atomic(
+        TransitionId::const_new::<6>(),
+        vec![InputPort::dependency(p_s1_in, None)],
+        vec![p_s1_term],
+        CAP_CONC_SIDE_1,
+    )
+    .ok()?;
+    let t_s2 = Transition::try_atomic(
+        TransitionId::const_new::<7>(),
+        vec![InputPort::dependency(p_s2_in, None)],
+        vec![p_s2_term],
+        CAP_CONC_SIDE_2,
+    )
+    .ok()?;
+    let t_s3 = Transition::try_atomic(
+        TransitionId::const_new::<8>(),
+        vec![InputPort::dependency(p_s3_in, None)],
+        vec![p_s3_term],
+        CAP_CONC_SIDE_3,
+    )
+    .ok()?;
+
+    let net = PetriNet::try_new(
+        vec![
+            p_entry, alpha_in, beta_in, gamma_in, alpha_out, beta_out, gamma_out, p_exit, p_s1_in,
+            p_s1_term, p_s2_in, p_s2_term, p_s3_in, p_s3_term,
+        ],
+        vec![t_fork, t_alpha, t_beta, t_gamma, t_join, t_s1, t_s2, t_s3],
+    )
+    .ok()?;
+    WorkflowNet::try_new(net, p_entry, p_exit, vec![p_s1_term, p_s2_term, p_s3_term]).ok()
+}
+
+struct SharedPort<W>(Rc<RefCell<W>>);
+
+impl<W> Clone for SharedPort<W> {
+    fn clone(&self) -> Self {
+        Self(Rc::clone(&self.0))
+    }
+}
+
+impl<W> SharedPort<W> {
+    fn new(inner: W) -> Self {
+        Self(Rc::new(RefCell::new(inner)))
+    }
+}
+
+impl<W: WorkerPort<String>> WorkerPort<String> for SharedPort<W> {
+    fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+        self.0.borrow_mut().dispatch(job)
+    }
+
+    fn send_cancel(&mut self, job: JobId) {
+        self.0.borrow_mut().send_cancel(job);
+    }
+
+    fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+        self.0.borrow_mut().poll_report()
+    }
+
+    fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+        self.0.borrow_mut().poll_durable_report()
+    }
+
+    fn acknowledge_report(&mut self, job: JobId) {
+        self.0.borrow_mut().acknowledge_report(job);
+    }
+
+    fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+        self.0.borrow().job_ownership(job)
+    }
+}
+
+#[derive(Debug)]
+struct ScriptedProcessHandle {
+    polls_remaining: usize,
+    cancel_errors_remaining: usize,
+    outcome: Option<Result<ProcessOutput, ProcessError>>,
+    killed: bool,
+}
+
+impl SpawnedProcess for ScriptedProcessHandle {
+    fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+        if self.killed {
+            return Ok(Some(ProcessOutput {
+                exit: ProcessExit::Signaled,
+                stdout: String::new(),
+                stderr: "killed".to_owned(),
+            }));
+        }
+        if self.polls_remaining > 0 {
+            self.polls_remaining -= 1;
+            return Ok(None);
+        }
+        match self.outcome.take() {
+            Some(Ok(output)) => Ok(Some(output)),
+            Some(Err(err)) => Err(err),
+            None => Ok(None),
+        }
+    }
+
+    fn kill(&mut self) -> Result<(), ProcessError> {
+        if self.cancel_errors_remaining > 0 {
+            self.cancel_errors_remaining -= 1;
+            return Err(ProcessError::IoFailed("transient kill EAGAIN".to_owned()));
+        }
+        self.killed = true;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
+struct ChaosProcessSpawner {
+    queue: VecDeque<Result<ScriptedProcessHandle, ProcessError>>,
+    spawned_count: usize,
+}
+
+impl ChaosProcessSpawner {
+    fn push_handle(&mut self, handle: ScriptedProcessHandle) {
+        self.queue.push_back(Ok(handle));
+    }
+
+    fn push_spawn_error(&mut self, err: ProcessError) {
+        self.queue.push_back(Err(err));
+    }
+}
+
+impl ProcessSpawner for ChaosProcessSpawner {
+    type Handle = ScriptedProcessHandle;
+
+    fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+        self.spawned_count += 1;
+        self.queue.pop_front().unwrap_or(Err(ProcessError::NoScriptedResponse))
+    }
+}
+
+#[derive(Debug)]
+struct ScriptedHttpHandle {
+    polls_remaining: usize,
+    cancel_errors_remaining: usize,
+    outcome: Option<Result<HttpResponse, TransportError>>,
+    cancelled: bool,
+}
+
+impl SpawnedHttpRequest for ScriptedHttpHandle {
+    fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+        if self.cancelled {
+            return Err(TransportError::IoFailed("already cancelled".to_owned()));
+        }
+        if self.polls_remaining > 0 {
+            self.polls_remaining -= 1;
+            return Ok(None);
+        }
+        match self.outcome.take() {
+            Some(Ok(resp)) => Ok(Some(resp)),
+            Some(Err(err)) => Err(err),
+            None => Ok(None),
+        }
+    }
+
+    fn cancel(&mut self) -> Result<(), TransportError> {
+        if self.cancel_errors_remaining > 0 {
+            self.cancel_errors_remaining -= 1;
+            return Err(TransportError::IoFailed("transient cancel socket busy".to_owned()));
+        }
+        self.cancelled = true;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
+struct ChaosHttpSpawner {
+    queue: VecDeque<Result<ScriptedHttpHandle, TransportError>>,
+    spawned_count: usize,
+}
+
+impl ChaosHttpSpawner {
+    fn push_handle(&mut self, handle: ScriptedHttpHandle) {
+        self.queue.push_back(Ok(handle));
+    }
+
+    fn push_spawn_error(&mut self, err: TransportError) {
+        self.queue.push_back(Err(err));
+    }
+}
+
+impl HttpTransportSpawner for ChaosHttpSpawner {
+    type Handle = ScriptedHttpHandle;
+
+    fn spawn_post_json(&mut self, _request: &HttpRequest) -> Result<Self::Handle, TransportError> {
+        self.spawned_count += 1;
+        self.queue.pop_front().unwrap_or(Err(TransportError::NoScriptedResponse))
+    }
+}
+
+fn build_cli_task_router() -> CapabilityTaskRouter {
+    let mut router = CapabilityTaskRouter::new();
+    let fork_ctx = Context::try_new(vec!["fork".to_owned()]).unwrap_or_default();
+    let join_ctx = Context::try_new(vec!["join".to_owned()]).unwrap_or_default();
+    drop(router.insert(
+        CAP_CONC_FORK,
+        TaskRoute::Synthetic(SyntheticOutcome::new(GuardTag::const_new::<1>(), fork_ctx)),
+    ));
+    drop(router.insert(
+        CAP_CONC_JOIN,
+        TaskRoute::Synthetic(SyntheticOutcome::new(GuardTag::const_new::<1>(), join_ctx)),
+    ));
+    if let (Ok(instr), Ok(dir_a)) = (
+        PromptText::try_new("Execute parallel task A in isolated worktree.".to_owned()),
+        WorkingDir::try_new("worktrees/task-a".to_owned()),
+    ) {
+        drop(
+            router.insert(
+                CAP_CONC_WORK_A,
+                TaskRoute::Cli(CliTaskRoute::new(Some(instr), Some(dir_a))),
+            ),
+        );
+    }
+    if let Ok(dir_b) = WorkingDir::try_new("worktrees/task-b".to_owned()) {
+        drop(router.insert(CAP_CONC_WORK_B, TaskRoute::Cli(CliTaskRoute::with_working_dir(dir_b))));
+    }
+    router
+}
+
+fn format_cli_ok_stdout(provider: CliProviderKind, delta: &str) -> String {
+    let payload = json!({ "outcome": 1, "context_delta": [delta] });
+    match provider {
+        CliProviderKind::Agy => {
+            json!({ "status": "SUCCESS", "structured_output": payload }).to_string()
+        }
+        CliProviderKind::Codex => {
+            json!({ "type": "agent_message", "text": payload.to_string() }).to_string()
+        }
+    }
+}
+
+fn format_llm_ok_body(delta: &str) -> String {
+    let payload = json!({ "outcome": 1, "context_delta": [delta] }).to_string();
+    json!({
+        "id": "resp_conc",
+        "status": "completed",
+        "output": [{
+            "type": "message",
+            "content": [{ "type": "output_text", "text": payload }]
+        }]
+    })
+    .to_string()
+}
+
+fn stage_concurrent_cli_job(
+    port: &mut ConcurrentCliWorkerPort<ChaosProcessSpawner>,
+    job: JobId,
+    cap: CapabilityId,
+    provider: CliProviderKind,
+    rng: &mut SimRng,
+    cancel_on_running: &mut BTreeSet<JobId>,
+    cancel_retry_faults: &mut usize,
+) {
+    // Synthetic capabilities never invoke ProcessSpawner.
+    if cap == CAP_CONC_FORK || cap == CAP_CONC_JOIN {
+        return;
+    }
+    let work_delta = if cap == CAP_CONC_WORK_A {
+        Some("work-a")
+    } else if cap == CAP_CONC_WORK_B {
+        Some("work-b")
+    } else if cap == CAP_CONC_WORK_C {
+        Some("work-c")
+    } else {
+        None
+    };
+    if let Some(delta) = work_delta {
+        let polls = 1 + rng.next_usize_below(4);
+        port.spawner_mut().push_handle(ScriptedProcessHandle {
+            polls_remaining: polls,
+            cancel_errors_remaining: 0,
+            outcome: Some(Ok(ProcessOutput {
+                exit: ProcessExit::SUCCESS,
+                stdout: format_cli_ok_stdout(provider, delta),
+                stderr: String::new(),
+            })),
+            killed: false,
+        });
+        return;
+    }
+
+    if cap == CAP_CONC_SIDE_1 {
+        let _ = cancel_on_running.insert(job);
+        let cancel_errs = 1 + rng.next_usize_below(3);
+        *cancel_retry_faults += cancel_errs;
+        port.spawner_mut().push_handle(ScriptedProcessHandle {
+            polls_remaining: 16,
+            cancel_errors_remaining: cancel_errs,
+            outcome: Some(Ok(ProcessOutput {
+                exit: ProcessExit::SUCCESS,
+                stdout: format_cli_ok_stdout(provider, "side-1"),
+                stderr: String::new(),
+            })),
+            killed: false,
+        });
+    } else if cap == CAP_CONC_SIDE_2 {
+        if rng.chance_percent(50) {
+            port.spawner_mut().push_spawn_error(ProcessError::SpawnFailed {
+                program: provider.default_program().as_str().to_owned(),
+                detail: "simulated immediate spawn failure".to_owned(),
+            });
+        } else {
+            port.spawner_mut().push_handle(ScriptedProcessHandle {
+                polls_remaining: 1 + rng.next_usize_below(3),
+                cancel_errors_remaining: 0,
+                outcome: Some(Err(ProcessError::IoFailed("simulated wait I/O error".to_owned()))),
+                killed: false,
+            });
+        }
+    } else {
+        // Side 3: transient kill failure while process completes naturally on the next poll!
+        let _ = cancel_on_running.insert(job);
+        *cancel_retry_faults += 2;
+        port.spawner_mut().push_handle(ScriptedProcessHandle {
+            polls_remaining: 1,
+            cancel_errors_remaining: 5,
+            outcome: Some(Ok(ProcessOutput {
+                exit: ProcessExit::Exited(ExitCode::const_new::<7>()),
+                stdout: String::new(),
+                stderr: "finished while cancel pending".to_owned(),
+            })),
+            killed: false,
+        });
+    }
+}
+
+fn stage_concurrent_llm_job(
+    port: &mut ConcurrentOpenResponsesWorkerPort<ChaosHttpSpawner>,
+    job: JobId,
+    cap: CapabilityId,
+    rng: &mut SimRng,
+    cancel_on_running: &mut BTreeSet<JobId>,
+    cancel_retry_faults: &mut usize,
+) {
+    let main_delta = if cap == CAP_CONC_FORK {
+        Some("fork")
+    } else if cap == CAP_CONC_WORK_A {
+        Some("work-a")
+    } else if cap == CAP_CONC_WORK_B {
+        Some("work-b")
+    } else if cap == CAP_CONC_WORK_C {
+        Some("work-c")
+    } else if cap == CAP_CONC_JOIN {
+        Some("join")
+    } else {
+        None
+    };
+    if let Some(delta) = main_delta {
+        let polls = 1 + rng.next_usize_below(4);
+        port.spawner_mut().push_handle(ScriptedHttpHandle {
+            polls_remaining: polls,
+            cancel_errors_remaining: 0,
+            outcome: Some(Ok(HttpResponse {
+                status_code: HttpStatusCode::OK,
+                body: format_llm_ok_body(delta),
+            })),
+            cancelled: false,
+        });
+        return;
+    }
+
+    if cap == CAP_CONC_SIDE_1 {
+        let _ = cancel_on_running.insert(job);
+        let cancel_errs = 1 + rng.next_usize_below(3);
+        *cancel_retry_faults += cancel_errs;
+        port.spawner_mut().push_handle(ScriptedHttpHandle {
+            polls_remaining: 16,
+            cancel_errors_remaining: cancel_errs,
+            outcome: Some(Ok(HttpResponse {
+                status_code: HttpStatusCode::OK,
+                body: format_llm_ok_body("side-1"),
+            })),
+            cancelled: false,
+        });
+    } else if cap == CAP_CONC_SIDE_2 {
+        if rng.chance_percent(50) {
+            port.spawner_mut()
+                .push_spawn_error(TransportError::TimedOut("immediate connect timeout".to_owned()));
+        } else {
+            port.spawner_mut().push_handle(ScriptedHttpHandle {
+                polls_remaining: 1 + rng.next_usize_below(3),
+                cancel_errors_remaining: 0,
+                outcome: Some(Err(TransportError::IoFailed("mid-stream reset".to_owned()))),
+                cancelled: false,
+            });
+        }
+    } else {
+        let _ = cancel_on_running.insert(job);
+        *cancel_retry_faults += 2;
+        port.spawner_mut().push_handle(ScriptedHttpHandle {
+            polls_remaining: 1,
+            cancel_errors_remaining: 5,
+            outcome: Some(Ok(HttpResponse {
+                status_code: HttpStatusCode::const_new::<503>(),
+                body: "service unavailable while cancel pending".to_owned(),
+            })),
+            cancelled: false,
+        });
+    }
+}
+
+fn verify_threaded_cli_spawner(provider: CliProviderKind) -> bool {
+    let Ok(wf) = symbiote_atlas::sequence(vec![CAP_CONC_WORK_A]) else {
+        return false;
+    };
+    let mut runner = FakeProcessRunner::new();
+    runner.push_stdout(format_cli_ok_stdout(provider, "threaded-cli"));
+    let port = ConcurrentCliWorkerPort::new(
+        CliProviderConfig::new(provider),
+        ThreadedProcessSpawner::new(runner),
+        Vec::new(),
+    );
+    let mut coord = Coordinator::new(
+        InMemoryEventLogStore::new(),
+        InMemoryPatternCatalog::new(),
+        port,
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+        ContextStore::new(),
+    );
+    let init = Context::try_new(vec!["t".to_owned()]).unwrap_or_default();
+    if coord
+        .start_session(SessionId::const_new::<1>(), wf, init, GuardTag::const_new::<1>())
+        .is_err()
+    {
+        return false;
+    }
+    for step in 0..2048 {
+        match coord.tick() {
+            Ok(TickOutcome::Completed(tokens)) => {
+                let items = tokens
+                    .first()
+                    .and_then(|tok| coord.contexts().get(*tok.data()))
+                    .map_or_default(|c| c.items().to_vec());
+                return items == vec!["t".to_owned(), "threaded-cli".to_owned()];
+            }
+            Ok(TickOutcome::Blocked { .. }) => {
+                if step < 32 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(core::time::Duration::from_millis(1));
+                }
+            }
+            Ok(TickOutcome::Progressed(_) | TickOutcome::ReportRefused { .. }) => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn verify_threaded_llm_spawner() -> bool {
+    let Ok(wf) = symbiote_atlas::sequence(vec![CAP_CONC_WORK_A]) else {
+        return false;
+    };
+    let (Ok(url), Ok(model), Ok(token)) = (
+        EndpointUrl::from_str("https://api.example.com/v1"),
+        ModelName::from_str("gpt-5.4"),
+        BearerToken::try_new("sk-sim-threaded"),
+    ) else {
+        return false;
+    };
+    let mut transport = FakeHttpTransport::new();
+    transport.push_json_ok(format_llm_ok_body("threaded-llm"));
+    let cfg = OpenResponsesConfig::new(url, model).with_bearer_token(token);
+    let port = ConcurrentOpenResponsesWorkerPort::new(
+        cfg,
+        ThreadedHttpTransportSpawner::new(transport),
+        Vec::new(),
+    );
+    let mut coord = Coordinator::new(
+        InMemoryEventLogStore::new(),
+        InMemoryPatternCatalog::new(),
+        port,
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+        ContextStore::new(),
+    );
+    let init = Context::try_new(vec!["t".to_owned()]).unwrap_or_default();
+    if coord
+        .start_session(SessionId::const_new::<1>(), wf, init, GuardTag::const_new::<1>())
+        .is_err()
+    {
+        return false;
+    }
+    for step in 0..2048 {
+        match coord.tick() {
+            Ok(TickOutcome::Completed(tokens)) => {
+                let items = tokens
+                    .first()
+                    .and_then(|tok| coord.contexts().get(*tok.data()))
+                    .map_or_default(|c| c.items().to_vec());
+                return items == vec!["t".to_owned(), "threaded-llm".to_owned()];
+            }
+            Ok(TickOutcome::Blocked { .. }) => {
+                if step < 32 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(core::time::Duration::from_millis(1));
+                }
+            }
+            Ok(TickOutcome::Progressed(_) | TickOutcome::ReportRefused { .. }) => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[derive(Default)]
+struct ConcLoopCounters {
+    ticks: usize,
+    peak_in_flight: usize,
+    blocked_ticks: usize,
+    cancel_retry_faults_injected: usize,
+    crashes_recovered: usize,
+    store_faults_recovered: usize,
+}
+
+type ConcCoordinator<W> = Coordinator<
+    String,
+    FaultyEventLogStore,
+    InMemoryPatternCatalog<CapabilityId, GuardTag>,
+    SharedPort<W>,
+    DeterministicEnv,
+    CausalFifoRanker,
+>;
+
+fn finalize_concurrent_run<W: WorkerPort<String>>(
+    seed: SimSeed,
+    coord: &ConcCoordinator<W>,
+    exit_tokens: &[symbiote_kernel::KernelToken],
+    counters: &ConcLoopCounters,
+    threaded_spawner_verified: bool,
+) -> Result<ConcurrentAdapterChaosReport, SimError> {
+    let snapshot =
+        coord.store().load_snapshot().map_err(|err| SimError::Runtime(RuntimeError::Store(err)))?;
+    let conf = verify_replay_confluence_with_contexts(
+        &snapshot,
+        coord.contexts(),
+        seed.as_u64() ^ 0x369d_ea0f_31a5_3f85,
+        8,
+    )
+    .map_err(SimError::Oracle)?;
+    let mut cancelled_jobs = 0usize;
+    let mut failed_jobs = 0usize;
+    for ev in &snapshot.accepted {
+        match ev.payload() {
+            Fact::JobCancelled { .. } => cancelled_jobs += 1,
+            Fact::JobFailed { .. } => failed_jobs += 1,
+            _ => {}
+        }
+    }
+    let final_context_items = exit_tokens
+        .first()
+        .and_then(|tok| coord.contexts().get(*tok.data()))
+        .map_or_default(|c| c.items().to_vec());
+    Ok(ConcurrentAdapterChaosReport {
+        seed,
+        ticks: counters.ticks,
+        peak_in_flight: counters.peak_in_flight,
+        blocked_ticks: counters.blocked_ticks,
+        cancel_retry_faults_injected: counters.cancel_retry_faults_injected,
+        crashes_recovered: counters.crashes_recovered,
+        store_faults_recovered: counters.store_faults_recovered,
+        cancelled_jobs,
+        failed_jobs,
+        threaded_spawner_verified,
+        confluence_trials_passed: conf.trials_passed,
+        final_context_items,
+    })
+}
+
+fn recover_concurrent_coord<W: WorkerPort<String>>(
+    coord: ConcCoordinator<W>,
+    shared: &SharedPort<W>,
+    capacity: Capacity,
+) -> Result<ConcCoordinator<W>, SimError> {
+    let durable_store = coord.store().clone();
+    let durable_contexts = coord.contexts().clone();
+    drop(coord);
+    let recovered = Coordinator::recover(
+        durable_store,
+        InMemoryPatternCatalog::new(),
+        shared.clone(),
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(capacity, CausalFifoRanker),
+        durable_contexts,
+    )
+    .map_err(SimError::Runtime)?;
+    check_step_invariants_with_contexts(&recovered.view(), recovered.contexts(), capacity)
+        .map_err(SimError::Oracle)?;
+    check_store_parity(&recovered.view(), recovered.store()).map_err(SimError::Oracle)?;
+    Ok(recovered)
+}
+
+fn drive_concurrent_loop<W, Stage, InFlight>(
+    seed: SimSeed,
+    workflow: WorkflowNet<CapabilityId, GuardTag>,
+    shared: &SharedPort<W>,
+    profile: FaultProfile,
+    mut stage_for_created: Stage,
+    in_flight_count: InFlight,
+    threaded_spawner_verified: bool,
+) -> Result<ConcurrentAdapterChaosReport, SimError>
+where
+    W: WorkerPort<String>,
+    Stage: FnMut(JobId, CapabilityId, &mut SimRng, &mut BTreeSet<JobId>, &mut usize),
+    InFlight: Fn() -> usize,
+{
+    let capacity = Capacity::const_new::<4>();
+    let store = FaultyEventLogStore::new(
+        SimSeed(seed.as_u64() ^ 0xa54f_f53a_5f1d_36f1),
+        profile.store_fault_pct,
+    );
+    let mut coord = Coordinator::new(
+        store,
+        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+        shared.clone(),
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(capacity, CausalFifoRanker),
+        ContextStore::new(),
+    );
+    let init = Context::try_new(vec!["goal".to_owned()]).unwrap_or_default();
+    let mut counters = ConcLoopCounters::default();
+    start_session_with_retries(
+        &mut coord,
+        SessionId::const_new::<1>(),
+        workflow,
+        init,
+        GuardTag::const_new::<1>(),
+        capacity,
+        &mut counters.store_faults_recovered,
+    )?;
+
+    let mut rng = SimRng::from_u64(seed.as_u64() ^ 0x94d0_49bb_1331_11eb);
+    let mut cancel_on_running: BTreeSet<JobId> = BTreeSet::new();
+
+    while counters.ticks < MAX_CONC_TICKS {
+        let Some(outcome) = step_tick_with_store_parity(
+            &mut coord,
+            capacity,
+            &mut counters.ticks,
+            &mut counters.store_faults_recovered,
+        )?
+        else {
+            continue;
+        };
+        counters.peak_in_flight = counters.peak_in_flight.max(in_flight_count());
+
+        match outcome {
+            TickOutcome::Completed(exit_tokens) => {
+                return finalize_concurrent_run(
+                    seed,
+                    &coord,
+                    &exit_tokens,
+                    &counters,
+                    threaded_spawner_verified,
+                );
+            }
+            TickOutcome::Progressed(accepted) => match accepted.payload().clone() {
+                Fact::JobCreated { job, .. } => {
+                    if let Some(capability) = coord.view().job(job).map(|r| r.capability) {
+                        stage_for_created(
+                            job,
+                            capability,
+                            &mut rng,
+                            &mut cancel_on_running,
+                            &mut counters.cancel_retry_faults_injected,
+                        );
+                    }
+                }
+                Fact::JobRunning { job, .. } if cancel_on_running.remove(&job) => {
+                    drop(retry_store_write(
+                        &mut coord,
+                        |c| c.request_cancel(job),
+                        |c| {
+                            check_step_invariants_with_contexts(&c.view(), c.contexts(), capacity)?;
+                            check_store_parity(&c.view(), c.store())
+                        },
+                        &mut counters.store_faults_recovered,
+                    )?);
+                    check_step_invariants_with_contexts(&coord.view(), coord.contexts(), capacity)
+                        .map_err(SimError::Oracle)?;
+                    check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
+                }
+                _ => {}
+            },
+            TickOutcome::ReportRefused { .. } => {}
+            TickOutcome::Blocked { .. } => {
+                counters.blocked_ticks += 1;
+            }
+            TickOutcome::Stuck(_) | TickOutcome::Idle => {
+                return Err(SimError::SessionDidNotComplete(outcome.kind()));
+            }
+        }
+
+        if counters.crashes_recovered < MAX_CONC_CRASHES
+            && rng.chance_percent(profile.crash_recover_pct.as_u8())
+        {
+            coord = recover_concurrent_coord(coord, shared, capacity)?;
+            counters.crashes_recovered += 1;
+        }
+    }
+
+    Err(SimError::TickBudgetExceeded { limit: MAX_CONC_TICKS })
+}
+
+/// Fuzz [`ConcurrentCliWorkerPort`] with [`CapabilityTaskRouter`] (both synthetic
+/// and per-task routed CLI invocations), multi-job concurrent in-flight polling,
+/// transient `kill()` errors (`CancelPending` retries), mid-flight crashes,
+/// `FaultyEventLogStore`, and `ThreadedProcessSpawner` verification.
+///
+/// # Errors
+///
+/// Returns [`SimError`] if runtime execution, store parity, threaded spawner
+/// smoke verification, or context-verified replay confluence fail.
+pub fn run_concurrent_cli_adapter_chaos(
+    seed: u64,
+    provider: CliProviderKind,
+    profile: FaultProfile,
+) -> Result<ConcurrentAdapterChaosReport, SimError> {
+    let workflow = build_concurrent_adapter_workflow()
+        .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
+    let catalog_ids: Vec<PatternId> =
+        PatternId::try_new("adapter/post-plan".to_owned()).into_iter().collect();
+    let port = ConcurrentCliWorkerPort::new(
+        CliProviderConfig::new(provider),
+        ChaosProcessSpawner::default(),
+        catalog_ids,
+    )
+    .with_task_router(build_cli_task_router());
+    let shared = SharedPort::new(port);
+    let shared_stage = shared.clone();
+    let shared_count = shared.clone();
+    let threaded_ok = verify_threaded_cli_spawner(provider);
+    if !threaded_ok {
+        return Err(SimError::Oracle(OracleError::StateMismatch { field: "threaded_cli_spawner" }));
+    }
+    let report = drive_concurrent_loop(
+        SimSeed(seed),
+        workflow,
+        &shared,
+        profile,
+        move |job, cap, rng, cancel_set, retry_faults| {
+            stage_concurrent_cli_job(
+                &mut shared_stage.0.borrow_mut(),
+                job,
+                cap,
+                provider,
+                rng,
+                cancel_set,
+                retry_faults,
+            );
+        },
+        move || shared_count.0.borrow().in_flight_count(),
+        threaded_ok,
+    )?;
+    let expected: Vec<String> =
+        EXPECTED_CONCURRENT_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
+    if report.final_context_items != expected {
+        return Err(SimError::Oracle(OracleError::StateMismatch {
+            field: "concurrent_cli_context",
+        }));
+    }
+    Ok(report)
+}
+
+/// Fuzz [`ConcurrentOpenResponsesWorkerPort`] across multi-job concurrent HTTP
+/// exchanges, transient `cancel()` errors (`CancelPending` retries), natural
+/// completion during `CancelPending`, immediate spawn errors, mid-flight crashes,
+/// `FaultyEventLogStore`, and `ThreadedHttpTransportSpawner` verification.
+///
+/// # Errors
+///
+/// Returns [`SimError`] if runtime execution, store parity, threaded spawner
+/// smoke verification, or context-verified replay confluence fail.
+pub fn run_concurrent_llm_adapter_chaos(
+    seed: u64,
+    profile: FaultProfile,
+) -> Result<ConcurrentAdapterChaosReport, SimError> {
+    let workflow = build_concurrent_adapter_workflow()
+        .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
+    let (Ok(url), Ok(model), Ok(token)) = (
+        EndpointUrl::from_str("https://api.example.com/v1"),
+        ModelName::from_str("gpt-5.4"),
+        BearerToken::try_new("sk-sim-concurrent"),
+    ) else {
+        return Err(SimError::SessionDidNotComplete(TickKind::Idle));
+    };
+    let catalog_ids: Vec<PatternId> =
+        PatternId::try_new("adapter/post-plan".to_owned()).into_iter().collect();
+    let cfg = OpenResponsesConfig::new(url, model).with_bearer_token(token);
+    let port =
+        ConcurrentOpenResponsesWorkerPort::new(cfg, ChaosHttpSpawner::default(), catalog_ids);
+    let shared = SharedPort::new(port);
+    let shared_stage = shared.clone();
+    let shared_count = shared.clone();
+    let threaded_ok = verify_threaded_llm_spawner();
+    if !threaded_ok {
+        return Err(SimError::Oracle(OracleError::StateMismatch { field: "threaded_llm_spawner" }));
+    }
+    let report = drive_concurrent_loop(
+        SimSeed(seed),
+        workflow,
+        &shared,
+        profile,
+        move |job, cap, rng, cancel_set, retry_faults| {
+            stage_concurrent_llm_job(
+                &mut shared_stage.0.borrow_mut(),
+                job,
+                cap,
+                rng,
+                cancel_set,
+                retry_faults,
+            );
+        },
+        move || shared_count.0.borrow().in_flight_count(),
+        threaded_ok,
+    )?;
+    let expected: Vec<String> =
+        EXPECTED_CONCURRENT_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
+    if report.final_context_items != expected {
+        return Err(SimError::Oracle(OracleError::StateMismatch {
+            field: "concurrent_llm_context",
+        }));
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use symbiote_adapter_cli::CliProviderKind;
+
+    use super::{
+        EXPECTED_CONCURRENT_CONTEXT, run_concurrent_cli_adapter_chaos,
+        run_concurrent_llm_adapter_chaos,
+    };
+    use crate::fault::FaultProfile;
+
+    mod concurrent_cli_adapter_chaos {
+        use super::*;
+
+        #[test]
+        fn exercises_parallel_cli_routing_cancel_pending_retries_and_recovery() {
+            let expected: Vec<String> =
+                EXPECTED_CONCURRENT_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
+            for provider in [CliProviderKind::Agy, CliProviderKind::Codex] {
+                let mut max_in_flight = 0usize;
+                let mut total_cancel_retries = 0usize;
+                let mut total_cancelled = 0usize;
+                let mut total_failed = 0usize;
+                let mut total_crashes = 0usize;
+                let mut total_blocked = 0usize;
+
+                for seed in 1u64..=16 {
+                    let res =
+                        run_concurrent_cli_adapter_chaos(seed, provider, FaultProfile::chaos());
+                    assert!(res.is_ok(), "concurrent cli seed {seed} failed: {res:?}");
+                    if let Ok(rep) = res {
+                        assert_eq!(rep.final_context_items, expected);
+                        assert!(rep.threaded_spawner_verified);
+                        assert_eq!(rep.confluence_trials_passed, 8);
+                        max_in_flight = max_in_flight.max(rep.peak_in_flight);
+                        total_cancel_retries += rep.cancel_retry_faults_injected;
+                        total_cancelled += rep.cancelled_jobs;
+                        total_failed += rep.failed_jobs;
+                        total_crashes += rep.crashes_recovered;
+                        total_blocked += rep.blocked_ticks;
+                    }
+                }
+                assert!(max_in_flight >= 2, "expected concurrent in-flight CLI jobs");
+                assert!(total_cancel_retries > 0);
+                assert!(total_cancelled > 0);
+                assert!(total_failed > 0);
+                assert!(total_crashes > 0);
+                assert!(total_blocked > 0);
+            }
+        }
+    }
+
+    mod concurrent_llm_adapter_chaos {
+        use super::*;
+
+        #[test]
+        fn exercises_parallel_http_exchanges_cancel_pending_retries_and_recovery() {
+            let expected: Vec<String> =
+                EXPECTED_CONCURRENT_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
+            let mut max_in_flight = 0usize;
+            let mut total_cancel_retries = 0usize;
+            let mut total_cancelled = 0usize;
+            let mut total_failed = 0usize;
+            let mut total_crashes = 0usize;
+            let mut total_blocked = 0usize;
+
+            for seed in 1u64..=16 {
+                let res = run_concurrent_llm_adapter_chaos(seed, FaultProfile::chaos());
+                assert!(res.is_ok(), "concurrent llm seed {seed} failed: {res:?}");
+                if let Ok(rep) = res {
+                    assert_eq!(rep.final_context_items, expected);
+                    assert!(rep.threaded_spawner_verified);
+                    assert_eq!(rep.confluence_trials_passed, 8);
+                    max_in_flight = max_in_flight.max(rep.peak_in_flight);
+                    total_cancel_retries += rep.cancel_retry_faults_injected;
+                    total_cancelled += rep.cancelled_jobs;
+                    total_failed += rep.failed_jobs;
+                    total_crashes += rep.crashes_recovered;
+                    total_blocked += rep.blocked_ticks;
+                }
+            }
+            assert!(max_in_flight >= 2, "expected concurrent in-flight HTTP exchanges");
+            assert!(total_cancel_retries > 0);
+            assert!(total_cancelled > 0);
+            assert!(total_failed > 0);
+            assert!(total_crashes > 0);
+            assert!(total_blocked > 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use proptest::prelude::*;
+    use symbiote_adapter_cli::CliProviderKind;
+
+    use super::{run_concurrent_cli_adapter_chaos, run_concurrent_llm_adapter_chaos};
+    use crate::fault::FaultProfile;
+
+    mod concurrent_adapters {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(8))]
+
+            #[test]
+            fn concurrent_cli_is_seed_deterministic(
+                seed in any::<u64>(),
+                use_codex in any::<bool>(),
+            ) {
+                let provider = if use_codex {
+                    CliProviderKind::Codex
+                } else {
+                    CliProviderKind::Agy
+                };
+                let first = run_concurrent_cli_adapter_chaos(seed, provider, FaultProfile::chaos());
+                let second = run_concurrent_cli_adapter_chaos(seed, provider, FaultProfile::chaos());
+                prop_assert_eq!(&first, &second);
+                prop_assert!(first.is_ok());
+            }
+
+            #[test]
+            fn concurrent_llm_is_seed_deterministic(seed in any::<u64>()) {
+                let first = run_concurrent_llm_adapter_chaos(seed, FaultProfile::chaos());
+                let second = run_concurrent_llm_adapter_chaos(seed, FaultProfile::chaos());
+                prop_assert_eq!(&first, &second);
+                prop_assert!(first.is_ok());
+            }
+        }
+    }
+}
