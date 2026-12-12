@@ -331,7 +331,8 @@ pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusS
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::PathBuf;
+    use std::io;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use symbiote_atlas::InMemoryPatternCatalog;
@@ -354,18 +355,45 @@ mod tests {
     use crate::session::AppError;
 
     static STATUS_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+    const MAX_STATUS_DIR_ATTEMPTS: usize = 64;
 
     struct TempStatusDir {
         path: PathBuf,
     }
 
     impl TempStatusDir {
-        fn new(label: &str) -> Self {
-            let seq = STATUS_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("symbiote-status-test-{label}-{}-{seq}", std::process::id()));
-            drop(fs::create_dir_all(&path));
-            Self { path }
+        fn new(label: &str) -> io::Result<Self> {
+            Self::create_in(
+                &std::env::temp_dir(),
+                label,
+                &STATUS_TEST_COUNTER,
+                MAX_STATUS_DIR_ATTEMPTS,
+            )
+        }
+
+        fn create_in(
+            base: &Path,
+            label: &str,
+            counter: &AtomicU64,
+            max_attempts: usize,
+        ) -> io::Result<Self> {
+            let pid = std::process::id();
+            for _ in 0..max_attempts {
+                let seq = counter.fetch_add(1, Ordering::Relaxed);
+                let path = base.join(format!("symbiote-status-test-{label}-{pid}-{seq}"));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Ok(Self { path }),
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "failed to create exclusive temp status dir under `{}` after {max_attempts} attempts",
+                    base.display()
+                ),
+            ))
         }
 
         fn state_dir(&self) -> Option<StateDirPath> {
@@ -466,8 +494,8 @@ mod tests {
 
         #[test]
         fn inspects_live_active_cancelled_and_completed_sessions_without_lock_collision() {
-            let tmp = TempStatusDir::new("live-lifecycle");
             let checked = (|| -> Option<()> {
+                let tmp = TempStatusDir::new("live-lifecycle").ok()?;
                 let state_dir = tmp.state_dir()?;
                 let persistence = SessionPersistence::open(state_dir.as_str()).ok()?;
                 let store = persistence.open_event_log().ok()?;
@@ -556,7 +584,7 @@ mod tests {
         fn classifies_stuck_idle_and_context_unavailable_fallback_and_missing_dir() {
             let checked = (|| -> Option<()> {
                 // 1. Stuck (unmatched guard token)
-                let stuck_tmp = TempStatusDir::new("stuck");
+                let stuck_tmp = TempStatusDir::new("stuck").ok()?;
                 let stuck_dir = stuck_tmp.state_dir()?;
                 let p_stuck = SessionPersistence::open(stuck_dir.as_str()).ok()?;
                 let s_stuck = p_stuck.open_event_log().ok()?;
@@ -598,7 +626,7 @@ mod tests {
                 assert!(corrupt_ctx.context_warning.is_some());
 
                 // 2. Idle (failed job, zero open jobs, no exit token)
-                let idle_tmp = TempStatusDir::new("idle");
+                let idle_tmp = TempStatusDir::new("idle").ok()?;
                 let idle_dir = idle_tmp.state_dir()?;
                 let p_idle = SessionPersistence::open(idle_dir.as_str()).ok()?;
                 let s_idle = p_idle.open_event_log().ok()?;
@@ -647,8 +675,8 @@ mod tests {
 
         #[test]
         fn reports_stuck_without_final_context_when_exit_and_unmatched_guarded_token_coexist() {
-            let tmp = TempStatusDir::new("exit-plus-unmatched-guard");
             let checked = (|| -> Option<()> {
+                let tmp = TempStatusDir::new("exit-plus-unmatched-guard").ok()?;
                 let state_dir = tmp.state_dir()?;
                 let persistence = SessionPersistence::open(state_dir.as_str()).ok()?;
                 let store = persistence.open_event_log().ok()?;
@@ -705,6 +733,50 @@ mod tests {
                 assert_eq!(status.disposition, StatusDisposition::Stuck);
                 assert_eq!(status.context_status, ContextRecoveryStatus::Verified);
                 assert_eq!(status.final_context, None);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn temp_status_dir_preserves_preexisting_marker_on_collision_and_early_error() {
+            let checked = (|| -> Option<()> {
+                let sandbox = TempStatusDir::new("collision-sandbox").ok()?;
+                let pid = std::process::id();
+                let colliding = sandbox.path.join(format!("symbiote-status-test-audit-{pid}-0"));
+                let marker = colliding.join("owner");
+                fs::create_dir(&colliding).ok()?;
+                fs::write(&marker, b"previous owner").ok()?;
+
+                // 1. Early-error startup (exhausted retry budget): Drop is never armed.
+                assert!(
+                    TempStatusDir::create_in(&sandbox.path, "audit", &AtomicU64::new(0), 1)
+                        .is_err()
+                );
+                assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
+
+                // 2. Normal completion: skips colliding candidate, removes owned dir only.
+                let owned =
+                    TempStatusDir::create_in(&sandbox.path, "audit", &AtomicU64::new(0), 4).ok()?;
+                let owned_path = owned.path.clone();
+                assert_ne!(owned_path, colliding);
+                let state_dir = owned.state_dir()?;
+                let persistence = SessionPersistence::open(state_dir.as_str()).ok()?;
+                drop(persistence.open_event_log().ok()?);
+                assert!(inspect_session_status(&state_dir).is_ok());
+                drop(owned);
+                assert!(!owned_path.exists());
+                assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
+
+                // 3. Early-error exit after exclusive creation (missing event log fails status):
+                let owned_err =
+                    TempStatusDir::create_in(&sandbox.path, "audit", &AtomicU64::new(0), 4).ok()?;
+                let err_path = owned_err.path.clone();
+                let err_state = owned_err.state_dir()?;
+                assert!(inspect_session_status(&err_state).is_err());
+                drop(owned_err);
+                assert!(!err_path.exists());
+                assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
