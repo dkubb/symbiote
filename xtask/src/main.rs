@@ -168,6 +168,7 @@ pub(crate) fn run_status(
 }
 
 const UNIFIED_CHECK_FEATURES: &[&str] = &["proptest", "serde", "schemars"];
+const ISOLATED_LIB_CHECK_FEATURES: &[&str] = &["serde", "schemars"];
 
 fn run_check(repo_root: &Path) -> Result<(), String> {
     run_status(repo_root, "cargo", &["check", "--workspace", "--all-targets"], &[])?;
@@ -181,12 +182,62 @@ fn run_check(repo_root: &Path) -> Result<(), String> {
             &[],
         )?;
     }
+    for (package, feature) in discover_isolated_lib_feature_checks(repo_root)? {
+        run_status(
+            repo_root,
+            "cargo",
+            &["check", "-p", &package, "--lib", "--no-default-features", "--features", feature],
+            &[],
+        )?;
+    }
     run_status(
         repo_root,
         "cargo",
         &["check", "--manifest-path", "xtask/Cargo.toml", "--all-targets"],
         &[],
     )
+}
+
+fn discover_isolated_lib_feature_checks(
+    repo_root: &Path,
+) -> Result<Vec<(String, &'static str)>, String> {
+    let crates_dir = repo_root.join("crates");
+    if !crates_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut checks = Vec::new();
+    let entries = fs::read_dir(&crates_dir)
+        .map_err(|err| format!("failed to read `{}`: {err}", crates_dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("failed to read crate entry: {err}"))?;
+        let pkg_dir = entry.path();
+        let manifest_path = pkg_dir.join("Cargo.toml");
+        if !manifest_path.is_file() || !pkg_dir.join("src/lib.rs").is_file() {
+            continue;
+        }
+        let content = fs::read_to_string(&manifest_path)
+            .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
+        checks.extend(collect_isolated_manifest_features(&content, ISOLATED_LIB_CHECK_FEATURES)?);
+    }
+    checks.sort();
+    Ok(checks)
+}
+
+fn collect_isolated_manifest_features(
+    cargo_toml: &str,
+    feature_names: &[&'static str],
+) -> Result<Vec<(String, &'static str)>, String> {
+    let matching: Vec<&'static str> = feature_names
+        .iter()
+        .copied()
+        .filter(|&feature| has_manifest_feature(cargo_toml, feature))
+        .collect();
+    if matching.is_empty() {
+        return Ok(Vec::new());
+    }
+    let name = parse_package_name(cargo_toml)
+        .ok_or_else(|| "missing package name in workspace manifest".to_owned())?;
+    Ok(matching.into_iter().map(|feature| (name.clone(), feature)).collect())
 }
 
 fn discover_unified_check_features(repo_root: &Path) -> Result<Vec<String>, String> {
@@ -772,8 +823,10 @@ fn run_verus_for_features(
 #[cfg(test)]
 mod tests {
     use super::{
-        CovCounts, TaskCommand, UNIFIED_CHECK_FEATURES, aggregate_dst_coverage_by_crate,
-        collect_manifest_feature_flags, contains_identifier_word, discover_unified_check_features,
+        CovCounts, ISOLATED_LIB_CHECK_FEATURES, TaskCommand, UNIFIED_CHECK_FEATURES,
+        aggregate_dst_coverage_by_crate, collect_isolated_manifest_features,
+        collect_manifest_feature_flags, contains_identifier_word,
+        discover_isolated_lib_feature_checks, discover_unified_check_features,
         find_forbidden_rust_pattern, has_manifest_feature, parse_package_name, resolve_repo_root,
     };
 
@@ -877,5 +930,44 @@ TOTAL                                         600                70    88.33%   
         assert_eq!(find_forbidden_rust_pattern("pub fn admit(&mut self) {}"), None);
         assert_eq!(find_forbidden_rust_pattern("let r = log.admit(p, check);"), None);
         assert_eq!(find_forbidden_rust_pattern("EventLog::admit(&mut log, p)"), None);
+    }
+
+    #[test]
+    fn collects_isolated_lib_feature_checks_for_serde_and_schemars() {
+        let toml = "[package]\nname = \"symbiote-demo\"\n[features]\ndefault = [\"serde\", \"schemars\"]\nverus = []\nserde = []\nschemars = []\n";
+        assert_eq!(
+            collect_isolated_manifest_features(toml, ISOLATED_LIB_CHECK_FEATURES),
+            Ok(vec![
+                ("symbiote-demo".to_owned(), "serde"),
+                ("symbiote-demo".to_owned(), "schemars"),
+            ])
+        );
+
+        let no_matching = "[package]\nname = \"symbiote-none\"\n[features]\nverus = []\n";
+        assert_eq!(
+            collect_isolated_manifest_features(no_matching, ISOLATED_LIB_CHECK_FEATURES),
+            Ok(Vec::new())
+        );
+
+        let missing_name = "[features]\nschemars = []\n";
+        assert!(
+            collect_isolated_manifest_features(missing_name, ISOLATED_LIB_CHECK_FEATURES).is_err()
+        );
+
+        let repo_root = resolve_repo_root();
+        assert!(repo_root.is_ok());
+        if let Ok(root) = repo_root {
+            let discovered = discover_isolated_lib_feature_checks(&root);
+            assert!(discovered.is_ok());
+            if let Ok(checks) = discovered {
+                assert!(checks.contains(&("symbiote-atlas".to_owned(), "schemars")));
+                assert!(checks.contains(&("symbiote-atlas".to_owned(), "serde")));
+                assert!(checks.contains(&("symbiote-petri".to_owned(), "schemars")));
+                assert!(checks.contains(&("symbiote-petri".to_owned(), "serde")));
+                assert!(checks.contains(&("symbiote-kernel".to_owned(), "schemars")));
+                assert!(checks.contains(&("symbiote-kernel".to_owned(), "serde")));
+                assert!(!checks.iter().any(|(_, feature)| *feature == "verus"));
+            }
+        }
     }
 }
