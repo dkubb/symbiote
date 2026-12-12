@@ -102,7 +102,7 @@ impl ReplayedLog {
 pub struct FileEventLogStore {
     dir: PathBuf,
     path: PathBuf,
-    file: File,
+    file: LockedFile,
     committed_len: u64,
     poisoned_reason: Option<String>,
     max_line_bytes: usize,
@@ -138,10 +138,10 @@ impl FileEventLogStore {
             .append(true)
             .open(&path)
             .map_err(|err| io_backend_error("open event log", &path, &err))?;
-        acquire_exclusive_lock(&file, &path)?;
+        let file = LockedFile::lock(file, &path)?;
         sync_dir(&dir)?;
         let replayed = parse_event_log_reader(
-            BufReader::new(&file),
+            BufReader::new(file.as_file()),
             &path,
             EventLogReplayLimits {
                 line_bytes: MAX_EVENT_LOG_LINE_BYTES,
@@ -186,7 +186,12 @@ impl FileEventLogStore {
         expected_len: usize,
         write_op: impl FnOnce(&mut File) -> io::Result<()>,
     ) -> Result<(), StoreError> {
-        match append_with_rollback(&mut self.file, self.committed_len, &self.path, write_op) {
+        match append_with_rollback(
+            self.file.as_file_mut(),
+            self.committed_len,
+            &self.path,
+            write_op,
+        ) {
             Ok(()) => {
                 self.committed_len = self
                     .committed_len
@@ -291,13 +296,33 @@ fn io_backend_error(operation: &str, path: &Path, err: &io::Error) -> StoreError
     StoreError::Backend(format!("failed to {operation} `{}`: {err}", path.display()))
 }
 
-fn acquire_exclusive_lock(file: &File, path: &Path) -> Result<(), StoreError> {
-    file.try_lock().map_err(|err| {
-        StoreError::Backend(format!(
-            "failed to acquire exclusive lock on `{}`: {err}",
-            path.display()
-        ))
-    })
+#[derive(Debug)]
+struct LockedFile(File);
+
+impl LockedFile {
+    fn lock(file: File, path: &Path) -> Result<Self, StoreError> {
+        file.try_lock().map_err(|err| {
+            StoreError::Backend(format!(
+                "failed to acquire exclusive lock on `{}`: {err}",
+                path.display()
+            ))
+        })?;
+        Ok(Self(file))
+    }
+
+    const fn as_file(&self) -> &File {
+        &self.0
+    }
+
+    const fn as_file_mut(&mut self) -> &mut File {
+        &mut self.0
+    }
+}
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        drop(self.0.unlock());
+    }
 }
 
 #[cfg(unix)]
@@ -700,7 +725,7 @@ enum ContextLogLine<Item> {
 pub struct FileContextLog {
     dir: PathBuf,
     path: PathBuf,
-    file: File,
+    file: LockedFile,
     committed_len: u64,
     line_count: usize,
     poisoned_reason: Option<String>,
@@ -730,10 +755,10 @@ impl FileContextLog {
             .append(true)
             .open(&path)
             .map_err(|err| io_backend_error("open context log", &path, &err))?;
-        acquire_exclusive_lock(&file, &path)?;
+        let file = LockedFile::lock(file, &path)?;
         sync_dir(&dir)?;
         let (store, persisted_ids, committed_len, line_count) = parse_context_log_reader::<_, Item>(
-            BufReader::new(&file),
+            BufReader::new(file.as_file()),
             &path,
             MAX_CONTEXT_LOG_LINE_BYTES,
             MAX_CONTEXT_LOG_ENTRIES,
@@ -779,7 +804,12 @@ impl FileContextLog {
         expected_len: usize,
         write_op: impl FnOnce(&mut File) -> io::Result<()>,
     ) -> Result<(), StoreError> {
-        match append_with_rollback(&mut self.file, self.committed_len, &self.path, write_op) {
+        match append_with_rollback(
+            self.file.as_file_mut(),
+            self.committed_len,
+            &self.path,
+            write_op,
+        ) {
             Ok(()) => {
                 self.committed_len = self
                     .committed_len
@@ -1087,7 +1117,7 @@ mod tests {
 
     use super::{
         CONTEXT_LOG_FILE_NAME, CONTEXTS_FILE_NAME, EVENT_LOG_FILE_NAME, EventLogReplayLimits,
-        FileContextLog, FileEventLogStore, SessionPersistence, encode_context_snapshot,
+        FileContextLog, FileEventLogStore, LockedFile, SessionPersistence, encode_context_snapshot,
         encode_jsonl_line, load_context_store, load_context_store_with_limit,
         parse_context_log_reader, parse_event_log_reader, resolve_context_target,
         save_context_store, sync_dir, write_sync_and_rename, write_temp_and_rename,
@@ -1361,7 +1391,7 @@ mod tests {
                 let poison_dir = TempSessionDir::new("poison-store");
                 let mut poison_store = FileEventLogStore::open(poison_dir.path()).ok()?;
                 let poison_path = poison_dir.path().join(EVENT_LOG_FILE_NAME);
-                poison_store.file = File::open(&poison_path).ok()?;
+                poison_store.file = LockedFile(File::open(&poison_path).ok()?);
                 assert!(matches!(
                     poison_store.persist_accepted(&ev1),
                     Err(StoreError::Backend(msg)) if msg.contains("rollback")
@@ -1646,6 +1676,99 @@ mod tests {
                     FileEventLogStore::open(typo_dir.path()),
                     Err(StoreError::Backend(_))
                 ));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn releases_exclusive_lock_on_drop_even_with_duplicated_descriptor() {
+            let dir = TempSessionDir::new("event-log-dup-fd-unlock");
+            let checked = (|| -> Option<()> {
+                let store = FileEventLogStore::open(dir.path()).ok()?;
+                let dup_fd = store.file.as_file().try_clone().ok()?;
+                drop(store);
+                let reopened = FileEventLogStore::open(dir.path());
+                assert!(reopened.is_ok(), "reopen failed while dup fd lived: {reopened:?}");
+                drop(reopened);
+                drop(dup_fd);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn reopens_without_ewouldblock_under_concurrent_fork_spawns() {
+            use std::process::{Command, Stdio};
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::thread;
+
+            struct StopOnDrop(Arc<AtomicBool>);
+
+            impl Drop for StopOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+
+            let dir = TempSessionDir::new("flock-fork-reopen");
+            let corrupt_dir = TempSessionDir::new("flock-fork-corrupt");
+            let spawn_dir = TempSessionDir::new("flock-fork-cwd");
+            let checked = (|| -> Option<()> {
+                fs::create_dir_all(dir.path()).ok()?;
+                fs::create_dir_all(corrupt_dir.path()).ok()?;
+                fs::create_dir_all(spawn_dir.path()).ok()?;
+
+                let stop = Arc::new(AtomicBool::new(false));
+                let worker_stop = Arc::clone(&stop);
+                let worker_cwd = spawn_dir.path().to_path_buf();
+                let spawner = thread::spawn(move || {
+                    while !worker_stop.load(Ordering::Acquire) {
+                        let mut cmd = Command::new("/bin/sh");
+                        let _ = cmd
+                            .arg("-c")
+                            .arg("exit 0")
+                            .current_dir(&worker_cwd)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null());
+                        drop(cmd.status());
+                    }
+                });
+                let stop_guard = StopOnDrop(stop);
+
+                for _ in 0..200usize {
+                    assert_eq!(FileEventLogStore::open(dir.path()).map(|_| ()), Ok(()));
+                    assert_eq!(FileContextLog::open::<String>(dir.path()).map(|_| ()), Ok(()));
+                }
+
+                let corrupt_event_path = corrupt_dir.path().join(EVENT_LOG_FILE_NAME);
+                let corrupt_ctx_path = corrupt_dir.path().join(CONTEXT_LOG_FILE_NAME);
+                for _ in 0..32usize {
+                    fs::write(&corrupt_event_path, b"{corrupt\n").ok()?;
+                    fs::write(&corrupt_ctx_path, b"{corrupt\n").ok()?;
+                    assert!(matches!(
+                        FileEventLogStore::open(corrupt_dir.path()),
+                        Err(StoreError::Backend(msg)) if msg.contains("corrupt")
+                    ));
+                    assert!(matches!(
+                        FileContextLog::open::<String>(corrupt_dir.path()),
+                        Err(StoreError::Backend(msg)) if msg.contains("corrupt")
+                    ));
+                    fs::write(&corrupt_event_path, b"").ok()?;
+                    fs::write(&corrupt_ctx_path, b"").ok()?;
+                    assert_eq!(FileEventLogStore::open(corrupt_dir.path()).map(|_| ()), Ok(()));
+                    assert_eq!(
+                        FileContextLog::open::<String>(corrupt_dir.path()).map(|_| ()),
+                        Ok(())
+                    );
+                }
+
+                drop(stop_guard);
+                assert!(spawner.join().is_ok());
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -2003,7 +2126,7 @@ mod tests {
 
                 // Failed write + failed rollback poisons the context log permanently.
                 let log_path = log.path().to_path_buf();
-                log.file = File::open(&log_path).ok()?;
+                log.file = LockedFile(File::open(&log_path).ok()?);
                 assert!(matches!(
                     log.persist_watermark(Some(ContextId::const_new::<9>())),
                     Err(StoreError::Backend(msg)) if msg.contains("rollback")
@@ -2107,6 +2230,23 @@ mod tests {
                 )
                 .ok()?;
                 assert_eq!(none_store.next_id(), None);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn releases_exclusive_lock_on_drop_even_with_duplicated_descriptor() {
+            let dir = TempSessionDir::new("context-log-dup-fd-unlock");
+            let checked = (|| -> Option<()> {
+                let (log, _store) = FileContextLog::open::<String>(dir.path()).ok()?;
+                let dup_fd = log.file.as_file().try_clone().ok()?;
+                drop(log);
+                let reopened = FileContextLog::open::<String>(dir.path());
+                assert!(reopened.is_ok(), "reopen failed while dup fd lived: {reopened:?}");
+                drop(reopened);
+                drop(dup_fd);
                 Some(())
             })();
             assert_eq!(checked, Some(()));
