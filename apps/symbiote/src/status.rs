@@ -10,6 +10,9 @@ use symbiote_kernel::{
 };
 use symbiote_petri::TransitionId;
 use symbiote_runtime::{RuntimeError, SessionPersistence};
+use symbiote_scheduler::{
+    Capacity, CausalFifoRanker, SchedulerPolicy, SessionDisposition, plan_submissions,
+};
 
 use crate::cli::StateDirPath;
 use crate::plan_runner::BoundedListError;
@@ -30,7 +33,7 @@ pub enum StatusDisposition {
     /// `Session` has admitted `Job`s, queued `Created` `Job`s, ready transitions, or pending `Splice`s.
     #[verin(wire = "active")]
     Active,
-    /// Root `WorkflowNet` returned exit output with all scopes drained and zero pending work.
+    /// Root `WorkflowNet` returned exit output with all scopes drained and zero pending work or unmatched guarded `Token`s.
     #[verin(wire = "completed")]
     Completed,
     /// Unmatched guarded `Token`s exist with zero open `Job`s, ready work, or pending `Splice`s.
@@ -184,22 +187,27 @@ fn classify_status_disposition(view: ExecutionView<'_>) -> StatusDisposition {
     if view.session_id().is_none() {
         return StatusDisposition::NotStarted;
     }
-    let has_active_work = view.admission_count() > 0
-        || !view.created_jobs().is_empty()
-        || !view.ready_atomic_transitions().is_empty()
+    let has_ready_work = !view.ready_atomic_transitions().is_empty()
         || !view.ready_composite_entries().is_empty()
         || !view.ready_composite_exits().is_empty()
         || !view.pending_expansions().is_empty();
-    if has_active_work {
+    if has_ready_work {
         return StatusDisposition::Active;
     }
-    if view.is_root_exited() && view.is_all_scopes_drained() {
-        return StatusDisposition::Completed;
+    let policy = SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker);
+    match plan_submissions(&view, &policy) {
+        SessionDisposition::Selected(_) | SessionDisposition::Blocked(_) => {
+            StatusDisposition::Active
+        }
+        SessionDisposition::Stuck(_) => StatusDisposition::Stuck,
+        SessionDisposition::Waiting => {
+            if view.is_root_exited() && view.is_all_scopes_drained() {
+                StatusDisposition::Completed
+            } else {
+                StatusDisposition::Idle
+            }
+        }
     }
-    if !view.unmatched_guarded_tokens().is_empty() {
-        return StatusDisposition::Stuck;
-    }
-    StatusDisposition::Idle
 }
 
 fn collect_job_summaries(
@@ -333,8 +341,8 @@ mod tests {
         GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
     };
     use symbiote_runtime::{
-        Coordinator, DeterministicEnv, DispatchedJob, SessionPersistence, WorkerError, WorkerPort,
-        WorkerReport,
+        Coordinator, DeterministicEnv, DispatchedJob, SessionPersistence, TickOutcome, WorkerError,
+        WorkerPort, WorkerReport,
     };
     use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
@@ -383,6 +391,30 @@ mod tests {
         .ok()?;
         let net = PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?;
         WorkflowNet::try_new(net, p1, p2, Vec::new()).ok()
+    }
+
+    fn exit_and_guarded_branch_workflow(
+        branch_guard: GuardTag,
+    ) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+        let p1 = PlaceId::const_new::<1>();
+        let p2 = PlaceId::const_new::<2>();
+        let p3 = PlaceId::const_new::<3>();
+        let t1 = Transition::try_atomic(
+            TransitionId::const_new::<1>(),
+            vec![InputPort::dependency(p1, None)],
+            vec![p2, p3],
+            CapabilityId::const_new::<1001>(),
+        )
+        .ok()?;
+        let t2 = Transition::try_atomic(
+            TransitionId::const_new::<2>(),
+            vec![InputPort::dependency(p2, Some(branch_guard))],
+            vec![p3],
+            CapabilityId::const_new::<1002>(),
+        )
+        .ok()?;
+        let net = PetriNet::try_new(vec![p1, p2, p3], vec![t1, t2]).ok()?;
+        WorkflowNet::try_new(net, p1, p3, Vec::new()).ok()
     }
 
     struct ScriptedStatusWorker {
@@ -469,8 +501,18 @@ mod tests {
                         )
                         .ok()?,
                 );
-                // Tick 1: CreateJob, Tick 2: SubmitJob, Tick 3: MarkRunning.
+                // Ready atomic transition before CreateJob -> Active.
+                let ready_status = inspect_session_status(&state_dir).ok()?;
+                assert_eq!(ready_status.disposition, StatusDisposition::Active);
+                assert_eq!(ready_status.final_context, None);
+
+                // Tick 1: CreateJob (Selected) -> Active.
                 drop(coord.tick().ok()?);
+                let created_status = inspect_session_status(&state_dir).ok()?;
+                assert_eq!(created_status.disposition, StatusDisposition::Active);
+                assert_eq!(created_status.final_context, None);
+
+                // Tick 2: SubmitJob, Tick 3: MarkRunning.
                 drop(coord.tick().ok()?);
                 drop(coord.tick().ok()?);
                 drop(coord.request_cancel(JobId::const_new::<1>()).ok()?);
@@ -598,6 +640,71 @@ mod tests {
                     StateDirPath::try_new(idle_tmp.path.join("no-such-dir").to_str()?.to_owned())
                         .ok()?;
                 assert!(matches!(inspect_session_status(&missing), Err(AppError::Runtime(_))));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn reports_stuck_without_final_context_when_exit_and_unmatched_guarded_token_coexist() {
+            let tmp = TempStatusDir::new("exit-plus-unmatched-guard");
+            let checked = (|| -> Option<()> {
+                let state_dir = tmp.state_dir()?;
+                let persistence = SessionPersistence::open(state_dir.as_str()).ok()?;
+                let store = persistence.open_event_log().ok()?;
+                let (context_log, contexts) = persistence.open_context_log::<String>().ok()?;
+                let mut coord = Coordinator::with_context_sink(
+                    store,
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    ScriptedStatusWorker::new(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    contexts,
+                    context_log,
+                );
+                let wf = exit_and_guarded_branch_workflow(GuardTag::const_new::<2>())?;
+                let init_ctx = Context::try_new(vec!["goal".to_owned()]).ok()?;
+                drop(
+                    coord
+                        .start_session(
+                            SessionId::const_new::<1>(),
+                            wf,
+                            init_ctx,
+                            GuardTag::const_new::<1>(),
+                        )
+                        .ok()?,
+                );
+
+                // Tick 1: CreateJob, Tick 2: SubmitJob, Tick 3: MarkRunning.
+                drop(coord.tick().ok()?);
+                drop(coord.tick().ok()?);
+                drop(coord.tick().ok()?);
+
+                // Job succeeds with GuardTag(1), emitting both root exit token (p3)
+                // and an unmatched guarded branch token (p2 expecting GuardTag(2)).
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: JobId::const_new::<1>(),
+                    outcome: GuardTag::const_new::<1>(),
+                    context_delta: vec!["branch-output".to_owned()],
+                    expansion: None,
+                });
+                drop(coord.tick().ok()?);
+
+                // Verify Coordinator::tick() halts as Stuck even though root exited.
+                assert!(coord.view().is_root_exited());
+                assert!(!coord.view().is_all_scopes_drained());
+                assert_eq!(coord.view().unmatched_guarded_tokens().len(), 1);
+                let tick_outcome = coord.tick().ok()?;
+                assert!(
+                    matches!(tick_outcome, TickOutcome::Stuck(ref tokens) if tokens.len() == 1)
+                );
+                drop(coord);
+
+                // Status inspection must agree with Coordinator::tick() and never extract final_context.
+                let status = inspect_session_status(&state_dir).ok()?;
+                assert_eq!(status.disposition, StatusDisposition::Stuck);
+                assert_eq!(status.context_status, ContextRecoveryStatus::Verified);
+                assert_eq!(status.final_context, None);
                 Some(())
             })();
             assert_eq!(checked, Some(()));
