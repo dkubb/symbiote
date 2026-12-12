@@ -2476,11 +2476,12 @@ mod tests {
             let p7 = PlaceId::const_new::<7>();
             let p8 = PlaceId::const_new::<8>();
             let p9 = PlaceId::const_new::<9>();
+            let p10 = PlaceId::const_new::<10>();
             let transitions = vec![
                 Transition::try_atomic(
                     TransitionId::const_new::<1>(),
                     vec![InputPort::dependency(p1, None)],
-                    vec![p2, p3, p4, p5, p6],
+                    vec![p2, p3, p4, p10, p6],
                     CapabilityId::const_new::<1>(),
                 )
                 .ok()?,
@@ -2505,9 +2506,17 @@ mod tests {
                     CapabilityId::const_new::<3>(),
                 )
                 .ok()?,
+                Transition::try_atomic(
+                    TransitionId::const_new::<5>(),
+                    vec![InputPort::dependency(p10, None)],
+                    vec![p5],
+                    CapabilityId::const_new::<5>(),
+                )
+                .ok()?,
             ];
             let child_net =
-                PetriNet::try_new(vec![p1, p2, p3, p4, p5, p6, p7, p8, p9], transitions).ok()?;
+                PetriNet::try_new(vec![p1, p2, p3, p4, p5, p6, p7, p8, p9, p10], transitions)
+                    .ok()?;
             let child_wf = WorkflowNet::try_new(child_net, p1, p2, vec![p7, p8, p9]).ok()?;
             composite_step(child_wf).ok()
         }
@@ -2515,14 +2524,16 @@ mod tests {
         #[test]
         fn composite_entry_rejected_replays_confluently_across_splice_exit_and_job_created() {
             let ctx = ContextId::const_new::<1>();
+            let ctx2 = ContextId::const_new::<2>();
             let tag = GuardTag::const_new::<1>();
             let c_scope = ScopeInstanceId::const_new::<2>();
             let j1 = JobId::const_new::<1>();
             let j2 = JobId::const_new::<2>();
             let j3 = JobId::const_new::<3>();
+            let j4 = JobId::const_new::<4>();
             let checked = build_composite_entry_rejected_confluence_workflow()
                 .zip(sequence(vec![CapabilityId::const_new::<4>()]).ok())
-                .zip(EventId::try_new(2, 4).ok())
+                .zip(EventId::try_new(2, 6).ok())
                 .and_then(|((wf, splice_wf), splice_source)| {
                     apply_seq(vec![
                         (
@@ -2550,28 +2561,32 @@ mod tests {
                         (1, 4, Command::SubmitJob { job: j1 }),
                         (2, 1, Command::MarkRunning { job: j1 }),
                         (2, 2, succeed_cmd(j1, ctx, tag, None)),
+                        (1, 5, create_cmd(c_scope, j4, TransitionId::const_new::<5>(), vec![0])),
+                        (1, 6, Command::SubmitJob { job: j4 }),
+                        (2, 3, Command::MarkRunning { job: j4 }),
+                        (2, 4, succeed_cmd(j4, ctx2, tag, None)),
                         // Interleave CompositeExited, CompositeEntryRejected, JobCreated, and SpliceAdmitted
                         // in the same child scope so pure Fact::causes() explores multiple linearizations.
                         (
                             1,
-                            5,
+                            7,
                             Command::ExitComposite { child_scope: c_scope, exit_token_index: 0 },
                         ),
                         (
                             1,
-                            6,
+                            8,
                             Command::RejectCompositeEntry {
                                 parent_scope: c_scope,
                                 transition: TransitionId::const_new::<3>(),
                                 selected_indices: vec![0, 0],
                             },
                         ),
-                        (1, 7, create_cmd(c_scope, j3, TransitionId::const_new::<4>(), vec![0])),
-                        (1, 8, create_cmd(c_scope, j2, TransitionId::const_new::<2>(), vec![0])),
-                        (1, 9, Command::SubmitJob { job: j2 }),
-                        (2, 3, Command::MarkRunning { job: j2 }),
-                        (2, 4, succeed_cmd(j2, ctx, tag, Some(splice_wf))),
-                        (1, 10, splice_cmd(c_scope, splice_source, RevisionId::const_new::<2>())),
+                        (1, 9, create_cmd(c_scope, j3, TransitionId::const_new::<4>(), vec![0])),
+                        (1, 10, create_cmd(c_scope, j2, TransitionId::const_new::<2>(), vec![0])),
+                        (1, 11, Command::SubmitJob { job: j2 }),
+                        (2, 5, Command::MarkRunning { job: j2 }),
+                        (2, 6, succeed_cmd(j2, ctx, tag, Some(splice_wf))),
+                        (1, 12, splice_cmd(c_scope, splice_source, RevisionId::const_new::<2>())),
                     ])
                 })
                 .map(|st| {

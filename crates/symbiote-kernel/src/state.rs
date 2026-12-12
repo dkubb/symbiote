@@ -808,6 +808,12 @@ impl ExecutionState {
         let TransitionBody::Composite(_) = transition.body() else {
             return Err(KernelError::ExpectedCompositeTransition(transition_id));
         };
+        if !has_distinct_dependency_contexts(&consumed_pairs) {
+            return Err(KernelError::CompositeEntryStillAdmissible {
+                scope: parent_scope,
+                transition: transition_id,
+            });
+        }
         let consumed_tokens: Vec<KernelToken> =
             consumed_pairs.iter().map(|(_, token)| *token).collect();
         let mut raw_causes: Vec<EventId> =
@@ -2119,6 +2125,17 @@ fn single_dependency_context_id(consumed_pairs: &[(PortKind, KernelToken)]) -> O
     dep_ids.all(|id| id == first).then_some(first)
 }
 
+fn has_distinct_dependency_contexts(consumed_pairs: &[(PortKind, KernelToken)]) -> bool {
+    let mut dep_ids = consumed_pairs
+        .iter()
+        .filter(|(kind, _)| *kind == PortKind::Dependency)
+        .map(|(_, token)| *token.data());
+    let Some(first) = dep_ids.next() else {
+        return false;
+    };
+    dep_ids.any(|id| id != first)
+}
+
 fn verify_witnessed_contexts<Item: Clone + Eq>(
     witnessed: &WitnessedTransition,
     contexts: &ContextStore<Item>,
@@ -2586,6 +2603,16 @@ mod tests {
                 ]),
                 None
             );
+            assert!(!super::has_distinct_dependency_contexts(&[(PortKind::Control, t1)]));
+            assert!(!super::has_distinct_dependency_contexts(&[(PortKind::Dependency, t1)]));
+            assert!(!super::has_distinct_dependency_contexts(&[
+                (PortKind::Dependency, t1),
+                (PortKind::Dependency, t1),
+            ]));
+            assert!(super::has_distinct_dependency_contexts(&[
+                (PortKind::Dependency, t1),
+                (PortKind::Dependency, t2),
+            ]));
         });
         assert_eq!(checked, Some(()));
     }
@@ -3482,19 +3509,70 @@ mod tests {
                 assert_eq!(checked, Some(()));
             }
 
+            fn two_branch_wf() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let p3 = PlaceId::const_new::<3>();
+                let p4 = PlaceId::const_new::<4>();
+                let p5 = PlaceId::const_new::<5>();
+                let p6 = PlaceId::const_new::<6>();
+                let child = Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2],
+                    CapabilityId::const_new::<10>(),
+                )
+                .ok()
+                .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok())?;
+                let t1 = Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2, p3],
+                    CapabilityId::const_new::<1>(),
+                )
+                .ok()?;
+                let t2 = Transition::try_atomic(
+                    TransitionId::const_new::<2>(),
+                    vec![InputPort::dependency(p2, None)],
+                    vec![p4],
+                    CapabilityId::const_new::<2>(),
+                )
+                .ok()?;
+                let t3 = Transition::try_atomic(
+                    TransitionId::const_new::<3>(),
+                    vec![InputPort::dependency(p3, None)],
+                    vec![p5],
+                    CapabilityId::const_new::<3>(),
+                )
+                .ok()?;
+                let t4 = Transition::try_composite(
+                    TransitionId::const_new::<4>(),
+                    vec![InputPort::dependency(p4, None), InputPort::dependency(p5, None)],
+                    vec![p6],
+                    child,
+                )
+                .ok()?;
+                PetriNet::try_new(vec![p1, p2, p3, p4, p5, p6], vec![t1, t2, t3, t4])
+                    .ok()
+                    .and_then(|net| WorkflowNet::try_new(net, p1, p6, Vec::new()).ok())
+            }
+
             #[test]
             fn rejects_admissible_composite_entry_rejected_fact() {
                 let tag = GuardTag::const_new::<1>();
                 let mut store = ContextStore::<u32>::new();
-                let seed = Context::try_new(vec![5]).ok().and_then(|c| store.intern(c).ok());
-                let events = EventId::try_new(1, 1).ok().zip(EventId::try_new(1, 2).ok());
-                let checked =
-                    control_only_wf().zip(seed).zip(events).map(|((wf, seed), (e1, e2))| {
+                let seed = Context::try_new(vec![1]).ok().and_then(|c| store.intern(c).ok());
+                let left = Context::try_new(vec![1, 2]).ok().and_then(|c| store.intern(c).ok());
+                let right = Context::try_new(vec![1, 3]).ok().and_then(|c| store.intern(c).ok());
+                let checked = two_branch_wf().zip(seed.zip(left).zip(right)).and_then(
+                    |(wf, ((seed, left), right))| {
                         let mut bogus = ExecutionState::new();
-                        assert!(
+                        let mut seq = 1u64;
+                        drop(
                             bogus
                                 .apply(Proposal::new(
-                                    e1,
+                                    EventId::try_new(1, seq).ok()?,
                                     Command::StartSession {
                                         session: SessionId::const_new::<1>(),
                                         workflow: wf,
@@ -3502,19 +3580,49 @@ mod tests {
                                         entry_outcome: tag,
                                     },
                                 ))
-                                .is_ok()
+                                .ok()?,
                         );
-                        assert!(
+                        for (job_raw, tid_raw, out_ctx) in
+                            [(1, 1, seed), (2, 2, left), (3, 3, right)]
+                        {
+                            let job = JobId::try_new(job_raw).ok()?;
+                            let tid = TransitionId::try_new(tid_raw).ok()?;
+                            for cmd in [
+                                Command::CreateJob {
+                                    scope: ROOT_SCOPE_ID,
+                                    job,
+                                    transition: tid,
+                                    selected_indices: vec![0],
+                                },
+                                Command::SubmitJob { job },
+                                Command::MarkRunning { job },
+                                Command::ReportSuccess {
+                                    job,
+                                    outcome: tag,
+                                    output_context_id: out_ctx,
+                                    proposed_expansion: None,
+                                },
+                            ] {
+                                seq += 1;
+                                drop(
+                                    bogus
+                                        .apply(Proposal::new(EventId::try_new(1, seq).ok()?, cmd))
+                                        .ok()?,
+                                );
+                            }
+                        }
+                        seq += 1;
+                        drop(
                             bogus
                                 .apply(Proposal::new(
-                                    e2,
+                                    EventId::try_new(1, seq).ok()?,
                                     Command::RejectCompositeEntry {
                                         parent_scope: ROOT_SCOPE_ID,
-                                        transition: TransitionId::const_new::<1>(),
-                                        selected_indices: vec![0],
+                                        transition: TransitionId::const_new::<4>(),
+                                        selected_indices: vec![0, 0],
                                     },
                                 ))
-                                .is_ok()
+                                .ok()?,
                         );
                         assert_eq!(
                             ExecutionState::replay_with_contexts(
@@ -3523,10 +3631,12 @@ mod tests {
                             ),
                             Err(KernelError::CompositeEntryStillAdmissible {
                                 scope: ROOT_SCOPE_ID,
-                                transition: TransitionId::const_new::<1>(),
+                                transition: TransitionId::const_new::<4>(),
                             })
                         );
-                    });
+                        Some(())
+                    },
+                );
                 assert_eq!(checked, Some(()));
             }
         }
@@ -4403,6 +4513,8 @@ mod tests {
                 let p5 = PlaceId::const_new::<5>();
                 let p6 = PlaceId::const_new::<6>();
                 let p7 = PlaceId::const_new::<7>();
+                let p8 = PlaceId::const_new::<8>();
+                let p9 = PlaceId::const_new::<9>();
 
                 let inner_wf = Transition::try_atomic(
                     TransitionId::const_new::<1>(),
@@ -4416,7 +4528,7 @@ mod tests {
                 let child_wf = Transition::try_atomic(
                     TransitionId::const_new::<1>(),
                     vec![InputPort::dependency(p1, None)],
-                    vec![p2, p3, p4],
+                    vec![p2, p3, p4, p8],
                     CapabilityId::const_new::<1>(),
                 )
                 .ok()
@@ -4441,14 +4553,27 @@ mod tests {
                 .zip(
                     Transition::try_composite(
                         TransitionId::const_new::<4>(),
-                        vec![InputPort::dependency(p4, None)],
+                        vec![InputPort::dependency(p4, None), InputPort::dependency(p9, None)],
                         vec![p7],
                         inner_wf.clone(),
                     )
                     .ok(),
                 )
-                .and_then(|(((t1, t2), t3), t4)| {
-                    PetriNet::try_new(vec![p1, p2, p3, p4, p5, p6, p7], vec![t1, t2, t3, t4]).ok()
+                .zip(
+                    Transition::try_atomic(
+                        TransitionId::const_new::<5>(),
+                        vec![InputPort::dependency(p8, None)],
+                        vec![p9],
+                        CapabilityId::const_new::<5>(),
+                    )
+                    .ok(),
+                )
+                .and_then(|((((t1, t2), t3), t4), t5)| {
+                    PetriNet::try_new(
+                        vec![p1, p2, p3, p4, p5, p6, p7, p8, p9],
+                        vec![t1, t2, t3, t4, t5],
+                    )
+                    .ok()
                 })
                 .and_then(|net| WorkflowNet::try_new(net, p1, p5, vec![p6, p7]).ok())?;
                 let parent_wf = Transition::try_composite(
@@ -4482,9 +4607,9 @@ mod tests {
                 child_scope: ScopeInstanceId,
                 job: JobId,
                 transition: TransitionId,
+                ctx: ContextId,
                 expansion: Option<TestWorkflow>,
             ) -> Option<EventId> {
-                let ctx = ContextId::const_new::<1>();
                 let tag = GuardTag::const_new::<1>();
                 let _ = apply_ev(
                     state,
@@ -4559,9 +4684,10 @@ mod tests {
 
             fn setup_confluence_state(
                 child_scope: ScopeInstanceId,
-            ) -> Option<(ExecutionState, u64, EventId, EventId, EventId)> {
+            ) -> Option<(ExecutionState, u64, EventId, EventId, EventId, EventId)> {
                 let (parent_wf, splice_wf) = confluence_workflows()?;
                 let ctx = ContextId::const_new::<1>();
+                let ctx2 = ContextId::const_new::<2>();
                 let tag = GuardTag::const_new::<1>();
                 let mut state = ExecutionState::new();
                 let mut seq = 0u64;
@@ -4595,6 +4721,7 @@ mod tests {
                     child_scope,
                     JobId::const_new::<1>(),
                     TransitionId::const_new::<1>(),
+                    ctx,
                     None,
                 )?;
                 let _ = run_child_job(
@@ -4603,6 +4730,7 @@ mod tests {
                     child_scope,
                     JobId::const_new::<2>(),
                     TransitionId::const_new::<2>(),
+                    ctx,
                     None,
                 )?;
                 let splice_res = run_child_job(
@@ -4611,17 +4739,28 @@ mod tests {
                     child_scope,
                     JobId::const_new::<3>(),
                     TransitionId::const_new::<3>(),
+                    ctx,
                     Some(splice_wf),
                 )?;
-                Some((state, seq, enter_ev, fork_ok, splice_res))
+                let branch_ok = run_child_job(
+                    &mut state,
+                    &mut seq,
+                    child_scope,
+                    JobId::const_new::<4>(),
+                    TransitionId::const_new::<5>(),
+                    ctx2,
+                    None,
+                )?;
+                Some((state, seq, enter_ev, fork_ok, branch_ok, splice_res))
             }
 
             #[test]
             fn tracks_structural_readers_and_replays_confluently_across_causal_linearizations() {
                 let child_scope = ScopeInstanceId::const_new::<2>();
                 let checked = setup_confluence_state(child_scope).and_then(
-                    |(mut state, mut seq, enter_ev, fork_ok, splice_res)| {
+                    |(mut state, mut seq, enter_ev, fork_ok, branch_ok, splice_res)| {
                         let ctx = ContextId::const_new::<1>();
+                        let ctx2 = ContextId::const_new::<2>();
                         let tag = GuardTag::const_new::<1>();
 
                         seq += 1;
@@ -4632,7 +4771,7 @@ mod tests {
                                 Command::RejectCompositeEntry {
                                     parent_scope: child_scope,
                                     transition: TransitionId::const_new::<4>(),
-                                    selected_indices: vec![0],
+                                    selected_indices: vec![0, 0],
                                 },
                             ))
                             .ok()?;
@@ -4642,9 +4781,12 @@ mod tests {
                                 parent_scope: child_scope,
                                 parent_revision: INITIAL_REVISION_ID,
                                 transition: TransitionId::const_new::<4>(),
-                                consumed_tokens: vec![KernelToken::new(fork_ok, ctx, tag)],
+                                consumed_tokens: vec![
+                                    KernelToken::new(fork_ok, ctx, tag),
+                                    KernelToken::new(branch_ok, ctx2, tag),
+                                ],
                                 reason: CompositeEntryRejectionReason::ContextLimitExceeded,
-                                causes: vec![fork_ok, enter_ev],
+                                causes: vec![fork_ok, branch_ok, enter_ev],
                             }
                         );
                         let rej_ev = rej_accepted.id();

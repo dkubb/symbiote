@@ -2890,12 +2890,60 @@ fn multi_input_composite_workflow() -> TestResult<WorkflowNet<CapabilityId, Guar
 
 /// Bound to `spec/features/kernel.feature` (`@KERNEL-14`).
 #[test]
-fn kernel_14_reject_composite_entry_consumes_tokens_and_enforces_validation() -> TestResult {
+fn kernel_14_reject_composite_entry_forbids_single_and_same_context_without_store() -> TestResult {
     let ctx1 = ContextId::const_new::<1>();
     let ctx2 = ContextId::const_new::<2>();
     let tag = GuardTag::const_new::<1>();
-    let wf = multi_input_composite_workflow()?;
 
+    // Same-ContextId multi-port join cannot exceed MAX_CONTEXT_ITEMS and fails closed even without ContextStore.
+    let mut same_ctx_driver = Driver::new();
+    same_ctx_driver.start(14, multi_input_composite_workflow()?, ctx1, tag)?;
+    same_ctx_driver.run_atomic(
+        ROOT_SCOPE_ID,
+        JobId::const_new::<1>(),
+        TransitionId::const_new::<1>(),
+        vec![0],
+        tag,
+        ctx2,
+    )?;
+    assert_eq!(
+        same_ctx_driver.reject(Command::RejectCompositeEntry {
+            parent_scope: ROOT_SCOPE_ID,
+            transition: TransitionId::const_new::<2>(),
+            selected_indices: vec![0, 0],
+        })?,
+        Refusal::DomainRejected(KernelError::CompositeEntryStillAdmissible {
+            scope: ROOT_SCOPE_ID,
+            transition: TransitionId::const_new::<2>(),
+        })
+    );
+
+    // Single-dependency composite also fails closed without ContextStore.
+    let mut single_driver = Driver::new();
+    single_driver.start(14, guarded_branch_composite_workflow()?, ctx1, tag)?;
+    assert_eq!(
+        single_driver.reject(Command::RejectCompositeEntry {
+            parent_scope: ROOT_SCOPE_ID,
+            transition: TransitionId::const_new::<1>(),
+            selected_indices: vec![0],
+        })?,
+        Refusal::DomainRejected(KernelError::CompositeEntryStillAdmissible {
+            scope: ROOT_SCOPE_ID,
+            transition: TransitionId::const_new::<1>(),
+        })
+    );
+    Ok(())
+}
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-14`).
+#[test]
+fn kernel_14_reject_composite_entry_consumes_tokens_and_enforces_validation() -> TestResult {
+    let ctx1 = ContextId::const_new::<1>();
+    let ctx2 = ContextId::const_new::<2>();
+    let ctx3 = ContextId::const_new::<3>();
+    let tag = GuardTag::const_new::<1>();
+
+    let wf = two_branch_composite_workflow()?;
     let mut d = Driver::new();
     let start_ev = d.start(14, wf, ctx1, tag)?.id();
 
@@ -2915,48 +2963,61 @@ fn kernel_14_reject_composite_entry_consumes_tokens_and_enforces_validation() ->
     assert_eq!(
         d.reject(Command::RejectCompositeEntry {
             parent_scope: ScopeInstanceId::const_new::<99>(),
-            transition: TransitionId::const_new::<2>(),
+            transition: TransitionId::const_new::<4>(),
             selected_indices: vec![0, 0],
         })?,
         Refusal::DomainRejected(KernelError::UnknownScope(ScopeInstanceId::const_new::<99>()))
     );
 
-    // Run T1 to emit tokens onto p2 and p3, enabling composite T2.
-    let t1_job = JobId::const_new::<1>();
-    d.ok(Command::CreateJob {
-        scope: ROOT_SCOPE_ID,
-        job: t1_job,
-        transition: TransitionId::const_new::<1>(),
-        selected_indices: vec![0],
-    })?;
-    d.ok(Command::SubmitJob { job: t1_job })?;
-    d.ok(Command::MarkRunning { job: t1_job })?;
-    let t1_ok_ev = d
-        .ok(Command::ReportSuccess {
-            job: t1_job,
-            outcome: tag,
-            output_context_id: ctx2,
-            proposed_expansion: None,
-        })?
+    // Produce two distinct Dependency ContextIds on p4 and p5 to enable composite T4.
+    d.run_atomic(
+        ROOT_SCOPE_ID,
+        JobId::const_new::<1>(),
+        TransitionId::const_new::<1>(),
+        vec![0],
+        tag,
+        ctx1,
+    )?;
+    let left_ev = d
+        .run_atomic(
+            ROOT_SCOPE_ID,
+            JobId::const_new::<2>(),
+            TransitionId::const_new::<2>(),
+            vec![0],
+            tag,
+            ctx2,
+        )?
+        .id();
+    let right_ev = d
+        .run_atomic(
+            ROOT_SCOPE_ID,
+            JobId::const_new::<3>(),
+            TransitionId::const_new::<3>(),
+            vec![0],
+            tag,
+            ctx3,
+        )?
         .id();
     assert_eq!(d.state.view().ready_composite_entries().len(), 1);
 
     // RejectCompositeEntry consumes both tokens, emits zero outputs, creates no child scope.
     let rejected = d.ok(Command::RejectCompositeEntry {
         parent_scope: ROOT_SCOPE_ID,
-        transition: TransitionId::const_new::<2>(),
+        transition: TransitionId::const_new::<4>(),
         selected_indices: vec![0, 0],
     })?;
-    let tok = KernelToken::new(t1_ok_ev, ctx2, tag);
     assert_eq!(
         rejected.payload(),
         &Fact::CompositeEntryRejected {
             parent_scope: ROOT_SCOPE_ID,
             parent_revision: INITIAL_REVISION_ID,
-            transition: TransitionId::const_new::<2>(),
-            consumed_tokens: vec![tok, tok],
+            transition: TransitionId::const_new::<4>(),
+            consumed_tokens: vec![
+                KernelToken::new(left_ev, ctx2, tag),
+                KernelToken::new(right_ev, ctx3, tag),
+            ],
             reason: CompositeEntryRejectionReason::ContextLimitExceeded,
-            causes: vec![t1_ok_ev, start_ev],
+            causes: vec![left_ev, right_ev, start_ev],
         }
     );
     assert_eq!(d.state.view().ready_composite_entries(), Vec::new());
@@ -2969,11 +3030,11 @@ fn kernel_14_reject_composite_entry_consumes_tokens_and_enforces_validation() ->
     assert_eq!(
         d.reject(Command::RejectCompositeEntry {
             parent_scope: ROOT_SCOPE_ID,
-            transition: TransitionId::const_new::<2>(),
+            transition: TransitionId::const_new::<4>(),
             selected_indices: vec![0, 0],
         })?,
         Refusal::DomainRejected(KernelError::Petri(FireError::TokenIndexOutOfBounds {
-            place: PlaceId::const_new::<2>(),
+            place: PlaceId::const_new::<4>(),
             index: 0,
             available: 0,
         }))
@@ -2996,17 +3057,19 @@ fn returned_child_confluence_workflow()
     let p5 = PlaceId::const_new::<5>();
     let p6 = PlaceId::const_new::<6>();
     let p7 = PlaceId::const_new::<7>();
+    let p8 = PlaceId::const_new::<8>();
+    let p9 = PlaceId::const_new::<9>();
 
     let inner_wf = single_atomic_workflow(CapabilityId::const_new::<50>(), None)?;
     let splice_wf = single_atomic_workflow(CapabilityId::const_new::<60>(), None)?;
     let child_wf = WorkflowNet::try_new(
         PetriNet::try_new(
-            vec![p1, p2, p3, p4, p5, p6, p7],
+            vec![p1, p2, p3, p4, p5, p6, p7, p8, p9],
             vec![
                 Transition::try_atomic(
                     TransitionId::const_new::<1>(),
                     vec![InputPort::dependency(p1, None)],
-                    vec![p2, p3, p4],
+                    vec![p2, p3, p4, p8],
                     CapabilityId::const_new::<1>(),
                 )?,
                 Transition::try_atomic(
@@ -3023,9 +3086,15 @@ fn returned_child_confluence_workflow()
                 )?,
                 Transition::try_composite(
                     TransitionId::const_new::<4>(),
-                    vec![InputPort::dependency(p4, None)],
+                    vec![InputPort::dependency(p4, None), InputPort::dependency(p9, None)],
                     vec![p7],
                     inner_wf,
+                )?,
+                Transition::try_atomic(
+                    TransitionId::const_new::<5>(),
+                    vec![InputPort::dependency(p8, None)],
+                    vec![p9],
+                    CapabilityId::const_new::<5>(),
                 )?,
             ],
         )?,
@@ -3125,8 +3194,11 @@ fn kernel_14_reject_composite_entry_in_returned_child_scope_and_splice_confluenc
         },
     ))?;
 
-    // Execute T1 (fork), T2 (exit), and T3 (splice proposal).
-    for (job_raw, tid_raw, exp) in [(1, 1, None), (2, 2, None), (3, 3, Some(splice_wf))] {
+    // Execute T1 (fork), T2 (exit), T3 (splice proposal), and T5 (distinct branch context for T4).
+    let ctx2 = ContextId::const_new::<2>();
+    for (job_raw, tid_raw, out_ctx, exp) in
+        [(1, 1, ctx, None), (2, 2, ctx, None), (3, 3, ctx, Some(splice_wf)), (4, 5, ctx2, None)]
+    {
         let job = JobId::try_new(job_raw)?;
         state.apply(Proposal::new(
             next_ev(1)?,
@@ -3144,7 +3216,7 @@ fn kernel_14_reject_composite_entry_in_returned_child_scope_and_splice_confluenc
             Command::ReportSuccess {
                 job,
                 outcome: tag,
-                output_context_id: ctx,
+                output_context_id: out_ctx,
                 proposed_expansion: exp,
             },
         ))?;
@@ -3165,7 +3237,7 @@ fn kernel_14_reject_composite_entry_in_returned_child_scope_and_splice_confluenc
             Command::RejectCompositeEntry {
                 parent_scope: child_scope,
                 transition: TransitionId::const_new::<4>(),
-                selected_indices: vec![0],
+                selected_indices: vec![0, 0],
             },
         ))?
         .id();
