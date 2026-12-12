@@ -22,8 +22,8 @@ use symbiote_petri::{
 use symbiote_runtime::{
     ArtifactDigest, ArtifactLookup, ArtifactStatus, ArtifactStore, Coordinator, DeterministicEnv,
     DispatchedJob, EventLogSnapshot, EventLogStore, ExpansionProposal, InMemoryArtifactStore,
-    InMemoryEventLogStore, RuntimeError, StoreError, TickKind, TickOutcome, WorkerError,
-    WorkerJobOwnership, WorkerPort, WorkerReport,
+    InMemoryEventLogStore, RuntimeError, SessionBinding, StoreError, TickKind, TickOutcome,
+    WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport, WorkerSessionSlot,
 };
 use symbiote_scheduler::{
     AdmissionCount, BlockedCounts, Capacity, CausalFifoRanker, CreatedJobCount, SchedulerPolicy,
@@ -1683,9 +1683,11 @@ fn rt_16_dispatch_rejection_releases_admission_capacity_for_queued_siblings() {
 
 #[derive(Debug, Default, Clone)]
 struct DurableAckWorker {
+    session: WorkerSessionSlot,
     reports: VecDeque<WorkerReport<String>>,
     unacked: Option<WorkerReport<String>>,
     acked_jobs: Vec<JobId>,
+    cancelled: Vec<JobId>,
 }
 
 impl WorkerPort<String> for DurableAckWorker {
@@ -1693,7 +1695,9 @@ impl WorkerPort<String> for DurableAckWorker {
         Ok(())
     }
 
-    fn send_cancel(&mut self, _job: JobId) {}
+    fn send_cancel(&mut self, job: JobId) {
+        self.cancelled.push(job);
+    }
 
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
         if let Some(report) = self.unacked.take() {
@@ -1726,6 +1730,14 @@ impl WorkerPort<String> for DurableAckWorker {
         } else {
             WorkerJobOwnership::Unknown
         }
+    }
+
+    fn session_binding(&self) -> Option<SessionBinding> {
+        self.session.binding()
+    }
+
+    fn bind_session(&mut self, binding: SessionBinding) -> Result<(), SessionBinding> {
+        self.session.bind_or_verify(binding)
     }
 }
 
@@ -2250,6 +2262,7 @@ fn rt_20_direct_record_retry_evidence_and_retry_job_completes_recovered_in_doubt
 
 #[derive(Debug, Default, Clone)]
 struct QueuedCancelRetainingWorker {
+    session: WorkerSessionSlot,
     pending_jobs: VecDeque<JobId>,
     reports: VecDeque<WorkerReport<String>>,
     unacked: Option<WorkerReport<String>>,
@@ -2313,6 +2326,14 @@ impl WorkerPort<String> for QueuedCancelRetainingWorker {
         } else {
             WorkerJobOwnership::Unknown
         }
+    }
+
+    fn session_binding(&self) -> Option<SessionBinding> {
+        self.session.binding()
+    }
+
+    fn bind_session(&mut self, binding: SessionBinding) -> Result<(), SessionBinding> {
+        self.session.bind_or_verify(binding)
     }
 }
 
@@ -2402,6 +2423,144 @@ fn rt_21_recover_redelivers_outstanding_cancel_and_preserves_buffered_success() 
         assert_eq!(recovered_done.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
         assert_eq!(recovered_done.tick().map(|o| o.kind()), Ok(TickKind::Completed));
         assert_eq!(recovered_done.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+type DurableAckCoordinator = Coordinator<
+    String,
+    InMemoryEventLogStore,
+    InMemoryPatternCatalog<CapabilityId, GuardTag>,
+    DurableAckWorker,
+    DeterministicEnv,
+>;
+
+fn make_running_durable_ack_session(
+    session: SessionId,
+    goal: &str,
+) -> Option<DurableAckCoordinator> {
+    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+    let tag = GuardTag::const_new::<1>();
+    let j1 = JobId::const_new::<1>();
+    let mut coord = Coordinator::new(
+        InMemoryEventLogStore::new(),
+        InMemoryPatternCatalog::new(),
+        DurableAckWorker::default(),
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+        ContextStore::new(),
+    );
+    coord.start_session(session, wf, Context::try_new(vec![goal.to_owned()]).ok()?, tag).ok()?;
+    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+    coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+    Some(coord)
+}
+
+/// Bound to `spec/features/runtime.feature` (`@RT-22`).
+#[test]
+fn rt_22_session_binding_rejects_cross_session_worker_reuse_and_preserves_foreign_reports() {
+    let checked = (|| -> Option<()> {
+        let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+        let tag = GuardTag::const_new::<1>();
+        let j1 = JobId::const_new::<1>();
+
+        for session_a in [SessionId::const_new::<41>(), SessionId::const_new::<42>()] {
+            let mut a = make_running_durable_ack_session(session_a, "goal-A")?;
+            a.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                job: j1,
+                outcome: tag,
+                context_delta: vec!["result-A".to_owned()],
+                expansion: None,
+            });
+            assert!(matches!(
+                a.worker_mut().poll_durable_report(),
+                Some(WorkerReport::Succeeded { job, .. }) if job == j1
+            ));
+            let binding_a = a.session_binding()?;
+
+            let b = make_running_durable_ack_session(SessionId::const_new::<42>(), "goal-B")?;
+            let binding_b = b.session_binding()?;
+            assert_ne!(binding_a, binding_b);
+
+            let foreign = a.worker().clone();
+            let expected_mismatch = RuntimeError::WorkerSessionMismatch {
+                expected: Some(binding_b),
+                actual: binding_a,
+            };
+            let rec_err = Coordinator::recover(
+                b.store().clone(),
+                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                foreign.clone(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                b.contexts().clone(),
+            );
+            assert_eq!(rec_err.err(), Some(expected_mismatch.clone()));
+
+            let mut b_rec = Coordinator::recover(
+                b.store().clone(),
+                InMemoryPatternCatalog::new(),
+                DurableAckWorker::default(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                b.contexts().clone(),
+            )
+            .ok()?;
+            *b_rec.worker_mut() = foreign.clone();
+            assert_eq!(b_rec.tick(), Err(expected_mismatch.clone()));
+            assert_eq!(b_rec.request_cancel(j1), Err(expected_mismatch.clone()));
+            assert_eq!(b_rec.mark_in_doubt(j1), Err(expected_mismatch));
+            assert!(b_rec.worker().unacked.is_some());
+            assert_eq!(b_rec.worker().acked_jobs, vec![j1]);
+            assert_eq!(b_rec.worker().cancelled, Vec::new());
+
+            let mut unstarted = Coordinator::new(
+                InMemoryEventLogStore::new(),
+                InMemoryPatternCatalog::new(),
+                foreign.clone(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            let expected_unstarted =
+                RuntimeError::WorkerSessionMismatch { expected: None, actual: binding_a };
+            assert_eq!(unstarted.tick(), Err(expected_unstarted.clone()));
+            assert_eq!(
+                unstarted.start_session(
+                    SessionId::const_new::<99>(),
+                    wf.clone(),
+                    Context::empty(),
+                    tag,
+                ),
+                Err(expected_unstarted)
+            );
+
+            let mut a_rec = Coordinator::recover(
+                a.store().clone(),
+                InMemoryPatternCatalog::new(),
+                foreign,
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                a.contexts().clone(),
+            )
+            .ok()?;
+            assert_eq!(a_rec.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            let TickOutcome::Completed(tokens) = a_rec.tick().ok()? else {
+                return None;
+            };
+            assert_eq!(
+                a_rec.contexts().get(*tokens.first()?.data())?.items(),
+                &["goal-A".to_owned(), "result-A".to_owned()]
+            );
+            assert_eq!(
+                ExecutionState::replay_with_contexts(a_rec.store().accepted(), a_rec.contexts())
+                    .map(|st| st.view().root_exit_tokens()),
+                Ok(tokens)
+            );
+        }
         Some(())
     })();
     assert_eq!(checked, Some(()));

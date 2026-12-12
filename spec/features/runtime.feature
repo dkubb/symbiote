@@ -218,3 +218,14 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       Then Coordinator::recover redelivers WorkerPort::send_cancel before the first tick polls queued work so the retained worker emits CancelAcknowledged and JobCancelled without executing the Job
       And repeating Coordinator::recover across multiple restarts remains idempotent with zero duplicate reports or refused EventIds
       And when a retained WorkerPort already buffered WorkerReport::Succeeded before the crash, redelivering send_cancel preserves that buffered terminal report so ticking completes the Session
+
+  Rule: Coordinator binds retaining WorkerPorts to a durable SessionBinding and rejects cross-Session reuse
+
+    @RT-22
+    Scenario: Coordinator rejects mismatched retained WorkerPorts across recovery, start_session, and worker_mut replacement without consuming foreign reports
+      Given two distinct Sessions A and B whose Jobs both start at JobId 1, with either distinct SessionIds or equal SessionIds and distinct initial Contexts
+      When Session A retains an unacknowledged WorkerReport::Succeeded for JobId 1 on a WorkerPort bound to Session A
+      Then Coordinator::recover for Session B fails closed with WorkerSessionMismatch without polling, cancelling, or acknowledging Session A's WorkerPort
+      And replacing Session B's WorkerPort via worker_mut with Session A's WorkerPort causes tick, request_cancel, and mark_in_doubt to fail closed with WorkerSessionMismatch
+      And attaching Session A's WorkerPort to an unstarted Coordinator fails closed on start_session and tick without mutating Session A's WorkerPort
+      And recovering Session A with its own retained WorkerPort still consumes and completes Session A with replay parity

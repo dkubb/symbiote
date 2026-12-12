@@ -54,7 +54,8 @@ pub(crate) fn start_session_with_retries<Item, P, W, E, R>(
     store_faults_recovered: &mut usize,
 ) -> Result<(), SimError>
 where
-    Item: Clone + Eq,
+    Item: Clone + Eq + core::hash::Hash,
+    W: WorkerPort<Item>,
     E: RuntimeEnv,
 {
     if coord.store().fault_pct().is_zero() {

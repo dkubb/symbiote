@@ -1,6 +1,7 @@
 //! Steppable `Runtime` `Coordinator` wiring kernel, scheduler, and five effect ports.
 
 use core::fmt;
+use core::hash::{Hash, Hasher};
 use std::collections::BTreeSet;
 
 use symbiote_atlas::PatternCatalog;
@@ -10,12 +11,12 @@ use symbiote_kernel::{
     CapabilityId, Command, ExecutionView, Fact, FailureKind, JobId, JobPhase, KernelError,
     KernelToken, ReadyTransition, RetrySafetyEvidence, SessionId, UnmatchedDataToken,
 };
-use symbiote_petri::{GuardTag, WorkflowNet};
+use symbiote_petri::{GuardTag, PortKind, TransitionBody, WorkflowNet};
 use symbiote_scheduler::{
     BlockedCounts, CausalFifoRanker, Ranker, SchedulerPolicy, SessionDisposition, plan_submissions,
 };
 
-use crate::domain::TickKind;
+use crate::domain::{SessionBinding, SessionOriginDigest, TickKind};
 use crate::env::{EnvError, RuntimeEnv};
 use crate::event_store::{ContextStoreSink, EventLogStore, NoopContextSink, StoreError};
 use crate::worker::{DispatchedJob, WorkerError, WorkerPort, WorkerReport};
@@ -178,6 +179,13 @@ pub enum RuntimeError {
     PendingWorkerReport(JobId),
     /// [`WorkerPort::job_ownership`] still reports [`crate::WorkerJobOwnership::Owned`] for this `Job`.
     WorkerStillOwnsJob(JobId),
+    /// Attached [`WorkerPort`] is bound to a different `Session` than this [`Coordinator`].
+    WorkerSessionMismatch {
+        /// Durable [`SessionBinding`] expected by this [`Coordinator`], or `None` if unstarted.
+        expected: Option<SessionBinding>,
+        /// Durable [`SessionBinding`] already bound on the attached [`WorkerPort`].
+        actual: SessionBinding,
+    },
 }
 
 impl fmt::Display for RuntimeError {
@@ -211,6 +219,13 @@ impl fmt::Display for RuntimeError {
             Self::WorkerStillOwnsJob(job) => {
                 write!(f, "worker still owns job {} and cannot be marked in doubt", job.as_u64())
             }
+            Self::WorkerSessionMismatch { expected: Some(expected), actual } => {
+                write!(f, "worker port is bound to {actual}, expected {expected}")
+            }
+            Self::WorkerSessionMismatch { expected: None, actual } => write!(
+                f,
+                "worker port is already bound to {actual}, expected an unbound worker for an unstarted session"
+            ),
         }
     }
 }
@@ -271,6 +286,7 @@ pub struct Coordinator<Item, S, P, W, E, R = CausalFifoRanker, C = NoopContextSi
     pending_report: Option<WorkerReport<Item>>,
     pending_dispatch_failure: Option<JobId>,
     recovered_jobs: BTreeSet<JobId>,
+    session_binding: Option<SessionBinding>,
 }
 
 impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R, NoopContextSink> {
@@ -314,7 +330,15 @@ impl<Item, S, P, W, E, R, C> Coordinator<Item, S, P, W, E, R, C> {
             pending_report: None,
             pending_dispatch_failure: None,
             recovered_jobs: BTreeSet::new(),
+            session_binding: None,
         }
+    }
+
+    /// Return the durable [`SessionBinding`] for this `Session`, or `None` before `StartSession`.
+    #[inline]
+    #[must_use]
+    pub const fn session_binding(&self) -> Option<SessionBinding> {
+        self.session_binding
     }
 
     /// Return a read-only [`ExecutionView`] over the kernel's current state.
@@ -403,6 +427,7 @@ where
         contexts: ContextStore<Item>,
     ) -> Result<Self, RuntimeError>
     where
+        Item: Hash,
         W: WorkerPort<Item>,
     {
         Self::recover_with_context_sink(
@@ -425,13 +450,15 @@ where
 {
     /// Recover a [`Coordinator`] wired with an explicit [`ContextStoreSink`].
     ///
-    /// Idempotently redelivers [`WorkerPort::send_cancel`] for any recovered `Job`
-    /// with an outstanding [`Fact::CancelRequested`] before returning.
+    /// Validates and binds the durable [`SessionBinding`] on `worker` before
+    /// idempotently redelivering [`WorkerPort::send_cancel`] for any recovered
+    /// `Job` with an outstanding [`Fact::CancelRequested`].
     ///
     /// # Errors
     ///
     /// Returns [`RuntimeError`] when snapshot loading, replay validation,
-    /// accepted/rejected disjointness checks, or [`ContextStore`] completeness checks fail.
+    /// accepted/rejected disjointness checks, [`ContextStore`] completeness checks,
+    /// or worker [`SessionBinding`] verification fail.
     pub fn recover_with_context_sink(
         store: S,
         catalog: P,
@@ -442,9 +469,12 @@ where
         context_sink: C,
     ) -> Result<Self, RuntimeError>
     where
+        Item: Hash,
         W: WorkerPort<Item>,
     {
         let persisted = PersistedState::recover(store, &contexts)?;
+        let session_binding = derive_session_binding(persisted.view(), &contexts);
+        verify_or_bind_worker(&mut worker, session_binding)?;
         env.advance_past_state(&persisted.view());
         let recovered_jobs = collect_recovered_active_jobs(persisted.view());
         redeliver_outstanding_cancels(persisted.view(), &mut worker);
@@ -459,6 +489,7 @@ where
             pending_report: None,
             pending_dispatch_failure: None,
             recovered_jobs,
+            session_binding,
         })
     }
 
@@ -476,13 +507,15 @@ where
             .map_err(RuntimeError::Context)
     }
 
-    /// Start a new `Session`, interning `initial_context` and persisting [`Fact::SessionStarted`].
+    /// Start a new `Session`, interning `initial_context`, persisting [`Fact::SessionStarted`],
+    /// and binding [`WorkerPort`] to the resulting durable [`SessionBinding`].
     ///
     /// # Errors
     ///
     /// Returns [`RuntimeError`] if a pending dispatch failure awaits cleanup, `EventLog`
-    /// capacity is exhausted, a buffered [`WorkerReport`] awaits persistence, context
-    /// interning, ID allocation, kernel admission, or persistence fails.
+    /// capacity is exhausted, a buffered [`WorkerReport`] awaits persistence, `worker` is
+    /// already bound to another `Session`, or context interning, ID allocation, kernel
+    /// admission, or persistence fails.
     pub fn start_session(
         &mut self,
         session: SessionId,
@@ -491,17 +524,24 @@ where
         entry_outcome: GuardTag,
     ) -> Result<Accepted<Fact>, RuntimeError>
     where
+        Item: Hash,
+        W: WorkerPort<Item>,
         C: ContextStoreSink<Item>,
     {
         self.ensure_direct_command_ready()?;
-        self.intern_and_persist_context(initial_context).and_then(|initial_context_id| {
-            self.apply_coordinator_command(Command::StartSession {
-                session,
-                workflow,
-                initial_context_id,
-                entry_outcome,
-            })
-        })
+        verify_or_bind_worker(&mut self.worker, self.session_binding)?;
+        let accepted =
+            self.intern_and_persist_context(initial_context).and_then(|initial_context_id| {
+                self.apply_coordinator_command(Command::StartSession {
+                    session,
+                    workflow,
+                    initial_context_id,
+                    entry_outcome,
+                })
+            })?;
+        self.session_binding = derive_session_binding(self.persisted.view(), &self.contexts);
+        verify_or_bind_worker(&mut self.worker, self.session_binding)?;
+        Ok(accepted)
     }
 
     /// Issue a cooperative cancellation signal on `job`, persisting [`Fact::CancelRequested`]
@@ -510,13 +550,14 @@ where
     /// # Errors
     ///
     /// Returns [`RuntimeError`] if a pending dispatch failure awaits cleanup, `EventLog`
-    /// capacity is exhausted, a buffered [`WorkerReport`] awaits persistence, or ID
-    /// allocation, kernel admission, or persistence fails.
+    /// capacity is exhausted, a buffered [`WorkerReport`] awaits persistence, `worker` is
+    /// bound to another `Session`, or ID allocation, kernel admission, or persistence fails.
     pub fn request_cancel(&mut self, job: JobId) -> Result<Accepted<Fact>, RuntimeError>
     where
         W: WorkerPort<Item>,
     {
         self.ensure_direct_command_ready()?;
+        verify_or_bind_worker(&mut self.worker, self.session_binding)?;
         self.apply_coordinator_command(Command::RequestCancel { job })
             .inspect(|_| self.worker.send_cancel(job))
     }
@@ -530,14 +571,16 @@ where
     /// # Errors
     ///
     /// Returns [`RuntimeError`] if a pending dispatch failure awaits cleanup, `EventLog`
-    /// capacity is exhausted, a buffered [`WorkerReport`] awaits persistence,
-    /// [`WorkerPort::job_ownership`] still reports [`crate::WorkerJobOwnership::Owned`]
-    /// for `job`, or ID allocation, kernel admission, or persistence fails.
+    /// capacity is exhausted, a buffered [`WorkerReport`] awaits persistence, `worker` is
+    /// bound to another `Session`, [`WorkerPort::job_ownership`] still reports
+    /// [`crate::WorkerJobOwnership::Owned`] for `job`, or ID allocation, kernel admission,
+    /// or persistence fails.
     pub fn mark_in_doubt(&mut self, job: JobId) -> Result<Accepted<Fact>, RuntimeError>
     where
         W: WorkerPort<Item>,
     {
         self.ensure_direct_command_ready()?;
+        verify_or_bind_worker(&mut self.worker, self.session_binding)?;
         if self.worker.job_ownership(job).is_owned() {
             return Err(RuntimeError::WorkerStillOwnsJob(job));
         }
@@ -677,6 +720,8 @@ where
     /// Returns [`RuntimeError`] when persistence, identifier allocation, context
     /// derivation, or worker dispatch fails.
     pub fn tick(&mut self) -> Result<TickOutcome, RuntimeError> {
+        verify_or_bind_worker(&mut self.worker, self.session_binding)?;
+
         if let Some(job) = self.pending_dispatch_failure {
             let accepted = self.apply_coordinator_command(Command::ReportFailure {
                 job,
@@ -930,6 +975,168 @@ fn redeliver_outstanding_cancels<Item, W: WorkerPort<Item>>(
     }
 }
 
+struct Fnv1a128Hasher {
+    state: u128,
+}
+
+impl Fnv1a128Hasher {
+    const OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+
+    const fn new() -> Self {
+        Self { state: Self::OFFSET_BASIS }
+    }
+
+    fn feed_bytes(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.state ^= u128::from(byte);
+            self.state = self.state.wrapping_mul(Self::PRIME);
+        }
+    }
+
+    fn feed_u8(&mut self, value: u8) {
+        self.feed_bytes(&[value]);
+    }
+
+    fn feed_u16(&mut self, value: u16) {
+        self.feed_bytes(&value.to_le_bytes());
+    }
+
+    fn feed_u64(&mut self, value: u64) {
+        self.feed_bytes(&value.to_le_bytes());
+    }
+
+    fn feed_len(&mut self, len: usize) {
+        self.feed_u64(u64::try_from(len).unwrap_or(u64::MAX));
+    }
+
+    const fn finish_digest(&self) -> SessionOriginDigest {
+        SessionOriginDigest::from_u128(self.state)
+    }
+}
+
+impl Hasher for Fnv1a128Hasher {
+    fn finish(&self) -> u64 {
+        self.finish_digest().low()
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        self.feed_bytes(bytes);
+    }
+
+    fn write_usize(&mut self, i: usize) {
+        self.feed_len(i);
+    }
+}
+
+fn hash_workflow_net(hasher: &mut Fnv1a128Hasher, workflow: &WorkflowNet<CapabilityId, GuardTag>) {
+    hasher.feed_u16(*workflow.entry().as_inner());
+    hasher.feed_u16(*workflow.exit().as_inner());
+    hasher.feed_len(workflow.terminals().len());
+    for place in workflow.terminals() {
+        hasher.feed_u16(*place.as_inner());
+    }
+    hasher.feed_len(workflow.net().places().len());
+    for place in workflow.net().places() {
+        hasher.feed_u16(*place.as_inner());
+    }
+    hasher.feed_len(workflow.net().transitions().len());
+    for transition in workflow.net().transitions() {
+        hasher.feed_u16(*transition.id().as_inner());
+        hasher.feed_len(transition.inputs().len());
+        for port in transition.inputs() {
+            hasher.feed_u16(*port.place().as_inner());
+            let kind_tag = match port.kind() {
+                PortKind::Dependency => 0u8,
+                PortKind::Control => 1u8,
+            };
+            hasher.feed_u8(kind_tag);
+            match port.guard() {
+                None => hasher.feed_u8(0),
+                Some(tag) => {
+                    hasher.feed_u8(1);
+                    hasher.feed_u16(*tag.as_inner());
+                }
+            }
+        }
+        hasher.feed_len(transition.outputs().len());
+        for place in transition.outputs() {
+            hasher.feed_u16(*place.as_inner());
+        }
+        match transition.body() {
+            TransitionBody::Atomic(cap) => {
+                hasher.feed_u8(0);
+                hasher.feed_u16(cap.as_u16());
+            }
+            TransitionBody::Composite(child) => {
+                hasher.feed_u8(1);
+                hash_workflow_net(hasher, child);
+            }
+        }
+    }
+}
+
+fn derive_session_binding<Item: Hash>(
+    view: ExecutionView<'_>,
+    contexts: &ContextStore<Item>,
+) -> Option<SessionBinding> {
+    for accepted in view.event_log().accepted() {
+        if let Fact::SessionStarted {
+            session, workflow, initial_context_id, entry_outcome, ..
+        } = accepted.payload()
+        {
+            let initial_context = contexts.get(*initial_context_id)?;
+            let mut hasher = Fnv1a128Hasher::new();
+            hasher.feed_bytes(b"symbiote:session-binding:v1");
+            hasher.feed_u16(*accepted.id().producer());
+            hasher.feed_u64(*accepted.id().seq());
+            hasher.feed_u64(session.as_u64());
+            hasher.feed_u16(*entry_outcome.as_inner());
+            hasher.feed_u64(*initial_context_id.as_inner());
+            hasher.feed_len(initial_context.items().len());
+            for (idx, item) in initial_context.items().iter().enumerate() {
+                hasher.feed_len(idx);
+                item.hash(&mut hasher);
+                hasher.feed_u8(0xff);
+            }
+            hash_workflow_net(&mut hasher, workflow);
+            return Some(SessionBinding::new(*session, hasher.finish_digest()));
+        }
+    }
+    None
+}
+
+fn verify_or_bind_worker<Item, W: WorkerPort<Item>>(
+    worker: &mut W,
+    expected: Option<SessionBinding>,
+) -> Result<(), RuntimeError> {
+    match expected {
+        None => {
+            if let Some(actual) = worker.session_binding() {
+                return Err(RuntimeError::WorkerSessionMismatch { expected: None, actual });
+            }
+            Ok(())
+        }
+        Some(expected_binding) => {
+            if let Err(actual) = worker.bind_session(expected_binding) {
+                return Err(RuntimeError::WorkerSessionMismatch {
+                    expected: Some(expected_binding),
+                    actual,
+                });
+            }
+            if let Some(actual) = worker.session_binding()
+                && actual != expected_binding
+            {
+                return Err(RuntimeError::WorkerSessionMismatch {
+                    expected: Some(expected_binding),
+                    actual,
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
 fn verify_recovered_contexts<Item>(
     view: ExecutionView<'_>,
     contexts: &ContextStore<Item>,
@@ -1086,7 +1293,9 @@ mod tests {
     };
 
     use super::{COORDINATOR_PRODUCER, Coordinator, RuntimeError, TickOutcome, WORKER_PRODUCER};
-    use crate::domain::{TickKind, WorkerJobOwnership};
+    use crate::domain::{
+        SessionBinding, SessionOriginDigest, TickKind, WorkerJobOwnership, WorkerSessionSlot,
+    };
     use crate::env::{DeterministicEnv, EnvError};
     use crate::event_store::{EventLogSnapshot, EventLogStore, InMemoryEventLogStore, StoreError};
     use crate::worker::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};
@@ -1182,6 +1391,23 @@ mod tests {
                     RuntimeError::PendingDispatchFailure(JobId::const_new::<1>()),
                     RuntimeError::PendingWorkerReport(JobId::const_new::<2>()),
                     RuntimeError::WorkerStillOwnsJob(JobId::const_new::<3>()),
+                    RuntimeError::WorkerSessionMismatch {
+                        expected: Some(SessionBinding::new(
+                            SessionId::const_new::<1>(),
+                            SessionOriginDigest::from_bytes(b"expected"),
+                        )),
+                        actual: SessionBinding::new(
+                            SessionId::const_new::<2>(),
+                            SessionOriginDigest::from_bytes(b"actual"),
+                        ),
+                    },
+                    RuntimeError::WorkerSessionMismatch {
+                        expected: None,
+                        actual: SessionBinding::new(
+                            SessionId::const_new::<2>(),
+                            SessionOriginDigest::from_bytes(b"actual"),
+                        ),
+                    },
                 ];
                 for err in cases {
                     assert_eq!(err.clone(), err);
@@ -3148,6 +3374,7 @@ mod tests {
                     pending_report: None,
                     pending_dispatch_failure: None,
                     recovered_jobs: BTreeSet::new(),
+                    session_binding: None,
                 };
                 let tag = GuardTag::const_new::<1>();
                 let j1 = JobId::const_new::<1>();
@@ -3433,6 +3660,7 @@ mod tests {
                     pending_report: None,
                     pending_dispatch_failure: None,
                     recovered_jobs: BTreeSet::new(),
+                    session_binding: None,
                 };
                 let init_ctx = Context::try_new(vec!["goal".to_owned()]).ok()?;
                 assert_eq!(
@@ -3461,6 +3689,7 @@ mod tests {
                     pending_report: None,
                     pending_dispatch_failure: None,
                     recovered_jobs: BTreeSet::new(),
+                    session_binding: None,
                 };
                 atomic_coord
                     .start_session(SessionId::const_new::<2>(), wf.clone(), init_ctx.clone(), tag)
@@ -3488,6 +3717,7 @@ mod tests {
                     pending_report: None,
                     pending_dispatch_failure: None,
                     recovered_jobs: BTreeSet::new(),
+                    session_binding: None,
                 };
                 comp_coord
                     .start_session(SessionId::const_new::<3>(), comp_wf, init_ctx, tag)
@@ -3526,6 +3756,7 @@ mod tests {
                     pending_report: None,
                     pending_dispatch_failure: None,
                     recovered_jobs: BTreeSet::new(),
+                    session_binding: None,
                 };
                 coord.start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag).ok()?;
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
@@ -3884,10 +4115,12 @@ mod tests {
 
         #[derive(Debug, Default, Clone)]
         struct DurableMockWorker {
+            session: WorkerSessionSlot,
             in_flight: BTreeSet<JobId>,
             reports: VecDeque<WorkerReport<String>>,
             unacked: Option<WorkerReport<String>>,
             acked: Vec<JobId>,
+            cancelled: Vec<JobId>,
         }
 
         impl WorkerPort<String> for DurableMockWorker {
@@ -3896,7 +4129,9 @@ mod tests {
                 Ok(())
             }
 
-            fn send_cancel(&mut self, _job: JobId) {}
+            fn send_cancel(&mut self, job: JobId) {
+                self.cancelled.push(job);
+            }
 
             fn poll_report(&mut self) -> Option<WorkerReport<String>> {
                 if let Some(report) = self.unacked.take() {
@@ -3933,6 +4168,14 @@ mod tests {
                 } else {
                     WorkerJobOwnership::Unknown
                 }
+            }
+
+            fn session_binding(&self) -> Option<SessionBinding> {
+                self.session.binding()
+            }
+
+            fn bind_session(&mut self, binding: SessionBinding) -> Result<(), SessionBinding> {
+                self.session.bind_or_verify(binding)
             }
         }
 
@@ -4750,6 +4993,149 @@ mod tests {
                 })();
                 assert_eq!(checked, Some(()));
             }
+
+            type DurableCoord = Coordinator<
+                String,
+                InMemoryEventLogStore,
+                InMemoryPatternCatalog<CapabilityId, GuardTag>,
+                DurableMockWorker,
+                DeterministicEnv,
+            >;
+
+            fn make_running_durable_session(
+                session: SessionId,
+                goal: &str,
+            ) -> Option<DurableCoord> {
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                let mut coord = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::new(),
+                    DurableMockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::new(),
+                );
+                drop(
+                    coord
+                        .start_session(
+                            session,
+                            wf,
+                            Context::try_new(vec![goal.to_owned()]).ok()?,
+                            tag,
+                        )
+                        .ok()?,
+                );
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                Some(coord)
+            }
+
+            #[test]
+            fn rejects_cross_session_worker_across_recover_worker_mut_and_unstarted_coord() {
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let tag = GuardTag::const_new::<1>();
+                    let j1 = JobId::const_new::<1>();
+
+                    // Exercise both distinct SessionIds (41 vs 42) and equal SessionIds (42 vs 42)
+                    // with different initial Contexts.
+                    for session_a in [SessionId::const_new::<41>(), SessionId::const_new::<42>()] {
+                        let mut a = make_running_durable_session(session_a, "goal-A")?;
+                        a.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                            job: j1,
+                            outcome: tag,
+                            context_delta: vec!["result-A".to_owned()],
+                            expansion: None,
+                        });
+                        assert!(matches!(
+                            a.worker_mut().poll_durable_report(),
+                            Some(WorkerReport::Succeeded { job, .. }) if job == j1
+                        ));
+                        let binding_a = a.session_binding()?;
+                        assert_eq!(a.worker().session_binding(), Some(binding_a));
+
+                        let mut b =
+                            make_running_durable_session(SessionId::const_new::<42>(), "goal-B")?;
+                        drop(b.request_cancel(j1).ok()?);
+                        let binding_b = b.session_binding()?;
+                        assert_ne!(binding_a, binding_b);
+
+                        let foreign_worker = a.worker().clone();
+                        let expected_mismatch = RuntimeError::WorkerSessionMismatch {
+                            expected: Some(binding_b),
+                            actual: binding_a,
+                        };
+                        let mismatch = Coordinator::recover(
+                            b.store().clone(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            foreign_worker.clone(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            b.contexts().clone(),
+                        );
+                        assert_eq!(mismatch.err(), Some(expected_mismatch.clone()));
+
+                        let mut b_rec = Coordinator::recover(
+                            b.store().clone(),
+                            InMemoryPatternCatalog::new(),
+                            DurableMockWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            b.contexts().clone(),
+                        )
+                        .ok()?;
+                        *b_rec.worker_mut() = foreign_worker.clone();
+                        assert_eq!(b_rec.tick(), Err(expected_mismatch.clone()));
+                        assert_eq!(b_rec.request_cancel(j1), Err(expected_mismatch.clone()));
+                        assert_eq!(b_rec.mark_in_doubt(j1), Err(expected_mismatch));
+                        assert!(b_rec.worker().unacked.is_some());
+                        assert_eq!(b_rec.worker().acked, vec![j1]);
+                        assert_eq!(b_rec.worker().cancelled, Vec::new());
+
+                        let mut unstarted = Coordinator::new(
+                            InMemoryEventLogStore::new(),
+                            InMemoryPatternCatalog::new(),
+                            foreign_worker.clone(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::new(),
+                        );
+                        let expected_unstarted = RuntimeError::WorkerSessionMismatch {
+                            expected: None,
+                            actual: binding_a,
+                        };
+                        assert_eq!(unstarted.tick(), Err(expected_unstarted.clone()));
+                        assert_eq!(
+                            unstarted.start_session(
+                                SessionId::const_new::<99>(),
+                                wf.clone(),
+                                Context::empty(),
+                                tag,
+                            ),
+                            Err(expected_unstarted)
+                        );
+
+                        let mut a_rec = Coordinator::recover(
+                            a.store().clone(),
+                            InMemoryPatternCatalog::new(),
+                            foreign_worker,
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            a.contexts().clone(),
+                        )
+                        .ok()?;
+                        assert_eq!(a_rec.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        assert_eq!(a_rec.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+                        assert_eq!(a_rec.worker().acked, vec![j1, j1]);
+                    }
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
         }
     }
 }
@@ -4770,13 +5156,14 @@ mod proptests {
     use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
     use super::{Coordinator, RuntimeError, TickOutcome};
-    use crate::domain::{TickKind, WorkerJobOwnership};
+    use crate::domain::{SessionBinding, TickKind, WorkerJobOwnership, WorkerSessionSlot};
     use crate::env::DeterministicEnv;
     use crate::event_store::{EventLogSnapshot, EventLogStore, InMemoryEventLogStore, StoreError};
     use crate::worker::{DispatchedJob, WorkerError, WorkerPort, WorkerReport};
 
     #[derive(Default, Clone)]
     struct PropDurableWorker {
+        session: WorkerSessionSlot,
         reports: VecDeque<WorkerReport<u16>>,
         unacked: Option<WorkerReport<u16>>,
         owned: bool,
@@ -4828,6 +5215,14 @@ mod proptests {
             } else {
                 WorkerJobOwnership::Unknown
             }
+        }
+
+        fn session_binding(&self) -> Option<SessionBinding> {
+            self.session.binding()
+        }
+
+        fn bind_session(&mut self, binding: SessionBinding) -> Result<(), SessionBinding> {
+            self.session.bind_or_verify(binding)
         }
     }
 
@@ -5664,6 +6059,67 @@ mod proptests {
                             prop_assert!(coord.worker().cancelled.iter().all(|id| *id == j1));
                             spy = core::mem::take(coord.worker_mut());
                         }
+                    }
+                }
+
+                #[test]
+                fn rejects_retained_worker_from_distinct_session_origin(
+                    sid_a_raw in 1u64..=100,
+                    sid_b_raw in 1u64..=100,
+                    goal_a in any::<u16>(),
+                    goal_b in any::<u16>(),
+                ) {
+                    prop_assume!(sid_a_raw != sid_b_raw || goal_a != goal_b);
+                    if let (Ok(sid_a), Ok(sid_b), Ok(wf), Ok(ctx_a), Ok(ctx_b)) = (
+                        SessionId::try_new(sid_a_raw),
+                        SessionId::try_new(sid_b_raw),
+                        sequence(vec![CapabilityId::const_new::<1>()]),
+                        Context::try_new(vec![goal_a]),
+                        Context::try_new(vec![goal_b]),
+                    ) {
+                        let tag = GuardTag::const_new::<1>();
+                        let mut a = Coordinator::new(
+                            InMemoryEventLogStore::new(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            PropDurableWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::<u16>::new(),
+                        );
+                        prop_assert!(a.start_session(sid_a, wf.clone(), ctx_a, tag).is_ok());
+
+                        let mut b = Coordinator::new(
+                            InMemoryEventLogStore::new(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            PropDurableWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::<u16>::new(),
+                        );
+                        prop_assert!(b.start_session(sid_b, wf, ctx_b, tag).is_ok());
+
+                        let expected_a = a.session_binding();
+                        let expected_b = b.session_binding();
+                        prop_assert!(expected_a.is_some());
+                        prop_assert!(expected_b.is_some());
+                        prop_assert_ne!(expected_a, expected_b);
+
+                        let foreign = a.worker().clone();
+                        let rec_err = Coordinator::recover(
+                            b.store().clone(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            foreign,
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            b.contexts().clone(),
+                        );
+                        prop_assert_eq!(
+                            rec_err.err(),
+                            expected_a.map(|actual| RuntimeError::WorkerSessionMismatch {
+                                expected: expected_b,
+                                actual,
+                            })
+                        );
                     }
                 }
             }
