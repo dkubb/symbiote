@@ -15,6 +15,13 @@ use vstd::prelude::View;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ProducerId(u16);
 
+/// Per-producer sequence number in `1..=9223372036854775807` (`1..=i64::MAX`).
+///
+/// Zero is invalid. Values above `i64::MAX` are invalid.
+#[verin::domain(1..=9223372036854775807)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LocalSeq(u64);
+
 verin::verus! {
     impl ProducerId {
         /// Return the underlying raw `u16` value in `1..=65535`.
@@ -28,6 +35,35 @@ verin::verus! {
             *self.as_inner()
         }
     }
+
+    impl LocalSeq {
+        /// Return the underlying raw `u64` value in `1..=9223372036854775807`.
+        #[inline]
+        #[must_use]
+        pub const fn as_u64(self) -> (out: u64)
+            ensures
+                out == self@,
+                1 <= out && out <= 9_223_372_036_854_775_807,
+        {
+            *self.as_inner()
+        }
+
+        /// Return the next sequence number, or `None` at `i64::MAX`.
+        #[inline]
+        #[must_use]
+        pub fn next(self) -> (out: Option<Self>)
+            ensures
+                out matches Some(n) ==> (n@ == self@ + 1 && n@ <= 9_223_372_036_854_775_807),
+                out is None ==> self@ == 9_223_372_036_854_775_807,
+        {
+            let raw = self.as_u64();
+            if raw < 9_223_372_036_854_775_807 {
+                Self::try_new(raw + 1).ok()
+            } else {
+                None
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -38,7 +74,7 @@ mod tests {
 
     use proptest::prelude::*;
 
-    use super::ProducerId;
+    use super::{LocalSeq, ProducerId};
 
     #[test]
     fn producer_id_accepts_bounds_and_rejects_zero() {
@@ -89,5 +125,48 @@ mod tests {
         fn producer_id_round_trips_nonzero_u16(raw in 1u16..=u16::MAX) {
             prop_assert_eq!(ProducerId::try_new(raw).map(ProducerId::as_u16), Ok(raw));
         }
+
+        #[test]
+        fn local_seq_round_trips_positive_i64_range(raw in 1u64..=9_223_372_036_854_775_807u64) {
+            prop_assert_eq!(LocalSeq::try_new(raw).map(LocalSeq::as_u64), Ok(raw));
+        }
+    }
+
+    #[test]
+    fn local_seq_enforces_bounds_and_increments() {
+        const FIRST: LocalSeq = LocalSeq::const_new::<1>();
+        const SECOND: LocalSeq = LocalSeq::const_new::<2>();
+        const MAX_SEQ: LocalSeq = LocalSeq::const_new::<9_223_372_036_854_775_807>();
+
+        assert!(LocalSeq::try_new(0).is_err());
+        assert!(LocalSeq::try_new(9_223_372_036_854_775_808).is_err());
+        assert_eq!(LocalSeq::try_new(1), Ok(FIRST));
+        assert_eq!(FIRST.as_u64(), 1);
+        assert_eq!(FIRST.next(), Some(SECOND));
+        assert_eq!(MAX_SEQ.next(), None);
+        assert_eq!(FIRST.cmp(&MAX_SEQ), std::cmp::Ordering::Less);
+        assert_ne!(format!("{FIRST:?}"), "");
+        assert_eq!("1".parse::<LocalSeq>(), Ok(FIRST));
+        assert!("0".parse::<LocalSeq>().is_err());
+        assert!("bad".parse::<LocalSeq>().is_err());
+
+        let mut hasher_a = DefaultHasher::new();
+        FIRST.hash(&mut hasher_a);
+        let mut hasher_b = DefaultHasher::new();
+        LocalSeq::const_new::<1>().hash(&mut hasher_b);
+        assert_eq!(hasher_a.finish(), hasher_b.finish());
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn local_seq_serde_round_trips_and_rejects_out_of_bounds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let seq = LocalSeq::try_new(99)?;
+        let json = serde_json::to_string(&seq)?;
+        let decoded: LocalSeq = serde_json::from_str(&json)?;
+        assert_eq!(decoded, seq);
+        assert!(serde_json::from_str::<LocalSeq>("0").is_err());
+        assert!(serde_json::from_str::<LocalSeq>("9223372036854775808").is_err());
+        Ok(())
     }
 }
