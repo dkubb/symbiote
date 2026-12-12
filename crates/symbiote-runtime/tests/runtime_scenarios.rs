@@ -1945,4 +1945,77 @@ mod durable_persistence_scenarios {
         })();
         assert_eq!(checked, Some(()));
     }
+
+    /// Bound to `spec/features/runtime.feature` (`@RT-17`).
+    #[test]
+    fn rt_17_append_only_context_log_recovers_mid_flight_without_snapshot_save() {
+        let dir = TempSessionDir::new("context-log-midflight");
+        let checked = (|| -> Option<()> {
+            let wf = sequence(vec![CapabilityId::const_new::<1>(), CapabilityId::const_new::<2>()])
+                .ok()?;
+            let init_ctx = Context::try_new(vec!["goal".to_owned()]).ok()?;
+            let tag = GuardTag::const_new::<1>();
+
+            let persistence = SessionPersistence::open(dir.path()).ok()?;
+            let (ctx_log, contexts) = persistence.open_context_log::<String>().ok()?;
+            let mut before = Coordinator::with_context_sink(
+                persistence.open_event_log().ok()?,
+                InMemoryPatternCatalog::new(),
+                ScriptedWorker::default(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                contexts,
+                ctx_log,
+            );
+            before.start_session(SessionId::const_new::<21>(), wf, init_ctx, tag).ok()?;
+            assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            let j1 = JobId::const_new::<1>();
+            before.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+            before.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                job: j1,
+                outcome: tag,
+                context_delta: vec!["phase-1".to_owned()],
+                expansion: None,
+            });
+            assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            // Crash immediately WITHOUT ever calling save_contexts: contexts.jsonl already has ContextId 1 & 2!
+            drop(before);
+
+            let (reopened_ctx_log, reopened_contexts) =
+                persistence.open_context_log::<String>().ok()?;
+            let mut after = Coordinator::recover_with_context_sink(
+                persistence.open_event_log().ok()?,
+                InMemoryPatternCatalog::new(),
+                ScriptedWorker::default(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                reopened_contexts,
+                reopened_ctx_log,
+            )
+            .ok()?;
+            assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            let j2 = JobId::const_new::<2>();
+            after.worker_mut().reports.push_back(WorkerReport::Started { job: j2 });
+            after.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                job: j2,
+                outcome: tag,
+                context_delta: vec!["phase-2".to_owned()],
+                expansion: None,
+            });
+            assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            let items = match after.tick().ok()? {
+                TickOutcome::Completed(toks) => {
+                    after.contexts().get(*toks.first()?.data())?.items().to_vec()
+                }
+                _ => return None,
+            };
+            assert_eq!(items, vec!["goal".to_owned(), "phase-1".to_owned(), "phase-2".to_owned()]);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
 }

@@ -10,7 +10,7 @@ use symbiote_context::{Context, ContextId, ContextStore};
 use symbiote_event_log::{Accepted, CausalDepth, DEFAULT_MAX_EVENTS, EventId, EventLog};
 use symbiote_kernel::Fact;
 
-use crate::event_store::{EventLogSnapshot, EventLogStore, StoreError};
+use crate::event_store::{ContextStoreSink, EventLogSnapshot, EventLogStore, StoreError};
 
 /// File name of the append-only JSONL `EventLog` inside a `Session` directory.
 pub const EVENT_LOG_FILE_NAME: &str = "event_log.jsonl";
@@ -18,8 +18,17 @@ pub const EVENT_LOG_FILE_NAME: &str = "event_log.jsonl";
 /// File name of the atomic JSON `ContextStore` snapshot inside a `Session` directory.
 pub const CONTEXTS_FILE_NAME: &str = "contexts.json";
 
+/// File name of the append-only JSONL `ContextStore` log inside a `Session` directory.
+pub const CONTEXT_LOG_FILE_NAME: &str = "contexts.jsonl";
+
 /// Maximum permitted serialized line length (in bytes, including `\n`) in `event_log.jsonl`.
 pub const MAX_EVENT_LOG_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum permitted serialized line length (in bytes, including `\n`) in `contexts.jsonl`.
+pub const MAX_CONTEXT_LOG_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum permitted stored [`Context`] entry count in `contexts.jsonl`.
+pub const MAX_CONTEXT_LOG_ENTRIES: usize = DEFAULT_MAX_EVENTS;
 
 /// Maximum permitted serialized file size (in bytes) for `contexts.json`.
 pub const MAX_CONTEXTS_FILE_BYTES: usize = 64 * 1024 * 1024;
@@ -664,9 +673,252 @@ fn load_context_store_with_limit<Item: serde::de::DeserializeOwned>(
     })
 }
 
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ContextLogLineRef<'a, Item> {
+    Entry { id: ContextId, context: &'a Context<Item> },
+    Watermark { next_id: Option<ContextId> },
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum ContextLogLine<Item> {
+    Entry { id: ContextId, context: Context<Item> },
+    Watermark { next_id: Option<ContextId> },
+}
+
+/// Durable append-only JSONL [`ContextStoreSink`] backed by `<session_dir>/contexts.jsonl`.
+///
+/// Holds an exclusive OS file lock for its lifetime, appends each newly interned
+/// `(ContextId, Context)` in O(1) I/O per step with [`File::sync_data`], and rolls
+/// back or poisons on write failure so referencing `Fact`s never outrun durable
+/// context persistence.
+#[derive(Debug)]
+pub struct FileContextLog {
+    dir: PathBuf,
+    path: PathBuf,
+    file: File,
+    committed_len: u64,
+    poisoned_reason: Option<String>,
+    max_line_bytes: usize,
+    max_entries: usize,
+    persisted_ids: BTreeSet<ContextId>,
+}
+
+impl FileContextLog {
+    /// Open or initialize `<dir>/contexts.jsonl` with an exclusive OS file lock and
+    /// replay all persisted entries into a restored [`ContextStore`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Backend`] when `dir` is invalid, another writer holds
+    /// the lock, I/O fails, or existing log content fails validation.
+    pub fn open<Item: serde::de::DeserializeOwned>(
+        dir: impl AsRef<Path>,
+    ) -> Result<(Self, ContextStore<Item>), StoreError> {
+        let dir = dir.as_ref().to_path_buf();
+        ensure_session_dir(&dir)?;
+        let path = dir.join(CONTEXT_LOG_FILE_NAME);
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&path)
+            .map_err(|err| io_backend_error("open context log", &path, &err))?;
+        acquire_exclusive_lock(&file, &path)?;
+        sync_dir(&dir)?;
+        let (store, persisted_ids, committed_len) = parse_context_log_reader::<_, Item>(
+            BufReader::new(&file),
+            &path,
+            MAX_CONTEXT_LOG_LINE_BYTES,
+            MAX_CONTEXT_LOG_ENTRIES,
+        )?;
+        Ok((
+            Self {
+                dir,
+                path,
+                file,
+                committed_len,
+                poisoned_reason: None,
+                max_line_bytes: MAX_CONTEXT_LOG_LINE_BYTES,
+                max_entries: MAX_CONTEXT_LOG_ENTRIES,
+                persisted_ids,
+            },
+            store,
+        ))
+    }
+
+    fn ensure_not_poisoned(&self) -> Result<(), StoreError> {
+        if let Some(reason) = &self.poisoned_reason {
+            return Err(StoreError::Backend(format!("context log is poisoned: {reason}")));
+        }
+        Ok(())
+    }
+
+    fn append_with_op(
+        &mut self,
+        expected_len: usize,
+        write_op: impl FnOnce(&mut File) -> io::Result<()>,
+    ) -> Result<(), StoreError> {
+        match append_with_rollback(&mut self.file, self.committed_len, &self.path, write_op) {
+            Ok(()) => {
+                self.committed_len = self
+                    .committed_len
+                    .saturating_add(u64::try_from(expected_len).unwrap_or(u64::MAX));
+                Ok(())
+            }
+            Err(AppendRollbackError::RolledBack(err)) => Err(err),
+            Err(AppendRollbackError::Poisoned(err)) => {
+                self.poisoned_reason = Some(err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    /// Durably record an explicit `next_id` allocation watermark in `contexts.jsonl`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Backend`] when the log is poisoned or disk persistence fails.
+    pub fn persist_watermark(&mut self, next_id: Option<ContextId>) -> Result<(), StoreError> {
+        self.ensure_not_poisoned()?;
+        let line = encode_jsonl_line(
+            &ContextLogLineRef::<()>::Watermark { next_id },
+            self.max_line_bytes,
+        )?;
+        self.append_with_op(line.len(), |file| {
+            file.write_all(&line).and_then(|()| file.sync_data())
+        })
+    }
+
+    /// Borrow the owning `Session` directory path.
+    #[inline]
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Borrow the full path to `contexts.jsonl`.
+    #[inline]
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Return the number of distinct [`ContextId`] entries durably persisted in this log.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.persisted_ids.len()
+    }
+
+    /// Return `true` when zero context entries have been persisted.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.persisted_ids.is_empty()
+    }
+
+    /// Return `true` when a failed write rollback poisoned this log against further writes.
+    #[inline]
+    #[must_use]
+    pub const fn is_poisoned(&self) -> bool {
+        self.poisoned_reason.is_some()
+    }
+}
+
+impl<Item: serde::Serialize> ContextStoreSink<Item> for FileContextLog {
+    fn persist_context(
+        &mut self,
+        id: ContextId,
+        context: &Context<Item>,
+    ) -> Result<(), StoreError> {
+        self.ensure_not_poisoned()?;
+        if self.persisted_ids.contains(&id) {
+            return Err(StoreError::Backend(format!(
+                "context id {id} is already persisted in `{}`",
+                self.path.display()
+            )));
+        }
+        if self.persisted_ids.len() >= self.max_entries {
+            return Err(StoreError::Backend(format!(
+                "context log `{}` entry count exceeds maximum {}",
+                self.path.display(),
+                self.max_entries
+            )));
+        }
+        let line =
+            encode_jsonl_line(&ContextLogLineRef::Entry { id, context }, self.max_line_bytes)?;
+        self.append_with_op(line.len(), |file| {
+            file.write_all(&line).and_then(|()| file.sync_data())
+        })?;
+        let _ = self.persisted_ids.insert(id);
+        Ok(())
+    }
+}
+
+fn parse_context_log_reader<R: BufRead, Item: serde::de::DeserializeOwned>(
+    mut reader: R,
+    path: &Path,
+    max_line_bytes: usize,
+    max_entries: usize,
+) -> Result<(ContextStore<Item>, BTreeSet<ContextId>, u64), StoreError> {
+    let mut entries = Vec::new();
+    let mut watermark: Option<Option<ContextId>> = None;
+    let mut committed_len = 0u64;
+    let mut line_num = 0usize;
+
+    while let Some(line) = read_bounded_line(&mut reader, path, max_line_bytes, line_num + 1)? {
+        line_num += 1;
+        let raw_line_len = u64::try_from(line.len()).unwrap_or(u64::MAX).saturating_add(1);
+        committed_len = committed_len.saturating_add(raw_line_len);
+        let parsed: ContextLogLine<Item> = serde_json::from_slice(&line).map_err(|err| {
+            StoreError::Backend(format!(
+                "corrupt context log `{}` line {line_num}: {err}",
+                path.display()
+            ))
+        })?;
+        match parsed {
+            ContextLogLine::Entry { id, context } => {
+                if entries.len() >= max_entries {
+                    return Err(StoreError::Backend(format!(
+                        "context log `{}` entry count exceeds maximum {max_entries}",
+                        path.display()
+                    )));
+                }
+                entries.push((id, context));
+            }
+            ContextLogLine::Watermark { next_id } => {
+                watermark = Some(next_id);
+            }
+        }
+    }
+
+    let persisted_ids: BTreeSet<ContextId> = entries.iter().map(|(id, _)| *id).collect();
+    let store = match watermark {
+        Some(explicit_next_id) => {
+            let effective_next = match (persisted_ids.iter().next_back().copied(), explicit_next_id)
+            {
+                (Some(max_id), Some(w)) if w <= max_id => {
+                    ContextId::try_new(max_id.into_inner() + 1).ok()
+                }
+                (_, w) => w,
+            };
+            ContextStore::from_entries_with_next_id(entries, effective_next)
+        }
+        None => ContextStore::from_entries(entries),
+    }
+    .map_err(|err| {
+        StoreError::Backend(format!("invalid context log `{}`: {err}", path.display()))
+    })?;
+
+    Ok((store, persisted_ids, committed_len))
+}
+
 /// Durable on-disk persistence bundle for one `Session` directory.
 ///
-/// Manages `<dir>/event_log.jsonl` (via [`FileEventLogStore`]) alongside
+/// Manages `<dir>/event_log.jsonl` (via [`FileEventLogStore`]),
+/// `<dir>/contexts.jsonl` (via [`FileContextLog`]), and
 /// `<dir>/contexts.json` (via [`save_context_store`] and [`load_context_store`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionPersistence {
@@ -706,6 +958,13 @@ impl SessionPersistence {
         self.dir.join(CONTEXTS_FILE_NAME)
     }
 
+    /// Return the path to `<dir>/contexts.jsonl`.
+    #[inline]
+    #[must_use]
+    pub fn context_log_path(&self) -> PathBuf {
+        self.dir.join(CONTEXT_LOG_FILE_NAME)
+    }
+
     /// Open and replay the session's durable [`FileEventLogStore`].
     ///
     /// # Errors
@@ -713,6 +972,18 @@ impl SessionPersistence {
     /// Returns [`StoreError`] when the log file cannot be opened or fails validation.
     pub fn open_event_log(&self) -> Result<FileEventLogStore, StoreError> {
         FileEventLogStore::open(&self.dir)
+    }
+
+    /// Open and replay the session's append-only [`FileContextLog`] alongside
+    /// its restored [`ContextStore`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the context log cannot be opened, locked, or validated.
+    pub fn open_context_log<Item: serde::de::DeserializeOwned>(
+        &self,
+    ) -> Result<(FileContextLog, ContextStore<Item>), StoreError> {
+        FileContextLog::open(&self.dir)
     }
 
     /// Atomically persist `contexts` to `<dir>/contexts.json`.
@@ -786,12 +1057,13 @@ mod tests {
     };
 
     use super::{
-        CONTEXTS_FILE_NAME, EVENT_LOG_FILE_NAME, EventLogReplayLimits, FileEventLogStore,
-        SessionPersistence, encode_context_snapshot, encode_jsonl_line, load_context_store,
-        load_context_store_with_limit, parse_event_log_reader, resolve_context_target,
+        CONTEXT_LOG_FILE_NAME, CONTEXTS_FILE_NAME, EVENT_LOG_FILE_NAME, EventLogReplayLimits,
+        FileContextLog, FileEventLogStore, SessionPersistence, encode_context_snapshot,
+        encode_jsonl_line, load_context_store, load_context_store_with_limit,
+        parse_context_log_reader, parse_event_log_reader, resolve_context_target,
         save_context_store, sync_dir, write_sync_and_rename, write_temp_and_rename,
     };
-    use crate::event_store::{EventLogSnapshot, EventLogStore, StoreError};
+    use crate::event_store::{ContextStoreSink, EventLogSnapshot, EventLogStore, StoreError};
 
     static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -1548,22 +1820,184 @@ mod tests {
                 assert_eq!(bundle.dir(), dir.path());
                 assert_eq!(bundle.event_log_path(), dir.path().join(EVENT_LOG_FILE_NAME));
                 assert_eq!(bundle.contexts_path(), dir.path().join(CONTEXTS_FILE_NAME));
+                assert_eq!(bundle.context_log_path(), dir.path().join(CONTEXT_LOG_FILE_NAME));
 
                 let mut log = bundle.open_event_log().ok()?;
                 let (ev1, _) = sample_two_accepted()?;
                 assert_eq!(log.persist_accepted(&ev1), Ok(()));
                 drop(log);
 
-                let mut contexts = ContextStore::<String>::new();
+                let (mut ctx_log, mut streamed_contexts) =
+                    bundle.open_context_log::<String>().ok()?;
                 let ctx = Context::try_new(vec!["goal".to_owned()]).ok()?;
+                let streamed_id = streamed_contexts
+                    .intern_with_persist(ctx.clone(), |id, c| ctx_log.persist_context(id, c))
+                    .ok()?
+                    .ok()?;
+                assert_eq!(streamed_id, ContextId::const_new::<1>());
+                drop(ctx_log);
+
+                let mut contexts = ContextStore::<String>::new();
                 assert_eq!(contexts.intern(ctx), Ok(ContextId::const_new::<1>()));
                 assert_eq!(bundle.save_contexts(&contexts), Ok(()));
 
                 let reopened = SessionPersistence::open(dir.path()).ok()?;
                 let recovered_log = reopened.open_event_log().ok()?;
                 let recovered_contexts: ContextStore<String> = reopened.load_contexts().ok()?;
+                let (_reopened_ctx_log, replayed_contexts) =
+                    reopened.open_context_log::<String>().ok()?;
                 assert_eq!(recovered_log.accepted(), &[ev1]);
                 assert_eq!(recovered_contexts, contexts);
+                assert_eq!(replayed_contexts, streamed_contexts);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod file_context_log {
+        use super::*;
+
+        #[test]
+        fn appends_entries_preserves_watermarks_and_scales_past_100_4kib_steps() {
+            let dir = TempSessionDir::new("context-log-roundtrip");
+            let checked = (|| -> Option<()> {
+                let (mut log, store) = FileContextLog::open::<String>(dir.path()).ok()?;
+                assert_ne!(format!("{log:?}"), "");
+                assert_eq!(log.dir(), dir.path());
+                assert_eq!(log.path(), dir.path().join(CONTEXT_LOG_FILE_NAME));
+                assert!(log.is_empty());
+                assert_eq!(log.len(), 0);
+                assert!(!log.is_poisoned());
+                assert!(store.is_empty());
+
+                // Persist an explicit watermark on an empty log and verify reopen preserves it.
+                assert_eq!(log.persist_watermark(Some(ContextId::const_new::<7>())), Ok(()));
+                drop(log);
+                let (mut log, mut store) = FileContextLog::open::<String>(dir.path()).ok()?;
+                assert!(store.is_empty());
+                assert_eq!(store.next_id(), Some(ContextId::const_new::<7>()));
+
+                // Append 100 sequential 4 KiB steps in O(1) per step; watermark advances past 7.
+                let mut current = Context::<String>::empty();
+                let chunk = "y".repeat(4096);
+                for _ in 0..100 {
+                    current = current.extend(core::slice::from_ref(&chunk)).ok()?;
+                    let _ = store
+                        .intern_with_persist(current.clone(), |id, c| log.persist_context(id, c))
+                        .ok()?
+                        .ok()?;
+                }
+                assert_eq!(log.len(), 100);
+                assert!(!log.is_empty());
+                drop(log);
+
+                let (reopened_log, reopened_store) =
+                    FileContextLog::open::<String>(dir.path()).ok()?;
+                assert_eq!(reopened_log.len(), 100);
+                assert_eq!(reopened_store.len(), 100);
+                assert_eq!(reopened_store.next_id(), Some(ContextId::const_new::<107>()));
+                assert_eq!(reopened_store.get(ContextId::const_new::<106>()), Some(&current));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn enforces_lock_caps_rollback_poisoning_and_corrupt_replay_checks() {
+            let checked = (|| -> Option<()> {
+                let dir = TempSessionDir::new("context-log-errors");
+                assert!(matches!(FileContextLog::open::<String>(""), Err(StoreError::Backend(_))));
+                let dir_as_file = TempSessionDir::new("context-log-dir-blocker");
+                fs::create_dir_all(dir_as_file.path().join(CONTEXT_LOG_FILE_NAME)).ok()?;
+                assert!(matches!(
+                    FileContextLog::open::<String>(dir_as_file.path()),
+                    Err(StoreError::Backend(_))
+                ));
+
+                // Exclusive OS lock rejects concurrent writers.
+                let (mut log, _) = FileContextLog::open::<String>(dir.path()).ok()?;
+                assert!(matches!(
+                    FileContextLog::open::<String>(dir.path()),
+                    Err(StoreError::Backend(msg)) if msg.contains("exclusive lock")
+                ));
+
+                let c1 = Context::try_new(vec!["a".to_owned()]).ok()?;
+                let c2 = Context::try_new(vec!["b".to_owned()]).ok()?;
+                assert_eq!(log.persist_context(ContextId::const_new::<1>(), &c1), Ok(()));
+                // Duplicate ID fails closed.
+                assert!(matches!(
+                    log.persist_context(ContextId::const_new::<1>(), &c1),
+                    Err(StoreError::Backend(msg)) if msg.contains("already persisted")
+                ));
+
+                // Entry count cap fails closed before writing.
+                log.max_entries = 1;
+                assert!(matches!(
+                    log.persist_context(ContextId::const_new::<2>(), &c2),
+                    Err(StoreError::Backend(msg)) if msg.contains("entry count")
+                ));
+                log.max_entries = super::super::MAX_CONTEXT_LOG_ENTRIES;
+
+                // Simulated partial write + sync failure rolls back cleanly without poisoning.
+                let len_before = fs::metadata(log.path()).ok()?.len();
+                assert!(matches!(
+                    log.append_with_op(12, |f| {
+                        use std::io::Write as _;
+                        f.write_all(b"{\"partial\":")?;
+                        Err(std::io::Error::other("sync fail"))
+                    }),
+                    Err(StoreError::Backend(_))
+                ));
+                assert!(!log.is_poisoned());
+                assert_eq!(fs::metadata(log.path()).ok()?.len(), len_before);
+
+                // Failed write + failed rollback poisons the context log permanently.
+                let log_path = log.path().to_path_buf();
+                log.file = File::open(&log_path).ok()?;
+                assert!(matches!(
+                    log.persist_context(ContextId::const_new::<2>(), &c2),
+                    Err(StoreError::Backend(msg)) if msg.contains("rollback")
+                ));
+                assert!(log.is_poisoned());
+                assert!(matches!(
+                    log.persist_context(ContextId::const_new::<2>(), &c2),
+                    Err(StoreError::Backend(msg)) if msg.contains("poisoned")
+                ));
+                assert!(matches!(
+                    log.persist_watermark(None),
+                    Err(StoreError::Backend(msg)) if msg.contains("poisoned")
+                ));
+                drop(log);
+
+                // Corrupt JSON, unknown field, duplicate ID, and entry cap fail replay closed.
+                let p = Path::new(CONTEXT_LOG_FILE_NAME);
+                for raw in [
+                    &b"{bad\n"[..],
+                    br#"{"kind":"watermark","next_id":1,"extra":true}
+"#,
+                    br#"{"kind":"entry","id":1,"context":["a"]}
+{"kind":"entry","id":1,"context":["b"]}
+"#,
+                ] {
+                    assert!(matches!(
+                        parse_context_log_reader::<_, String>(Cursor::new(raw), p, 1024, 16),
+                        Err(StoreError::Backend(_))
+                    ));
+                }
+                assert!(matches!(
+                    parse_context_log_reader::<_, String>(
+                        Cursor::new(
+                            br#"{"kind":"entry","id":1,"context":["a"]}
+{"kind":"entry","id":2,"context":["b"]}
+"#
+                        ),
+                        p,
+                        1024,
+                        1,
+                    ),
+                    Err(StoreError::Backend(msg)) if msg.contains("entry count")
+                ));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
