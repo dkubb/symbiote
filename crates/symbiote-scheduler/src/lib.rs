@@ -11,7 +11,7 @@ mod policy;
 mod proofs;
 
 pub use crate::domain::{Capacity, DispositionKind};
-pub use crate::policy::{CapabilityPriorityRanker, CausalFifoRanker, Ranker};
+pub use crate::policy::{CapabilityPriorityRanker, CausalFifoRanker, Ranker, SchedulerPolicy};
 pub use crate::proofs::{
     classify_disposition, compare_tie_break, remaining_capacity, selected_count,
 };

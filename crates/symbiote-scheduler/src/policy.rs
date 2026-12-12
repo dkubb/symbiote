@@ -2,6 +2,8 @@
 
 use symbiote_kernel::{CapabilityId, CreatedJobSummary};
 
+use crate::domain::Capacity;
+
 /// Pure deterministic priority key extractor for `Created` `Job` summaries.
 ///
 /// Smaller keys rank ahead of larger keys. Ties break strictly by ascending
@@ -41,6 +43,39 @@ impl Ranker for CapabilityPriorityRanker {
     }
 }
 
+/// Pure unlogged admission parameter pairing a [`Capacity`] bound with a [`Ranker`].
+///
+/// `SchedulerPolicy` never enters the `EventLog` and may vary across replays
+/// without mutating causal history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SchedulerPolicy<R = CausalFifoRanker> {
+    capacity: Capacity,
+    ranker: R,
+}
+
+impl<R> SchedulerPolicy<R> {
+    /// Construct a `SchedulerPolicy` with the given [`Capacity`] and [`Ranker`].
+    #[inline]
+    #[must_use]
+    pub const fn new(capacity: Capacity, ranker: R) -> Self {
+        Self { capacity, ranker }
+    }
+
+    /// Return the configured maximum admitted `Job` [`Capacity`].
+    #[inline]
+    #[must_use]
+    pub const fn capacity(&self) -> Capacity {
+        self.capacity
+    }
+
+    /// Borrow the configured [`Ranker`].
+    #[inline]
+    #[must_use]
+    pub const fn ranker(&self) -> &R {
+        &self.ranker
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use symbiote_event_log::CausalDepth;
@@ -49,7 +84,8 @@ mod tests {
     };
     use symbiote_petri::TransitionId;
 
-    use super::{CapabilityPriorityRanker, CausalFifoRanker, Ranker};
+    use super::{CapabilityPriorityRanker, CausalFifoRanker, Ranker, SchedulerPolicy};
+    use crate::domain::Capacity;
 
     fn sample_summary(
         job_id: JobId,
@@ -131,6 +167,43 @@ mod tests {
             }
         }
     }
+
+    mod scheduler_policy {
+        use super::*;
+
+        mod new {
+            use super::*;
+
+            #[test]
+            fn constructs_policy_with_capacity_and_ranker() {
+                let policy = SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker);
+                assert_eq!(policy.capacity(), Capacity::const_new::<4>());
+                assert_eq!(policy.ranker(), &CausalFifoRanker);
+            }
+        }
+
+        mod capacity {
+            use super::*;
+
+            #[test]
+            fn returns_configured_capacity_bound() {
+                let policy =
+                    SchedulerPolicy::new(Capacity::const_new::<16>(), CapabilityPriorityRanker);
+                assert_eq!(policy.capacity().as_usize(), 16);
+            }
+        }
+
+        mod ranker {
+            use super::*;
+
+            #[test]
+            fn borrows_configured_ranker() {
+                let policy =
+                    SchedulerPolicy::new(Capacity::const_new::<8>(), CapabilityPriorityRanker);
+                assert_eq!(policy.ranker(), &CapabilityPriorityRanker);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -142,7 +215,8 @@ mod proptests {
     };
     use symbiote_petri::TransitionId;
 
-    use super::{CapabilityPriorityRanker, CausalFifoRanker, Ranker};
+    use super::{CapabilityPriorityRanker, CausalFifoRanker, Ranker, SchedulerPolicy};
+    use crate::domain::Capacity;
 
     fn compare_ranks<R: Ranker>(
         ranker: &R,
@@ -244,6 +318,53 @@ mod proptests {
                             };
                             prop_assert_eq!(CapabilityPriorityRanker.rank(&summary), capability);
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    mod scheduler_policy {
+        use super::*;
+
+        mod new {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn preserves_capacity_and_ranker_fields(cap_raw in 1usize..=1024) {
+                    if let Ok(cap) = Capacity::try_new(cap_raw) {
+                        let policy = SchedulerPolicy::new(cap, CapabilityPriorityRanker);
+                        prop_assert_eq!(policy.capacity(), cap);
+                        prop_assert_eq!(policy.ranker(), &CapabilityPriorityRanker);
+                    }
+                }
+            }
+        }
+
+        mod capacity {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_initial_capacity(cap_raw in 1usize..=1024) {
+                    if let Ok(cap) = Capacity::try_new(cap_raw) {
+                        let policy = SchedulerPolicy::new(cap, CausalFifoRanker);
+                        prop_assert_eq!(policy.capacity().as_usize(), cap_raw);
+                    }
+                }
+            }
+        }
+
+        mod ranker {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn returns_exact_ranker_reference(cap_raw in 1usize..=1024) {
+                    if let Ok(cap) = Capacity::try_new(cap_raw) {
+                        let policy = SchedulerPolicy::new(cap, CausalFifoRanker);
+                        prop_assert_eq!(policy.ranker(), &CausalFifoRanker);
                     }
                 }
             }
