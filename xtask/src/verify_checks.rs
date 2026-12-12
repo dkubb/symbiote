@@ -51,6 +51,7 @@ pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
     check_no_load_snapshot_unwrap_or_default(repo_root)?;
     check_no_oracle_fingerprint_sort(repo_root)?;
     check_skills_artifacts(repo_root)?;
+    check_generic_json_schema_id(repo_root)?;
     Ok(())
 }
 
@@ -1313,6 +1314,223 @@ fn source_uses_verin_macros(source: &str) -> bool {
     })
 }
 
+/// Enforce that every manual generic `impl<...> ... JsonSchema for ...` in
+/// `crates/` and `apps/` overrides `fn schema_id()` so distinct type
+/// parameterizations never collide on a shared constant `$defs` identity.
+pub(crate) fn check_generic_json_schema_id(repo_root: &Path) -> Result<(), String> {
+    for root in ["crates", "apps"] {
+        let mut files = Vec::new();
+        collect_files(&repo_root.join(root), &mut files)?;
+        files.sort();
+        for file in files {
+            if file.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let content = fs::read_to_string(&file)
+                .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
+            if let Some(line) = find_generic_json_schema_impl_missing_schema_id(&content) {
+                return Err(format!(
+                    "generic `JsonSchema` impl missing `fn schema_id` in `{}:{line}`",
+                    file.display(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RustToken {
+    kind: RustTokenKind,
+    line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RustTokenKind {
+    Ident(String),
+    Lifetime,
+    Punct(u8),
+}
+
+fn tokenize_schema_tokens(source: &str) -> Vec<RustToken> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut line = 1usize;
+    let mut tokens = Vec::new();
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            if b == b'\n' {
+                line += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some((next_i, added_lines)) = try_skip_comment(bytes, i) {
+            i = next_i;
+            line += added_lines;
+            continue;
+        }
+        if b == b'\'' && i + 1 < len && is_ident_start(bytes[i + 1]) {
+            let mut j = i + 2;
+            while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'\'' {
+                i = j + 1;
+                continue;
+            }
+            tokens.push(RustToken { kind: RustTokenKind::Lifetime, line });
+            i = j;
+            continue;
+        }
+        if let Some((next_i, added_lines)) = try_skip_literal_or_raw_ident(source, i) {
+            i = next_i;
+            line += added_lines;
+            continue;
+        }
+        if is_ident_start(b) {
+            let start = i;
+            let ident_line = line;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(RustToken {
+                kind: RustTokenKind::Ident(source[start..i].to_owned()),
+                line: ident_line,
+            });
+            continue;
+        }
+        tokens.push(RustToken { kind: RustTokenKind::Punct(b), line });
+        i += 1;
+    }
+
+    tokens
+}
+
+fn find_matching_angle_bracket(tokens: &[RustToken], open_idx: usize) -> Option<(usize, bool)> {
+    let mut depth = 0usize;
+    let mut has_type_param = false;
+    let mut idx = open_idx;
+    while idx < tokens.len() {
+        match &tokens[idx].kind {
+            RustTokenKind::Punct(b'<') => depth += 1,
+            RustTokenKind::Punct(b'>') => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some((idx, has_type_param));
+                }
+            }
+            RustTokenKind::Ident(name) if depth == 1 && name != "const" => {
+                has_type_param = true;
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn find_matching_schema_brace(tokens: &[RustToken], open_idx: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut idx = open_idx;
+    while idx < tokens.len() {
+        match tokens[idx].kind {
+            RustTokenKind::Punct(b'{') => depth += 1,
+            RustTokenKind::Punct(b'}') => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn header_implements_json_schema(header: &[RustToken]) -> bool {
+    header.windows(2).any(|pair| {
+        matches!(
+            (&pair[0].kind, &pair[1].kind),
+            (RustTokenKind::Ident(trait_name), RustTokenKind::Ident(kw))
+                if trait_name == "JsonSchema" && kw == "for"
+        )
+    })
+}
+
+fn body_defines_schema_id(body: &[RustToken]) -> bool {
+    let mut depth = 0usize;
+    let mut idx = 0usize;
+    while idx < body.len() {
+        match &body[idx].kind {
+            RustTokenKind::Punct(b'{') => depth += 1,
+            RustTokenKind::Punct(b'}') => depth = depth.saturating_sub(1),
+            RustTokenKind::Ident(kw) if depth == 0 && kw == "fn" => {
+                if let Some(RustToken { kind: RustTokenKind::Ident(name), .. }) = body.get(idx + 1)
+                    && name == "schema_id"
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    false
+}
+
+fn find_generic_json_schema_impl_missing_schema_id(source: &str) -> Option<usize> {
+    let tokens = tokenize_schema_tokens(source);
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        if !matches!(&tokens[idx].kind, RustTokenKind::Ident(kw) if kw == "impl") {
+            idx += 1;
+            continue;
+        }
+        let impl_line = tokens[idx].line;
+        if !matches!(tokens.get(idx + 1).map(|t| &t.kind), Some(RustTokenKind::Punct(b'<'))) {
+            idx += 1;
+            continue;
+        }
+        let Some((close_angle, has_type_param)) = find_matching_angle_bracket(&tokens, idx + 1)
+        else {
+            idx += 1;
+            continue;
+        };
+        if !has_type_param {
+            idx = close_angle + 1;
+            continue;
+        }
+        let mut cursor = close_angle + 1;
+        while cursor < tokens.len()
+            && !matches!(tokens[cursor].kind, RustTokenKind::Punct(b'{' | b';'))
+        {
+            cursor += 1;
+        }
+        if !matches!(tokens.get(cursor).map(|t| &t.kind), Some(RustTokenKind::Punct(b'{'))) {
+            idx = cursor + 1;
+            continue;
+        }
+        let header = &tokens[(close_angle + 1)..cursor];
+        let Some(close_brace) = find_matching_schema_brace(&tokens, cursor) else {
+            break;
+        };
+        if header_implements_json_schema(header) {
+            let body = &tokens[(cursor + 1)..close_brace];
+            if !body_defines_schema_id(body) {
+                return Some(impl_line);
+            }
+        }
+        idx = close_brace + 1;
+    }
+    None
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct SkillFrontmatter {
     name: String,
@@ -2109,6 +2327,53 @@ Ignore `[fake](missing.md)`.
         drop(owned_err);
         assert!(!err_path.exists());
         assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
+        Ok(())
+    }
+
+    #[test]
+    fn generic_json_schema_id_ratchet_enforces_schema_id_on_generic_impls() -> Result<(), String> {
+        let valid = r#"
+            impl<A, G> schemars::JsonSchema for Pattern<A, G> {
+                fn schema_name() -> Cow<'static, str> { Cow::Borrowed("Pattern") }
+                fn schema_id() -> Cow<'static, str> { RawPattern::<A, G>::schema_id() }
+                fn json_schema(g: &mut SchemaGenerator) -> Schema { RawPattern::<A, G>::json_schema(g) }
+            }
+            impl schemars::JsonSchema for NonGeneric {
+                fn schema_name() -> Cow<'static, str> { Cow::Borrowed("NonGeneric") }
+                fn json_schema(g: &mut SchemaGenerator) -> Schema { todo!() }
+            }
+            impl<'a> schemars::JsonSchema for BorrowedOnly<'a> {
+                fn schema_name() -> Cow<'static, str> { Cow::Borrowed("BorrowedOnly") }
+                fn json_schema(g: &mut SchemaGenerator) -> Schema { todo!() }
+            }
+            // impl<T> JsonSchema for CommentedOut<T> { fn schema_name() {} }
+            const EXAMPLE: &str = "impl<T> JsonSchema for StringLiteral<T> {}";
+        "#;
+        assert_eq!(super::find_generic_json_schema_impl_missing_schema_id(valid), None);
+
+        let missing = r#"
+            impl<A, G> schemars::JsonSchema for Bad<A, G> {
+                fn schema_name() -> Cow<'static, str> { Cow::Borrowed("Bad") }
+                // fn schema_id() -> Cow<'static, str> { ... }
+                fn json_schema(g: &mut SchemaGenerator) -> Schema { todo!() }
+            }
+        "#;
+        assert_eq!(super::find_generic_json_schema_impl_missing_schema_id(missing), Some(2));
+
+        let imported = r#"
+            impl<T: JsonSchema> JsonSchema for ImportedBad<T> {
+                fn schema_name() -> Cow<'static, str> { Cow::Borrowed("ImportedBad") }
+                fn json_schema(g: &mut SchemaGenerator) -> Schema { todo!() }
+            }
+        "#;
+        assert_eq!(super::find_generic_json_schema_impl_missing_schema_id(imported), Some(2));
+
+        let dir = TempDir::new("generic-schema-id")?;
+        dir.write("crates/demo/src/lib.rs", valid)?;
+        assert_eq!(super::check_generic_json_schema_id(&dir.path), Ok(()));
+
+        dir.write("crates/demo/src/lib.rs", missing)?;
+        assert!(super::check_generic_json_schema_id(&dir.path).is_err());
         Ok(())
     }
 }
