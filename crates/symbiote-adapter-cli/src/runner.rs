@@ -217,6 +217,34 @@ impl CommandArgs {
             .map_err(|err| CommandArgsError(err.to_string()))
     }
 
+    /// Construct [`CommandArgs`] from fixed provider prefix flags, an optional
+    /// validated model, bounded [`crate::provider::ExtraCliArgs`], and one tail argument.
+    ///
+    /// The maximum argument count is verified at compile time against [`MAX_COMMAND_ARGS`].
+    #[must_use]
+    pub(crate) fn from_provider_parts<const PREFIX: usize>(
+        prefix: [&'static str; PREFIX],
+        model: Option<&crate::provider::ModelName>,
+        extra: &crate::provider::ExtraCliArgs,
+        tail: String,
+    ) -> Self {
+        const {
+            assert!(
+                PREFIX + 2 + crate::provider::MAX_EXTRA_CLI_ARGS < MAX_COMMAND_ARGS,
+                "provider command arguments must fit within MAX_COMMAND_ARGS"
+            );
+        }
+        let mut items = Vec::with_capacity(PREFIX + 2 + extra.len() + 1);
+        items.extend(prefix.into_iter().map(str::to_owned));
+        if let Some(model_name) = model {
+            items.push("--model".to_owned());
+            items.push(model_name.as_str().to_owned());
+        }
+        items.extend(extra.iter().map(|arg| arg.as_str().to_owned()));
+        items.push(tail);
+        Self { items }
+    }
+
     /// Borrow the underlying argument slice.
     #[inline]
     #[must_use]
@@ -332,6 +360,18 @@ impl FromStr for CommandStdin {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::try_new(s.to_owned())
+    }
+}
+
+impl From<&crate::provider::PromptText> for CommandStdin {
+    fn from(prompt: &crate::provider::PromptText) -> Self {
+        const {
+            assert!(
+                crate::provider::MAX_PROMPT_BYTES <= MAX_COMMAND_STDIN_BYTES,
+                "PromptText byte bound must fit within MAX_COMMAND_STDIN_BYTES"
+            );
+        }
+        Self { inner: prompt.as_str().to_owned() }
     }
 }
 

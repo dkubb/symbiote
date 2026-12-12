@@ -118,6 +118,9 @@ impl schemars::JsonSchema for ExtraCliArgs {
     }
 }
 
+/// Maximum UTF-8 byte length permitted in [`PromptText`] (`128 KiB`).
+pub const MAX_PROMPT_BYTES: usize = 131_072;
+
 /// Validated non-empty instruction payload sent to a CLI or HTTP provider (`1..=131_072` bytes).
 #[verin::domain(bytes(1..=131_072))]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -236,43 +239,30 @@ impl core::error::Error for CliGatewayError {}
 ///   instructions stream via `stdin` without shell or `ARG_MAX` limits.
 #[must_use]
 pub fn build_command_spec(config: &CliProviderConfig, prompt: &PromptText) -> CommandSpec {
-    let mut args = Vec::new();
-    let stdin = match config.provider {
-        CliProviderKind::Agy => {
-            args.push("--sandbox".to_owned());
-            args.push("--output-format".to_owned());
-            args.push("json".to_owned());
-            args.push("--mode".to_owned());
-            args.push("plan".to_owned());
-            if let Some(model) = &config.model {
-                args.push("--model".to_owned());
-                args.push(model.as_str().to_owned());
-            }
-            args.extend(config.extra_args.iter().map(|arg| arg.as_str().to_owned()));
-            args.push(format!("--print={}", prompt.as_str()));
-            CommandStdin::empty()
-        }
-        CliProviderKind::Codex => {
-            args.push("exec".to_owned());
-            args.push("--json".to_owned());
-            args.push("--ephemeral".to_owned());
-            args.push("--sandbox".to_owned());
-            args.push("read-only".to_owned());
-            args.push("--color".to_owned());
-            args.push("never".to_owned());
-            if let Some(model) = &config.model {
-                args.push("--model".to_owned());
-                args.push(model.as_str().to_owned());
-            }
-            args.extend(config.extra_args.iter().map(|arg| arg.as_str().to_owned()));
-            args.push("-".to_owned());
-            CommandStdin::try_new(prompt.as_str().to_owned()).unwrap_or_default()
-        }
+    let (args, stdin) = match config.provider {
+        CliProviderKind::Agy => (
+            CommandArgs::from_provider_parts(
+                ["--sandbox", "--output-format", "json", "--mode", "plan"],
+                config.model.as_ref(),
+                &config.extra_args,
+                format!("--print={}", prompt.as_str()),
+            ),
+            CommandStdin::empty(),
+        ),
+        CliProviderKind::Codex => (
+            CommandArgs::from_provider_parts(
+                ["exec", "--json", "--ephemeral", "--sandbox", "read-only", "--color", "never"],
+                config.model.as_ref(),
+                &config.extra_args,
+                "-".to_owned(),
+            ),
+            CommandStdin::from(prompt),
+        ),
     };
 
     CommandSpec {
         program: config.program.clone(),
-        args: CommandArgs::try_new(args).unwrap_or_default(),
+        args,
         stdin,
         working_dir: config.working_dir.clone(),
     }
@@ -698,6 +688,32 @@ mod tests {
                     assert!(!minimal_codex.args.iter().any(|arg| arg == "--model"));
                 },
             );
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn preserves_maximum_extra_args_and_prompt_without_fallback() {
+            let max_extra = CliArg::from_str("--flag")
+                .ok()
+                .and_then(|arg| ExtraCliArgs::try_new(vec![arg; MAX_EXTRA_CLI_ARGS]).ok());
+            let max_prompt = PromptText::try_new("x".repeat(super::super::MAX_PROMPT_BYTES)).ok();
+            let model = ModelName::from_str("gpt-5.4").ok();
+
+            let checked = max_extra.zip(max_prompt).zip(model).map(|((extra, prompt), model)| {
+                let mut agy_cfg = CliProviderConfig::agy();
+                agy_cfg.model = Some(model.clone());
+                agy_cfg.extra_args = extra.clone();
+                let agy_spec = build_command_spec(&agy_cfg, &prompt);
+                assert_eq!(agy_spec.args.len(), 5 + 2 + MAX_EXTRA_CLI_ARGS + 1);
+                assert_eq!(agy_spec.stdin.as_str(), "");
+
+                let mut codex_cfg = CliProviderConfig::codex();
+                codex_cfg.model = Some(model);
+                codex_cfg.extra_args = extra;
+                let codex_spec = build_command_spec(&codex_cfg, &prompt);
+                assert_eq!(codex_spec.args.len(), 7 + 2 + MAX_EXTRA_CLI_ARGS + 1);
+                assert_eq!(codex_spec.stdin.as_str().len(), super::super::MAX_PROMPT_BYTES);
+            });
             assert_eq!(checked, Some(()));
         }
     }
