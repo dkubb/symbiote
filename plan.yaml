@@ -223,18 +223,19 @@ tasks:
 - id: T-DST-CONTINUOUS
   title: Expand symbiote-sim DST coverage and run continuous bug-hunting sweeps
   description: 'Maturity: publishable. Expand symbiote-sim to stress deeper harness functionality: 3-level nested hierarchies, concurrent invocations of the same composite transition, guarded conflict branching, Stuck unmatched-token diagnosis, ArtifactStore fault statuses, and fuzzing CliWorkerPort and OpenResponsesWorkerPort. Run high-seed continuous chaos sweeps and escalate any discovered bug immediately to the coordinator for dag-chart triage.'
-  status: active
+  status: completed
   assignee: antigravity:worker-dst-continuous
   depends_on:
   - T-APP
   git_branch: dkubb/add/continuous-dst-expansion
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-dst-continuous
-  git_base_revision: d209b107c2cd87153c6a2ef3d8c6b538fbda8839
-  git_head_revision: d209b107c2cd87153c6a2ef3d8c6b538fbda8839
+  git_base_revision: 80bb2dc77061cff1ab4b7b65bfb1d534b4cc03c7
+  git_head_revision: 78596b6d9995f0d6a33aa83a9e325f58a4aeaf56
   git_prerequisites:
   - id: T-APP
     revision: 443bf5a1239b9840be9aa1148d8b371e4773e7b6
     first_consumer: d209b107c2cd87153c6a2ef3d8c6b538fbda8839
+  evidence: 'HEAD 78596b6 (rebased onto 80bb2dc): 7 atomic commits adding deep_hierarchy, guarded_branching, scheduler_stress, adapter_chaos, sweep.rs, @SIM-08..@SIM-13; 500-seed sweep (6000 sessions, 320771 ticks, 61133 crashes, 30000 confluence trials, 0 failures); uncovered T-BUG-CANCEL-CONFLUENCE and T-BUG-CONTEXT-VERUS-SERDE.'
 - id: T-HARDEN-PRIMITIVES
   title: Remediate top primitive obsession findings using verin and Verus
   description: 'Maturity: publishable. Replace the highest-priority primitive obsession and surface-hardening findings documented by T-AUDIT-VERIN with verin refined types, closed sets, and Verus type invariants, ratcheting cargo xtask primitive-audit.'
@@ -260,32 +261,41 @@ tasks:
 - id: T-KERNEL-CAUSAL
   title: Harden kernel replay causality and ExecutionView ergonomics
   description: 'Maturity: publishable. Follow up on T-SIM DST and T-RUNTIME findings: link CancelRequested and RetryEvidenceRecorded cleanly in causal replay, expose ExecutionState::restore_rejected and ExecutionView::scope_workflow so symbiote-runtime drops its sentinel workaround and O(N) workflow scan, and add explicit optional schemars feature on symbiote-kernel. Verify with Verus proofs and cargo xtask ci.'
-  status: active
+  status: completed
   assignee: antigravity:worker-kernel-causal
   depends_on:
   - T-APP
   git_branch: dkubb/change/kernel-replay-causality
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-kernel-causal
-  git_base_revision: d209b107c2cd87153c6a2ef3d8c6b538fbda8839
-  git_head_revision: d209b107c2cd87153c6a2ef3d8c6b538fbda8839
+  git_base_revision: d8c83ca35c3b490e99ed639d3762e4e4ffc1b5ad
+  git_head_revision: 80bb2dc77061cff1ab4b7b65bfb1d534b4cc03c7
   git_prerequisites:
   - id: T-APP
     revision: 443bf5a1239b9840be9aa1148d8b371e4773e7b6
     first_consumer: d209b107c2cd87153c6a2ef3d8c6b538fbda8839
+  evidence: 'HEAD 80bb2dc: 12 atomic commits, cargo xtask ci + deny PASS, symbiote-kernel 100.00% coverage (2092/2092 regions, 154/154 fns, 1946/1946 lines), Verus 116 verified/0 errors, resolved CancelRequested/RetryEvidenceRecorded/SpliceAdmitted causal linking + restore_rejected + scope_workflow + schemars.'
 - id: T-BUG-CANCEL-CONFLUENCE
   title: Fix Submitted-phase CancelRequested replay confluence bug in symbiote-kernel
   description: 'Confirmed DST bug from T-DST-CONTINUOUS: when CancelRequested fires during JobPhase::Submitted concurrently with JobRunning, replaying [..., e_sub, e_run, e_creq] fails with KernelError::ReplayLogMismatch because validate_request_cancel recomputes causes from mutable job_state.latest_event. Follow surface-hardening failure-to-rule: prevent-by-design fix, minimal regression test, Verus proof/invariant update, and sibling sweep across all Fact validators that read latest_event.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: active
+  assignee: antigravity:sweep-cancel-confluence
   depends_on:
   - T-KERNEL-CAUSAL
 - id: T-BUG-PERSIST-ATOMICITY
   title: Fix split-brain live state on EventLogStore write failure
   description: 'Confirmed advisory audit bug (audit_failed_append): Coordinator mutates ExecutionState before EventLogStore::persist_accepted succeeds, leaving a live session that dispatches jobs and produces unreplayable history (UnknownScope). Follow surface-hardening failure-to-rule: introduce staged prepare/persist/commit on ExecutionState so failed store writes never mutate live state, add audit_failed_append regression test, and sibling-sweep all Coordinator persistence paths (start_session, tick, request_cancel, retry_job, persist_rejected).'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: active
+  assignee: antigravity:worker-bug-persist-atomicity
   depends_on:
   - T-KERNEL-CAUSAL
+  git_branch: dkubb/fix/persist-atomicity
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-persist-atomicity
+  git_base_revision: 80bb2dc77061cff1ab4b7b65bfb1d534b4cc03c7
+  git_head_revision: 80bb2dc77061cff1ab4b7b65bfb1d534b4cc03c7
+  git_prerequisites:
+  - id: T-KERNEL-CAUSAL
+    revision: 80bb2dc77061cff1ab4b7b65bfb1d534b4cc03c7
+    first_consumer: 80bb2dc77061cff1ab4b7b65bfb1d534b4cc03c7
 - id: T-BUG-SCOPE-RETIREMENT
   title: Separate output return from scope retirement for nested Terminal branches
   description: 'Confirmed advisory audit bug (audit_nested_terminal): ExitComposite conflates returning a child WorkflowNet exit result with retiring the child ScopeInstance, causing non-returning Terminal side-branches inside composite transitions to disappear unexecuted. Separate result_returned from scope retirement in symbiote-kernel and symbiote-runtime, update docs/architecture.md and spec/GLOSSARY.md, add Verus proofs if applicable, and add audit_nested_terminal regression test.'
