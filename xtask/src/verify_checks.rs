@@ -32,12 +32,22 @@ const CONTEXT_SENSITIVE_SYNONYMS: &[&str] = &[
 const FORBIDDEN_PERSONAL_PATH_PREFIXES: &[&str] =
     &[concat!("/", "Users", "/"), concat!("/", "home", "/")];
 
+/// Inherited-debt allow-list of workspace packages using `#[verin::...]` macros
+/// that have not yet enabled `[package.metadata.verus] verify = true`.
+///
+/// This list is a shrinking ratchet: any new unverified `verin` crate fails
+/// `cargo xtask verify`, and any allow-listed crate that enables Verus (or stops
+/// using `#[verin::...]` macros) fails until its stale entry is removed here.
+const UNVERIFIED_VERIN_CRATE_ALLOWLIST: &[&str] =
+    &["apps/symbiote", "crates/symbiote-adapter-cli", "crates/symbiote-adapter-llm"];
+
 /// Run all mechanical SDLC ratchet checks against `repo_root`.
 pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
     check_glossary_forbidden_synonyms(repo_root)?;
     check_no_personal_paths(repo_root)?;
     check_tests_before_proptests(repo_root)?;
     check_verus_feature_forwarding(repo_root)?;
+    check_verin_crates_enable_verus(repo_root)?;
     check_no_load_snapshot_unwrap_or_default(repo_root)?;
     check_no_oracle_fingerprint_sort(repo_root)?;
     check_skills_artifacts(repo_root)?;
@@ -1203,6 +1213,106 @@ pub(crate) fn check_skills_artifacts(repo_root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Enforce that every workspace crate or app defining `#[verin::domain]`,
+/// `#[verin::model]`, or `#[verin::closed_set]` enables Verus verification
+/// (`[package.metadata.verus] verify = true`), using a shrinking allow-list for
+/// inherited debt and failing when any allow-list entry becomes stale.
+pub(crate) fn check_verin_crates_enable_verus(repo_root: &Path) -> Result<(), String> {
+    check_verin_crates_enable_verus_with_allowlist(repo_root, UNVERIFIED_VERIN_CRATE_ALLOWLIST)
+}
+
+fn check_verin_crates_enable_verus_with_allowlist(
+    repo_root: &Path,
+    allowlist: &[&str],
+) -> Result<(), String> {
+    let allowlist_set: BTreeSet<&str> = allowlist.iter().copied().collect();
+    let mut observed_debt = BTreeSet::new();
+
+    for root in ["crates", "apps"] {
+        let root_dir = repo_root.join(root);
+        if !root_dir.is_dir() {
+            continue;
+        }
+        let mut pkg_dirs = Vec::new();
+        let entries = fs::read_dir(&root_dir)
+            .map_err(|err| format!("failed to read `{}`: {err}", root_dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| format!("failed to read package entry: {err}"))?;
+            let path = entry.path();
+            if path.is_dir() && path.join("Cargo.toml").is_file() {
+                pkg_dirs.push(path);
+            }
+        }
+        pkg_dirs.sort();
+
+        for pkg_dir in pkg_dirs {
+            let Some(dir_name) = pkg_dir.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let rel_key = format!("{root}/{dir_name}");
+            let src_dir = pkg_dir.join("src");
+            let mut rs_files = Vec::new();
+            collect_files(&src_dir, &mut rs_files)?;
+            rs_files.sort();
+
+            let mut uses_verin = false;
+            for file in rs_files {
+                if file.extension().and_then(|e| e.to_str()) != Some("rs") {
+                    continue;
+                }
+                let content = fs::read_to_string(&file)
+                    .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
+                if source_uses_verin_macros(&content) {
+                    uses_verin = true;
+                    break;
+                }
+            }
+
+            if !uses_verin {
+                continue;
+            }
+
+            let manifest_path = pkg_dir.join("Cargo.toml");
+            let manifest_content = fs::read_to_string(&manifest_path)
+                .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
+            let parsed = parse_crate_verus_manifest(&manifest_content)
+                .map_err(|err| format!("failed to parse `{}`: {err}", manifest_path.display()))?;
+
+            if !parsed.verus_verified {
+                if allowlist_set.contains(rel_key.as_str()) {
+                    observed_debt.insert(rel_key);
+                } else {
+                    return Err(format!(
+                        "`{rel_key}` defines `#[verin::...]` types without `[package.metadata.verus] verify = true` in `{}`",
+                        manifest_path.display(),
+                    ));
+                }
+            }
+        }
+    }
+
+    for &allowed in allowlist {
+        if !observed_debt.contains(allowed) {
+            return Err(format!(
+                "stale UNVERIFIED_VERIN_CRATE_ALLOWLIST entry `{allowed}`: remove it from `xtask/src/verify_checks.rs` to tighten the ratchet"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn source_uses_verin_macros(source: &str) -> bool {
+    const VERIN_ATTRS: &[&str] = &["#[verin::domain", "#[verin::model", "#[verin::closed_set"];
+    source.lines().any(|line| {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") {
+            return false;
+        }
+        VERIN_ATTRS.iter().any(|attr| trimmed.contains(attr))
+    })
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct SkillFrontmatter {
     name: String,
@@ -1357,11 +1467,11 @@ mod tests {
         check_no_load_snapshot_unwrap_or_default, check_no_oracle_fingerprint_sort,
         check_no_oracle_fingerprint_sort_in_source, check_no_personal_paths,
         check_skills_artifacts, check_tests_before_proptests,
-        check_tests_before_proptests_in_source, check_verus_feature_forwarding,
-        extract_relative_markdown_links, extract_rust_doc_comment_line,
-        find_glossary_synonym_in_line, find_load_snapshot_unwrap_or_default,
-        find_personal_path_in_line, parse_crate_verus_manifest, parse_glossary_forbidden_synonyms,
-        parse_skill_frontmatter,
+        check_tests_before_proptests_in_source, check_verin_crates_enable_verus_with_allowlist,
+        check_verus_feature_forwarding, extract_relative_markdown_links,
+        extract_rust_doc_comment_line, find_glossary_synonym_in_line,
+        find_load_snapshot_unwrap_or_default, find_personal_path_in_line,
+        parse_crate_verus_manifest, parse_glossary_forbidden_synonyms, parse_skill_frontmatter,
     };
 
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1885,6 +1995,57 @@ Ignore `[fake](missing.md)`.
             "---\nname: symbiote-demo\ndescription: Demo.\n---\n",
         )?;
         assert!(check_skills_artifacts(&missing_readme_ref.path).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn verin_verus_ratchet_enforces_metadata_and_rejects_stale_allowlist() -> Result<(), String> {
+        let dir = TempDir::new("verin-verus-ratchet")?;
+
+        // Verified crate using `#[verin::domain]` passes.
+        dir.write(
+            "crates/symbiote-ok/Cargo.toml",
+            "[package]\nname = \"symbiote-ok\"\nversion = \"0.0.0\"\n\n[package.metadata.verus]\nverify = true\n",
+        )?;
+        dir.write(
+            "crates/symbiote-ok/src/lib.rs",
+            "#[verin::domain(1..=10)]\npub struct N(u8);\n",
+        )?;
+
+        // Plain crate whose only mention is in a doc comment passes.
+        dir.write(
+            "crates/symbiote-plain/Cargo.toml",
+            "[package]\nname = \"symbiote-plain\"\nversion = \"0.0.0\"\n",
+        )?;
+        dir.write(
+            "crates/symbiote-plain/src/lib.rs",
+            "/// Mentions #[verin::domain(1..=10)] in docs only.\npub struct Plain;\n",
+        )?;
+        assert_eq!(check_verin_crates_enable_verus_with_allowlist(&dir.path, &[]), Ok(()));
+
+        // Unverified crate using `#[verin::model]` fails unless allowlisted.
+        dir.write(
+            "crates/symbiote-debt/Cargo.toml",
+            "[package]\nname = \"symbiote-debt\"\nversion = \"0.0.0\"\n",
+        )?;
+        dir.write("crates/symbiote-debt/src/lib.rs", "#[verin::model]\npub struct M { x: u8 }\n")?;
+        assert!(check_verin_crates_enable_verus_with_allowlist(&dir.path, &[]).is_err());
+        assert_eq!(
+            check_verin_crates_enable_verus_with_allowlist(&dir.path, &["crates/symbiote-debt"]),
+            Ok(())
+        );
+
+        // Enabling Verus on an allowlisted crate must fail until the stale entry is removed.
+        dir.write(
+            "crates/symbiote-debt/Cargo.toml",
+            "[package]\nname = \"symbiote-debt\"\nversion = \"0.0.0\"\n\n[package.metadata.verus]\nverify = true\n",
+        )?;
+        assert!(
+            check_verin_crates_enable_verus_with_allowlist(&dir.path, &["crates/symbiote-debt"])
+                .is_err()
+        );
+        assert_eq!(check_verin_crates_enable_verus_with_allowlist(&dir.path, &[]), Ok(()));
 
         Ok(())
     }
