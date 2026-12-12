@@ -17,6 +17,7 @@ use crate::domain::{
 use crate::proofs::{
     ExpansionAction, LifecycleAction, ScopeAction, ScopeRole, check_expansion_resolution,
     check_phase_transition, check_revision_strictly_increasing, check_scope_action,
+    check_splice_admissibility,
 };
 use crate::protocol::{
     Command, CreatedJobSummary, Fact, JobRecord, KernelError, ReadyTransition, ScopeRollup,
@@ -1084,6 +1085,7 @@ impl ExecutionState {
         let _ = check_expansion_resolution(
             ExpansionState::Pending,
             admissibility,
+            self.highest_revision,
             ExpansionAction::Admit,
         );
         let spliced = spliced.map_err(KernelError::SpliceRejected)?;
@@ -1120,8 +1122,12 @@ impl ExecutionState {
         if pending.scope != scope {
             return Err(KernelError::PendingExpansionNotFound { scope, source_result_event });
         }
-        let (admissibility, rejection_reason) =
+        let (structural_admissibility, rejection_reason) =
             match scope_state.active_workflow.splice(pending.transition, &pending.child_workflow) {
+                Ok(_) if !self.highest_revision.has_next() => (
+                    SpliceAdmissibility::Admissible,
+                    Some(SpliceRejectionReason::RevisionSpaceExhausted),
+                ),
                 Ok(_) => (SpliceAdmissibility::Admissible, None),
                 Err(err) => (
                     SpliceAdmissibility::Inadmissible,
@@ -1130,13 +1136,18 @@ impl ExecutionState {
             };
         let Some((ExpansionState::Rejected, reason)) = check_expansion_resolution(
             ExpansionState::Pending,
-            admissibility,
+            structural_admissibility,
+            self.highest_revision,
             ExpansionAction::Reject,
         )
         .zip(rejection_reason) else {
             return Err(KernelError::SpliceStillAdmissible { scope, source_result_event });
         };
-        let causes = dedup_causes(&[source_result_event, scope_state.latest_structural_event]);
+        let mut raw_causes = vec![source_result_event, scope_state.latest_structural_event];
+        if reason == SpliceRejectionReason::RevisionSpaceExhausted {
+            raw_causes.extend(self.latest_revision_event);
+        }
+        let causes = dedup_causes(&raw_causes);
         let fact = Fact::SpliceRejected { scope, source_result_event, reason, causes };
         Ok(WitnessedTransition {
             event_id,
@@ -1685,10 +1696,12 @@ impl<'a> ExecutionView<'a> {
         if pending.scope != scope {
             return None;
         }
-        match scope_state.active_workflow.splice(pending.transition, &pending.child_workflow) {
-            Ok(_) => Some(SpliceAdmissibility::Admissible),
-            Err(_) => Some(SpliceAdmissibility::Inadmissible),
-        }
+        let structural =
+            match scope_state.active_workflow.splice(pending.transition, &pending.child_workflow) {
+                Ok(_) => SpliceAdmissibility::Admissible,
+                Err(_) => SpliceAdmissibility::Inadmissible,
+            };
+        Some(check_splice_admissibility(structural, self.state.highest_revision))
     }
 
     /// Return all data tokens sitting on places where every outgoing arc is guarded

@@ -552,28 +552,48 @@ verin::verus! {
     {
     }
 
+    /// Compute effective [`SpliceAdmissibility`] from structural splice validity
+    /// and the highest assigned `RevisionId`.
+    #[inline]
+    #[must_use]
+    pub const fn check_splice_admissibility(
+        structural_admissibility: SpliceAdmissibility,
+        highest_revision: RevisionId,
+    ) -> (out: SpliceAdmissibility)
+        ensures
+            out.spec_is_admissible()
+                <==> (structural_admissibility.spec_is_admissible()
+                    && highest_revision.spec_has_next()),
+    {
+        if structural_admissibility.is_admissible() && highest_revision.has_next() {
+            SpliceAdmissibility::Admissible
+        } else {
+            SpliceAdmissibility::Inadmissible
+        }
+    }
+
     /// Canonical specification of valid pending `Splice` expansion resolution transitions.
     ///
     /// Every `ExpansionState::Pending` proposal resolves into exactly one terminal state:
-    /// `ExpansionState::Admitted` when `SpliceAdmissibility::Admissible`, or
-    /// `ExpansionState::Rejected` when `SpliceAdmissibility::Inadmissible`. Once resolved,
-    /// no further resolution action succeeds.
+    /// `ExpansionState::Admitted` when structurally admissible and a strictly greater
+    /// `RevisionId` exists below `RevisionId::MAX`, or `ExpansionState::Rejected` when
+    /// structurally inadmissible or revision space is exhausted. Once resolved, no further
+    /// resolution action succeeds.
     pub open spec fn spec_valid_expansion_resolution(
         state: ExpansionState,
-        admissibility: SpliceAdmissibility,
+        structural_admissibility: SpliceAdmissibility,
+        highest_revision: RevisionId,
         action: ExpansionAction,
     ) -> Option<ExpansionState> {
-        match (state, admissibility, action) {
-            (
-                ExpansionState::Pending,
-                SpliceAdmissibility::Admissible,
-                ExpansionAction::Admit,
-            ) => Some(ExpansionState::Admitted),
-            (
-                ExpansionState::Pending,
-                SpliceAdmissibility::Inadmissible,
-                ExpansionAction::Reject,
-            ) => Some(ExpansionState::Rejected),
+        let effectively_admissible =
+            structural_admissibility.spec_is_admissible() && highest_revision.spec_has_next();
+        match (state, effectively_admissible, action) {
+            (ExpansionState::Pending, true, ExpansionAction::Admit) => {
+                Some(ExpansionState::Admitted)
+            }
+            (ExpansionState::Pending, false, ExpansionAction::Reject) => {
+                Some(ExpansionState::Rejected)
+            }
             _ => None,
         }
     }
@@ -583,19 +603,33 @@ verin::verus! {
     #[must_use]
     pub const fn check_expansion_resolution(
         state: ExpansionState,
-        admissibility: SpliceAdmissibility,
+        structural_admissibility: SpliceAdmissibility,
+        highest_revision: RevisionId,
         action: ExpansionAction,
     ) -> (out: Option<ExpansionState>)
         ensures
-            out == spec_valid_expansion_resolution(state, admissibility, action),
+            out == spec_valid_expansion_resolution(
+                state,
+                structural_admissibility,
+                highest_revision,
+                action,
+            ),
             state.spec_is_resolved() ==> out is None,
-            (action == ExpansionAction::Admit && !admissibility.spec_is_admissible())
+            (action == ExpansionAction::Admit
+                && (!structural_admissibility.spec_is_admissible()
+                    || !highest_revision.spec_has_next()))
                 ==> out is None,
-            (action == ExpansionAction::Reject && admissibility.spec_is_admissible())
+            (action == ExpansionAction::Reject
+                && structural_admissibility.spec_is_admissible()
+                && highest_revision.spec_has_next())
                 ==> out is None,
             out matches Some(next) ==> (state == ExpansionState::Pending && next.spec_is_resolved()),
     {
-        match (state, admissibility, action) {
+        match (
+            state,
+            check_splice_admissibility(structural_admissibility, highest_revision),
+            action,
+        ) {
             (
                 ExpansionState::Pending,
                 SpliceAdmissibility::Admissible,
@@ -613,50 +647,99 @@ verin::verus! {
     /// Prove that every resolved expansion rejects all subsequent resolution attempts.
     pub proof fn expansion_resolves_at_most_once(
         state: ExpansionState,
-        admissibility: SpliceAdmissibility,
+        structural_admissibility: SpliceAdmissibility,
+        highest_revision: RevisionId,
         action: ExpansionAction,
     )
         requires
             state.spec_is_resolved(),
         ensures
-            spec_valid_expansion_resolution(state, admissibility, action) is None,
+            spec_valid_expansion_resolution(
+                state,
+                structural_admissibility,
+                highest_revision,
+                action,
+            ) is None,
     {
     }
 
-    /// Prove that every pending expansion has a unique valid terminal action for any admissibility.
-    pub proof fn pending_expansion_has_unique_valid_action(admissibility: SpliceAdmissibility)
+    /// Prove that every pending expansion has a unique valid terminal action for any
+    /// structural admissibility and `highest_revision`, and admission implies a strictly
+    /// greater `RevisionId` exists.
+    pub proof fn pending_expansion_has_unique_valid_action(
+        structural_admissibility: SpliceAdmissibility,
+        highest_revision: RevisionId,
+    )
         ensures
             (spec_valid_expansion_resolution(
                 ExpansionState::Pending,
-                admissibility,
+                structural_admissibility,
+                highest_revision,
                 ExpansionAction::Admit,
             ) == Some(ExpansionState::Admitted)
+                && highest_revision.spec_has_next()
                 && spec_valid_expansion_resolution(
                     ExpansionState::Pending,
-                    admissibility,
+                    structural_admissibility,
+                    highest_revision,
                     ExpansionAction::Reject,
                 ) is None)
                 || (spec_valid_expansion_resolution(
                     ExpansionState::Pending,
-                    admissibility,
+                    structural_admissibility,
+                    highest_revision,
                     ExpansionAction::Reject,
                 ) == Some(ExpansionState::Rejected)
                     && spec_valid_expansion_resolution(
                         ExpansionState::Pending,
-                        admissibility,
+                        structural_admissibility,
+                        highest_revision,
                         ExpansionAction::Admit,
                     ) is None),
+    {
+    }
+
+    /// Prove that exhausting `RevisionId::MAX` precludes any strictly greater revision
+    /// and uniquely selects `ExpansionAction::Reject` for every pending expansion.
+    pub proof fn revision_exhaustion_uniquely_rejects_pending_expansion(
+        structural_admissibility: SpliceAdmissibility,
+        highest_revision: RevisionId,
+        proposed: RevisionId,
+    )
+        requires
+            !highest_revision.spec_has_next(),
+            proposed@ <= 9_223_372_036_854_775_807,
+        ensures
+            !(proposed@ > highest_revision@),
+            spec_valid_expansion_resolution(
+                ExpansionState::Pending,
+                structural_admissibility,
+                highest_revision,
+                ExpansionAction::Admit,
+            ) is None,
+            spec_valid_expansion_resolution(
+                ExpansionState::Pending,
+                structural_admissibility,
+                highest_revision,
+                ExpansionAction::Reject,
+            ) == Some(ExpansionState::Rejected),
     {
     }
 
     /// Prove that every valid expansion resolution moves strictly from `Pending` to a resolved state.
     pub proof fn expansion_resolution_always_terminates(
         state: ExpansionState,
-        admissibility: SpliceAdmissibility,
+        structural_admissibility: SpliceAdmissibility,
+        highest_revision: RevisionId,
         action: ExpansionAction,
     )
         ensures
-            spec_valid_expansion_resolution(state, admissibility, action) matches Some(next)
+            spec_valid_expansion_resolution(
+                state,
+                structural_admissibility,
+                highest_revision,
+                action,
+            ) matches Some(next)
                 ==> (state == ExpansionState::Pending && next.spec_is_resolved()),
     {
     }
@@ -667,7 +750,7 @@ mod tests {
     use super::{
         ExpansionAction, LifecycleAction, ScopeAction, ScopeRole, TransitionOutcome,
         check_expansion_resolution, check_phase_transition, check_revision_strictly_increasing,
-        check_scope_action,
+        check_scope_action, check_splice_admissibility,
     };
     use crate::domain::{
         ExpansionState, FailureKind, JobPhase, RevisionId, ScopeOutputState, SpliceAdmissibility,
@@ -937,10 +1020,25 @@ mod tests {
 
     #[test]
     fn check_expansion_resolution_enforces_at_most_once_and_unique_outcome() {
+        let rev_avail = RevisionId::const_new::<1>();
+        let rev_max = RevisionId::MAX;
+        assert_eq!(
+            check_splice_admissibility(SpliceAdmissibility::Admissible, rev_avail),
+            SpliceAdmissibility::Admissible
+        );
+        assert_eq!(
+            check_splice_admissibility(SpliceAdmissibility::Admissible, rev_max),
+            SpliceAdmissibility::Inadmissible
+        );
+        assert_eq!(
+            check_splice_admissibility(SpliceAdmissibility::Inadmissible, rev_avail),
+            SpliceAdmissibility::Inadmissible
+        );
         assert_eq!(
             check_expansion_resolution(
                 ExpansionState::Pending,
                 SpliceAdmissibility::Admissible,
+                rev_avail,
                 ExpansionAction::Admit,
             ),
             Some(ExpansionState::Admitted)
@@ -949,6 +1047,7 @@ mod tests {
             check_expansion_resolution(
                 ExpansionState::Pending,
                 SpliceAdmissibility::Admissible,
+                rev_avail,
                 ExpansionAction::Reject,
             ),
             None
@@ -956,7 +1055,17 @@ mod tests {
         assert_eq!(
             check_expansion_resolution(
                 ExpansionState::Pending,
-                SpliceAdmissibility::Inadmissible,
+                SpliceAdmissibility::Admissible,
+                rev_max,
+                ExpansionAction::Admit,
+            ),
+            None
+        );
+        assert_eq!(
+            check_expansion_resolution(
+                ExpansionState::Pending,
+                SpliceAdmissibility::Admissible,
+                rev_max,
                 ExpansionAction::Reject,
             ),
             Some(ExpansionState::Rejected)
@@ -965,6 +1074,16 @@ mod tests {
             check_expansion_resolution(
                 ExpansionState::Pending,
                 SpliceAdmissibility::Inadmissible,
+                rev_avail,
+                ExpansionAction::Reject,
+            ),
+            Some(ExpansionState::Rejected)
+        );
+        assert_eq!(
+            check_expansion_resolution(
+                ExpansionState::Pending,
+                SpliceAdmissibility::Inadmissible,
+                rev_avail,
                 ExpansionAction::Admit,
             ),
             None
@@ -973,8 +1092,18 @@ mod tests {
             for admissibility in
                 [SpliceAdmissibility::Admissible, SpliceAdmissibility::Inadmissible]
             {
-                for action in [ExpansionAction::Admit, ExpansionAction::Reject] {
-                    assert_eq!(check_expansion_resolution(resolved, admissibility, action), None);
+                for highest_revision in [rev_avail, rev_max] {
+                    for action in [ExpansionAction::Admit, ExpansionAction::Reject] {
+                        assert_eq!(
+                            check_expansion_resolution(
+                                resolved,
+                                admissibility,
+                                highest_revision,
+                                action,
+                            ),
+                            None
+                        );
+                    }
                 }
             }
         }
@@ -988,6 +1117,7 @@ mod proptests {
     use super::{
         ExpansionAction, LifecycleAction, ScopeAction, ScopeRole, check_expansion_resolution,
         check_phase_transition, check_revision_strictly_increasing, check_scope_action,
+        check_splice_admissibility,
     };
     use crate::domain::{
         ExpansionState, FailureKind, JobPhase, RevisionId, ScopeOutputState, SpliceAdmissibility,
@@ -1088,16 +1218,19 @@ mod proptests {
         fn expansion_resolution_terminates_uniquely_and_at_most_once(
             state_idx in 0usize..3,
             admissibility_idx in 0usize..2,
+            exhausted in any::<bool>(),
             action_idx in 0usize..2,
         ) {
             let state = ExpansionState::members()[state_idx];
             let admissibility = SpliceAdmissibility::members()[admissibility_idx];
+            let highest_revision = if exhausted { RevisionId::MAX } else { RevisionId::const_new::<1>() };
             let action = ALL_EXPANSION_ACTIONS[action_idx];
-            let res = check_expansion_resolution(state, admissibility, action);
+            let res = check_expansion_resolution(state, admissibility, highest_revision, action);
             if state.is_resolved() {
                 prop_assert_eq!(res, None);
             } else {
-                let expected = match (admissibility, action) {
+                let effective = check_splice_admissibility(admissibility, highest_revision);
+                let expected = match (effective, action) {
                     (SpliceAdmissibility::Admissible, ExpansionAction::Admit) => {
                         Some(ExpansionState::Admitted)
                     }

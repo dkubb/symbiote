@@ -20,7 +20,7 @@ pub use crate::domain::{
 pub use crate::proofs::{
     ExpansionAction, LifecycleAction, ScopeAction, ScopeRole, TransitionOutcome,
     check_expansion_resolution, check_phase_transition, check_revision_strictly_increasing,
-    check_scope_action,
+    check_scope_action, check_splice_admissibility,
 };
 pub use crate::protocol::{
     Command, CreatedJobSummary, Fact, JobRecord, KernelError, ReadyTransition, ScopeRollup,

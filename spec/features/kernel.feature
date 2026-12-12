@@ -159,12 +159,12 @@ Feature: Lowered Petri execution authority and replayable kernel state
 
     @KERNEL-13
     Scenario: RejectSplice clears inadmissible pending expansions and forbids rejecting admissible ones
-      Given a ScopeInstance with pending Splice expansions including an oversized expansion and two concurrently overflowing expansions
+      Given a ScopeInstance with pending Splice expansions including an oversized expansion, two concurrently overflowing expansions, and a valid expansion after RevisionId::MAX is admitted
       When ExecutionView::pending_splice_admissibility inspects each pending expansion
       Then admissible expansions report SpliceAdmissibility::Admissible and fail RejectSplice with KernelError::SpliceStillAdmissible
-      And inadmissible expansions report SpliceAdmissibility::Inadmissible and admit Fact::SpliceRejected with SpliceRejectionReason
+      And inadmissible expansions including RevisionId::MAX exhaustion report SpliceAdmissibility::Inadmissible and admit Fact::SpliceRejected with SpliceRejectionReason
       And Fact::SpliceRejected removes the pending expansion, emits zero data Tokens, leaves active RevisionId unchanged, and rejects repeat AdmitSplice or RejectSplice with PendingExpansionNotFound
-      And ExecutionState::replay reproduces an identical ExecutionState across single, concurrent-overflow, and post-ExitComposite SpliceRejected histories
+      And ExecutionState::replay reproduces an identical ExecutionState across single, concurrent-overflow, revision-exhaustion, and post-ExitComposite SpliceRejected histories
 
   Rule: RejectCompositeEntry consumes overflowing composite inputs without opening a child ScopeInstance
 

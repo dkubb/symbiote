@@ -39,6 +39,11 @@ pub const ROOT_SCOPE_ID: ScopeInstanceId = ScopeInstanceId::const_new::<1>();
 /// Initial `RevisionId` assigned when a `Session` starts.
 pub const INITIAL_REVISION_ID: RevisionId = RevisionId::const_new::<1>();
 
+impl RevisionId {
+    /// Maximum representable `RevisionId` (`9223372036854775807`, `i64::MAX`).
+    pub const MAX: Self = Self::const_new::<9_223_372_036_854_775_807>();
+}
+
 /// Colored `Token` threaded through `WorkflowNet` places by the kernel.
 ///
 /// Each `Token` carries provenance `(EventId, ContextId, GuardTag)` and zero raw payload bytes.
@@ -144,7 +149,7 @@ pub enum SpliceAdmissibility {
     Inadmissible,
 }
 
-/// Closed classification of why a pending `Splice` failed structural validation.
+/// Closed classification of why a pending `Splice` failed structural or revision-space validation.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SpliceRejectionReason {
@@ -163,6 +168,9 @@ pub enum SpliceRejectionReason {
     /// Wiring child `exit` onto a parent `Terminal` would violate exact in-degree 1.
     #[verin(wire = "terminal_in_degree_exceeded")]
     TerminalInDegreeExceeded,
+    /// No strictly greater `RevisionId` remains available below `RevisionId::MAX`.
+    #[verin(wire = "revision_space_exhausted")]
+    RevisionSpaceExhausted,
 }
 
 impl SpliceRejectionReason {
@@ -310,6 +318,21 @@ verin::verus! {
                 1 <= out && out <= 9_223_372_036_854_775_807,
         {
             *self.as_inner()
+        }
+
+        /// Specification predicate: `true` when a strictly greater `RevisionId` exists.
+        pub open spec fn spec_has_next(self) -> bool {
+            self@ < 9_223_372_036_854_775_807
+        }
+
+        /// Return `true` when at least one strictly greater `RevisionId` exists.
+        #[inline]
+        #[must_use]
+        pub const fn has_next(self) -> (out: bool)
+            ensures
+                out == self.spec_has_next(),
+        {
+            self.as_u64() < 9_223_372_036_854_775_807
         }
     }
 
@@ -681,7 +704,13 @@ mod tests {
 
     #[test]
     fn splice_rejection_reason_closed_set_and_splice_error_mapping() {
-        assert_eq!(SpliceRejectionReason::members().len(), 5);
+        assert_eq!(SpliceRejectionReason::members().len(), 6);
+        assert!(RevisionId::const_new::<1>().has_next());
+        assert!(!RevisionId::MAX.has_next());
+        assert_eq!(
+            SpliceRejectionReason::RevisionSpaceExhausted.as_str(),
+            "revision_space_exhausted"
+        );
         for (idx, &reason) in SpliceRejectionReason::members().iter().enumerate() {
             assert_eq!(reason.index(), idx);
             assert_eq!(*reason.refined_index().as_inner(), idx);
@@ -694,7 +723,7 @@ mod tests {
             );
             assert_eq!(reason.to_string(), reason.as_str());
         }
-        assert_eq!(SpliceRejectionReason::verus_from_index(5), None);
+        assert_eq!(SpliceRejectionReason::verus_from_index(6), None);
         assert_eq!(SpliceRejectionReason::verus_parse_bytes(b"unknown"), None);
         assert!(SpliceRejectionReason::parse("unknown").is_err());
         assert!(SpliceRejectionReason::from_str("unknown").is_err());
@@ -938,9 +967,9 @@ mod proptests {
         }
 
         #[test]
-        fn splice_rejection_reason_index_round_trips(idx in 0usize..=7) {
+        fn splice_rejection_reason_index_round_trips(idx in 0usize..=8) {
             let parsed = SpliceRejectionReason::verus_from_index(idx);
-            prop_assert_eq!(parsed.is_some(), idx < 5);
+            prop_assert_eq!(parsed.is_some(), idx < 6);
             if let Some(reason) = parsed {
                 prop_assert_eq!(
                     SpliceRejectionReason::verus_parse_bytes(reason.as_str().as_bytes()),
