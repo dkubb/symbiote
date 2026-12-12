@@ -500,6 +500,24 @@ pub trait ProcessRunner {
     ///
     /// Returns [`ProcessError`] if spawning or stream I/O fails.
     fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError>;
+
+    /// Prepare a worker-thread [`ProcessRunner`] instance for one concurrent
+    /// dispatch of `spec`.
+    ///
+    /// Defaults to cloning `self` so stateless or interior-synchronized
+    /// runners (such as barrier-coordinated parallel runners) execute
+    /// concurrently without holding a shared lock across blocking I/O.
+    /// Value-stateful scripted runners such as [`FakeProcessRunner`] override
+    /// this method to record `spec` and dequeue the next scripted outcome on
+    /// `self` before returning a single-use worker runner.
+    #[must_use]
+    fn prepare_threaded(&mut self, spec: &CommandSpec) -> Self
+    where
+        Self: Clone,
+    {
+        let _ = spec;
+        self.clone()
+    }
 }
 
 /// Injectable handle to a running child process supporting non-blocking
@@ -897,7 +915,13 @@ impl Drop for ThreadedProcessHandle {
 }
 
 /// Concurrent [`ProcessSpawner`] executing each command on a background thread
-/// via a cloned [`ProcessRunner`].
+/// via a [`ProcessRunner`].
+///
+/// Each [`ProcessSpawner::spawn`] call prepares a per-thread worker via
+/// [`ProcessRunner::prepare_threaded`] so barrier-synchronized and stateless
+/// runners run concurrently without holding a shared lock across blocking I/O,
+/// while [`FakeProcessRunner`] records every dispatch and advances through its
+/// scripted response queue in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadedProcessSpawner<R> {
     runner: R,
@@ -930,7 +954,7 @@ impl<R: ProcessRunner + Clone + Send + 'static> ProcessSpawner for ThreadedProce
     type Handle = ThreadedProcessHandle;
 
     fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
-        let mut runner = self.runner.clone();
+        let mut runner = self.runner.prepare_threaded(spec);
         let owned_spec = spec.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancelled_worker = Arc::clone(&cancelled);
@@ -1017,6 +1041,12 @@ impl ProcessRunner for FakeProcessRunner {
     fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
         self.recorded.push(spec.clone());
         self.responses.pop_front().unwrap_or(Err(ProcessError::NoScriptedResponse))
+    }
+
+    fn prepare_threaded(&mut self, spec: &CommandSpec) -> Self {
+        self.recorded.push(spec.clone());
+        let next = self.responses.pop_front().unwrap_or(Err(ProcessError::NoScriptedResponse));
+        Self::with_responses([next])
     }
 }
 
@@ -1571,6 +1601,51 @@ mod tests {
                 });
             assert_eq!(checked, Some(()));
             assert_eq!(recorded.lock().map(|g| g.len()).ok(), Some(2));
+        }
+
+        #[test]
+        fn advances_fake_process_runner_queue_and_records_specs_without_aliasing_clones() {
+            let mut base_fake = FakeProcessRunner::new();
+            base_fake.push_stdout("A");
+            base_fake.push_stdout("B");
+            let mut sync_clone = base_fake.clone();
+
+            let mut spawner = ThreadedProcessSpawner::new(base_fake);
+            let checked = sample_spec("cli-1", &[], "first")
+                .zip(sample_spec("cli-2", &[], "second"))
+                .map(|(spec_1, spec_2)| {
+                    if let Ok(mut handle_1) = spawner.spawn(&spec_1) {
+                        assert_eq!(
+                            poll_until_done(&mut handle_1, Duration::from_secs(5))
+                                .as_ref()
+                                .map(|o| o.stdout.as_str()),
+                            Ok("A")
+                        );
+                    }
+                    if let Ok(mut handle_2) = spawner.spawn(&spec_2) {
+                        assert_eq!(
+                            poll_until_done(&mut handle_2, Duration::from_secs(5))
+                                .as_ref()
+                                .map(|o| o.stdout.as_str()),
+                            Ok("B")
+                        );
+                    }
+                    assert_eq!(spawner.runner().remaining(), 0);
+                    assert_eq!(spawner.runner().recorded(), &[spec_1.clone(), spec_2.clone()]);
+
+                    // Deep-copied clone remains completely independent of the threaded spawner.
+                    assert_eq!(sync_clone.remaining(), 2);
+                    assert_eq!(sync_clone.recorded(), &[]);
+                    assert_eq!(
+                        sync_clone.run(&spec_1).as_ref().map(|o| o.stdout.as_str()),
+                        Ok("A")
+                    );
+                    assert_eq!(
+                        sync_clone.run(&spec_2).as_ref().map(|o| o.stdout.as_str()),
+                        Ok("B")
+                    );
+                });
+            assert_eq!(checked, Some(()));
         }
     }
 

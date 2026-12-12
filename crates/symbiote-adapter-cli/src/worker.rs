@@ -1090,6 +1090,56 @@ mod tests {
             );
             assert_eq!(port.poll_report(), None);
         }
+
+        #[test]
+        fn from_runner_with_fake_process_runner_advances_scripted_queue_and_records_calls() {
+            let mut fake = FakeProcessRunner::new();
+            fake.push_stdout(
+                r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"A\"]}"}"#,
+            );
+            fake.push_stdout(
+                r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"B\"]}"}"#,
+            );
+            let sync_fake = fake.clone();
+
+            let mut concurrent =
+                ConcurrentCliWorkerPort::from_runner(CliProviderConfig::agy(), fake, Vec::new());
+            let mut sync_port = CliWorkerPort::new(CliProviderConfig::agy(), sync_fake, Vec::new());
+
+            for (raw_id, expected_item) in [(1u64, "A"), (2u64, "B")] {
+                let job_id = JobId::try_new(raw_id).unwrap_or(JobId::const_new::<1>());
+                let job = make_job(job_id, CapabilityId::const_new::<1>(), vec![]);
+
+                assert_eq!(concurrent.dispatch(job.clone()), Ok(()));
+                assert_eq!(concurrent.poll_report(), Some(WorkerReport::Started { job: job_id }));
+                assert_eq!(
+                    poll_next_report(&mut concurrent, Duration::from_secs(5)),
+                    Some(WorkerReport::Succeeded {
+                        job: job_id,
+                        outcome: GuardTag::const_new::<1>(),
+                        context_delta: vec![expected_item.to_owned()],
+                        expansion: None,
+                    })
+                );
+
+                assert_eq!(sync_port.dispatch(job), Ok(()));
+                assert_eq!(sync_port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+                assert_eq!(
+                    sync_port.poll_report(),
+                    Some(WorkerReport::Succeeded {
+                        job: job_id,
+                        outcome: GuardTag::const_new::<1>(),
+                        context_delta: vec![expected_item.to_owned()],
+                        expansion: None,
+                    })
+                );
+            }
+
+            assert_eq!(concurrent.spawner().runner().remaining(), 0);
+            assert_eq!(concurrent.spawner().runner().recorded().len(), 2);
+            assert_eq!(sync_port.runner().remaining(), 0);
+            assert_eq!(sync_port.runner().recorded().len(), 2);
+        }
     }
 }
 
