@@ -22,7 +22,7 @@ pub const CONTEXTS_FILE_NAME: &str = "contexts.json";
 pub const MAX_EVENT_LOG_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum permitted serialized file size (in bytes) for `contexts.json`.
-pub const MAX_CONTEXTS_FILE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_CONTEXTS_FILE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum number of permanently rejected [`EventId`] entries permitted in one durable event log.
 pub const MAX_REJECTED_EVENTS: usize = DEFAULT_MAX_EVENTS;
@@ -509,6 +509,7 @@ struct ContextEntryWire<Item> {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ContextStoreSnapshotWire<Item> {
+    next_id: Option<ContextId>,
     entries: Vec<ContextEntryWire<Item>>,
 }
 
@@ -532,6 +533,7 @@ pub fn save_context_store<Item: Clone + serde::Serialize>(
         .map_err(|err| io_backend_error("create context store directory", parent, &err))?;
 
     let snapshot = ContextStoreSnapshotWire {
+        next_id: store.next_id(),
         entries: store
             .entries()
             .into_iter()
@@ -653,10 +655,13 @@ fn load_context_store_with_limit<Item: serde::de::DeserializeOwned>(
         serde_json::from_slice(&bytes).map_err(|err| {
             StoreError::Backend(format!("corrupt context store `{}`: {err}", path.display()))
         })?;
-    ContextStore::from_entries(snapshot.entries.into_iter().map(|entry| (entry.id, entry.context)))
-        .map_err(|err| {
-            StoreError::Backend(format!("invalid context store `{}`: {err}", path.display()))
-        })
+    ContextStore::from_entries_with_next_id(
+        snapshot.entries.into_iter().map(|entry| (entry.id, entry.context)),
+        snapshot.next_id,
+    )
+    .map_err(|err| {
+        StoreError::Backend(format!("invalid context store `{}`: {err}", path.display()))
+    })
 }
 
 /// Durable on-disk persistence bundle for one `Session` directory.
@@ -1358,6 +1363,16 @@ mod tests {
                 let missing: ContextStore<String> = load_context_store(&path).ok()?;
                 assert!(missing.is_empty());
 
+                // Empty store with custom start_id preserves its allocation watermark across save/load.
+                let empty_custom =
+                    ContextStore::<String>::with_start_id(ContextId::const_new::<7>());
+                assert_eq!(save_context_store(&path, &empty_custom), Ok(()));
+                let mut loaded_custom: ContextStore<String> = load_context_store(&path).ok()?;
+                assert!(loaded_custom.is_empty());
+                assert_eq!(loaded_custom.next_id(), Some(ContextId::const_new::<7>()));
+                let first_ctx = Context::try_new(vec!["first".to_owned()]).ok()?;
+                assert_eq!(loaded_custom.intern(first_ctx), Ok(ContextId::const_new::<7>()));
+
                 // Save and reload non-contiguous IDs.
                 let c1 = Context::try_new(vec!["goal".to_owned()]).ok()?;
                 let c2 = Context::try_new(vec!["goal".to_owned(), "plan".to_owned()]).ok()?;
@@ -1466,40 +1481,52 @@ mod tests {
                 ));
 
                 let bad_file = dir.path().join("bad_contexts.json");
-                fs::write(&bad_file, b"").ok()?;
-                assert!(matches!(
-                    load_context_store::<String>(&bad_file),
-                    Err(StoreError::Backend(_))
-                ));
-
-                fs::write(&bad_file, br#"{"entries":["#).ok()?;
-                assert!(matches!(
-                    load_context_store::<String>(&bad_file),
-                    Err(StoreError::Backend(_))
-                ));
-
-                fs::write(&bad_file, br#"{"entries":[],"extra":true}"#).ok()?;
-                assert!(matches!(
-                    load_context_store::<String>(&bad_file),
-                    Err(StoreError::Backend(_))
-                ));
+                for invalid in [
+                    &b""[..],
+                    br#"{"entries":["#,
+                    br#"{"next_id":1,"entries":[],"extra":true}"#,
+                    br#"{"next_id":2,"entries":[{"id":1,"context":["a"]},{"id":1,"context":["b"]}]}"#,
+                    br#"{"next_id":1,"entries":[{"id":1,"context":["a"]}]}"#,
+                ] {
+                    fs::write(&bad_file, invalid).ok()?;
+                    assert!(matches!(
+                        load_context_store::<String>(&bad_file),
+                        Err(StoreError::Backend(_))
+                    ));
+                }
 
                 fs::write(
                     &bad_file,
-                    br#"{"entries":[{"id":1,"context":["a"]},{"id":1,"context":["b"]}]}"#,
+                    br#"{"next_id":2,"entries":[{"id":1,"context":["oversized-payload"]}]}"#,
                 )
                 .ok()?;
-                assert!(matches!(
-                    load_context_store::<String>(&bad_file),
-                    Err(StoreError::Backend(_))
-                ));
-
-                fs::write(&bad_file, br#"{"entries":[{"id":1,"context":["oversized-payload"]}]}"#)
-                    .ok()?;
                 assert!(matches!(
                     load_context_store_with_limit::<String>(&bad_file, 16),
                     Err(StoreError::Backend(_))
                 ));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn persists_100_sequential_4kib_steps_without_hitting_16_mib_wall() {
+            let dir = TempSessionDir::new("contexts-100-steps");
+            let path = dir.path().join(CONTEXTS_FILE_NAME);
+            let checked = (|| -> Option<()> {
+                let mut store = ContextStore::<String>::new();
+                let mut current = Context::<String>::empty();
+                let chunk = "x".repeat(4096);
+                for _ in 0..100 {
+                    current = current.extend(core::slice::from_ref(&chunk)).ok()?;
+                    let _ = store.intern(current.clone()).ok()?;
+                }
+                assert_eq!(store.len(), 100);
+                assert_eq!(save_context_store(&path, &store), Ok(()));
+                let loaded: ContextStore<String> = load_context_store(&path).ok()?;
+                assert_eq!(loaded.len(), 100);
+                assert_eq!(loaded.next_id(), Some(ContextId::const_new::<101>()));
+                assert_eq!(loaded.get(ContextId::const_new::<100>()), Some(&current));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
