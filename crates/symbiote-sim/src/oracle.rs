@@ -2195,6 +2195,141 @@ mod tests {
                         && rep.fingerprint.unmatched_guarded_tokens.len() == 2
             ));
         }
+
+        fn build_composite_entry_rejected_confluence_workflow()
+        -> Option<symbiote_petri::WorkflowNet<CapabilityId, GuardTag>> {
+            use symbiote_petri::{InputPort, PetriNet, PlaceId, Transition, WorkflowNet};
+
+            let nested_rejected = sequence(vec![CapabilityId::const_new::<99>()]).ok()?;
+            let p1 = PlaceId::const_new::<1>();
+            let p2 = PlaceId::const_new::<2>();
+            let p3 = PlaceId::const_new::<3>();
+            let p4 = PlaceId::const_new::<4>();
+            let p5 = PlaceId::const_new::<5>();
+            let p6 = PlaceId::const_new::<6>();
+            let p7 = PlaceId::const_new::<7>();
+            let p8 = PlaceId::const_new::<8>();
+            let p9 = PlaceId::const_new::<9>();
+            let transitions = vec![
+                Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2, p3, p4, p5, p6],
+                    CapabilityId::const_new::<1>(),
+                )
+                .ok()?,
+                Transition::try_atomic(
+                    TransitionId::const_new::<2>(),
+                    vec![InputPort::dependency(p3, None)],
+                    vec![p7],
+                    CapabilityId::const_new::<2>(),
+                )
+                .ok()?,
+                Transition::try_composite(
+                    TransitionId::const_new::<3>(),
+                    vec![InputPort::dependency(p4, None), InputPort::dependency(p5, None)],
+                    vec![p8],
+                    nested_rejected,
+                )
+                .ok()?,
+                Transition::try_atomic(
+                    TransitionId::const_new::<4>(),
+                    vec![InputPort::dependency(p6, None)],
+                    vec![p9],
+                    CapabilityId::const_new::<3>(),
+                )
+                .ok()?,
+            ];
+            let child_net =
+                PetriNet::try_new(vec![p1, p2, p3, p4, p5, p6, p7, p8, p9], transitions).ok()?;
+            let child_wf = WorkflowNet::try_new(child_net, p1, p2, vec![p7, p8, p9]).ok()?;
+            composite_step(child_wf).ok()
+        }
+
+        #[test]
+        fn composite_entry_rejected_replays_confluently_across_splice_exit_and_job_created() {
+            use symbiote_kernel::CompositeEntryRejectionReason;
+
+            let ctx = ContextId::const_new::<1>();
+            let tag = GuardTag::const_new::<1>();
+            let c_scope = ScopeInstanceId::const_new::<2>();
+            let j1 = JobId::const_new::<1>();
+            let j2 = JobId::const_new::<2>();
+            let j3 = JobId::const_new::<3>();
+            let checked = build_composite_entry_rejected_confluence_workflow()
+                .zip(sequence(vec![CapabilityId::const_new::<4>()]).ok())
+                .zip(EventId::try_new(2, 4).ok())
+                .and_then(|((wf, splice_wf), splice_source)| {
+                    apply_seq(vec![
+                        (
+                            1,
+                            1,
+                            Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: wf,
+                                initial_context_id: ctx,
+                                entry_outcome: tag,
+                            },
+                        ),
+                        (
+                            1,
+                            2,
+                            Command::EnterComposite {
+                                parent_scope: ROOT_SCOPE_ID,
+                                child_scope: c_scope,
+                                transition: TransitionId::const_new::<1>(),
+                                selected_indices: vec![0],
+                                entry_context_id: ctx,
+                                entry_outcome: tag,
+                            },
+                        ),
+                        (1, 3, create_cmd(c_scope, j1, TransitionId::const_new::<1>(), vec![0])),
+                        (1, 4, Command::SubmitJob { job: j1 }),
+                        (2, 1, Command::MarkRunning { job: j1 }),
+                        (2, 2, succeed_cmd(j1, ctx, tag, None)),
+                        // Interleave CompositeExited, CompositeEntryRejected, JobCreated, and SpliceAdmitted
+                        // in the same child scope so pure Fact::causes() explores multiple linearizations.
+                        (
+                            1,
+                            5,
+                            Command::ExitComposite { child_scope: c_scope, exit_token_index: 0 },
+                        ),
+                        (
+                            1,
+                            6,
+                            Command::RejectCompositeEntry {
+                                parent_scope: c_scope,
+                                transition: TransitionId::const_new::<3>(),
+                                selected_indices: vec![0, 0],
+                                reason: CompositeEntryRejectionReason::ContextLimitExceeded,
+                            },
+                        ),
+                        (1, 7, create_cmd(c_scope, j3, TransitionId::const_new::<4>(), vec![0])),
+                        (1, 8, create_cmd(c_scope, j2, TransitionId::const_new::<2>(), vec![0])),
+                        (1, 9, Command::SubmitJob { job: j2 }),
+                        (2, 3, Command::MarkRunning { job: j2 }),
+                        (2, 4, succeed_cmd(j2, ctx, tag, Some(splice_wf))),
+                        (1, 10, splice_cmd(c_scope, splice_source, RevisionId::const_new::<2>())),
+                    ])
+                })
+                .map(|st| {
+                    let snapshot = EventLogSnapshot {
+                        accepted: st.view().event_log().accepted().to_vec(),
+                        rejected: Vec::new(),
+                    };
+                    verify_replay_confluence(&snapshot, 53, 32)
+                });
+            assert!(matches!(
+                checked,
+                Some(Ok(ref rep))
+                    if rep.trials_passed == 32
+                        && rep.distinct_linearizations >= 4
+                        && rep.fingerprint.scope_rollup.len() == 2
+                        && rep.fingerprint.scope_rollup[1].revision == RevisionId::const_new::<2>()
+                        && rep.fingerprint.scope_rollup[1].output_state.is_returned()
+                        && rep.fingerprint.ready_composite_entries.is_empty()
+            ));
+        }
     }
 }
 
