@@ -26,4 +26,4 @@ pub use crate::protocol::{
     Command, CreatedJobSummary, Fact, JobRecord, KernelError, ReadyTransition, ScopeRollup,
     UnmatchedDataToken,
 };
-pub use crate::state::{ExecutionState, ExecutionView, WitnessedTransition};
+pub use crate::state::{ExecutionState, ExecutionView};

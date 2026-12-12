@@ -98,7 +98,7 @@ struct PendingExpansion {
     child_workflow: WorkflowNet<CapabilityId, GuardTag>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct CreateJobEffect {
     scope: ScopeInstanceId,
     revision: RevisionId,
@@ -109,7 +109,7 @@ struct CreateJobEffect {
     input_tokens: Vec<(PortKind, KernelToken)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct EnterCompositeEffect {
     parent_scope: ScopeInstanceId,
     child_scope: ScopeInstanceId,
@@ -120,7 +120,7 @@ struct EnterCompositeEffect {
     entry_token: KernelToken,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct SucceedJobEffect {
     job: JobId,
     scope: ScopeInstanceId,
@@ -131,7 +131,7 @@ struct SucceedJobEffect {
     proposed_expansion: Option<WorkflowNet<CapabilityId, GuardTag>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct AdmitSpliceEffect {
     scope: ScopeInstanceId,
     source_result_event: EventId,
@@ -140,7 +140,7 @@ struct AdmitSpliceEffect {
     forwarded_token: KernelToken,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum TransitionEffect {
     StartSession {
         session: SessionId,
@@ -190,12 +190,13 @@ enum TransitionEffect {
     },
 }
 
-/// Sealed, invariant-checked transition witness minted only by kernel validation.
+/// Move-once internal domain-checked transition witness minted by [`ExecutionState::validate_command`].
 ///
-/// External callers cannot construct this type directly; it can only be produced
-/// by validating a [`Command`] against the current [`ExecutionState`].
-#[derive(Debug, Clone)]
-pub struct WitnessedTransition {
+/// External callers cannot construct or observe this type; it carries only the
+/// kernel domain validation result before `EventLog` freshness, capacity, and
+/// causal admission run inside [`ExecutionState::apply_with_persist`].
+#[derive(Debug)]
+pub(crate) struct WitnessedTransition {
     event_id: EventId,
     fact: Fact,
     effect: TransitionEffect,
@@ -205,14 +206,14 @@ impl WitnessedTransition {
     /// Return the proposed [`EventId`] carried by this witness.
     #[inline]
     #[must_use]
-    pub const fn event_id(&self) -> EventId {
+    pub(crate) const fn event_id(&self) -> EventId {
         self.event_id
     }
 
     /// Borrow the minimal [`Fact`] that will be admitted to the `EventLog`.
     #[inline]
     #[must_use]
-    pub const fn fact(&self) -> &Fact {
+    pub(crate) const fn fact(&self) -> &Fact {
         &self.fact
     }
 }
@@ -278,7 +279,7 @@ impl ExecutionState {
         &self.log
     }
 
-    /// Validate an untrusted [`Command`] into a sealed [`WitnessedTransition`],
+    /// Validate an untrusted [`Command`] into an internal move-once `WitnessedTransition`,
     /// admit its [`Fact`] into the [`EventLog`], and apply its effect.
     ///
     /// Diagnostic metadata on `proposal` is stripped by `EventLog::admit`.
@@ -299,7 +300,7 @@ impl ExecutionState {
         outcome
     }
 
-    /// Validate an untrusted [`Command`] into a sealed [`WitnessedTransition`],
+    /// Validate an untrusted [`Command`] into an internal move-once `WitnessedTransition`,
     /// invoke `persist` with the sealed [`Accepted`] [`Fact`] or fresh
     /// `(EventId, &Refusal)` before mutating state, and apply the effect or
     /// refusal only when `persist` returns `Ok(())`.
@@ -352,7 +353,7 @@ impl ExecutionState {
             }
         };
 
-        let fact_proposal = Proposal::new(event_id, witnessed.fact.clone());
+        let fact_proposal = Proposal::new(event_id, witnessed.fact().clone());
         match self.log.admit_with_persist(fact_proposal, |_, _| Ok(()), persist)? {
             Ok(accepted) => {
                 self.apply_witnessed(witnessed, accepted.depth());
@@ -390,7 +391,7 @@ impl ExecutionState {
             let fact = event.payload();
             let command = state.command_from_fact(event_id, fact)?;
             let witnessed = state.validate_command(event_id, command)?;
-            if witnessed.fact != *fact {
+            if *witnessed.fact() != *fact {
                 return Err(KernelError::ReplayLogMismatch(event_id));
             }
             let restored = state
@@ -452,12 +453,14 @@ impl ExecutionState {
         Ok(EffectiveInput::new(job_state.record.capability, context))
     }
 
-    /// Validate a [`Command`] into a sealed [`WitnessedTransition`] without mutating state.
+    /// Validate kernel domain preconditions for a [`Command`] into a move-once
+    /// [`WitnessedTransition`] without mutating state or checking `EventLog`
+    /// freshness or capacity.
     ///
     /// # Errors
     ///
-    /// Returns [`KernelError`] if any precondition or invariant fails.
-    pub fn validate_command(
+    /// Returns [`KernelError`] if any kernel domain precondition or invariant fails.
+    pub(crate) fn validate_command(
         &self,
         event_id: EventId,
         command: Command,
@@ -1382,7 +1385,7 @@ impl ExecutionState {
     }
 
     fn apply_witnessed(&mut self, witnessed: WitnessedTransition, causal_depth: CausalDepth) {
-        let event_id = witnessed.event_id;
+        let event_id = witnessed.event_id();
         match witnessed.effect {
             TransitionEffect::StartSession { session, workflow, entry_token } => {
                 self.apply_start_session(event_id, session, workflow, entry_token);
