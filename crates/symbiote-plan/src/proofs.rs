@@ -94,7 +94,8 @@ verin::verus! {
         ///   in-degree and out-degree.
         /// - Non-empty graphs with edges (`tasks >= 1 && edges > 0`) have at least one
         ///   root and one leaf, strictly fewer than `tasks` roots and leaves, positive
-        ///   bounded degrees, and edge counts consistent with non-root/non-leaf counts.
+        ///   bounded degrees, edge counts consistent with non-root/non-leaf counts,
+        ///   and at most `tasks * (tasks - 1) / 2` simple-DAG edges.
         pub open spec fn spec_consistent(
             tasks: usize,
             edges: usize,
@@ -129,6 +130,7 @@ verin::verus! {
                     && (edges - 1) / (max_in_degree as int) < tasks - roots
                     && edges >= tasks - leaves
                     && (edges - 1) / (max_out_degree as int) < tasks - leaves
+                    && (edges as int) <= (tasks as int) * ((tasks - 1) as int) / 2
             }
         }
 
@@ -170,21 +172,31 @@ verin::verus! {
                     && leaves == tasks
                     && max_in_degree == 0
                     && max_out_degree == 0
+            } else if roots >= 1
+                && roots < tasks
+                && leaves >= 1
+                && leaves < tasks
+                && max_in_degree >= 1
+                && max_in_degree < tasks
+                && max_in_degree <= edges
+                && max_out_degree >= 1
+                && max_out_degree < tasks
+                && max_out_degree <= edges
+                && edges >= tasks - roots
+                && (edges - 1) / max_in_degree < tasks - roots
+                && edges >= tasks - leaves
+                && (edges - 1) / max_out_degree < tasks - leaves
+            {
+                proof {
+                    assert((tasks as int) * ((tasks - 1) as int) <= u128::MAX as int)
+                        by (nonlinear_arith)
+                        requires
+                            2 <= tasks as int,
+                            tasks as int <= u64::MAX as int;
+                }
+                (edges as u128) <= (tasks as u128) * ((tasks - 1) as u128) / 2
             } else {
-                roots >= 1
-                    && roots < tasks
-                    && leaves >= 1
-                    && leaves < tasks
-                    && max_in_degree >= 1
-                    && max_in_degree < tasks
-                    && max_in_degree <= edges
-                    && max_out_degree >= 1
-                    && max_out_degree < tasks
-                    && max_out_degree <= edges
-                    && edges >= tasks - roots
-                    && (edges - 1) / max_in_degree < tasks - roots
-                    && edges >= tasks - leaves
-                    && (edges - 1) / max_out_degree < tasks - leaves
+                false
             }
         }
     }
@@ -452,10 +464,33 @@ mod tests {
                 (4, 3, 2, 1, 1, 3),
                 (4, 2, 2, 1, 2, 2),
                 (4, 3, 1, 2, 3, 1),
+                // Exceeding simple-DAG maximum `tasks * (tasks - 1) / 2`.
+                (3, 4, 1, 1, 2, 2),
+                (4, 7, 1, 1, 3, 3),
+                (20, 191, 1, 1, 19, 19),
+                (20, 255, 1, 1, 19, 19),
+                (64, 2017, 1, 1, 63, 63),
             ];
             for (tasks, edges, roots, leaves, max_in, max_out) in inconsistent {
                 assert!(
                     PlanTopology::try_new(tasks, edges, roots, leaves, max_in, max_out).is_err()
+                );
+            }
+        }
+
+        #[test]
+        fn accepts_exact_simple_dag_edge_maximum_and_rejects_max_plus_one() {
+            for tasks in [2usize, 3, 4, 20, 64] {
+                let max_edges = tasks * (tasks - 1) / 2;
+                let max_deg = tasks - 1;
+                assert!(
+                    PlanTopology::try_new(tasks, max_edges, 1, 1, max_deg, max_deg).is_ok(),
+                    "expected valid complete simple DAG for tasks={tasks}, edges={max_edges}"
+                );
+                assert!(
+                    PlanTopology::try_new(tasks, max_edges + 1, 1, 1, max_deg, max_deg).is_err(),
+                    "expected rejection for tasks={tasks}, edges={}",
+                    max_edges + 1
                 );
             }
         }
@@ -558,8 +593,8 @@ mod tests {
                 ),
                 // Tasks + synthetic fork/join transitions exceed PETRI_MAX_TRANSITIONS.
                 (PETRI_MAX_TRANSITIONS, PETRI_MAX_TRANSITIONS - 2, 2, 2, 1, 1),
-                // 2 + edges exceeds PETRI_MAX_PLACES.
-                (20, PETRI_MAX_PLACES - 1, 1, 1, 19, 19),
+                // 2 + edges exceeds PETRI_MAX_PLACES (24 * 23 / 2 = 276 >= 255).
+                (24, PETRI_MAX_PLACES - 1, 1, 1, 23, 23),
             ];
             for (tasks, edges, roots, leaves, max_in, max_out) in valid_but_uncompilable {
                 let topo = PlanTopology::try_new(tasks, edges, roots, leaves, max_in, max_out);
@@ -633,6 +668,7 @@ mod proptests {
                 } else {
                     prop_assert!(roots >= 1 && roots < tasks);
                     prop_assert!(leaves >= 1 && leaves < tasks);
+                    prop_assert!(edges <= tasks * (tasks - 1) / 2);
                 }
                 if let Some(budget) = compiled_net_budget(topo) {
                     prop_assert!(*budget.places() >= 2);
