@@ -5,6 +5,7 @@ use core::fmt;
 use core::fmt::Write as _;
 use core::ops::Deref;
 use core::time::Duration;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::path::Path;
@@ -16,8 +17,10 @@ use symbiote_adapter_cli::{
     SyntheticOutcome, TaskRoute, WorkingDir,
 };
 use symbiote_context::{Context, ContextStore};
-use symbiote_event_log::{Accepted, EventId};
-use symbiote_kernel::{CapabilityId, Fact, SessionId};
+use symbiote_event_log::{Accepted, DEFAULT_MAX_EVENTS, EventId};
+use symbiote_kernel::{
+    CapabilityId, Fact, JobId, JobPhase, RetrySafetyEvidence, RetryWitnessId, SessionId,
+};
 use symbiote_petri::{GuardTag, TransitionId};
 use symbiote_plan::{
     CompiledPlan, MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, MAX_PLAN_YAML_BYTES, PlanStepKind,
@@ -27,7 +30,9 @@ use symbiote_runtime::{
     ContextStoreSink, Coordinator, DeterministicEnv, EventLogStore, InMemoryEventLogStore,
     NoopContextSink, RuntimeError, SessionPersistence, TickOutcome,
 };
-use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
+use symbiote_scheduler::{
+    Capacity, CausalFifoRanker, SchedulerPolicy, SessionDisposition, plan_submissions,
+};
 
 use crate::cli::{
     CliProviderChoice, ExecutionMode, MaxBlockedPolls, MaxTicks, PlanFilterMode, PlanPath,
@@ -242,6 +247,53 @@ impl CompiledStepList {
 
 impl Deref for CompiledStepList {
     type Target = [CompiledStepSummary];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
+/// Observable summary of an unowned external `InDoubt` `Job` blocking `Session` completion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InDoubtJobSummary {
+    /// Admitted `JobId` currently in `JobPhase::InDoubt`.
+    pub job_id: JobId,
+    /// `TransitionId` bound to this `Job`.
+    pub transition_id: TransitionId,
+    /// Optional `PlanTask` identifier bound to this `Transition`.
+    pub task_id: Option<TaskId>,
+}
+
+/// Bounded ascending collection of [`InDoubtJobSummary`] entries (`0..=DEFAULT_MAX_EVENTS`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InDoubtJobList {
+    items: Vec<InDoubtJobSummary>,
+}
+
+impl InDoubtJobList {
+    /// Validate and wrap unowned `InDoubt` job summaries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BoundedListError`] if `items.len() > DEFAULT_MAX_EVENTS`.
+    pub fn try_new(items: Vec<InDoubtJobSummary>) -> Result<Self, BoundedListError> {
+        if items.len() > DEFAULT_MAX_EVENTS {
+            return Err(BoundedListError::new(items.len(), DEFAULT_MAX_EVENTS));
+        }
+        Ok(Self { items })
+    }
+
+    /// Borrow the validated [`InDoubtJobSummary`] slice.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[InDoubtJobSummary] {
+        &self.items
+    }
+}
+
+impl Deref for InDoubtJobList {
+    type Target = [InDoubtJobSummary];
 
     #[inline]
     fn deref(&self) -> &Self::Target {
@@ -643,6 +695,25 @@ fn format_halted_ndjson(kind: HaltKind) -> String {
     .to_string()
 }
 
+fn format_in_doubt_halted_ndjson(jobs: &InDoubtJobList) -> String {
+    let entries: Vec<Value> = jobs
+        .iter()
+        .map(|j| {
+            json!({
+                "job_id": j.job_id.as_u64(),
+                "transition_id": *j.transition_id.as_inner(),
+                "task_id": j.task_id.as_ref().map(TaskId::as_str),
+            })
+        })
+        .collect();
+    json!({
+        "event": "halted",
+        "halt_kind": "in_doubt",
+        "in_doubt_jobs": entries,
+    })
+    .to_string()
+}
+
 struct PlanLoopParams<'a> {
     options: &'a RunPlanOptions,
     compiled: &'a CompiledPlan,
@@ -673,6 +744,128 @@ fn classify_terminal_view(view: symbiote_kernel::ExecutionView<'_>) -> Option<Te
     } else {
         Some(TerminalViewOutcome::Halted(HaltKind::Idle))
     }
+}
+
+struct AdmittedJobClassification {
+    synthetic_in_doubt: Option<(JobId, Option<EventId>)>,
+    external_in_doubt: Vec<InDoubtJobSummary>,
+    has_live_admitted: bool,
+}
+
+fn classify_admitted_jobs(
+    view: symbiote_kernel::ExecutionView<'_>,
+    compiled: &CompiledPlan,
+) -> AdmittedJobClassification {
+    let mut job_ids = BTreeSet::new();
+    let mut evidence_by_job: BTreeMap<JobId, EventId> = BTreeMap::new();
+    for event in view.event_log().accepted() {
+        match event.payload() {
+            Fact::JobCreated { job, .. } => {
+                let _ = job_ids.insert(*job);
+            }
+            Fact::JobRetried { replacement, .. } => {
+                let _ = job_ids.insert(*replacement);
+            }
+            Fact::RetryEvidenceRecorded { job, .. } => {
+                let _ = evidence_by_job.insert(*job, event.id());
+            }
+            _ => {}
+        }
+    }
+
+    let mut synthetic_in_doubt = None;
+    let mut external_in_doubt = Vec::new();
+    let mut has_live_admitted = false;
+
+    for job_id in job_ids {
+        let Some(record) = view.job(job_id) else {
+            continue;
+        };
+        if !record.phase.is_admitted() {
+            continue;
+        }
+        if record.phase == JobPhase::InDoubt {
+            let binding = compiled.binding_for_transition(record.transition);
+            let is_synthetic = binding.is_some_and(|b| {
+                matches!(b.kind(), PlanStepKind::PlanFork | PlanStepKind::PlanJoin)
+            });
+            if is_synthetic {
+                if synthetic_in_doubt.is_none() {
+                    synthetic_in_doubt = Some((job_id, evidence_by_job.get(&job_id).copied()));
+                }
+            } else {
+                external_in_doubt.push(InDoubtJobSummary {
+                    job_id,
+                    transition_id: record.transition,
+                    task_id: binding.and_then(TaskBinding::task_id).cloned(),
+                });
+            }
+        } else {
+            has_live_admitted = true;
+        }
+    }
+
+    AdmittedJobClassification { synthetic_in_doubt, external_in_doubt, has_live_admitted }
+}
+
+fn bounded_in_doubt_list(jobs: Vec<InDoubtJobSummary>) -> Result<InDoubtJobList, AppError> {
+    InDoubtJobList::try_new(jobs)
+        .map_err(|err| AppError::InvalidConfig { field: "in_doubt_jobs", detail: err.to_string() })
+}
+
+fn unrecoverable_in_doubt_at_budget(
+    view: symbiote_kernel::ExecutionView<'_>,
+    compiled: &CompiledPlan,
+    policy: SchedulerPolicy<CausalFifoRanker>,
+) -> Result<Option<InDoubtJobList>, AppError> {
+    let has_kernel_step = !view.pending_expansions().is_empty()
+        || !view.ready_composite_exits().is_empty()
+        || !view.ready_composite_entries().is_empty()
+        || !view.ready_atomic_transitions().is_empty();
+    if has_kernel_step {
+        return Ok(None);
+    }
+    let admitted = classify_admitted_jobs(view, compiled);
+    if admitted.synthetic_in_doubt.is_some()
+        || admitted.has_live_admitted
+        || admitted.external_in_doubt.is_empty()
+    {
+        return Ok(None);
+    }
+    if matches!(plan_submissions(&view, &policy), SessionDisposition::Blocked(_)) {
+        return bounded_in_doubt_list(admitted.external_in_doubt).map(Some);
+    }
+    Ok(None)
+}
+
+fn step_synthetic_in_doubt_recovery<S, C, W>(
+    coord: &mut Coordinator<
+        String,
+        S,
+        symbiote_atlas::InMemoryPatternCatalog<CapabilityId, GuardTag>,
+        W,
+        DeterministicEnv,
+        CausalFifoRanker,
+        C,
+    >,
+    compiled: &CompiledPlan,
+) -> Result<Option<Accepted<Fact>>, AppError>
+where
+    S: EventLogStore,
+    C: ContextStoreSink<String>,
+{
+    let admitted = classify_admitted_jobs(coord.view(), compiled);
+    let Some((job_id, existing_evidence)) = admitted.synthetic_in_doubt else {
+        return Ok(None);
+    };
+    let accepted = if let Some(evidence_event) = existing_evidence {
+        coord.retry_job(job_id, evidence_event)?
+    } else {
+        let witness_id =
+            RetryWitnessId::try_new(job_id.as_u64()).unwrap_or(RetryWitnessId::const_new::<1>());
+        coord.record_retry_evidence(job_id, RetrySafetyEvidence::typed_semantics(witness_id))?
+    };
+    Ok(Some(accepted))
 }
 
 fn drive_plan_coordinator<S, C, W, P, O>(
@@ -722,8 +915,23 @@ where
                     progress(&format_halted_ndjson(kind));
                     return Err(AppError::SessionHalted(kind));
                 }
-                None => return Err(AppError::TickBudgetExceeded { limit: params.max_ticks }),
+                None => {
+                    if let Some(in_doubt) =
+                        unrecoverable_in_doubt_at_budget(view, params.compiled, *coord.policy())?
+                    {
+                        progress(&format_in_doubt_halted_ndjson(&in_doubt));
+                        return Err(AppError::JobsInDoubt(in_doubt));
+                    }
+                    return Err(AppError::TickBudgetExceeded { limit: params.max_ticks });
+                }
             }
+        }
+
+        if let Some(accepted) = step_synthetic_in_doubt_recovery(coord, params.compiled)? {
+            progress_ticks += 1;
+            consecutive_blocked = 0;
+            progress(&format_fact_progress_ndjson(&accepted, params.compiled));
+            continue;
         }
 
         match coord.tick()? {
@@ -738,6 +946,15 @@ where
                 progress(&format_report_refused_ndjson(id, &reason));
             }
             TickOutcome::Blocked(_) => {
+                let admitted = classify_admitted_jobs(coord.view(), params.compiled);
+                if admitted.synthetic_in_doubt.is_none()
+                    && !admitted.has_live_admitted
+                    && !admitted.external_in_doubt.is_empty()
+                {
+                    let in_doubt = bounded_in_doubt_list(admitted.external_in_doubt)?;
+                    progress(&format_in_doubt_halted_ndjson(&in_doubt));
+                    return Err(AppError::JobsInDoubt(in_doubt));
+                }
                 consecutive_blocked += 1;
                 total_blocked_polls = total_blocked_polls.saturating_add(1);
                 if consecutive_blocked >= blocked_limit {
@@ -1192,10 +1409,10 @@ mod tests {
     use symbiote_scheduler::Capacity;
 
     use super::{
-        BlockedPollCount, BoundedListError, CompiledStepList, MAX_COMPILED_STEPS,
-        MAX_TOTAL_BLOCKED_POLLS, PlanExecutionOutput, PlanLoopParams, SyntheticStepPresence,
-        TaskDependencyList, build_plan_router, execute_plan_with_spawner, finalize_plan_summary,
-        format_fact_progress_ndjson, load_and_compile_plan,
+        BlockedPollCount, BoundedListError, CompiledStepList, InDoubtJobList, InDoubtJobSummary,
+        MAX_COMPILED_STEPS, MAX_TOTAL_BLOCKED_POLLS, PlanExecutionOutput, PlanLoopParams,
+        SyntheticStepPresence, TaskDependencyList, build_plan_router, execute_plan_with_spawner,
+        finalize_plan_summary, format_fact_progress_ndjson, load_and_compile_plan,
     };
     use crate::cli::{
         CliProviderChoice, ExecutionMode, MaxBlockedPolls, MaxTicks, OutputFormat, PlanFilterMode,
@@ -1406,6 +1623,22 @@ tasks:
                 working_dir: None,
             };
             assert!(CompiledStepList::try_new(vec![dummy; MAX_COMPILED_STEPS + 1]).is_err());
+
+            assert!(InDoubtJobList::default().is_empty());
+            let in_doubt_entry = InDoubtJobSummary {
+                job_id: symbiote_kernel::JobId::const_new::<1>(),
+                transition_id: symbiote_petri::TransitionId::const_new::<1>(),
+                task_id: symbiote_plan::TaskId::try_new("T-1".to_owned()).ok(),
+            };
+            let ok_list = InDoubtJobList::try_new(vec![in_doubt_entry.clone()]);
+            assert_eq!(ok_list.as_ref().map(|l| l.as_slice().len()), Ok(1));
+            assert!(
+                InDoubtJobList::try_new(vec![
+                    in_doubt_entry;
+                    symbiote_event_log::DEFAULT_MAX_EVENTS + 1
+                ])
+                .is_err()
+            );
         }
     }
 

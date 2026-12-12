@@ -26,6 +26,7 @@ use crate::cli::{
     CliParseError, GoalText, MAX_SESSION_TICKS, MaxBlockedPolls, MaxTicks, ProviderChoice,
     RunOptions,
 };
+use crate::plan_runner::InDoubtJobList;
 
 /// Capability identifier for the starter `Plan` `Transition`.
 pub const CAP_PLAN: CapabilityId = CapabilityId::const_new::<1>();
@@ -199,6 +200,8 @@ pub enum AppError {
     },
     /// `Session` halted in a non-completing [`HaltKind`] before reaching root `exit`.
     SessionHalted(HaltKind),
+    /// `Session` halted because only unowned external `InDoubt` `Job`s remain admitted.
+    JobsInDoubt(InDoubtJobList),
     /// `Session` exhausted its [`MaxTicks`] budget before reaching root `exit`.
     TickBudgetExceeded {
         /// Configured tick limit.
@@ -234,6 +237,30 @@ impl fmt::Display for AppError {
             }
             Self::SessionHalted(kind) => {
                 write!(f, "session halted without root exit in halt kind `{kind}`")
+            }
+            Self::JobsInDoubt(jobs) => {
+                write!(
+                    f,
+                    "session halted with {} unowned in-doubt job(s) requiring operator reconciliation:",
+                    jobs.len()
+                )?;
+                for (idx, job) in jobs.iter().enumerate() {
+                    let sep = if idx == 0 { " " } else { ", " };
+                    match &job.task_id {
+                        Some(task_id) => {
+                            write!(f, "{sep}job={} ({})", job.job_id.as_u64(), task_id.as_str())?;
+                        }
+                        None => {
+                            write!(
+                                f,
+                                "{sep}job={} (transition={})",
+                                job.job_id.as_u64(),
+                                *job.transition_id.as_inner()
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
             }
             Self::TickBudgetExceeded { limit } => {
                 write!(f, "session exceeded tick budget of {} ticks", limit.into_inner())
@@ -675,6 +702,21 @@ mod tests {
                 },
                 AppError::SessionHalted(HaltKind::Stuck),
                 AppError::SessionHalted(HaltKind::Idle),
+                AppError::JobsInDoubt(
+                    crate::plan_runner::InDoubtJobList::try_new(vec![
+                        crate::plan_runner::InDoubtJobSummary {
+                            job_id: JobId::const_new::<1>(),
+                            transition_id: TransitionId::const_new::<1>(),
+                            task_id: symbiote_plan::TaskId::try_new("T-1".to_owned()).ok(),
+                        },
+                        crate::plan_runner::InDoubtJobSummary {
+                            job_id: JobId::const_new::<2>(),
+                            transition_id: TransitionId::const_new::<2>(),
+                            task_id: None,
+                        },
+                    ])
+                    .unwrap_or_default(),
+                ),
                 AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<10>() },
                 AppError::BlockedPollBudgetExceeded {
                     limit: crate::cli::MaxBlockedPolls::const_new::<10>(),

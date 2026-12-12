@@ -923,3 +923,203 @@ fn app_12_run_plan_executes_concurrent_diamond_recovers_via_resume_and_reports_s
     })();
     assert_eq!(checked, Some(()));
 }
+
+#[test]
+fn run_plan_resume_auto_retries_interrupted_synthetic_plan_fork_to_completion() {
+    let tmp = ScenarioTempDir::new("resume-synthetic-fork");
+    let plan_file = tmp.0.join("diamond.yaml");
+    assert!(fs::write(&plan_file, DIAMOND_SCENARIO_YAML).is_ok());
+
+    let checked = (|| -> Option<()> {
+        let plan_path = PlanPath::from_str(plan_file.to_str()?).ok()?;
+        let state_dir = StateDirPath::from_str(tmp.0.join("state").to_str()?).ok()?;
+
+        // Interrupt immediately after synthetic PlanFork is Submitted (tick 1: CreateJob,
+        // tick 2: SubmitJob) before its completion report is persisted.
+        let part1_opts = RunPlanOptions {
+            plan_path,
+            provider: CliProviderChoice::Agy,
+            model: None,
+            capacity: Capacity::const_new::<2>(),
+            filter: PlanFilterMode::Runnable,
+            state_dir: Some(state_dir.clone()),
+            resume: ResumeMode::Fresh,
+            execution_mode: ExecutionMode::Execute,
+            max_ticks: MaxTicks::const_new::<2>(),
+            poll_ms: PollIntervalMs::const_new::<1>(),
+            max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+            format: OutputFormat::Json,
+        };
+        let part1_res = execute_plan_with_spawner(
+            &part1_opts,
+            ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+            |_| {},
+            |_| {},
+        );
+        assert_eq!(
+            part1_res,
+            Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<2>() })
+        );
+
+        let mid = inspect_session_status(&state_dir).ok()?;
+        assert_eq!(mid.jobs.len(), 1);
+        assert_eq!(mid.jobs[0].phase, JobPhase::Submitted);
+
+        // Resuming auto-marks PlanFork InDoubt, records typed-semantics RetrySafetyEvidence,
+        // retries PlanFork, and drives the entire diamond plan to Completed!
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runner = DiamondParallelScenarioRunner {
+            barrier: Arc::new(Barrier::new(2)),
+            calls: Arc::clone(&calls),
+        };
+        let resume_opts = RunPlanOptions {
+            resume: ResumeMode::Resume,
+            max_ticks: MaxTicks::const_new::<64>(),
+            ..part1_opts
+        };
+        let mut resume_events = Vec::new();
+        let resumed = execute_plan_with_spawner(
+            &resume_opts,
+            ThreadedProcessSpawner::new(runner),
+            std::thread::sleep,
+            |line| resume_events.push(line.to_owned()),
+        )
+        .ok()?;
+        let PlanExecutionOutput::Executed(summary) = resumed else {
+            return None;
+        };
+        assert_eq!(summary.resume, ResumeMode::Resume);
+        assert_eq!(summary.task_count.into_inner(), 3);
+        assert_eq!(calls.lock().ok().map(|c| c.len()), Some(3));
+        assert!(summary.final_context.items().iter().any(|item| item == "branch-a"));
+        assert!(summary.final_context.items().iter().any(|item| item == "branch-b"));
+        assert!(summary.final_context.items().iter().any(|item| item == "merge-c"));
+        assert!(resume_events.iter().any(|l| l.contains("\"event\":\"job_in_doubt\"")));
+        assert!(resume_events.iter().any(|l| l.contains("\"event\":\"retry_evidence_recorded\"")));
+        assert!(resume_events.iter().any(|l| l.contains("\"event\":\"job_retried\"")));
+        assert!(resume_events.iter().any(|l| l.contains("\"event\":\"completed\"")));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+#[derive(Clone)]
+struct CountingScenarioRunner {
+    calls: Arc<Mutex<usize>>,
+    output: String,
+}
+
+impl ProcessRunner for CountingScenarioRunner {
+    fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+        if let Ok(mut guard) = self.calls.lock() {
+            *guard += 1;
+        }
+        Ok(ProcessOutput {
+            exit: ProcessExit::SUCCESS,
+            stdout: self.output.clone(),
+            stderr: String::new(),
+        })
+    }
+}
+
+#[test]
+fn run_plan_resume_halts_honestly_on_interrupted_external_task_without_reexecuting() {
+    const SINGLE_TASK_YAML: &str = "\
+tasks:
+- id: T-EXTERNAL
+  title: External side-effecting task
+  description: Must never silently re-execute after crash
+  status: pending
+";
+
+    // Test interruption at both Submitted (max_ticks = 2) and Running (max_ticks = 3).
+    for (label, interrupt_ticks, expected_mid_phase) in [
+        ("submitted", MaxTicks::const_new::<2>(), JobPhase::Submitted),
+        ("running", MaxTicks::const_new::<3>(), JobPhase::Running),
+    ] {
+        let tmp = ScenarioTempDir::new(&format!("resume-external-{label}"));
+        let plan_file = tmp.0.join("single.yaml");
+        assert!(fs::write(&plan_file, SINGLE_TASK_YAML).is_ok());
+
+        let checked = (|| -> Option<()> {
+            let plan_path = PlanPath::from_str(plan_file.to_str()?).ok()?;
+            let state_dir = StateDirPath::from_str(tmp.0.join("state").to_str()?).ok()?;
+
+            let part1_calls = Arc::new(Mutex::new(0usize));
+            let part1_runner = CountingScenarioRunner {
+                calls: Arc::clone(&part1_calls),
+                output: json!({
+                    "status": "SUCCESS",
+                    "structured_output": { "outcome": 1, "context_delta": ["done"] }
+                })
+                .to_string(),
+            };
+            let part1_opts = RunPlanOptions {
+                plan_path,
+                provider: CliProviderChoice::Agy,
+                model: None,
+                capacity: Capacity::const_new::<1>(),
+                filter: PlanFilterMode::Runnable,
+                state_dir: Some(state_dir.clone()),
+                resume: ResumeMode::Fresh,
+                execution_mode: ExecutionMode::Execute,
+                max_ticks: interrupt_ticks,
+                poll_ms: PollIntervalMs::const_new::<1>(),
+                max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
+                format: OutputFormat::Json,
+            };
+            let part1_res = execute_plan_with_spawner(
+                &part1_opts,
+                ThreadedProcessSpawner::new(part1_runner),
+                std::thread::sleep,
+                |_| {},
+            );
+            assert_eq!(part1_res, Err(AppError::TickBudgetExceeded { limit: interrupt_ticks }));
+
+            let mid = inspect_session_status(&state_dir).ok()?;
+            assert_eq!(mid.jobs.len(), 1);
+            assert_eq!(mid.jobs[0].phase, expected_mid_phase);
+
+            // Resuming must mark the external task InDoubt and exit cleanly with
+            // AppError::JobsInDoubt without spawning any subprocess or sleeping!
+            let resume_calls = Arc::new(Mutex::new(0usize));
+            let resume_runner =
+                CountingScenarioRunner { calls: Arc::clone(&resume_calls), output: String::new() };
+            let resume_opts = RunPlanOptions {
+                resume: ResumeMode::Resume,
+                max_ticks: MaxTicks::const_new::<32>(),
+                ..part1_opts
+            };
+            let mut sleep_calls = 0usize;
+            let mut resume_events = Vec::new();
+            let resumed = execute_plan_with_spawner(
+                &resume_opts,
+                ThreadedProcessSpawner::new(resume_runner),
+                |_| sleep_calls += 1,
+                |line| resume_events.push(line.to_owned()),
+            );
+
+            assert_eq!(resume_calls.lock().ok().map(|c| *c), Some(0));
+            assert_eq!(sleep_calls, 0);
+            assert!(
+                matches!(
+                    &resumed,
+                    Err(AppError::JobsInDoubt(jobs))
+                        if jobs.len() == 1
+                            && jobs[0].job_id == JobId::const_new::<1>()
+                            && jobs[0].task_id.as_ref().map(symbiote_plan::TaskId::as_str)
+                                == Some("T-EXTERNAL")
+                ),
+                "expected honest JobsInDoubt for {label}, got {resumed:?}"
+            );
+            assert!(resume_events.iter().any(|l| l.contains("\"event\":\"job_in_doubt\"")));
+            assert!(resume_events.iter().any(|l| l.contains("\"halt_kind\":\"in_doubt\"")));
+
+            let after = inspect_session_status(&state_dir).ok()?;
+            assert_eq!(after.jobs.len(), 1);
+            assert_eq!(after.jobs[0].phase, JobPhase::InDoubt);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}

@@ -157,10 +157,11 @@ pub use crate::format::{
     format_plan_run_summary, format_provider_schema, format_session_status, format_session_summary,
 };
 pub use crate::plan_runner::{
-    BlockedPollCount, BoundedListError, CompiledStepList, CompiledStepSummary, MAX_COMPILED_STEPS,
-    MAX_TOTAL_BLOCKED_POLLS, PlanDryRunSummary, PlanExecutionOutput, PlanRunSummary,
-    SyntheticStepPresence, TaskDependencyList, build_plan_router, execute_plan_with_spawner,
-    format_fact_progress_ndjson, load_and_compile_plan,
+    BlockedPollCount, BoundedListError, CompiledStepList, CompiledStepSummary, InDoubtJobList,
+    InDoubtJobSummary, MAX_COMPILED_STEPS, MAX_TOTAL_BLOCKED_POLLS, PlanDryRunSummary,
+    PlanExecutionOutput, PlanRunSummary, SyntheticStepPresence, TaskDependencyList,
+    build_plan_router, execute_plan_with_spawner, format_fact_progress_ndjson,
+    load_and_compile_plan,
 };
 pub use crate::session::{
     AppError, CAP_CODE, CAP_DRAFT, CAP_INTEGRATE, CAP_PLAN, CAP_REMEDIATE, CAP_TESTS, CAP_VERIFY,
