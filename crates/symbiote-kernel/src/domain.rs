@@ -4,7 +4,7 @@ use core::fmt;
 
 use symbiote_context::ContextId;
 use symbiote_event_log::EventId;
-use symbiote_petri::{ColoredToken, GuardTag};
+use symbiote_petri::{ColoredToken, GuardTag, SpliceError};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::View;
 
@@ -142,6 +142,49 @@ pub enum SpliceAdmissibility {
     /// The proposed child `WorkflowNet` violates a structural `Splice` bound.
     #[verin(wire = "inadmissible")]
     Inadmissible,
+}
+
+/// Closed classification of why a pending `Splice` failed structural validation.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SpliceRejectionReason {
+    /// Target `TransitionId` does not exist in the active `WorkflowNet`.
+    #[verin(wire = "unknown_target_transition")]
+    UnknownTargetTransition,
+    /// Splicing would exceed `MAX_PLACES`.
+    #[verin(wire = "place_limit_exceeded")]
+    PlaceLimitExceeded,
+    /// Splicing would exceed `MAX_TRANSITIONS`.
+    #[verin(wire = "transition_limit_exceeded")]
+    TransitionLimitExceeded,
+    /// Rewriting child outputs onto target outputs would exceed `MAX_OUTPUT_PLACES`.
+    #[verin(wire = "output_port_limit_exceeded")]
+    OutputPortLimitExceeded,
+    /// Wiring child `exit` onto a parent `Terminal` would violate exact in-degree 1.
+    #[verin(wire = "terminal_in_degree_exceeded")]
+    TerminalInDegreeExceeded,
+}
+
+impl SpliceRejectionReason {
+    /// Classify a [`SpliceError`] into its closed [`SpliceRejectionReason`].
+    #[inline]
+    #[must_use]
+    pub const fn from_splice_error(err: SpliceError) -> Self {
+        match err {
+            SpliceError::UnknownTargetTransition(_) => Self::UnknownTargetTransition,
+            SpliceError::PlaceLimitExceeded { .. } => Self::PlaceLimitExceeded,
+            SpliceError::TransitionLimitExceeded { .. } => Self::TransitionLimitExceeded,
+            SpliceError::OutputPortLimitExceeded { .. } => Self::OutputPortLimitExceeded,
+            SpliceError::TerminalInDegreeExceeded { .. } => Self::TerminalInDegreeExceeded,
+        }
+    }
+}
+
+impl From<SpliceError> for SpliceRejectionReason {
+    #[inline]
+    fn from(err: SpliceError) -> Self {
+        Self::from_splice_error(err)
+    }
 }
 
 /// Closed classification of a non-success `Job` termination reason.
@@ -450,12 +493,13 @@ verin::verus! {
 mod tests {
     use core::str::FromStr;
 
+    use symbiote_petri::{PlaceId, SpliceError, TransitionId};
     use verin::ClosedSet;
 
     use super::{
         CapabilityId, ExpansionState, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase,
         ROOT_SCOPE_ID, RetrySafetyEvidence, RetrySafetyKind, RevisionId, ScopeDrainState,
-        ScopeInstanceId, ScopeOutputState, SessionId, SpliceAdmissibility,
+        ScopeInstanceId, ScopeOutputState, SessionId, SpliceAdmissibility, SpliceRejectionReason,
     };
 
     const MAX_I64_U64: u64 = 9_223_372_036_854_775_807;
@@ -626,6 +670,60 @@ mod tests {
     }
 
     #[test]
+    fn splice_rejection_reason_closed_set_and_splice_error_mapping() {
+        assert_eq!(SpliceRejectionReason::members().len(), 5);
+        for (idx, &reason) in SpliceRejectionReason::members().iter().enumerate() {
+            assert_eq!(reason.index(), idx);
+            assert_eq!(*reason.refined_index().as_inner(), idx);
+            assert_eq!(SpliceRejectionReason::verus_from_index(idx), Some(reason));
+            assert_eq!(SpliceRejectionReason::parse(reason.as_str()), Ok(reason));
+            assert_eq!(SpliceRejectionReason::from_str(reason.as_str()), Ok(reason));
+            assert_eq!(
+                SpliceRejectionReason::verus_parse_bytes(reason.as_str().as_bytes()),
+                Some(reason)
+            );
+            assert_eq!(reason.to_string(), reason.as_str());
+        }
+        assert_eq!(SpliceRejectionReason::verus_from_index(5), None);
+        assert_eq!(SpliceRejectionReason::verus_parse_bytes(b"unknown"), None);
+        assert!(SpliceRejectionReason::parse("unknown").is_err());
+        assert!(SpliceRejectionReason::from_str("unknown").is_err());
+
+        let t1 = TransitionId::const_new::<1>();
+        let p1 = PlaceId::const_new::<1>();
+        assert_eq!(
+            SpliceRejectionReason::from(SpliceError::UnknownTargetTransition(t1)),
+            SpliceRejectionReason::UnknownTargetTransition
+        );
+        assert_eq!(
+            SpliceRejectionReason::from(SpliceError::PlaceLimitExceeded { total: 257, max: 256 }),
+            SpliceRejectionReason::PlaceLimitExceeded
+        );
+        assert_eq!(
+            SpliceRejectionReason::from(SpliceError::TransitionLimitExceeded {
+                total: 257,
+                max: 256,
+            }),
+            SpliceRejectionReason::TransitionLimitExceeded
+        );
+        assert_eq!(
+            SpliceRejectionReason::from(SpliceError::OutputPortLimitExceeded {
+                transition: t1,
+                count: 65,
+                max: 64,
+            }),
+            SpliceRejectionReason::OutputPortLimitExceeded
+        );
+        assert_eq!(
+            SpliceRejectionReason::from(SpliceError::TerminalInDegreeExceeded {
+                place: p1,
+                in_degree: 2,
+            }),
+            SpliceRejectionReason::TerminalInDegreeExceeded
+        );
+    }
+
+    #[test]
     fn failure_kind_and_retry_safety_evidence_round_trip() {
         assert_eq!(FailureKind::members().len(), 4);
         for (idx, &kind) in FailureKind::members().iter().enumerate() {
@@ -699,6 +797,13 @@ mod tests {
             serde_json::from_str::<SpliceAdmissibility>(&admissibility_json)?,
             admissibility
         );
+
+        let rejection_reason = SpliceRejectionReason::PlaceLimitExceeded;
+        let rejection_json = serde_json::to_string(&rejection_reason)?;
+        assert_eq!(
+            serde_json::from_str::<SpliceRejectionReason>(&rejection_json)?,
+            rejection_reason
+        );
         Ok(())
     }
 
@@ -719,6 +824,7 @@ mod proptests {
     use super::{
         CapabilityId, ExpansionState, JobId, RetrySafetyEvidence, RetrySafetyKind, RevisionId,
         ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId, SpliceAdmissibility,
+        SpliceRejectionReason,
     };
 
     const MAX_I64_U64: u64 = 9_223_372_036_854_775_807;
@@ -786,6 +892,18 @@ mod proptests {
                 prop_assert_eq!(
                     admissibility.is_admissible(),
                     admissibility == SpliceAdmissibility::Admissible
+                );
+            }
+        }
+
+        #[test]
+        fn splice_rejection_reason_index_round_trips(idx in 0usize..=7) {
+            let parsed = SpliceRejectionReason::verus_from_index(idx);
+            prop_assert_eq!(parsed.is_some(), idx < 5);
+            if let Some(reason) = parsed {
+                prop_assert_eq!(
+                    SpliceRejectionReason::verus_parse_bytes(reason.as_str().as_bytes()),
+                    Some(reason)
                 );
             }
         }
