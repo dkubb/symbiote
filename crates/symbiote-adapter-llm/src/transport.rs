@@ -543,7 +543,12 @@ pub trait SpawnedHttpRequest: Send {
     fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError>;
 
     /// Cancel the active HTTP exchange (idempotent once completed).
-    fn cancel(&mut self);
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] if terminating or aborting the active
+    /// exchange fails unexpectedly.
+    fn cancel(&mut self) -> Result<(), TransportError>;
 }
 
 /// Injectable non-blocking seam for spawning concurrent HTTP POST JSON exchanges.
@@ -733,8 +738,8 @@ impl<H: SpawnedProcess> SpawnedHttpRequest for CurlSpawnedRequest<H> {
         interpret_curl_output(&output).map(Some)
     }
 
-    fn cancel(&mut self) {
-        drop(self.handle.kill());
+    fn cancel(&mut self) -> Result<(), TransportError> {
+        self.handle.kill().map_err(|err| TransportError::IoFailed(err.to_string()))
     }
 }
 
@@ -785,9 +790,10 @@ impl SpawnedHttpRequest for ThreadedHttpHandle {
         }
     }
 
-    fn cancel(&mut self) {
+    fn cancel(&mut self) -> Result<(), TransportError> {
         self.cancelled.store(true, AtomicOrdering::Release);
         self.receiver = None;
+        Ok(())
     }
 }
 
@@ -1430,6 +1436,7 @@ mod tests {
                 struct MockCurlProcess {
                     polls: VecDeque<Result<Option<ProcessOutput>, ProcessError>>,
                     killed: Arc<AtomicBool>,
+                    kill_error: Option<ProcessError>,
                 }
 
                 impl SpawnedProcess for MockCurlProcess {
@@ -1438,6 +1445,9 @@ mod tests {
                     }
 
                     fn kill(&mut self) -> Result<(), ProcessError> {
+                        if let Some(err) = self.kill_error.take() {
+                            return Err(err);
+                        }
                         self.killed.store(true, AtomicOrdering::Release);
                         Ok(())
                     }
@@ -1460,6 +1470,7 @@ mod tests {
                 fn spawns_non_blocking_curl_handles_and_kills_process_on_cancel() {
                     let killed_ok = Arc::new(AtomicBool::new(false));
                     let killed_cancel = Arc::new(AtomicBool::new(false));
+                    let killed_err = Arc::new(AtomicBool::new(false));
 
                     let mut spawner = MockCurlSpawner::default();
                     spawner.handles.push_back(Ok(MockCurlProcess {
@@ -1472,10 +1483,17 @@ mod tests {
                             })),
                         ]),
                         killed: Arc::clone(&killed_ok),
+                        kill_error: None,
                     }));
                     spawner.handles.push_back(Ok(MockCurlProcess {
                         polls: VecDeque::from([Ok(None)]),
                         killed: Arc::clone(&killed_cancel),
+                        kill_error: None,
+                    }));
+                    spawner.handles.push_back(Ok(MockCurlProcess {
+                        polls: VecDeque::from([Ok(None)]),
+                        killed: Arc::clone(&killed_err),
+                        kill_error: Some(ProcessError::IoFailed("kill denied".to_owned())),
                     }));
                     spawner.handles.push_back(Err(ProcessError::SpawnFailed {
                         program: "curl".to_owned(),
@@ -1499,8 +1517,17 @@ mod tests {
 
                         if let Ok(mut cancel_handle) = transport.spawn_post_json(&req) {
                             assert_eq!(cancel_handle.try_poll(), Ok(None));
-                            cancel_handle.cancel();
+                            assert_eq!(cancel_handle.cancel(), Ok(()));
                             assert!(killed_cancel.load(AtomicOrdering::Acquire));
+                        }
+
+                        if let Ok(mut err_handle) = transport.spawn_post_json(&req) {
+                            assert!(matches!(
+                                err_handle.cancel(),
+                                Err(TransportError::IoFailed(ref detail))
+                                    if detail.contains("kill denied")
+                            ));
+                            assert!(!killed_err.load(AtomicOrdering::Acquire));
                         }
 
                         assert!(matches!(
@@ -1592,7 +1619,7 @@ mod tests {
                     let mut single_spawner =
                         ThreadedHttpTransportSpawner::new(FakeHttpTransport::new());
                     if let Ok(mut handle) = single_spawner.spawn_post_json(&req_a) {
-                        handle.cancel();
+                        assert_eq!(handle.cancel(), Ok(()));
                         assert!(handle.is_cancelled());
                         assert!(handle.try_poll().is_err());
                     }

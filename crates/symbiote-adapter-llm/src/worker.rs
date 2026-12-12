@@ -219,8 +219,10 @@ enum InFlightHttpJob<H> {
 /// without blocking, returning `None` while all active exchanges remain in
 /// flight so `Coordinator` can admit parallel work up to `Capacity(N)` or
 /// report `TickOutcome::Blocked`. [`WorkerPort::send_cancel`] cancels the
-/// active handle via [`SpawnedHttpRequest::cancel`] and emits
-/// `CancelAcknowledged` followed by `Failed(Cancelled)`.
+/// active handle via [`SpawnedHttpRequest::cancel`]; when cancellation
+/// succeeds it removes the job and emits `CancelAcknowledged` followed by
+/// `Failed(Cancelled)`, and when cancellation fails it keeps the job tracked
+/// in flight without fabricating cancellation reports.
 #[derive(Debug)]
 pub struct ConcurrentOpenResponsesWorkerPort<S: HttpTransportSpawner> {
     config: OpenResponsesConfig,
@@ -317,12 +319,15 @@ impl<S: HttpTransportSpawner> WorkerPort<String> for ConcurrentOpenResponsesWork
     }
 
     fn send_cancel(&mut self, job: JobId) {
-        let Some(in_flight_job) = self.in_flight.remove(&job) else {
+        let Some(in_flight_job) = self.in_flight.get_mut(&job) else {
             return;
         };
-        if let InFlightHttpJob::Exchange(mut handle) = in_flight_job {
-            handle.cancel();
+        if let InFlightHttpJob::Exchange(handle) = in_flight_job
+            && handle.cancel().is_err()
+        {
+            return;
         }
+        drop(self.in_flight.remove(&job));
         self.reports.push_back(WorkerReport::CancelAcknowledged { job });
         self.reports.push_back(WorkerReport::Failed { job, reason: FailureKind::Cancelled });
     }
@@ -640,6 +645,16 @@ mod tests {
         struct ScriptedHttpHandle {
             ready: Option<Result<HttpResponse, TransportError>>,
             cancelled: Arc<AtomicBool>,
+            cancel_results: VecDeque<Result<(), TransportError>>,
+        }
+
+        impl ScriptedHttpHandle {
+            fn new(
+                ready: Option<Result<HttpResponse, TransportError>>,
+                cancelled: Arc<AtomicBool>,
+            ) -> Self {
+                Self { ready, cancelled, cancel_results: VecDeque::new() }
+            }
         }
 
         impl SpawnedHttpRequest for ScriptedHttpHandle {
@@ -650,8 +665,15 @@ mod tests {
                 }
             }
 
-            fn cancel(&mut self) {
+            fn cancel(&mut self) -> Result<(), TransportError> {
+                if let Some(res) = self.cancel_results.pop_front() {
+                    if res.is_ok() {
+                        self.cancelled.store(true, AtomicOrdering::Release);
+                    }
+                    return res;
+                }
                 self.cancelled.store(true, AtomicOrdering::Release);
+                Ok(())
             }
         }
 
@@ -720,10 +742,7 @@ mod tests {
             let checked = sample_config(true).map(|cfg| {
                 let cancelled = Arc::new(AtomicBool::new(false));
                 let mut spawner = ScriptedHttpSpawner::default();
-                spawner.next.push_back(Ok(ScriptedHttpHandle {
-                    ready: None,
-                    cancelled: Arc::clone(&cancelled),
-                }));
+                spawner.next.push_back(Ok(ScriptedHttpHandle::new(None, Arc::clone(&cancelled))));
 
                 let mut port = ConcurrentOpenResponsesWorkerPort::new(cfg, spawner, Vec::new());
                 assert_eq!(port.config().model.as_str(), "gpt-5.4");
@@ -775,22 +794,19 @@ mod tests {
             let checked = sample_config(false).map(|cfg| {
                 let cancelled_1 = Arc::new(AtomicBool::new(false));
                 let mut spawner = ScriptedHttpSpawner::default();
-                spawner.next.push_back(Ok(ScriptedHttpHandle {
-                    ready: None,
-                    cancelled: Arc::clone(&cancelled_1),
-                }));
-                spawner.next.push_back(Ok(ScriptedHttpHandle {
-                    ready: Some(Ok(HttpResponse {
+                spawner.next.push_back(Ok(ScriptedHttpHandle::new(None, Arc::clone(&cancelled_1))));
+                spawner.next.push_back(Ok(ScriptedHttpHandle::new(
+                    Some(Ok(HttpResponse {
                         status_code: HttpStatusCode::OK,
                         body: completed_envelope(r#"{"outcome":1,"context_delta":["fast"]}"#),
                     })),
-                    cancelled: Arc::new(AtomicBool::new(false)),
-                }));
+                    Arc::new(AtomicBool::new(false)),
+                )));
                 spawner.next.push_back(Err(TransportError::TimedOut("connect timeout".to_owned())));
-                spawner.next.push_back(Ok(ScriptedHttpHandle {
-                    ready: Some(Err(TransportError::IoFailed("reset".to_owned()))),
-                    cancelled: Arc::new(AtomicBool::new(false)),
-                }));
+                spawner.next.push_back(Ok(ScriptedHttpHandle::new(
+                    Some(Err(TransportError::IoFailed("reset".to_owned()))),
+                    Arc::new(AtomicBool::new(false)),
+                )));
 
                 let mut port = ConcurrentOpenResponsesWorkerPort::new(cfg, spawner, Vec::new());
                 for id in [
@@ -901,6 +917,51 @@ mod tests {
                 done.sort();
                 assert_eq!(done, vec![JobId::const_new::<1>(), JobId::const_new::<2>()]);
                 assert_eq!(port.in_flight_count(), 0);
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn failed_cancel_keeps_job_in_flight_without_fabricating_cancellation() {
+            let checked = sample_config(false).map(|cfg| {
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let mut spawner = ScriptedHttpSpawner::default();
+                spawner.next.push_back(Ok(ScriptedHttpHandle {
+                    ready: None,
+                    cancelled: Arc::clone(&cancelled),
+                    cancel_results: VecDeque::from([
+                        Err(TransportError::IoFailed("kill failed".to_owned())),
+                        Ok(()),
+                    ]),
+                }));
+
+                let mut port = ConcurrentOpenResponsesWorkerPort::new(cfg, spawner, Vec::new());
+                let job_id = JobId::const_new::<8>();
+                assert_eq!(
+                    port.dispatch(make_job(job_id, CapabilityId::const_new::<1>(), vec![])),
+                    Ok(())
+                );
+                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+
+                // First cancel fails: job remains in flight with zero cancellation reports.
+                port.send_cancel(job_id);
+                assert!(!cancelled.load(AtomicOrdering::Acquire));
+                assert_eq!(port.in_flight_count(), 1);
+                assert_eq!(port.poll_report(), None);
+
+                // Second cancel succeeds: job is removed and CancelAcknowledged + Failed emit.
+                port.send_cancel(job_id);
+                assert!(cancelled.load(AtomicOrdering::Acquire));
+                assert_eq!(port.in_flight_count(), 0);
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::CancelAcknowledged { job: job_id })
+                );
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Failed { job: job_id, reason: FailureKind::Cancelled })
+                );
+                assert_eq!(port.poll_report(), None);
             });
             assert_eq!(checked, Some(()));
         }

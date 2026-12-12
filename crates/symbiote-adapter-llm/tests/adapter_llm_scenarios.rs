@@ -24,7 +24,9 @@ use symbiote_atlas::{
 use symbiote_context::{Context, ContextStore};
 use symbiote_kernel::{CapabilityId, Fact, FailureKind, JobId, JobPhase, RevisionId, SessionId};
 use symbiote_petri::{GuardTag, WorkflowNet};
-use symbiote_runtime::{Coordinator, DeterministicEnv, InMemoryEventLogStore, TickOutcome};
+use symbiote_runtime::{
+    Coordinator, DeterministicEnv, InMemoryEventLogStore, TickOutcome, WorkerPort,
+};
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
 type LlmCoordinator = Coordinator<
@@ -692,8 +694,9 @@ impl SpawnedHttpRequest for ControllableHttpHandle {
         Ok(None)
     }
 
-    fn cancel(&mut self) {
+    fn cancel(&mut self) -> Result<(), TransportError> {
         self.cancelled.store(true, Ordering::Release);
+        Ok(())
     }
 }
 
@@ -808,5 +811,93 @@ fn allm_10_concurrent_open_responses_worker_cancels_active_job_while_sibling_suc
         assert_eq!(coord.view().admission_count(), 0);
         Some(())
     });
+    assert_eq!(checked, Some(()));
+}
+
+struct FailingCancelHttpHandle {
+    fail_first_cancel: bool,
+}
+
+impl SpawnedHttpRequest for FailingCancelHttpHandle {
+    fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+        Ok(None)
+    }
+
+    fn cancel(&mut self) -> Result<(), TransportError> {
+        if self.fail_first_cancel {
+            self.fail_first_cancel = false;
+            return Err(TransportError::IoFailed("EPERM".to_owned()));
+        }
+        Ok(())
+    }
+}
+
+struct FailingCancelHttpSpawner;
+
+impl HttpTransportSpawner for FailingCancelHttpSpawner {
+    type Handle = FailingCancelHttpHandle;
+
+    fn spawn_post_json(&mut self, _request: &HttpRequest) -> Result<Self::Handle, TransportError> {
+        Ok(FailingCancelHttpHandle { fail_first_cancel: true })
+    }
+}
+
+/// Regression test (`audit_cancellation`): failed `SpawnedHttpRequest::cancel`
+/// keeps the job tracked and scheduler `admission_count` at 1 until cancellation succeeds.
+#[test]
+fn failed_cancel_keeps_scheduler_admission_count_occupied_until_termination() {
+    let checked = default_config()
+        .zip(sequence(vec![CapabilityId::const_new::<1>()]).ok())
+        .and_then(|(cfg, workflow)| {
+            let worker =
+                ConcurrentOpenResponsesWorkerPort::new(cfg, FailingCancelHttpSpawner, Vec::new());
+            let mut coord = Coordinator::new(
+                InMemoryEventLogStore::new(),
+                InMemoryPatternCatalog::new(),
+                worker,
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            drop(
+                coord
+                    .start_session(
+                        SessionId::const_new::<101>(),
+                        workflow,
+                        Context::empty(),
+                        GuardTag::const_new::<1>(),
+                    )
+                    .ok()?,
+            );
+
+            let blocked = drive_until_blocked(&mut coord, 32)?;
+            assert!(matches!(
+                blocked,
+                TickOutcome::Blocked(counts)
+                    if counts.admitted().as_usize() == 1 && counts.queued().as_usize() == 0
+            ));
+            let job_id = JobId::const_new::<1>();
+            assert_eq!(coord.view().admission_count(), 1);
+            assert_eq!(coord.view().job(job_id).map(|r| r.phase), Some(JobPhase::Running));
+
+            // First cancel fails: capacity must stay occupied and Job stays Running.
+            drop(coord.request_cancel(job_id).ok()?);
+            let still_blocked = coord.tick().ok()?;
+            assert!(matches!(
+                still_blocked,
+                TickOutcome::Blocked(counts) if counts.admitted().as_usize() == 1
+            ));
+            assert_eq!(coord.view().admission_count(), 1);
+            assert_eq!(coord.view().job(job_id).map(|r| r.phase), Some(JobPhase::Running));
+            assert_eq!(coord.worker().in_flight_count(), 1);
+
+            // Retrying cancel succeeds: capacity frees and Job transitions to Cancelled.
+            coord.worker_mut().send_cancel(job_id);
+            let terminal = drive_concurrent_until_terminal(&mut coord, Duration::from_secs(5))?;
+            assert_eq!(terminal, TickOutcome::Idle);
+            assert_eq!(coord.view().admission_count(), 0);
+            assert_eq!(coord.view().job(job_id).map(|r| r.phase), Some(JobPhase::Cancelled));
+            Some(())
+        });
     assert_eq!(checked, Some(()));
 }
