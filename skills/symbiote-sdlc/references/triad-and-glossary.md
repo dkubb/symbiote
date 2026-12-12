@@ -50,10 +50,12 @@ Rules:
   `state-space-minimization-formal` (pre-context during authoring and
   post-context during trailing audits):
     1. Prefer constructive encodings (`S(A) = C(A)`, `I_repr(A) = ∅`) when
-       feasible. Whenever a predicative smart constructor `b` constrains inner
-       values beyond the raw field types (`R(b) ⊆ C(A) ⊊ S(A)`), always declare
-       a matching `#[verifier::type_invariant]` so Verus carries `C(A)` into
-       every consumer without repeating `requires`.
+       feasible, including `NonZero*` inner types (`NonZeroU16`, `NonZeroU64`,
+       etc.) on any integer `#[verin::domain]` that excludes `0`. Whenever a
+       predicative smart constructor `b` constrains inner values beyond the raw
+       field types (`R(b) ⊆ C(A) ⊊ S(A)`), always declare a matching
+       `#[verifier::type_invariant]` so Verus carries `C(A)` into every
+       consumer without repeating `requires`.
     1. Always specify `requires` when a function's accepted input domain `D(f)`
        is stricter than its Rust parameter type (`D(f) ⊊ C(Param)`), and always
        specify `ensures` when its promised output range `R(f)`

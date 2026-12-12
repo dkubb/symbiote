@@ -10,6 +10,12 @@ Verus gates over time.
     `#[verin::closed_set]`, `#[verin::model]`, `verin::verus!`) across the
     board so domain bounds and cross-field invariants are verified by Verus and
     cannot drift during design evolution.
+- **`NonZero*` backing when zero is excluded:** Whenever an integer
+    `#[verin::domain]` excludes `0` (such as `1..=` or `100..=599`), use the
+    matching `NonZero*` inner type (`NonZeroU16`, `NonZeroU64`, etc.), which
+    `verin` supports natively across Verus, `const_new`, and `proptest`, so the
+    representable state space excludes `0` structurally and `Option<T>` carries
+    zero size overhead.
 - **Zero primitive obsession inside the inner system:** Confine raw primitives
     (`String`, bare integers, raw booleans, raw paths/bytes) to outer system
     boundaries (ingress/egress wire DTOs, CLI parsing, and syscall/FFI
