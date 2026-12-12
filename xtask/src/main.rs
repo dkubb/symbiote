@@ -167,14 +167,67 @@ pub(crate) fn run_status(
     Ok(())
 }
 
+const UNIFIED_CHECK_FEATURES: &[&str] = &["proptest", "serde", "schemars"];
+
 fn run_check(repo_root: &Path) -> Result<(), String> {
     run_status(repo_root, "cargo", &["check", "--workspace", "--all-targets"], &[])?;
+    let unified_features = discover_unified_check_features(repo_root)?;
+    if !unified_features.is_empty() {
+        let joined = unified_features.join(",");
+        run_status(
+            repo_root,
+            "cargo",
+            &["check", "--workspace", "--all-targets", "--features", &joined],
+            &[],
+        )?;
+    }
     run_status(
         repo_root,
         "cargo",
         &["check", "--manifest-path", "xtask/Cargo.toml", "--all-targets"],
         &[],
     )
+}
+
+fn discover_unified_check_features(repo_root: &Path) -> Result<Vec<String>, String> {
+    let mut flags = Vec::new();
+    for root in ["crates", "apps"] {
+        let dir = repo_root.join(root);
+        if !dir.is_dir() {
+            continue;
+        }
+        let entries = fs::read_dir(&dir)
+            .map_err(|err| format!("failed to read `{}`: {err}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| format!("failed to read crate entry: {err}"))?;
+            let manifest_path = entry.path().join("Cargo.toml");
+            if !manifest_path.is_file() {
+                continue;
+            }
+            let content = fs::read_to_string(&manifest_path)
+                .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
+            flags.extend(collect_manifest_feature_flags(&content, UNIFIED_CHECK_FEATURES)?);
+        }
+    }
+    flags.sort();
+    Ok(flags)
+}
+
+fn collect_manifest_feature_flags(
+    cargo_toml: &str,
+    feature_names: &[&str],
+) -> Result<Vec<String>, String> {
+    let matching: Vec<&str> = feature_names
+        .iter()
+        .copied()
+        .filter(|&feature| has_manifest_feature(cargo_toml, feature))
+        .collect();
+    if matching.is_empty() {
+        return Ok(Vec::new());
+    }
+    let name = parse_package_name(cargo_toml)
+        .ok_or_else(|| "missing package name in workspace manifest".to_owned())?;
+    Ok(matching.into_iter().map(|feature| format!("{name}/{feature}")).collect())
 }
 
 fn run_fmt_check(repo_root: &Path) -> Result<(), String> {
@@ -719,8 +772,9 @@ fn run_verus_for_features(
 #[cfg(test)]
 mod tests {
     use super::{
-        CovCounts, TaskCommand, aggregate_dst_coverage_by_crate, contains_identifier_word,
-        find_forbidden_rust_pattern, has_manifest_feature, parse_package_name,
+        CovCounts, TaskCommand, UNIFIED_CHECK_FEATURES, aggregate_dst_coverage_by_crate,
+        collect_manifest_feature_flags, contains_identifier_word, discover_unified_check_features,
+        find_forbidden_rust_pattern, has_manifest_feature, parse_package_name, resolve_repo_root,
     };
 
     #[test]
@@ -753,6 +807,36 @@ mod tests {
         let dep_only = "[package]\nname = \"b\"\n[features]\n# serde = []\nverus = []\n[dependencies]\nserde = \"1.0\"\n";
         assert!(!has_manifest_feature(dep_only, "serde"));
         assert!(has_manifest_feature(dep_only, "verus"));
+    }
+
+    #[test]
+    fn collects_unified_check_features_excluding_verus() {
+        let toml = "[package]\nname = \"symbiote-demo\"\n[features]\ndefault = []\nverus = [\"verin/verus\"]\nproptest = [\"verin/proptest\"]\nserde = [\"verin/serde\"]\n";
+        assert_eq!(
+            collect_manifest_feature_flags(toml, UNIFIED_CHECK_FEATURES),
+            Ok(vec!["symbiote-demo/proptest".to_owned(), "symbiote-demo/serde".to_owned()])
+        );
+
+        let no_matching = "[package]\nname = \"symbiote-none\"\n[features]\nverus = []\n";
+        assert_eq!(
+            collect_manifest_feature_flags(no_matching, UNIFIED_CHECK_FEATURES),
+            Ok(Vec::new())
+        );
+
+        let missing_name = "[features]\nproptest = []\n";
+        assert!(collect_manifest_feature_flags(missing_name, UNIFIED_CHECK_FEATURES).is_err());
+
+        let repo_root = resolve_repo_root();
+        assert!(repo_root.is_ok());
+        if let Ok(root) = repo_root {
+            let discovered = discover_unified_check_features(&root);
+            assert!(discovered.is_ok());
+            if let Ok(flags) = discovered {
+                assert!(flags.iter().any(|flag| flag == "symbiote-plan/proptest"));
+                assert!(flags.iter().any(|flag| flag == "symbiote-petri/proptest"));
+                assert!(!flags.iter().any(|flag| flag.ends_with("/verus")));
+            }
+        }
     }
 
     #[test]
