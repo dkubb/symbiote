@@ -1440,3 +1440,89 @@ fn recover_redelivers_outstanding_cancel_to_retained_cli_worker_with_zero_runner
     })();
     assert_eq!(checked, Some(()));
 }
+
+/// Regression test (`T-BUG-COORD-CMD-ORDER-AND-CANCEL`): recovering Session B with
+/// Session A's retained `CliWorkerPort` carrying an unacknowledged `JobId(1)` result
+/// must fail closed with `WorkerSessionMismatch` for both distinct and equal `SessionId`s
+/// without consuming or acknowledging Session A's report.
+#[test]
+fn recover_rejects_retained_cli_worker_from_another_session_without_consuming_report() {
+    use symbiote_runtime::WorkerPort;
+
+    let checked = (|| -> Option<()> {
+        let workflow = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+        let job_id = JobId::const_new::<1>();
+        let tag = GuardTag::const_new::<1>();
+
+        let make_ready_with_result = |session: SessionId,
+                                      goal: &str,
+                                      delta: &str|
+         -> Option<CliCoordinator> {
+            let receipt = format!(
+                r#"{{"status":"SUCCESS","structured_output":{{"outcome":1,"context_delta":["{delta}"],"expansion":null}}}}"#
+            );
+            let mut runner = FakeProcessRunner::new();
+            runner.push_stdout(receipt);
+            let mut coord = Coordinator::new(
+                InMemoryEventLogStore::new(),
+                InMemoryPatternCatalog::new(),
+                CliWorkerPort::new(CliProviderConfig::agy(), runner, Vec::new()),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            drop(
+                coord
+                    .start_session(
+                        session,
+                        workflow.clone(),
+                        Context::try_new(vec![goal.to_owned()]).ok()?,
+                        tag,
+                    )
+                    .ok()?,
+            );
+            for _ in 0..3 {
+                assert_eq!(
+                    coord.tick().map(|o| o.kind()),
+                    Ok(symbiote_runtime::TickKind::Progressed)
+                );
+            }
+            assert!(matches!(
+                coord.worker_mut().poll_durable_report(),
+                Some(symbiote_runtime::WorkerReport::Succeeded { job, .. }) if job == job_id
+            ));
+            Some(coord)
+        };
+
+        for session_a in [SessionId::const_new::<41>(), SessionId::const_new::<42>()] {
+            let mut a = make_ready_with_result(session_a, "goal-A", "result-A")?;
+            let b = make_ready_with_result(SessionId::const_new::<42>(), "goal-B", "result-B")?;
+            let binding_a = a.session_binding()?;
+            let binding_b = b.session_binding()?;
+            assert_ne!(binding_a, binding_b);
+
+            let dummy =
+                CliWorkerPort::new(CliProviderConfig::agy(), FakeProcessRunner::new(), Vec::new());
+            let worker_a = core::mem::replace(a.worker_mut(), dummy);
+            assert_eq!(worker_a.session_binding(), Some(binding_a));
+
+            let mixed = Coordinator::recover(
+                b.store().clone(),
+                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                worker_a,
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                b.contexts().clone(),
+            );
+            assert_eq!(
+                mixed.err(),
+                Some(symbiote_runtime::RuntimeError::WorkerSessionMismatch {
+                    expected: Some(binding_b),
+                    actual: binding_a,
+                })
+            );
+        }
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}

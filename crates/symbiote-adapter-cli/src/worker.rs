@@ -4,7 +4,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use symbiote_atlas::PatternId;
 use symbiote_kernel::{FailureKind, JobId};
-use symbiote_runtime::{DispatchedJob, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport};
+use symbiote_runtime::{
+    DispatchedJob, SessionBinding, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
+    WorkerSessionSlot,
+};
 
 use crate::envelope::parse_provider_response;
 use crate::provider::{
@@ -334,6 +337,7 @@ pub struct CliWorkerPort<R> {
     runner: R,
     catalog_ids: Vec<PatternId>,
     task_router: CapabilityTaskRouter,
+    session: WorkerSessionSlot,
     pending: VecDeque<DispatchedJob<String>>,
     reports: VecDeque<WorkerReport<String>>,
     unacked_report: Option<WorkerReport<String>>,
@@ -350,6 +354,7 @@ impl<R> CliWorkerPort<R> {
             runner,
             catalog_ids,
             task_router: CapabilityTaskRouter::new(),
+            session: WorkerSessionSlot::new(),
             pending: VecDeque::new(),
             reports: VecDeque::new(),
             unacked_report: None,
@@ -520,6 +525,14 @@ impl<R: ProcessRunner> WorkerPort<String> for CliWorkerPort<R> {
             WorkerJobOwnership::Unknown
         }
     }
+
+    fn session_binding(&self) -> Option<SessionBinding> {
+        self.session.binding()
+    }
+
+    fn bind_session(&mut self, binding: SessionBinding) -> Result<(), SessionBinding> {
+        self.session.bind_or_verify(binding)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -564,6 +577,7 @@ pub struct ConcurrentCliWorkerPort<S: ProcessSpawner> {
     spawner: S,
     catalog_ids: Vec<PatternId>,
     task_router: CapabilityTaskRouter,
+    session: WorkerSessionSlot,
     in_flight: BTreeMap<JobId, InFlightCliJob<S::Handle>>,
     reports: VecDeque<WorkerReport<String>>,
     unacked_report: Option<WorkerReport<String>>,
@@ -579,6 +593,7 @@ impl<S: ProcessSpawner> ConcurrentCliWorkerPort<S> {
             spawner,
             catalog_ids,
             task_router: CapabilityTaskRouter::new(),
+            session: WorkerSessionSlot::new(),
             in_flight: BTreeMap::new(),
             reports: VecDeque::new(),
             unacked_report: None,
@@ -830,6 +845,14 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
         } else {
             WorkerJobOwnership::Unknown
         }
+    }
+
+    fn session_binding(&self) -> Option<SessionBinding> {
+        self.session.binding()
+    }
+
+    fn bind_session(&mut self, binding: SessionBinding) -> Result<(), SessionBinding> {
+        self.session.bind_or_verify(binding)
     }
 }
 
@@ -2073,6 +2096,39 @@ mod tests {
             assert_eq!(port.job_ownership(j1), WorkerJobOwnership::Unknown);
             assert_eq!(port.poll_durable_report(), None);
         }
+
+        #[test]
+        fn both_cli_ports_bind_session_once_and_reject_mismatches() {
+            let b_a = symbiote_runtime::SessionBinding::new(
+                symbiote_kernel::SessionId::const_new::<41>(),
+                symbiote_runtime::SessionOriginDigest::from_bytes(b"cli-a"),
+            );
+            let b_b = symbiote_runtime::SessionBinding::new(
+                symbiote_kernel::SessionId::const_new::<42>(),
+                symbiote_runtime::SessionOriginDigest::from_bytes(b"cli-b"),
+            );
+
+            let mut sync_port =
+                CliWorkerPort::new(CliProviderConfig::agy(), FakeProcessRunner::new(), Vec::new());
+            assert_eq!(sync_port.session_binding(), None);
+            assert_eq!(sync_port.bind_session(b_a), Ok(()));
+            assert_eq!(sync_port.session_binding(), Some(b_a));
+            assert_eq!(sync_port.bind_session(b_a), Ok(()));
+            assert_eq!(sync_port.bind_session(b_b), Err(b_a));
+            assert_eq!(sync_port.session_binding(), Some(b_a));
+
+            let mut conc_port = ConcurrentCliWorkerPort::from_runner(
+                CliProviderConfig::agy(),
+                FakeProcessRunner::new(),
+                Vec::new(),
+            );
+            assert_eq!(conc_port.session_binding(), None);
+            assert_eq!(conc_port.bind_session(b_a), Ok(()));
+            assert_eq!(conc_port.session_binding(), Some(b_a));
+            assert_eq!(conc_port.bind_session(b_a), Ok(()));
+            assert_eq!(conc_port.bind_session(b_b), Err(b_a));
+            assert_eq!(conc_port.session_binding(), Some(b_a));
+        }
     }
 }
 
@@ -2405,6 +2461,60 @@ mod proptests {
                         prop_assert_eq!(recorded.len(), expected_calls);
                         let last_dir = recorded.last().and_then(|s| s.working_dir.clone());
                         prop_assert_eq!(last_dir, matches_cli.then_some(worktree_dir));
+                    }
+                }
+            }
+
+            #[test]
+            fn both_ports_enforce_write_once_session_binding(
+                sid_a_raw in 1u64..=10_000,
+                sid_b_raw in 1u64..=10_000,
+                digest_a in any::<u128>(),
+                digest_b in any::<u128>(),
+                use_concurrent in any::<bool>(),
+            ) {
+                if let (Ok(sid_a), Ok(sid_b)) = (
+                    symbiote_kernel::SessionId::try_new(sid_a_raw),
+                    symbiote_kernel::SessionId::try_new(sid_b_raw),
+                ) {
+                    let b_a = symbiote_runtime::SessionBinding::new(
+                        sid_a,
+                        symbiote_runtime::SessionOriginDigest::from_u128(digest_a),
+                    );
+                    let b_b = symbiote_runtime::SessionBinding::new(
+                        sid_b,
+                        symbiote_runtime::SessionOriginDigest::from_u128(digest_b),
+                    );
+                    if use_concurrent {
+                        let mut port = ConcurrentCliWorkerPort::from_runner(
+                            CliProviderConfig::agy(),
+                            FakeProcessRunner::new(),
+                            Vec::new(),
+                        );
+                        prop_assert_eq!(port.session_binding(), None);
+                        prop_assert_eq!(port.bind_session(b_a), Ok(()));
+                        prop_assert_eq!(port.session_binding(), Some(b_a));
+                        prop_assert_eq!(port.bind_session(b_a), Ok(()));
+                        prop_assert_eq!(
+                            port.bind_session(b_b),
+                            if b_a == b_b { Ok(()) } else { Err(b_a) }
+                        );
+                        prop_assert_eq!(port.session_binding(), Some(b_a));
+                    } else {
+                        let mut port = CliWorkerPort::new(
+                            CliProviderConfig::agy(),
+                            FakeProcessRunner::new(),
+                            Vec::new(),
+                        );
+                        prop_assert_eq!(port.session_binding(), None);
+                        prop_assert_eq!(port.bind_session(b_a), Ok(()));
+                        prop_assert_eq!(port.session_binding(), Some(b_a));
+                        prop_assert_eq!(port.bind_session(b_a), Ok(()));
+                        prop_assert_eq!(
+                            port.bind_session(b_b),
+                            if b_a == b_b { Ok(()) } else { Err(b_a) }
+                        );
+                        prop_assert_eq!(port.session_binding(), Some(b_a));
                     }
                 }
             }
