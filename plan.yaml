@@ -475,14 +475,14 @@ tasks:
 - id: T-BUG-COMPOSITE-ENTRY-AUTH
   title: Enforce authoritative composite entry outcome and context in kernel
   description: 'Astra Medium-priority audit finding #4 (surface-hardening): public Command::EnterComposite currently accepts caller-supplied entry_outcome and entry_context_id inconsistent with consumed tokens. Fix by construction in symbiote-kernel: (1) derive entry_outcome authoritatively from consumed tokens inside validate_enter_composite and remove caller-supplied entry_outcome from Command::EnterComposite (making forged outcomes unrepresentable); (2) enforce 1-data-port exact ContextId equality directly inside validate_enter_composite AND add context-verified entry validation (ExecutionState::apply_with_contexts / checked boundary wired through Coordinator) so multi-port composite entries cannot substitute unrelated ContextIds; (3) add Verus/unit/proptest proofs and Astra''s composite_entry regressions.'
-  status: active
+  status: completed
   assignee: antigravity:worker-bug-composite-entry-auth
   depends_on:
   - T-DDD-SEMANTIC-AUDIT
   git_branch: dkubb/fix/composite-entry-auth
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-composite-entry-auth
   git_base_revision: 0ff7b1d2ec200cf8e3efe04dc0d604ce9ce578a2
-  git_head_revision: 0ff7b1d2ec200cf8e3efe04dc0d604ce9ce578a2
+  git_head_revision: 8e5325d23ee11df50b277f6aa8d3c4e55ccecb23
 - id: T-PLAN-TO-PETRI
   title: Design and prototype plan.yaml to WorkflowNet translator for self-hosted execution
   description: 'Maturity: publishable. Add Tier 2 crate crates/symbiote-plan translating a dag-chart plan.yaml task DAG into a validated symbiote-petri WorkflowNet + deterministic CapabilityId-to-TaskBinding catalog (filtering runnable pending/active subgraph, preserving exact depends_on fan-out/fan-in joins with explicit Dependency/Control ports, cycle/missing-dep fail-closed validation, Verus structural proofs where applicable) so Symbiote can execute and monitor task DAGs as a network of subagents.'
@@ -583,13 +583,17 @@ tasks:
 - id: T-BUG-REPORT-ACK-RECOVERY
   title: Fix stranded completed jobs after failed terminal write and restart
   description: 'Astra High-priority audit finding #1 (surface-hardening): (1) allow Verus-verified Running -> InDoubt transition in symbiote-kernel check_phase_transition (admission_delta=0, no token emission, still requires RetrySafetyEvidence before retry); (2) add WorkerPort::acknowledge(job) and WorkerPort::job_ownership(job) -> WorkerJobOwnership (verin closed_set, no bare bool) so Coordinator acknowledges reports only AFTER EventLogStore::persist_accepted succeeds and real/sim workers retain unacknowledged terminal reports across Coordinator::recover; (3) track pre-existing Submitted/Running jobs on Coordinator::recover so when poll_report returns None and worker.job_ownership(job) is Unknown, Coordinator emits MarkInDoubt instead of stranding the slot in permanent Blocked; (4) add in-memory and SessionPersistence disk-store crash-recovery regressions (@RT-18) plus failed-terminal-append-then-crash DST coverage in symbiote-sim.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: active
+  assignee: antigravity:worker-bug-report-ack-recovery
   depends_on:
   - T-STORE-DURABLE
   - T-BUG-ADAPTER-ASYNC-HARDEN
   - T-BUG-STORE-DURABLE-CODEX
   - T-BUG-ADAPTER-KILL-CODEX
+  git_branch: dkubb/fix/report-ack-recovery
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-report-ack-recovery
+  git_base_revision: 8e5325d23ee11df50b277f6aa8d3c4e55ccecb23
+  git_head_revision: 8e5325d23ee11df50b277f6aa8d3c4e55ccecb23
 - id: T-RUN-PLAN-CLI
   title: Add symbiote run-plan and status CLI commands for self-hosted agy DAG execution
   description: 'Maturity: publishable. Wire symbiote-plan, durable FileEventLogStore/FileContextStore, and non-blocking CliWorkerPort into apps/symbiote (symbiote run-plan <plan.yaml> [--provider agy|codex] [--capacity N] [--state-dir DIR] [--dry-run] [--json], plus symbiote status <state-dir>) with live structured NDJSON tick/event monitoring so a coordinator can observe, steer, and dogfood Symbiote driving agy CLI workers on real plan.yaml tasks.'
