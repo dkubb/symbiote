@@ -10,6 +10,10 @@ Verus gates over time.
     `#[verin::closed_set]`, `#[verin::model]`, `verin::verus!`) across the
     board so domain bounds and cross-field invariants are verified by Verus and
     cannot drift during design evolution.
+- **Verus and plain-Rust `cfg`-split trait parity:** Whenever a type is split
+    behind `verus_keep_ghost`, keep its public traits and feature-gated impls
+    (`serde`, `schemars`, etc.) identical on both branches, verified by the
+    compiler across declared feature combinations in `cargo xtask verus`.
 - **Sparing Lean at the edges:** Reserve Lean for subtle cross-cutting edge
     laws that outgrow local Verus proofs.
 - **Gherkin first:** Write behavioral `.feature` scenarios before
