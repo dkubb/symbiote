@@ -33,6 +33,40 @@ pub enum PortKind {
     Control,
 }
 
+/// Validated pair of distinct `entry` and `exit` `Place` identifiers for a `WorkflowNet`.
+#[verin::model]
+#[verin::check(
+    SameEntryAndExit,
+    "entry and exit places must differ",
+    exec = Self::check_distinct,
+    spec = Self::spec_distinct
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WorkflowEndpoints {
+    /// Unique unwritten entry `Place`.
+    entry: PlaceId,
+    /// Unique unread exit `Place`.
+    exit: PlaceId,
+}
+
+verin::verus! {
+    impl WorkflowEndpoints {
+        /// Specification predicate enforcing `entry@ != exit@`.
+        pub open spec fn spec_distinct(entry: PlaceId, exit: PlaceId) -> bool {
+            entry@ != exit@
+        }
+
+        /// Executable predicate matching [`Self::spec_distinct`].
+        #[inline]
+        fn check_distinct(entry: &PlaceId, exit: &PlaceId) -> (out: bool)
+            ensures
+                out == Self::spec_distinct(*entry, *exit),
+        {
+            *entry.as_inner() != *exit.as_inner()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::str::FromStr;
@@ -40,7 +74,7 @@ mod tests {
     use proptest::prelude::*;
     use verin::ClosedSet;
 
-    use super::{GuardTag, PlaceId, PortKind, TransitionId};
+    use super::{GuardTag, PlaceId, PortKind, TransitionId, WorkflowEndpoints};
 
     #[test]
     fn place_id_accepts_bounds_and_rejects_outside() {
@@ -111,6 +145,24 @@ mod tests {
         assert_eq!(PortKind::verus_parse_bytes(b"other"), None);
         assert_eq!(*PortKind::Dependency.refined_index().as_inner(), 0);
         assert_eq!(*PortKind::Control.refined_index().as_inner(), 1);
+    }
+
+    #[test]
+    fn workflow_endpoints_rejects_identical_places() {
+        let p1 = PlaceId::const_new::<1>();
+        let p2 = PlaceId::const_new::<2>();
+        assert_eq!(
+            WorkflowEndpoints::try_new(p1, p2).map(|ep| (*ep.entry(), *ep.exit(), ep.into_parts())),
+            Ok((p1, p2, (p1, p2)))
+        );
+        assert_eq!(
+            WorkflowEndpoints::try_new(p1, p1),
+            Err(super::WorkflowEndpointsError::SameEntryAndExit)
+        );
+        assert!(WorkflowEndpoints::try_new_all(p1, p2).is_ok());
+        assert!(WorkflowEndpoints::try_new_all(p1, p1).is_err());
+        assert!(WorkflowEndpoints::try_new_all_capped(4, p1, p2).is_ok());
+        assert!(WorkflowEndpoints::try_new_all_capped(4, p1, p1).is_err());
     }
 
     proptest! {

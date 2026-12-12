@@ -9,4 +9,6 @@
 
 mod id;
 
-pub use crate::id::{GuardTag, PlaceId, PortKind, TransitionId};
+pub use crate::id::{
+    GuardTag, PlaceId, PortKind, TransitionId, WorkflowEndpoints, WorkflowEndpointsError,
+};
