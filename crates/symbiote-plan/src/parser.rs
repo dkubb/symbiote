@@ -636,6 +636,30 @@ fn parse_block_scalar_header(trimmed: &str) -> Option<BlockScalarStyle> {
     }
 }
 
+fn block_line_indent(
+    line: &str,
+    line_no: usize,
+    base_indent: Option<usize>,
+) -> Result<usize, PlanParseError> {
+    let mut count = 0usize;
+    for b in line.bytes() {
+        if b == b' ' {
+            count += 1;
+        } else if b == b'\t' {
+            if base_indent.is_none_or(|base| count < base) {
+                return Err(PlanParseError::YamlSyntax {
+                    line: line_no,
+                    detail: "tab indentation is not permitted in YAML".to_owned(),
+                });
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+    Ok(count)
+}
+
 fn parse_block_scalar(
     cursor: &mut LineCursor<'_>,
     field_indent: usize,
@@ -645,23 +669,28 @@ fn parse_block_scalar(
     let mut content_indent: Option<usize> = None;
 
     while let Some((line_no, line_text)) = cursor.peek() {
-        if line_text.trim().is_empty() {
+        if line_text.bytes().all(|b| b == b' ') {
             raw_lines.push(String::new());
             cursor.advance();
             continue;
         }
-        let indent = leading_spaces(line_text, line_no)?;
+        let indent = block_line_indent(line_text, line_no, content_indent)?;
         if indent <= field_indent {
             break;
         }
         let base_indent = if let Some(ci) = content_indent {
+            if indent < ci {
+                return Err(PlanParseError::YamlSyntax {
+                    line: line_no,
+                    detail: "inconsistent indentation inside block scalar".to_owned(),
+                });
+            }
             ci
         } else {
             content_indent = Some(indent);
             indent
         };
-        let cut = base_indent.min(indent);
-        raw_lines.push(line_text[cut..].to_owned());
+        raw_lines.push(line_text[base_indent..].to_owned());
         cursor.advance();
     }
 
@@ -1372,6 +1401,31 @@ tasks:
                 TaskGraph::from_str("tasks:\n- id: T-1\n   title: Bad indent\n  status: pending\n"),
                 Err(PlanParseError::YamlSyntax { line: 3, .. })
             ));
+            // Misindented sibling key inside a block scalar must never be absorbed.
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-A\n  title: Task A\n  description: |\n      Six-space content\n    depends_on: [MISSING]\n  status: pending\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 6, .. })
+            ));
+            // Tab indentation before content_indent is rejected, while tabs after base_indent are content.
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-A\n  title: Task A\n  description: |\n    \tbad tab indent\n  status: pending\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 5, .. })
+            ));
+            let tab_content = TaskGraph::from_str(
+                "tasks:\n- id: T-A\n  title: Task A\n  description: |\n    line one\n    \tindented tab\n  status: pending\n",
+            );
+            assert!(tab_content.is_ok());
+            assert_eq!(
+                tab_content.ok().and_then(|g| g
+                    .tasks()
+                    .first()
+                    .and_then(|t| t.description().map(|d| d.as_str().to_string()))),
+                Some(String::from("line one\n\tindented tab"))
+            );
         }
 
         #[test]

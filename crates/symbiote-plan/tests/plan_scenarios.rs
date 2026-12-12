@@ -236,6 +236,13 @@ tasks:
         )?),
         Err(PlanParseError::YamlSyntax { .. })
     ));
+    assert!(matches!(
+        parse_plan_yaml(&PlanYaml::try_new(
+            "tasks:\n- id: T-A\n  title: Task A\n  description: |\n      Six-space content\n    depends_on: [MISSING]\n  status: pending\n"
+                .to_owned()
+        )?),
+        Err(PlanParseError::YamlSyntax { line: 6, .. })
+    ));
     Ok(())
 }
 
