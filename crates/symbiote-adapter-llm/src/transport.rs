@@ -526,6 +526,29 @@ pub trait HttpTransport {
         let _ = request;
         self.clone()
     }
+
+    /// Execute an HTTP POST JSON request unless `cancelled` is already set.
+    ///
+    /// Defaults to checking `cancelled` before delegating to
+    /// [`HttpTransport::post_json`]. Lock-serialized wrappers such as
+    /// `Arc<Mutex<T>>` override this method to re-check `cancelled` after
+    /// acquiring the lock so cancelled work queued behind a busy transport
+    /// never starts once the lock is released.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] if the request times out, transport I/O
+    /// fails, or the response framing cannot be parsed.
+    fn post_json_cancellable(
+        &mut self,
+        request: &HttpRequest,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<HttpResponse>, TransportError> {
+        if cancelled.load(AtomicOrdering::Acquire) {
+            return Ok(None);
+        }
+        self.post_json(request).map(Some)
+    }
 }
 
 /// Injectable handle to an active HTTP POST JSON exchange supporting
@@ -641,6 +664,23 @@ impl<T: HttpTransport> HttpTransport for Arc<Mutex<T>> {
         })?;
         guard.post_json(request)
     }
+
+    fn post_json_cancellable(
+        &mut self,
+        request: &HttpRequest,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<HttpResponse>, TransportError> {
+        if cancelled.load(AtomicOrdering::Acquire) {
+            return Ok(None);
+        }
+        let mut guard = self.lock().map_err(|_| {
+            TransportError::IoFailed("shared HTTP transport lock poisoned".to_owned())
+        })?;
+        if cancelled.load(AtomicOrdering::Acquire) {
+            return Ok(None);
+        }
+        guard.post_json_cancellable(request, cancelled)
+    }
 }
 
 /// Production [`HttpTransport`] delegating to `curl` via an injectable [`ProcessRunner`].
@@ -729,6 +769,25 @@ impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
             self.runner.run(&spec).map_err(|err| TransportError::IoFailed(err.to_string()))?;
         interpret_curl_output(&output)
     }
+
+    fn post_json_cancellable(
+        &mut self,
+        request: &HttpRequest,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<HttpResponse>, TransportError> {
+        if cancelled.load(AtomicOrdering::Acquire) {
+            return Ok(None);
+        }
+        let spec = build_curl_command_spec(&self.program, request);
+        let Some(output) = self
+            .runner
+            .run_cancellable(&spec, cancelled)
+            .map_err(|err| TransportError::IoFailed(err.to_string()))?
+        else {
+            return Ok(None);
+        };
+        interpret_curl_output(&output).map(Some)
+    }
 }
 
 /// Non-blocking [`SpawnedHttpRequest`] handle backed by a spawned `curl` child process.
@@ -765,9 +824,11 @@ impl<S: ProcessSpawner> HttpTransportSpawner for CurlHttpTransport<S> {
 
 /// Non-blocking [`SpawnedHttpRequest`] handle backed by a background thread executing an [`HttpTransport`].
 ///
-/// [`SpawnedHttpRequest::cancel`] marks the handle cancelled and drops the
-/// result receiver so any eventual response is discarded, but cannot forcibly
-/// interrupt a blocking synchronous [`HttpTransport::post_json`] call. Prefer
+/// [`SpawnedHttpRequest::cancel`] marks the handle cancelled so work that has
+/// not yet entered [`HttpTransport::post_json`] (including work waiting on a
+/// shared `Arc<Mutex<_>>` lock) is skipped, and drops the result receiver so
+/// any eventual response is discarded, though it cannot forcibly interrupt an
+/// active blocking [`HttpTransport::post_json`] call. Prefer
 /// [`CurlHttpTransport`] over [`symbiote_adapter_cli::StdProcessRunner`]
 /// (`HttpTransportSpawner`) when real OS process termination is required.
 #[derive(Debug)]
@@ -871,9 +932,17 @@ impl<T: HttpTransport + Clone + Send + 'static> HttpTransportSpawner
 
         let _handle = thread::Builder::new()
             .spawn(move || {
-                let result = transport.post_json(&owned_request);
+                if cancelled_worker.load(AtomicOrdering::Acquire) {
+                    return;
+                }
+                let outcome =
+                    match transport.post_json_cancellable(&owned_request, &cancelled_worker) {
+                        Ok(Some(response)) => Ok(response),
+                        Ok(None) => return,
+                        Err(err) => Err(err),
+                    };
                 if !cancelled_worker.load(AtomicOrdering::Acquire) {
-                    drop(tx.send(result));
+                    drop(tx.send(outcome));
                 }
             })
             .map_err(|err| TransportError::IoFailed(err.to_string()))?;
@@ -1743,6 +1812,141 @@ mod tests {
                     shared_transport.post_json(&req),
                     Err(TransportError::IoFailed(ref detail)) if detail.contains("poisoned")
                 ));
+                let not_cancelled = AtomicBool::new(false);
+                assert!(matches!(
+                    shared_transport.post_json_cancellable(&req, &not_cancelled),
+                    Err(TransportError::IoFailed(ref detail)) if detail.contains("poisoned")
+                ));
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn cancelled_work_waiting_on_shared_mutex_never_executes_after_unlock() {
+            let mut fake = FakeHttpTransport::new();
+            fake.push_json_ok(r#"{"id":"first"}"#);
+            fake.push_json_ok(r#"{"id":"second"}"#);
+            let shared = Arc::new(Mutex::new(fake));
+            let mut spawner = ThreadedHttpTransportSpawner::new(Arc::clone(&shared));
+
+            let checked = sample_request(Vec::new(), r#"{"req":"cancelled"}"#)
+                .zip(sample_request(Vec::new(), r#"{"req":"live"}"#))
+                .map(|(cancelled_req, live_req)| {
+                    let guard = shared.lock();
+                    assert!(guard.is_ok());
+
+                    let cancelled_handle = spawner.spawn_post_json(&cancelled_req);
+                    assert!(cancelled_handle.is_ok());
+                    thread::sleep(Duration::from_millis(20));
+
+                    if let Ok(mut handle) = cancelled_handle {
+                        assert_eq!(handle.cancel(), Ok(()));
+                        assert!(handle.is_cancelled());
+                    }
+                    drop(guard);
+
+                    thread::sleep(Duration::from_millis(20));
+
+                    let live_handle = spawner.spawn_post_json(&live_req);
+                    assert!(live_handle.is_ok());
+                    if let Ok(mut handle) = live_handle {
+                        let resp = poll_http_until_done(&mut handle, Duration::from_secs(5));
+                        assert_eq!(resp.as_ref().map(|r| r.body.as_str()), Ok(r#"{"id":"first"}"#));
+                    }
+
+                    if let Ok(locked) = shared.lock() {
+                        assert_eq!(locked.recorded(), &[live_req]);
+                        assert_eq!(locked.remaining(), 1);
+                    }
+                });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn post_json_cancellable_skips_execution_across_mutex_and_curl_wrappers() {
+            let checked = sample_request(Vec::new(), r#"{"req":"check"}"#).map(|req| {
+                let mut plain = FakeHttpTransport::new();
+                plain.push_json_ok(r#"{"never":true}"#);
+                let already_cancelled = AtomicBool::new(true);
+                assert_eq!(plain.post_json_cancellable(&req, &already_cancelled), Ok(None));
+                assert_eq!(plain.recorded(), &[]);
+                assert_eq!(plain.remaining(), 1);
+
+                let shared = Arc::new(Mutex::new(plain));
+                {
+                    let _held = shared.lock();
+                    let mut same_thread_clone = Arc::clone(&shared);
+                    assert_eq!(
+                        same_thread_clone.post_json_cancellable(&req, &already_cancelled),
+                        Ok(None)
+                    );
+                }
+
+                // Deterministically hit post-lock cancellation on Arc<Mutex<FakeHttpTransport>>.
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let barrier = Arc::new(Barrier::new(2));
+                let mut worker_transport = Arc::clone(&shared);
+                let worker_cancelled = Arc::clone(&cancelled);
+                let worker_barrier = Arc::clone(&barrier);
+                let worker_req = req.clone();
+
+                let guard = shared.lock();
+                assert!(guard.is_ok());
+                let join = thread::spawn(move || {
+                    let _ = worker_barrier.wait();
+                    worker_transport.post_json_cancellable(&worker_req, &worker_cancelled)
+                });
+                let _ = barrier.wait();
+                thread::sleep(Duration::from_millis(20));
+                cancelled.store(true, AtomicOrdering::Release);
+                drop(guard);
+
+                assert_eq!(join.join().ok(), Some(Ok(None)));
+                if let Ok(locked) = shared.lock() {
+                    assert_eq!(locked.recorded(), &[]);
+                    assert_eq!(locked.remaining(), 1);
+                }
+
+                // CurlHttpTransport forwards cancellation through its inner ProcessRunner.
+                let mut fake_runner = FakeProcessRunner::new();
+                fake_runner.push_stdout("{\"id\":\"ok\"}\n200");
+                let shared_runner = Arc::new(Mutex::new(fake_runner));
+                let mut curl = CurlHttpTransport::new(Arc::clone(&shared_runner));
+                assert_eq!(curl.post_json_cancellable(&req, &already_cancelled), Ok(None));
+
+                let curl_cancelled = Arc::new(AtomicBool::new(false));
+                let curl_barrier = Arc::new(Barrier::new(2));
+                let mut worker_curl = CurlHttpTransport::new(Arc::clone(&shared_runner));
+                let worker_curl_cancelled = Arc::clone(&curl_cancelled);
+                let worker_curl_barrier = Arc::clone(&curl_barrier);
+                let worker_curl_req = req.clone();
+
+                let runner_guard = shared_runner.lock();
+                assert!(runner_guard.is_ok());
+                let curl_join = thread::spawn(move || {
+                    let _ = worker_curl_barrier.wait();
+                    worker_curl.post_json_cancellable(&worker_curl_req, &worker_curl_cancelled)
+                });
+                let _ = curl_barrier.wait();
+                thread::sleep(Duration::from_millis(20));
+                curl_cancelled.store(true, AtomicOrdering::Release);
+                drop(runner_guard);
+
+                assert_eq!(curl_join.join().ok(), Some(Ok(None)));
+                if let Ok(locked) = shared_runner.lock() {
+                    assert_eq!(locked.recorded(), &[]);
+                    assert_eq!(locked.remaining(), 1);
+                }
+
+                // Non-cancelled CurlHttpTransport::post_json_cancellable executes normally.
+                let live_flag = AtomicBool::new(false);
+                assert_eq!(
+                    curl.post_json_cancellable(&req, &live_flag),
+                    Ok(Some(HttpResponse {
+                        status_code: HttpStatusCode::OK,
+                        body: "{\"id\":\"ok\"}".to_owned(),
+                    }))
+                );
             });
             assert_eq!(checked, Some(()));
         }
