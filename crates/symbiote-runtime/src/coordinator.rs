@@ -174,7 +174,7 @@ pub enum RuntimeError {
     EventLogCapacityExceeded,
     /// A rejected worker dispatch must be flushed via [`Coordinator::tick`] before issuing direct mutations.
     PendingDispatchFailure(JobId),
-    /// A buffered [`WorkerReport`] must be flushed via [`Coordinator::tick`] before marking a `Job` `InDoubt`.
+    /// A buffered [`WorkerReport`] must be flushed via [`Coordinator::tick`] before mutating a `Job` lifecycle.
     PendingWorkerReport(JobId),
     /// [`WorkerPort::job_ownership`] still reports [`crate::WorkerJobOwnership::Owned`] for this `Job`.
     WorkerStillOwnsJob(JobId),
@@ -205,7 +205,7 @@ impl fmt::Display for RuntimeError {
             ),
             Self::PendingWorkerReport(job) => write!(
                 f,
-                "pending worker report for job {} must be flushed via tick before marking a job in doubt",
+                "pending worker report for job {} must be flushed via tick before mutating job lifecycle",
                 job.as_u64()
             ),
             Self::WorkerStillOwnsJob(job) => {
@@ -525,9 +525,8 @@ where
         W: WorkerPort<Item>,
     {
         self.ensure_no_pending_dispatch_failure()?;
-        if let Some(report) = self.pending_report.as_ref() {
-            return Err(RuntimeError::PendingWorkerReport(report.job_id()));
-        }
+        self.ensure_event_log_capacity()?;
+        self.ensure_no_pending_report()?;
         if self.worker.job_ownership(job).is_owned() {
             return Err(RuntimeError::WorkerStillOwnsJob(job));
         }
@@ -561,7 +560,8 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`RuntimeError`] if a pending dispatch failure awaits cleanup, ID allocation,
+    /// Returns [`RuntimeError`] if a pending dispatch failure awaits cleanup, a buffered
+    /// [`WorkerReport`] awaits persistence, `EventLog` capacity is exhausted, or ID allocation,
     /// kernel admission, or persistence fails.
     pub fn retry_job(
         &mut self,
@@ -570,6 +570,7 @@ where
     ) -> Result<Accepted<Fact>, RuntimeError> {
         self.ensure_no_pending_dispatch_failure()?;
         self.ensure_event_log_capacity()?;
+        self.ensure_no_pending_report()?;
         self.env.next_job_id().map_err(RuntimeError::Env).and_then(|replacement| {
             self.apply_coordinator_command(Command::RetryJob {
                 superseded,
@@ -582,6 +583,13 @@ where
     const fn ensure_no_pending_dispatch_failure(&self) -> Result<(), RuntimeError> {
         if let Some(job) = self.pending_dispatch_failure {
             return Err(RuntimeError::PendingDispatchFailure(job));
+        }
+        Ok(())
+    }
+
+    const fn ensure_no_pending_report(&self) -> Result<(), RuntimeError> {
+        if let Some(report) = self.pending_report.as_ref() {
+            return Err(RuntimeError::PendingWorkerReport(report.job_id()));
         }
         Ok(())
     }
@@ -2024,6 +2032,10 @@ mod tests {
                     ),
                     Err(RuntimeError::Env(EnvError::EventSeqExhausted(COORDINATOR_PRODUCER)))
                 );
+                let retry_err = EventId::try_new(2, 1)
+                    .ok()
+                    .map(|eid| env_coord.retry_job(JobId::const_new::<1>(), eid));
+                assert_eq!(retry_err, Some(Err(RuntimeError::Env(EnvError::JobIdExhausted))));
                 env_coord
                     .worker_mut()
                     .reports
@@ -2032,10 +2044,6 @@ mod tests {
                     env_coord.tick(),
                     Err(RuntimeError::Env(EnvError::EventSeqExhausted(WORKER_PRODUCER)))
                 );
-                let retry_err = EventId::try_new(2, 1)
-                    .ok()
-                    .map(|eid| env_coord.retry_job(JobId::const_new::<1>(), eid));
-                assert_eq!(retry_err, Some(Err(RuntimeError::Env(EnvError::JobIdExhausted))));
 
                 let mut replay_coord = make_coordinator(1);
                 let start_acc = replay_coord.start_session(
@@ -3130,6 +3138,20 @@ mod tests {
                 // Subsequent ticks and direct coordinator commands fail closed without burning EventIds.
                 assert_eq!(coord.tick(), Err(RuntimeError::EventLogCapacityExceeded));
                 assert_eq!(coord.request_cancel(j1), Err(RuntimeError::EventLogCapacityExceeded));
+                assert_eq!(coord.mark_in_doubt(j1), Err(RuntimeError::EventLogCapacityExceeded));
+                assert_eq!(
+                    coord.record_retry_evidence(
+                        j1,
+                        RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>()),
+                    ),
+                    Err(RuntimeError::EventLogCapacityExceeded)
+                );
+                if let Ok(eid) = EventId::try_new(1, 1) {
+                    assert_eq!(
+                        coord.retry_job(j1, eid),
+                        Err(RuntimeError::EventLogCapacityExceeded)
+                    );
+                }
                 assert!(coord.pending_report.is_some());
                 assert_eq!(coord.store().rejected_reasons(), []);
                 assert!(coord.view().event_log().rejected().is_empty());
@@ -4278,6 +4300,68 @@ mod tests {
             }
         }
 
+        mod retry_job {
+            use super::*;
+
+            #[test]
+            fn rejects_retry_job_while_pending_report_awaits_flush_and_preserves_reconciliation() {
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let tag = GuardTag::const_new::<1>();
+                    let j1 = JobId::const_new::<1>();
+                    let mut coord = Coordinator::new(
+                        FailingStore::new(false, false, false),
+                        InMemoryPatternCatalog::new(),
+                        MockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::new(),
+                    );
+                    drop(
+                        coord
+                            .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                            .ok()?,
+                    );
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    drop(coord.mark_in_doubt(j1).ok()?);
+                    let evidence =
+                        RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<77>());
+                    let ev_acc = coord.record_retry_evidence(j1, evidence).ok()?;
+
+                    // WorkerReport::Reconciled hits transient StoreError and buffers in pending_report.
+                    coord.worker_mut().reports.push_back(WorkerReport::Reconciled { job: j1 });
+                    coord.store_mut().fail_accept = true;
+                    assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
+                    assert!(coord.pending_report.is_some());
+                    coord.store_mut().fail_accept = false;
+
+                    // retry_job must fail closed with PendingWorkerReport without superseding j1
+                    // or allocating replacement JobId 2.
+                    assert_eq!(
+                        coord.retry_job(j1, ev_acc.id()),
+                        Err(RuntimeError::PendingWorkerReport(j1))
+                    );
+                    assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+                    assert_eq!(coord.view().job(JobId::const_new::<2>()), None);
+
+                    // Flushing pending_report via tick reconciles j1 back to Running and completes.
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                    coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: tag,
+                        context_delta: vec!["reconciled".to_owned()],
+                        expansion: None,
+                    });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
+
         mod record_retry_evidence {
             use super::*;
 
@@ -4964,6 +5048,64 @@ mod proptests {
                             prop_assert_eq!(rec.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                             prop_assert_eq!(rec.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
                             prop_assert_eq!(rec.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                        }
+                    }
+                }
+            }
+        }
+
+        mod retry_job {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(32))]
+
+                #[test]
+                fn blocks_while_pending_report_awaits_flush_and_reconciles_on_tick(
+                    cap_raw in 1u16..=64,
+                    witness_raw in 1u64..=10_000,
+                ) {
+                    if let (Ok(cap), Ok(witness_id)) =
+                        (CapabilityId::try_new(cap_raw), RetryWitnessId::try_new(witness_raw))
+                        && let Ok(wf) = sequence(vec![cap])
+                    {
+                        let tag = GuardTag::const_new::<1>();
+                        let j1 = JobId::const_new::<1>();
+                        let mut coord = Coordinator::new(
+                            TransientFaultStore {
+                                inner: InMemoryEventLogStore::new(),
+                                fail_next: false,
+                            },
+                            InMemoryPatternCatalog::new(),
+                            AutoWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::<u16>::new(),
+                        );
+                        prop_assert!(coord.start_session(
+                            SessionId::const_new::<1>(),
+                            wf,
+                            Context::empty(),
+                            tag,
+                        ).is_ok());
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        prop_assert!(coord.mark_in_doubt(j1).is_ok());
+                        let evidence = RetrySafetyEvidence::typed_semantics(witness_id);
+                        let recorded = coord.record_retry_evidence(j1, evidence);
+                        prop_assert!(recorded.is_ok());
+                        if let Ok(ev_acc) = recorded {
+                            coord.worker_mut().reports.clear();
+                            coord.worker_mut().reports.push_back(WorkerReport::Reconciled { job: j1 });
+                            coord.store_mut().fail_next = true;
+                            prop_assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
+                            prop_assert_eq!(
+                                coord.retry_job(j1, ev_acc.id()),
+                                Err(RuntimeError::PendingWorkerReport(j1))
+                            );
+                            prop_assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+                            prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                            prop_assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
                         }
                     }
                 }

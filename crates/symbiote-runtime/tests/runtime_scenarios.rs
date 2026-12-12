@@ -1942,6 +1942,72 @@ fn rt_19_mark_in_doubt_guards_pending_report_and_worker_owned_jobs() {
     assert_eq!(checked, Some(()));
 }
 
+struct FailOnceOnJobRunningStore {
+    inner: InMemoryEventLogStore,
+    fail_once: bool,
+}
+
+impl EventLogStore for FailOnceOnJobRunningStore {
+    fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+        self.inner.load_snapshot()
+    }
+
+    fn persist_accepted(
+        &mut self,
+        event: &symbiote_event_log::Accepted<Fact>,
+    ) -> Result<(), StoreError> {
+        if self.fail_once && matches!(event.payload(), Fact::JobRunning { .. }) {
+            self.fail_once = false;
+            return Err(StoreError::Backend("injected JobRunning persist failure".to_owned()));
+        }
+        self.inner.persist_accepted(event)
+    }
+
+    fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
+        self.inner.persist_rejected(id, reason)
+    }
+}
+
+/// Bound to `spec/features/runtime.feature` (`@RT-19`).
+#[test]
+fn rt_19_retry_job_guards_buffered_pending_report() {
+    let checked = (|| -> Option<()> {
+        let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+        let tag = GuardTag::const_new::<1>();
+        let j1 = JobId::const_new::<1>();
+        let mut retrying = Coordinator::new(
+            FailOnceOnJobRunningStore { inner: InMemoryEventLogStore::new(), fail_once: true },
+            InMemoryPatternCatalog::new(),
+            ScriptedWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        retrying.start_session(SessionId::const_new::<35>(), wf, Context::empty(), tag).ok()?;
+        assert_eq!(retrying.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(retrying.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        retrying.mark_in_doubt(j1).ok()?;
+        let evidence = RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<19>());
+        let ev_acc = retrying.record_retry_evidence(j1, evidence).ok()?;
+        retrying.worker_mut().reports.push_back(WorkerReport::Reconciled { job: j1 });
+        retrying.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job: j1,
+            outcome: tag,
+            context_delta: vec!["reconciled-ok".to_owned()],
+            expansion: None,
+        });
+        assert!(matches!(retrying.tick(), Err(RuntimeError::Store(_))));
+        assert_eq!(retrying.retry_job(j1, ev_acc.id()), Err(RuntimeError::PendingWorkerReport(j1)));
+        assert_eq!(retrying.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+        assert_eq!(retrying.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(retrying.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+        assert_eq!(retrying.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(retrying.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
 /// Bound to `spec/features/runtime.feature` (`@RT-20`).
 #[test]
 fn rt_20_recovered_unowned_cancel_observed_finalizes_to_cancelled_without_in_doubt() {
