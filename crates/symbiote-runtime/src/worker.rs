@@ -10,6 +10,7 @@ use symbiote_petri::{GuardTag, TransitionId, WorkflowNet};
 /// Worker-proposed dynamic `Splice` expansion resolved either inline or via [`PatternCatalog`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub enum ExpansionProposal {
     /// Already-validated child [`WorkflowNet`] carried inline.
     Inline(WorkflowNet<CapabilityId, GuardTag>),
@@ -65,6 +66,7 @@ impl core::error::Error for WorkerError {}
 /// Submitted atomic `Job` payload delivered from `Coordinator` to [`WorkerPort`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct DispatchedJob<Item> {
     /// Materialized `JobId`.
     pub job_id: JobId,
@@ -79,6 +81,7 @@ pub struct DispatchedJob<Item> {
 /// Non-blocking lifecycle report polled from [`WorkerPort::poll_report`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub enum WorkerReport<Item> {
     /// Worker confirmed the submitted `Job` began executing (`MarkRunning`).
     Started {
@@ -263,6 +266,29 @@ mod tests {
                 WorkerReport::LateNotification { job, detail: "late".to_owned() },
             ];
             assert_eq!(reports.len(), 8);
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn wire_messages_deny_unknown_fields() {
+            assert!(
+                serde_json::from_str::<ExpansionProposal>(
+                    r#"{"PatternRef":{"id":"core/expand","versoin":1}}"#
+                )
+                .is_err()
+            );
+            assert!(
+                serde_json::from_str::<DispatchedJob<u8>>(
+                    r#"{"job_id":1,"scope":1,"transition":1,"input":{"capability":1,"context":[]},"extra":true}"#
+                )
+                .is_err()
+            );
+            assert!(
+                serde_json::from_str::<WorkerReport<u8>>(
+                    r#"{"Succeeded":{"job":1,"outcome":1,"context_delta":[],"expansoin":null}}"#
+                )
+                .is_err()
+            );
         }
     }
 }
