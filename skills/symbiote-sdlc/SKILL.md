@@ -110,9 +110,9 @@ Load these local references when needed:
   (`verin`) reference conventions: `cargo xtask` router, no-Python rule,
   `#![forbid(unsafe_code)]`, Clippy baseline, `mado` Markdown lint, TCB
   manifest, and CI SHA pinning.
-- [`references/gates.md`](references/gates.md) — exact trigger-to-gate matrix
-  (inner edit loop vs. `provisional` checkpoint vs. `publishable` commit vs.
-  PR handoff vs. deep audit), RTI test layout, and failure diagnosis.
+- [`references/gates.md`](references/gates.md) — exact trigger-to-gate matrix,
+  Direct Atomic vs. `[WIP]`-to-atomic commit strategies, Gate Honesty rules,
+  RTI test layout, and failure diagnosis.
 - [`references/triad-and-glossary.md`](references/triad-and-glossary.md) —
   lockstep rules for Glossary, Gherkin-first STE specs, `verin` + Verus (with
   sparing Lean at edges), Rust docstrings, tiering by maturity, and
@@ -183,14 +183,18 @@ and apply the triad according to task maturity and boundary criticality:
 ### 4. Verify and shape history
 
 - Load [`references/gates.md`](references/gates.md) and run the exact gate tier
-  for your current trigger: stay fast during inner-loop edits and `provisional`
-  checkpoints, and run the full required bar (including 100.00% 4-axis coverage
-  and diff-scoped RTI) before every `publishable` commit and PR handoff.
+  for your current trigger: stay fast during inner-loop edits and `[WIP]`
+  checkpoints, enforce diff-scoped RTI on every `publishable` commit, and run
+  full `HEAD` gates (including enforcing 100.00% 4-axis coverage) prior to push
+  or integration.
+- Choose either commit strategy in [`references/gates.md`](references/gates.md):
+  commit verified atomic slices directly as RTI passes, or iterate with `[WIP]`
+  checkpoints and rewrite into canonical `atomic-changes` commits before
+  publishing (preserving `HEAD`, passing per-commit diff-scoped RTI, folding
+  any `HEAD` failure into its introducing commit via rebase, and reconciling
+  `plan.yaml`).
 - Never weaken gates, skip required checks, or redefine acceptance criteria to
   force a pass.
-- Shape commits with `atomic-changes`: each commit changes one coherent thing,
-  passes applicable gates independently, keeps spec deltas in lockstep with
-  code deltas, and states *what*, *why*, and provenance links in its message.
 - Keep product commits and SDLC/SOP commits strictly separate.
 
 ### 5. Hand off, integrate, and ratchet

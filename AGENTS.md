@@ -2,10 +2,15 @@
 
 ## Commits & Pull Requests
 
-- When creating, reviewing, or updating commits, follow
-    [atomic-changes](https://github.com/dkubb/skills/blob/main/skills/atomic-changes/SKILL.md)
-    and
-    [git-review](https://github.com/dkubb/skills/blob/main/skills/git-review/SKILL.md).
+- Published commits must follow
+    [atomic-changes](https://github.com/dkubb/skills/blob/main/skills/atomic-changes/SKILL.md),
+    [git-review](https://github.com/dkubb/skills/blob/main/skills/git-review/SKILL.md),
+    per-commit diff-scoped RTI, and `Task:` trailers. During active development
+    on unshared task branches, workers may either commit verified atomic slices
+    directly or use `[WIP]` checkpoint commits and rewrite them into canonical
+    atomic commits before publishing (see
+    [skills/symbiote-sdlc/references/gates.md](skills/symbiote-sdlc/references/gates.md)
+    and cross-check `plan.yaml` after any rewrite).
 - Follow [skills/symbiote-sdlc/SKILL.md](skills/symbiote-sdlc/SKILL.md) for all
     task planning, lockstep specification (`spec/GLOSSARY.md`,
     `spec/PREFERENCES.md`, `spec/features/*.feature`, Verus/sparing Lean, and

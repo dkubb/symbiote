@@ -9,19 +9,50 @@ commit, PR handoff, or periodic drift audit.
 | Trigger | Run These Gates | Do Not Run Here |
 | --- | --- | --- |
 | **Inner edit loop** (rapid iteration on one type or function) | Narrowest targeted check: `cargo xtask check`, targeted `cargo test`, or single-function RTI (`--function <REL_FILE_PATH> <MOD_PATH::FN_NAME>`). | `cargo xtask ci`, full `coverage`, `rti-all`, `mutants`, `dst`, `fuzz`. |
-| **`provisional` checkpoint** (exploratory spike commit on a task branch) | Fast dev loop only: `cargo xtask fmt-check`, `cargo xtask check`, `cargo xtask lint`, targeted `cargo xtask test`, `cargo xtask docs` (if Markdown changed). | `coverage`, `rti --mutate`, `rti-all`, `mutants`, `dst`, `fuzz`. |
-| **`publishable` commit** (every retained atomic commit) | 1. Fast dev loop: `cargo xtask fmt-check`, `cargo xtask lint`, `cargo xtask verify`, `cargo xtask docs` (if Markdown changed). 2. Formal checks: `cargo xtask verus` (if domain types or proofs changed) and sparing Lean check (if Lean changed). 3. Workspace 4-axis coverage: `cargo xtask coverage` (100.00%, 0 missed). 4. Diff-scoped RTI: `cargo xtask rti` (or `"$RTI_BIN" --coverage --mutate`) on changed production functions (0 survivors). | Full-workspace `rti-all`, full-workspace `mutants`, `dst`, `fuzz` (unless explicitly requested). |
-| **PR / milestone handoff** (task ready to integrate into `main`) | `cargo xtask ci`, `cargo xtask coverage`, `cargo xtask doc-build`, `cargo xtask deny`, plus applicable `cargo xtask verus` and sparing Lean checks. | Heavy fuzzing or full-workspace mutation sweeps inside `cargo xtask ci`. |
-| **Periodic / pre-push / explicit deep audit** (drift check, release hardening, or requested audit) | `cargo xtask rti-all`, `cargo xtask mutants`, `cargo xtask dst`, `cargo xtask fuzz` (and `verus-mutants` or Lean mutation where adopted). | Never run on every edit or wire into ordinary `cargo xtask ci`. |
+| **`provisional` / `[WIP]` checkpoint** (exploratory or in-progress commit on an unshared task branch) | Fast dev loop only: `cargo xtask fmt-check`, `cargo xtask check`, `cargo xtask lint`, targeted `cargo xtask test`, `cargo xtask docs` (if Markdown changed). | `coverage`, `rti --mutate`, `rti-all`, `mutants`, `dst`, `fuzz`. |
+| **`publishable` commit** (every retained atomic commit ready for publication) | 1. Fast dev loop: `cargo xtask fmt-check`, `cargo xtask lint`, `cargo xtask verify`, `cargo xtask docs` (if Markdown changed). 2. Formal checks: `cargo xtask verus` (if domain types or proofs changed) and sparing Lean check (if Lean changed). 3. Diff-scoped RTI: `cargo xtask rti` (or `"$RTI_BIN" --coverage --mutate`) on added/changed production functions (0 survivors). | Full-workspace `rti-all`, full-workspace `mutants`, `dst`, `fuzz` (unless explicitly requested). |
+| **Pre-push / PR / milestone `HEAD` gate** (branch ready to push or integrate into `main`) | Full `HEAD` bar: `cargo xtask ci`, `cargo xtask coverage` (enforcing 100.00% 4-axis with non-zero exit on misses), `cargo xtask doc-build`, `cargo xtask deny`, `cargo xtask verus`, sparing Lean (where adopted), zero `[WIP]` commits, valid `Task:` trailers, and reconciled `plan.yaml`. | Heavy fuzzing or full-workspace mutation sweeps inside `cargo xtask ci`. |
+| **Periodic / explicit deep audit** (drift check, release hardening, or requested audit) | `cargo xtask rti-all`, `cargo xtask mutants`, `cargo xtask dst`, `cargo xtask fuzz` (and `verus-mutants` or Lean mutation where adopted). | Never run on every edit or wire into ordinary `cargo xtask ci`. |
 
 Rules:
 
+- **Gate honesty**: a command is only a gate when it exits non-zero on
+  threshold violation (for example, `cargo xtask coverage` must parse
+  `--json --summary-only` and fail on any missed region, function, line, or
+  branch rather than only printing a summary).
+- **Completion evidence**: every `publishable` task's `plan.yaml` evidence must
+  report exact executed results for `ci`, 4-axis `coverage`, `verus`, and
+  diff-scoped `rti` (0 survivors), or cite an explicit ratified exception.
 - Never silently weaken a gate, skip a required tier check, or add
   `#[coverage(off)]` to force a green run.
 - If a required tool is unavailable in the environment, stop and report the
   exact missing tool and skipped scope rather than claiming the gate passed.
 
-## 2. Environment Configuration (OSS-Safe)
+## 2. Development and Commit Strategies
+
+Published history must meet the `publishable` bar, while in-progress work on an
+unshared task branch may choose either workflow strategy:
+
+1. **Strategy A — Direct Atomic Loop**: work step by step and create an
+   `atomic-changes` commit whenever verified progress is made and diff-scoped
+   RTI passes for the added or changed functions. Run the full `HEAD` gate
+   prior to push or integration.
+1. **Strategy B — `[WIP]` Checkpoint to Atomic Reconstruction**:
+    1. Commit incremental `[WIP] ...` progress checkpoints on the unshared task
+       branch until a useful unit is ready.
+    1. Run the full `HEAD` gates and fix any failures that arise.
+    1. Have a subagent (or normalization pass) rewrite the `[WIP]` commits into
+       canonical `atomic-changes` commits with zero `[WIP]` subjects remaining.
+    1. Verify the rewrite before publishing: confirm the final `HEAD` tree is
+       byte-for-byte identical to the pre-rewrite `HEAD`, run diff-scoped RTI
+       (`cargo xtask rti`) on every rewritten commit, and pass full `HEAD` gates
+       prior to push. If a deeper gate fails on `HEAD`, reproduce the bug, fold
+       the fix into the commit that introduced it, continue the rebase, and
+       re-run full `HEAD` gates. Cross-check and reconcile `plan.yaml`
+       (`git_head_revision`, `git_prerequisites`, task IDs, and `evidence`)
+       against the new atomic commits.
+
+## 3. Environment Configuration (OSS-Safe)
 
 Resolve local binaries via `PATH` or environment variables. Never hardcode
 machine-specific paths in repository files or scripts:
@@ -38,7 +69,7 @@ export RTI_MUTANTS="${RTI_MUTANTS:-cargo-verus-mutants}"
   Mutation testing edits source files in place and restores them between
   mutants. Run all `--mutate` checks sequentially inside a checkout.
 
-## 3. Required Rust Test Structure (Zero Incidental Coverage)
+## 4. Required Rust Test Structure (Zero Incidental Coverage)
 
 RTI grades every public production function **independently** against its own
 unit tests and its own property tests. Both suites must reach 100.00% coverage
@@ -62,7 +93,7 @@ unit tests and its own property tests. Both suites must reach 100.00% coverage
   public client's isolated run (no directly named test module for private
   helpers).
 
-## 4. RTI Commands
+## 5. RTI Commands
 
 Diff-scoped pre-commit gate (every function changed relative to `HEAD`):
 
@@ -94,7 +125,7 @@ Coverage-only audit across every function in the workspace:
 "$RTI_BIN" --coverage --all-functions
 ```
 
-## 5. Prevent-at-Strongest-Layer Feedback Loop
+## 6. Prevent-at-Strongest-Layer Feedback Loop
 
 For every `publishable` change and bug fix:
 
@@ -113,7 +144,7 @@ For every `publishable` change and bug fix:
 1. **Commit atomically** per `atomic-changes` only after every required gate is
    green.
 
-## 6. Diagnosing RTI Failures
+## 7. Diagnosing RTI Failures
 
 Every RTI run prints its artifact directory at the end
 (`Events: target/rti/run-<ID>/events.jsonl`).
