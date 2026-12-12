@@ -8,13 +8,13 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 use symbiote::{
-    AppError, CAP_PLAN, CAP_REMEDIATE, CliParseError, GoalText, HaltKind, MaxTicks, ProviderChoice,
-    execute_command_with, execute_session_with_worker, parse_cli_args,
+    AppError, CAP_PLAN, CAP_REMEDIATE, CAP_VERIFY, CliParseError, GoalText, HaltKind, MaxTicks,
+    ProviderChoice, execute_command_with, execute_session_with_worker, parse_cli_args,
     resolve_openresponses_config, run_cli, starter_catalog_ids,
 };
 use symbiote_adapter_cli::FakeProcessRunner;
 use symbiote_adapter_llm::{FakeHttpTransport, OpenResponsesWorkerPort};
-use symbiote_kernel::{FailureKind, JobId, ROOT_SCOPE_ID, RevisionId};
+use symbiote_kernel::{CapabilityId, FailureKind, JobId, ROOT_SCOPE_ID, RevisionId};
 use symbiote_petri::{
     GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
 };
@@ -566,5 +566,98 @@ fn app_09_async_worker_polls_through_blocked_ticks_and_fails_closed_on_budget_st
             ),
             Err(AppError::SessionHalted(HaltKind::Idle))
         );
+    }
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-10`).
+#[test]
+fn app_10_completed_session_joins_all_root_exit_tokens() {
+    struct MultiExitWorker {
+        pending: VecDeque<WorkerReport<String>>,
+    }
+
+    impl MultiExitWorker {
+        fn inline_fork_to_exit() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+            let p1 = PlaceId::const_new::<1>();
+            let p2 = PlaceId::const_new::<2>();
+            let p3 = PlaceId::const_new::<3>();
+            let p_exit = PlaceId::const_new::<4>();
+            let t_fork = Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, None)],
+                vec![p2, p3],
+                CapabilityId::const_new::<20>(),
+            )
+            .ok()?;
+            let t_left = Transition::try_atomic(
+                TransitionId::const_new::<2>(),
+                vec![InputPort::dependency(p2, None)],
+                vec![p_exit],
+                CapabilityId::const_new::<21>(),
+            )
+            .ok()?;
+            let t_right = Transition::try_atomic(
+                TransitionId::const_new::<3>(),
+                vec![InputPort::dependency(p3, None)],
+                vec![p_exit],
+                CapabilityId::const_new::<22>(),
+            )
+            .ok()?;
+            let net =
+                PetriNet::try_new(vec![p1, p2, p3, p_exit], vec![t_fork, t_left, t_right]).ok()?;
+            WorkflowNet::try_new(net, p1, p_exit, Vec::new()).ok()
+        }
+    }
+
+    impl WorkerPort<String> for MultiExitWorker {
+        fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+            let cap = *job.input.capability();
+            let (delta, expansion) = if cap == CAP_PLAN {
+                (vec!["plan".to_owned()], None)
+            } else if cap == CAP_VERIFY {
+                (
+                    vec!["verify".to_owned()],
+                    Self::inline_fork_to_exit().map(ExpansionProposal::Inline),
+                )
+            } else if cap == CapabilityId::const_new::<20>() {
+                (vec!["fork".to_owned()], None)
+            } else if cap == CapabilityId::const_new::<21>() {
+                (vec!["left-exit".to_owned()], None)
+            } else {
+                (vec!["right-exit".to_owned()], None)
+            };
+            self.pending.push_back(WorkerReport::Started { job: job.job_id });
+            self.pending.push_back(WorkerReport::Succeeded {
+                job: job.job_id,
+                outcome: GuardTag::const_new::<1>(),
+                context_delta: delta,
+                expansion,
+            });
+            Ok(())
+        }
+
+        fn send_cancel(&mut self, _job: JobId) {}
+
+        fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+            self.pending.pop_front()
+        }
+    }
+
+    let goal = GoalText::from_str("fork exit");
+    assert!(goal.is_ok());
+    if let Ok(g) = goal {
+        let summary = execute_session_with_worker(
+            ProviderChoice::Agy,
+            &g,
+            MaxTicks::const_new::<64>(),
+            MultiExitWorker { pending: VecDeque::new() },
+        );
+        assert!(summary.is_ok(), "unexpected error: {summary:?}");
+        if let Ok(rep) = summary {
+            assert_eq!(
+                rep.final_context.items(),
+                ["fork exit", "plan", "verify", "fork", "left-exit", "right-exit"]
+            );
+        }
     }
 }

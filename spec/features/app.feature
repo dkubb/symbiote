@@ -85,3 +85,11 @@ Feature: Symbiote thin composition root CLI binary
       Then the Session completes with the accumulated Context and exited root ScopeRollup once the Job succeeds
       And a WorkerPort that remains Blocked past MaxTicks returns AppError::TickBudgetExceeded
       And unmatched guarded Tokens or quiescent failure return AppError::SessionHalted with HaltKind::Stuck or HaltKind::Idle
+
+  Rule: Completed Sessions join every root exit Token Context in canonical order
+
+    @APP-10
+    Scenario: Multi-exit inline fork joins both branch Contexts into SessionSummary without dropping Tokens
+      Given a WorkerPort whose Verify Job proposes an inline fork with two parallel branches emitting distinct Contexts directly to exit
+      When execute_session_with_worker runs the Session to TickOutcome::Completed
+      Then SessionSummary::final_context joins both root exit Token Contexts in canonical order with the shared prefix preserved once

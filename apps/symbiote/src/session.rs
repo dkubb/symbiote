@@ -10,7 +10,9 @@ use symbiote_atlas::{
     sequence,
 };
 use symbiote_context::{Context, ContextStore};
-use symbiote_kernel::{CapabilityId, ExecutionView, Fact, KernelToken, ScopeRollup, SessionId};
+use symbiote_kernel::{
+    CapabilityId, ExecutionView, Fact, KernelError, KernelToken, ScopeRollup, SessionId,
+};
 use symbiote_petri::{GuardTag, WorkflowNet};
 use symbiote_runtime::{
     Coordinator, DeterministicEnv, EventLogSnapshot, EventLogStore, InMemoryEventLogStore,
@@ -443,8 +445,7 @@ fn summarize_completed_session(
         .iter()
         .filter(|accepted| matches!(accepted.payload(), Fact::SpliceAdmitted { .. }))
         .count();
-    let final_context =
-        exit_tokens.first().and_then(|tok| contexts.get(*tok.data())).cloned().unwrap_or_default();
+    let final_context = derive_final_context(contexts, exit_tokens)?;
     let accepted_events = EventCount::try_new(snapshot.accepted.len())
         .unwrap_or_else(|_| EventCount::const_new::<1_000_000>());
     let rejected_events = EventCount::try_new(snapshot.rejected.len())
@@ -464,6 +465,24 @@ fn summarize_completed_session(
         final_context,
         scope_rollup,
     })
+}
+
+fn derive_final_context(
+    contexts: &ContextStore<String>,
+    exit_tokens: &[KernelToken],
+) -> Result<Context<String>, AppError> {
+    if exit_tokens.is_empty() {
+        return Ok(Context::empty());
+    }
+    let mut exit_contexts = Vec::with_capacity(exit_tokens.len());
+    for token in exit_tokens {
+        let ctx_id = *token.data();
+        let ctx = contexts
+            .get(ctx_id)
+            .ok_or(AppError::Runtime(RuntimeError::Kernel(KernelError::MissingContext(ctx_id))))?;
+        exit_contexts.push(ctx);
+    }
+    Context::join(&exit_contexts).map_err(|err| AppError::Runtime(RuntimeError::Context(err)))
 }
 
 #[cfg(test)]
@@ -1224,6 +1243,185 @@ mod tests {
                 Err(err.clone()),
             );
             assert_eq!(result, Err(AppError::Runtime(RuntimeError::Store(err))));
+        }
+
+        struct ForkToExitWorker {
+            reports: VecDeque<WorkerReport<String>>,
+        }
+
+        impl ForkToExitWorker {
+            fn inline_fork_to_exit() -> Option<WorkflowNet<symbiote_kernel::CapabilityId, GuardTag>>
+            {
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let p3 = PlaceId::const_new::<3>();
+                let p_exit = PlaceId::const_new::<4>();
+                let t1 = Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2, p3],
+                    symbiote_kernel::CapabilityId::const_new::<10>(),
+                )
+                .ok()?;
+                let t2 = Transition::try_atomic(
+                    TransitionId::const_new::<2>(),
+                    vec![InputPort::dependency(p2, None)],
+                    vec![p_exit],
+                    symbiote_kernel::CapabilityId::const_new::<11>(),
+                )
+                .ok()?;
+                let t3 = Transition::try_atomic(
+                    TransitionId::const_new::<3>(),
+                    vec![InputPort::dependency(p3, None)],
+                    vec![p_exit],
+                    symbiote_kernel::CapabilityId::const_new::<12>(),
+                )
+                .ok()?;
+                let net = PetriNet::try_new(vec![p1, p2, p3, p_exit], vec![t1, t2, t3]).ok()?;
+                WorkflowNet::try_new(net, p1, p_exit, Vec::new()).ok()
+            }
+        }
+
+        impl WorkerPort<String> for ForkToExitWorker {
+            fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+                let cap = *job.input.capability();
+                let (delta, expansion) = if cap == CAP_PLAN {
+                    (vec!["plan-done".to_owned()], None)
+                } else if cap == super::super::CAP_VERIFY {
+                    (
+                        vec!["verify-done".to_owned()],
+                        Self::inline_fork_to_exit().map(ExpansionProposal::Inline),
+                    )
+                } else if cap == symbiote_kernel::CapabilityId::const_new::<10>() {
+                    (vec!["fork-done".to_owned()], None)
+                } else if cap == symbiote_kernel::CapabilityId::const_new::<11>() {
+                    (vec!["branch-left".to_owned()], None)
+                } else {
+                    (vec!["branch-right".to_owned()], None)
+                };
+                self.reports.push_back(WorkerReport::Started { job: job.job_id });
+                self.reports.push_back(WorkerReport::Succeeded {
+                    job: job.job_id,
+                    outcome: GuardTag::const_new::<1>(),
+                    context_delta: delta,
+                    expansion,
+                });
+                Ok(())
+            }
+
+            fn send_cancel(&mut self, _job: JobId) {}
+
+            fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+                self.reports.pop_front()
+            }
+        }
+
+        #[test]
+        fn joins_all_root_exit_tokens_in_canonical_order() {
+            let goal = GoalText::from_str("multi-exit").ok();
+            let checked = goal.map(|g| {
+                let summary = execute_session_with_worker(
+                    ProviderChoice::Agy,
+                    &g,
+                    MaxTicks::const_new::<64>(),
+                    ForkToExitWorker { reports: VecDeque::new() },
+                );
+                assert!(summary.is_ok(), "unexpected error: {summary:?}");
+                if let Ok(sum) = summary {
+                    assert_eq!(
+                        sum.final_context.items(),
+                        &[
+                            "multi-exit".to_owned(),
+                            "plan-done".to_owned(),
+                            "verify-done".to_owned(),
+                            "fork-done".to_owned(),
+                            "branch-left".to_owned(),
+                            "branch-right".to_owned(),
+                        ]
+                    );
+                }
+            });
+            assert_eq!(checked, Some(()));
+
+            let state = ExecutionState::new();
+            let empty_store = ContextStore::new();
+            let empty_summary = summarize_completed_session(
+                ProviderChoice::Agy,
+                MaxTicks::const_new::<1>(),
+                state.view(),
+                &empty_store,
+                &[],
+                Ok(symbiote_runtime::EventLogSnapshot::default()),
+            );
+            assert!(empty_summary.is_ok_and(|s| s.final_context.is_empty()));
+        }
+
+        #[test]
+        fn summarize_fails_closed_on_missing_or_overflowing_exit_context() {
+            let state = ExecutionState::new();
+            let empty_store = ContextStore::new();
+            let mut env = symbiote_runtime::DeterministicEnv::new();
+            let e1 = symbiote_runtime::RuntimeEnv::next_event_id(
+                &mut env,
+                symbiote_runtime::COORDINATOR_PRODUCER,
+            )
+            .ok();
+            let e2 = symbiote_runtime::RuntimeEnv::next_event_id(
+                &mut env,
+                symbiote_runtime::COORDINATOR_PRODUCER,
+            )
+            .ok();
+            let checked_errors = e1.zip(e2).map(|(e1, e2)| {
+                let missing_id = symbiote_context::ContextId::const_new::<9>();
+                let missing_tok =
+                    symbiote_kernel::KernelToken::new(e1, missing_id, GuardTag::const_new::<1>());
+                let missing_res = summarize_completed_session(
+                    ProviderChoice::Agy,
+                    MaxTicks::const_new::<1>(),
+                    state.view(),
+                    &empty_store,
+                    &[missing_tok],
+                    Ok(symbiote_runtime::EventLogSnapshot::default()),
+                );
+                assert_eq!(
+                    missing_res,
+                    Err(AppError::Runtime(RuntimeError::Kernel(KernelError::MissingContext(
+                        missing_id
+                    ))))
+                );
+
+                let mut store = ContextStore::new();
+                let left_ctx = symbiote_context::Context::try_new(
+                    (0..150).map(|i| format!("l-{i}")).collect(),
+                )
+                .ok()
+                .and_then(|c| store.intern(c).ok());
+                let right_ctx = symbiote_context::Context::try_new(
+                    (0..150).map(|i| format!("r-{i}")).collect(),
+                )
+                .ok()
+                .and_then(|c| store.intern(c).ok());
+                let overflow_checked = left_ctx.zip(right_ctx).map(|(c1, c2)| {
+                    let t1 = symbiote_kernel::KernelToken::new(e1, c1, GuardTag::const_new::<1>());
+                    let t2 = symbiote_kernel::KernelToken::new(e2, c2, GuardTag::const_new::<1>());
+                    let res = summarize_completed_session(
+                        ProviderChoice::Agy,
+                        MaxTicks::const_new::<1>(),
+                        state.view(),
+                        &store,
+                        &[t1, t2],
+                        Ok(symbiote_runtime::EventLogSnapshot::default()),
+                    );
+                    assert_eq!(
+                        res,
+                        Err(AppError::Runtime(RuntimeError::Context(
+                            symbiote_context::ContextError::LimitExceeded
+                        )))
+                    );
+                });
+                assert_eq!(overflow_checked, Some(()));
+            });
+            assert_eq!(checked_errors, Some(()));
         }
     }
 }
