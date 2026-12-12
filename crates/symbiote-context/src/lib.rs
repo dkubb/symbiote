@@ -416,15 +416,41 @@ impl<Item> ContextStore<Item> {
     where
         Item: PartialEq,
     {
+        let Ok(outcome) =
+            self.intern_with_persist(context, |_, _| Ok::<(), core::convert::Infallible>(()));
+        outcome
+    }
+
+    /// Returns the existing [`ContextId`] for `context`, or invokes `persist`
+    /// with the next deterministic `(ContextId, &Context<Item>)` before
+    /// committing `context` into memory.
+    ///
+    /// When `context` is already interned, `persist` is not called.
+    /// When `persist` returns `Err(err)`, the store remains unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(err)` when `persist` fails. Returns
+    /// `Ok(Err(ContextError::LimitExceeded))` when `context` is not present
+    /// and the [`ContextId`] range is exhausted.
+    pub fn intern_with_persist<E>(
+        &mut self,
+        context: Context<Item>,
+        persist: impl FnOnce(ContextId, &Context<Item>) -> Result<(), E>,
+    ) -> Result<Result<ContextId, ContextError>, E>
+    where
+        Item: PartialEq,
+    {
         if let Some(existing) = self.find_id(&context) {
-            return Ok(existing);
+            return Ok(Ok(existing));
         }
         let Some(id) = self.next_id else {
-            return Err(ContextError::LimitExceeded);
+            return Ok(Err(ContextError::LimitExceeded));
         };
+        persist(id, &context)?;
         self.next_id = ContextId::try_new(id.into_inner() + 1).ok();
         drop(self.entries.insert(id, context));
-        Ok(id)
+        Ok(Ok(id))
     }
 
     /// Exports all `(ContextId, Context)` pairs in ascending [`ContextId`] order.
@@ -921,6 +947,56 @@ mod tests {
             assert_eq!(store.intern(ctx_b), Err(ContextError::LimitExceeded));
             assert_eq!(store.len(), 1);
         });
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn context_store_intern_with_persist_commits_only_after_callback_succeeds() {
+        let checked = (|| -> Option<()> {
+            let mut store: ContextStore<u64> = ContextStore::new();
+            let c1 = Context::try_new(vec![1_u64]).ok()?;
+            let c2 = Context::try_new(vec![2_u64]).ok()?;
+
+            // Failing persist leaves store and next_id completely unchanged.
+            let failed = store.intern_with_persist(c1.clone(), |id, ctx| {
+                assert_eq!(id, ContextId::const_new::<1>());
+                assert_eq!(ctx, &c1);
+                Err("disk full")
+            });
+            assert_eq!(failed, Err("disk full"));
+            assert!(store.is_empty());
+            assert_eq!(store.next_id(), Some(ContextId::const_new::<1>()));
+
+            // Succeeding persist commits entry and advances next_id.
+            let mut persisted = Vec::new();
+            let ok = store.intern_with_persist(c1.clone(), |id, ctx| -> Result<(), &'static str> {
+                persisted.push((id, ctx.clone()));
+                Ok(())
+            });
+            assert_eq!(ok, Ok(Ok(ContextId::const_new::<1>())));
+            assert_eq!(persisted, vec![(ContextId::const_new::<1>(), c1.clone())]);
+
+            // Interning an already-present Context skips persist callback.
+            let mut called = false;
+            let reused = store.intern_with_persist(c1, |_, _| -> Result<(), &'static str> {
+                called = true;
+                Ok(())
+            });
+            assert_eq!(reused, Ok(Ok(ContextId::const_new::<1>())));
+            assert!(!called);
+
+            // Exhausted ContextId range returns Ok(Err(LimitExceeded)) without invoking persist.
+            let mut exhausted: ContextStore<u64> =
+                ContextStore::from_entries_with_next_id(Vec::new(), None).ok()?;
+            let mut called_exhausted = false;
+            let over = exhausted.intern_with_persist(c2, |_, _| -> Result<(), &'static str> {
+                called_exhausted = true;
+                Ok(())
+            });
+            assert_eq!(over, Ok(Err(ContextError::LimitExceeded)));
+            assert!(!called_exhausted);
+            Some(())
+        })();
         assert_eq!(checked, Some(()));
     }
 
