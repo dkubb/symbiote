@@ -1537,6 +1537,64 @@ fn kernel_07_in_doubt_reconcile_retry_evidence_and_late_notifications() -> TestR
     Ok(())
 }
 
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-07`).
+#[test]
+fn kernel_07_running_mark_in_doubt_and_cancel_observed_forbids_in_doubt() -> TestResult {
+    let wf = single_atomic_workflow(CapabilityId::const_new::<1>(), None)?;
+    let ctx1 = ContextId::const_new::<1>();
+    let tag = GuardTag::const_new::<1>();
+    let j1 = JobId::const_new::<1>();
+
+    let mut d = Driver::new();
+    d.start(1, wf.clone(), ctx1, tag)?;
+    d.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: j1,
+        transition: TransitionId::const_new::<1>(),
+        selected_indices: vec![0],
+    })?;
+    d.ok(Command::SubmitJob { job: j1 })?;
+    let running_ev = d.ok(Command::MarkRunning { job: j1 })?.id();
+    let in_doubt_ev = d.ok(Command::MarkInDoubt { job: j1 })?;
+    assert_eq!(in_doubt_ev.payload().causes(), &[running_ev]);
+    assert_eq!(d.state.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+    assert_eq!(d.state.view().admission_count(), 1);
+
+    let reconciled = d.ok(Command::ReconcileRunning { job: j1 })?;
+    assert_eq!(reconciled.payload().causes(), &[in_doubt_ev.id()]);
+    d.ok(Command::ReportSuccess {
+        job: j1,
+        outcome: tag,
+        output_context_id: ctx1,
+        proposed_expansion: None,
+    })?;
+    assert_eq!(d.state.view().admission_count(), 0);
+    assert!(d.state.view().is_root_exited());
+    assert_eq!(ExecutionState::replay(d.state.event_log().accepted()), Ok(d.state));
+
+    // CancelObserved must forbid MarkInDoubt so ObservedCancellationForbidsSuccess holds.
+    let mut cancel_driver = Driver::new();
+    cancel_driver.start(2, wf, ctx1, tag)?;
+    cancel_driver.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: j1,
+        transition: TransitionId::const_new::<1>(),
+        selected_indices: vec![0],
+    })?;
+    cancel_driver.ok(Command::SubmitJob { job: j1 })?;
+    cancel_driver.ok(Command::MarkRunning { job: j1 })?;
+    cancel_driver.ok(Command::RequestCancel { job: j1 })?;
+    cancel_driver.ok(Command::AcknowledgeCancel { job: j1 })?;
+    assert_eq!(
+        cancel_driver.reject(Command::MarkInDoubt { job: j1 })?,
+        Refusal::DomainRejected(KernelError::InvalidPhaseTransition {
+            job: j1,
+            phase: JobPhase::CancelObserved,
+        })
+    );
+    Ok(())
+}
+
 #[test]
 fn kernel_07_unknown_job_and_phase_rejections() -> TestResult {
     let wf = single_atomic_workflow(CapabilityId::const_new::<1>(), None)?;

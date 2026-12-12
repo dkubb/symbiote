@@ -15,7 +15,7 @@ pub enum LifecycleAction {
     Submit,
     /// Mark a `Submitted` `Job` as `Running`.
     MarkRunning,
-    /// Mark a `Submitted` `Job` as `InDoubt`.
+    /// Mark a `Submitted` or `Running` `Job` as `InDoubt`.
     MarkInDoubt,
     /// Reconcile an `InDoubt` `Job` back to `Running`.
     ReconcileRunning,
@@ -127,7 +127,7 @@ mod verus_types {
             Submit,
             /// Mark a `Submitted` `Job` as `Running`.
             MarkRunning,
-            /// Mark a `Submitted` `Job` as `InDoubt`.
+            /// Mark a `Submitted` or `Running` `Job` as `InDoubt`.
             MarkInDoubt,
             /// Reconcile an `InDoubt` `Job` back to `Running`.
             ReconcileRunning,
@@ -189,11 +189,13 @@ verin::verus! {
                 emits_data_tokens: false,
                 admission_delta: 0i8,
             }),
-            (JobPhase::Submitted, LifecycleAction::MarkInDoubt) => Some(TransitionOutcome {
-                next_phase: JobPhase::InDoubt,
-                emits_data_tokens: false,
-                admission_delta: 0i8,
-            }),
+            (JobPhase::Submitted | JobPhase::Running, LifecycleAction::MarkInDoubt) => {
+                Some(TransitionOutcome {
+                    next_phase: JobPhase::InDoubt,
+                    emits_data_tokens: false,
+                    admission_delta: 0i8,
+                })
+            }
             (JobPhase::Running, LifecycleAction::AcknowledgeCancel) if cancel_requested => {
                 Some(TransitionOutcome {
                     next_phase: JobPhase::CancelObserved,
@@ -266,6 +268,7 @@ verin::verus! {
             out == spec_valid_transition(phase, cancel_requested, has_retry_evidence, action),
             out matches Some(res) ==> (res.emits_data_tokens ==> action == LifecycleAction::Succeed),
             (phase == JobPhase::CancelObserved && action == LifecycleAction::Succeed) ==> out is None,
+            (phase == JobPhase::CancelObserved && action == LifecycleAction::MarkInDoubt) ==> out is None,
             (action == LifecycleAction::Retry && !has_retry_evidence) ==> out is None,
             out matches Some(res) ==> (
                 res.next_phase == JobPhase::Running
@@ -288,11 +291,13 @@ verin::verus! {
                 emits_data_tokens: false,
                 admission_delta: 0i8,
             }),
-            (JobPhase::Submitted, LifecycleAction::MarkInDoubt) => Some(TransitionOutcome {
-                next_phase: JobPhase::InDoubt,
-                emits_data_tokens: false,
-                admission_delta: 0i8,
-            }),
+            (JobPhase::Submitted | JobPhase::Running, LifecycleAction::MarkInDoubt) => {
+                Some(TransitionOutcome {
+                    next_phase: JobPhase::InDoubt,
+                    emits_data_tokens: false,
+                    admission_delta: 0i8,
+                })
+            }
             (JobPhase::Running, LifecycleAction::AcknowledgeCancel) if cancel_requested => {
                 Some(TransitionOutcome {
                     next_phase: JobPhase::CancelObserved,
@@ -394,6 +399,22 @@ verin::verus! {
                 cancel_requested,
                 has_retry_evidence,
                 LifecycleAction::Succeed,
+            ) is None,
+    {
+    }
+
+    /// Prove that `JobPhase::CancelObserved` forbids `LifecycleAction::MarkInDoubt`
+    /// so observed cancellation cannot re-enter `Running` through `InDoubt`.
+    pub proof fn observed_cancel_forbids_in_doubt(
+        cancel_requested: bool,
+        has_retry_evidence: bool,
+    )
+        ensures
+            spec_valid_transition(
+                JobPhase::CancelObserved,
+                cancel_requested,
+                has_retry_evidence,
+                LifecycleAction::MarkInDoubt,
             ) is None,
     {
     }
@@ -852,6 +873,35 @@ mod tests {
     }
 
     #[test]
+    fn check_phase_transition_allows_running_mark_in_doubt_and_forbids_cancel_observed() {
+        assert_eq!(
+            check_phase_transition(JobPhase::Running, false, false, LifecycleAction::MarkInDoubt),
+            Some(TransitionOutcome {
+                next_phase: JobPhase::InDoubt,
+                emits_data_tokens: false,
+                admission_delta: 0,
+            })
+        );
+        assert_eq!(
+            check_phase_transition(JobPhase::Running, true, false, LifecycleAction::MarkInDoubt),
+            Some(TransitionOutcome {
+                next_phase: JobPhase::InDoubt,
+                emits_data_tokens: false,
+                admission_delta: 0,
+            })
+        );
+        assert_eq!(
+            check_phase_transition(
+                JobPhase::CancelObserved,
+                true,
+                false,
+                LifecycleAction::MarkInDoubt
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn check_phase_transition_handles_cancel_observed_failure_reasons() {
         assert_eq!(
             check_phase_transition(
@@ -1183,7 +1233,15 @@ mod proptests {
                     prop_assert!(has_retry_evidence);
                     prop_assert_eq!(phase, JobPhase::InDoubt);
                 }
+                if action == LifecycleAction::MarkInDoubt {
+                    prop_assert!(matches!(phase, JobPhase::Submitted | JobPhase::Running));
+                    prop_assert_eq!(outcome.next_phase, JobPhase::InDoubt);
+                    prop_assert_eq!(outcome.admission_delta, 0);
+                }
                 prop_assert!(!(phase == JobPhase::CancelObserved && action == LifecycleAction::Succeed));
+                prop_assert!(
+                    !(phase == JobPhase::CancelObserved && action == LifecycleAction::MarkInDoubt)
+                );
             }
         }
 

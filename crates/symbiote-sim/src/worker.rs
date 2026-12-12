@@ -539,19 +539,18 @@ impl SimWorker {
         }
         self.hostile_reports_injected += 1;
         let can_probe_unsolicited_cancel = !self.cancel_requested_jobs.contains(&job_id);
-        let probe = match self.rng.next_usize_below(7) {
+        let probe = match self.rng.next_usize_below(6) {
             0 if can_probe_unsolicited_cancel => WorkerReport::CancelAcknowledged { job: job_id },
             0 | 1 => WorkerReport::Started { job: job_id },
-            2 => WorkerReport::InDoubt { job: job_id },
-            3 => WorkerReport::Reconciled { job: job_id },
-            4 => WorkerReport::RetryEvidence {
+            2 => WorkerReport::Reconciled { job: job_id },
+            3 => WorkerReport::RetryEvidence {
                 job: job_id,
                 evidence: RetrySafetyEvidence::typed_semantics(
                     RetryWitnessId::try_new(job_id.as_u64())
                         .unwrap_or(RetryWitnessId::const_new::<1>()),
                 ),
             },
-            5 => WorkerReport::LateNotification {
+            4 => WorkerReport::LateNotification {
                 job: job_id,
                 detail: "hostile premature late notification on running job".to_owned(),
             },

@@ -80,7 +80,7 @@ pub enum Command {
         /// Target `JobId`.
         job: JobId,
     },
-    /// Move a `Submitted` `Job` to `InDoubt` when running acknowledgment is missing.
+    /// Move a `Submitted` or `Running` `Job` to `InDoubt` when worker ownership or progress is uncertain.
     MarkInDoubt {
         /// Target `JobId`.
         job: JobId,
@@ -251,7 +251,7 @@ pub enum Fact {
         /// Causal ancestor `EventId`s.
         causes: Vec<EventId>,
     },
-    /// `Job` moved from `Submitted` to `InDoubt`.
+    /// `Job` moved from `Submitted` or `Running` to `InDoubt`.
     JobInDoubt {
         /// Affected `JobId`.
         job: JobId,

@@ -96,9 +96,11 @@ Feature: Lowered Petri execution authority and replayable kernel state
       Given two Submitted Jobs marked InDoubt while admission_count equals 2
       When ReportSuccess is attempted directly on InDoubt Job 1
       Then apply rejects it with InvalidPhaseTransition until ReconcileRunning is admitted
-      When RecordRetryEvidence and ReconcileRunning move Job 1 to Running and ReportSuccess is admitted
+      When RecordRetryEvidence and ReconcileRunning move Job 1 to Running
+      And MarkInDoubt moves Running Job 1 back to InDoubt with zero admission delta before ReconcileRunning and ReportSuccess
       Then Fact::JobRunning cites the RetryEvidenceRecorded EventId
       And Job 1 reaches Succeeded and admission_count decreases to 1
+      And MarkInDoubt on a CancelObserved Job is rejected with InvalidPhaseTransition so ObservedCancellationForbidsSuccess holds
       When RetryJob is attempted for InDoubt Job 2 without accepted RetrySafetyEvidence
       Then apply rejects it with RetryEvidenceNotFound
       When RecordRetryEvidence and RetryJob are admitted for Job 2 with replacement Job 3
