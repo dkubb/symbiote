@@ -1085,6 +1085,89 @@ fn kernel_05_splice_rejects_wrong_scope_pending_expansion() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn kernel_05_cross_scope_splice_cites_prior_splice_revision_event() -> TestResult {
+    let g1 = GuardTag::const_new::<1>();
+    let ctx1 = ContextId::const_new::<1>();
+    let child_exp = single_atomic_workflow(CapabilityId::const_new::<88>(), None)?;
+    let root_exp = single_atomic_workflow(CapabilityId::const_new::<89>(), None)?;
+    let mut md = Driver::new();
+    md.start(4, full_scenario_workflow()?, ctx1, g1)?;
+    md.run_atomic(
+        ROOT_SCOPE_ID,
+        JobId::const_new::<1>(),
+        TransitionId::const_new::<1>(),
+        vec![0],
+        g1,
+        ctx1,
+    )?;
+
+    let sc2 = ScopeInstanceId::const_new::<2>();
+    md.ok(Command::EnterComposite {
+        parent_scope: ROOT_SCOPE_ID,
+        child_scope: sc2,
+        transition: TransitionId::const_new::<2>(),
+        selected_indices: vec![0],
+        entry_context_id: ctx1,
+        entry_outcome: g1,
+    })?;
+
+    // Splice 1 inside child scope sc2 advances session highest_revision to 2.
+    let j_child = JobId::const_new::<2>();
+    md.ok(Command::CreateJob {
+        scope: sc2,
+        job: j_child,
+        transition: TransitionId::const_new::<1>(),
+        selected_indices: vec![0],
+    })?;
+    md.ok(Command::SubmitJob { job: j_child })?;
+    md.ok(Command::MarkRunning { job: j_child })?;
+    let child_res_ev = md
+        .ok(Command::ReportSuccess {
+            job: j_child,
+            outcome: g1,
+            output_context_id: ctx1,
+            proposed_expansion: Some(child_exp),
+        })?
+        .id();
+    let child_splice_ev = md
+        .ok(Command::AdmitSplice {
+            scope: sc2,
+            source_result_event: child_res_ev,
+            new_revision: RevisionId::const_new::<2>(),
+        })?
+        .id();
+
+    // Splice 2 inside root scope advances session highest_revision to 3 and must cite child_splice_ev.
+    let j_root = JobId::const_new::<3>();
+    md.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: j_root,
+        transition: TransitionId::const_new::<3>(),
+        selected_indices: vec![0],
+    })?;
+    md.ok(Command::SubmitJob { job: j_root })?;
+    md.ok(Command::MarkRunning { job: j_root })?;
+    let root_res_ev = md
+        .ok(Command::ReportSuccess {
+            job: j_root,
+            outcome: g1,
+            output_context_id: ctx1,
+            proposed_expansion: Some(root_exp),
+        })?
+        .id();
+    let root_splice = md.ok(Command::AdmitSplice {
+        scope: ROOT_SCOPE_ID,
+        source_result_event: root_res_ev,
+        new_revision: RevisionId::const_new::<3>(),
+    })?;
+    assert!(root_splice.payload().causes().contains(&child_splice_ev));
+    assert_eq!(md.state.view().scope_revision(sc2), Some(RevisionId::const_new::<2>()));
+    assert_eq!(md.state.view().scope_revision(ROOT_SCOPE_ID), Some(RevisionId::const_new::<3>()));
+    assert_eq!(ExecutionState::replay(md.state.event_log().accepted()), Ok(md.state));
+    Ok(())
+}
+
 /// Bound to `spec/features/kernel.feature` (`@KERNEL-06`).
 #[test]
 fn kernel_06_cooperative_cancel_race_and_observed_no_success() -> TestResult {

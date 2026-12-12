@@ -181,6 +181,7 @@ pub struct ExecutionState {
     log: EventLog<Fact>,
     session: Option<SessionId>,
     highest_revision: RevisionId,
+    latest_revision_event: Option<EventId>,
     scopes: BTreeMap<ScopeInstanceId, ScopeState>,
     jobs: BTreeMap<JobId, JobState>,
     pending_expansions: BTreeMap<EventId, PendingExpansion>,
@@ -200,6 +201,7 @@ impl ExecutionState {
             log: EventLog::new(),
             session: None,
             highest_revision: INITIAL_REVISION_ID,
+            latest_revision_event: None,
             scopes: BTreeMap::new(),
             jobs: BTreeMap::new(),
             pending_expansions: BTreeMap::new(),
@@ -213,6 +215,7 @@ impl ExecutionState {
             log: EventLog::with_max_events(max_events),
             session: None,
             highest_revision: INITIAL_REVISION_ID,
+            latest_revision_event: None,
             scopes: BTreeMap::new(),
             jobs: BTreeMap::new(),
             pending_expansions: BTreeMap::new(),
@@ -925,7 +928,9 @@ impl ExecutionState {
             .map_err(KernelError::SpliceRejected)?;
         let forwarded_token =
             KernelToken::new(source_result_event, pending.output_context_id, pending.outcome);
-        let causes = dedup_causes(&[source_result_event, scope_state.latest_structural_event]);
+        let mut raw_causes = vec![source_result_event, scope_state.latest_structural_event];
+        raw_causes.extend(self.latest_revision_event);
+        let causes = dedup_causes(&raw_causes);
         let fact = Fact::SpliceAdmitted { scope, source_result_event, new_revision, causes };
         Ok(WitnessedTransition {
             event_id,
@@ -1210,6 +1215,7 @@ impl ExecutionState {
         let marking = workflow.initial_marking(entry_token);
         self.session = Some(session);
         self.highest_revision = INITIAL_REVISION_ID;
+        self.latest_revision_event = None;
         drop(self.scopes.insert(
             ROOT_SCOPE_ID,
             ScopeState {
@@ -1293,6 +1299,7 @@ impl ExecutionState {
     fn apply_admit_splice(&mut self, event_id: EventId, eff: AdmitSpliceEffect) {
         drop(self.pending_expansions.remove(&eff.source_result_event));
         self.highest_revision = eff.new_revision;
+        self.latest_revision_event = Some(event_id);
         let spliced_entry = eff.spliced.spliced_entry();
         let next_workflow = eff.spliced.into_workflow();
         let _ = self.scopes.entry(eff.scope).and_modify(|scope_state| {
