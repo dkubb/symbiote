@@ -2,62 +2,190 @@ tasks:
 - id: T-CONTEXT
   title: Implement symbiote-context LCP Context join and EffectiveInput with Verus proofs
   description: 'Maturity: publishable. Tier 0 zero-harness-vocabulary crate crates/symbiote-context + spec/features/context.feature. Model ContextId, bounded Context<Item>, longest-common-prefix join in declared input-port order with bound enforcement, and content-addressed EffectiveInput key using verin + Verus proofs. Must pass cargo xtask ci (including verus and verify).'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: completed
+  assignee: antigravity:worker-context
+  git_branch: dkubb/add/symbiote-context
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-context
+  git_base_revision: 81dc2c79f81075ebd67164724db606acffffc07b
+  git_head_revision: f6b1e6eed9fe3dfd807116a81b481567c87881e1
+  evidence: 'HEAD f6b1e6e: cargo xtask ci PASS, Verus 67 verified/0 errors/0 triggers, llvm-cov 100.00% (488/488 regions, 58/58 fns, 286/286 lines, 0 missed branches), 17 Gherkin scenarios.'
 - id: T-EVENT-LOG
   title: Implement symbiote-event-log causal EventLog with Verus proofs
   description: 'Maturity: publishable. Tier 0 zero-harness-vocabulary crate crates/symbiote-event-log + spec/features/event-log.feature. Model ProducerId, LocalSeq, EventId, CausalRecord trait, Proposal, sealed Accepted<E>, Refusal, and EventLog enforcing fresh IDs, causal closure, same-producer causal monotonicity, permanent rejected-ID consumption, and view-independent causal_depth using verin + Verus proofs. Must pass cargo xtask ci (including verus and verify).'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: completed
+  assignee: antigravity:worker-event-log
+  git_branch: dkubb/add/symbiote-event-log
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-event-log
+  git_base_revision: 81dc2c79f81075ebd67164724db606acffffc07b
+  git_head_revision: 9373a60bd4e25eb6c308943cd6eb4ed0c11f6d0f
+  evidence: 'HEAD 9373a60: 13 atomic commits, cargo xtask ci PASS, Verus 60 verified/0 errors/0 triggers, llvm-cov 100.00% (338/338 regions, 47/47 fns, 284/284 lines, 0 missed branches), 12 Gherkin scenarios.'
 - id: T-PETRI
   title: Implement symbiote-petri Colored Hierarchical WorkflowNet with Verus proofs
   description: 'Maturity: publishable. Tier 0 zero-harness-vocabulary crate crates/symbiote-petri + spec/features/petri.feature. Model bounded PlaceId/TransitionId, PortKind(Dependency|Control), InputPort, Transition(Atomic|Composite), PetriNet with ConflictsResolved, WorkflowNet (unique unwritten entry, unique unread exit, optional single-predecessor Terminal side-branches, path reachability), non-FIFO colored Marking, fire, and safe splice using verin + Verus proofs. Must pass cargo xtask ci (including verus and verify).'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: completed
+  assignee: antigravity:worker-petri
+  git_branch: dkubb/add/symbiote-petri
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-petri
+  git_base_revision: 81dc2c79f81075ebd67164724db606acffffc07b
+  git_head_revision: af453778cecbfb7d8021003935eb26591ac0629e
+  evidence: 'HEAD af45377: 11 atomic commits, cargo xtask ci PASS, Verus 73 verified/0 errors/0 triggers, llvm-cov 100.00% (1037/1037 regions, 110/110 fns, 862/862 lines, 0 missed branches), 12 Gherkin scenarios.'
 - id: T-ATLAS
   title: Implement symbiote-atlas externalized Pattern catalog and JSON Schema export
   description: 'Maturity: publishable. Tier 1a crate crates/symbiote-atlas (depends only on symbiote-petri) + spec/features/atlas.feature. Model PatternId, Pattern wrapping validated WorkflowNet, PatternCatalog trait + InMemoryPatternCatalog, combinators (sequence, fan_out_join, guarded_branch, composite_step), and schemars JSON Schema export via verin for LLM WorkflowNet synthesis. Must pass cargo xtask ci.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: completed
+  assignee: antigravity:worker-atlas
   depends_on:
   - T-PETRI
+  git_branch: dkubb/add/symbiote-atlas
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-atlas
+  git_base_revision: e4947db947cd8b965653c990387899c193d6bfbb
+  git_head_revision: 3010b8c3debe1aabffb54a068c35c3278926f218
+  git_prerequisites:
+  - id: T-PETRI
+    revision: af453778cecbfb7d8021003935eb26591ac0629e
+    first_consumer: e4947db947cd8b965653c990387899c193d6bfbb
+  evidence: 'HEAD 3010b8c: 9 atomic commits, cargo xtask ci PASS, Verus 28 verified/0 errors/0 triggers, llvm-cov 100.00% (1390/1390 regions, 148/148 fns, 1003/1003 lines, 0 missed branches), 13 Gherkin scenarios.'
 - id: T-KERNEL
   title: Implement symbiote-kernel lowered Petri authority with Verus proofs
   description: 'Maturity: publishable. Tier 1b crate crates/symbiote-kernel (depends on symbiote-petri, symbiote-event-log, symbiote-context) + spec/features/kernel.feature. Model SessionId, RevisionId, JobId, CapabilityId, OutcomeTag, JobPhase, ScopeInstanceId, Command -> sealed WitnessedTransition -> Fact, purely derived ExecutionState::replay, derived-only EffectiveInput over Dependency vs Control ports, scoped hierarchical sub-net enter/exit, dynamic splice with open-job freezing and token transport, ObservedNoSuccess cancellation race control, and RetrySafetyEvidence-gated retries with Verus proofs. Must pass cargo xtask ci (including verus).'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: completed
+  assignee: antigravity:worker-kernel
   depends_on:
   - T-PETRI
   - T-EVENT-LOG
   - T-CONTEXT
+  git_branch: dkubb/add/symbiote-kernel
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-kernel
+  git_base_revision: d70878ab1444f6543025652cc6d74440caf26eeb
+  git_head_revision: 7a597c90338f537a9ae67c060e2a1a00f20b7452
+  git_prerequisites:
+  - id: T-PETRI
+    revision: af453778cecbfb7d8021003935eb26591ac0629e
+    first_consumer: d70878ab1444f6543025652cc6d74440caf26eeb
+  - id: T-EVENT-LOG
+    revision: 9373a60bd4e25eb6c308943cd6eb4ed0c11f6d0f
+    first_consumer: d70878ab1444f6543025652cc6d74440caf26eeb
+  - id: T-CONTEXT
+    revision: f6b1e6eed9fe3dfd807116a81b481567c87881e1
+    first_consumer: d70878ab1444f6543025652cc6d74440caf26eeb
+  evidence: 'HEAD 7a597c9: 4 atomic commits, cargo xtask ci PASS, Verus 116 verified/0 errors/0 triggers, llvm-cov 100.00% (1899/1899 regions, 134/134 fns, 1798/1798 lines), 9 Gherkin scenarios.'
 - id: T-SCHEDULER
   title: Implement symbiote-scheduler capacity, causal-depth ranking, and stuck diagnosis
   description: 'Maturity: publishable. Tier 1c crate crates/symbiote-scheduler (depends on symbiote-kernel ExecutionView) + spec/features/scheduler.feature. Model Capacity, Ranker trait, SchedulerPolicy, replay-independent admission_count, deterministic (rank, causal_depth, job_id) ranking, and four-state SessionDisposition (Selected, Blocked, Stuck(UnmatchedToken), Waiting) with Verus proofs. Must pass cargo xtask ci (including verus).'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: completed
+  assignee: antigravity:worker-scheduler
   depends_on:
   - T-KERNEL
+  git_branch: dkubb/add/symbiote-scheduler
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-scheduler
+  git_base_revision: b65a592a50f0606a7d6a945fd73e862d2d85172b
+  git_head_revision: 5bf061fb6571d44ad16c721f1c9ac9f90baeeab2
+  git_prerequisites:
+  - id: T-KERNEL
+    revision: 7a597c90338f537a9ae67c060e2a1a00f20b7452
+    first_consumer: b65a592a50f0606a7d6a945fd73e862d2d85172b
+  evidence: 'HEAD 5bf061f: 12 atomic commits, cargo xtask ci PASS, Verus 36 verified/0 errors/0 triggers, crate llvm-cov 100.00% (1274/1274 regions, 99/99 fns, 897/897 lines), 8 Gherkin scenarios.'
 - id: T-RUNTIME
   title: Implement symbiote-runtime 5 injectable effect traits and steppable Coordinator
   description: 'Maturity: publishable. Tier 2 crate crates/symbiote-runtime (depends on symbiote-kernel, symbiote-scheduler, symbiote-atlas) + spec/features/runtime.feature. Define EventLogStore, ArtifactStore (with verin closed-set ArtifactStatus), PatternCatalog bridge, non-blocking WorkerPort (dispatch/send_cancel/poll_report), RuntimeEnv, and steppable Coordinator (recover via replay, tick). Must pass cargo xtask ci.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: completed
+  assignee: antigravity:worker-runtime
   depends_on:
   - T-KERNEL
   - T-SCHEDULER
   - T-ATLAS
+  git_branch: dkubb/add/symbiote-runtime
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-runtime
+  git_base_revision: 5bf061fb6571d44ad16c721f1c9ac9f90baeeab2
+  git_head_revision: 5654f5255e6849cab23cb7cc6ac56d9b9f448b51
+  git_prerequisites:
+  - id: T-KERNEL
+    revision: 7a597c90338f537a9ae67c060e2a1a00f20b7452
+    first_consumer: 5bf061fb6571d44ad16c721f1c9ac9f90baeeab2
+  - id: T-SCHEDULER
+    revision: 5bf061fb6571d44ad16c721f1c9ac9f90baeeab2
+    first_consumer: 5bf061fb6571d44ad16c721f1c9ac9f90baeeab2
+  - id: T-ATLAS
+    revision: 3010b8c3debe1aabffb54a068c35c3278926f218
+    first_consumer: 5bf061fb6571d44ad16c721f1c9ac9f90baeeab2
+  evidence: 'HEAD 5654f52: 9 atomic commits, cargo xtask ci PASS, Verus 41 verified/0 errors/0 triggers, crate llvm-cov 99.96% regions/100.00% fns/99.95% lines (0 uncovered lcov lines), 8 Gherkin scenarios.'
+- id: T-ADAPTER-CLI
+  title: Implement symbiote-adapter-cli agy and codex CLI WorkerPort
+  description: 'Maturity: publishable. Tier 3 crate crates/symbiote-adapter-cli (depends on symbiote-runtime, symbiote-atlas) + spec/features/adapter-cli.feature. Drive local agy and codex CLIs as if they are remote providers behind an injectable ProcessRunner trait (using agy-coordination and codex-coordination CLI flags/output parsing), parsing structured output fail-closed into WorkerReport with OutcomeTag, Context delta, and optional validated WorkflowNet or Pattern expansion. Must pass cargo xtask ci.'
+  status: completed
+  assignee: antigravity:worker-adapter-cli
+  depends_on:
+  - T-RUNTIME
+  git_branch: dkubb/add/symbiote-adapter-cli
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-adapter-cli
+  git_base_revision: 5654f5255e6849cab23cb7cc6ac56d9b9f448b51
+  git_head_revision: 91c29bf588fc63c20c5e638e064cc0d6f6e6f505
+  git_prerequisites:
+  - id: T-RUNTIME
+    revision: 5654f5255e6849cab23cb7cc6ac56d9b9f448b51
+    first_consumer: 5654f5255e6849cab23cb7cc6ac56d9b9f448b51
+  evidence: 'HEAD 91c29bf: 5 atomic commits, cargo xtask ci PASS, crate llvm-cov 99.54% lines (1082/1087), 37 tests, 8 Gherkin scenarios covering agy & codex CLI gateways.'
+- id: T-ADAPTER-LLM
+  title: Implement symbiote-adapter-llm OpenResponses WorkerPort with ACL
+  description: 'Maturity: publishable. Tier 3 crate crates/symbiote-adapter-llm (depends on symbiote-runtime, symbiote-atlas) + spec/features/adapter-llm.feature. Implement an OpenResponses (/responses) Gateway + Anti-Corruption Layer (1:1 external DTOs separated from internal domain mapping) behind an injectable HttpTransport trait + std/ureq or minimal HTTP client, supporting structured WorkflowNet/Pattern responses via symbiote_atlas::pattern_json_schema(), configurable base URL/model/auth-token for OpenResponses-compatible endpoints (including local Codex/Gemini proxies), and fail-closed WorkflowNet validation. Must pass cargo xtask ci.'
+  status: completed
+  assignee: antigravity:worker-adapter-llm
+  depends_on:
+  - T-RUNTIME
+  - T-ADAPTER-CLI
+  git_branch: dkubb/add/symbiote-adapter-llm
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-adapter-llm
+  git_base_revision: 14836e025205ef676699b5e602dd4ee25a6e7c5e
+  git_head_revision: 5c21705754c7e12ed36e63c218ed33cdc1eeb699
+  git_prerequisites:
+  - id: T-RUNTIME
+    revision: 5654f5255e6849cab23cb7cc6ac56d9b9f448b51
+    first_consumer: 14836e025205ef676699b5e602dd4ee25a6e7c5e
+  - id: T-ADAPTER-CLI
+    revision: 91c29bf588fc63c20c5e638e064cc0d6f6e6f505
+    first_consumer: 14836e025205ef676699b5e602dd4ee25a6e7c5e
+  evidence: 'HEAD 5c21705: 5 atomic commits, cargo xtask ci PASS, crate llvm-cov 100.00% (1288/1288 regions, 109/109 fns, 1110/1110 lines), 44 tests, 8 Gherkin scenarios.'
 - id: T-SIM
   title: Implement symbiote-sim seeded DST world, fault injection, and confluence oracle
   description: 'Maturity: publishable. Tier 3 crate crates/symbiote-sim (depends on symbiote-runtime, symbiote-atlas) + spec/features/sim.feature. Implement seeded PRNG SimWorld, FaultProfile (reordered completions, dropped Running acks/InDoubt, resurfaced superseded predecessors, cancellation races, malformed LLM splices, mid-flight crashes with replay recovery), replay-confluence oracle, and mock LLM splicing hierarchical atlas patterns. Must pass cargo xtask ci.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: completed
+  assignee: antigravity:worker-sim
   depends_on:
   - T-RUNTIME
+  git_branch: dkubb/add/symbiote-sim
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-sim
+  git_base_revision: 5654f5255e6849cab23cb7cc6ac56d9b9f448b51
+  git_head_revision: 461a274e560e823cd810d007e9987b3704aa3d6f
+  git_prerequisites:
+  - id: T-RUNTIME
+    revision: 5654f5255e6849cab23cb7cc6ac56d9b9f448b51
+    first_consumer: 5654f5255e6849cab23cb7cc6ac56d9b9f448b51
+  evidence: 'HEAD 461a274: 6 atomic commits, cargo xtask ci PASS, Verus 13 verified/0 errors/0 triggers, crate llvm-cov 98.58% regions/100.00% fns/99.93% lines, 60-seed chaos sweep + replay-confluence oracle, 7 Gherkin scenarios.'
 - id: T-APP
   title: Wire apps/symbiote thin composition root CLI demo
   description: 'Maturity: publishable. Wire apps/symbiote to execute an end-to-end hierarchical WorkflowNet session with on-demand LLM pattern splicing, rollup summary, and replay verification using symbiote-runtime and symbiote-sim. Must pass cargo xtask ci.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: completed
+  assignee: antigravity:worker-app
   depends_on:
   - T-RUNTIME
   - T-SIM
+  - T-ADAPTER-LLM
+  - T-ADAPTER-CLI
+  git_branch: dkubb/add/symbiote-app
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-app
+  git_base_revision: 5c21705754c7e12ed36e63c218ed33cdc1eeb699
+  git_head_revision: 443bf5a1239b9840be9aa1148d8b371e4773e7b6
+  git_prerequisites:
+  - id: T-RUNTIME
+    revision: 5654f5255e6849cab23cb7cc6ac56d9b9f448b51
+    first_consumer: 5c21705754c7e12ed36e63c218ed33cdc1eeb699
+  - id: T-SIM
+    revision: 461a274e560e823cd810d007e9987b3704aa3d6f
+    first_consumer: 5c21705754c7e12ed36e63c218ed33cdc1eeb699
+  - id: T-ADAPTER-CLI
+    revision: 91c29bf588fc63c20c5e638e064cc0d6f6e6f505
+    first_consumer: 5c21705754c7e12ed36e63c218ed33cdc1eeb699
+  - id: T-ADAPTER-LLM
+    revision: 5c21705754c7e12ed36e63c218ed33cdc1eeb699
+    first_consumer: 5c21705754c7e12ed36e63c218ed33cdc1eeb699
+  evidence: 'HEAD 443bf5a: 5 atomic commits, cargo xtask ci PASS, crate llvm-cov 96.99% regions/96.12% fns/96.71% lines (100% main.rs), live demo/chaos/25-seed dst/schema verified, 8 Gherkin scenarios.'
