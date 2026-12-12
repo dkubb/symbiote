@@ -93,3 +93,21 @@ Feature: Symbiote thin composition root CLI binary
       Given a WorkerPort whose Verify Job proposes an inline fork with two parallel branches emitting distinct Contexts directly to exit
       When execute_session_with_worker runs the Session to TickOutcome::Completed
       Then SessionSummary::final_context joins both root exit Token Contexts in canonical order with the shared prefix preserved once
+
+  Rule: The run-plan subcommand compiles plan.yaml in dry-run mode without spawning workers
+
+    @APP-11
+    Scenario: Dry-run compiles live plan.yaml and emits validated TaskBinding summaries in text and JSON
+      Given the workspace plan.yaml file passed to symbiote run-plan --dry-run
+      When run_cli and the compiled symbiote executable compile the filtered TaskGraph into a CompiledPlan
+      Then both text and JSON outputs report the compiled WorkflowNet counts and ordered TaskBinding entries
+      And zero child processes are spawned and zero Session state files are created
+
+  Rule: The run-plan and status subcommands execute concurrent plans, resume across restarts, and inspect live state
+
+    @APP-12
+    Scenario: Diamond TaskGraph runs concurrently via ConcurrentCliWorkerPort, recovers with --resume, and reports status read-only
+      Given a diamond plan.yaml with two parallel PlanTasks joining into a downstream PlanTask and a durable state directory
+      When execute_plan_with_spawner drives ConcurrentCliWorkerPort with synthetic PlanFork routing, interrupts mid-plan, and resumes with --resume
+      Then the parallel PlanTasks execute concurrently, synthetic PlanFork spawns zero subprocesses, and live NDJSON Fact lines record every transition
+      And symbiote status inspects the durable state directory read-only in text and JSON with SessionId, StatusDisposition, ScopeRollup, per-Job summaries, and final Context

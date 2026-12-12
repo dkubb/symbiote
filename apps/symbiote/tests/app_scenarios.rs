@@ -4,21 +4,32 @@
 
 use core::str::FromStr;
 use std::collections::VecDeque;
+use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
 
 use serde_json::{Value, json};
 use symbiote::{
-    AppError, CAP_PLAN, CAP_REMEDIATE, CAP_VERIFY, CliParseError, GoalText, HaltKind, MaxTicks,
-    ProviderChoice, execute_command_with, execute_session_with_worker, parse_cli_args,
+    AppError, CAP_PLAN, CAP_REMEDIATE, CAP_VERIFY, CliParseError, CliProviderChoice,
+    ContextRecoveryStatus, ExecutionMode, GoalText, HaltKind, MaxBlockedPolls, MaxTicks,
+    OutputFormat, PlanExecutionOutput, PlanFilterMode, PlanPath, PollIntervalMs, ProviderChoice,
+    ResumeMode, RunPlanOptions, StateDirPath, StatusDisposition, execute_command_with,
+    execute_plan_with_spawner, execute_session_with_worker, inspect_session_status, parse_cli_args,
     resolve_openresponses_config, run_cli, starter_catalog_ids,
 };
-use symbiote_adapter_cli::FakeProcessRunner;
+use symbiote_adapter_cli::{
+    CommandSpec, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput, ProcessRunner,
+    ThreadedProcessSpawner,
+};
 use symbiote_adapter_llm::{FakeHttpTransport, OpenResponsesWorkerPort};
-use symbiote_kernel::{CapabilityId, FailureKind, JobId, ROOT_SCOPE_ID, RevisionId};
+use symbiote_kernel::{CapabilityId, FailureKind, JobId, JobPhase, ROOT_SCOPE_ID, RevisionId};
 use symbiote_petri::{
     GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
 };
 use symbiote_runtime::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};
+use symbiote_scheduler::Capacity;
 use symbiote_sim::EXPECTED_DEMO_CONTEXT;
 
 fn canonical_context() -> Vec<String> {
@@ -660,4 +671,255 @@ fn app_10_completed_session_joins_all_root_exit_tokens() {
             );
         }
     }
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-11`).
+#[test]
+fn app_11_run_plan_dry_run_compiles_live_plan_yaml_in_text_and_json() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workspace_plan = manifest_dir.join("../../plan.yaml");
+    assert!(workspace_plan.is_file(), "expected live plan.yaml at {}", workspace_plan.display());
+    let checked = workspace_plan.to_str().map(|plan_str| {
+        // 1. Library run_cli --dry-run (text + JSON) with --filter all so test stays valid
+        //    even after every task in plan.yaml reaches status: completed.
+        let text_res = run_cli(["run-plan", plan_str, "--filter", "all", "--dry-run"]);
+        assert!(text_res.is_ok(), "unexpected dry-run error: {text_res:?}");
+        if let Ok(text) = text_res {
+            assert!(text.contains("Symbiote Compiled Plan (Dry Run)"));
+            assert!(text.contains("filter: all"));
+            assert!(text.contains("label=T-RUN-PLAN-CLI"));
+        }
+
+        let json_res = run_cli(["run-plan", plan_str, "--filter", "all", "--dry-run", "--json"]);
+        assert!(json_res.is_ok(), "unexpected JSON dry-run error: {json_res:?}");
+        if let Ok(raw) = json_res {
+            let parsed = serde_json::from_str::<Value>(&raw);
+            assert!(parsed.is_ok());
+            if let Ok(val) = parsed {
+                assert_eq!(val["mode"], "dry-run");
+                assert_eq!(val["filter"], "all");
+                assert!(val["task_count"].as_u64().is_some_and(|n| n > 0));
+                assert!(val["steps"].as_array().is_some_and(|arr| !arr.is_empty()));
+            }
+        }
+
+        // 2. Compiled binary symbiote run-plan --dry-run --json exits 0 with valid JSON stdout.
+        let bin = env!("CARGO_BIN_EXE_symbiote");
+        let out = Command::new(bin)
+            .args(["run-plan", plan_str, "--filter", "all", "--dry-run", "--json"])
+            .output();
+        assert!(out.is_ok());
+        if let Ok(res) = out {
+            assert!(res.status.success());
+            let stdout = String::from_utf8_lossy(&res.stdout);
+            let parsed = serde_json::from_str::<Value>(&stdout);
+            assert!(parsed.is_ok());
+            if let Ok(val) = parsed {
+                assert_eq!(val["mode"], "dry-run");
+                assert!(val["transition_count"].as_u64().is_some_and(|n| n > 0));
+            }
+        }
+    });
+    assert_eq!(checked, Some(()));
+}
+
+static SCENARIO_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct ScenarioTempDir(PathBuf);
+
+impl ScenarioTempDir {
+    fn new(label: &str) -> Self {
+        let seq = SCENARIO_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir()
+            .join(format!("symbiote-app-scenario-{label}-{}-{seq}", std::process::id()));
+        drop(fs::create_dir_all(&path));
+        Self(path)
+    }
+}
+
+impl Drop for ScenarioTempDir {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.0));
+    }
+}
+
+#[derive(Clone)]
+struct DiamondParallelScenarioRunner {
+    barrier: Arc<Barrier>,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl ProcessRunner for DiamondParallelScenarioRunner {
+    fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+        let payload = format!("{}\n{}", spec.args.as_slice().join(" "), spec.stdin.as_str());
+        let label = if payload.contains("`T-BRANCH-A`") {
+            let _ = self.barrier.wait();
+            "branch-a"
+        } else if payload.contains("`T-BRANCH-B`") {
+            let _ = self.barrier.wait();
+            "branch-b"
+        } else {
+            "merge-c"
+        };
+        if let Ok(mut guard) = self.calls.lock() {
+            guard.push(label.to_owned());
+        }
+        Ok(ProcessOutput {
+            exit: ProcessExit::SUCCESS,
+            stdout: json!({
+                "status": "SUCCESS",
+                "structured_output": { "outcome": 1, "context_delta": [label] }
+            })
+            .to_string(),
+            stderr: String::new(),
+        })
+    }
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-12`).
+fn assert_binary_status_completed(state_str: &str) {
+    let bin = env!("CARGO_BIN_EXE_symbiote");
+    let status_text = Command::new(bin).args(["status", state_str]).output();
+    assert!(status_text.is_ok());
+    if let Ok(out) = status_text {
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("disposition: completed"));
+        assert!(stdout.contains("merge-c"));
+    }
+
+    let status_json = Command::new(bin).args(["status", state_str, "--json"]).output();
+    assert!(status_json.is_ok());
+    if let Ok(out) = status_json {
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let parsed = serde_json::from_str::<Value>(&stdout);
+        assert!(parsed.is_ok());
+        if let Ok(val) = parsed {
+            assert_eq!(val["session_id"], 1);
+            assert_eq!(val["disposition"], "completed");
+            assert_eq!(val["context_status"], "verified");
+            assert_eq!(val["admission_count"], 0);
+            assert_eq!(val["jobs"].as_array().map(Vec::len), Some(4));
+            assert!(val["final_context"].as_array().is_some_and(|arr| arr.len() >= 4));
+        }
+    }
+}
+
+const DIAMOND_SCENARIO_YAML: &str = "\
+tasks:
+- id: T-PREREQ
+  title: Completed setup prerequisite
+  status: completed
+- id: T-BRANCH-A
+  title: Parallel branch A
+  description: Build branch A
+  status: pending
+  depends_on:
+  - T-PREREQ
+- id: T-BRANCH-B
+  title: Parallel branch B
+  description: Build branch B
+  status: pending
+  depends_on:
+  - T-PREREQ
+- id: T-MERGE
+  title: Downstream merge task
+  description: Merge A and B
+  status: pending
+  depends_on:
+  - T-BRANCH-A
+  - T-BRANCH-B
+";
+
+#[test]
+fn app_12_run_plan_executes_concurrent_diamond_recovers_via_resume_and_reports_status() {
+    let tmp = ScenarioTempDir::new("diamond-resume-status");
+    let plan_file = tmp.0.join("diamond.yaml");
+    assert!(fs::write(&plan_file, DIAMOND_SCENARIO_YAML).is_ok());
+
+    let checked = (|| -> Option<()> {
+        let plan_str = plan_file.to_str()?;
+        let state_dir_path = tmp.0.join("session-state");
+        let state_str = state_dir_path.to_str()?;
+        let plan_path = PlanPath::from_str(plan_str).ok()?;
+        let state_dir = StateDirPath::from_str(state_str).ok()?;
+
+        let calls_part1 = Arc::new(Mutex::new(Vec::new()));
+        let runner_part1 = DiamondParallelScenarioRunner {
+            barrier: Arc::new(Barrier::new(2)),
+            calls: Arc::clone(&calls_part1),
+        };
+        let part1_opts = RunPlanOptions {
+            plan_path,
+            provider: CliProviderChoice::Agy,
+            model: None,
+            capacity: Capacity::const_new::<2>(),
+            filter: PlanFilterMode::Runnable,
+            state_dir: Some(state_dir.clone()),
+            resume: ResumeMode::Fresh,
+            execution_mode: ExecutionMode::Execute,
+            max_ticks: MaxTicks::const_new::<13>(),
+            poll_ms: PollIntervalMs::const_new::<1>(),
+            max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
+            format: OutputFormat::Json,
+        };
+        let mut part1_events = Vec::new();
+        let part1_res = execute_plan_with_spawner(
+            &part1_opts,
+            ThreadedProcessSpawner::new(runner_part1),
+            std::thread::sleep,
+            |line| part1_events.push(line.to_owned()),
+        );
+        assert_eq!(
+            part1_res,
+            Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<13>() })
+        );
+        assert_eq!(calls_part1.lock().ok().map(|c| c.len()), Some(2));
+        assert!(part1_events.iter().all(|l| serde_json::from_str::<Value>(l).is_ok()));
+
+        let st = inspect_session_status(&state_dir).ok()?;
+        assert_eq!(st.disposition, StatusDisposition::Active);
+        assert_eq!(st.context_status, ContextRecoveryStatus::Verified);
+        assert_eq!(st.jobs.len(), 4);
+        assert_eq!(st.jobs.iter().filter(|j| j.phase == JobPhase::Succeeded).count(), 3);
+        assert_eq!(st.jobs.iter().filter(|j| j.phase == JobPhase::Created).count(), 1);
+        assert_eq!(st.final_context, None);
+
+        let mut merge_runner = FakeProcessRunner::new();
+        merge_runner.push_stdout(
+            json!({
+                "status": "SUCCESS",
+                "structured_output": { "outcome": 1, "context_delta": ["merge-c"] }
+            })
+            .to_string(),
+        );
+        let resume_opts = RunPlanOptions {
+            resume: ResumeMode::Resume,
+            max_ticks: MaxTicks::const_new::<32>(),
+            ..part1_opts
+        };
+        let mut resume_events = Vec::new();
+        let resumed = execute_plan_with_spawner(
+            &resume_opts,
+            ThreadedProcessSpawner::new(merge_runner),
+            std::thread::sleep,
+            |line| resume_events.push(line.to_owned()),
+        )
+        .ok()?;
+        let PlanExecutionOutput::Executed(summary) = resumed else {
+            return None;
+        };
+        assert_eq!(summary.resume, ResumeMode::Resume);
+        assert_eq!(summary.task_count.into_inner(), 3);
+        assert!(summary.final_context.items().iter().any(|item| item == "branch-a"));
+        assert!(summary.final_context.items().iter().any(|item| item == "branch-b"));
+        assert!(summary.final_context.items().iter().any(|item| item == "merge-c"));
+        assert!(resume_events.iter().any(|l| l.contains("\"event\":\"session_recovered\"")));
+        assert!(resume_events.iter().any(|l| l.contains("\"event\":\"completed\"")));
+
+        assert_binary_status_completed(state_str);
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
 }
