@@ -450,7 +450,13 @@ fn find_verus_dir(repo_root: &Path) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.join("cargo-verus").is_file())
 }
 
-fn discover_verus_packages(repo_root: &Path) -> Result<Vec<String>, String> {
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct VerusPackage {
+    name: String,
+    has_serde: bool,
+}
+
+fn discover_verus_packages(repo_root: &Path) -> Result<Vec<VerusPackage>, String> {
     let crates_dir = repo_root.join("crates");
     if !crates_dir.is_dir() {
         return Ok(Vec::new());
@@ -467,13 +473,35 @@ fn discover_verus_packages(repo_root: &Path) -> Result<Vec<String>, String> {
         let content = fs::read_to_string(&manifest_path)
             .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
         if content.contains("[package.metadata.verus]") && content.contains("verify = true") {
-            let pkg_name = parse_package_name(&content)
+            let name = parse_package_name(&content)
                 .ok_or_else(|| format!("missing package name in `{}`", manifest_path.display()))?;
-            packages.push(pkg_name);
+            let has_serde = has_manifest_feature(&content, "serde");
+            packages.push(VerusPackage { name, has_serde });
         }
     }
     packages.sort();
     Ok(packages)
+}
+
+fn has_manifest_feature(cargo_toml: &str, feature_name: &str) -> bool {
+    let mut in_features = false;
+    for line in cargo_toml.lines() {
+        let stripped = line.split('#').next().unwrap_or("").trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        if stripped.starts_with('[') {
+            in_features = stripped == "[features]";
+            continue;
+        }
+        if in_features && let Some((raw_key, _)) = stripped.split_once('=') {
+            let key = raw_key.trim().trim_matches('"').trim_matches('\'');
+            if key == feature_name {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn parse_package_name(cargo_toml: &str) -> Option<String> {
@@ -513,33 +541,49 @@ fn run_verus(repo_root: &Path) -> Result<(), String> {
     };
 
     for pkg in packages {
-        let mut command = Command::new(&program);
-        command.current_dir(repo_root).args([
-            "verify",
-            "--features",
-            "verus",
-            "--no-default-features",
-            "--package",
-            &pkg,
-        ]);
-        for (k, v) in &envs {
-            command.env(k, v);
+        run_verus_for_features(repo_root, &program, &envs, &pkg.name, "verus")?;
+        if pkg.has_serde {
+            run_verus_for_features(repo_root, &program, &envs, &pkg.name, "verus,serde")?;
         }
-        let output = command
-            .output()
-            .map_err(|err| format!("failed to run `{program}` for `{pkg}`: {err}"))?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        print!("{stdout}");
-        eprint!("{stderr}");
-        if !output.status.success() {
-            return Err(format!("cargo-verus failed for `{pkg}`"));
-        }
-        if stdout.contains("automatically chose triggers")
-            || stderr.contains("automatically chose triggers")
-        {
-            return Err(format!("`{pkg}` emitted Verus auto-chosen trigger notes"));
-        }
+    }
+    Ok(())
+}
+
+fn run_verus_for_features(
+    repo_root: &Path,
+    program: &str,
+    envs: &[(&str, String)],
+    pkg: &str,
+    features: &str,
+) -> Result<(), String> {
+    let mut command = Command::new(program);
+    command.current_dir(repo_root).args([
+        "verify",
+        "--features",
+        features,
+        "--no-default-features",
+        "--package",
+        pkg,
+    ]);
+    for (k, v) in envs {
+        command.env(k, v);
+    }
+    let output = command
+        .output()
+        .map_err(|err| format!("failed to run `{program}` for `{pkg}` ({features}): {err}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    print!("{stdout}");
+    eprint!("{stderr}");
+    if !output.status.success() {
+        return Err(format!("cargo-verus failed for `{pkg}` with `--features {features}`"));
+    }
+    if stdout.contains("automatically chose triggers")
+        || stderr.contains("automatically chose triggers")
+    {
+        return Err(format!(
+            "`{pkg}` emitted Verus auto-chosen trigger notes with `--features {features}`"
+        ));
     }
     Ok(())
 }
@@ -547,7 +591,8 @@ fn run_verus(repo_root: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        TaskCommand, contains_identifier_word, find_forbidden_rust_pattern, parse_package_name,
+        TaskCommand, contains_identifier_word, find_forbidden_rust_pattern, has_manifest_feature,
+        parse_package_name,
     };
 
     #[test]
@@ -568,6 +613,18 @@ mod tests {
     fn parses_package_name_from_manifest() {
         let toml = "[package]\nname = \"symbiote-petri\"\nversion = \"0.0.0\"\n";
         assert_eq!(parse_package_name(toml).as_deref(), Some("symbiote-petri"));
+    }
+
+    #[test]
+    fn detects_manifest_features_only_in_features_section() {
+        let with_serde = "[package]\nname = \"a\"\n[features]\nverus = []\nserde = [\"dep:serde\"]\n[dependencies]\nserde = \"1.0\"\n";
+        assert!(has_manifest_feature(with_serde, "serde"));
+        assert!(has_manifest_feature(with_serde, "verus"));
+        assert!(!has_manifest_feature(with_serde, "schemars"));
+
+        let dep_only = "[package]\nname = \"b\"\n[features]\n# serde = []\nverus = []\n[dependencies]\nserde = \"1.0\"\n";
+        assert!(!has_manifest_feature(dep_only, "serde"));
+        assert!(has_manifest_feature(dep_only, "verus"));
     }
 
     #[test]
