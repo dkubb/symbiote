@@ -32,15 +32,26 @@ mandatory consequences:
 Keep three things independently inspectable and never conflate them:
 
 1. **Intended behavior**: the current `spec/GLOSSARY.md`, Gherkin specs, and
-   adopted Lean laws.
+   adopted Verus or sparing Lean laws.
 1. **Implemented behavior**: current Rust code, types, tests, and gate receipts.
 1. **Recorded provenance**: why a change was made when it was made.
 
-Rules for provenance:
+Rules for provenance and mechanical commit validation:
 
-- Every atomic commit message states **what** changed, **why** it changed, and
-  references the owning `dag-chart` task ID and (when available) recorded
-  session/decision artifact ID.
+- **Mechanical `commit-msg` hook (`cargo xtask`)**: wire a Git `commit-msg`
+  hook to `cargo xtask` so every commit message is validated automatically:
+    1. Reject any subject that neither follows `atomic-changes`
+       (`<Verb> <summary>`) nor begins with the `[WIP]` prefix during active
+       branch work.
+    1. Require a `Task: <TASK-ID>` trailer whose ID exists in `plan.yaml` (and
+       optionally a session/decision artifact ID when available).
+- **Publish-time history and `plan.yaml` cross-check**: before pushing or
+  integrating into `main`, reject any remaining `[WIP]` commits, cross-check
+  every commit's `Task:` trailer, and reconcile `plan.yaml` entries
+  (`git_head_revision`, `git_prerequisites`, and `evidence`) against the
+  rewritten atomic commits.
+- Every published atomic commit message states **what** changed and **why** it
+  changed.
 - **Distinguish recorded reasoning from retrospective inference.** When
   investigating older code whose rationale was not recorded, label any
   reconstructed explanation explicitly as `inferred` alongside the evidence used

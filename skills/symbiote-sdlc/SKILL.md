@@ -225,6 +225,8 @@ Load [`references/recursive-ratchet.md`](references/recursive-ratchet.md):
 - Gherkin (written first with 100% `@TAG` test binding), Verus/sparing Lean
   (where applicable), and Rust agree on observable behavior, or any
   disagreement was surfaced explicitly as a decision.
+- Published commits contain zero `[WIP]` subjects, pass `atomic-changes` and
+  `Task:` trailer validation, and match reconciled `plan.yaml` entries.
 - Every claim matches executed verification evidence and exact commit OIDs.
 - Parent Q&A gaps were folded back into durable specs or task docs.
 - Every new or changed artifact class (code, specs, skills, docs, configs)
