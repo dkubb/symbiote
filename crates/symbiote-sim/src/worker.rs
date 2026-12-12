@@ -103,6 +103,7 @@ pub struct SimWorker {
     profile: FaultProfile,
     cancel_race_mode: CancelRaceMode,
     behaviors: BTreeMap<CapabilityId, CapabilityBehavior>,
+    context_outcomes: BTreeMap<CapabilityId, Vec<(String, GuardTag)>>,
     in_flight: Vec<InFlightJob>,
     ready_reports: VecDeque<WorkerReport<String>>,
     expanded_capabilities: BTreeSet<CapabilityId>,
@@ -123,6 +124,7 @@ impl SimWorker {
             profile,
             cancel_race_mode: CancelRaceMode::Randomized,
             behaviors: BTreeMap::new(),
+            context_outcomes: BTreeMap::new(),
             in_flight: Vec::new(),
             ready_reports: VecDeque::new(),
             expanded_capabilities: BTreeSet::new(),
@@ -150,6 +152,23 @@ impl SimWorker {
         behavior: CapabilityBehavior,
     ) -> &mut Self {
         drop(self.behaviors.insert(capability, behavior));
+        self
+    }
+
+    /// Register a context-dependent output `GuardTag` rule for `capability`.
+    ///
+    /// When a `Job` for `capability` succeeds, `SimWorker` inspects its derived
+    /// `EffectiveInput` `Context`. If one registered marker matches, its
+    /// `GuardTag` overrides the default outcome. If two or more markers match
+    /// simultaneously, `SimWorker` emits `GuardTag(1024)` so cross-scope
+    /// contamination fails closed.
+    pub fn register_context_outcome(
+        &mut self,
+        capability: CapabilityId,
+        marker: impl Into<String>,
+        outcome: GuardTag,
+    ) -> &mut Self {
+        self.context_outcomes.entry(capability).or_default().push((marker.into(), outcome));
         self
     }
 
@@ -326,12 +345,31 @@ impl SimWorker {
                 .filter(|_| !behavior.expand_once || self.expanded_capabilities.insert(cap))
         };
 
+        let outcome =
+            self.resolve_outcome(cap, dispatched.input.context().items(), behavior.outcome);
+
         WorkerReport::Succeeded {
             job: dispatched.job_id,
-            outcome: behavior.outcome,
+            outcome,
             context_delta: behavior.context_delta,
             expansion,
         }
+    }
+
+    fn resolve_outcome(&self, cap: CapabilityId, items: &[String], default: GuardTag) -> GuardTag {
+        let Some(rules) = self.context_outcomes.get(&cap) else {
+            return default;
+        };
+        let mut matched: Option<GuardTag> = None;
+        for (marker, tag) in rules {
+            if items.iter().any(|item| item == marker) {
+                if matched.is_some() {
+                    return GuardTag::const_new::<1024>();
+                }
+                matched = Some(*tag);
+            }
+        }
+        matched.unwrap_or(default)
     }
 }
 
@@ -575,6 +613,68 @@ mod tests {
             assert!(rand_worker.step_delivery() >= 4);
             assert!(rand_worker.success_won_cancel_races() >= 1);
         }
+
+        mod register_context_outcome {
+            use super::*;
+
+            fn dispatched_with_ctx(job: u64, cap: u16, items: Vec<&str>) -> DispatchedJob<String> {
+                let ctx = Context::try_new(items.into_iter().map(ToOwned::to_owned).collect())
+                    .unwrap_or_default();
+                DispatchedJob {
+                    job_id: JobId::try_new(job).unwrap_or(JobId::const_new::<1>()),
+                    scope: ROOT_SCOPE_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    input: EffectiveInput::new(
+                        CapabilityId::try_new(cap).unwrap_or(CapabilityId::const_new::<1>()),
+                        ctx,
+                    ),
+                }
+            }
+
+            #[test]
+            fn routes_single_marker_falls_back_on_none_and_fails_closed_on_conflict() {
+                let cap = CapabilityId::const_new::<5>();
+                let mut worker = SimWorker::new(SimSeed(3), FaultProfile::clean());
+                let _ = worker
+                    .register_capability(
+                        cap,
+                        CapabilityBehavior::ok("done").with_outcome(GuardTag::const_new::<1>()),
+                    )
+                    .register_context_outcome(cap, "alpha", GuardTag::const_new::<2>())
+                    .register_context_outcome(cap, "beta", GuardTag::const_new::<3>());
+
+                assert_eq!(worker.dispatch(dispatched_with_ctx(1, 5, vec!["alpha"])), Ok(()));
+                assert_eq!(worker.dispatch(dispatched_with_ctx(2, 5, vec!["beta"])), Ok(()));
+                assert_eq!(worker.dispatch(dispatched_with_ctx(3, 5, vec!["other"])), Ok(()));
+                assert_eq!(
+                    worker.dispatch(dispatched_with_ctx(4, 5, vec!["alpha", "beta"])),
+                    Ok(())
+                );
+
+                assert_eq!(worker.step_delivery(), 4);
+                for _ in 0..4 {
+                    assert!(matches!(worker.poll_report(), Some(WorkerReport::Started { .. })));
+                }
+                assert_eq!(worker.step_delivery(), 4);
+                let expected = [
+                    (JobId::const_new::<1>(), GuardTag::const_new::<2>()),
+                    (JobId::const_new::<2>(), GuardTag::const_new::<3>()),
+                    (JobId::const_new::<3>(), GuardTag::const_new::<1>()),
+                    (JobId::const_new::<4>(), GuardTag::const_new::<1024>()),
+                ];
+                for (job, outcome) in expected {
+                    assert_eq!(
+                        worker.poll_report(),
+                        Some(WorkerReport::Succeeded {
+                            job,
+                            outcome,
+                            context_delta: vec!["done".to_owned()],
+                            expansion: None,
+                        })
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -583,15 +683,75 @@ mod proptests {
     use proptest::prelude::*;
     use symbiote_context::{Context, EffectiveInput};
     use symbiote_kernel::{CapabilityId, JobId, ROOT_SCOPE_ID};
-    use symbiote_petri::TransitionId;
-    use symbiote_runtime::{DispatchedJob, WorkerPort};
+    use symbiote_petri::{GuardTag, TransitionId};
+    use symbiote_runtime::{DispatchedJob, WorkerPort, WorkerReport};
 
-    use super::SimWorker;
+    use super::{CapabilityBehavior, SimWorker};
     use crate::fault::FaultProfile;
     use crate::rng::SimSeed;
 
     mod sim_worker {
         use super::*;
+
+        mod register_context_outcome {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn selects_matching_marker_or_conflict_sentinel(
+                    has_alpha in any::<bool>(),
+                    has_beta in any::<bool>(),
+                    tag_a_raw in 2u16..=500,
+                    tag_b_raw in 501u16..=1000,
+                ) {
+                    if let (Ok(tag_a), Ok(tag_b)) = (
+                        GuardTag::try_new(tag_a_raw),
+                        GuardTag::try_new(tag_b_raw),
+                    ) {
+                        let cap = CapabilityId::const_new::<7>();
+                        let mut worker = SimWorker::new(SimSeed(9), FaultProfile::clean());
+                        let _ = worker
+                            .register_capability(cap, CapabilityBehavior::ok("step"))
+                            .register_context_outcome(cap, "alpha", tag_a)
+                            .register_context_outcome(cap, "beta", tag_b);
+
+                        let mut items = Vec::new();
+                        if has_alpha {
+                            items.push("alpha".to_owned());
+                        }
+                        if has_beta {
+                            items.push("beta".to_owned());
+                        }
+                        let ctx = Context::try_new(items).unwrap_or_default();
+                        let job = DispatchedJob {
+                            job_id: JobId::const_new::<1>(),
+                            scope: ROOT_SCOPE_ID,
+                            transition: TransitionId::const_new::<1>(),
+                            input: EffectiveInput::new(cap, ctx),
+                        };
+                        prop_assert_eq!(worker.dispatch(job), Ok(()));
+                        let _ = worker.step_delivery();
+                        drop(worker.poll_report());
+                        let _ = worker.step_delivery();
+                        let expected = match (has_alpha, has_beta) {
+                            (true, true) => GuardTag::const_new::<1024>(),
+                            (true, false) => tag_a,
+                            (false, true) => tag_b,
+                            (false, false) => GuardTag::const_new::<1>(),
+                        };
+                        prop_assert_eq!(
+                            worker.poll_report(),
+                            Some(WorkerReport::Succeeded {
+                                job: JobId::const_new::<1>(),
+                                outcome: expected,
+                                context_delta: vec!["step".to_owned()],
+                                expansion: None,
+                            })
+                        );
+                    }
+                }
+            }
+        }
 
         proptest! {
             #[test]
