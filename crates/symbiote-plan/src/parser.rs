@@ -686,33 +686,6 @@ fn push_depends_on_item(
     Ok(())
 }
 
-fn parse_depends_on_item_scalar(
-    cursor: &mut LineCursor<'_>,
-    item_line: usize,
-    raw_item: &str,
-    seq_indent: usize,
-) -> Result<String, PlanParseError> {
-    let start_trimmed = trim_yaml_ws_start(raw_item);
-    if !start_trimmed.starts_with('\'')
-        && !start_trimmed.starts_with('"')
-        && strip_inline_comment(start_trimmed).is_empty()
-    {
-        cursor.skip_ignorable();
-        if let Some((next_line, next_text)) = cursor.peek()
-            && !is_doc_marker(next_text, "...")
-            && !is_doc_marker(next_text, "---")
-        {
-            let next_indent = leading_spaces(next_text, next_line)?;
-            if next_indent > seq_indent {
-                cursor.advance();
-                return parse_scalar(cursor, next_line, &next_text[next_indent..], seq_indent);
-            }
-        }
-        return Ok(String::new());
-    }
-    parse_scalar(cursor, item_line, raw_item, seq_indent)
-}
-
 fn parse_depends_on_field(
     cursor: &mut LineCursor<'_>,
     line_no: usize,
@@ -769,7 +742,7 @@ fn parse_depends_on_field(
         };
         check_depends_on_cap(builder.depends_on.len(), item_line)?;
         cursor.advance();
-        let val = parse_depends_on_item_scalar(cursor, item_line, raw_item, expected_indent)?;
+        let val = parse_scalar(cursor, item_line, raw_item, expected_indent)?;
         push_depends_on_item(val, item_line, &mut builder.depends_on)?;
     }
 
@@ -872,13 +845,12 @@ fn parse_plain_scalar(
     Ok(out)
 }
 
-fn parse_scalar(
+fn parse_scalar_on_line(
     cursor: &mut LineCursor<'_>,
     line_no: usize,
-    raw_val: &str,
+    start_trimmed: &str,
     field_indent: usize,
 ) -> Result<String, PlanParseError> {
-    let start_trimmed = trim_yaml_ws_start(raw_val);
     if start_trimmed.starts_with('\'') {
         return parse_single_quoted(cursor, start_trimmed, line_no, field_indent);
     }
@@ -890,6 +862,40 @@ fn parse_scalar(
         return parse_block_scalar(cursor, field_indent, style);
     }
     parse_plain_scalar(cursor, line_no, trimmed, field_indent)
+}
+
+fn parse_scalar(
+    cursor: &mut LineCursor<'_>,
+    line_no: usize,
+    raw_val: &str,
+    field_indent: usize,
+) -> Result<String, PlanParseError> {
+    let start_trimmed = trim_yaml_ws_start(raw_val);
+    if !start_trimmed.starts_with('\'')
+        && !start_trimmed.starts_with('"')
+        && strip_inline_comment(start_trimmed).is_empty()
+    {
+        let saved_pos = cursor.pos;
+        cursor.skip_ignorable();
+        if let Some((next_line, next_text)) = cursor.peek()
+            && !is_doc_marker(next_text, "...")
+            && !is_doc_marker(next_text, "---")
+        {
+            let next_indent = leading_spaces(next_text, next_line)?;
+            if next_indent > field_indent {
+                cursor.advance();
+                return parse_scalar_on_line(
+                    cursor,
+                    next_line,
+                    &next_text[next_indent..],
+                    field_indent,
+                );
+            }
+        }
+        cursor.pos = saved_pos;
+        return Ok(String::new());
+    }
+    parse_scalar_on_line(cursor, line_no, start_trimmed, field_indent)
 }
 
 #[derive(Clone, Copy)]
@@ -2267,6 +2273,33 @@ tasks:
                 TaskGraph::from_str("  ---\ntasks: []\n"),
                 Err(PlanParseError::YamlSyntax { line: 1, .. })
             ));
+            Ok(())
+        }
+
+        #[test]
+        fn parses_next_line_indented_scalars_on_task_and_prerequisite_fields() -> TestResult {
+            let doc = format!(
+                "\
+tasks:
+- id: T-1
+  title: # value on next line
+    Next-line title
+    continues here
+  status:
+    'pending'
+  git_prerequisites:
+  - id:
+      T-0
+    revision:
+      {SHA1_A}
+    first_consumer:
+      {SHA1_B}
+"
+            );
+            let graph = TaskGraph::from_str(&doc)?;
+            assert_eq!(graph.len(), 1);
+            assert_eq!(graph.tasks()[0].title().as_str(), "Next-line title continues here");
+            assert_eq!(graph.tasks()[0].status(), TaskStatus::Pending);
             Ok(())
         }
     }
