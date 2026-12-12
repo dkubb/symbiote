@@ -24,6 +24,8 @@ pub use crate::domain::{
     TaskDescription, TaskId, TaskStatus, TaskTitle, TaskWorktreePath,
 };
 pub use crate::graph::{TaskGraph, TaskGraphError};
+#[cfg(any(test, feature = "proptest"))]
+pub use crate::graph::{arb_plan_filter, arb_task_graph, arb_task_status};
 pub use crate::parser::{PlanParseError, parse_plan_yaml};
 pub use crate::proofs::{
     CompiledBudget, PETRI_MAX_INPUT_PORTS, PETRI_MAX_OUTPUT_PLACES, PETRI_MAX_PLACES,

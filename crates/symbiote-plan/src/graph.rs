@@ -5,7 +5,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
+#[cfg(any(test, feature = "proptest"))]
+use proptest::prelude::*;
+
 use crate::domain::{MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, PlanFilter, PlanTask, TaskId};
+#[cfg(any(test, feature = "proptest"))]
+use crate::domain::{
+    TaskAssignee, TaskBranch, TaskDescription, TaskStatus, TaskTitle, TaskWorktreePath,
+};
 use crate::proofs::{CompiledBudget, PlanTopology, compiled_net_budget, is_topologically_ordered};
 
 /// Rejection returned when a list of `PlanTask`s violates `TaskGraph` invariants.
@@ -409,6 +416,97 @@ impl<'de> serde::Deserialize<'de> for TaskGraph {
     }
 }
 
+/// Reusable `proptest` strategy sampling every closed [`TaskStatus`] variant.
+#[cfg(any(test, feature = "proptest"))]
+pub fn arb_task_status() -> impl Strategy<Value = TaskStatus> {
+    prop_oneof![
+        Just(TaskStatus::Pending),
+        Just(TaskStatus::Active),
+        Just(TaskStatus::Completed),
+        Just(TaskStatus::Error),
+    ]
+}
+
+/// Reusable `proptest` strategy sampling every closed [`PlanFilter`] variant.
+#[cfg(any(test, feature = "proptest"))]
+pub fn arb_plan_filter() -> impl Strategy<Value = PlanFilter> {
+    prop_oneof![Just(PlanFilter::All), Just(PlanFilter::Runnable), Just(PlanFilter::PendingOnly),]
+}
+
+/// Reusable `proptest` strategy constructing valid acyclic [`TaskGraph`] DAGs
+/// with `1..=max_tasks` tasks (clamped to `1..=32`), randomized forward-only
+/// dependencies, statuses, and optional metadata fields.
+#[cfg(any(test, feature = "proptest"))]
+pub fn arb_task_graph(max_tasks: usize) -> impl Strategy<Value = TaskGraph> {
+    let upper = max_tasks.clamp(1, 32);
+    (1usize..=upper).prop_flat_map(|n| {
+        let edge_slots = n.saturating_mul(n.saturating_sub(1)) / 2;
+        (
+            prop::collection::vec(arb_task_status(), n),
+            prop::collection::vec(any::<bool>(), edge_slots),
+            prop::collection::vec(0u8..8u8, n),
+            any::<bool>(),
+        )
+            .prop_filter_map(
+                "valid acyclic TaskGraph",
+                move |(statuses, edge_mask, meta_flags, reverse_input)| {
+                    build_proptest_task_graph(&statuses, &edge_mask, &meta_flags, reverse_input)
+                },
+            )
+    })
+}
+
+#[cfg(any(test, feature = "proptest"))]
+fn build_proptest_task_graph(
+    statuses: &[TaskStatus],
+    edge_mask: &[bool],
+    meta_flags: &[u8],
+    reverse_input: bool,
+) -> Option<TaskGraph> {
+    use alloc::format;
+    use core::str::FromStr;
+
+    let n = statuses.len();
+    let mut tasks = Vec::with_capacity(n);
+    let mut bit_idx = 0usize;
+    for i in 0..n {
+        let mut deps = Vec::new();
+        for j in 0..i {
+            if bit_idx < edge_mask.len() && edge_mask[bit_idx] {
+                deps.push(TaskId::from_str(&format!("T-{j:02}")).ok()?);
+            }
+            bit_idx += 1;
+        }
+        let tid = TaskId::from_str(&format!("T-{i:02}")).ok()?;
+        let title = TaskTitle::from_str(&format!("Task {i}")).ok()?;
+        let mut task = PlanTask::new(tid, title, statuses[i]).with_depends_on(deps);
+        let flags = meta_flags[i];
+        if flags & 1 != 0
+            && let Ok(desc) = TaskDescription::from_str(&format!("Description for task {i}"))
+        {
+            task = task.with_description(desc);
+        }
+        if flags & 2 != 0
+            && let Ok(branch) = TaskBranch::from_str(&format!("dkubb/add/task-{i:02}"))
+        {
+            task = task.with_git_branch(branch);
+        }
+        if flags & 4 != 0 {
+            if let Ok(wt) = TaskWorktreePath::from_str(&format!("worktrees/task-{i:02}")) {
+                task = task.with_git_worktree_path(wt);
+            }
+            if let Ok(assignee) = TaskAssignee::from_str(&format!("agent-{i}")) {
+                task = task.with_assignee(assignee);
+            }
+        }
+        tasks.push(task);
+    }
+    if reverse_input {
+        tasks.reverse();
+    }
+    TaskGraph::try_new(tasks).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::boxed::Box;
@@ -721,6 +819,22 @@ mod proptests {
                 prop_assert!(runnable.len() <= g.len());
                 for task in pending.tasks() {
                     prop_assert!(runnable.get(task.id()).is_some());
+                }
+            }
+        }
+
+        #[test]
+        fn arb_task_graph_always_satisfies_filter_monotonicity_and_topological_order(
+            graph in super::arb_task_graph(12),
+            filter in super::arb_plan_filter(),
+        ) {
+            prop_assert!(!graph.is_empty());
+            let filtered = graph.filter(filter);
+            prop_assert!(filtered.len() <= graph.len());
+            for (idx, task) in filtered.tasks().iter().enumerate() {
+                for dep in task.depends_on() {
+                    let dep_idx = filtered.index_of(dep);
+                    prop_assert!(dep_idx.is_some_and(|d| d < idx));
                 }
             }
         }
