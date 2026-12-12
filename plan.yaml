@@ -720,10 +720,14 @@ tasks:
 - id: T-BUG-SCHEMA-IDENTITY-AND-FEATURES
   title: Fix generic schemars schema_id collisions and isolated schemars-only Atlas build
   description: 'Astra Verin-Comparison Ledger (/private/tmp/symbiote-verin-ledger.5jVGLcFX): (1) delegate JsonSchema::schema_id() on all four generic manual impls (Pattern, WorkflowNet, PetriNet, Transition) to their parameterized raw types so (Pattern<String>, Pattern<u16>) never collide; (2) fix symbiote-atlas library compilation with --features schemars (without serde) and restore additionalProperties: false across all five schema object types under schemars-only; (3) ratchet isolated optional-feature library build checks (schemars-only, serde-only) into cargo xtask verify.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: active
+  assignee: antigravity:worker-schema-identity
   depends_on:
   - T-DEPS-UPDATE-VERIN
+  git_branch: dkubb/fix/schema-identity-features
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-schema-identity
+  git_base_revision: 500f870566f24fbd931a5c8f7138c582386a5d89
+  git_head_revision: 500f870566f24fbd931a5c8f7138c582386a5d89
 - id: T-BUG-STORAGE-OWNERSHIP-AND-SIZE
   title: Separate permanent StoreError::RecordTooLarge, validate destination history on append, and make direct_cause_max iterative
   description: 'Astra Deep Audit High #4 + Durable Boundaries + Wide Fan-in + Verin-Comparison Ledger: (1) distinguish permanent StoreError::RecordTooLarge from transient I/O so oversized resolved PatternRef expansions fail cleanly without wedging ticks forever; (2) validate destination causal index/depth/clocks on FileEventLogStore::persist_accepted and reject fresh start_session on non-empty durable logs; (3) enforce value-equality bijection in DurableContextStore/FileContextLog and checked uniqueness/disjointness on EventLogIdSnapshot serde decode; (4) replace recursive direct_cause_max in symbiote-event-log/log.rs with an iterative fold so 61k-cause fan-in never overflows debug stacks; (5) reject duplicate place keys during RawMarking JSON deserialization (symbiote-petri/src/marking.rs:95) while preserving token multiplicity; (6) ensure accepted Atlas Pattern JSON round-trips within MAX_PATTERN_JSON_BYTES (ATLAS-04) by omitting absent guards and using bounded export.'
