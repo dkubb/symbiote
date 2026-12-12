@@ -5,9 +5,10 @@ use core::fmt;
 use core::fmt::Write as _;
 use core::ops::Deref;
 use core::time::Duration;
-use std::fs::File;
-use std::io::Read as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read as _, Write as _};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 use symbiote_adapter_cli::{
@@ -43,6 +44,30 @@ pub const MAX_COMPILED_STEPS: usize = MAX_PLAN_TASKS + 2;
 
 /// Maximum total `TickKind::Blocked` polls tracked across all waits (`10_000_000_000`).
 pub const MAX_TOTAL_BLOCKED_POLLS: u64 = 10_000_000_000;
+
+const PLAN_BINDINGS_FILE_NAME: &str = "plan_bindings.json";
+const MAX_PLAN_BINDINGS_BYTES: usize = 4 * 1024 * 1024;
+static PLAN_BINDINGS_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedPlanBinding {
+    capability_id: CapabilityId,
+    transition_id: TransitionId,
+    kind: PlanStepKind,
+    task_id: Option<String>,
+    title: Option<String>,
+    description: Option<String>,
+    git_branch: Option<String>,
+    working_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedPlanBindings {
+    filter: String,
+    bindings: Vec<PersistedPlanBinding>,
+}
 
 /// Bounded total count of `TickKind::Blocked` wait polls across a `run-plan` invocation
 /// (`0..=10_000_000_000`), accommodating up to `MaxTicks` (`10_000`) consecutive
@@ -844,8 +869,140 @@ fn execute_fresh_in_memory<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str)
     drive_plan_coordinator(&mut coord, params, sleep, progress)
 }
 
+fn build_persisted_plan_bindings(
+    compiled: &CompiledPlan,
+    steps: &CompiledStepList,
+    filter: PlanFilterMode,
+) -> PersistedPlanBindings {
+    let bindings = steps
+        .iter()
+        .map(|step| {
+            let description = compiled
+                .bindings()
+                .get(&step.capability_id)
+                .and_then(TaskBinding::description)
+                .map(|desc| desc.as_str().to_owned());
+            PersistedPlanBinding {
+                capability_id: step.capability_id,
+                transition_id: step.transition_id,
+                kind: step.kind,
+                task_id: step.task_id.as_ref().map(|id| id.as_str().to_owned()),
+                title: step.title.as_ref().map(|t| t.as_str().to_owned()),
+                description,
+                git_branch: step.git_branch.as_ref().map(|b| b.as_str().to_owned()),
+                working_dir: step.working_dir.as_ref().map(|d| d.as_str().to_owned()),
+            }
+        })
+        .collect();
+    PersistedPlanBindings { filter: filter.as_str().to_owned(), bindings }
+}
+
+fn save_plan_bindings(state_dir: &Path, bindings: &PersistedPlanBindings) -> Result<(), AppError> {
+    let bytes = serde_json::to_vec(bindings).map_err(|err| AppError::InvalidConfig {
+        field: "plan_bindings",
+        detail: format!("failed to serialize plan bindings: {err}"),
+    })?;
+    if bytes.len() > MAX_PLAN_BINDINGS_BYTES {
+        return Err(AppError::InvalidConfig {
+            field: "plan_bindings",
+            detail: format!("plan bindings exceed maximum {MAX_PLAN_BINDINGS_BYTES} bytes"),
+        });
+    }
+    let seq = PLAN_BINDINGS_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path =
+        state_dir.join(format!(".{PLAN_BINDINGS_FILE_NAME}.tmp.{}.{seq}", std::process::id()));
+    let target_path = state_dir.join(PLAN_BINDINGS_FILE_NAME);
+    let mut tmp_file =
+        OpenOptions::new().create_new(true).write(true).open(&tmp_path).map_err(|err| {
+            AppError::Io {
+                operation: "create temporary plan bindings file",
+                detail: format!("`{}`: {err}", tmp_path.display()),
+            }
+        })?;
+    let write_res = tmp_file.write_all(&bytes).and_then(|()| tmp_file.sync_all());
+    drop(tmp_file);
+    if let Err(err) = write_res {
+        drop(fs::remove_file(&tmp_path));
+        return Err(AppError::Io {
+            operation: "write temporary plan bindings file",
+            detail: format!("`{}`: {err}", tmp_path.display()),
+        });
+    }
+    if let Err(err) = fs::rename(&tmp_path, &target_path) {
+        drop(fs::remove_file(&tmp_path));
+        return Err(AppError::Io {
+            operation: "atomically rename plan bindings file",
+            detail: format!("`{}`: {err}", target_path.display()),
+        });
+    }
+    if let Ok(dir) = File::open(state_dir) {
+        drop(dir.sync_all());
+    }
+    Ok(())
+}
+
+fn load_plan_bindings(state_dir: &Path) -> Result<PersistedPlanBindings, AppError> {
+    let path = state_dir.join(PLAN_BINDINGS_FILE_NAME);
+    let file = File::open(&path).map_err(|err| AppError::InvalidConfig {
+        field: "state_dir",
+        detail: format!(
+            "cannot resume without persisted `{PLAN_BINDINGS_FILE_NAME}` at `{}`: {err}",
+            path.display()
+        ),
+    })?;
+    let limit = u64::try_from(MAX_PLAN_BINDINGS_BYTES).unwrap_or(u64::MAX).saturating_add(1);
+    let mut bytes = Vec::new();
+    let _ = file.take(limit).read_to_end(&mut bytes).map_err(|err| AppError::Io {
+        operation: "read plan bindings file",
+        detail: format!("`{}`: {err}", path.display()),
+    })?;
+    if bytes.len() > MAX_PLAN_BINDINGS_BYTES {
+        return Err(AppError::InvalidConfig {
+            field: "state_dir",
+            detail: format!(
+                "`{PLAN_BINDINGS_FILE_NAME}` exceeds maximum {MAX_PLAN_BINDINGS_BYTES} bytes"
+            ),
+        });
+    }
+    serde_json::from_slice(&bytes).map_err(|err| AppError::InvalidConfig {
+        field: "state_dir",
+        detail: format!("corrupt `{PLAN_BINDINGS_FILE_NAME}` at `{}`: {err}", path.display()),
+    })
+}
+
+fn verify_resumed_plan(
+    state_dir: &Path,
+    view: symbiote_kernel::ExecutionView<'_>,
+    compiled: &CompiledPlan,
+    expected_bindings: &PersistedPlanBindings,
+) -> Result<(), AppError> {
+    let Some(started_workflow) = view.event_log().accepted().iter().find_map(|ev| {
+        if let Fact::SessionStarted { workflow, .. } = ev.payload() { Some(workflow) } else { None }
+    }) else {
+        return Err(AppError::InvalidConfig {
+            field: "state_dir",
+            detail: "resumed event log contains no SessionStarted fact".to_owned(),
+        });
+    };
+    if started_workflow != compiled.workflow() {
+        return Err(AppError::InvalidConfig {
+            field: "plan_path",
+            detail: "compiled workflow does not match persisted SessionStarted workflow; cannot resume drifted plan".to_owned(),
+        });
+    }
+    let persisted_bindings = load_plan_bindings(state_dir)?;
+    if persisted_bindings != *expected_bindings {
+        return Err(AppError::InvalidConfig {
+            field: "plan_path",
+            detail: "compiled plan bindings do not match persisted plan_bindings.json; cannot resume drifted plan".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 fn execute_fresh_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str)>(
     state_dir: &StateDirPath,
+    bindings: &PersistedPlanBindings,
     params: &PlanLoopParams<'_>,
     worker: ConcurrentCliWorkerPort<S>,
     sleep: &mut P,
@@ -862,6 +1019,7 @@ fn execute_fresh_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str
             ),
         });
     }
+    save_plan_bindings(Path::new(state_dir.as_str()), bindings)?;
     let (context_log, contexts) =
         persistence.open_context_log::<String>().map_err(RuntimeError::Store)?;
     let initial_context = initial_plan_context(params.options)?;
@@ -886,6 +1044,7 @@ fn execute_fresh_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str
 
 fn execute_resumed_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str)>(
     state_dir: &StateDirPath,
+    expected_bindings: &PersistedPlanBindings,
     params: &PlanLoopParams<'_>,
     worker: ConcurrentCliWorkerPort<S>,
     sleep: &mut P,
@@ -918,6 +1077,12 @@ fn execute_resumed_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&s
         SchedulerPolicy::new(params.options.capacity, CausalFifoRanker),
         contexts,
         context_log,
+    )?;
+    verify_resumed_plan(
+        Path::new(state_dir.as_str()),
+        coord.view(),
+        params.compiled,
+        expected_bindings,
     )?;
     let recovered_session = coord.view().session_id().unwrap_or(SessionId::const_new::<1>());
     let recovered_count = coord.view().event_log().accepted().len();
@@ -969,6 +1134,7 @@ where
         return Ok(PlanExecutionOutput::DryRun(dry_run));
     }
 
+    let persisted_bindings = build_persisted_plan_bindings(&compiled, &steps, options.filter);
     let provider_config =
         build_cli_provider_config(options.provider.to_cli_provider_kind(), options.model.clone());
     let worker =
@@ -985,12 +1151,22 @@ where
         (None, ResumeMode::Fresh) => {
             execute_fresh_in_memory(&params, worker, &mut sleep, &mut progress)?
         }
-        (Some(state_dir), ResumeMode::Fresh) => {
-            execute_fresh_persistent(state_dir, &params, worker, &mut sleep, &mut progress)?
-        }
-        (Some(state_dir), ResumeMode::Resume) => {
-            execute_resumed_persistent(state_dir, &params, worker, &mut sleep, &mut progress)?
-        }
+        (Some(state_dir), ResumeMode::Fresh) => execute_fresh_persistent(
+            state_dir,
+            &persisted_bindings,
+            &params,
+            worker,
+            &mut sleep,
+            &mut progress,
+        )?,
+        (Some(state_dir), ResumeMode::Resume) => execute_resumed_persistent(
+            state_dir,
+            &persisted_bindings,
+            &params,
+            worker,
+            &mut sleep,
+            &mut progress,
+        )?,
         (None, ResumeMode::Resume) => {
             return Err(AppError::MissingConfig("--state-dir (required with --resume)"));
         }
@@ -1448,6 +1624,91 @@ tasks:
                     return None;
                 };
                 assert_eq!(done_summary.ticks.into_inner(), 0);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn resume_fails_closed_when_plan_bindings_or_workflow_drifted() {
+            const ORIG: &str = "tasks:\n- id: T-ONE\n  title: First\n  description: Desc 1\n  status: pending\n- id: T-TWO\n  title: Second\n  description: Desc 2\n  status: pending\n  depends_on:\n  - T-ONE\n";
+            const REPLACED: &str = "tasks:\n- id: T-ONE\n  title: First\n  description: Desc 1\n  status: pending\n- id: T-REPLACED\n  title: Replaced\n  description: Different\n  status: pending\n  depends_on:\n  - T-ONE\n";
+            const EXPANDED: &str = "tasks:\n- id: T-ONE\n  title: First\n  description: Desc 1\n  status: pending\n- id: T-TWO\n  title: Second\n  description: Desc 2\n  status: pending\n  depends_on:\n  - T-ONE\n- id: T-THREE\n  title: Third\n  status: pending\n  depends_on:\n  - T-TWO\n";
+
+            let tmp = TempPlanDir::new("resume-drift");
+            let checked = (|| -> Option<()> {
+                let plan_path = tmp.write_plan("seq.yaml", ORIG)?;
+                let state_dir = tmp.state_dir("state")?;
+                let mut first_opts = base_options(plan_path);
+                first_opts.state_dir = Some(state_dir.clone());
+                first_opts.max_ticks = MaxTicks::const_new::<5>();
+                let mut runner1 = FakeProcessRunner::new();
+                runner1.push_stdout(agy_ok("one-complete"));
+                assert_eq!(
+                    execute_plan_with_spawner(
+                        &first_opts,
+                        ThreadedProcessSpawner::new(runner1),
+                        std::thread::sleep,
+                        |_| {},
+                    ),
+                    Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<5>() })
+                );
+
+                // 1. Replacing T-TWO at the same positional CapabilityId fails closed on bindings.
+                let mut resume_opts = base_options(tmp.write_plan("seq.yaml", REPLACED)?);
+                resume_opts.state_dir = Some(state_dir.clone());
+                resume_opts.resume = ResumeMode::Resume;
+                resume_opts.max_ticks = MaxTicks::const_new::<32>();
+                let replaced_res =
+                    execute_plan_with_spawner(&resume_opts, HangingSpawner, |_| {}, |_| {});
+                assert!(matches!(
+                    &replaced_res,
+                    Err(AppError::InvalidConfig { field: "plan_path", detail })
+                        if detail.contains("plan_bindings.json")
+                ));
+
+                // 2. Adding T-THREE changes WorkflowNet topology and fails closed on workflow check.
+                resume_opts.plan_path = tmp.write_plan("seq.yaml", EXPANDED)?;
+                let topo_res =
+                    execute_plan_with_spawner(&resume_opts, HangingSpawner, |_| {}, |_| {});
+                assert!(matches!(
+                    &topo_res,
+                    Err(AppError::InvalidConfig { field: "plan_path", detail })
+                        if detail.contains("SessionStarted workflow")
+                ));
+
+                // 3. Unknown field or missing plan_bindings.json fails closed.
+                resume_opts.plan_path = tmp.write_plan("seq.yaml", ORIG)?;
+                let bindings_file = PathBuf::from(state_dir.as_str()).join("plan_bindings.json");
+                let backup = fs::read(&bindings_file).ok()?;
+                fs::write(
+                    &bindings_file,
+                    br#"{"filter":"runnable","bindings":[],"unexpected":true}"#,
+                )
+                .ok()?;
+                assert!(matches!(
+                    execute_plan_with_spawner(&resume_opts, HangingSpawner, |_| {}, |_| {}),
+                    Err(AppError::InvalidConfig { field: "state_dir", .. })
+                ));
+                fs::remove_file(&bindings_file).ok()?;
+                assert!(matches!(
+                    execute_plan_with_spawner(&resume_opts, HangingSpawner, |_| {}, |_| {}),
+                    Err(AppError::InvalidConfig { field: "state_dir", .. })
+                ));
+
+                // 4. Restoring original plan_bindings.json lets --resume complete cleanly.
+                fs::write(&bindings_file, backup).ok()?;
+                let mut runner2 = FakeProcessRunner::new();
+                runner2.push_stdout(agy_ok("two-complete"));
+                assert!(
+                    execute_plan_with_spawner(
+                        &resume_opts,
+                        ThreadedProcessSpawner::new(runner2),
+                        std::thread::sleep,
+                        |_| {},
+                    )
+                    .is_ok()
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
