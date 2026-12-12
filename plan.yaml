@@ -192,31 +192,124 @@ tasks:
 - id: T-AUDIT-VERIN
   title: Audit codebase for primitive obsession and add ast-grep xtask check
   description: 'Maturity: publishable. Audit all crates in symbiote-2026-dec for primitive obsession and surface-hardening opportunities using verin (following surface-hardening, verin, and ast-grep skills). Write prioritized findings in docs/primitive-obsession-audit.md, add ast-grep rules under rules/ast-grep/primitive-obsession.yml, and wire cargo xtask primitive-audit (plus tests) to scan Rust sources deterministically.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: completed
+  assignee: antigravity:worker-audit-verin
   depends_on:
   - T-APP
+  git_branch: dkubb/add/primitive-obsession-audit
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-audit-verin
+  git_base_revision: d209b107c2cd87153c6a2ef3d8c6b538fbda8839
+  git_head_revision: 2d211a6dd0f63cea7c1b2e20436af847114f482a
+  git_prerequisites:
+  - id: T-APP
+    revision: 443bf5a1239b9840be9aa1148d8b371e4773e7b6
+    first_consumer: d209b107c2cd87153c6a2ef3d8c6b538fbda8839
+  evidence: 'HEAD 2d211a6: 4 atomic commits, 10 ast-grep rules + 10 rule test suites passing, cargo xtask primitive-audit + ci PASS, docs/primitive-obsession-audit.md cataloging 115 findings (14 P0, 12 P1).'
+- id: T-BUG-CONTEXT-VERUS-SERDE
+  title: Fix symbiote-context verus plus serde feature unification compile error
+  description: 'Confirmed DST bug from T-DST-CONTINUOUS: crates/symbiote-context/src/lib.rs omits serde Serialize/Deserialize impls on Context and EffectiveInput under cfg(all(feature = verus, verus_keep_ghost)), breaking cargo-verus verify when any downstream crate unifies symbiote-context/serde. Fix cleanly, add regression check (cargo xtask verus with serde enabled), and sibling sweep other verus_keep_ghost mirrored structs.'
+  status: active
+  assignee: antigravity:worker-bug-context-verus-serde
+  depends_on:
+  - T-APP
+  git_branch: dkubb/fix/context-verus-serde
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-context-verus-serde
+  git_base_revision: cc585bcc62fad78a615b08541bc278747d4d3744
+  git_head_revision: cc585bcc62fad78a615b08541bc278747d4d3744
+  git_prerequisites:
+  - id: T-APP
+    revision: 443bf5a1239b9840be9aa1148d8b371e4773e7b6
+    first_consumer: cc585bcc62fad78a615b08541bc278747d4d3744
 - id: T-DST-CONTINUOUS
   title: Expand symbiote-sim DST coverage and run continuous bug-hunting sweeps
   description: 'Maturity: publishable. Expand symbiote-sim to stress deeper harness functionality: 3-level nested hierarchies, concurrent invocations of the same composite transition, guarded conflict branching, Stuck unmatched-token diagnosis, ArtifactStore fault statuses, and fuzzing CliWorkerPort and OpenResponsesWorkerPort. Run high-seed continuous chaos sweeps and escalate any discovered bug immediately to the coordinator for dag-chart triage.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: active
+  assignee: antigravity:worker-dst-continuous
   depends_on:
   - T-APP
+  git_branch: dkubb/add/continuous-dst-expansion
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-dst-continuous
+  git_base_revision: d209b107c2cd87153c6a2ef3d8c6b538fbda8839
+  git_head_revision: d209b107c2cd87153c6a2ef3d8c6b538fbda8839
+  git_prerequisites:
+  - id: T-APP
+    revision: 443bf5a1239b9840be9aa1148d8b371e4773e7b6
+    first_consumer: d209b107c2cd87153c6a2ef3d8c6b538fbda8839
 - id: T-HARDEN-PRIMITIVES
   title: Remediate top primitive obsession findings using verin and Verus
   description: 'Maturity: publishable. Replace the highest-priority primitive obsession and surface-hardening findings documented by T-AUDIT-VERIN with verin refined types, closed sets, and Verus type invariants, ratcheting cargo xtask primitive-audit.'
+  status: active
+  assignee: antigravity:worker-harden-primitives
+  depends_on:
+  - T-AUDIT-VERIN
+  git_branch: dkubb/change/harden-primitives
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-harden-primitives
+  git_base_revision: cc585bcc62fad78a615b08541bc278747d4d3744
+  git_head_revision: cc585bcc62fad78a615b08541bc278747d4d3744
+  git_prerequisites:
+  - id: T-AUDIT-VERIN
+    revision: 2d211a6dd0f63cea7c1b2e20436af847114f482a
+    first_consumer: cc585bcc62fad78a615b08541bc278747d4d3744
+- id: T-BUG-ASYNC-BLOCKED
+  title: Fix apps/symbiote halting on first Blocked poll for async workers
+  description: 'Confirmed advisory audit bug (one_poll_late): execute_session_with_worker treats TickOutcome::Blocked as fatal SessionHalted(Blocked) on the first empty poll between Started and Succeeded. Distinguish normal in-flight Blocked polling (continue until completion or max_ticks) from terminal Stuck/Idle halts, add one_poll_late regression test, and sibling-sweep CLI session loop error paths.'
   status: pending
   assignee: https://github.com/dkubb
   depends_on:
-  - T-AUDIT-VERIN
+  - T-HARDEN-PRIMITIVES
 - id: T-KERNEL-CAUSAL
   title: Harden kernel replay causality and ExecutionView ergonomics
   description: 'Maturity: publishable. Follow up on T-SIM DST and T-RUNTIME findings: link CancelRequested and RetryEvidenceRecorded cleanly in causal replay, expose ExecutionState::restore_rejected and ExecutionView::scope_workflow so symbiote-runtime drops its sentinel workaround and O(N) workflow scan, and add explicit optional schemars feature on symbiote-kernel. Verify with Verus proofs and cargo xtask ci.'
+  status: active
+  assignee: antigravity:worker-kernel-causal
+  depends_on:
+  - T-APP
+  git_branch: dkubb/change/kernel-replay-causality
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-kernel-causal
+  git_base_revision: d209b107c2cd87153c6a2ef3d8c6b538fbda8839
+  git_head_revision: d209b107c2cd87153c6a2ef3d8c6b538fbda8839
+  git_prerequisites:
+  - id: T-APP
+    revision: 443bf5a1239b9840be9aa1148d8b371e4773e7b6
+    first_consumer: d209b107c2cd87153c6a2ef3d8c6b538fbda8839
+- id: T-BUG-CANCEL-CONFLUENCE
+  title: Fix Submitted-phase CancelRequested replay confluence bug in symbiote-kernel
+  description: 'Confirmed DST bug from T-DST-CONTINUOUS: when CancelRequested fires during JobPhase::Submitted concurrently with JobRunning, replaying [..., e_sub, e_run, e_creq] fails with KernelError::ReplayLogMismatch because validate_request_cancel recomputes causes from mutable job_state.latest_event. Follow surface-hardening failure-to-rule: prevent-by-design fix, minimal regression test, Verus proof/invariant update, and sibling sweep across all Fact validators that read latest_event.'
   status: pending
   assignee: https://github.com/dkubb
   depends_on:
-  - T-APP
+  - T-KERNEL-CAUSAL
+- id: T-BUG-PERSIST-ATOMICITY
+  title: Fix split-brain live state on EventLogStore write failure
+  description: 'Confirmed advisory audit bug (audit_failed_append): Coordinator mutates ExecutionState before EventLogStore::persist_accepted succeeds, leaving a live session that dispatches jobs and produces unreplayable history (UnknownScope). Follow surface-hardening failure-to-rule: introduce staged prepare/persist/commit on ExecutionState so failed store writes never mutate live state, add audit_failed_append regression test, and sibling-sweep all Coordinator persistence paths (start_session, tick, request_cancel, retry_job, persist_rejected).'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-KERNEL-CAUSAL
+- id: T-BUG-SCOPE-RETIREMENT
+  title: Separate output return from scope retirement for nested Terminal branches
+  description: 'Confirmed advisory audit bug (audit_nested_terminal): ExitComposite conflates returning a child WorkflowNet exit result with retiring the child ScopeInstance, causing non-returning Terminal side-branches inside composite transitions to disappear unexecuted. Separate result_returned from scope retirement in symbiote-kernel and symbiote-runtime, update docs/architecture.md and spec/GLOSSARY.md, add Verus proofs if applicable, and add audit_nested_terminal regression test.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-KERNEL-CAUSAL
+- id: T-BUG-SPLICE-ADMISSION
+  title: Prevent permanently pending invalid expansion splice refusal loops
+  description: 'Confirmed advisory audit bug (audit_splice_too_large): when parent.splice(target, child) exceeds MAX_PLACES, AdmitSplice fails repeatedly on every tick under fresh EventIds while leaving the expansion permanently pending. Resolve failed expansion admission deterministically (either validate spliceability at admission or emit terminal ExpansionRejected fact clearing pending_expansions), add audit_splice_too_large regression test, and sibling-sweep all pending_expansions failure modes.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-KERNEL-CAUSAL
+- id: T-DDD-SEMANTIC-AUDIT
+  title: Tighten core DDD abstractions and simplify public interfaces
+  description: Review and tighten WitnessedTransition, RetrySafetyEvidence, EffectiveInput, ScopeInstance, and SessionDisposition so each represents precisely what its name promises with minimal public surface before adding new functionality.
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-BUG-PERSIST-ATOMICITY
+  - T-BUG-SCOPE-RETIREMENT
+  - T-BUG-SPLICE-ADMISSION
+  - T-BUG-CANCEL-CONFLUENCE
 - id: T-PLAN-TO-PETRI
   title: Design and prototype plan.yaml to WorkflowNet translator for self-hosted execution
   description: 'Maturity: provisional. Translate a dag-chart plan.yaml task graph into a validated symbiote-petri WorkflowNet so Symbiote can execute and monitor task DAGs as a network of subagents.'
@@ -225,10 +318,22 @@ tasks:
   depends_on:
   - T-KERNEL-CAUSAL
   - T-DST-CONTINUOUS
+  - T-BUG-CANCEL-CONFLUENCE
+  - T-DDD-SEMANTIC-AUDIT
+  - T-BUG-ASYNC-BLOCKED
 - id: T-VERIFY-RATCHET
   title: Add SDLC mechanical checks to xtask verify and fix cargo-deny
   description: 'Maturity: publishable. Promote overnight SDLC ratchet candidates into xtask verify: glossary forbidden-synonym check parsed from spec/GLOSSARY.md, OSS hardcoded personal-path check (/Users/, /home/), Verus cross-crate feature-forwarding check, mod-tests-before-proptests check, and fix .cargo/deny.toml so cargo xtask deny passes green.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: completed
+  assignee: antigravity:worker-verify-ratchet
   depends_on:
   - T-APP
+  git_branch: dkubb/add/xtask-verify-ratchets
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-verify-ratchet
+  git_base_revision: d209b107c2cd87153c6a2ef3d8c6b538fbda8839
+  git_head_revision: 995252d547642cc84fe75b20d1c7ab5f3b438e9a
+  git_prerequisites:
+  - id: T-APP
+    revision: 443bf5a1239b9840be9aa1148d8b371e4773e7b6
+    first_consumer: d209b107c2cd87153c6a2ef3d8c6b538fbda8839
+  evidence: 'HEAD 995252d: 5 atomic commits in canonical order, cargo xtask ci PASS, cargo xtask deny PASS (advisories/bans/licenses/sources ok), 4 new verify ratchets + 12 unit tests.'
