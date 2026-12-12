@@ -16,6 +16,10 @@ Verus gates over time.
     implementation code, cross-check and iterate until code and spec agree at
     each medium's level of specificity, and bind 100% of `@TAG` scenarios to
     executable tests.
+- **Oracle honesty:** Replay-confluence oracles and fingerprints must compare
+    raw `ExecutionView` outputs directly without local `.sort()` or ad-hoc
+    normalization that masks arrival-order divergence, and must cover every
+    arrival-order-invariant `ExecutionView` accessor.
 - **Common DDD terms:** Prefer standard, well-known names from Petri net theory
     and event-sourced systems over bespoke terminology. Enforce one canonical
     term per concept in `spec/GLOSSARY.md` (scoped by architectural layer so
