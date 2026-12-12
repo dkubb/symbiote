@@ -60,11 +60,42 @@ impl<E> Accepted<E> {
 
 /// Snapshot of accepted and rejected [`EventId`]s for durable recovery checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct EventLogIdSnapshot {
     accepted: Vec<EventId>,
     rejected: BTreeSet<EventId>,
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEventLogIdSnapshot {
+    accepted: Vec<EventId>,
+    rejected: BTreeSet<EventId>,
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for EventLogIdSnapshot {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawEventLogIdSnapshot::deserialize(deserializer)?;
+        let mut seen = BTreeSet::new();
+        for &id in &raw.accepted {
+            if !seen.insert(id) {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate accepted event id {id} in EventLogIdSnapshot"
+                )));
+            }
+            if raw.rejected.contains(&id) {
+                return Err(serde::de::Error::custom(format!(
+                    "event id {id} appears in both accepted and rejected sets of EventLogIdSnapshot"
+                )));
+            }
+        }
+        Ok(Self { accepted: raw.accepted, rejected: raw.rejected })
+    }
 }
 
 impl EventLogIdSnapshot {

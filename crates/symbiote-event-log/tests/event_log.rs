@@ -507,6 +507,27 @@ fn snapshot_ids_serde_round_trips() -> Result<(), Box<dyn std::error::Error>> {
     let json = serde_json::to_string(&snap)?;
     let decoded: symbiote_event_log::EventLogIdSnapshot = serde_json::from_str(&json)?;
     assert_eq!(decoded, snap);
+
+    let duplicate_accepted =
+        r#"{"accepted":[{"producer":1,"seq":1},{"producer":1,"seq":1}],"rejected":[]}"#;
+    let dup_err =
+        serde_json::from_str::<symbiote_event_log::EventLogIdSnapshot>(duplicate_accepted);
+    assert!(dup_err.is_err());
+    assert!(dup_err.err().is_some_and(|e| e.to_string().contains("duplicate accepted")));
+
+    let overlapping =
+        r#"{"accepted":[{"producer":1,"seq":1}],"rejected":[{"producer":1,"seq":1}]}"#;
+    let overlap_err = serde_json::from_str::<symbiote_event_log::EventLogIdSnapshot>(overlapping);
+    assert!(overlap_err.is_err());
+    assert!(
+        overlap_err.err().is_some_and(|e| e.to_string().contains("both accepted and rejected"))
+    );
+
+    let ordered_distinct = r#"{"accepted":[{"producer":2,"seq":5},{"producer":1,"seq":1}],"rejected":[{"producer":3,"seq":1}]}"#;
+    let decoded_ordered: symbiote_event_log::EventLogIdSnapshot =
+        serde_json::from_str(ordered_distinct)?;
+    assert_eq!(decoded_ordered.accepted(), &[EventId::try_new(2, 5)?, EventId::try_new(1, 1)?]);
+    assert!(decoded_ordered.rejected().contains(&EventId::try_new(3, 1)?));
     Ok(())
 }
 
