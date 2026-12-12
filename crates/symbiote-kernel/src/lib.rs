@@ -7,8 +7,12 @@
 #![forbid(unsafe_code)]
 
 mod domain;
+mod proofs;
 
 pub use crate::domain::{
     CapabilityId, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase, KernelToken, ROOT_SCOPE_ID,
     RetrySafetyEvidence, RetrySafetyKind, RevisionId, ScopeInstanceId, SessionId,
+};
+pub use crate::proofs::{
+    LifecycleAction, TransitionOutcome, check_phase_transition, check_revision_strictly_increasing,
 };
