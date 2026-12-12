@@ -137,6 +137,24 @@ pub enum WorkerReport<Item> {
     },
 }
 
+impl<Item> WorkerReport<Item> {
+    /// Return the target [`JobId`] carried by this [`WorkerReport`].
+    #[inline]
+    #[must_use]
+    pub const fn job_id(&self) -> JobId {
+        match self {
+            Self::Started { job }
+            | Self::InDoubt { job }
+            | Self::Reconciled { job }
+            | Self::RetryEvidence { job, .. }
+            | Self::CancelAcknowledged { job }
+            | Self::Succeeded { job, .. }
+            | Self::Failed { job, .. }
+            | Self::LateNotification { job, .. } => *job,
+        }
+    }
+}
+
 /// Non-blocking injectable execution boundary for atomic `Job`s.
 ///
 /// Supports Deterministic Simulation Testing worlds, CLI adapters, and model
@@ -233,6 +251,42 @@ mod tests {
         }
     }
 
+    mod worker_report {
+        use super::*;
+
+        mod job_id {
+            use super::*;
+
+            #[test]
+            fn returns_target_job_id_for_every_variant() {
+                let job = JobId::const_new::<42>();
+                let reports = [
+                    WorkerReport::<u8>::Started { job },
+                    WorkerReport::InDoubt { job },
+                    WorkerReport::Reconciled { job },
+                    WorkerReport::RetryEvidence {
+                        job,
+                        evidence: RetrySafetyEvidence::typed_semantics(
+                            RetryWitnessId::const_new::<7>(),
+                        ),
+                    },
+                    WorkerReport::CancelAcknowledged { job },
+                    WorkerReport::Succeeded {
+                        job,
+                        outcome: GuardTag::const_new::<1>(),
+                        context_delta: vec![1],
+                        expansion: None,
+                    },
+                    WorkerReport::Failed { job, reason: FailureKind::TimedOut },
+                    WorkerReport::LateNotification { job, detail: "late".to_owned() },
+                ];
+                for report in &reports {
+                    assert_eq!(report.job_id(), job);
+                }
+            }
+        }
+    }
+
     mod worker_messages {
         use super::*;
 
@@ -299,9 +353,10 @@ mod proptests {
     use symbiote_atlas::{
         InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, sequence,
     };
-    use symbiote_kernel::CapabilityId;
+    use symbiote_kernel::{CapabilityId, FailureKind, JobId, RetrySafetyEvidence, RetryWitnessId};
+    use symbiote_petri::GuardTag;
 
-    use super::ExpansionProposal;
+    use super::{ExpansionProposal, WorkerReport};
 
     mod expansion_proposal {
         use super::*;
@@ -334,6 +389,52 @@ mod proptests {
                         }
                         let proposal = ExpansionProposal::PatternRef { id: pid, version: None };
                         prop_assert_eq!(proposal.resolve(&catalog), expected_max);
+                    }
+                }
+            }
+        }
+    }
+
+    mod worker_report {
+        use super::*;
+
+        mod job_id {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_embedded_job_id_across_all_variants(
+                    raw_job in 1u64..=10_000,
+                    variant in 0u8..8,
+                ) {
+                    if let Ok(job) = JobId::try_new(raw_job) {
+                        let report = match variant {
+                            0 => WorkerReport::<u8>::Started { job },
+                            1 => WorkerReport::InDoubt { job },
+                            2 => WorkerReport::Reconciled { job },
+                            3 => WorkerReport::RetryEvidence {
+                                job,
+                                evidence: RetrySafetyEvidence::typed_semantics(
+                                    RetryWitnessId::const_new::<1>(),
+                                ),
+                            },
+                            4 => WorkerReport::CancelAcknowledged { job },
+                            5 => WorkerReport::Succeeded {
+                                job,
+                                outcome: GuardTag::const_new::<1>(),
+                                context_delta: Vec::new(),
+                                expansion: None,
+                            },
+                            6 => WorkerReport::Failed {
+                                job,
+                                reason: FailureKind::CapabilityError,
+                            },
+                            _ => WorkerReport::LateNotification {
+                                job,
+                                detail: "late".to_owned(),
+                            },
+                        };
+                        prop_assert_eq!(report.job_id(), job);
                     }
                 }
             }
