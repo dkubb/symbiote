@@ -10,6 +10,9 @@
 mod artifact_store;
 mod domain;
 mod event_store;
+mod worker;
+
+pub use symbiote_atlas::PatternCatalog;
 
 pub use crate::artifact_store::{
     ArtifactLookup, ArtifactStore, ArtifactStoreError, DEFAULT_MAX_ARTIFACT_BYTES,
@@ -19,3 +22,4 @@ pub use crate::domain::{
     ArtifactDigest, ArtifactDigestError, ArtifactStatus, TickKind, fnv1a_128_hex,
 };
 pub use crate::event_store::{EventLogSnapshot, EventLogStore, InMemoryEventLogStore, StoreError};
+pub use crate::worker::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};
