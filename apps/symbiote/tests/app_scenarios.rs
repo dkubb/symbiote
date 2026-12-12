@@ -1140,6 +1140,184 @@ tasks:
     }
 }
 
+#[derive(Clone)]
+struct ChildScopeSpliceRunner {
+    child_transition_id: u16,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl ProcessRunner for ChildScopeSpliceRunner {
+    fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+        let payload = format!("{}\n{}", spec.args.as_slice().join(" "), spec.stdin.as_str());
+        let stdout = if payload.contains("`T-BRANCH-A`") {
+            if let Ok(mut guard) = self.calls.lock() {
+                guard.push("T-BRANCH-A".to_owned());
+            }
+            json!({
+                "status": "SUCCESS",
+                "structured_output": {
+                    "outcome": 1,
+                    "context_delta": ["branch-a"],
+                    "expansion": {
+                        "InlineWorkflow": {
+                            "net": {
+                                "places": [1, 2],
+                                "transitions": [{
+                                    "id": 1,
+                                    "inputs": [{ "place": 1, "kind": "dependency", "guard": null }],
+                                    "outputs": [2],
+                                    "body": {
+                                        "Composite": {
+                                            "net": {
+                                                "places": [1, 2],
+                                                "transitions": [{
+                                                    "id": self.child_transition_id,
+                                                    "inputs": [{ "place": 1, "kind": "dependency", "guard": null }],
+                                                    "outputs": [2],
+                                                    "body": { "Atomic": 9001 }
+                                                }]
+                                            },
+                                            "entry": 1,
+                                            "exit": 2,
+                                            "terminals": []
+                                        }
+                                    }
+                                }]
+                            },
+                            "entry": 1,
+                            "exit": 2,
+                            "terminals": []
+                        }
+                    }
+                }
+            })
+            .to_string()
+        } else if payload.contains("`T-BRANCH-B`") {
+            if let Ok(mut guard) = self.calls.lock() {
+                guard.push("T-BRANCH-B".to_owned());
+            }
+            agy_success_stdout("branch-b")
+        } else {
+            if let Ok(mut guard) = self.calls.lock() {
+                guard.push("child-9001".to_owned());
+            }
+            agy_success_stdout("child-done")
+        };
+        Ok(ProcessOutput { exit: ProcessExit::SUCCESS, stdout, stderr: String::new() })
+    }
+}
+
+fn assert_child_scope_in_doubt_resume(label: &str, child_tr_raw: u16) -> Option<()> {
+    let tmp = ScenarioTempDir::new(&format!("resume-child-scope-{label}"));
+    let plan_file = tmp.0.join("diamond.yaml");
+    assert!(fs::write(&plan_file, DIAMOND_SCENARIO_YAML).is_ok());
+
+    let child_tr = TransitionId::try_new(child_tr_raw).ok()?;
+    let plan_path = PlanPath::from_str(plan_file.to_str()?).ok()?;
+    let state_dir = StateDirPath::from_str(tmp.0.join("state").to_str()?).ok()?;
+
+    let part1_calls = Arc::new(Mutex::new(Vec::new()));
+    let part1_runner = ChildScopeSpliceRunner {
+        child_transition_id: child_tr_raw,
+        calls: Arc::clone(&part1_calls),
+    };
+    let part1_opts = RunPlanOptions {
+        plan_path,
+        provider: CliProviderChoice::Agy,
+        worker_mode: CliExecutionMode::ReadOnly,
+        model: None,
+        capacity: Capacity::const_new::<1>(),
+        filter: PlanFilterMode::Runnable,
+        state_dir: Some(state_dir.clone()),
+        resume: ResumeMode::Fresh,
+        execution_mode: ExecutionMode::Execute,
+        max_ticks: MaxTicks::const_new::<16>(),
+        poll_ms: PollIntervalMs::const_new::<1>(),
+        max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
+        format: OutputFormat::Json,
+    };
+    let mut part1_events = Vec::new();
+    let part1_res = execute_plan_with_spawner(
+        &part1_opts,
+        ThreadedProcessSpawner::new(part1_runner),
+        std::thread::sleep,
+        |line| part1_events.push(line.to_owned()),
+    );
+    assert_eq!(part1_res, Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<16>() }));
+
+    let mid = inspect_session_status(&state_dir).ok()?;
+    let child_job = mid.jobs.iter().find(|j| j.scope != ROOT_SCOPE_ID)?;
+    assert_eq!(child_job.transition, child_tr);
+    assert_eq!(child_job.capability, CapabilityId::const_new::<9001>());
+    assert_eq!(child_job.phase, JobPhase::Submitted);
+
+    let child_created: Value = part1_events
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|v| v["event"] == "job_created" && v["scope_id"] == child_job.scope.as_u64())?;
+    assert_eq!(child_created["transition_id"], u64::from(child_tr_raw));
+    assert_eq!(child_created["step_kind"], Value::Null);
+    assert_eq!(child_created["task_id"], Value::Null);
+
+    let resume_calls = Arc::new(Mutex::new(0usize));
+    let resume_runner = CountingScenarioRunner {
+        calls: Arc::clone(&resume_calls),
+        output: agy_success_stdout("should-not-run"),
+    };
+    let resume_opts = RunPlanOptions {
+        resume: ResumeMode::Resume,
+        max_ticks: MaxTicks::const_new::<32>(),
+        ..part1_opts
+    };
+    let mut sleep_calls = 0usize;
+    let mut resume_events = Vec::new();
+    let resumed = execute_plan_with_spawner(
+        &resume_opts,
+        ThreadedProcessSpawner::new(resume_runner),
+        |_| sleep_calls += 1,
+        |line| resume_events.push(line.to_owned()),
+    );
+
+    assert_eq!(resume_calls.lock().ok().map(|c| *c), Some(0));
+    assert_eq!(sleep_calls, 0);
+    assert!(!resume_events.iter().any(|l| l.contains("\"event\":\"retry_evidence_recorded\"")));
+    assert!(!resume_events.iter().any(|l| l.contains("\"event\":\"job_retried\"")));
+    assert!(
+        matches!(
+            &resumed,
+            Err(AppError::JobsInDoubt(jobs))
+                if jobs.len() == 1
+                    && jobs[0].job_id == child_job.job_id
+                    && jobs[0].scope_id == child_job.scope
+                    && jobs[0].transition_id == child_tr
+                    && jobs[0].task_id.is_none()
+        ),
+        "expected fail-closed AppError::JobsInDoubt for {label}, got {resumed:?}"
+    );
+    if let Err(err) = &resumed {
+        let expected_fragment =
+            format!("scope={}, transition={child_tr_raw}", child_job.scope.as_u64());
+        assert!(err.to_string().contains(&expected_fragment));
+    }
+
+    let halted_event: Value = resume_events
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|v| v["event"] == "halted" && v["halt_kind"] == "in_doubt")?;
+    assert_eq!(halted_event["in_doubt_jobs"][0]["scope_id"], child_job.scope.as_u64());
+    assert_eq!(halted_event["in_doubt_jobs"][0]["transition_id"], u64::from(child_tr_raw));
+    assert_eq!(halted_event["in_doubt_jobs"][0]["task_id"], Value::Null);
+    Some(())
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-14`).
+#[test]
+fn app_14_run_plan_resume_does_not_forge_retry_evidence_or_misattribute_child_scope_jobs() {
+    for (label, child_tr_raw) in [("collides-plan-fork", 1u16), ("collides-root-task", 2u16)] {
+        assert_eq!(assert_child_scope_in_doubt_resume(label, child_tr_raw), Some(()));
+    }
+}
+
 fn agy_success_stdout(delta: &str) -> String {
     json!({
         "status": "SUCCESS",

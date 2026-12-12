@@ -19,7 +19,8 @@ use symbiote_adapter_cli::{
 use symbiote_context::{Context, ContextStore};
 use symbiote_event_log::{Accepted, DEFAULT_MAX_EVENTS, EventId};
 use symbiote_kernel::{
-    CapabilityId, Fact, JobId, JobPhase, RetrySafetyEvidence, RetryWitnessId, SessionId,
+    CapabilityId, Fact, JobId, JobPhase, ROOT_SCOPE_ID, RetrySafetyEvidence, RetryWitnessId,
+    ScopeInstanceId, SessionId,
 };
 use symbiote_petri::{GuardTag, TransitionId};
 use symbiote_plan::{
@@ -261,6 +262,8 @@ impl Deref for CompiledStepList {
 pub struct InDoubtJobSummary {
     /// Admitted `JobId` currently in `JobPhase::InDoubt`.
     pub job_id: JobId,
+    /// Owning `ScopeInstanceId` for this `Job`.
+    pub scope_id: ScopeInstanceId,
     /// `TransitionId` bound to this `Job`.
     pub transition_id: TransitionId,
     /// Optional `PlanTask` identifier bound to this `Transition`.
@@ -550,12 +553,25 @@ pub fn build_plan_router(
     Ok((router, step_list))
 }
 
-fn binding_task_id_str(compiled: &CompiledPlan, transition: TransitionId) -> Option<&str> {
-    compiled.binding_for_transition(transition).and_then(|b| b.task_id()).map(TaskId::as_str)
-}
-
-fn binding_step_kind_str(compiled: &CompiledPlan, transition: TransitionId) -> Option<&str> {
-    compiled.binding_for_transition(transition).map(|b| b.kind().as_str())
+/// Look up the root-scope [`TaskBinding`] in `compiled` for a `Job` at
+/// `(scope, transition)` with an optional `CapabilityId` guard.
+///
+/// Returns `None` for any child `ScopeInstance` (`scope != ROOT_SCOPE_ID`),
+/// any spliced `TransitionId` absent from the compiled root `WorkflowNet`,
+/// or any `CapabilityId` mismatch.
+#[must_use]
+pub fn compiled_binding_for_job(
+    compiled: &CompiledPlan,
+    scope: ScopeInstanceId,
+    transition: TransitionId,
+    capability: Option<CapabilityId>,
+) -> Option<&TaskBinding> {
+    if scope != ROOT_SCOPE_ID {
+        return None;
+    }
+    compiled
+        .binding_for_transition(transition)
+        .filter(|binding| capability.is_none_or(|cap| binding.capability_id() == cap))
 }
 
 fn job_fact_progress_json(
@@ -565,13 +581,16 @@ fn job_fact_progress_json(
     depth: u32,
 ) -> Option<Value> {
     let val = match fact {
-        Fact::JobCreated { scope, revision, job, transition, .. } => json!({
-            "event": "job_created", "event_id": event_id, "depth": depth,
-            "scope_id": scope.as_u64(), "revision": revision.as_u64(),
-            "job_id": job.as_u64(), "transition_id": transition.as_inner(),
-            "step_kind": binding_step_kind_str(compiled, *transition),
-            "task_id": binding_task_id_str(compiled, *transition),
-        }),
+        Fact::JobCreated { scope, revision, job, transition, .. } => {
+            let binding = compiled_binding_for_job(compiled, *scope, *transition, None);
+            json!({
+                "event": "job_created", "event_id": event_id, "depth": depth,
+                "scope_id": scope.as_u64(), "revision": revision.as_u64(),
+                "job_id": job.as_u64(), "transition_id": transition.as_inner(),
+                "step_kind": binding.map(|b| b.kind().as_str()),
+                "task_id": binding.and_then(TaskBinding::task_id).map(TaskId::as_str),
+            })
+        }
         Fact::JobSubmitted { job, .. } => json!({
             "event": "job_submitted", "event_id": event_id, "depth": depth, "job_id": job.as_u64(),
         }),
@@ -707,6 +726,7 @@ fn format_in_doubt_halted_ndjson(jobs: &InDoubtJobList) -> String {
         .map(|j| {
             json!({
                 "job_id": j.job_id.as_u64(),
+                "scope_id": j.scope_id.as_u64(),
                 "transition_id": *j.transition_id.as_inner(),
                 "task_id": j.task_id.as_ref().map(TaskId::as_str),
             })
@@ -791,7 +811,12 @@ fn classify_admitted_jobs(
             continue;
         }
         if record.phase == JobPhase::InDoubt {
-            let binding = compiled.binding_for_transition(record.transition);
+            let binding = compiled_binding_for_job(
+                compiled,
+                record.scope,
+                record.transition,
+                Some(record.capability),
+            );
             let is_synthetic = binding.is_some_and(|b| {
                 matches!(b.kind(), PlanStepKind::PlanFork | PlanStepKind::PlanJoin)
             });
@@ -802,6 +827,7 @@ fn classify_admitted_jobs(
             } else {
                 external_in_doubt.push(InDoubtJobSummary {
                     job_id,
+                    scope_id: record.scope,
                     transition_id: record.transition,
                     task_id: binding.and_then(TaskBinding::task_id).cloned(),
                 });
@@ -1434,8 +1460,9 @@ mod tests {
     use super::{
         BlockedPollCount, BoundedListError, CompiledStepList, InDoubtJobList, InDoubtJobSummary,
         MAX_COMPILED_STEPS, MAX_TOTAL_BLOCKED_POLLS, PlanExecutionOutput, PlanLoopParams,
-        SyntheticStepPresence, TaskDependencyList, build_plan_router, execute_plan_with_spawner,
-        finalize_plan_summary, format_fact_progress_ndjson, load_and_compile_plan,
+        SyntheticStepPresence, TaskDependencyList, build_plan_router, compiled_binding_for_job,
+        execute_plan_with_spawner, finalize_plan_summary, format_fact_progress_ndjson,
+        load_and_compile_plan,
     };
     use crate::cli::{
         CliProviderChoice, ExecutionMode, MaxBlockedPolls, MaxTicks, OutputFormat, PlanFilterMode,
@@ -1651,6 +1678,7 @@ tasks:
             assert!(InDoubtJobList::default().is_empty());
             let in_doubt_entry = InDoubtJobSummary {
                 job_id: symbiote_kernel::JobId::const_new::<1>(),
+                scope_id: symbiote_kernel::ROOT_SCOPE_ID,
                 transition_id: symbiote_petri::TransitionId::const_new::<1>(),
                 task_id: symbiote_plan::TaskId::try_new("T-1".to_owned()).ok(),
             };
@@ -1663,6 +1691,192 @@ tasks:
                 ])
                 .is_err()
             );
+        }
+    }
+
+    mod compiled_binding_for_job {
+        use super::*;
+
+        #[test]
+        fn requires_root_scope_and_matching_capability() {
+            let tmp = TempPlanDir::new("scope-binding");
+            let checked = (|| -> Option<()> {
+                let plan_path = tmp.write_plan("diamond.yaml", DIAMOND_PLAN_YAML)?;
+                let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+                let root = symbiote_kernel::ROOT_SCOPE_ID;
+                let child = symbiote_kernel::ScopeInstanceId::const_new::<2>();
+                let t_fork = symbiote_petri::TransitionId::const_new::<1>();
+                let t_left = symbiote_petri::TransitionId::const_new::<2>();
+                let t_spliced = symbiote_petri::TransitionId::const_new::<99>();
+
+                let fork_binding = compiled_binding_for_job(&compiled, root, t_fork, None)?;
+                assert_eq!(fork_binding.kind(), PlanStepKind::PlanFork);
+                assert_eq!(
+                    compiled_binding_for_job(
+                        &compiled,
+                        root,
+                        t_fork,
+                        Some(fork_binding.capability_id()),
+                    ),
+                    Some(fork_binding)
+                );
+                assert_eq!(
+                    compiled_binding_for_job(
+                        &compiled,
+                        root,
+                        t_fork,
+                        Some(symbiote_kernel::CapabilityId::const_new::<9001>()),
+                    ),
+                    None
+                );
+
+                let left_binding = compiled_binding_for_job(&compiled, root, t_left, None)?;
+                assert_eq!(left_binding.kind(), PlanStepKind::Task);
+                assert_eq!(
+                    left_binding.task_id().map(symbiote_plan::TaskId::as_str),
+                    Some("T-LEFT")
+                );
+                assert_eq!(
+                    compiled_binding_for_job(
+                        &compiled,
+                        root,
+                        t_left,
+                        Some(left_binding.capability_id()),
+                    ),
+                    Some(left_binding)
+                );
+
+                // Spliced root transition absent from compiled workflow returns None.
+                assert_eq!(compiled_binding_for_job(&compiled, root, t_spliced, None), None);
+
+                // Child scopes never match root compiled bindings, even with identical IDs.
+                assert_eq!(compiled_binding_for_job(&compiled, child, t_fork, None), None);
+                assert_eq!(
+                    compiled_binding_for_job(
+                        &compiled,
+                        child,
+                        t_fork,
+                        Some(fork_binding.capability_id()),
+                    ),
+                    None
+                );
+                assert_eq!(
+                    compiled_binding_for_job(
+                        &compiled,
+                        child,
+                        t_left,
+                        Some(left_binding.capability_id()),
+                    ),
+                    None
+                );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod format_fact_progress_ndjson {
+        use super::*;
+
+        #[test]
+        fn attributes_root_job_created_and_omits_binding_for_child_scope() {
+            let tmp = TempPlanDir::new("ndjson-scope");
+            let checked = (|| -> Option<()> {
+                let plan_path = tmp.write_plan("diamond.yaml", DIAMOND_PLAN_YAML)?;
+                let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+                let e1 = symbiote_event_log::EventId::try_new(1, 1).ok()?;
+                let e2 = symbiote_event_log::EventId::try_new(1, 2).ok()?;
+                let e3 = symbiote_event_log::EventId::try_new(1, 3).ok()?;
+                let e4 = symbiote_event_log::EventId::try_new(1, 4).ok()?;
+                let tok = symbiote_kernel::KernelToken::new(
+                    e1,
+                    symbiote_context::ContextId::const_new::<1>(),
+                    symbiote_petri::GuardTag::const_new::<1>(),
+                );
+                let mut log = symbiote_event_log::EventLog::new();
+
+                let root_fork = log
+                    .restore_accepted(
+                        e1,
+                        symbiote_kernel::Fact::JobCreated {
+                            scope: symbiote_kernel::ROOT_SCOPE_ID,
+                            revision: symbiote_kernel::INITIAL_REVISION_ID,
+                            job: symbiote_kernel::JobId::const_new::<1>(),
+                            transition: symbiote_petri::TransitionId::const_new::<1>(),
+                            input_tokens: vec![(symbiote_petri::PortKind::Dependency, tok)],
+                            causes: vec![],
+                        },
+                    )
+                    .ok()?;
+                let root_fork_json: Value =
+                    serde_json::from_str(&format_fact_progress_ndjson(&root_fork, &compiled))
+                        .ok()?;
+                assert_eq!(root_fork_json["step_kind"], "plan_fork");
+                assert_eq!(root_fork_json["task_id"], Value::Null);
+
+                let root_task = log
+                    .restore_accepted(
+                        e2,
+                        symbiote_kernel::Fact::JobCreated {
+                            scope: symbiote_kernel::ROOT_SCOPE_ID,
+                            revision: symbiote_kernel::INITIAL_REVISION_ID,
+                            job: symbiote_kernel::JobId::const_new::<2>(),
+                            transition: symbiote_petri::TransitionId::const_new::<2>(),
+                            input_tokens: vec![(symbiote_petri::PortKind::Dependency, tok)],
+                            causes: vec![],
+                        },
+                    )
+                    .ok()?;
+                let root_task_json: Value =
+                    serde_json::from_str(&format_fact_progress_ndjson(&root_task, &compiled))
+                        .ok()?;
+                assert_eq!(root_task_json["step_kind"], "task");
+                assert_eq!(root_task_json["task_id"], "T-LEFT");
+
+                let child_t1 = log
+                    .restore_accepted(
+                        e3,
+                        symbiote_kernel::Fact::JobCreated {
+                            scope: symbiote_kernel::ScopeInstanceId::const_new::<2>(),
+                            revision: symbiote_kernel::INITIAL_REVISION_ID,
+                            job: symbiote_kernel::JobId::const_new::<3>(),
+                            transition: symbiote_petri::TransitionId::const_new::<1>(),
+                            input_tokens: vec![(symbiote_petri::PortKind::Dependency, tok)],
+                            causes: vec![],
+                        },
+                    )
+                    .ok()?;
+                let child_t1_json: Value =
+                    serde_json::from_str(&format_fact_progress_ndjson(&child_t1, &compiled))
+                        .ok()?;
+                assert_eq!(child_t1_json["scope_id"], 2);
+                assert_eq!(child_t1_json["transition_id"], 1);
+                assert_eq!(child_t1_json["step_kind"], Value::Null);
+                assert_eq!(child_t1_json["task_id"], Value::Null);
+
+                let child_t2 = log
+                    .restore_accepted(
+                        e4,
+                        symbiote_kernel::Fact::JobCreated {
+                            scope: symbiote_kernel::ScopeInstanceId::const_new::<2>(),
+                            revision: symbiote_kernel::INITIAL_REVISION_ID,
+                            job: symbiote_kernel::JobId::const_new::<4>(),
+                            transition: symbiote_petri::TransitionId::const_new::<2>(),
+                            input_tokens: vec![(symbiote_petri::PortKind::Dependency, tok)],
+                            causes: vec![],
+                        },
+                    )
+                    .ok()?;
+                let child_t2_json: Value =
+                    serde_json::from_str(&format_fact_progress_ndjson(&child_t2, &compiled))
+                        .ok()?;
+                assert_eq!(child_t2_json["scope_id"], 2);
+                assert_eq!(child_t2_json["transition_id"], 2);
+                assert_eq!(child_t2_json["step_kind"], Value::Null);
+                assert_eq!(child_t2_json["task_id"], Value::Null);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
         }
     }
 
@@ -2605,7 +2819,8 @@ mod proptests {
 
     use super::{
         BlockedPollCount, MAX_TOTAL_BLOCKED_POLLS, PlanExecutionOutput, build_plan_router,
-        execute_plan_with_spawner, load_and_compile_plan,
+        compiled_binding_for_job, execute_plan_with_spawner, format_fact_progress_ndjson,
+        load_and_compile_plan,
     };
     use crate::cli::{
         CliProviderChoice, ExecutionMode, MaxBlockedPolls, MaxTicks, OutputFormat, PlanFilterMode,
@@ -2643,6 +2858,136 @@ mod proptests {
                 fn matches_min_with_domain_cap(raw in any::<u64>()) {
                     let count = BlockedPollCount::saturating_new(raw);
                     prop_assert_eq!(count.into_inner(), raw.min(MAX_TOTAL_BLOCKED_POLLS));
+                }
+            }
+        }
+    }
+
+    mod compiled_binding_for_job {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            #[test]
+            fn rejects_non_root_scopes_and_mismatched_capabilities(
+                scope_raw in 1u64..=8,
+                tr_raw in 1u16..=6,
+                cap_raw in prop::option::of(prop_oneof![
+                    Just(1u16),
+                    Just(2u16),
+                    1001u16..=1004,
+                    9000u16..=9005,
+                ]),
+            ) {
+                let tmp = PropPlanDir::new();
+                let file_path = tmp.0.join("diamond.yaml");
+                let yaml = "\
+tasks:
+- id: T-A
+  title: Branch A
+  status: pending
+- id: T-B
+  title: Branch B
+  status: pending
+- id: T-C
+  title: Merge C
+  status: pending
+  depends_on:
+  - T-A
+  - T-B
+";
+                prop_assert!(fs::write(&file_path, yaml).is_ok());
+                if let (Some(raw), Ok(scope), Ok(tr)) = (
+                    file_path.to_str(),
+                    symbiote_kernel::ScopeInstanceId::try_new(scope_raw),
+                    symbiote_petri::TransitionId::try_new(tr_raw),
+                ) && let Ok(plan_path) = PlanPath::try_new(raw.to_owned())
+                    && let Ok(compiled) = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable)
+                {
+                    let cap = cap_raw.and_then(|c| symbiote_kernel::CapabilityId::try_new(c).ok());
+                    let actual = compiled_binding_for_job(&compiled, scope, tr, cap);
+                    if scope == symbiote_kernel::ROOT_SCOPE_ID {
+                        let expected = compiled
+                            .binding_for_transition(tr)
+                            .filter(|b| cap.is_none_or(|c| b.capability_id() == c));
+                        prop_assert_eq!(actual, expected);
+                    } else {
+                        prop_assert_eq!(actual, None);
+                    }
+                }
+            }
+        }
+    }
+
+    mod format_fact_progress_ndjson {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(24))]
+
+            #[test]
+            fn emits_null_plan_metadata_for_all_non_root_job_created_facts(
+                scope_raw in 1u64..=8,
+                tr_raw in 1u16..=6,
+            ) {
+                let tmp = PropPlanDir::new();
+                let file_path = tmp.0.join("diamond.yaml");
+                let yaml = "\
+tasks:
+- id: T-A
+  title: Branch A
+  status: pending
+- id: T-B
+  title: Branch B
+  status: pending
+";
+                prop_assert!(fs::write(&file_path, yaml).is_ok());
+                if let (Some(raw), Ok(scope), Ok(tr), Ok(e1)) = (
+                    file_path.to_str(),
+                    symbiote_kernel::ScopeInstanceId::try_new(scope_raw),
+                    symbiote_petri::TransitionId::try_new(tr_raw),
+                    symbiote_event_log::EventId::try_new(1, 1),
+                ) && let Ok(plan_path) = PlanPath::try_new(raw.to_owned())
+                    && let Ok(compiled) = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable)
+                {
+                    let tok = symbiote_kernel::KernelToken::new(
+                        e1,
+                        symbiote_context::ContextId::const_new::<1>(),
+                        symbiote_petri::GuardTag::const_new::<1>(),
+                    );
+                    let mut log = symbiote_event_log::EventLog::new();
+                    if let Ok(accepted) = log.restore_accepted(
+                        e1,
+                        symbiote_kernel::Fact::JobCreated {
+                            scope,
+                            revision: symbiote_kernel::INITIAL_REVISION_ID,
+                            job: symbiote_kernel::JobId::const_new::<1>(),
+                            transition: tr,
+                            input_tokens: vec![(symbiote_petri::PortKind::Dependency, tok)],
+                            causes: vec![],
+                        },
+                    ) {
+                        let line = format_fact_progress_ndjson(&accepted, &compiled);
+                        prop_assert!(!line.contains('\n'));
+                        let parsed = serde_json::from_str::<serde_json::Value>(&line);
+                        prop_assert!(parsed.is_ok());
+                        if let Ok(val) = parsed {
+                            prop_assert_eq!(val["scope_id"].as_u64(), Some(scope_raw));
+                            prop_assert_eq!(val["transition_id"].as_u64(), Some(u64::from(tr_raw)));
+                            let expected = compiled_binding_for_job(&compiled, scope, tr, None);
+                            prop_assert_eq!(
+                                val["step_kind"].as_str(),
+                                expected.map(|b| b.kind().as_str())
+                            );
+                            prop_assert_eq!(
+                                val["task_id"].as_str(),
+                                expected
+                                    .and_then(symbiote_plan::TaskBinding::task_id)
+                                    .map(symbiote_plan::TaskId::as_str)
+                            );
+                        }
+                    }
                 }
             }
         }

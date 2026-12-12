@@ -253,8 +253,9 @@ impl fmt::Display for AppError {
                         None => {
                             write!(
                                 f,
-                                "{sep}job={} (transition={})",
+                                "{sep}job={} (scope={}, transition={})",
                                 job.job_id.as_u64(),
+                                job.scope_id.as_u64(),
                                 *job.transition_id.as_inner()
                             )?;
                         }
@@ -709,11 +710,13 @@ mod tests {
                     crate::plan_runner::InDoubtJobList::try_new(vec![
                         crate::plan_runner::InDoubtJobSummary {
                             job_id: JobId::const_new::<1>(),
+                            scope_id: ROOT_SCOPE_ID,
                             transition_id: TransitionId::const_new::<1>(),
                             task_id: symbiote_plan::TaskId::try_new("T-1".to_owned()).ok(),
                         },
                         crate::plan_runner::InDoubtJobSummary {
                             job_id: JobId::const_new::<2>(),
+                            scope_id: symbiote_kernel::ScopeInstanceId::const_new::<2>(),
                             transition_id: TransitionId::const_new::<2>(),
                             task_id: None,
                         },
@@ -734,6 +737,11 @@ mod tests {
                 assert_ne!(err.to_string(), "");
                 let dyn_err: &dyn core::error::Error = &err;
                 assert_eq!(dyn_err.to_string(), err.to_string());
+                if matches!(err, AppError::JobsInDoubt(_)) {
+                    let rendered = err.to_string();
+                    assert!(rendered.contains("job=1 (T-1)"));
+                    assert!(rendered.contains("job=2 (scope=2, transition=2)"));
+                }
             }
         }
     }

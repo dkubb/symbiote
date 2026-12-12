@@ -121,3 +121,12 @@ Feature: Symbiote thin composition root CLI binary
       Then run --provider openresponses --worker-mode fails closed with CliParseError::UnsupportedFlagForProvider
       And agy subprocess invocations include --sandbox --output-format json --mode auto while plan_bindings.json persists worker_mode
       And resuming with a mismatched --worker-mode fails closed while resuming with the persisted mode completes the Session
+
+  Rule: Compiled TaskBinding lookups in run-plan require ROOT_SCOPE_ID and matching CapabilityId
+
+    @APP-14
+    Scenario: Resuming a crashed spliced child ScopeInstance Job fails closed without forging RetrySafetyEvidence
+      Given a diamond plan.yaml with a root PlanFork Transition at TransitionId 1 and a PlanTask Transition at TransitionId 2
+      When a PlanTask admits a composite InlineWorkflow Splice whose child ScopeInstance interrupts an external Job at TransitionId 1 or 2 and resumes with --resume
+      Then JobCreated NDJSON omits root PlanStepKind and TaskId metadata for child ScopeInstance Jobs
+      And --resume halts fail-closed with AppError::JobsInDoubt carrying ScopeInstanceId without forging RetrySafetyEvidence or spawning subprocesses
