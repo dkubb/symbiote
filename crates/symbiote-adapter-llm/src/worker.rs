@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use symbiote_adapter_cli::{PromptText, parse_provider_response, render_job_prompt};
 use symbiote_atlas::PatternId;
 use symbiote_kernel::{FailureKind, JobId};
-use symbiote_runtime::{DispatchedJob, WorkerError, WorkerPort, WorkerReport};
+use symbiote_runtime::{DispatchedJob, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport};
 
 use crate::config::OpenResponsesConfig;
 use crate::gateway::{
@@ -93,6 +93,7 @@ pub struct OpenResponsesWorkerPort<T> {
     catalog_ids: Vec<PatternId>,
     pending: VecDeque<DispatchedJob<String>>,
     reports: VecDeque<WorkerReport<String>>,
+    unacked_report: Option<WorkerReport<String>>,
     cancelled: BTreeSet<JobId>,
 }
 
@@ -110,6 +111,7 @@ impl<T> OpenResponsesWorkerPort<T> {
             catalog_ids,
             pending: VecDeque::new(),
             reports: VecDeque::new(),
+            unacked_report: None,
             cancelled: BTreeSet::new(),
         }
     }
@@ -186,6 +188,9 @@ impl<T: HttpTransport> WorkerPort<String> for OpenResponsesWorkerPort<T> {
     }
 
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+        if let Some(report) = self.unacked_report.take() {
+            return Some(report);
+        }
         if let Some(report) = self.reports.pop_front() {
             return Some(report);
         }
@@ -200,6 +205,32 @@ impl<T: HttpTransport> WorkerPort<String> for OpenResponsesWorkerPort<T> {
         }
 
         Some(self.execute_job(&job))
+    }
+
+    fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+        if let Some(report) = self.unacked_report.as_ref() {
+            return Some(report.clone());
+        }
+        let next = self.poll_report()?;
+        self.unacked_report = Some(next.clone());
+        Some(next)
+    }
+
+    fn acknowledge_report(&mut self, job: JobId) {
+        if self.unacked_report.as_ref().is_some_and(|report| report.job_id() == job) {
+            self.unacked_report = None;
+        }
+    }
+
+    fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+        if self.unacked_report.as_ref().is_some_and(|report| report.job_id() == job)
+            || self.reports.iter().any(|report| report.job_id() == job)
+            || self.pending.iter().any(|pending| pending.job_id == job)
+        {
+            WorkerJobOwnership::Owned
+        } else {
+            WorkerJobOwnership::Unknown
+        }
     }
 }
 
@@ -238,13 +269,21 @@ pub struct ConcurrentOpenResponsesWorkerPort<S: HttpTransportSpawner> {
     catalog_ids: Vec<PatternId>,
     in_flight: BTreeMap<JobId, InFlightHttpJob<S::Handle>>,
     reports: VecDeque<WorkerReport<String>>,
+    unacked_report: Option<WorkerReport<String>>,
 }
 
 impl<S: HttpTransportSpawner> ConcurrentOpenResponsesWorkerPort<S> {
     /// Construct a [`ConcurrentOpenResponsesWorkerPort`] with validated config, spawner, and catalog IDs.
     #[must_use]
     pub const fn new(config: OpenResponsesConfig, spawner: S, catalog_ids: Vec<PatternId>) -> Self {
-        Self { config, spawner, catalog_ids, in_flight: BTreeMap::new(), reports: VecDeque::new() }
+        Self {
+            config,
+            spawner,
+            catalog_ids,
+            in_flight: BTreeMap::new(),
+            reports: VecDeque::new(),
+            unacked_report: None,
+        }
     }
 
     /// Borrow the active [`OpenResponsesConfig`].
@@ -344,6 +383,9 @@ impl<S: HttpTransportSpawner> WorkerPort<String> for ConcurrentOpenResponsesWork
     }
 
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+        if let Some(report) = self.unacked_report.take() {
+            return Some(report);
+        }
         if let Some(report) = self.reports.pop_front() {
             return Some(report);
         }
@@ -401,6 +443,32 @@ impl<S: HttpTransportSpawner> WorkerPort<String> for ConcurrentOpenResponsesWork
         }
         None
     }
+
+    fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+        if let Some(report) = self.unacked_report.as_ref() {
+            return Some(report.clone());
+        }
+        let next = self.poll_report()?;
+        self.unacked_report = Some(next.clone());
+        Some(next)
+    }
+
+    fn acknowledge_report(&mut self, job: JobId) {
+        if self.unacked_report.as_ref().is_some_and(|report| report.job_id() == job) {
+            self.unacked_report = None;
+        }
+    }
+
+    fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+        if self.unacked_report.as_ref().is_some_and(|report| report.job_id() == job)
+            || self.reports.iter().any(|report| report.job_id() == job)
+            || self.in_flight.contains_key(&job)
+        {
+            WorkerJobOwnership::Owned
+        } else {
+            WorkerJobOwnership::Unknown
+        }
+    }
 }
 
 #[cfg(test)]
@@ -418,7 +486,7 @@ mod tests {
     use symbiote_kernel::{CapabilityId, FailureKind, JobId, ROOT_SCOPE_ID};
     use symbiote_petri::{GuardTag, TransitionId};
     use symbiote_runtime::{
-        DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport,
+        DispatchedJob, ExpansionProposal, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
     };
 
     use super::{ConcurrentOpenResponsesWorkerPort, OpenResponsesWorkerPort};
@@ -665,6 +733,52 @@ mod tests {
                     assert_eq!(port.poll_report(), None);
                     assert_eq!(port.transport().recorded(), []);
                     assert_eq!(port.transport().remaining(), 1);
+                });
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn retains_unacknowledged_reports_and_tracks_job_ownership() {
+                let checked = sample_config(false).map(|cfg| {
+                    let mut transport = FakeHttpTransport::new();
+                    transport.push_json_ok(completed_envelope(
+                        r#"{"outcome":1,"context_delta":["llm-ok"]}"#,
+                    ));
+                    let mut port = OpenResponsesWorkerPort::new(cfg, transport, Vec::new());
+                    let j1 = JobId::const_new::<1>();
+                    let other = JobId::const_new::<99>();
+
+                    assert_eq!(port.job_ownership(j1), WorkerJobOwnership::Unknown);
+                    assert_eq!(port.poll_durable_report(), None);
+                    port.acknowledge_report(j1);
+
+                    assert_eq!(
+                        port.dispatch(make_job(j1, CapabilityId::const_new::<1>(), vec!["seed"])),
+                        Ok(())
+                    );
+                    assert_eq!(port.job_ownership(j1), WorkerJobOwnership::Owned);
+                    assert_eq!(port.job_ownership(other), WorkerJobOwnership::Unknown);
+
+                    let started = WorkerReport::Started { job: j1 };
+                    assert_eq!(port.poll_durable_report(), Some(started.clone()));
+                    assert_eq!(port.poll_durable_report(), Some(started.clone()));
+                    port.acknowledge_report(other);
+                    assert_eq!(port.poll_durable_report(), Some(started));
+                    port.acknowledge_report(j1);
+                    assert_eq!(port.job_ownership(j1), WorkerJobOwnership::Owned);
+
+                    let succeeded = WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: GuardTag::const_new::<1>(),
+                        context_delta: vec!["llm-ok".to_owned()],
+                        expansion: None,
+                    };
+                    assert_eq!(port.poll_durable_report(), Some(succeeded.clone()));
+                    assert_eq!(port.job_ownership(j1), WorkerJobOwnership::Owned);
+                    assert_eq!(port.poll_durable_report(), Some(succeeded.clone()));
+                    assert_eq!(port.poll_report(), Some(succeeded));
+                    assert_eq!(port.job_ownership(j1), WorkerJobOwnership::Unknown);
+                    assert_eq!(port.poll_durable_report(), None);
                 });
                 assert_eq!(checked, Some(()));
             }
@@ -1105,6 +1219,55 @@ mod tests {
             });
             assert_eq!(checked, Some(()));
         }
+
+        #[test]
+        fn concurrent_port_retains_unacknowledged_reports_and_tracks_job_ownership() {
+            let checked = sample_config(false).map(|cfg| {
+                let mut transport = FakeHttpTransport::new();
+                transport.push_json_ok(completed_envelope(
+                    r#"{"outcome":1,"context_delta":["conc-llm-ok"]}"#,
+                ));
+                let mut port =
+                    ConcurrentOpenResponsesWorkerPort::from_transport(cfg, transport, Vec::new());
+                let j1 = JobId::const_new::<1>();
+                let other = JobId::const_new::<77>();
+
+                assert_eq!(port.job_ownership(j1), WorkerJobOwnership::Unknown);
+                assert_eq!(port.poll_durable_report(), None);
+                port.acknowledge_report(j1);
+
+                assert_eq!(
+                    port.dispatch(make_job(j1, CapabilityId::const_new::<1>(), vec!["seed"])),
+                    Ok(())
+                );
+                assert_eq!(port.job_ownership(j1), WorkerJobOwnership::Owned);
+                assert_eq!(port.job_ownership(other), WorkerJobOwnership::Unknown);
+
+                let started = WorkerReport::Started { job: j1 };
+                assert_eq!(port.poll_durable_report(), Some(started.clone()));
+                assert_eq!(port.poll_durable_report(), Some(started.clone()));
+                port.acknowledge_report(other);
+                assert_eq!(port.poll_durable_report(), Some(started));
+                port.acknowledge_report(j1);
+                assert_eq!(port.job_ownership(j1), WorkerJobOwnership::Owned);
+
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let terminal = loop {
+                    if let Some(report) = port.poll_durable_report() {
+                        break report;
+                    }
+                    assert!(Instant::now() < deadline, "timed out waiting for concurrent report");
+                    thread::sleep(Duration::from_millis(5));
+                };
+                assert!(matches!(terminal, WorkerReport::Succeeded { job, .. } if job == j1));
+                assert_eq!(port.job_ownership(j1), WorkerJobOwnership::Owned);
+                assert_eq!(port.poll_durable_report(), Some(terminal.clone()));
+                assert_eq!(port.poll_report(), Some(terminal));
+                assert_eq!(port.job_ownership(j1), WorkerJobOwnership::Unknown);
+                assert_eq!(port.poll_durable_report(), None);
+            });
+            assert_eq!(checked, Some(()));
+        }
     }
 }
 
@@ -1115,9 +1278,9 @@ mod proptests {
     use symbiote_context::{Context, EffectiveInput};
     use symbiote_kernel::{CapabilityId, FailureKind, JobId, ROOT_SCOPE_ID};
     use symbiote_petri::TransitionId;
-    use symbiote_runtime::{DispatchedJob, WorkerPort, WorkerReport};
+    use symbiote_runtime::{DispatchedJob, WorkerJobOwnership, WorkerPort, WorkerReport};
 
-    use super::OpenResponsesWorkerPort;
+    use super::{ConcurrentOpenResponsesWorkerPort, OpenResponsesWorkerPort};
     use crate::config::{EndpointUrl, ModelName, OpenResponsesConfig};
     use crate::transport::{FakeHttpTransport, HttpResponse, HttpStatusCode};
 
@@ -1226,6 +1389,77 @@ mod proptests {
                         port.poll_report(),
                         Some(WorkerReport::Failed { job: job_id, reason: expected_reason })
                     );
+                }
+            }
+
+            #[test]
+            fn durable_poll_redelivers_until_acknowledged_for_any_job_id(
+                raw_job in 1u64..=10_000,
+                use_concurrent in any::<bool>(),
+            ) {
+                if let (Ok(url), Ok(model), Ok(job_id)) = (
+                    EndpointUrl::try_new("https://api.example.com/v1".to_owned()),
+                    ModelName::try_new("gpt-5.4".to_owned()),
+                    JobId::try_new(raw_job),
+                ) {
+                    let body = json!({
+                        "id": "resp_prop",
+                        "status": "completed",
+                        "output": [{
+                            "type": "message",
+                            "content": [{"type": "output_text", "text": "{\"outcome\":1,\"context_delta\":[\"p\"]}"}]
+                        }]
+                    })
+                    .to_string();
+                    let mut transport = FakeHttpTransport::new();
+                    transport.push_json_ok(body);
+                    let job = DispatchedJob {
+                        job_id,
+                        scope: ROOT_SCOPE_ID,
+                        transition: TransitionId::const_new::<1>(),
+                        input: EffectiveInput::new(
+                            CapabilityId::const_new::<1>(),
+                            Context::empty(),
+                        ),
+                    };
+                    let cfg = OpenResponsesConfig::new(url, model);
+                    if use_concurrent {
+                        let mut port = ConcurrentOpenResponsesWorkerPort::from_transport(
+                            cfg,
+                            transport,
+                            Vec::new(),
+                        );
+                        prop_assert_eq!(port.dispatch(job), Ok(()));
+                        prop_assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Owned);
+                        let first = port.poll_durable_report();
+                        prop_assert_eq!(first.clone(), Some(WorkerReport::Started { job: job_id }));
+                        prop_assert_eq!(port.poll_durable_report(), first);
+                        port.acknowledge_report(job_id);
+                        let terminal = loop {
+                            if let Some(report) = port.poll_durable_report() {
+                                break report;
+                            }
+                            std::thread::yield_now();
+                        };
+                        prop_assert_eq!(port.poll_durable_report(), Some(terminal));
+                        prop_assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Owned);
+                        port.acknowledge_report(job_id);
+                        prop_assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Unknown);
+                    } else {
+                        let mut port = OpenResponsesWorkerPort::new(cfg, transport, Vec::new());
+                        prop_assert_eq!(port.dispatch(job), Ok(()));
+                        prop_assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Owned);
+                        let first = port.poll_durable_report();
+                        prop_assert_eq!(first.clone(), Some(WorkerReport::Started { job: job_id }));
+                        prop_assert_eq!(port.poll_durable_report(), first);
+                        port.acknowledge_report(job_id);
+                        let terminal = port.poll_durable_report();
+                        prop_assert!(terminal.is_some());
+                        prop_assert_eq!(port.poll_durable_report(), terminal);
+                        prop_assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Owned);
+                        port.acknowledge_report(job_id);
+                        prop_assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Unknown);
+                    }
                 }
             }
         }
