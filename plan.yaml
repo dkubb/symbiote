@@ -696,14 +696,15 @@ tasks:
 - id: T-DEPS-UPDATE-VERIN
   title: Upgrade verin-pin to latest vs-next main and verify all Verus proofs and crates
   description: Fetch and advance .tools/verin-pin from 81be491 to latest /Users/dkubb/workspace/dkubb/vs-next main (48+ new commits including NonZero* domain carriers, composite/collection/serde_caps soundness fixes, verus! parsing fixes, and schemars-vs-serde_json oracle), update any affected workspace sites or Cargo.lock, and verify full cargo xtask ci, verus (both verus and verus,serde), deny, and primitive-audit.
-  status: active
+  status: completed
   assignee: antigravity:coordinator
   depends_on:
   - T-RUN-PLAN-CLI
   git_branch: dkubb/upgrade/verin-pin
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-deps-update-verin
   git_base_revision: 0d05597d3731ddfbb2d71cf798c938137dd13835
-  git_head_revision: 0d05597d3731ddfbb2d71cf798c938137dd13835
+  git_head_revision: 88bb266f8937fa0e52ff4fc01d9463c15c6739bd
+  evidence: 'HEAD 88bb266: upgraded .tools/verin-pin 81be491 -> vs-next e65f92d (including upstream fix for verin::verus! associated type items in impl View). cargo xtask verus (both verus and verus,serde across all 9 crates: 0 errors, 0 escapes, 0 auto-triggers), cargo xtask ci, cargo xtask deny, and cargo xtask primitive-audit all PASS.'
 - id: T-BUG-COORD-CMD-ORDER-AND-CANCEL
   title: Guard all Coordinator commands against buffered reports, redeliver cancel on recovery, and bind run identity
   description: 'Astra Deep Audit High #5 complete + durable run identity: (1) block conflicting request_cancel and record_retry_evidence (matching mark_in_doubt and retry_job) while pending_report awaits persistence; (2) idempotently redeliver outstanding CancelRequested on Coordinator::recover before polling launches queued work on retained workers; (3) bind retained worker ports to a durable run identity so recovering Session B with Session A worker cannot consume A JobId(1).'
@@ -712,9 +713,23 @@ tasks:
   depends_on:
   - T-BUG-RECOVERY-CANCEL-CODEX
   - T-DEPS-UPDATE-VERIN
+- id: T-BUG-SCHEMA-IDENTITY-AND-FEATURES
+  title: Fix generic schemars schema_id collisions and isolated schemars-only Atlas build
+  description: 'Astra Verin-Comparison Ledger (/private/tmp/symbiote-verin-ledger.5jVGLcFX): (1) delegate JsonSchema::schema_id() on all four generic manual impls (Pattern, WorkflowNet, PetriNet, Transition) to their parameterized raw types so (Pattern<String>, Pattern<u16>) never collide; (2) fix symbiote-atlas library compilation with --features schemars (without serde) and restore additionalProperties: false across all five schema object types under schemars-only; (3) ratchet isolated optional-feature library build checks (schemars-only, serde-only) into cargo xtask verify.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-DEPS-UPDATE-VERIN
 - id: T-BUG-STORAGE-OWNERSHIP-AND-SIZE
   title: Separate permanent StoreError::RecordTooLarge, validate destination history on append, and make direct_cause_max iterative
-  description: 'Astra Deep Audit High #4 + Durable Boundaries + Wide Fan-in: (1) distinguish permanent StoreError::RecordTooLarge from transient I/O so oversized resolved PatternRef expansions fail cleanly without wedging ticks forever; (2) validate destination causal index/depth/clocks on FileEventLogStore::persist_accepted and reject fresh start_session on non-empty durable logs; (3) enforce value-equality bijection in DurableContextStore/FileContextLog and checked uniqueness/disjointness on EventLogIdSnapshot serde decode; (4) replace recursive direct_cause_max in symbiote-event-log/log.rs with an iterative fold so 61k-cause fan-in never overflows debug stacks.'
+  description: 'Astra Deep Audit High #4 + Durable Boundaries + Wide Fan-in + Verin-Comparison Ledger: (1) distinguish permanent StoreError::RecordTooLarge from transient I/O so oversized resolved PatternRef expansions fail cleanly without wedging ticks forever; (2) validate destination causal index/depth/clocks on FileEventLogStore::persist_accepted and reject fresh start_session on non-empty durable logs; (3) enforce value-equality bijection in DurableContextStore/FileContextLog and checked uniqueness/disjointness on EventLogIdSnapshot serde decode; (4) replace recursive direct_cause_max in symbiote-event-log/log.rs with an iterative fold so 61k-cause fan-in never overflows debug stacks; (5) reject duplicate place keys during RawMarking JSON deserialization (symbiote-petri/src/marking.rs:95) while preserving token multiplicity; (6) ensure accepted Atlas Pattern JSON round-trips within MAX_PATTERN_JSON_BYTES (ATLAS-04) by omitting absent guards and using bounded export.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-DEPS-UPDATE-VERIN
+- id: T-BUG-TEMP-DIR-OWNERSHIP
+  title: Enforce exclusive temp-dir ownership in simulator and all nine test cleanup helpers
+  description: 'Astra Verin-Comparison Ledger (/private/tmp/symbiote-verin-ledger.5jVGLcFX): TempSessionDir in crates/symbiote-sim/src/file_store_chaos.rs:41 and nine test cleanup helpers (4 app, 3 runtime including file_store.rs:1357, 2 xtask per gate/ownership.txt) use create_dir_all or drop-remove paths they did not exclusively create, deleting pre-existing files on collision. Switch all 10 sites to exclusive leaf creation (create_dir retry on AlreadyExists or owned temp parent for nonexistent-child tests) and only arm cleanup on successful creation, with regression tests proving pre-existing markers survive both success and early-error exits.'
   status: pending
   assignee: https://github.com/dkubb
   depends_on:
@@ -728,14 +743,14 @@ tasks:
   - T-DEPS-UPDATE-VERIN
 - id: T-BUG-PROVIDER-SCHEMA-AND-URL
   title: Enforce object-only provider decoding, validated EndpointUrl paths, and YAML line/null parity
-  description: 'Astra Deep Audit High #6 + Finding #8 + EndpointUrl: (1) enforce strict object-only decoding (rejecting positional JSON arrays, user-role messages, incomplete messages, and duplicate PatternRef keys before lossy Value conversion) in symbiote-adapter-llm/gateway.rs and symbiote-adapter-cli/envelope.rs; (2) validate EndpointUrl host and append /responses to URL path rather than query string; (3) reject or handle raw U+0085/U+2028/U+2029 line separators and YAML null tokens (~, null) cleanly in symbiote-plan/parser.rs.'
+  description: 'Astra Deep Audit High #6 + Finding #8 + EndpointUrl + Verin-Comparison Ledger: (1) enforce strict object-only decoding (rejecting positional JSON arrays, user-role messages, incomplete messages, and duplicate JSON keys in ExpansionDto/InlineWorkflow and PatternRef before lossy Value/map conversion) in symbiote-adapter-llm/gateway.rs and symbiote-adapter-cli/envelope.rs; (2) wire InlineWorkflow in provider JSON schema to the concrete bounded workflow definition in $defs rather than true; (3) fix envelope.rs:554 schema proptest ignoring _seed with real differential valid/invalid document validation; (4) validate EndpointUrl host and append /responses to URL path rather than query string; (5) reject or handle raw U+0085/U+2028/U+2029 line separators and YAML null tokens (~, null) cleanly in symbiote-plan/parser.rs.'
   status: pending
   assignee: https://github.com/dkubb
   depends_on:
   - T-DOGFOOD-CLI-UX
 - id: T-BUG-RESUME-BASE-PATH
   title: Pin canonical execution base directory on run-plan resume and fix CLI diagnostics
-  description: 'Astra Deep Audit High #2 + CLI diagnostics: (1) canonicalize/pin the execution base directory before route creation and plan_bindings.json comparison so resuming a relative plan.yaml from a different working directory fails closed instead of running tasks in the wrong workspace; (2) fix the symbiote run stuck diagnostic wording when root exited with an active side branch; (3) stop echoing dummy inline secret values in CLI parse error messages.'
+  description: 'Astra Deep Audit High #2 + CLI diagnostics + Verin-Comparison Ledger: (1) canonicalize/pin the execution base directory before route creation and plan_bindings.json comparison so resuming a relative plan.yaml from a different working directory fails closed instead of running tasks in the wrong workspace; (2) fix the symbiote run stuck diagnostic wording when root exited with an active side branch; (3) stop echoing dummy inline secret values in CLI parse error messages; (4) replace panicking println!/eprintln! in apps/symbiote/src/main.rs with fallible writes and explicit broken-pipe exit policy.'
   status: pending
   assignee: https://github.com/dkubb
   depends_on:
@@ -747,9 +762,32 @@ tasks:
   assignee: https://github.com/dkubb
   depends_on:
   - T-DOGFOOD-CLI-UX
+- id: T-EFF-NATIVE-PROVIDERS
+  title: Build native OpenAI OpenResponses and Gemini streaming tool-calling adapters
+  description: 'Wave 3 Self-Hosting Efficiency: replace the CLI-delegation stopgap with native OpenAI (OpenResponses) and Gemini HTTP/streaming tool-calling adapters supporting prompt caching, structured JSON schema outputs, fine-grained token/cost accounting, and direct cancellation without spawning external CLI binaries per step.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-BUG-PROVIDER-SCHEMA-AND-URL
+  - T-BUG-WORKER-POLL-AND-IO-PARITY
+- id: T-EFF-LIVENESS-AND-STEERING
+  title: Add liveness timeouts, shared build caching, streaming telemetry, and mid-flight steering
+  description: 'Wave 3 Self-Hosting Efficiency: replace fixed wall-clock poll caps with liveness-based worker timeouts, support shared Rust build caching (sccache / warm target dir) across isolated worktrees, emit streaming per-worker progress/token/cost telemetry, and expose pause/inject-guidance/resume coordinator steering for operator monitoring.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-EFF-NATIVE-PROVIDERS
+  - T-BUG-RESUME-BASE-PATH
 - id: T-MODEL-NONZERO-DOMAINS
   title: Migrate positive integer verin domains and RetryWitnessId to NonZero* backing
   description: 'Leverage latest verin NonZero* carrier support across the workspace: migrate positive #[verin::domain(1..=...)] newtypes (TransitionId(NonZeroU16), PlaceId(NonZeroU16), GuardTag(NonZeroU16), CapabilityId(NonZeroU16), JobId(NonZeroU64), SessionId(NonZeroU64), ScopeInstanceId(NonZeroU64), RevisionId(NonZeroU64), ContextId(NonZeroU64), ProducerId(NonZeroU64), LocalSeq(NonZeroU64), Capacity(NonZeroUsize), PatternVersion(NonZeroU16), etc.) to NonZero* backing with Option<T> layout-niche static assertions, and replace handwritten RetryWitnessId with #[verin::domain(1..=9_223_372_036_854_775_807)] pub struct RetryWitnessId(NonZeroU64) so it carries BOTH 8-byte Option niche AND generated Verus upper-bound invariant.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-DEPS-UPDATE-VERIN
+- id: T-VERIFY-AST-AND-MUTATION-GAPS
+  title: Replace substring Verus opt-in check, cover all 16 plan metadata states, and close five test mutation gaps
+  description: 'Astra Verin-Comparison Ledger (/private/tmp/symbiote-verin-ledger.5jVGLcFX): (1) replace literal substring scanning in xtask/src/verify_checks.rs:1305 with syntax-aware Verin attribute detection so qualified/imported/aliased verin::domain cannot evade and comments/strings do not false-positive; (2) use independent generator bits in crates/symbiote-plan/src/graph.rs:440 to cover all 16/16 legal metadata combinations with a fixed support check; (3) close all five mutation-survivor gaps: scheduler multiset preservation on >5 jobs (plan.rs:1086), unconditional Ok assertion on 7-task in-bounds plan compilation (compile.rs:980), 253/254/255 joined-branch boundary tests in atlas (combinators.rs:1120), 1xx-5xx non-2xx statuses and independent 408 oracle in adapter-llm (worker.rs:1353), and exact JSON null/shape assertions in plan_runner progress proptest (plan_runner.rs:2931).'
   status: pending
   assignee: https://github.com/dkubb
   depends_on:
@@ -784,3 +822,19 @@ tasks:
   assignee: https://github.com/dkubb
   depends_on:
   - T-VERUS-POSTCONDITIONS-AND-PROVENANCE
+- id: T-EFF-CONTEXT-JOIN-SCALE
+  title: Solve wide-diamond context explosion with provenance-keyed joins or control edges
+  description: 'Wave 3 Self-Hosting Efficiency: eliminate exponential/transitive item duplication in Context::join across wide task diamonds (Astra Finding #3: full 39-task plan currently exceeds MAX_CONTEXT_ITEMS with 2 outputs/task) via provenance-keyed semilattice deduplication and/or explicit control-vs-data edges in symbiote-plan and symbiote-context, with Verus proofs and 50+ task DST verification.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-MODEL-STATE-SPACE-MINIMIZE
+  - T-BUG-STORAGE-OWNERSHIP-AND-SIZE
+- id: T-EFF-ATLAS-DETERMINISTIC-WORKFLOWS
+  title: Add zero-token native workflow transitions and per-capability model routing in Atlas
+  description: 'Wave 3 Self-Hosting Efficiency: introduce zero-token deterministic Rust transitions (worktree setup, cargo xtask gates, rebase/ff merge, dag-chart updates) alongside LLM transitions in reusable symbiote-atlas workflow nets (Implement -> Gate -> Review -> Fixup -> Integrate), plus per-capability provider/model routing so mechanical steps cost zero tokens and heavy models run only where needed.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-EFF-CONTEXT-JOIN-SCALE
+  - T-BUG-COORD-CMD-ORDER-AND-CANCEL
