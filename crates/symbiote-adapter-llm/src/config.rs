@@ -1,0 +1,549 @@
+//! Validated configuration domain types for the `OpenResponses` HTTP adapter.
+
+use core::fmt;
+
+/// Default per-request HTTP timeout in seconds (`60`).
+pub const DEFAULT_TIMEOUT_SECS: u16 = 60;
+
+/// Typed error returned when an [`EndpointUrl`] fails HTTP scheme or host validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HttpSchemeError {
+    /// URL does not start with `http://` or `https://`.
+    UnsupportedScheme,
+    /// URL lacks a non-empty host segment immediately after the scheme prefix.
+    MissingHost,
+    /// URL contains ASCII whitespace characters.
+    ContainsWhitespace,
+}
+
+impl fmt::Display for HttpSchemeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedScheme => {
+                write!(f, "endpoint URL must start with http:// or https://")
+            }
+            Self::MissingHost => write!(f, "endpoint URL must include a non-empty host"),
+            Self::ContainsWhitespace => write!(f, "endpoint URL must not contain whitespace"),
+        }
+    }
+}
+
+impl core::error::Error for HttpSchemeError {}
+
+/// Pure `verin` predicate requiring an `http://` or `https://` prefix, a
+/// non-empty host, and zero ASCII whitespace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HttpScheme;
+
+impl verin::Predicate<str> for HttpScheme {
+    type Error = HttpSchemeError;
+
+    fn check(value: &str) -> Result<(), Self::Error> {
+        if value.bytes().any(|byte| byte.is_ascii_whitespace()) {
+            return Err(HttpSchemeError::ContainsWhitespace);
+        }
+        let rest = value
+            .strip_prefix("https://")
+            .or_else(|| value.strip_prefix("http://"))
+            .ok_or(HttpSchemeError::UnsupportedScheme)?;
+        let host = rest.split('/').next().unwrap_or("");
+        if host.is_empty() {
+            return Err(HttpSchemeError::MissingHost);
+        }
+        Ok(())
+    }
+}
+
+/// Validated base URL for an `OpenResponses`-compatible HTTP endpoint.
+///
+/// Trims leading and trailing ASCII whitespace on construction, enforces byte
+/// length `8..=2048` and single-line printable characters, and requires an
+/// `http://` or `https://` scheme with a non-empty host.
+#[verin::domain(
+    normalize(trim_ascii),
+    bytes(8..=2048),
+    printable_line,
+    predicate(HttpScheme),
+    error_copy
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EndpointUrl(String);
+
+impl EndpointUrl {
+    /// Compute the canonical `<base>/responses` endpoint URL.
+    ///
+    /// Strips any trailing `/` characters from the base URL before appending
+    /// `/responses`.
+    #[must_use]
+    pub fn responses_url(&self) -> String {
+        let trimmed = self.as_str().trim_end_matches('/');
+        format!("{trimmed}/responses")
+    }
+}
+
+/// Validated model identifier submitted in `OpenResponses` requests.
+///
+/// Trims leading and trailing ASCII whitespace on construction and permits 1
+/// to 128 ASCII bytes from `[A-Za-z0-9._:/-]`.
+#[verin::domain(
+    normalize(trim_ascii),
+    bytes(1..=128),
+    each_char(ascii_alphanumeric | '-' | '_' | '.' | ':' | '/')
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ModelName(String);
+
+/// Bounded HTTP request timeout in seconds (`1..=600`).
+#[verin::domain(1..=600)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TimeoutSecs(u16);
+
+const fn default_timeout_secs() -> TimeoutSecs {
+    TimeoutSecs::const_new::<DEFAULT_TIMEOUT_SECS>()
+}
+
+/// Configuration for calling an `OpenResponses` `/responses` endpoint.
+///
+/// The [`fmt::Debug`] implementation always redacts `bearer_token` as
+/// `Some("<redacted>")` so secret credentials never leak into diagnostic logs.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenResponsesConfig {
+    /// Validated base URL of the `OpenResponses` API server.
+    pub base_url: EndpointUrl,
+    /// Validated target model name.
+    pub model: ModelName,
+    /// Optional bearer token sent in the `Authorization` HTTP header.
+    #[serde(default)]
+    pub bearer_token: Option<String>,
+    /// Per-request HTTP timeout bound in seconds.
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: TimeoutSecs,
+    /// Optional top-level system instructions forwarded in `ResponsesRequestDto`.
+    #[serde(default)]
+    pub instructions: Option<String>,
+}
+
+impl OpenResponsesConfig {
+    /// Construct a default [`OpenResponsesConfig`] with `60`-second timeout and no credentials.
+    #[must_use]
+    pub const fn new(base_url: EndpointUrl, model: ModelName) -> Self {
+        Self {
+            base_url,
+            model,
+            bearer_token: None,
+            timeout_secs: default_timeout_secs(),
+            instructions: None,
+        }
+    }
+
+    /// Attach an optional bearer authentication token.
+    #[must_use]
+    pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
+        self.bearer_token = Some(token.into());
+        self
+    }
+
+    /// Override the per-request HTTP timeout bound.
+    #[must_use]
+    pub const fn with_timeout_secs(mut self, timeout_secs: TimeoutSecs) -> Self {
+        self.timeout_secs = timeout_secs;
+        self
+    }
+
+    /// Attach top-level provider instructions sent on each request.
+    #[must_use]
+    pub fn with_instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.instructions = Some(instructions.into());
+        self
+    }
+}
+
+impl fmt::Debug for OpenResponsesConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted = self.bearer_token.as_ref().map(|_| "<redacted>");
+        f.debug_struct("OpenResponsesConfig")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("bearer_token", &redacted)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("instructions", &self.instructions)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::str::FromStr;
+
+    use verin::Predicate;
+
+    use super::{
+        DEFAULT_TIMEOUT_SECS, EndpointUrl, HttpScheme, HttpSchemeError, ModelName,
+        OpenResponsesConfig, TimeoutSecs,
+    };
+
+    mod http_scheme_error {
+        use super::*;
+
+        #[test]
+        fn displays_all_variants() {
+            let variants = [
+                HttpSchemeError::UnsupportedScheme,
+                HttpSchemeError::MissingHost,
+                HttpSchemeError::ContainsWhitespace,
+            ];
+            for err in variants {
+                assert_ne!(err.to_string(), "");
+                let dyn_err: &dyn core::error::Error = &err;
+                assert_eq!(dyn_err.to_string(), err.to_string());
+            }
+        }
+    }
+
+    mod http_scheme {
+        use super::*;
+
+        mod predicate {
+            use super::*;
+
+            mod check {
+                use super::*;
+
+                #[test]
+                fn accepts_http_and_https_hosts_and_rejects_invalid_schemes_or_whitespace() {
+                    assert_eq!(HttpScheme::check("http://127.0.0.1:8080"), Ok(()));
+                    assert_eq!(HttpScheme::check("https://api.example.com/v1"), Ok(()));
+                    assert_eq!(
+                        HttpScheme::check("ftp://example.com"),
+                        Err(HttpSchemeError::UnsupportedScheme)
+                    );
+                    assert_eq!(
+                        HttpScheme::check("http:///path"),
+                        Err(HttpSchemeError::MissingHost)
+                    );
+                    assert_eq!(HttpScheme::check("https://"), Err(HttpSchemeError::MissingHost));
+                    assert_eq!(
+                        HttpScheme::check("https://api.example.com/v1 bad"),
+                        Err(HttpSchemeError::ContainsWhitespace)
+                    );
+                }
+            }
+        }
+    }
+
+    mod endpoint_url {
+        use super::*;
+
+        #[test]
+        fn validates_trims_and_serializes_bounds() {
+            let url = EndpointUrl::try_new("  https://api.example.com/v1/  ".to_owned());
+            assert_eq!(url.as_ref().map(EndpointUrl::as_str), Ok("https://api.example.com/v1/"));
+            assert_eq!(
+                url.as_ref().map(ToString::to_string).as_deref(),
+                Ok("https://api.example.com/v1/")
+            );
+            assert_eq!(
+                EndpointUrl::from_str("http://a").as_ref().map(EndpointUrl::as_str),
+                Ok("http://a")
+            );
+            assert_eq!(
+                EndpointUrl::try_from("http://localhost:8080").as_ref().map(EndpointUrl::as_str),
+                Ok("http://localhost:8080")
+            );
+            for bad in [
+                "http://".to_owned(),
+                "ftp://example.com".to_owned(),
+                "https://example.com/\nline".to_owned(),
+                "https://example.com/ has space".to_owned(),
+                format!("https://example.com/{}", "a".repeat(2040)),
+            ] {
+                let err = EndpointUrl::try_new(bad);
+                assert!(err.as_ref().is_err_and(|e| !e.to_string().is_empty()));
+            }
+
+            let encoded = url.as_ref().ok().and_then(|u| serde_json::to_string(u).ok());
+            assert_eq!(encoded.as_deref(), Some("\"https://api.example.com/v1/\""));
+            assert_eq!(
+                serde_json::from_str::<EndpointUrl>("\"https://api.example.com/v1/\"").ok(),
+                url.ok()
+            );
+            assert!(serde_json::from_str::<EndpointUrl>("\"ftp://bad.example\"").is_err());
+            assert!(schemars::schema_for!(EndpointUrl).as_object().is_some());
+        }
+
+        mod responses_url {
+            use super::*;
+
+            #[test]
+            fn strips_trailing_slashes_and_appends_responses() {
+                let plain = EndpointUrl::from_str("http://127.0.0.1:8080");
+                assert_eq!(
+                    plain.as_ref().map(EndpointUrl::responses_url).as_deref(),
+                    Ok("http://127.0.0.1:8080/responses")
+                );
+
+                let single_slash = EndpointUrl::from_str("https://api.example.com/v1/");
+                assert_eq!(
+                    single_slash.as_ref().map(EndpointUrl::responses_url).as_deref(),
+                    Ok("https://api.example.com/v1/responses")
+                );
+
+                let multi_slash = EndpointUrl::from_str("https://api.example.com/v1///");
+                assert_eq!(
+                    multi_slash.as_ref().map(EndpointUrl::responses_url).as_deref(),
+                    Ok("https://api.example.com/v1/responses")
+                );
+            }
+        }
+    }
+
+    mod model_name {
+        use super::*;
+
+        #[test]
+        fn validates_allowed_characters_and_length_bounds() {
+            let trimmed = ModelName::try_new("  openai/gpt-5.4:latest_v1  ".to_owned());
+            assert_eq!(trimmed.as_ref().map(ModelName::as_str), Ok("openai/gpt-5.4:latest_v1"));
+            assert_eq!(
+                trimmed.as_ref().map(ToString::to_string).as_deref(),
+                Ok("openai/gpt-5.4:latest_v1")
+            );
+            assert_eq!(
+                ModelName::from_str("gpt-5.4").as_ref().map(ModelName::as_str),
+                Ok("gpt-5.4")
+            );
+            assert_eq!(
+                ModelName::try_from("gpt-5.4").as_ref().map(ModelName::as_str),
+                Ok("gpt-5.4")
+            );
+            let max = "a".repeat(128);
+            assert_eq!(
+                ModelName::try_new(max.clone()).as_ref().map(ModelName::as_str),
+                Ok(max.as_str())
+            );
+
+            for bad in [
+                String::new(),
+                "   ".to_owned(),
+                "a".repeat(129),
+                "bad model".to_owned(),
+                "bad@model".to_owned(),
+            ] {
+                let err = ModelName::try_new(bad);
+                assert!(err.as_ref().is_err_and(|e| !e.to_string().is_empty()));
+            }
+            assert!(schemars::schema_for!(ModelName).as_object().is_some());
+        }
+    }
+
+    mod timeout_secs {
+        use super::*;
+
+        #[test]
+        fn validates_inclusive_range_1_to_600() {
+            let min = TimeoutSecs::const_new::<1>();
+            let max = TimeoutSecs::const_new::<600>();
+            assert_eq!(min.into_inner(), 1);
+            assert_eq!(max.into_inner(), 600);
+            assert_eq!(min.to_string(), "1");
+            assert_eq!(TimeoutSecs::from_str("60").map(TimeoutSecs::into_inner), Ok(60));
+            assert_eq!(TimeoutSecs::try_from(60u16).map(TimeoutSecs::into_inner), Ok(60));
+            assert_eq!(
+                TimeoutSecs::try_new(DEFAULT_TIMEOUT_SECS).map(TimeoutSecs::into_inner),
+                Ok(60)
+            );
+            assert!(TimeoutSecs::try_new(0).as_ref().is_err_and(|e| !e.to_string().is_empty()));
+            assert!(TimeoutSecs::try_new(601).as_ref().is_err_and(|e| !e.to_string().is_empty()));
+            assert!(TimeoutSecs::from_str("not-a-num").is_err());
+            assert!(schemars::schema_for!(TimeoutSecs).as_object().is_some());
+        }
+    }
+
+    mod open_responses_config {
+        use super::*;
+
+        #[test]
+        fn constructs_config_round_trips_json_and_redacts_bearer_token_in_debug() {
+            let built = EndpointUrl::from_str("https://api.example.com/v1")
+                .ok()
+                .zip(ModelName::from_str("gpt-5.4").ok())
+                .map(|(url, model)| {
+                    let base = OpenResponsesConfig::new(url, model);
+                    assert_eq!(base.timeout_secs.into_inner(), DEFAULT_TIMEOUT_SECS);
+                    assert_eq!(base.bearer_token, None);
+                    assert_eq!(base.instructions, None);
+
+                    let without_token_debug = format!("{base:?}");
+                    assert!(without_token_debug.contains("bearer_token: None"));
+
+                    let configured = base
+                        .with_bearer_token("sk-super-secret-token-999")
+                        .with_timeout_secs(TimeoutSecs::const_new::<30>())
+                        .with_instructions("Return strict JSON.");
+                    assert_eq!(configured.timeout_secs.into_inner(), 30);
+                    assert_eq!(
+                        configured.bearer_token.as_deref(),
+                        Some("sk-super-secret-token-999")
+                    );
+                    assert_eq!(configured.instructions.as_deref(), Some("Return strict JSON."));
+
+                    let debug_text = format!("{configured:?}");
+                    assert!(!debug_text.contains("sk-super-secret-token-999"));
+                    assert!(debug_text.contains("<redacted>"));
+
+                    let encoded = serde_json::to_string(&configured).ok();
+                    assert_eq!(
+                        encoded
+                            .as_deref()
+                            .and_then(|s| serde_json::from_str::<OpenResponsesConfig>(s).ok()),
+                        Some(configured)
+                    );
+
+                    // Default timeout when omitted in JSON.
+                    let minimal = serde_json::from_str::<OpenResponsesConfig>(
+                        r#"{"base_url":"http://127.0.0.1:8080","model":"gpt-5.4"}"#,
+                    );
+                    assert_eq!(
+                        minimal.as_ref().map(|cfg| cfg.timeout_secs.into_inner()).ok(),
+                        Some(DEFAULT_TIMEOUT_SECS)
+                    );
+                    assert!(
+                        serde_json::from_str::<OpenResponsesConfig>(
+                            r#"{"base_url":"http://127.0.0.1:8080","model":"gpt-5.4","extra":1}"#
+                        )
+                        .is_err()
+                    );
+                    assert!(serde_json::from_str::<OpenResponsesConfig>("{}").is_err());
+                    assert!(
+                        serde_json::from_str::<OpenResponsesConfig>(
+                            r#"{"base_url":"http://127.0.0.1:8080"}"#
+                        )
+                        .is_err()
+                    );
+                    assert!(serde_json::from_str::<ModelName>("\"gpt-5.4\"").is_ok());
+                    assert!(serde_json::from_str::<ModelName>("123").is_err());
+                    assert!(serde_json::from_str::<EndpointUrl>("123").is_err());
+                });
+            assert_eq!(built, Some(()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use proptest::prelude::*;
+    use verin::Predicate;
+
+    use super::{EndpointUrl, HttpScheme, ModelName, OpenResponsesConfig, TimeoutSecs};
+
+    mod http_scheme {
+        use super::*;
+
+        mod predicate {
+            use super::*;
+
+            mod check {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn accepts_valid_http_and_https_urls(
+                        https in any::<bool>(),
+                        host in "[a-z0-9.-]{1,24}",
+                        path in "[a-z0-9/_-]{0,24}",
+                    ) {
+                        let scheme = if https { "https://" } else { "http://" };
+                        let url = if path.is_empty() {
+                            format!("{scheme}{host}")
+                        } else {
+                            format!("{scheme}{host}/{path}")
+                        };
+                        prop_assert_eq!(HttpScheme::check(&url), Ok(()));
+                    }
+                }
+            }
+        }
+    }
+
+    mod endpoint_url {
+        use super::*;
+
+        mod responses_url {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn always_ends_with_single_slash_responses(
+                    https in any::<bool>(),
+                    host in "[a-z0-9.-]{1,20}",
+                    slashes in 0usize..=4,
+                ) {
+                    let scheme = if https { "https://" } else { "http://" };
+                    let suffix = "/".repeat(slashes);
+                    let raw = format!("{scheme}{host}/v1{suffix}");
+                    if let Ok(url) = EndpointUrl::try_new(raw) {
+                        let computed = url.responses_url();
+                        prop_assert_eq!(computed, format!("{scheme}{host}/v1/responses"));
+                    }
+                }
+            }
+        }
+    }
+
+    mod model_name {
+        use super::*;
+
+        fn is_allowed_byte(byte: u8) -> bool {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':' | b'/')
+        }
+
+        proptest! {
+            #[test]
+            fn try_new_matches_trimmed_alphabet_and_bounds(raw in "[A-Za-z0-9._:/@ \\t-]{0,140}") {
+                let trimmed = raw.trim_ascii().to_owned();
+                let expected_ok = !trimmed.is_empty()
+                    && trimmed.len() <= 128
+                    && trimmed.bytes().all(is_allowed_byte);
+                let result = ModelName::try_new(raw);
+                prop_assert_eq!(result.is_ok(), expected_ok);
+                if let Ok(name) = result {
+                    prop_assert_eq!(name.as_str(), trimmed.as_str());
+                }
+            }
+        }
+    }
+
+    mod timeout_secs {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn try_new_matches_inclusive_range(raw in any::<u16>()) {
+                let expected_ok = (1..=600).contains(&raw);
+                prop_assert_eq!(TimeoutSecs::try_new(raw).is_ok(), expected_ok);
+            }
+        }
+    }
+
+    mod open_responses_config {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn debug_never_exposes_non_empty_bearer_token(
+                secret in "tok-[a-zA-Z0-9]{8,24}",
+            ) {
+                if let (Ok(url), Ok(model)) = (
+                    EndpointUrl::try_new("https://api.example.com/v1".to_owned()),
+                    ModelName::try_new("gpt-5.4".to_owned()),
+                ) {
+                    let cfg = OpenResponsesConfig::new(url, model).with_bearer_token(secret.clone());
+                    let rendered = format!("{cfg:?}");
+                    prop_assert!(!rendered.contains(&secret));
+                    prop_assert!(rendered.contains("<redacted>"));
+                }
+            }
+        }
+    }
+}

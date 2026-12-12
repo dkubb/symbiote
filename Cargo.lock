@@ -312,6 +312,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "symbiote-adapter-llm"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "schemars",
+ "serde",
+ "serde_json",
+ "verin",
+]
+
+[[package]]
 name = "symbiote-atlas"
 version = "0.0.0"
 dependencies = [
