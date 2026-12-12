@@ -815,10 +815,14 @@ tasks:
 - id: T-VERIFY-AST-AND-MUTATION-GAPS
   title: Replace substring Verus opt-in check, cover all 16 plan metadata states, and close five test mutation gaps
   description: 'Astra Verin-Comparison Ledger (/private/tmp/symbiote-verin-ledger.5jVGLcFX) + Codex Pass 11 & 12 follow-ups: (1) replace literal substring scanning in xtask/src/verify_checks.rs:1305 with syntax-aware Verin attribute detection so qualified/imported/aliased verin::domain cannot evade and comments/strings do not false-positive; (2) use independent generator bits in crates/symbiote-plan/src/graph.rs:440 to cover all 16/16 legal metadata combinations with a fixed support check; (3) close all five mutation-survivor gaps: scheduler multiset preservation on >5 jobs (plan.rs:1086), unconditional Ok assertion on 7-task in-bounds plan compilation (compile.rs:980), 253/254/255 joined-branch boundary tests in atlas (combinators.rs:1120), 1xx-5xx non-2xx statuses and independent 408 oracle in adapter-llm (worker.rs:1353), and exact JSON null/shape assertions in plan_runner progress proptest (plan_runner.rs:2931); (4) Codex Pass 11: cap Vec::with_capacity(count.min(usize::from(max_id))) in symbiote-petri/src/proofs.rs allocate_fresh_u16_ids; run optional serde/schemars workspace tests in cargo xtask test/ci; strengthen CompiledBudget serde asymmetric boundary fixtures, targeted MissingTask proptest generator, and compiled_budget::try_new RTI module nesting; (5) Codex Pass 12: tighten conditional if-let-Ok setup checks in apps/symbiote/src/{lib.rs,plan_runner.rs} malformed-plan tests and assert attempt==1 on non-AlreadyExists base errors in symbiote-sim/src/file_store_chaos.rs.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: active
+  assignee: antigravity:worker-verify-ast-mutation
   depends_on:
   - T-DEPS-UPDATE-VERIN
+  git_branch: dkubb/fix/verify-ast-mutation-gaps
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-verify-ast-mutation
+  git_base_revision: 4fe679f07462a026fc4e31fd48c336e94eee12fd
+  git_head_revision: 4fe679f07462a026fc4e31fd48c336e94eee12fd
 - id: T-VERIFY-RATCHET
   title: Add SDLC mechanical checks to xtask verify and fix cargo-deny
   description: 'Maturity: publishable. Promote overnight SDLC ratchet candidates into xtask verify: glossary forbidden-synonym check parsed from spec/GLOSSARY.md, OSS hardcoded personal-path check (/Users/, /home/), Verus cross-crate feature-forwarding check, mod-tests-before-proptests check, and fix .cargo/deny.toml so cargo xtask deny passes green.'
