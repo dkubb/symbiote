@@ -61,6 +61,30 @@ impl CausalDepth {
     pub const MAX: Self = Self::const_new::<65_535>();
 }
 
+/// Diagnostic-only wall-clock wrapper accepted on `Proposal` metadata.
+///
+/// Admission drops this value before minting an `Accepted` fact so wall-clock
+/// time never enters semantic state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, verin::Value)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DiagnosticTimestamp(u64);
+
+impl DiagnosticTimestamp {
+    /// Wrap a raw diagnostic wall-clock reading in nanoseconds.
+    #[inline]
+    #[must_use]
+    pub const fn new(epoch_nanos: u64) -> Self {
+        Self(epoch_nanos)
+    }
+
+    /// Return the raw diagnostic wall-clock reading in nanoseconds.
+    #[inline]
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
 verin::verus! {
     impl ProducerId {
         /// Return the underlying raw `u16` value in `1..=65535`.
