@@ -524,6 +524,10 @@ where
         alloc::borrow::Cow::Borrowed("Transition")
     }
 
+    fn schema_id() -> alloc::borrow::Cow<'static, str> {
+        RawTransition::<A, G>::schema_id()
+    }
+
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         RawTransition::<A, G>::json_schema(generator)
     }
@@ -571,6 +575,10 @@ where
 {
     fn schema_name() -> alloc::borrow::Cow<'static, str> {
         alloc::borrow::Cow::Borrowed("PetriNet")
+    }
+
+    fn schema_id() -> alloc::borrow::Cow<'static, str> {
+        RawPetriNet::<A, G>::schema_id()
     }
 
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {

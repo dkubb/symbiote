@@ -417,6 +417,10 @@ where
         alloc::borrow::Cow::Borrowed("WorkflowNet")
     }
 
+    fn schema_id() -> alloc::borrow::Cow<'static, str> {
+        RawWorkflowNet::<A, G>::schema_id()
+    }
+
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         RawWorkflowNet::<A, G>::json_schema(generator)
     }

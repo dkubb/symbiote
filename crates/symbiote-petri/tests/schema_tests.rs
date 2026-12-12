@@ -1,0 +1,357 @@
+//! Regression tests for generic `JsonSchema` identity and schema closure in `symbiote-petri`.
+
+#![forbid(unsafe_code)]
+#![cfg(feature = "schemars")]
+
+use schemars::JsonSchema;
+use serde_json::{Map, Value, json};
+use symbiote_petri::{GuardTag, PetriNet, Transition, WorkflowNet};
+
+fn resolve_def<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
+    let name = reference.strip_prefix("#/$defs/")?;
+    root.get("$defs")?.get(name)
+}
+
+fn type_matches(value: &Value, expected: &str) -> bool {
+    match expected {
+        "null" => value.is_null(),
+        "boolean" => value.is_boolean(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "number" => value.is_number(),
+        "string" => value.is_string(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        _ => false,
+    }
+}
+
+fn validate_array(root: &Value, obj: &Map<String, Value>, arr: &[Value]) -> bool {
+    if let Some(min_items) = obj.get("minItems").and_then(Value::as_u64)
+        && (arr.len() as u64) < min_items
+    {
+        return false;
+    }
+    if let Some(max_items) = obj.get("maxItems").and_then(Value::as_u64)
+        && (arr.len() as u64) > max_items
+    {
+        return false;
+    }
+    let prefix = obj.get("prefixItems").and_then(Value::as_array);
+    for (idx, item) in arr.iter().enumerate() {
+        if let Some(prefix_schema) = prefix.and_then(|list| list.get(idx)) {
+            if !validate_against(root, prefix_schema, item) {
+                return false;
+            }
+        } else if let Some(items_schema) = obj.get("items")
+            && !validate_against(root, items_schema, item)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_object(root: &Value, obj: &Map<String, Value>, map: &Map<String, Value>) -> bool {
+    if let Some(required) = obj.get("required").and_then(Value::as_array) {
+        for req in required.iter().filter_map(Value::as_str) {
+            if !map.contains_key(req) {
+                return false;
+            }
+        }
+    }
+    let props = obj.get("properties").and_then(Value::as_object);
+    let additional = obj.get("additionalProperties");
+    for (key, val) in map {
+        if let Some(prop_schema) = props.and_then(|p| p.get(key)) {
+            if !validate_against(root, prop_schema, val) {
+                return false;
+            }
+        } else if let Some(add_schema) = additional
+            && !validate_against(root, add_schema, val)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_scalars(obj: &Map<String, Value>, instance: &Value) -> bool {
+    if let Some(ty) = obj.get("type") {
+        let matched = match ty {
+            Value::String(single) => type_matches(instance, single),
+            Value::Array(items) => {
+                items.iter().filter_map(Value::as_str).any(|t| type_matches(instance, t))
+            }
+            _ => false,
+        };
+        if !matched {
+            return false;
+        }
+    }
+    if let Some(const_val) = obj.get("const")
+        && instance != const_val
+    {
+        return false;
+    }
+    if let Some(enum_vals) = obj.get("enum").and_then(Value::as_array)
+        && !enum_vals.iter().any(|candidate| candidate == instance)
+    {
+        return false;
+    }
+    if let Some(n) = instance.as_f64() {
+        if let Some(min) = obj.get("minimum").and_then(Value::as_f64)
+            && n < min
+        {
+            return false;
+        }
+        if let Some(max) = obj.get("maximum").and_then(Value::as_f64)
+            && n > max
+        {
+            return false;
+        }
+    }
+    if let Some(s) = instance.as_str() {
+        let len = s.chars().count() as u64;
+        if let Some(min_len) = obj.get("minLength").and_then(Value::as_u64)
+            && len < min_len
+        {
+            return false;
+        }
+        if let Some(max_len) = obj.get("maxLength").and_then(Value::as_u64)
+            && len > max_len
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_against(root: &Value, schema: &Value, instance: &Value) -> bool {
+    if let Some(allowed) = schema.as_bool() {
+        return allowed;
+    }
+    let Some(obj) = schema.as_object() else {
+        return false;
+    };
+
+    if let Some(reference) = obj.get("$ref").and_then(Value::as_str) {
+        let Some(target) = resolve_def(root, reference) else {
+            return false;
+        };
+        if !validate_against(root, target, instance) {
+            return false;
+        }
+    }
+    if !validate_scalars(obj, instance) {
+        return false;
+    }
+    if let Some(one_of) = obj.get("oneOf").and_then(Value::as_array)
+        && one_of.iter().filter(|branch| validate_against(root, branch, instance)).count() != 1
+    {
+        return false;
+    }
+    if let Some(any_of) = obj.get("anyOf").and_then(Value::as_array)
+        && !any_of.iter().any(|branch| validate_against(root, branch, instance))
+    {
+        return false;
+    }
+    if let Some(all_of) = obj.get("allOf").and_then(Value::as_array)
+        && !all_of.iter().all(|branch| validate_against(root, branch, instance))
+    {
+        return false;
+    }
+    if let Some(arr) = instance.as_array()
+        && !validate_array(root, obj, arr)
+    {
+        return false;
+    }
+    if let Some(map) = instance.as_object()
+        && !validate_object(root, obj, map)
+    {
+        return false;
+    }
+    true
+}
+
+fn validate_schema(schema: &schemars::Schema, instance: &Value) -> bool {
+    let root = schema.as_value();
+    validate_against(root, root, instance)
+}
+
+fn sample_transition_json(action: &Value, guard: &Value) -> Value {
+    json!({
+        "id": 1,
+        "inputs": [{"place": 1, "kind": "dependency", "guard": guard}],
+        "outputs": [2],
+        "body": {"Atomic": action}
+    })
+}
+
+fn sample_petri_net_json(action: &Value, guard: &Value) -> Value {
+    json!({
+        "places": [1, 2],
+        "transitions": [sample_transition_json(action, guard)]
+    })
+}
+
+fn sample_workflow_json(action: &Value, guard: &Value) -> Value {
+    json!({
+        "net": sample_petri_net_json(action, guard),
+        "entry": 1,
+        "exit": 2,
+        "terminals": []
+    })
+}
+
+#[test]
+fn generic_petri_types_have_distinct_schema_ids_across_action_and_guard_params() {
+    assert_ne!(
+        <Transition<String, GuardTag> as JsonSchema>::schema_id(),
+        <Transition<u16, GuardTag> as JsonSchema>::schema_id()
+    );
+    assert_ne!(
+        <Transition<u16, GuardTag> as JsonSchema>::schema_id(),
+        <Transition<u16, bool> as JsonSchema>::schema_id()
+    );
+
+    assert_ne!(
+        <PetriNet<String, GuardTag> as JsonSchema>::schema_id(),
+        <PetriNet<u16, GuardTag> as JsonSchema>::schema_id()
+    );
+    assert_ne!(
+        <PetriNet<u16, GuardTag> as JsonSchema>::schema_id(),
+        <PetriNet<u16, bool> as JsonSchema>::schema_id()
+    );
+
+    assert_ne!(
+        <WorkflowNet<String, GuardTag> as JsonSchema>::schema_id(),
+        <WorkflowNet<u16, GuardTag> as JsonSchema>::schema_id()
+    );
+    assert_ne!(
+        <WorkflowNet<u16, GuardTag> as JsonSchema>::schema_id(),
+        <WorkflowNet<u16, bool> as JsonSchema>::schema_id()
+    );
+}
+
+#[test]
+fn mixed_transition_pairs_generate_distinct_defs_and_validate_both_orders() {
+    let str_tr = sample_transition_json(&json!("work"), &json!(null));
+    let num_tr = sample_transition_json(&json!(7), &json!(null));
+
+    let str_first = schemars::schema_for!((Transition<String>, Transition<u16>));
+    let prefix = str_first.as_value().get("prefixItems").and_then(Value::as_array);
+    assert_eq!(prefix.map(Vec::len), Some(2));
+    assert_ne!(
+        prefix.and_then(|p| p.first()).and_then(|s| s.get("$ref")),
+        prefix.and_then(|p| p.get(1)).and_then(|s| s.get("$ref")),
+    );
+    assert!(validate_schema(&str_first, &json!([str_tr, num_tr])));
+    assert!(!validate_schema(&str_first, &json!([str_tr, str_tr])));
+    assert!(!validate_schema(&str_first, &json!([num_tr, num_tr])));
+
+    let num_first = schemars::schema_for!((Transition<u16>, Transition<String>));
+    assert!(validate_schema(&num_first, &json!([num_tr, str_tr])));
+    assert!(!validate_schema(&num_first, &json!([num_tr, num_tr])));
+    assert!(!validate_schema(&num_first, &json!([str_tr, str_tr])));
+
+    let guard_pair = schemars::schema_for!((Transition<u16, GuardTag>, Transition<u16, bool>));
+    let tag_tr = sample_transition_json(&json!(7), &json!(1));
+    let bool_tr = sample_transition_json(&json!(7), &json!(true));
+    assert!(validate_schema(&guard_pair, &json!([tag_tr, bool_tr])));
+    assert!(!validate_schema(&guard_pair, &json!([tag_tr, tag_tr])));
+    assert!(!validate_schema(&guard_pair, &json!([bool_tr, bool_tr])));
+
+    #[cfg(feature = "serde")]
+    {
+        type StrNum = (Transition<String>, Transition<u16>);
+        type NumStr = (Transition<u16>, Transition<String>);
+        type GuardMix = (Transition<u16, GuardTag>, Transition<u16, bool>);
+        assert!(serde_json::from_value::<StrNum>(json!([str_tr, num_tr])).is_ok());
+        assert!(serde_json::from_value::<StrNum>(json!([str_tr, str_tr])).is_err());
+        assert!(serde_json::from_value::<NumStr>(json!([num_tr, str_tr])).is_ok());
+        assert!(serde_json::from_value::<GuardMix>(json!([tag_tr, bool_tr])).is_ok());
+        assert!(serde_json::from_value::<GuardMix>(json!([tag_tr, tag_tr])).is_err());
+    }
+}
+
+#[test]
+fn mixed_petri_net_pairs_generate_distinct_defs_and_validate_both_orders() {
+    let str_net = sample_petri_net_json(&json!("work"), &json!(null));
+    let num_net = sample_petri_net_json(&json!(7), &json!(null));
+
+    let str_first = schemars::schema_for!((PetriNet<String>, PetriNet<u16>));
+    let prefix = str_first.as_value().get("prefixItems").and_then(Value::as_array);
+    assert_eq!(prefix.map(Vec::len), Some(2));
+    assert_ne!(
+        prefix.and_then(|p| p.first()).and_then(|s| s.get("$ref")),
+        prefix.and_then(|p| p.get(1)).and_then(|s| s.get("$ref")),
+    );
+    assert!(validate_schema(&str_first, &json!([str_net, num_net])));
+    assert!(!validate_schema(&str_first, &json!([str_net, str_net])));
+    assert!(!validate_schema(&str_first, &json!([num_net, num_net])));
+
+    let num_first = schemars::schema_for!((PetriNet<u16>, PetriNet<String>));
+    assert!(validate_schema(&num_first, &json!([num_net, str_net])));
+    assert!(!validate_schema(&num_first, &json!([num_net, num_net])));
+    assert!(!validate_schema(&num_first, &json!([str_net, str_net])));
+
+    let guard_pair = schemars::schema_for!((PetriNet<u16, GuardTag>, PetriNet<u16, bool>));
+    let tag_net = sample_petri_net_json(&json!(7), &json!(1));
+    let bool_net = sample_petri_net_json(&json!(7), &json!(true));
+    assert!(validate_schema(&guard_pair, &json!([tag_net, bool_net])));
+    assert!(!validate_schema(&guard_pair, &json!([tag_net, tag_net])));
+    assert!(!validate_schema(&guard_pair, &json!([bool_net, bool_net])));
+
+    #[cfg(feature = "serde")]
+    {
+        type StrNum = (PetriNet<String>, PetriNet<u16>);
+        type NumStr = (PetriNet<u16>, PetriNet<String>);
+        type GuardMix = (PetriNet<u16, GuardTag>, PetriNet<u16, bool>);
+        assert!(serde_json::from_value::<StrNum>(json!([str_net, num_net])).is_ok());
+        assert!(serde_json::from_value::<StrNum>(json!([str_net, str_net])).is_err());
+        assert!(serde_json::from_value::<NumStr>(json!([num_net, str_net])).is_ok());
+        assert!(serde_json::from_value::<GuardMix>(json!([tag_net, bool_net])).is_ok());
+        assert!(serde_json::from_value::<GuardMix>(json!([tag_net, tag_net])).is_err());
+    }
+}
+
+#[test]
+fn mixed_workflow_net_pairs_generate_distinct_defs_and_validate_both_orders() {
+    let str_wf = sample_workflow_json(&json!("work"), &json!(null));
+    let num_wf = sample_workflow_json(&json!(7), &json!(null));
+
+    let str_first = schemars::schema_for!((WorkflowNet<String>, WorkflowNet<u16>));
+    let prefix = str_first.as_value().get("prefixItems").and_then(Value::as_array);
+    assert_eq!(prefix.map(Vec::len), Some(2));
+    assert_ne!(
+        prefix.and_then(|p| p.first()).and_then(|s| s.get("$ref")),
+        prefix.and_then(|p| p.get(1)).and_then(|s| s.get("$ref")),
+    );
+    assert!(validate_schema(&str_first, &json!([str_wf, num_wf])));
+    assert!(!validate_schema(&str_first, &json!([str_wf, str_wf])));
+    assert!(!validate_schema(&str_first, &json!([num_wf, num_wf])));
+
+    let num_first = schemars::schema_for!((WorkflowNet<u16>, WorkflowNet<String>));
+    assert!(validate_schema(&num_first, &json!([num_wf, str_wf])));
+    assert!(!validate_schema(&num_first, &json!([num_wf, num_wf])));
+    assert!(!validate_schema(&num_first, &json!([str_wf, str_wf])));
+
+    let guard_pair = schemars::schema_for!((WorkflowNet<u16, GuardTag>, WorkflowNet<u16, bool>));
+    let tag_wf = sample_workflow_json(&json!(7), &json!(1));
+    let bool_wf = sample_workflow_json(&json!(7), &json!(true));
+    assert!(validate_schema(&guard_pair, &json!([tag_wf, bool_wf])));
+    assert!(!validate_schema(&guard_pair, &json!([tag_wf, tag_wf])));
+    assert!(!validate_schema(&guard_pair, &json!([bool_wf, bool_wf])));
+
+    #[cfg(feature = "serde")]
+    {
+        type StrNum = (WorkflowNet<String>, WorkflowNet<u16>);
+        type NumStr = (WorkflowNet<u16>, WorkflowNet<String>);
+        type GuardMix = (WorkflowNet<u16, GuardTag>, WorkflowNet<u16, bool>);
+        assert!(serde_json::from_value::<StrNum>(json!([str_wf, num_wf])).is_ok());
+        assert!(serde_json::from_value::<StrNum>(json!([str_wf, str_wf])).is_err());
+        assert!(serde_json::from_value::<NumStr>(json!([num_wf, str_wf])).is_ok());
+        assert!(serde_json::from_value::<GuardMix>(json!([tag_wf, bool_wf])).is_ok());
+        assert!(serde_json::from_value::<GuardMix>(json!([tag_wf, tag_wf])).is_err());
+    }
+}
