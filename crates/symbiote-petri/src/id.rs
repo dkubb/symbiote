@@ -7,13 +7,20 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PlaceId(u16);
 
+/// Bounded identifier for a `Transition` inside a `PetriNet`.
+///
+/// Valid values lie in `1..=4096`.
+#[verin::domain(1..=4096)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TransitionId(u16);
+
 #[cfg(test)]
 mod tests {
     use core::str::FromStr;
 
     use proptest::prelude::*;
 
-    use super::PlaceId;
+    use super::{PlaceId, TransitionId};
 
     #[test]
     fn place_id_accepts_bounds_and_rejects_outside() {
@@ -31,11 +38,33 @@ mod tests {
         assert!(PlaceId::try_new(4097).is_err());
     }
 
+    #[test]
+    fn transition_id_accepts_bounds_and_rejects_outside() {
+        let min = TransitionId::const_new::<1>();
+        let max = TransitionId::const_new::<4096>();
+        assert_eq!(*min.as_inner(), 1);
+        assert_eq!(TransitionId::try_new(1), Ok(min));
+        assert_eq!(TransitionId::try_new(4096), Ok(max));
+        assert_eq!(TransitionId::try_from(1u16), Ok(min));
+        assert_eq!(TransitionId::from_str("1"), Ok(min));
+        assert!(TransitionId::from_str("0").is_err());
+        assert!(TransitionId::from_str("bad").is_err());
+        assert_eq!(max.into_inner(), 4096);
+        assert!(TransitionId::try_new(0).is_err());
+        assert!(TransitionId::try_new(4097).is_err());
+    }
+
     proptest! {
         #[test]
         fn place_id_matches_range(raw in any::<u16>()) {
             let expected_ok = (1..=4096).contains(&raw);
             assert_eq!(PlaceId::try_new(raw).is_ok(), expected_ok);
+        }
+
+        #[test]
+        fn transition_id_matches_range(raw in any::<u16>()) {
+            let expected_ok = (1..=4096).contains(&raw);
+            assert_eq!(TransitionId::try_new(raw).is_ok(), expected_ok);
         }
     }
 }
