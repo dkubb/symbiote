@@ -1,0 +1,12 @@
+//! Constrained Colored Petri Net and hierarchical `WorkflowNet` foundation.
+//!
+//! This Tier 0 library models bounded identifiers, conflict-resolved Petri
+//! nets, scoped hierarchical workflow nets, non-FIFO receipt markings, and
+//! safe immutable splicing without depending on upper harness crates.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+mod id;
+
+pub use crate::id::PlaceId;
