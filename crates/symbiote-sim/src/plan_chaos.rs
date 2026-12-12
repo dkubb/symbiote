@@ -182,39 +182,99 @@ pub fn render_task_graph_yaml(task_graph: &TaskGraph, seed: u64) -> String {
     out
 }
 
+fn escape_single_quoted(raw: &str) -> String {
+    raw.replace('\'', "''")
+}
+
+fn escape_double_quoted(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn is_safe_plain_scalar(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.starts_with([
+            '\'', '"', '|', '>', '[', '{', '&', '*', '!', '?', '-', ':', '#', '%', '@', '`',
+        ])
+        && !raw.contains(": ")
+        && !raw.contains(" #")
+        && !raw.ends_with(':')
+        && !raw.contains('\n')
+}
+
 fn render_task_title(out: &mut String, title: &str, idx: usize, rng: &mut SimRng) {
-    match (idx + rng.next_usize_below(4)) % 4 {
-        0 => {
-            let _ = writeln!(out, "    title: {title}");
-        }
-        1 => {
-            let _ = writeln!(out, "    title: '{title}' # single quoted");
-        }
-        2 => {
-            let _ = writeln!(out, "    title: \"{title}\" # double quoted");
-        }
-        _ => {
-            let _ = writeln!(out, "    title:");
-            let _ = writeln!(out, "      \"{title}\"");
-        }
+    let choice = (idx + rng.next_usize_below(4)) % 4;
+    if choice == 0 && is_safe_plain_scalar(title) {
+        let _ = writeln!(out, "    title: {title}");
+    } else if choice == 1 && !title.contains('\n') {
+        let _ = writeln!(out, "    title: '{}' # single quoted", escape_single_quoted(title));
+    } else if choice == 2 {
+        let _ = writeln!(out, "    title: \"{}\" # double quoted", escape_double_quoted(title));
+    } else {
+        let _ = writeln!(out, "    title:");
+        let _ = writeln!(out, "      \"{}\"", escape_double_quoted(title));
     }
 }
 
 fn render_task_description(out: &mut String, desc: &str, idx: usize, rng: &mut SimRng) {
-    let headers = ["|", "|-", "|+", ">", ">-", ">+", "|2", ">2"];
-    let header = headers[(idx + rng.next_usize_below(headers.len())) % headers.len()];
+    // Use lossless literal block scalars (`|` / `|-` / `|+` / `|2`) so full
+    // `TaskGraph` round-trip equality (`parsed == original`) holds exactly.
+    let has_leading_space = desc.lines().next().is_some_and(|l| l.starts_with(' '));
+    let header = if has_leading_space {
+        "|2"
+    } else {
+        let headers = ["|", "|-", "|+", "|2"];
+        headers[(idx + rng.next_usize_below(headers.len())) % headers.len()]
+    };
     let _ = writeln!(out, "    description: {header}");
-    for (line_idx, line) in desc.lines().enumerate() {
-        if line_idx == 1 && header.starts_with('>') {
-            let _ = writeln!(out);
-            let _ = writeln!(out, "        {line}");
-        } else {
-            let _ = writeln!(out, "      {line}");
-        }
+    for line in desc.lines() {
+        let _ = writeln!(out, "      {line}");
     }
     if header.ends_with('+') {
         let _ = writeln!(out);
     }
+}
+
+fn verify_folded_block_scalar_fixtures() -> bool {
+    let fixtures: [(&str, &str); 4] = [
+        (
+            "tasks:\n  - id: T-FOLD-1\n    title: Folded clip\n    status: pending\n    description: >\n      alpha\n      beta\n",
+            "alpha beta",
+        ),
+        (
+            "tasks:\n  - id: T-FOLD-2\n    title: Folded strip paragraph\n    status: pending\n    description: >-\n      para one\n\n      para two\n",
+            "para one\npara two",
+        ),
+        (
+            "tasks:\n  - id: T-FOLD-3\n    title: Folded keep with code\n    status: pending\n    description: >+\n      intro\n        indented line\n      outro\n\n",
+            "intro\n  indented line\noutro",
+        ),
+        (
+            "tasks:\n  - id: T-FOLD-4\n    title: Folded explicit indent\n    status: pending\n    description: >2\n      first\n      second\n",
+            "first second",
+        ),
+    ];
+    for (yaml, expected_desc) in fixtures {
+        let Ok(parsed) = TaskGraph::from_str(yaml) else {
+            return false;
+        };
+        let actual_desc =
+            parsed.tasks().first().and_then(|t| t.description()).map(TaskDescription::as_str);
+        if actual_desc != Some(expected_desc) {
+            return false;
+        }
+    }
+    true
 }
 
 fn render_audit_metadata(out: &mut String, deps: &[TaskId], status: TaskStatus, rng: &mut SimRng) {
@@ -612,8 +672,15 @@ pub fn run_plan_to_petri_chaos(seed: u64) -> Result<PlanChaosReport, SimError> {
         .map_err(|_| SimError::Oracle(OracleError::StateMismatch { field: "plan_yaml_parse" }))?;
     let from_yaml = TaskGraph::from_yaml(&plan_yaml)
         .map_err(|_| SimError::Oracle(OracleError::StateMismatch { field: "plan_from_yaml" }))?;
-    if parsed != from_yaml || parsed.len() != graph.len() {
-        return Err(SimError::Oracle(OracleError::StateMismatch { field: "plan_yaml_task_count" }));
+    if parsed != graph || from_yaml != graph {
+        return Err(SimError::Oracle(OracleError::StateMismatch {
+            field: "plan_yaml_round_trip_equality",
+        }));
+    }
+    if !verify_folded_block_scalar_fixtures() {
+        return Err(SimError::Oracle(OracleError::StateMismatch {
+            field: "plan_folded_block_scalar_fixtures",
+        }));
     }
 
     let (yaml_faults_rejected, graph_faults_rejected) =
@@ -754,6 +821,22 @@ mod tests {
             assert!(total_store_faults > 0);
             assert!(total_refused > 0);
         }
+
+        #[test]
+        fn round_trip_equality_detects_single_field_title_mutation() {
+            let graph = super::super::generate_random_task_graph(7);
+            assert!(graph.is_some());
+            if let Some(original) = graph {
+                let yaml = super::super::render_task_graph_yaml(&original, 7);
+                let parsed: Result<symbiote_plan::TaskGraph, _> = yaml.parse();
+                assert_eq!(parsed.as_ref().ok(), Some(&original));
+
+                let mutated = yaml.replacen("Plan task 0", "Mutated task 0", 1);
+                assert_ne!(mutated, yaml);
+                let mutated_parsed: Result<symbiote_plan::TaskGraph, _> = mutated.parse();
+                assert!(mutated_parsed.as_ref().is_ok_and(|g| g != &original));
+            }
+        }
     }
 }
 
@@ -794,7 +877,7 @@ mod proptests {
                     let parsed: Result<symbiote_plan::TaskGraph, _> = yaml.parse();
                     prop_assert!(parsed.is_ok(), "generated yaml failed parse: {parsed:?}");
                     if let Ok(parsed_graph) = parsed {
-                        prop_assert_eq!(parsed_graph.len(), graph.len());
+                        prop_assert_eq!(&parsed_graph, &graph);
                         let filtered = parsed_graph.filter(filter);
                         let compiled = parsed_graph.compile(filter);
                         prop_assert_eq!(compiled.is_ok(), !filtered.is_empty());
@@ -820,7 +903,7 @@ mod proptests {
                 let parsed: Result<symbiote_plan::TaskGraph, _> = yaml.parse();
                 prop_assert!(parsed.is_ok(), "shared arb_task_graph yaml failed parse: {parsed:?}");
                 if let Ok(parsed_graph) = parsed {
-                    prop_assert_eq!(parsed_graph.len(), graph.len());
+                    prop_assert_eq!(&parsed_graph, &graph);
                     let compiled = parsed_graph.compile(filter);
                     prop_assert_eq!(compiled.is_ok(), !parsed_graph.filter(filter).is_empty());
                 }
