@@ -85,6 +85,32 @@ impl DiagnosticTimestamp {
     }
 }
 
+/// Payload contract that declares direct causal ancestors.
+///
+/// Every returned [`EventId`] must already exist in the `EventLog` before
+/// admission succeeds.
+///
+/// ```
+/// use symbiote_event_log::{CausalRecord, EventId};
+///
+/// struct Note {
+///     causes: Vec<EventId>,
+/// }
+///
+/// impl CausalRecord for Note {
+///     fn causes(&self) -> &[EventId] {
+///         &self.causes
+///     }
+/// }
+///
+/// let root = Note { causes: Vec::new() };
+/// assert!(root.causes().is_empty());
+/// ```
+pub trait CausalRecord {
+    /// Return the slice of direct causal ancestor identifiers.
+    fn causes(&self) -> &[EventId];
+}
+
 verin::verus! {
     impl ProducerId {
         /// Return the underlying raw `u16` value in `1..=65535`.
