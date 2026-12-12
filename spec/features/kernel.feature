@@ -130,3 +130,14 @@ Feature: Lowered Petri execution authority and replayable kernel state
       Then both calls succeed idempotently and resubmitting EventId 1:2 returns Refusal::RepeatedRejectedId
       When ExecutionState::restore_rejected is called with accepted EventId 1:1
       Then it returns KernelError::EventIdConflict without marking EventId 1:1 rejected
+
+  Rule: ExecutionView exposes direct read-only access to active scope WorkflowNets
+
+    @KERNEL-11
+    Scenario: Query active WorkflowNet for root, child, spliced, and unknown scopes
+      Given an unstarted ExecutionState
+      Then ExecutionView::scope_workflow returns None for ROOT_SCOPE_ID
+      When StartSession, EnterComposite, and AdmitSplice execute
+      Then ExecutionView::scope_workflow returns the active WorkflowNet for ROOT_SCOPE_ID and the child ScopeInstance
+      And ExecutionView::scope_workflow reflects the spliced WorkflowNet after AdmitSplice
+      And ExecutionView::scope_workflow returns None for an unknown ScopeInstanceId

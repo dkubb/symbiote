@@ -1939,3 +1939,68 @@ fn kernel_10_restore_rejected_enforces_idempotency_and_event_id_conflict() -> Te
     assert!(!replayed.event_log().contains_rejected(accepted_id));
     Ok(())
 }
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-11`).
+#[test]
+fn kernel_11_scope_workflow_exposes_active_root_child_and_spliced_nets() -> TestResult {
+    let g1 = GuardTag::const_new::<1>();
+    let ctx1 = ContextId::const_new::<1>();
+    let root_wf = full_scenario_workflow()?;
+    let splice_wf = single_atomic_workflow(CapabilityId::const_new::<88>(), None)?;
+    let mut d = Driver::new();
+    assert_eq!(d.state.view().scope_workflow(ROOT_SCOPE_ID), None);
+
+    d.start(1, root_wf.clone(), ctx1, g1)?;
+    assert_eq!(d.state.view().scope_workflow(ROOT_SCOPE_ID), Some(&root_wf));
+    assert_eq!(d.state.view().scope_workflow(ScopeInstanceId::const_new::<99>()), None);
+
+    d.run_atomic(
+        ROOT_SCOPE_ID,
+        JobId::const_new::<1>(),
+        TransitionId::const_new::<1>(),
+        vec![0],
+        g1,
+        ctx1,
+    )?;
+    let child_scope = ScopeInstanceId::const_new::<2>();
+    d.ok(Command::EnterComposite {
+        parent_scope: ROOT_SCOPE_ID,
+        child_scope,
+        transition: TransitionId::const_new::<2>(),
+        selected_indices: vec![0],
+        entry_context_id: ctx1,
+        entry_outcome: g1,
+    })?;
+    let expected_child = single_atomic_workflow(CapabilityId::const_new::<20>(), None)?;
+    assert_eq!(d.state.view().scope_workflow(child_scope), Some(&expected_child));
+
+    let j_splice = JobId::const_new::<2>();
+    d.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: j_splice,
+        transition: TransitionId::const_new::<3>(),
+        selected_indices: vec![0],
+    })?;
+    d.ok(Command::SubmitJob { job: j_splice })?;
+    d.ok(Command::MarkRunning { job: j_splice })?;
+    let res_ev = d
+        .ok(Command::ReportSuccess {
+            job: j_splice,
+            outcome: g1,
+            output_context_id: ctx1,
+            proposed_expansion: Some(splice_wf),
+        })?
+        .id();
+    let pre_splice_transitions =
+        d.state.view().scope_workflow(ROOT_SCOPE_ID).map(|wf| wf.net().transitions().len());
+    d.ok(Command::AdmitSplice {
+        scope: ROOT_SCOPE_ID,
+        source_result_event: res_ev,
+        new_revision: RevisionId::const_new::<2>(),
+    })?;
+    let post_splice_transitions =
+        d.state.view().scope_workflow(ROOT_SCOPE_ID).map(|wf| wf.net().transitions().len());
+    assert!(post_splice_transitions > pre_splice_transitions);
+    assert_eq!(d.state.view().scope_workflow(child_scope), Some(&expected_child));
+    Ok(())
+}

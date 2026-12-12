@@ -1506,6 +1506,16 @@ impl<'a> ExecutionView<'a> {
         self.state.scopes.get(&scope).map(|s| s.active_revision)
     }
 
+    /// Borrow the current active `WorkflowNet` for `scope`, if it exists.
+    #[inline]
+    #[must_use]
+    pub fn scope_workflow(
+        &self,
+        scope: ScopeInstanceId,
+    ) -> Option<&'a WorkflowNet<CapabilityId, GuardTag>> {
+        self.state.scopes.get(&scope).map(|s| &s.active_workflow)
+    }
+
     /// Borrow the current `Marking` for `scope`, if it exists.
     #[inline]
     #[must_use]
@@ -1699,6 +1709,7 @@ mod tests {
         assert_eq!(view.root_exit_tokens(), Vec::new());
         assert_eq!(view.job(JobId::const_new::<1>()), None);
         assert_eq!(view.scope_revision(ROOT_SCOPE_ID), None);
+        assert_eq!(view.scope_workflow(ROOT_SCOPE_ID), None);
         assert_eq!(view.scope_marking(ROOT_SCOPE_ID), None);
         assert_eq!(view.late_notifications(JobId::const_new::<1>()), &[]);
         assert_eq!(view.event_log().len(), 0);
@@ -1830,6 +1841,87 @@ mod tests {
                     );
                     assert!(!state.event_log().contains_rejected(accepted_id));
                 });
+                assert_eq!(checked, Some(()));
+            }
+        }
+    }
+
+    mod execution_view {
+        use super::*;
+        use crate::domain::ScopeInstanceId;
+
+        mod scope_workflow {
+            use super::*;
+
+            #[test]
+            fn returns_active_workflow_for_known_scopes_and_none_for_unknown() {
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let t1 = TransitionId::const_new::<1>();
+                let child_wf = Transition::try_atomic(
+                    t1,
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2],
+                    CapabilityId::const_new::<2>(),
+                )
+                .ok()
+                .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
+                let parent_wf = child_wf
+                    .as_ref()
+                    .and_then(|c| {
+                        Transition::try_composite(
+                            t1,
+                            vec![InputPort::dependency(p1, None)],
+                            vec![p2],
+                            c.clone(),
+                        )
+                        .ok()
+                    })
+                    .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                    .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
+                let events = EventId::try_new(1, 1).ok().zip(EventId::try_new(1, 2).ok());
+                let checked =
+                    child_wf.zip(parent_wf).zip(events).map(|((child_wf, parent_wf), (e1, e2))| {
+                        let mut state = ExecutionState::new();
+                        assert_eq!(state.view().scope_workflow(ROOT_SCOPE_ID), None);
+                        assert!(
+                            state
+                                .apply(Proposal::new(
+                                    e1,
+                                    Command::StartSession {
+                                        session: SessionId::const_new::<1>(),
+                                        workflow: parent_wf.clone(),
+                                        initial_context_id: ContextId::const_new::<1>(),
+                                        entry_outcome: GuardTag::const_new::<1>(),
+                                    },
+                                ))
+                                .is_ok()
+                        );
+                        assert_eq!(state.view().scope_workflow(ROOT_SCOPE_ID), Some(&parent_wf));
+                        let child_scope = ScopeInstanceId::const_new::<2>();
+                        assert_eq!(state.view().scope_workflow(child_scope), None);
+                        assert!(
+                            state
+                                .apply(Proposal::new(
+                                    e2,
+                                    Command::EnterComposite {
+                                        parent_scope: ROOT_SCOPE_ID,
+                                        child_scope,
+                                        transition: t1,
+                                        selected_indices: vec![0],
+                                        entry_context_id: ContextId::const_new::<1>(),
+                                        entry_outcome: GuardTag::const_new::<1>(),
+                                    },
+                                ))
+                                .is_ok()
+                        );
+                        assert_eq!(state.view().scope_workflow(child_scope), Some(&child_wf));
+                        assert_eq!(
+                            state.view().scope_workflow(ScopeInstanceId::const_new::<99>()),
+                            None
+                        );
+                    });
                 assert_eq!(checked, Some(()));
             }
         }
@@ -1995,6 +2087,64 @@ mod proptests {
                                 )),
                                 Err(Refusal::RepeatedRejectedId(cand_id))
                             );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod execution_view {
+        use super::*;
+        use crate::domain::ScopeInstanceId;
+
+        mod scope_workflow {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn returns_some_only_for_installed_scope_ids(
+                    cap_raw in 1u16..=1024,
+                    query_root in any::<bool>(),
+                    other_scope_raw in 2u64..=10_000,
+                ) {
+                    let p1 = PlaceId::const_new::<1>();
+                    let p2 = PlaceId::const_new::<2>();
+                    let t1 = TransitionId::const_new::<1>();
+                    let wf = CapabilityId::try_new(cap_raw)
+                        .ok()
+                        .and_then(|cap| {
+                            Transition::try_atomic(
+                                t1,
+                                vec![InputPort::dependency(p1, None)],
+                                vec![p2],
+                                cap,
+                            )
+                            .ok()
+                        })
+                        .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                        .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
+                    if let (Some(wf), Ok(e1), Ok(other_scope)) = (
+                        wf,
+                        EventId::try_new(1, 1),
+                        ScopeInstanceId::try_new(other_scope_raw),
+                    ) {
+                        let mut state = ExecutionState::new();
+                        let started = state.apply(Proposal::new(
+                            e1,
+                            Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: wf.clone(),
+                                initial_context_id: ContextId::const_new::<1>(),
+                                entry_outcome: GuardTag::const_new::<1>(),
+                            },
+                        ));
+                        prop_assert!(started.is_ok());
+                        let view = state.view();
+                        if query_root {
+                            prop_assert_eq!(view.scope_workflow(ROOT_SCOPE_ID), Some(&wf));
+                        } else {
+                            prop_assert_eq!(view.scope_workflow(other_scope), None);
                         }
                     }
                 }
