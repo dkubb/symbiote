@@ -12,9 +12,15 @@
 extern crate alloc;
 
 mod domain;
+mod proofs;
 
 pub use crate::domain::{
     CAP_PLAN_FORK, CAP_PLAN_JOIN, FIRST_TASK_CAPABILITY_ID, MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS,
     MAX_PLAN_YAML_BYTES, PlanFilter, PlanStepKind, PlanTask, PlanYaml, TaskAssignee, TaskBranch,
     TaskDescription, TaskId, TaskStatus, TaskTitle, TaskWorktreePath,
+};
+pub use crate::proofs::{
+    CompiledBudget, PETRI_MAX_INPUT_PORTS, PETRI_MAX_OUTPUT_PLACES, PETRI_MAX_PLACES,
+    PETRI_MAX_TRANSITIONS, PLAN_FIRST_TASK_CAP, PLAN_FORK_CAP_RAW, PLAN_JOIN_CAP_RAW, PlanTopology,
+    compiled_net_budget, is_topologically_ordered, task_capability_raw,
 };

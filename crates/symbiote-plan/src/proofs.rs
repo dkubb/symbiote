@@ -1,0 +1,442 @@
+//! Verus-verified structural capacity, capability-disjointness, and topological-order proofs.
+
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::{Seq, int};
+
+use symbiote_petri::{MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS};
+
+use crate::domain::{CAP_PLAN_FORK, CAP_PLAN_JOIN, FIRST_TASK_CAPABILITY_ID};
+
+const _: () = assert!(PETRI_MAX_PLACES == MAX_PLACES);
+const _: () = assert!(PETRI_MAX_TRANSITIONS == MAX_TRANSITIONS);
+const _: () = assert!(PETRI_MAX_INPUT_PORTS == MAX_INPUT_PORTS);
+const _: () = assert!(PETRI_MAX_OUTPUT_PLACES == MAX_OUTPUT_PLACES);
+const _: () = assert!(PLAN_FIRST_TASK_CAP == FIRST_TASK_CAPABILITY_ID);
+const _: () = assert!(PLAN_FORK_CAP_RAW == CAP_PLAN_FORK.as_u16());
+const _: () = assert!(PLAN_JOIN_CAP_RAW == CAP_PLAN_JOIN.as_u16());
+
+/// Topological counts summarizing a filtered `TaskGraph` prior to `WorkflowNet` compilation.
+#[verin::model]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanTopology {
+    /// Number of tasks in the filtered subgraph (`0..=1024`).
+    #[verin(0..=1024)]
+    tasks: usize,
+    /// Number of internal dependency edges (`0..=65536`).
+    #[verin(0..=65536)]
+    edges: usize,
+    /// Number of root tasks with zero in-subgraph dependencies (`0..=1024`).
+    #[verin(0..=1024)]
+    roots: usize,
+    /// Number of leaf tasks with zero in-subgraph dependents (`0..=1024`).
+    #[verin(0..=1024)]
+    leaves: usize,
+    /// Maximum in-subgraph dependency count across all tasks (`0..=1024`).
+    #[verin(0..=1024)]
+    max_in_degree: usize,
+    /// Maximum in-subgraph dependent count across all tasks (`0..=1024`).
+    #[verin(0..=1024)]
+    max_out_degree: usize,
+}
+
+/// Exact `Place` and `Transition` resource budget verified against `symbiote-petri` bounds.
+#[verin::model]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompiledBudget {
+    /// Exact `Place` count in `2..=256`.
+    #[verin(2..=256)]
+    places: usize,
+    /// Exact `Transition` count in `1..=256`.
+    #[verin(1..=256)]
+    transitions: usize,
+    /// Synthetic `PlanFork` `Transition` count (`0` or `1`).
+    #[verin(0..=1)]
+    fork_transitions: usize,
+    /// Synthetic `PlanJoin` `Transition` count (`0` or `1`).
+    #[verin(0..=1)]
+    join_transitions: usize,
+}
+
+verin::verus! {
+    /// Local mirror of `symbiote_petri::MAX_PLACES` verified at compile time.
+    pub const PETRI_MAX_PLACES: usize = 256;
+
+    /// Local mirror of `symbiote_petri::MAX_TRANSITIONS` verified at compile time.
+    pub const PETRI_MAX_TRANSITIONS: usize = 256;
+
+    /// Local mirror of `symbiote_petri::MAX_INPUT_PORTS` verified at compile time.
+    pub const PETRI_MAX_INPUT_PORTS: usize = 64;
+
+    /// Local mirror of `symbiote_petri::MAX_OUTPUT_PLACES` verified at compile time.
+    pub const PETRI_MAX_OUTPUT_PLACES: usize = 64;
+
+    /// Local mirror of `CAP_PLAN_FORK` raw `u16` value (`1`).
+    pub const PLAN_FORK_CAP_RAW: u16 = 1;
+
+    /// Local mirror of `CAP_PLAN_JOIN` raw `u16` value (`2`).
+    pub const PLAN_JOIN_CAP_RAW: u16 = 2;
+
+    /// Local mirror of `FIRST_TASK_CAPABILITY_ID` (`1001`).
+    pub const PLAN_FIRST_TASK_CAP: u16 = 1001;
+
+    impl CompiledBudget {
+        /// Return `true` when compilation inserts a synthetic `PlanFork` `Transition`.
+        #[inline]
+        #[must_use]
+        pub const fn has_fork(self) -> (out: bool)
+            ensures
+                out == (self.spec_fork_transitions() == 1usize),
+        {
+            *self.fork_transitions() == 1
+        }
+
+        /// Return `true` when compilation inserts a synthetic `PlanJoin` `Transition`.
+        #[inline]
+        #[must_use]
+        pub const fn has_join(self) -> (out: bool)
+            ensures
+                out == (self.spec_join_transitions() == 1usize),
+        {
+            *self.join_transitions() == 1
+        }
+    }
+
+    /// Compute the exact `Place` and `Transition` budget for compiling `topology`,
+    /// or `None` when `topology` is empty, structurally inconsistent, or exceeds
+    /// `symbiote_petri` place, transition, or port bounds.
+    #[inline]
+    #[must_use]
+    pub fn compiled_net_budget(topology: PlanTopology) -> (out: Option<CompiledBudget>)
+        ensures
+            out matches Some(budget) ==> (
+                topology.spec_tasks() >= 1
+                && topology.spec_roots() >= 1
+                && topology.spec_leaves() >= 1
+                && topology.spec_roots() <= topology.spec_tasks()
+                && topology.spec_leaves() <= topology.spec_tasks()
+                && topology.spec_max_in_degree() <= PETRI_MAX_INPUT_PORTS
+                && topology.spec_max_out_degree() <= PETRI_MAX_OUTPUT_PLACES
+                && budget.spec_fork_transitions() == (if topology.spec_roots() > 1 { 1usize } else { 0usize })
+                && budget.spec_join_transitions() == (if topology.spec_leaves() > 1 { 1usize } else { 0usize })
+                && budget.spec_transitions() == topology.spec_tasks() + budget.spec_fork_transitions() + budget.spec_join_transitions()
+                && budget.spec_places() == 2 + topology.spec_edges()
+                    + (if topology.spec_roots() > 1 { topology.spec_roots() } else { 0usize })
+                    + (if topology.spec_leaves() > 1 { topology.spec_leaves() } else { 0usize })
+                && budget.spec_places() >= 2
+                && budget.spec_places() <= PETRI_MAX_PLACES
+                && budget.spec_transitions() >= 1
+                && budget.spec_transitions() <= PETRI_MAX_TRANSITIONS
+                && (topology.spec_roots() > 1 ==> topology.spec_roots() <= PETRI_MAX_OUTPUT_PLACES)
+                && (topology.spec_leaves() > 1 ==> topology.spec_leaves() <= PETRI_MAX_INPUT_PORTS)
+            ),
+    {
+        let tasks = *topology.tasks();
+        let edges = *topology.edges();
+        let roots = *topology.roots();
+        let leaves = *topology.leaves();
+        let max_in_degree = *topology.max_in_degree();
+        let max_out_degree = *topology.max_out_degree();
+
+        if tasks == 0
+            || roots == 0
+            || leaves == 0
+            || roots > tasks
+            || leaves > tasks
+            || tasks > PETRI_MAX_TRANSITIONS
+            || edges > PETRI_MAX_PLACES
+            || max_in_degree > PETRI_MAX_INPUT_PORTS
+            || max_out_degree > PETRI_MAX_OUTPUT_PLACES
+        {
+            return None;
+        }
+
+        #[allow(clippy::bool_to_int_with_if)]
+        let fork_transitions: usize = if roots > 1 { 1 } else { 0 };
+        #[allow(clippy::bool_to_int_with_if)]
+        let join_transitions: usize = if leaves > 1 { 1 } else { 0 };
+        let fork_places: usize = if roots > 1 { roots } else { 0 };
+        let join_places: usize = if leaves > 1 { leaves } else { 0 };
+
+        if fork_places > PETRI_MAX_OUTPUT_PLACES || join_places > PETRI_MAX_INPUT_PORTS {
+            return None;
+        }
+
+        let transitions = tasks + fork_transitions + join_transitions;
+        if transitions > PETRI_MAX_TRANSITIONS {
+            return None;
+        }
+
+        let places = 2 + edges + fork_places + join_places;
+        if places > PETRI_MAX_PLACES {
+            return None;
+        }
+
+        CompiledBudget::try_new(places, transitions, fork_transitions, join_transitions).ok()
+    }
+
+    /// Map a canonical topological task index (`0..PETRI_MAX_TRANSITIONS`) to its
+    /// raw `CapabilityId` value (`1001..=1256`), guaranteed disjoint from
+    /// `CAP_PLAN_FORK` (`1`) and `CAP_PLAN_JOIN` (`2`).
+    #[inline]
+    #[must_use]
+    pub const fn task_capability_raw(task_index: usize) -> (out: Option<u16>)
+        ensures
+            out matches Some(cap) ==> (
+                task_index < PETRI_MAX_TRANSITIONS
+                && cap as usize == PLAN_FIRST_TASK_CAP as usize + task_index
+                && cap >= PLAN_FIRST_TASK_CAP
+                && cap != PLAN_FORK_CAP_RAW
+                && cap != PLAN_JOIN_CAP_RAW
+            ),
+            out.is_none() ==> task_index >= PETRI_MAX_TRANSITIONS,
+    {
+        if task_index >= PETRI_MAX_TRANSITIONS {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        Some((PLAN_FIRST_TASK_CAP as usize + task_index) as u16)
+    }
+
+    /// Proof that distinct task indices map to strictly increasing, collision-free
+    /// `CapabilityId` values disjoint from synthetic fork and join capabilities.
+    pub proof fn lemma_task_capability_injective(i: usize, j: usize)
+        requires
+            i < j,
+            j < PETRI_MAX_TRANSITIONS,
+        ensures
+            PLAN_FIRST_TASK_CAP as usize + i < PLAN_FIRST_TASK_CAP as usize + j,
+            PLAN_FIRST_TASK_CAP as usize + i != PLAN_FORK_CAP_RAW as usize,
+            PLAN_FIRST_TASK_CAP as usize + i != PLAN_JOIN_CAP_RAW as usize,
+            PLAN_FIRST_TASK_CAP as usize + j != PLAN_FORK_CAP_RAW as usize,
+            PLAN_FIRST_TASK_CAP as usize + j != PLAN_JOIN_CAP_RAW as usize,
+    {
+    }
+
+    /// Specification predicate: `true` when directed edge `(u, v)` strictly increases
+    /// in topological rank under `positions`.
+    pub open spec fn spec_edge_topological(positions: Seq<usize>, edge: (usize, usize)) -> bool {
+        edge.0 < positions.len()
+            && edge.1 < positions.len()
+            && positions[edge.0 as int] < positions[edge.1 as int]
+    }
+
+    /// Check that every edge in `edges[lo..hi]` strictly increases in topological rank
+    /// using balanced divide-and-conquer (`O(log n)` stack depth).
+    fn check_topological_range(
+        positions: &[usize],
+        edges: &[(usize, usize)],
+        lo: usize,
+        hi: usize,
+    ) -> (out: bool)
+        requires
+            lo <= hi <= edges@.len(),
+        ensures
+            out <==> (forall|k: int|
+                lo <= k < hi ==> spec_edge_topological(positions@, #[trigger] edges@[k])),
+        decreases hi - lo,
+    {
+        let len = hi - lo;
+        if len == 0 {
+            return true;
+        }
+        if len == 1 {
+            let edge = edges[lo];
+            return edge.0 < positions.len()
+                && edge.1 < positions.len()
+                && positions[edge.0] < positions[edge.1];
+        }
+        let mid = lo + len / 2;
+        if !check_topological_range(positions, edges, lo, mid) {
+            return false;
+        }
+        check_topological_range(positions, edges, mid, hi)
+    }
+
+    /// Verify that every directed dependency edge `(u, v)` in `edges` strictly
+    /// respects the topological rank map `positions` (`positions[u] < positions[v]`).
+    #[must_use]
+    pub fn is_topologically_ordered(
+        positions: &[usize],
+        edges: &[(usize, usize)],
+    ) -> (out: bool)
+        ensures
+            out <==> (forall|k: int|
+                0 <= k < edges@.len() ==> spec_edge_topological(positions@, #[trigger] edges@[k])),
+    {
+        check_topological_range(positions, edges, 0, edges.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CompiledBudget, PETRI_MAX_INPUT_PORTS, PETRI_MAX_OUTPUT_PLACES, PETRI_MAX_PLACES,
+        PETRI_MAX_TRANSITIONS, PLAN_FIRST_TASK_CAP, PlanTopology, compiled_net_budget,
+        is_topologically_ordered, task_capability_raw,
+    };
+
+    mod plan_topology {
+        use super::*;
+
+        #[test]
+        fn validates_bounds_and_exposes_getters() {
+            assert_eq!(
+                PlanTopology::try_new(7, 6, 3, 3, 3, 3).map(|t| (
+                    *t.tasks(),
+                    *t.edges(),
+                    *t.roots(),
+                    *t.leaves(),
+                    *t.max_in_degree(),
+                    *t.max_out_degree(),
+                )),
+                Ok((7, 6, 3, 3, 3, 3))
+            );
+            assert!(PlanTopology::try_new(1025, 0, 0, 0, 0, 0).is_err());
+            assert!(PlanTopology::try_new(1, 65537, 1, 1, 0, 0).is_err());
+            assert!(CompiledBudget::try_new(1, 1, 0, 0).is_err());
+        }
+    }
+
+    mod compiled_net_budget_tests {
+        use super::*;
+
+        #[test]
+        fn computes_exact_counts_for_single_diamond_and_multi_root_shapes() {
+            let single = PlanTopology::try_new(1, 0, 1, 1, 0, 0);
+            assert_eq!(
+                single.ok().and_then(compiled_net_budget).map(|b| (
+                    *b.places(),
+                    *b.transitions(),
+                    *b.fork_transitions(),
+                    *b.join_transitions(),
+                    b.has_fork(),
+                    b.has_join(),
+                )),
+                Some((2, 1, 0, 0, false, false))
+            );
+
+            let diamond = PlanTopology::try_new(4, 4, 1, 1, 2, 2);
+            assert_eq!(
+                diamond.ok().and_then(compiled_net_budget).map(|b| (
+                    *b.places(),
+                    *b.transitions(),
+                    b.has_fork(),
+                    b.has_join(),
+                )),
+                Some((6, 4, false, false))
+            );
+
+            let runnable = PlanTopology::try_new(7, 6, 3, 3, 3, 3);
+            assert_eq!(
+                runnable.ok().and_then(compiled_net_budget).map(|b| (
+                    *b.places(),
+                    *b.transitions(),
+                    *b.fork_transitions(),
+                    *b.join_transitions(),
+                    b.has_fork(),
+                    b.has_join(),
+                )),
+                Some((14, 9, 1, 1, true, true))
+            );
+        }
+
+        #[test]
+        fn rejects_empty_inconsistent_and_oversized_topologies() {
+            let cases = [
+                (0, 0, 0, 0, 0, 0),
+                (1, 0, 0, 1, 0, 0),
+                (1, 0, 1, 0, 0, 0),
+                (1, 0, 2, 1, 0, 0),
+                (1, 0, 1, 2, 0, 0),
+                (PETRI_MAX_TRANSITIONS + 1, 0, 1, 1, 0, 0),
+                (1, PETRI_MAX_PLACES + 1, 1, 1, 0, 0),
+                (2, 0, 1, 1, PETRI_MAX_INPUT_PORTS + 1, 0),
+                (2, 0, 1, 1, 0, PETRI_MAX_OUTPUT_PLACES + 1),
+                (PETRI_MAX_OUTPUT_PLACES + 1, 0, PETRI_MAX_OUTPUT_PLACES + 1, 1, 0, 0),
+                (PETRI_MAX_INPUT_PORTS + 1, 0, 1, PETRI_MAX_INPUT_PORTS + 1, 0, 0),
+                (PETRI_MAX_TRANSITIONS, 0, 2, 1, 0, 0),
+                (10, PETRI_MAX_PLACES - 1, 1, 1, 0, 0),
+            ];
+            for (tasks, edges, roots, leaves, max_in, max_out) in cases {
+                let topo = PlanTopology::try_new(tasks, edges, roots, leaves, max_in, max_out);
+                assert_eq!(topo.ok().and_then(compiled_net_budget), None);
+            }
+        }
+    }
+
+    mod task_capability_raw_tests {
+        use super::*;
+
+        #[test]
+        fn maps_in_range_indices_and_rejects_overflow() {
+            assert_eq!(task_capability_raw(0), Some(PLAN_FIRST_TASK_CAP));
+            assert_eq!(
+                task_capability_raw(PETRI_MAX_TRANSITIONS - 1),
+                Some(PLAN_FIRST_TASK_CAP + 255)
+            );
+            assert_eq!(task_capability_raw(PETRI_MAX_TRANSITIONS), None);
+            assert_eq!(task_capability_raw(usize::MAX), None);
+        }
+    }
+
+    mod is_topologically_ordered_tests {
+        use super::*;
+
+        #[test]
+        fn accepts_valid_order_and_rejects_backward_or_oob_edges() {
+            let pos = [0usize, 1, 2, 3];
+            assert!(is_topologically_ordered(&pos, &[(0, 1), (0, 2), (1, 3), (2, 3)]));
+            assert!(is_topologically_ordered(&pos, &[]));
+            assert!(!is_topologically_ordered(&pos, &[(2, 1)]));
+            assert!(!is_topologically_ordered(&pos, &[(1, 1)]));
+            assert!(!is_topologically_ordered(&pos, &[(4, 1)]));
+            assert!(!is_topologically_ordered(&pos, &[(0, 4)]));
+        }
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use proptest::prelude::*;
+
+    use super::{
+        PETRI_MAX_INPUT_PORTS, PETRI_MAX_OUTPUT_PLACES, PETRI_MAX_PLACES, PETRI_MAX_TRANSITIONS,
+        PlanTopology, compiled_net_budget, task_capability_raw,
+    };
+
+    proptest! {
+        #[test]
+        fn budget_never_exceeds_petri_limits(
+            tasks in 0usize..=270,
+            edges in 0usize..=270,
+            roots in 0usize..=70,
+            leaves in 0usize..=70,
+            max_in in 0usize..=70,
+            max_out in 0usize..=70,
+        ) {
+            if let Ok(topo) = PlanTopology::try_new(tasks, edges, roots, leaves, max_in, max_out)
+                && let Some(budget) = compiled_net_budget(topo)
+            {
+                prop_assert!(*budget.places() >= 2);
+                prop_assert!(*budget.places() <= PETRI_MAX_PLACES);
+                prop_assert!(*budget.transitions() >= 1);
+                prop_assert!(*budget.transitions() <= PETRI_MAX_TRANSITIONS);
+                prop_assert!(max_in <= PETRI_MAX_INPUT_PORTS);
+                prop_assert!(max_out <= PETRI_MAX_OUTPUT_PLACES);
+            }
+        }
+
+        #[test]
+        fn capability_mapping_is_strictly_increasing(i in 0usize..255, delta in 1usize..=255) {
+            let j = i + delta;
+            if j < PETRI_MAX_TRANSITIONS {
+                let ci = task_capability_raw(i);
+                let cj = task_capability_raw(j);
+                prop_assert!(ci.is_some() && cj.is_some());
+                prop_assert!(ci < cj);
+            } else {
+                prop_assert_eq!(task_capability_raw(j), None);
+            }
+        }
+    }
+}
