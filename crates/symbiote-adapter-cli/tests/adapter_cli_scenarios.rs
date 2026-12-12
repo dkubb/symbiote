@@ -9,11 +9,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use symbiote_adapter_cli::{
-    CapabilityTaskRouter, CliExecutionMode, CliProviderConfig, CliTaskRoute, CliWorkerPort,
-    CommandArgs, CommandSpec, CommandStdin, ConcurrentCliWorkerPort, ExitCode, FakeProcessRunner,
-    ProcessError, ProcessExit, ProcessOutput, ProcessRunner, ProcessSpawner, ProgramName,
-    PromptText, SpawnedProcess, StdProcessRunner, StdSpawnedProcess, SyntheticOutcome, TaskRoute,
-    TaskRouteKey, WorkingDir, build_command_spec, provider_response_json_schema, render_job_prompt,
+    CapabilityTaskRouter, CliExecutionMode, CliFailureClass, CliFailureDiagnostic,
+    CliProviderConfig, CliTaskRoute, CliWorkerPort, CommandArgs, CommandSpec, CommandStdin,
+    ConcurrentCliWorkerPort, ExitCode, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput,
+    ProcessRunner, ProcessSpawner, ProgramName, PromptText, SpawnedProcess, StdProcessRunner,
+    StdSpawnedProcess, SyntheticOutcome, TaskRoute, TaskRouteKey, WorkingDir, build_command_spec,
+    provider_response_json_schema, render_job_prompt,
 };
 use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, fan_out_join,
@@ -1249,4 +1250,117 @@ fn acli_12_scoped_router_isolates_child_scope_and_spliced_transitions() {
         Some(())
     });
     assert_eq!(checked, Some(()));
+}
+
+fn build_failure_diagnostic_runner() -> FakeProcessRunner {
+    let mut runner = FakeProcessRunner::new();
+    runner.push_output(ProcessOutput {
+        exit: ProcessExit::Exited(ExitCode::const_new::<2>()),
+        stdout: String::new(),
+        stderr: "bad flag\nsee --help".to_owned(),
+    });
+    runner.push_error(ProcessError::SpawnFailed {
+        program: "agy".to_owned(),
+        detail: "not found".to_owned(),
+    });
+    runner.push_stdout(r#"{"status":"ERROR","error":"quota exceeded"}"#);
+    runner.push_stdout("   ");
+    runner.push_stdout("{invalid-json");
+    runner.push_stdout(r#"{"status":"SUCCESS","response":"   "}"#);
+    runner.push_stdout(r#"{"status":"SUCCESS","response":"plain prose instead of json"}"#);
+    runner
+}
+
+/// Bound to `spec/features/adapter-cli.feature` (`@ACLI-13`).
+#[test]
+fn acli_13_cli_workers_record_structured_failure_diagnostics() {
+    use symbiote_runtime::{WorkerPort as _, WorkerReport};
+
+    let runner = build_failure_diagnostic_runner();
+    let mut sync_port = CliWorkerPort::new(CliProviderConfig::agy(), runner.clone(), Vec::new());
+    let mut conc_port =
+        ConcurrentCliWorkerPort::from_runner(CliProviderConfig::agy(), runner, Vec::new());
+
+    let cases = [
+        (JobId::const_new::<1>(), CliFailureClass::ProcessExit, FailureKind::CapabilityError),
+        (JobId::const_new::<2>(), CliFailureClass::SpawnFailed, FailureKind::CapabilityError),
+        (JobId::const_new::<3>(), CliFailureClass::ProviderError, FailureKind::CapabilityError),
+        (JobId::const_new::<4>(), CliFailureClass::EmptyOutput, FailureKind::ValidationRejected),
+        (
+            JobId::const_new::<5>(),
+            CliFailureClass::MalformedOutput,
+            FailureKind::ValidationRejected,
+        ),
+        (
+            JobId::const_new::<6>(),
+            CliFailureClass::MissingAssistantText,
+            FailureKind::ValidationRejected,
+        ),
+        (
+            JobId::const_new::<7>(),
+            CliFailureClass::ValidationRejected,
+            FailureKind::ValidationRejected,
+        ),
+    ];
+
+    for (job_id, expected_class, expected_reason) in cases {
+        let job = DispatchedJob {
+            job_id,
+            scope: ROOT_SCOPE_ID,
+            transition: TransitionId::const_new::<1>(),
+            input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+        };
+        assert_eq!(sync_port.dispatch(job.clone()), Ok(()));
+        drop(sync_port.poll_report());
+        assert_eq!(
+            sync_port.poll_report(),
+            Some(WorkerReport::Failed { job: job_id, reason: expected_reason })
+        );
+
+        assert_eq!(conc_port.dispatch(job), Ok(()));
+        drop(conc_port.poll_report());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let conc_rep = loop {
+            if let Some(rep) = conc_port.poll_report() {
+                break rep;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for concurrent failure report");
+            thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(conc_rep, WorkerReport::Failed { job: job_id, reason: expected_reason });
+
+        for diag in [sync_port.failure_diagnostic(job_id), conc_port.failure_diagnostic(job_id)] {
+            assert_eq!(diag.map(CliFailureDiagnostic::class), Some(expected_class));
+            assert_eq!(diag.map(CliFailureDiagnostic::reason), Some(expected_reason));
+            assert!(diag.is_some_and(|d| !d.summary().is_empty() && !d.summary().contains('\n')));
+        }
+    }
+
+    let j1 = sync_port.failure_diagnostic(JobId::const_new::<1>());
+    assert_eq!(
+        j1.and_then(CliFailureDiagnostic::exit),
+        Some(ProcessExit::Exited(ExitCode::const_new::<2>()))
+    );
+    assert!(j1.is_some_and(|d| d.summary().contains("bad flag see --help")));
+    assert!(
+        sync_port
+            .failure_diagnostic(JobId::const_new::<7>())
+            .is_some_and(|d| d.summary().contains("plain prose instead of json"))
+    );
+
+    let cancel_job = DispatchedJob {
+        job_id: JobId::const_new::<8>(),
+        scope: ROOT_SCOPE_ID,
+        transition: TransitionId::const_new::<1>(),
+        input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+    };
+    assert_eq!(sync_port.dispatch(cancel_job), Ok(()));
+    sync_port.send_cancel(JobId::const_new::<8>());
+    for _ in 0..3 {
+        drop(sync_port.poll_report());
+    }
+    assert_eq!(
+        sync_port.failure_diagnostic(JobId::const_new::<8>()).map(CliFailureDiagnostic::class),
+        Some(CliFailureClass::Cancelled)
+    );
 }

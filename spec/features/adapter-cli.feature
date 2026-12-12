@@ -118,3 +118,11 @@ Feature: Local CLI provider adapter for agy and codex
       When a root task admits a composite child ScopeInstance Splice and a flat root Splice whose atomic Transitions reuse the root fork and task CapabilityIds
       Then CliWorkerPort and ConcurrentCliWorkerPort ignore the root synthetic and WorkingDir routes for both spliced Jobs
       And each spliced Job executes through the default CLI invocation without hijacking root routes
+
+  Rule: CLI workers retain structured CliFailureDiagnostic details for failed Jobs
+
+    @ACLI-13
+    Scenario: CliWorkerPort and ConcurrentCliWorkerPort classify exit, provider, gateway, and validation failures
+      Given CliWorkerPort and ConcurrentCliWorkerPort wired over scripted runners and spawners
+      When Jobs fail due to non-zero process exit, spawn error, provider error, empty output, malformed output, missing assistant text, invalid response JSON, and cancellation
+      Then failure_diagnostic returns the matching CliFailureClass, FailureKind, optional ProcessExit, and sanitized single-line summary for each failed Job

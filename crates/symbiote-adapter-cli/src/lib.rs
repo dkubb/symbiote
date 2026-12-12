@@ -32,4 +32,7 @@ pub use crate::runner::{
     ProgramNameError, SpawnedProcess, StdProcessRunner, StdSpawnedProcess, ThreadedProcessHandle,
     ThreadedProcessSpawner, WorkingDir,
 };
-pub use crate::worker::{CliWorkerPort, ConcurrentCliWorkerPort};
+pub use crate::worker::{
+    CliFailureClass, CliFailureDiagnostic, CliFailureSummary, CliWorkerPort,
+    ConcurrentCliWorkerPort, MAX_FAILURE_SUMMARY_BYTES,
+};

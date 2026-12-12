@@ -13,9 +13,207 @@ use crate::provider::{
 };
 use crate::routing::{CapabilityTaskRouter, SyntheticOutcome, TaskRoute, render_routed_job_prompt};
 use crate::runner::{
-    CommandSpec, ProcessOutput, ProcessRunner, ProcessSpawner, SpawnedProcess,
-    ThreadedProcessSpawner,
+    CommandSpec, ProcessError, ProcessExit, ProcessOutput, ProcessRunner, ProcessSpawner,
+    SpawnedProcess, ThreadedProcessSpawner,
 };
+
+/// Maximum UTF-8 byte length permitted in [`CliFailureSummary`] (`1024`).
+pub const MAX_FAILURE_SUMMARY_BYTES: usize = 1024;
+
+const MAX_RETAINED_FAILURE_DIAGNOSTICS: usize = 256;
+const MAX_OUTPUT_EXCERPT_BYTES: usize = 240;
+
+/// Closed diagnostic classification for a CLI `Job` failure reported by
+/// [`CliWorkerPort`] or [`ConcurrentCliWorkerPort`].
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CliFailureClass {
+    /// Rendered instruction payload exceeded [`PromptText`] byte bounds.
+    #[verin(wire = "prompt_too_large")]
+    PromptTooLarge,
+    /// Spawning or executing the local CLI subprocess failed with a [`ProcessError`].
+    #[verin(wire = "spawn_failed")]
+    SpawnFailed,
+    /// Polling an in-flight child handle failed with a [`ProcessError`].
+    #[verin(wire = "poll_failed")]
+    PollFailed,
+    /// Subprocess terminated with a non-zero exit code or OS signal.
+    #[verin(wire = "process_exit")]
+    ProcessExit,
+    /// Provider CLI output reported an explicit provider-side error.
+    #[verin(wire = "provider_error")]
+    ProviderError,
+    /// Provider CLI emitted empty or whitespace-only standard output.
+    #[verin(wire = "empty_output")]
+    EmptyOutput,
+    /// Provider CLI output failed JSON or JSONL gateway decoding.
+    #[verin(wire = "malformed_output")]
+    MalformedOutput,
+    /// Provider CLI stream completed without emitting assistant text.
+    #[verin(wire = "missing_assistant_text")]
+    MissingAssistantText,
+    /// Extracted assistant text failed `ProviderResponseDto` ACL validation.
+    #[verin(wire = "validation_rejected")]
+    ValidationRejected,
+    /// Execution terminated due to cooperative cancellation.
+    #[verin(wire = "cancelled")]
+    Cancelled,
+}
+
+impl CliFailureClass {
+    /// Return the kernel [`FailureKind`] corresponding to this [`CliFailureClass`].
+    #[inline]
+    #[must_use]
+    pub const fn failure_kind(self) -> FailureKind {
+        match self {
+            Self::SpawnFailed | Self::PollFailed | Self::ProcessExit | Self::ProviderError => {
+                FailureKind::CapabilityError
+            }
+            Self::PromptTooLarge
+            | Self::EmptyOutput
+            | Self::MalformedOutput
+            | Self::MissingAssistantText
+            | Self::ValidationRejected => FailureKind::ValidationRejected,
+            Self::Cancelled => FailureKind::Cancelled,
+        }
+    }
+
+    /// Return the concise default diagnostic summary for this [`CliFailureClass`].
+    #[inline]
+    #[must_use]
+    pub const fn default_summary(self) -> &'static str {
+        match self {
+            Self::PromptTooLarge => "rendered instruction payload exceeded prompt byte limit",
+            Self::SpawnFailed => "failed to spawn local CLI subprocess",
+            Self::PollFailed => "failed to poll local CLI subprocess",
+            Self::ProcessExit => "local CLI subprocess exited unsuccessfully",
+            Self::ProviderError => "local CLI provider reported an error",
+            Self::EmptyOutput => "local CLI provider wrote empty stdout",
+            Self::MalformedOutput => "local CLI provider emitted malformed output",
+            Self::MissingAssistantText => "local CLI provider output lacked assistant text",
+            Self::ValidationRejected => "provider response failed schema validation",
+            Self::Cancelled => "local CLI job cancelled",
+        }
+    }
+}
+
+/// Bounded UTF-8 diagnostic summary describing a CLI `Job` failure (`1..=1024` bytes).
+#[verin::domain(normalize(trim_ascii), bytes(1..=1024))]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CliFailureSummary(String);
+
+/// Structured failure diagnostic recorded by [`CliWorkerPort`] or
+/// [`ConcurrentCliWorkerPort`] when a `Job` terminates with `WorkerReport::Failed`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliFailureDiagnostic {
+    class: CliFailureClass,
+    exit: Option<ProcessExit>,
+    detail: Option<CliFailureSummary>,
+}
+
+impl CliFailureDiagnostic {
+    /// Construct a [`CliFailureDiagnostic`] from a closed [`CliFailureClass`],
+    /// optional [`ProcessExit`], and optional bounded [`CliFailureSummary`].
+    #[inline]
+    #[must_use]
+    pub const fn new(
+        class: CliFailureClass,
+        exit: Option<ProcessExit>,
+        detail: Option<CliFailureSummary>,
+    ) -> Self {
+        Self { class, exit, detail }
+    }
+
+    /// Return the kernel [`FailureKind`] implied by this failure class.
+    #[inline]
+    #[must_use]
+    pub const fn reason(&self) -> FailureKind {
+        self.class.failure_kind()
+    }
+
+    /// Return the closed [`CliFailureClass`] naming the adapter failure mode.
+    #[inline]
+    #[must_use]
+    pub const fn class(&self) -> CliFailureClass {
+        self.class
+    }
+
+    /// Return the child [`ProcessExit`] when failure came from a non-zero exit or signal.
+    #[inline]
+    #[must_use]
+    pub const fn exit(&self) -> Option<ProcessExit> {
+        self.exit
+    }
+
+    /// Return the optional bounded [`CliFailureSummary`] detail captured from the failure.
+    #[inline]
+    #[must_use]
+    pub const fn detail(&self) -> Option<&CliFailureSummary> {
+        self.detail.as_ref()
+    }
+
+    /// Return a concise single-line diagnostic summary, falling back to
+    /// [`CliFailureClass::default_summary`] when no detail was captured.
+    #[inline]
+    #[must_use]
+    pub fn summary(&self) -> &str {
+        match &self.detail {
+            Some(detail) => detail.as_str(),
+            None => self.class.default_summary(),
+        }
+    }
+}
+
+fn sanitize_single_line(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        let needed = usize::from(pending_space) + ch.len_utf8();
+        if out.len() + needed > max_bytes {
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn make_summary_detail(raw: &str) -> Option<CliFailureSummary> {
+    CliFailureSummary::try_new(sanitize_single_line(raw, MAX_FAILURE_SUMMARY_BYTES)).ok()
+}
+
+fn diagnostic_from_process_error(
+    class: CliFailureClass,
+    err: &ProcessError,
+) -> CliFailureDiagnostic {
+    CliFailureDiagnostic::new(class, None, make_summary_detail(&err.to_string()))
+}
+
+fn diagnostic_from_poll_error(err: &ProcessError) -> CliFailureDiagnostic {
+    let class = match err {
+        ProcessError::SpawnFailed { .. } => CliFailureClass::SpawnFailed,
+        _ => CliFailureClass::PollFailed,
+    };
+    diagnostic_from_process_error(class, err)
+}
+
+fn record_failure_diagnostic(
+    diagnostics: &mut BTreeMap<JobId, CliFailureDiagnostic>,
+    job: JobId,
+    diagnostic: CliFailureDiagnostic,
+) {
+    if !diagnostics.contains_key(&job) && diagnostics.len() >= MAX_RETAINED_FAILURE_DIAGNOSTICS {
+        drop(diagnostics.pop_first());
+    }
+    drop(diagnostics.insert(job, diagnostic));
+}
 
 enum PreparedCliJob {
     Synthetic(SyntheticOutcome),
@@ -27,7 +225,7 @@ fn prepare_cli_job(
     catalog_ids: &[PatternId],
     task_router: &CapabilityTaskRouter,
     job: &DispatchedJob<String>,
-) -> Result<PreparedCliJob, FailureKind> {
+) -> Result<PreparedCliJob, CliFailureDiagnostic> {
     let (instructions, working_dir_override) = match task_router.get_for_job(job) {
         Some(TaskRoute::Synthetic(outcome)) => {
             return Ok(PreparedCliJob::Synthetic(outcome.clone()));
@@ -38,7 +236,7 @@ fn prepare_cli_job(
 
     let Ok(prompt) = PromptText::try_new(render_routed_job_prompt(job, catalog_ids, instructions))
     else {
-        return Err(FailureKind::ValidationRejected);
+        return Err(CliFailureDiagnostic::new(CliFailureClass::PromptTooLarge, None, None));
     };
 
     let mut spec = build_command_spec(config, &prompt);
@@ -61,33 +259,66 @@ fn translate_cli_output(
     provider: CliProviderKind,
     job_id: JobId,
     output: &ProcessOutput,
-) -> WorkerReport<String> {
+) -> (WorkerReport<String>, Option<CliFailureDiagnostic>) {
     if !output.exit.is_success() {
-        return WorkerReport::Failed { job: job_id, reason: FailureKind::CapabilityError };
+        let excerpt = sanitize_single_line(
+            if output.stderr.trim().is_empty() { &output.stdout } else { &output.stderr },
+            MAX_OUTPUT_EXCERPT_BYTES,
+        );
+        let detail = if excerpt.is_empty() {
+            make_summary_detail(&output.exit.to_string())
+        } else {
+            make_summary_detail(&format!("{}: {excerpt}", output.exit))
+        };
+        let diag =
+            CliFailureDiagnostic::new(CliFailureClass::ProcessExit, Some(output.exit), detail);
+        return (WorkerReport::Failed { job: job_id, reason: diag.reason() }, Some(diag));
     }
 
     let assistant_text = match extract_cli_assistant_text(provider, &output.stdout) {
         Ok(text) => text,
-        Err(CliGatewayError::ProviderReportedError(_)) => {
-            return WorkerReport::Failed { job: job_id, reason: FailureKind::CapabilityError };
+        Err(CliGatewayError::ProviderReportedError(detail)) => {
+            let diag = CliFailureDiagnostic::new(
+                CliFailureClass::ProviderError,
+                None,
+                make_summary_detail(&detail),
+            );
+            return (WorkerReport::Failed { job: job_id, reason: diag.reason() }, Some(diag));
         }
-        Err(
-            CliGatewayError::EmptyOutput
-            | CliGatewayError::MalformedProviderOutput(_)
-            | CliGatewayError::MissingAssistantText,
-        ) => {
-            return WorkerReport::Failed { job: job_id, reason: FailureKind::ValidationRejected };
+        Err(CliGatewayError::EmptyOutput) => {
+            let diag = CliFailureDiagnostic::new(CliFailureClass::EmptyOutput, None, None);
+            return (WorkerReport::Failed { job: job_id, reason: diag.reason() }, Some(diag));
+        }
+        Err(CliGatewayError::MalformedProviderOutput(detail)) => {
+            let diag = CliFailureDiagnostic::new(
+                CliFailureClass::MalformedOutput,
+                None,
+                make_summary_detail(&detail),
+            );
+            return (WorkerReport::Failed { job: job_id, reason: diag.reason() }, Some(diag));
+        }
+        Err(CliGatewayError::MissingAssistantText) => {
+            let diag = CliFailureDiagnostic::new(CliFailureClass::MissingAssistantText, None, None);
+            return (WorkerReport::Failed { job: job_id, reason: diag.reason() }, Some(diag));
         }
     };
 
     match parse_provider_response(&assistant_text) {
-        Ok(parsed) => WorkerReport::Succeeded {
-            job: job_id,
-            outcome: parsed.outcome,
-            context_delta: parsed.context_delta.items().to_vec(),
-            expansion: parsed.expansion,
-        },
-        Err(_) => WorkerReport::Failed { job: job_id, reason: FailureKind::ValidationRejected },
+        Ok(parsed) => (
+            WorkerReport::Succeeded {
+                job: job_id,
+                outcome: parsed.outcome,
+                context_delta: parsed.context_delta.items().to_vec(),
+                expansion: parsed.expansion,
+            },
+            None,
+        ),
+        Err(err) => {
+            let excerpt = sanitize_single_line(&assistant_text, MAX_OUTPUT_EXCERPT_BYTES);
+            let detail = make_summary_detail(&format!("{err} (output: {excerpt})"));
+            let diag = CliFailureDiagnostic::new(CliFailureClass::ValidationRejected, None, detail);
+            (WorkerReport::Failed { job: job_id, reason: diag.reason() }, Some(diag))
+        }
     }
 }
 
@@ -107,6 +338,7 @@ pub struct CliWorkerPort<R> {
     reports: VecDeque<WorkerReport<String>>,
     unacked_report: Option<WorkerReport<String>>,
     cancelled: BTreeSet<JobId>,
+    failure_diagnostics: BTreeMap<JobId, CliFailureDiagnostic>,
 }
 
 impl<R> CliWorkerPort<R> {
@@ -122,6 +354,7 @@ impl<R> CliWorkerPort<R> {
             reports: VecDeque::new(),
             unacked_report: None,
             cancelled: BTreeSet::new(),
+            failure_diagnostics: BTreeMap::new(),
         }
     }
 
@@ -185,6 +418,13 @@ impl<R> CliWorkerPort<R> {
     pub fn pending_count(&self) -> usize {
         self.pending.len()
     }
+
+    /// Return the structured [`CliFailureDiagnostic`] recorded for a failed `Job`, if any.
+    #[inline]
+    #[must_use]
+    pub fn failure_diagnostic(&self, job: JobId) -> Option<&CliFailureDiagnostic> {
+        self.failure_diagnostics.get(&job)
+    }
 }
 
 impl<R: ProcessRunner> CliWorkerPort<R> {
@@ -194,14 +434,28 @@ impl<R: ProcessRunner> CliWorkerPort<R> {
                 return synthetic_report(job.job_id, &outcome);
             }
             Ok(PreparedCliJob::Command(spec)) => spec,
-            Err(reason) => return WorkerReport::Failed { job: job.job_id, reason },
+            Err(diag) => {
+                let reason = diag.reason();
+                record_failure_diagnostic(&mut self.failure_diagnostics, job.job_id, diag);
+                return WorkerReport::Failed { job: job.job_id, reason };
+            }
         };
 
-        let Ok(output) = self.runner.run(&spec) else {
-            return WorkerReport::Failed { job: job.job_id, reason: FailureKind::CapabilityError };
+        let output = match self.runner.run(&spec) {
+            Ok(output) => output,
+            Err(err) => {
+                let diag = diagnostic_from_process_error(CliFailureClass::SpawnFailed, &err);
+                let reason = diag.reason();
+                record_failure_diagnostic(&mut self.failure_diagnostics, job.job_id, diag);
+                return WorkerReport::Failed { job: job.job_id, reason };
+            }
         };
 
-        translate_cli_output(self.config.provider, job.job_id, &output)
+        let (report, diagnostic) = translate_cli_output(self.config.provider, job.job_id, &output);
+        if let Some(diag) = diagnostic {
+            record_failure_diagnostic(&mut self.failure_diagnostics, job.job_id, diag);
+        }
+        report
     }
 }
 
@@ -226,6 +480,11 @@ impl<R: ProcessRunner> WorkerPort<String> for CliWorkerPort<R> {
 
         let job = self.pending.pop_front()?;
         if self.cancelled.remove(&job.job_id) {
+            record_failure_diagnostic(
+                &mut self.failure_diagnostics,
+                job.job_id,
+                CliFailureDiagnostic::new(CliFailureClass::Cancelled, None, None),
+            );
             self.reports.push_back(WorkerReport::Failed {
                 job: job.job_id,
                 reason: FailureKind::Cancelled,
@@ -273,7 +532,14 @@ enum CancelState {
 enum InFlightCliJob<H> {
     Process { handle: H, cancel_state: CancelState },
     Synthetic(SyntheticOutcome),
-    ImmediateFailure(FailureKind),
+    ImmediateFailure(CliFailureDiagnostic),
+}
+
+struct CompletedCliJob {
+    job_id: JobId,
+    report: WorkerReport<String>,
+    follow_up: Option<WorkerReport<String>>,
+    diagnostic: Option<CliFailureDiagnostic>,
 }
 
 /// Non-blocking [`WorkerPort`] adapter executing atomic `Job`s concurrently
@@ -301,6 +567,7 @@ pub struct ConcurrentCliWorkerPort<S: ProcessSpawner> {
     in_flight: BTreeMap<JobId, InFlightCliJob<S::Handle>>,
     reports: VecDeque<WorkerReport<String>>,
     unacked_report: Option<WorkerReport<String>>,
+    failure_diagnostics: BTreeMap<JobId, CliFailureDiagnostic>,
 }
 
 impl<S: ProcessSpawner> ConcurrentCliWorkerPort<S> {
@@ -315,6 +582,7 @@ impl<S: ProcessSpawner> ConcurrentCliWorkerPort<S> {
             in_flight: BTreeMap::new(),
             reports: VecDeque::new(),
             unacked_report: None,
+            failure_diagnostics: BTreeMap::new(),
         }
     }
 
@@ -378,6 +646,13 @@ impl<S: ProcessSpawner> ConcurrentCliWorkerPort<S> {
     pub fn in_flight_count(&self) -> usize {
         self.in_flight.len()
     }
+
+    /// Return the structured [`CliFailureDiagnostic`] recorded for a failed `Job`, if any.
+    #[inline]
+    #[must_use]
+    pub fn failure_diagnostic(&self, job: JobId) -> Option<&CliFailureDiagnostic> {
+        self.failure_diagnostics.get(&job)
+    }
 }
 
 impl<R: ProcessRunner + Clone + Send + 'static> ConcurrentCliWorkerPort<ThreadedProcessSpawner<R>> {
@@ -409,9 +684,12 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
                     Ok(handle) => {
                         InFlightCliJob::Process { handle, cancel_state: CancelState::Active }
                     }
-                    Err(_) => InFlightCliJob::ImmediateFailure(FailureKind::CapabilityError),
+                    Err(err) => InFlightCliJob::ImmediateFailure(diagnostic_from_process_error(
+                        CliFailureClass::SpawnFailed,
+                        &err,
+                    )),
                 },
-                Err(reason) => InFlightCliJob::ImmediateFailure(reason),
+                Err(diag) => InFlightCliJob::ImmediateFailure(diag),
             };
 
         self.reports.push_back(WorkerReport::Started { job: job.job_id });
@@ -430,6 +708,11 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
             return;
         }
         drop(self.in_flight.remove(&job));
+        record_failure_diagnostic(
+            &mut self.failure_diagnostics,
+            job,
+            CliFailureDiagnostic::new(CliFailureClass::Cancelled, None, None),
+        );
         self.reports.push_back(WorkerReport::CancelAcknowledged { job });
         self.reports.push_back(WorkerReport::Failed { job, reason: FailureKind::Cancelled });
     }
@@ -442,50 +725,67 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
             return Some(report);
         }
 
-        let mut completed: Option<(JobId, WorkerReport<String>, Option<WorkerReport<String>>)> =
-            None;
+        let mut completed: Option<CompletedCliJob> = None;
         for (&job_id, in_flight_job) in &mut self.in_flight {
             match in_flight_job {
                 InFlightCliJob::Synthetic(outcome) => {
-                    completed = Some((job_id, synthetic_report(job_id, outcome), None));
+                    completed = Some(CompletedCliJob {
+                        job_id,
+                        report: synthetic_report(job_id, outcome),
+                        follow_up: None,
+                        diagnostic: None,
+                    });
                     break;
                 }
-                InFlightCliJob::ImmediateFailure(reason) => {
-                    completed =
-                        Some((job_id, WorkerReport::Failed { job: job_id, reason: *reason }, None));
+                InFlightCliJob::ImmediateFailure(diag) => {
+                    let reason = diag.reason();
+                    completed = Some(CompletedCliJob {
+                        job_id,
+                        report: WorkerReport::Failed { job: job_id, reason },
+                        follow_up: None,
+                        diagnostic: Some(diag.clone()),
+                    });
                     break;
                 }
                 InFlightCliJob::Process { handle, cancel_state } => {
                     if *cancel_state == CancelState::CancelPending && handle.kill().is_ok() {
-                        completed = Some((
+                        completed = Some(CompletedCliJob {
                             job_id,
-                            WorkerReport::CancelAcknowledged { job: job_id },
-                            Some(WorkerReport::Failed {
+                            report: WorkerReport::CancelAcknowledged { job: job_id },
+                            follow_up: Some(WorkerReport::Failed {
                                 job: job_id,
                                 reason: FailureKind::Cancelled,
                             }),
-                        ));
+                            diagnostic: Some(CliFailureDiagnostic::new(
+                                CliFailureClass::Cancelled,
+                                None,
+                                None,
+                            )),
+                        });
                         break;
                     }
                     match handle.try_wait() {
                         Ok(Some(output)) => {
-                            completed = Some((
+                            let (report, diagnostic) =
+                                translate_cli_output(self.config.provider, job_id, &output);
+                            completed = Some(CompletedCliJob {
                                 job_id,
-                                translate_cli_output(self.config.provider, job_id, &output),
-                                None,
-                            ));
+                                report,
+                                follow_up: None,
+                                diagnostic,
+                            });
                             break;
                         }
                         Ok(None) => {}
-                        Err(_) => {
-                            completed = Some((
+                        Err(err) => {
+                            let diag = diagnostic_from_poll_error(&err);
+                            let reason = diag.reason();
+                            completed = Some(CompletedCliJob {
                                 job_id,
-                                WorkerReport::Failed {
-                                    job: job_id,
-                                    reason: FailureKind::CapabilityError,
-                                },
-                                None,
-                            ));
+                                report: WorkerReport::Failed { job: job_id, reason },
+                                follow_up: None,
+                                diagnostic: Some(diag),
+                            });
                             break;
                         }
                     }
@@ -493,12 +793,15 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
             }
         }
 
-        if let Some((job_id, report, follow_up)) = completed {
-            drop(self.in_flight.remove(&job_id));
-            if let Some(next_report) = follow_up {
+        if let Some(done) = completed {
+            drop(self.in_flight.remove(&done.job_id));
+            if let Some(diag) = done.diagnostic {
+                record_failure_diagnostic(&mut self.failure_diagnostics, done.job_id, diag);
+            }
+            if let Some(next_report) = done.follow_up {
                 self.reports.push_back(next_report);
             }
-            return Some(report);
+            return Some(done.report);
         }
         None
     }
@@ -546,7 +849,10 @@ mod tests {
         DispatchedJob, ExpansionProposal, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
     };
 
-    use super::{CliWorkerPort, ConcurrentCliWorkerPort};
+    use super::{
+        CliFailureClass, CliFailureDiagnostic, CliFailureSummary, CliWorkerPort,
+        ConcurrentCliWorkerPort, MAX_FAILURE_SUMMARY_BYTES,
+    };
     use crate::provider::{CliProviderConfig, CliProviderKind, PromptText};
     use crate::routing::{
         CapabilityTaskRouter, CliTaskRoute, SyntheticOutcome, TaskRoute, TaskRouteKey,
@@ -555,6 +861,92 @@ mod tests {
         CommandSpec, ExitCode, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput,
         ProcessRunner, ProcessSpawner, SpawnedProcess, WorkingDir,
     };
+
+    mod cli_failure_class {
+        use verin::ClosedSet;
+
+        use super::*;
+
+        #[test]
+        fn round_trips_closed_set_failure_kind_and_default_summaries() {
+            assert_eq!(CliFailureClass::members().len(), 10);
+            for (idx, &class) in CliFailureClass::members().iter().enumerate() {
+                assert_eq!(class.index(), idx);
+                assert_eq!(*class.refined_index().as_inner(), idx);
+                assert_eq!(CliFailureClass::verus_from_index(idx), Some(class));
+                assert_eq!(
+                    CliFailureClass::verus_parse_bytes(class.as_str().as_bytes()),
+                    Some(class)
+                );
+                assert_eq!(CliFailureClass::parse(class.as_str()), Ok(class));
+                assert_eq!(CliFailureClass::from_str(class.as_str()), Ok(class));
+                assert_eq!(class.to_string(), class.as_str());
+                assert_ne!(class.default_summary(), "");
+                assert!(!class.default_summary().contains('\n'));
+            }
+            assert_eq!(CliFailureClass::SpawnFailed.failure_kind(), FailureKind::CapabilityError);
+            assert_eq!(CliFailureClass::PollFailed.failure_kind(), FailureKind::CapabilityError);
+            assert_eq!(CliFailureClass::ProcessExit.failure_kind(), FailureKind::CapabilityError);
+            assert_eq!(CliFailureClass::ProviderError.failure_kind(), FailureKind::CapabilityError);
+            assert_eq!(
+                CliFailureClass::PromptTooLarge.failure_kind(),
+                FailureKind::ValidationRejected
+            );
+            assert_eq!(
+                CliFailureClass::EmptyOutput.failure_kind(),
+                FailureKind::ValidationRejected
+            );
+            assert_eq!(
+                CliFailureClass::MalformedOutput.failure_kind(),
+                FailureKind::ValidationRejected
+            );
+            assert_eq!(
+                CliFailureClass::MissingAssistantText.failure_kind(),
+                FailureKind::ValidationRejected
+            );
+            assert_eq!(
+                CliFailureClass::ValidationRejected.failure_kind(),
+                FailureKind::ValidationRejected
+            );
+            assert_eq!(CliFailureClass::Cancelled.failure_kind(), FailureKind::Cancelled);
+            assert_eq!(CliFailureClass::verus_from_index(10), None);
+            assert!(CliFailureClass::parse("unknown").is_err());
+        }
+    }
+
+    mod cli_failure_diagnostic {
+        use super::*;
+
+        #[test]
+        fn exposes_accessors_and_falls_back_to_default_summary() {
+            let empty_diag = CliFailureDiagnostic::new(CliFailureClass::EmptyOutput, None, None);
+            assert_eq!(empty_diag.class(), CliFailureClass::EmptyOutput);
+            assert_eq!(empty_diag.reason(), FailureKind::ValidationRejected);
+            assert_eq!(empty_diag.exit(), None);
+            assert_eq!(empty_diag.detail(), None);
+            assert_eq!(empty_diag.summary(), CliFailureClass::EmptyOutput.default_summary());
+
+            let detail = CliFailureSummary::try_new("  exit code 2: unknown flag  ".to_owned());
+            assert_eq!(
+                detail.as_ref().map(CliFailureSummary::as_str),
+                Ok("exit code 2: unknown flag")
+            );
+            assert!(CliFailureSummary::try_new(String::new()).is_err());
+            assert!(CliFailureSummary::try_new("x".repeat(MAX_FAILURE_SUMMARY_BYTES + 1)).is_err());
+            if let Ok(summary) = detail {
+                let diag = CliFailureDiagnostic::new(
+                    CliFailureClass::ProcessExit,
+                    Some(ProcessExit::Exited(ExitCode::const_new::<2>())),
+                    Some(summary.clone()),
+                );
+                assert_eq!(diag.class(), CliFailureClass::ProcessExit);
+                assert_eq!(diag.reason(), FailureKind::CapabilityError);
+                assert_eq!(diag.exit(), Some(ProcessExit::Exited(ExitCode::const_new::<2>())));
+                assert_eq!(diag.detail(), Some(&summary));
+                assert_eq!(diag.summary(), "exit code 2: unknown flag");
+            }
+        }
+    }
 
     fn make_job(
         job_id: JobId,
@@ -724,6 +1116,138 @@ mod tests {
                 }
                 assert_eq!(port.poll_report(), None);
                 assert_eq!(port.runner().recorded().len(), 5);
+                assert_eq!(
+                    port.failure_diagnostic(JobId::const_new::<1>())
+                        .map(CliFailureDiagnostic::class),
+                    Some(CliFailureClass::SpawnFailed)
+                );
+                assert_eq!(
+                    port.failure_diagnostic(JobId::const_new::<2>())
+                        .map(CliFailureDiagnostic::class),
+                    Some(CliFailureClass::ProcessExit)
+                );
+                assert_eq!(
+                    port.failure_diagnostic(JobId::const_new::<2>())
+                        .and_then(CliFailureDiagnostic::exit),
+                    Some(ProcessExit::Exited(ExitCode::const_new::<1>()))
+                );
+                assert!(
+                    port.failure_diagnostic(JobId::const_new::<2>())
+                        .is_some_and(|d| d.summary().contains("failed"))
+                );
+                assert_eq!(
+                    port.failure_diagnostic(JobId::const_new::<3>())
+                        .map(CliFailureDiagnostic::class),
+                    Some(CliFailureClass::ProviderError)
+                );
+                assert!(
+                    port.failure_diagnostic(JobId::const_new::<3>())
+                        .is_some_and(|d| d.summary().contains("quota exceeded"))
+                );
+                assert_eq!(
+                    port.failure_diagnostic(JobId::const_new::<4>())
+                        .map(CliFailureDiagnostic::class),
+                    Some(CliFailureClass::EmptyOutput)
+                );
+                assert_eq!(
+                    port.failure_diagnostic(JobId::const_new::<5>())
+                        .map(CliFailureDiagnostic::class),
+                    Some(CliFailureClass::ValidationRejected)
+                );
+            }
+
+            #[test]
+            fn records_detailed_diagnostics_for_exit_gateway_prompt_limit_and_eviction() {
+                let mut runner = FakeProcessRunner::new();
+                // Job 1: signaled exit with empty stderr falls back to stdout excerpt.
+                runner.push_output(ProcessOutput {
+                    exit: ProcessExit::Signaled,
+                    stdout: "  killed\nby\tsignal  ".to_owned(),
+                    stderr: "   ".to_owned(),
+                });
+                // Job 2: non-zero exit with empty stdout and stderr uses exit display.
+                runner.push_output(ProcessOutput {
+                    exit: ProcessExit::Exited(ExitCode::const_new::<42>()),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+                // Job 3: malformed JSON receipt.
+                runner.push_stdout("{not-json");
+                // Job 4: missing assistant text.
+                runner.push_stdout(r#"{"status":"SUCCESS","response":"   "}"#);
+                // Job 5: prose response exceeding excerpt limit truncates cleanly to single line.
+                let long_prose = format!("line1\nline2\t{}", "z".repeat(400));
+                runner.push_stdout(
+                    serde_json::json!({ "status": "SUCCESS", "response": long_prose }).to_string(),
+                );
+
+                let mut port = CliWorkerPort::new(CliProviderConfig::agy(), runner, Vec::new());
+                let cases = [
+                    (JobId::const_new::<1>(), CliFailureClass::ProcessExit),
+                    (JobId::const_new::<2>(), CliFailureClass::ProcessExit),
+                    (JobId::const_new::<3>(), CliFailureClass::MalformedOutput),
+                    (JobId::const_new::<4>(), CliFailureClass::MissingAssistantText),
+                    (JobId::const_new::<5>(), CliFailureClass::ValidationRejected),
+                ];
+                for (job_id, expected_class) in cases {
+                    assert_eq!(
+                        port.dispatch(make_job(job_id, CapabilityId::const_new::<1>(), vec![])),
+                        Ok(())
+                    );
+                    drop(port.poll_report());
+                    let rep = port.poll_report();
+                    assert!(matches!(rep, Some(WorkerReport::Failed { job, .. }) if job == job_id));
+                    let diag = port.failure_diagnostic(job_id);
+                    assert_eq!(diag.map(CliFailureDiagnostic::class), Some(expected_class));
+                    assert!(diag.is_some_and(|d| !d.summary().contains('\n')));
+                }
+                assert!(
+                    port.failure_diagnostic(JobId::const_new::<1>())
+                        .is_some_and(|d| d.summary().contains("killed by signal"))
+                );
+                assert!(
+                    port.failure_diagnostic(JobId::const_new::<2>())
+                        .is_some_and(|d| d.summary() == "exit code 42")
+                );
+
+                // Job 6: oversized context triggers PromptTooLarge without invoking runner.
+                let huge = "x".repeat(crate::provider::MAX_PROMPT_BYTES + 16);
+                let huge_job = make_job(
+                    JobId::const_new::<6>(),
+                    CapabilityId::const_new::<1>(),
+                    vec![huge.as_str()],
+                );
+                assert_eq!(port.dispatch(huge_job), Ok(()));
+                drop(port.poll_report());
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Failed {
+                        job: JobId::const_new::<6>(),
+                        reason: FailureKind::ValidationRejected,
+                    })
+                );
+                assert_eq!(
+                    port.failure_diagnostic(JobId::const_new::<6>())
+                        .map(CliFailureDiagnostic::class),
+                    Some(CliFailureClass::PromptTooLarge)
+                );
+
+                // Bounded retention evicts oldest diagnostic past 256 failed jobs.
+                for raw in 10u64..=270 {
+                    if let Ok(job_id) = JobId::try_new(raw) {
+                        let job =
+                            make_job(job_id, CapabilityId::const_new::<1>(), vec![huge.as_str()]);
+                        assert_eq!(port.dispatch(job), Ok(()));
+                        drop(port.poll_report());
+                        drop(port.poll_report());
+                    }
+                }
+                assert_eq!(port.failure_diagnostic(JobId::const_new::<1>()), None);
+                assert_eq!(
+                    port.failure_diagnostic(JobId::const_new::<270>())
+                        .map(CliFailureDiagnostic::class),
+                    Some(CliFailureClass::PromptTooLarge)
+                );
             }
 
             #[test]
@@ -1151,6 +1675,10 @@ mod tests {
                 })
             );
             assert_eq!(port.poll_report(), None);
+            assert_eq!(
+                port.failure_diagnostic(JobId::const_new::<1>()).map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::Cancelled)
+            );
         }
 
         #[test]
@@ -1220,6 +1748,10 @@ mod tests {
                 })
             );
             assert_eq!(port.poll_report(), None);
+            assert_eq!(
+                port.failure_diagnostic(JobId::const_new::<1>()).map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::Cancelled)
+            );
         }
 
         #[test]
@@ -1282,6 +1814,15 @@ mod tests {
                 })
             );
             assert_eq!(port.poll_report(), None);
+            assert_eq!(
+                port.failure_diagnostic(JobId::const_new::<3>()).map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::SpawnFailed)
+            );
+            assert_eq!(
+                port.failure_diagnostic(JobId::const_new::<4>()).map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::PollFailed)
+            );
+            assert_eq!(port.failure_diagnostic(JobId::const_new::<5>()), None);
         }
 
         #[test]
@@ -1385,6 +1926,10 @@ mod tests {
                 Some(WorkerReport::Failed { job: job_id, reason: FailureKind::Cancelled })
             );
             assert_eq!(port.poll_report(), None);
+            assert_eq!(
+                port.failure_diagnostic(job_id).map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::Cancelled)
+            );
         }
 
         #[test]
@@ -1430,6 +1975,7 @@ mod tests {
             assert!(!killed.load(std::sync::atomic::Ordering::Acquire));
             assert_eq!(port.in_flight_count(), 0);
             assert_eq!(port.poll_report(), None);
+            assert_eq!(port.failure_diagnostic(job_id), None);
         }
 
         #[test]
@@ -1538,12 +2084,59 @@ mod proptests {
     use symbiote_petri::{GuardTag, TransitionId};
     use symbiote_runtime::{DispatchedJob, WorkerJobOwnership, WorkerPort, WorkerReport};
 
-    use super::{CliWorkerPort, ConcurrentCliWorkerPort};
+    use super::{
+        CliFailureClass, CliFailureDiagnostic, CliFailureSummary, CliWorkerPort,
+        ConcurrentCliWorkerPort,
+    };
     use crate::provider::CliProviderConfig;
     use crate::routing::{
         CapabilityTaskRouter, CliTaskRoute, SyntheticOutcome, TaskRoute, TaskRouteKey,
     };
     use crate::runner::{ExitCode, FakeProcessRunner, ProcessExit, ProcessOutput, WorkingDir};
+
+    mod cli_failure_class {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn round_trips_every_member_and_maps_to_non_empty_default_summary(idx in 0usize..10) {
+                let class = CliFailureClass::members()[idx];
+                prop_assert_eq!(CliFailureClass::parse(class.as_str()), Ok(class));
+                prop_assert_eq!(CliFailureClass::verus_from_index(idx), Some(class));
+                prop_assert!(!class.default_summary().is_empty());
+                prop_assert!(!class.default_summary().contains('\n'));
+                let diag = CliFailureDiagnostic::new(class, None, None);
+                prop_assert_eq!(diag.class(), class);
+                prop_assert_eq!(diag.reason(), class.failure_kind());
+                prop_assert_eq!(diag.summary(), class.default_summary());
+            }
+        }
+    }
+
+    mod cli_failure_diagnostic {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn preserves_optional_detail_and_exit_for_any_class(
+                idx in 0usize..10,
+                raw_code in prop::option::of(1u8..=255),
+                raw_detail in prop::option::of("[a-zA-Z0-9 _.:/-]{1,64}"),
+            ) {
+                let class = CliFailureClass::members()[idx];
+                let exit = raw_code.and_then(|c| ExitCode::try_new(c).ok()).map(ProcessExit::Exited);
+                let detail = raw_detail.and_then(|s| CliFailureSummary::try_new(s).ok());
+                let diag = CliFailureDiagnostic::new(class, exit, detail.clone());
+                prop_assert_eq!(diag.class(), class);
+                prop_assert_eq!(diag.reason(), class.failure_kind());
+                prop_assert_eq!(diag.exit(), exit);
+                prop_assert_eq!(diag.detail(), detail.as_ref());
+                let expected_summary =
+                    detail.as_ref().map_or(class.default_summary(), CliFailureSummary::as_str);
+                prop_assert_eq!(diag.summary(), expected_summary);
+            }
+        }
+    }
 
     mod cli_worker_port {
         use super::*;
@@ -1629,6 +2222,16 @@ mod proptests {
                             reason: FailureKind::CapabilityError,
                         })
                     );
+                    let diag = port.failure_diagnostic(job_id);
+                    prop_assert_eq!(
+                        diag.map(CliFailureDiagnostic::class),
+                        Some(CliFailureClass::ProcessExit)
+                    );
+                    prop_assert_eq!(
+                        diag.and_then(CliFailureDiagnostic::exit),
+                        Some(ProcessExit::Exited(code))
+                    );
+                    prop_assert!(diag.is_some_and(|d| d.summary().contains("nonzero")));
                 }
             }
 
