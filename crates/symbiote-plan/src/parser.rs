@@ -8,8 +8,8 @@ use core::fmt;
 use core::str::FromStr;
 
 use crate::domain::{
-    MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, PlanTask, PlanYaml, TaskAssignee, TaskBranch,
-    TaskDescription, TaskId, TaskStatus, TaskTitle, TaskWorktreePath,
+    MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, MAX_PLAN_YAML_BYTES, PlanTask, PlanYaml, TaskAssignee,
+    TaskBranch, TaskDescription, TaskId, TaskStatus, TaskTitle, TaskWorktreePath,
 };
 use crate::graph::{TaskGraph, TaskGraphError};
 
@@ -123,9 +123,18 @@ impl FromStr for TaskGraph {
     type Err = PlanParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let yaml = PlanYaml::try_new(s.to_owned())
-            .map_err(|err| PlanParseError::InvalidYamlDocument(err.to_string()))?;
-        parse_plan_yaml(&yaml)
+        if s.is_empty() {
+            return Err(PlanParseError::InvalidYamlDocument(
+                "plan YAML document must not be empty".to_owned(),
+            ));
+        }
+        if s.len() > MAX_PLAN_YAML_BYTES {
+            return Err(PlanParseError::InvalidYamlDocument(alloc::format!(
+                "plan YAML document is {} bytes, exceeding maximum {MAX_PLAN_YAML_BYTES}",
+                s.len()
+            )));
+        }
+        parse_plan_yaml_str(s)
     }
 }
 
@@ -141,8 +150,11 @@ impl FromStr for TaskGraph {
 ///
 /// Returns [`PlanParseError`] when syntax, schema, domain, or DAG validation fails.
 pub fn parse_plan_yaml(yaml: &PlanYaml) -> Result<TaskGraph, PlanParseError> {
-    let lines: Vec<&str> =
-        yaml.as_str().lines().map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    parse_plan_yaml_str(yaml.as_str())
+}
+
+fn parse_plan_yaml_str(raw: &str) -> Result<TaskGraph, PlanParseError> {
+    let lines: Vec<&str> = raw.lines().map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
     let mut cursor = LineCursor { lines, pos: 0 };
 
     cursor.skip_ignorable();
@@ -556,6 +568,33 @@ fn parse_task_field(
     Ok(())
 }
 
+fn check_depends_on_cap(current_len: usize, line_no: usize) -> Result<(), PlanParseError> {
+    if current_len >= MAX_DEPENDS_PER_TASK {
+        return Err(PlanParseError::InvalidFieldValue {
+            line: line_no,
+            field: "depends_on",
+            detail: alloc::format!(
+                "declared more than maximum {MAX_DEPENDS_PER_TASK} dependencies"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn push_depends_on_item(
+    raw_item: String,
+    line_no: usize,
+    out: &mut Vec<TaskId>,
+) -> Result<(), PlanParseError> {
+    let dep_id = TaskId::try_new(raw_item).map_err(|err| PlanParseError::InvalidFieldValue {
+        line: line_no,
+        field: "depends_on",
+        detail: err.to_string(),
+    })?;
+    out.push(dep_id);
+    Ok(())
+}
+
 fn parse_depends_on_field(
     cursor: &mut LineCursor<'_>,
     line_no: usize,
@@ -563,25 +602,59 @@ fn parse_depends_on_field(
     field_indent: usize,
     builder: &mut RawTaskBuilder,
 ) -> Result<(), PlanParseError> {
-    let raw_items = parse_string_sequence(cursor, line_no, raw_val, field_indent)?;
-    if raw_items.len() > MAX_DEPENDS_PER_TASK {
-        return Err(PlanParseError::InvalidFieldValue {
-            line: line_no,
-            field: "depends_on",
-            detail: alloc::format!(
-                "declared {} dependencies, exceeding maximum {MAX_DEPENDS_PER_TASK}",
-                raw_items.len()
-            ),
-        });
+    let inline = strip_inline_comment(raw_val);
+    if !inline.is_empty() {
+        return parse_inline_depends_on(inline, line_no, &mut builder.depends_on);
     }
-    for (offset, item) in raw_items.into_iter().enumerate() {
-        let dep_id = TaskId::try_new(item).map_err(|err| PlanParseError::InvalidFieldValue {
-            line: line_no + offset,
-            field: "depends_on",
-            detail: err.to_string(),
-        })?;
-        builder.depends_on.push(dep_id);
+
+    let mut seq_indent: Option<usize> = None;
+
+    loop {
+        cursor.skip_ignorable();
+        let Some((item_line, line_text)) = cursor.peek() else {
+            break;
+        };
+        if line_text.trim() == "..." {
+            break;
+        }
+        let indent = leading_spaces(line_text, item_line)?;
+        let content = &line_text[indent..];
+        if indent < field_indent {
+            break;
+        }
+        if indent == field_indent && !content.starts_with("- ") {
+            break;
+        }
+        let expected_indent = if let Some(si) = seq_indent {
+            si
+        } else {
+            if !content.starts_with("- ") {
+                return Err(PlanParseError::YamlSyntax {
+                    line: item_line,
+                    detail: "expected `- <item>` sequence entry".to_owned(),
+                });
+            }
+            seq_indent = Some(indent);
+            indent
+        };
+        if indent != expected_indent {
+            return Err(PlanParseError::YamlSyntax {
+                line: item_line,
+                detail: "inconsistent indentation in `depends_on` sequence".to_owned(),
+            });
+        }
+        let Some(raw_item) = content.strip_prefix("- ") else {
+            return Err(PlanParseError::YamlSyntax {
+                line: item_line,
+                detail: "expected `- <item>` sequence entry".to_owned(),
+            });
+        };
+        check_depends_on_cap(builder.depends_on.len(), item_line)?;
+        cursor.advance();
+        let val = parse_scalar(cursor, item_line, raw_item, expected_indent)?;
+        push_depends_on_item(val, item_line, &mut builder.depends_on)?;
     }
+
     Ok(())
 }
 
@@ -822,69 +895,34 @@ fn strip_inline_comment(input: &str) -> &str {
     input.trim_end()
 }
 
-fn parse_string_sequence(
-    cursor: &mut LineCursor<'_>,
+fn parse_inline_depends_item(
+    raw_part: &str,
     line_no: usize,
-    raw_val: &str,
-    field_indent: usize,
-) -> Result<Vec<String>, PlanParseError> {
-    let inline = strip_inline_comment(raw_val);
-    if !inline.is_empty() {
-        return parse_inline_sequence(inline, line_no);
+    out: &mut Vec<TaskId>,
+) -> Result<(), PlanParseError> {
+    let part = raw_part.trim();
+    if part.is_empty() {
+        return Err(PlanParseError::YamlSyntax {
+            line: line_no,
+            detail: "empty element in inline sequence".to_owned(),
+        });
     }
-
-    let mut items = Vec::new();
-    let mut seq_indent: Option<usize> = None;
-
-    loop {
-        cursor.skip_ignorable();
-        let Some((item_line, line_text)) = cursor.peek() else {
-            break;
-        };
-        if line_text.trim() == "..." {
-            break;
-        }
-        let indent = leading_spaces(line_text, item_line)?;
-        let content = &line_text[indent..];
-        if indent < field_indent {
-            break;
-        }
-        if indent == field_indent && !content.starts_with("- ") {
-            break;
-        }
-        let expected_indent = if let Some(si) = seq_indent {
-            si
-        } else {
-            if !content.starts_with("- ") {
-                return Err(PlanParseError::YamlSyntax {
-                    line: item_line,
-                    detail: "expected `- <item>` sequence entry".to_owned(),
-                });
-            }
-            seq_indent = Some(indent);
-            indent
-        };
-        if indent != expected_indent {
-            return Err(PlanParseError::YamlSyntax {
-                line: item_line,
-                detail: "inconsistent indentation in `depends_on` sequence".to_owned(),
-            });
-        }
-        let Some(raw_item) = content.strip_prefix("- ") else {
-            return Err(PlanParseError::YamlSyntax {
-                line: item_line,
-                detail: "expected `- <item>` sequence entry".to_owned(),
-            });
-        };
-        cursor.advance();
-        let val = parse_scalar(cursor, item_line, raw_item, expected_indent)?;
-        items.push(val);
-    }
-
-    Ok(items)
+    check_depends_on_cap(out.len(), line_no)?;
+    let parsed = if part.starts_with('\'') {
+        parse_single_quoted(part, line_no)?
+    } else if part.starts_with('"') {
+        parse_double_quoted(part, line_no)?
+    } else {
+        part.to_owned()
+    };
+    push_depends_on_item(parsed, line_no, out)
 }
 
-fn parse_inline_sequence(inline: &str, line_no: usize) -> Result<Vec<String>, PlanParseError> {
+fn parse_inline_depends_on(
+    inline: &str,
+    line_no: usize,
+    out: &mut Vec<TaskId>,
+) -> Result<(), PlanParseError> {
     let Some(inner) = inline.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
         return Err(PlanParseError::YamlSyntax {
             line: line_no,
@@ -893,33 +931,10 @@ fn parse_inline_sequence(inline: &str, line_no: usize) -> Result<Vec<String>, Pl
     };
     let trimmed = inner.trim();
     if trimmed.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
 
-    let mut items = Vec::new();
-    for raw_part in split_inline_items(trimmed, line_no)? {
-        let part = raw_part.trim();
-        if part.is_empty() {
-            return Err(PlanParseError::YamlSyntax {
-                line: line_no,
-                detail: "empty element in inline sequence".to_owned(),
-            });
-        }
-        let parsed = if part.starts_with('\'') {
-            parse_single_quoted(part, line_no)?
-        } else if part.starts_with('"') {
-            parse_double_quoted(part, line_no)?
-        } else {
-            part.to_owned()
-        };
-        items.push(parsed);
-    }
-    Ok(items)
-}
-
-fn split_inline_items(inner: &str, line_no: usize) -> Result<Vec<&str>, PlanParseError> {
-    let bytes = inner.as_bytes();
-    let mut items = Vec::new();
+    let bytes = trimmed.as_bytes();
     let mut start = 0usize;
     let mut i = 0usize;
     let mut in_single = false;
@@ -942,7 +957,7 @@ fn split_inline_items(inner: &str, line_no: usize) -> Result<Vec<&str>, PlanPars
                 in_double = !in_double;
             }
             b',' if !in_single && !in_double => {
-                items.push(&inner[start..i]);
+                parse_inline_depends_item(&trimmed[start..i], line_no, out)?;
                 start = i + 1;
             }
             _ => {}
@@ -956,8 +971,7 @@ fn split_inline_items(inner: &str, line_no: usize) -> Result<Vec<&str>, PlanPars
             detail: "unterminated quote inside inline sequence".to_owned(),
         });
     }
-    items.push(&inner[start..]);
-    Ok(items)
+    parse_inline_depends_item(&trimmed[start..], line_no, out)
 }
 
 fn skip_nested_sequence(
@@ -1010,8 +1024,8 @@ mod tests {
     use core::str::FromStr;
 
     use crate::domain::{
-        MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, PlanYaml, TaskBranch, TaskDescription, TaskId,
-        TaskStatus, TaskWorktreePath,
+        MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, MAX_PLAN_YAML_BYTES, PlanYaml, TaskBranch,
+        TaskDescription, TaskId, TaskStatus, TaskWorktreePath,
     };
     use crate::graph::{TaskGraph, TaskGraphError};
 
@@ -1430,6 +1444,13 @@ tasks:
 
         #[test]
         fn rejects_dos_caps_cycles_indented_trailing_and_edge_cases() {
+            // Oversized raw `&str` is rejected before copying into a heap `String`.
+            let oversized = "a".repeat(MAX_PLAN_YAML_BYTES + 1);
+            assert!(matches!(
+                TaskGraph::from_str(&oversized),
+                Err(PlanParseError::InvalidYamlDocument(_))
+            ));
+
             // Exceeding MAX_PLAN_TASKS during parse fails eagerly.
             let mut too_many = String::from("tasks:\n");
             for i in 0..=MAX_PLAN_TASKS {
@@ -1442,7 +1463,7 @@ tasks:
                 ));
             }
 
-            // Exceeding MAX_DEPENDS_PER_TASK during parse fails eagerly.
+            // Exceeding MAX_DEPENDS_PER_TASK in inline and block sequences fails while streaming.
             let deps: Vec<String> = (0..=MAX_DEPENDS_PER_TASK).map(|i| format!("D-{i}")).collect();
             let too_many_deps = format!(
                 "tasks:\n- id: T-HEAVY\n  title: Heavy\n  status: pending\n  depends_on: [{}]\n",
@@ -1450,6 +1471,28 @@ tasks:
             );
             assert!(matches!(
                 TaskGraph::from_str(&too_many_deps),
+                Err(PlanParseError::InvalidFieldValue { field: "depends_on", .. })
+            ));
+
+            // Massive sub-1-MiB inline dependency list fails eagerly on item 65 without full scan.
+            let massive_inline = format!(
+                "tasks:\n- id: T-MASSIVE\n  title: Massive\n  status: pending\n  depends_on: [{}]\n",
+                "a,".repeat(50_000) + "a"
+            );
+            assert!(massive_inline.len() < MAX_PLAN_YAML_BYTES);
+            assert!(matches!(
+                TaskGraph::from_str(&massive_inline),
+                Err(PlanParseError::InvalidFieldValue { field: "depends_on", .. })
+            ));
+
+            let mut too_many_block_deps = String::from(
+                "tasks:\n- id: T-BLOCK\n  title: Heavy block\n  status: pending\n  depends_on:\n",
+            );
+            for i in 0..=MAX_DEPENDS_PER_TASK {
+                let _ = writeln!(too_many_block_deps, "  - D-{i}");
+            }
+            assert!(matches!(
+                TaskGraph::from_str(&too_many_block_deps),
                 Err(PlanParseError::InvalidFieldValue { field: "depends_on", .. })
             ));
 
@@ -1484,10 +1527,16 @@ tasks:
                 Err(PlanParseError::InvalidFieldValue { field: "description", .. })
             ));
 
-            // Escaped quotes inside inline sequence split cleanly and then fail TaskId validation.
+            // Escaped quotes inside inline sequences split cleanly and then fail TaskId validation.
             assert!(matches!(
                 TaskGraph::from_str(
-                    "tasks:\n- id: T-1\n  title: Escaped inline\n  status: pending\n  depends_on: ['T-''1', \"T-\\\"2\"]\n"
+                    "tasks:\n- id: T-1\n  title: Escaped single\n  status: pending\n  depends_on: ['T-''1', T-2]\n"
+                ),
+                Err(PlanParseError::InvalidFieldValue { field: "depends_on", .. })
+            ));
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-1\n  title: Escaped double\n  status: pending\n  depends_on: [\"T-\\\"2\", T-3]\n"
                 ),
                 Err(PlanParseError::InvalidFieldValue { field: "depends_on", .. })
             ));
