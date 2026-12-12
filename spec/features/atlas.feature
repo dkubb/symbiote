@@ -1,6 +1,6 @@
 Feature: Externalized WorkflowNet Pattern Catalog and Combinators
 
-  Rule: PatternId enforces bounded lowercase identifiers
+  Rule: PatternId and PatternVersion enforce bounded identifiers
 
     @ATLAS-01
     Scenario: PatternId trims ASCII whitespace and accepts valid lowercase identifiers
@@ -13,3 +13,11 @@ Feature: Externalized WorkflowNet Pattern Catalog and Combinators
       Given raw PatternId strings that are empty, whitespace-only, over 64 bytes, uppercase, or non-ASCII
       When PatternId construction runs
       Then PatternId construction fails for each invalid input
+
+    @ATLAS-03
+    Scenario: PatternVersion enforces positive bounds and overflow-safe incrementing
+      Given raw PatternVersion values 0, 1, and 65535
+      When PatternVersion construction and next_version run
+      Then PatternVersion rejects 0
+      And PatternVersion 1 increments to 2
+      And PatternVersion 65535 returns None from next_version

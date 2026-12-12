@@ -4,7 +4,7 @@
 
 use std::error::Error;
 
-use symbiote_atlas::PatternId;
+use symbiote_atlas::{PatternId, PatternVersion};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -29,4 +29,18 @@ fn atlas_02_pattern_id_rejects_invalid_identifiers() {
     assert!(PatternId::try_new("Invalid/Upper".to_owned()).is_err());
     assert!(PatternId::try_new("bad.char".to_owned()).is_err());
     assert!(PatternId::try_new("caf\u{00e9}".to_owned()).is_err());
+}
+
+/// Scenario `@ATLAS-03`: `PatternVersion` enforces positive bounds and overflow-safe incrementing.
+#[test]
+fn atlas_03_pattern_version_bounds_and_next_version() -> TestResult {
+    assert!(PatternVersion::try_new(0).is_err());
+
+    let v1 = PatternVersion::try_new(1)?;
+    let v2 = PatternVersion::try_new(2)?;
+    let max = PatternVersion::try_new(65535)?;
+
+    assert_eq!(v1.next_version(), Some(v2));
+    assert_eq!(max.next_version(), None);
+    Ok(())
 }

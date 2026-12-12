@@ -11,4 +11,4 @@ extern crate alloc;
 
 mod id;
 
-pub use crate::id::PatternId;
+pub use crate::id::{PatternId, PatternVersion};
