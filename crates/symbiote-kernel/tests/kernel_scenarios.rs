@@ -1121,23 +1121,26 @@ fn kernel_06_cooperative_cancel_race_and_observed_no_success() -> TestResult {
         d.reject(Command::AcknowledgeCancel { job: j1 })?,
         Refusal::DomainRejected(KernelError::CancelNotRequested(j1))
     );
-    d.ok(Command::RequestCancel { job: j1 })?;
+    let cancel_req_j1 = d.ok(Command::RequestCancel { job: j1 })?.id();
     assert_eq!(
         d.reject(Command::RequestCancel { job: j1 })?,
         Refusal::DomainRejected(KernelError::CancelAlreadyRequested(j1))
     );
-    d.ok(Command::RequestCancel { job: j2 })?;
+    let cancel_req_j2 = d.ok(Command::RequestCancel { job: j2 })?.id();
 
-    d.ok(Command::ReportSuccess {
+    let succeeded_j1 = d.ok(Command::ReportSuccess {
         job: j1,
         outcome: tag,
         output_context_id: ctx1,
         proposed_expansion: None,
     })?;
+    assert_eq!(succeeded_j1.payload().causes(), &[cancel_req_j1]);
     assert_eq!(d.state.view().job(j1).map(|j| j.phase), Some(JobPhase::Succeeded));
     assert_eq!(d.state.view().admission_count(), 1);
 
-    let ack_ev = d.ok(Command::AcknowledgeCancel { job: j2 })?.id();
+    let ack_ev = d.ok(Command::AcknowledgeCancel { job: j2 })?;
+    assert_eq!(ack_ev.payload().causes(), &[cancel_req_j2]);
+    let ack_ev = ack_ev.id();
     assert_eq!(d.state.view().job(j2).map(|j| j.phase), Some(JobPhase::CancelObserved));
     assert_eq!(d.state.view().admission_count(), 1);
 
@@ -1169,6 +1172,61 @@ fn kernel_06_cooperative_cancel_race_and_observed_no_success() -> TestResult {
             phase: JobPhase::Cancelled,
         })
     );
+
+    // Verify causal ordering rejects placing JobSucceeded before CancelRequested.
+    let mut swapped: Vec<EventId> =
+        d.state.event_log().accepted().iter().map(Accepted::id).collect();
+    if let (Some(req_pos), Some(succ_pos)) = (
+        swapped.iter().position(|&id| id == cancel_req_j1),
+        swapped.iter().position(|&id| id == succeeded_j1.id()),
+    ) {
+        swapped.swap(req_pos, succ_pos);
+    }
+    assert!(!d.state.event_log().is_valid_causal_order(&swapped));
+    let replayed = ExecutionState::replay(d.state.event_log().accepted())?;
+    assert_eq!(replayed.view().job(j1), d.state.view().job(j1));
+    assert_eq!(replayed.view().job(j2), d.state.view().job(j2));
+    assert_eq!(replayed.view().admission_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn kernel_06_submitted_cancel_links_job_running_for_causal_replay() -> TestResult {
+    let mut d = Driver::new();
+    let wf = single_atomic_workflow(CapabilityId::const_new::<1>(), None)?;
+    let ctx1 = ContextId::const_new::<1>();
+    let tag = GuardTag::const_new::<1>();
+    let j1 = JobId::const_new::<1>();
+
+    d.start(1, wf, ctx1, tag)?;
+    d.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: j1,
+        transition: TransitionId::const_new::<1>(),
+        selected_indices: vec![0],
+    })?;
+    let sub_ev = d.ok(Command::SubmitJob { job: j1 })?.id();
+    let cancel_req = d.ok(Command::RequestCancel { job: j1 })?;
+    assert_eq!(cancel_req.payload().causes(), &[sub_ev]);
+
+    let running = d.ok(Command::MarkRunning { job: j1 })?;
+    assert_eq!(running.payload().causes(), &[cancel_req.id()]);
+
+    let ack = d.ok(Command::AcknowledgeCancel { job: j1 })?;
+    assert_eq!(ack.payload().causes(), &[cancel_req.id(), running.id()]);
+    d.ok(Command::ReportFailure { job: j1, reason: FailureKind::Cancelled })?;
+
+    // Reordering MarkRunning ahead of Submitted-phase CancelRequested must be causally invalid.
+    let mut swapped: Vec<EventId> =
+        d.state.event_log().accepted().iter().map(Accepted::id).collect();
+    if let (Some(req_pos), Some(run_pos)) = (
+        swapped.iter().position(|&id| id == cancel_req.id()),
+        swapped.iter().position(|&id| id == running.id()),
+    ) {
+        swapped.swap(req_pos, run_pos);
+    }
+    assert!(!d.state.event_log().is_valid_causal_order(&swapped));
+    assert_eq!(ExecutionState::replay(d.state.event_log().accepted()), Ok(d.state));
     Ok(())
 }
 

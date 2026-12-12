@@ -75,6 +75,7 @@ Feature: Lowered Petri execution authority and replayable kernel state
       Given two Running Jobs with active RequestCancel signals
       When Job 1 admits ReportSuccess before AcknowledgeCancel
       Then Job 1 transitions to Succeeded and emits its output Token
+      And Fact::JobSucceeded cites the CancelRequested EventId
       When Job 2 admits AcknowledgeCancel and enters CancelObserved
       Then admission_count still counts Job 2 until terminal completion
       And ReportSuccess for Job 2 fails with ObservedCancellationForbidsSuccess
@@ -83,6 +84,7 @@ Feature: Lowered Petri execution authority and replayable kernel state
       Then Job 2 transitions to Cancelled with zero data tokens emitted
       And Fact::JobCancelled cites the CancelAcknowledged EventId
       And admission_count decreases by 1
+      And RequestCancel admitted while Submitted causes subsequent JobRunning to cite CancelRequested
 
   Rule: InDoubt reconciliation, evidence-gated retry, and late notifications preserve safety
 

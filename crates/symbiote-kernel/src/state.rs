@@ -1186,6 +1186,7 @@ impl ExecutionState {
                 let _ = self.jobs.entry(job).and_modify(|job_state| {
                     job_state.record.cancel_requested = true;
                     job_state.cancel_requested_event = Some(event_id);
+                    job_state.latest_event = event_id;
                 });
             }
             TransitionEffect::SucceedJob(eff) => self.apply_succeed_job(event_id, eff),
