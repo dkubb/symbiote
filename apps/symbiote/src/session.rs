@@ -10,11 +10,11 @@ use symbiote_atlas::{
     sequence,
 };
 use symbiote_context::{Context, ContextStore};
-use symbiote_kernel::{CapabilityId, Fact, ScopeRollup, SessionId};
+use symbiote_kernel::{CapabilityId, ExecutionView, Fact, KernelToken, ScopeRollup, SessionId};
 use symbiote_petri::{GuardTag, WorkflowNet};
 use symbiote_runtime::{
-    Coordinator, DeterministicEnv, EventLogStore, InMemoryEventLogStore, RuntimeError, TickOutcome,
-    WorkerPort,
+    Coordinator, DeterministicEnv, EventLogSnapshot, EventLogStore, InMemoryEventLogStore,
+    RuntimeError, StoreError, TickOutcome, WorkerPort,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 use symbiote_sim::SimError;
@@ -394,38 +394,15 @@ pub fn execute_session_with_worker<W: WorkerPort<String>>(
         let outcome = coord.tick()?;
         match outcome {
             TickOutcome::Completed(exit_tokens) => {
-                let snapshot = coord.store().load_snapshot().unwrap_or_default();
-                let splices_admitted = snapshot
-                    .accepted
-                    .iter()
-                    .filter(|accepted| matches!(accepted.payload(), Fact::SpliceAdmitted { .. }))
-                    .count();
-                let final_context = exit_tokens
-                    .first()
-                    .and_then(|tok| coord.contexts().get(*tok.data()))
-                    .cloned()
-                    .unwrap_or_default();
                 let ticks = MaxTicks::try_new(tick).unwrap_or(max_ticks);
-                let accepted_events = EventCount::try_new(snapshot.accepted.len())
-                    .unwrap_or_else(|_| EventCount::const_new::<1_000_000>());
-                let rejected_events = EventCount::try_new(snapshot.rejected.len())
-                    .unwrap_or_else(|_| EventCount::const_new::<1_000_000>());
-                let splices_admitted = EventCount::try_new(splices_admitted)
-                    .unwrap_or_else(|_| EventCount::const_new::<1_000_000>());
-                let scope_rollup =
-                    ScopeRollupList::try_new(coord.view().scope_rollup()).map_err(|err| {
-                        AppError::InvalidConfig { field: "scope_rollup", detail: err.to_string() }
-                    })?;
-
-                return Ok(SessionSummary {
+                return summarize_completed_session(
                     provider,
                     ticks,
-                    accepted_events,
-                    rejected_events,
-                    splices_admitted,
-                    final_context,
-                    scope_rollup,
-                });
+                    coord.view(),
+                    coord.contexts(),
+                    &exit_tokens,
+                    coord.store().load_snapshot(),
+                );
             }
             TickOutcome::Progressed(_)
             | TickOutcome::ReportRefused { .. }
@@ -436,6 +413,43 @@ pub fn execute_session_with_worker<W: WorkerPort<String>>(
     }
 
     Err(AppError::TickBudgetExceeded { limit: max_ticks })
+}
+
+fn summarize_completed_session(
+    provider: ProviderChoice,
+    ticks: MaxTicks,
+    view: ExecutionView<'_>,
+    contexts: &ContextStore<String>,
+    exit_tokens: &[KernelToken],
+    snapshot: Result<EventLogSnapshot, StoreError>,
+) -> Result<SessionSummary, AppError> {
+    let snapshot = snapshot.map_err(RuntimeError::Store)?;
+    let splices_admitted = snapshot
+        .accepted
+        .iter()
+        .filter(|accepted| matches!(accepted.payload(), Fact::SpliceAdmitted { .. }))
+        .count();
+    let final_context =
+        exit_tokens.first().and_then(|tok| contexts.get(*tok.data())).cloned().unwrap_or_default();
+    let accepted_events = EventCount::try_new(snapshot.accepted.len())
+        .unwrap_or_else(|_| EventCount::const_new::<1_000_000>());
+    let rejected_events = EventCount::try_new(snapshot.rejected.len())
+        .unwrap_or_else(|_| EventCount::const_new::<1_000_000>());
+    let splices_admitted = EventCount::try_new(splices_admitted)
+        .unwrap_or_else(|_| EventCount::const_new::<1_000_000>());
+    let scope_rollup = ScopeRollupList::try_new(view.scope_rollup()).map_err(|err| {
+        AppError::InvalidConfig { field: "scope_rollup", detail: err.to_string() }
+    })?;
+
+    Ok(SessionSummary {
+        provider,
+        ticks,
+        accepted_events,
+        rejected_events,
+        splices_admitted,
+        final_context,
+        scope_rollup,
+    })
 }
 
 #[cfg(test)]
@@ -452,12 +466,16 @@ mod tests {
         BearerToken, EndpointUrl, FakeHttpTransport, OpenResponsesWorkerPort,
     };
     use symbiote_atlas::{PatternCatalog, PatternId, PatternVersion};
-    use symbiote_kernel::{JobId, KernelError, ROOT_SCOPE_ID, RevisionId, ScopeRollup};
+    use symbiote_context::ContextStore;
+    use symbiote_kernel::{
+        ExecutionState, JobId, KernelError, ROOT_SCOPE_ID, RevisionId, ScopeRollup,
+    };
     use symbiote_petri::{
         GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
     };
     use symbiote_runtime::{
-        DispatchedJob, ExpansionProposal, RuntimeError, WorkerError, WorkerPort, WorkerReport,
+        DispatchedJob, ExpansionProposal, RuntimeError, StoreError, WorkerError, WorkerPort,
+        WorkerReport,
     };
     use symbiote_sim::SimError;
     use verin::ClosedSet;
@@ -466,7 +484,7 @@ mod tests {
         AppError, CAP_PLAN, CAP_REMEDIATE, EventCount, HaltKind, MAX_SCOPE_ROLLUPS,
         PATTERN_FAN_OUT_IMPLEMENT, PATTERN_REMEDIATION, ScopeRollupList, build_cli_provider_config,
         build_starter_catalog, build_starter_workflow, execute_session_with_worker,
-        resolve_openresponses_config, starter_catalog_ids,
+        resolve_openresponses_config, starter_catalog_ids, summarize_completed_session,
     };
     use crate::cli::{CliParseError, GoalText, MaxTicks, OutputFormat, ProviderChoice, RunOptions};
 
@@ -1124,6 +1142,22 @@ mod tests {
                 );
             });
             assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn propagates_snapshot_load_error_instead_of_silently_defaulting() {
+            let state = ExecutionState::new();
+            let contexts = ContextStore::new();
+            let err = StoreError::Backend("snapshot I/O failure".to_owned());
+            let result = summarize_completed_session(
+                ProviderChoice::Agy,
+                MaxTicks::const_new::<1>(),
+                state.view(),
+                &contexts,
+                &[],
+                Err(err.clone()),
+            );
+            assert_eq!(result, Err(AppError::Runtime(RuntimeError::Store(err))));
         }
     }
 }
