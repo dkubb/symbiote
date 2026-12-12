@@ -388,7 +388,7 @@ pub fn execute_session_with_worker<W: WorkerPort<String>>(
     worker: W,
 ) -> Result<SessionSummary, AppError> {
     let workflow = build_starter_workflow().ok_or(AppError::SessionHalted(HaltKind::Idle))?;
-    let initial_context = Context::try_new(vec![goal.as_str().to_owned()]).unwrap_or_default();
+    let initial_context = checked_context(vec![goal.as_str().to_owned()])?;
 
     let mut coord = Coordinator::new(
         InMemoryEventLogStore::new(),
@@ -410,7 +410,7 @@ pub fn execute_session_with_worker<W: WorkerPort<String>>(
         let outcome = coord.tick()?;
         match outcome {
             TickOutcome::Completed(exit_tokens) => {
-                let ticks = MaxTicks::try_new(tick).unwrap_or(max_ticks);
+                let ticks = checked_tick_count(tick)?;
                 return summarize_completed_session(
                     provider,
                     ticks,
@@ -431,6 +431,20 @@ pub fn execute_session_with_worker<W: WorkerPort<String>>(
     Err(AppError::TickBudgetExceeded { limit: max_ticks })
 }
 
+fn checked_context(items: Vec<String>) -> Result<Context<String>, AppError> {
+    Context::try_new(items).map_err(|err| AppError::Runtime(RuntimeError::Context(err)))
+}
+
+fn checked_tick_count(tick: usize) -> Result<MaxTicks, AppError> {
+    MaxTicks::try_new(tick)
+        .map_err(|err| AppError::InvalidConfig { field: "ticks", detail: err.to_string() })
+}
+
+fn checked_event_count(field: &'static str, count: usize) -> Result<EventCount, AppError> {
+    EventCount::try_new(count)
+        .map_err(|err| AppError::InvalidConfig { field, detail: err.to_string() })
+}
+
 fn summarize_completed_session(
     provider: ProviderChoice,
     ticks: MaxTicks,
@@ -446,12 +460,9 @@ fn summarize_completed_session(
         .filter(|accepted| matches!(accepted.payload(), Fact::SpliceAdmitted { .. }))
         .count();
     let final_context = derive_final_context(contexts, exit_tokens)?;
-    let accepted_events = EventCount::try_new(snapshot.accepted.len())
-        .unwrap_or_else(|_| EventCount::const_new::<1_000_000>());
-    let rejected_events = EventCount::try_new(snapshot.rejected.len())
-        .unwrap_or_else(|_| EventCount::const_new::<1_000_000>());
-    let splices_admitted = EventCount::try_new(splices_admitted)
-        .unwrap_or_else(|_| EventCount::const_new::<1_000_000>());
+    let accepted_events = checked_event_count("accepted_events", snapshot.accepted.len())?;
+    let rejected_events = checked_event_count("rejected_events", snapshot.rejected.len())?;
+    let splices_admitted = checked_event_count("splices_admitted", splices_admitted)?;
     let scope_rollup = ScopeRollupList::try_new(view.scope_rollup()).map_err(|err| {
         AppError::InvalidConfig { field: "scope_rollup", detail: err.to_string() }
     })?;
@@ -516,8 +527,9 @@ mod tests {
     use super::{
         AppError, CAP_PLAN, CAP_REMEDIATE, EventCount, HaltKind, MAX_SCOPE_ROLLUPS,
         PATTERN_FAN_OUT_IMPLEMENT, PATTERN_REMEDIATION, ScopeRollupList, build_cli_provider_config,
-        build_starter_catalog, build_starter_workflow, execute_session_with_worker,
-        resolve_openresponses_config, starter_catalog_ids, summarize_completed_session,
+        build_starter_catalog, build_starter_workflow, checked_context, checked_event_count,
+        checked_tick_count, execute_session_with_worker, resolve_openresponses_config,
+        starter_catalog_ids, summarize_completed_session,
     };
     use crate::cli::{CliParseError, GoalText, MaxTicks, OutputFormat, ProviderChoice, RunOptions};
 
@@ -1422,6 +1434,37 @@ mod tests {
                 assert_eq!(overflow_checked, Some(()));
             });
             assert_eq!(checked_errors, Some(()));
+        }
+
+        #[test]
+        fn domain_validation_helpers_propagate_errors_without_fallback() {
+            assert!(checked_context(vec!["goal".to_owned()]).is_ok());
+            assert_eq!(
+                checked_context(vec!["item".to_owned(); symbiote_context::MAX_CONTEXT_ITEMS + 1]),
+                Err(AppError::Runtime(RuntimeError::Context(
+                    symbiote_context::ContextError::LimitExceeded
+                )))
+            );
+
+            assert_eq!(checked_tick_count(1), Ok(MaxTicks::const_new::<1>()));
+            assert!(matches!(
+                checked_tick_count(0),
+                Err(AppError::InvalidConfig { field: "ticks", .. })
+            ));
+            assert!(matches!(
+                checked_tick_count(crate::cli::MAX_SESSION_TICKS + 1),
+                Err(AppError::InvalidConfig { field: "ticks", .. })
+            ));
+
+            assert_eq!(checked_event_count("accepted_events", 0), Ok(EventCount::const_new::<0>()));
+            assert_eq!(
+                checked_event_count("splices_admitted", 1_000_000),
+                Ok(EventCount::const_new::<1_000_000>())
+            );
+            assert!(matches!(
+                checked_event_count("rejected_events", 1_000_001),
+                Err(AppError::InvalidConfig { field: "rejected_events", .. })
+            ));
         }
     }
 }
