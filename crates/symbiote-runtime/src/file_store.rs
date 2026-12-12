@@ -81,6 +81,7 @@ pub struct FileEventLogStore {
     path: PathBuf,
     file: File,
     committed_len: u64,
+    poisoned_reason: Option<String>,
     max_line_bytes: usize,
     accepted: Vec<Accepted<Fact>>,
     accepted_ids: BTreeSet<EventId>,
@@ -121,6 +122,7 @@ impl FileEventLogStore {
             path,
             file,
             committed_len: replayed.committed_len,
+            poisoned_reason: None,
             max_line_bytes: MAX_EVENT_LOG_LINE_BYTES,
             accepted: replayed.accepted,
             accepted_ids: replayed.accepted_ids,
@@ -129,12 +131,38 @@ impl FileEventLogStore {
         })
     }
 
+    fn ensure_not_poisoned(&self) -> Result<(), StoreError> {
+        if let Some(reason) = &self.poisoned_reason {
+            return Err(StoreError::Backend(format!("event log store is poisoned: {reason}")));
+        }
+        Ok(())
+    }
+
     fn persist_line(&mut self, value: &EventLogLineRef<'_>) -> Result<(), StoreError> {
         let line = encode_jsonl_line(value, self.max_line_bytes)?;
-        append_and_sync(&mut self.file, &line, &self.path)?;
-        self.committed_len =
-            self.committed_len.saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX));
-        Ok(())
+        self.append_with_op(line.len(), |file| {
+            file.write_all(&line).and_then(|()| file.sync_data())
+        })
+    }
+
+    fn append_with_op(
+        &mut self,
+        expected_len: usize,
+        write_op: impl FnOnce(&mut File) -> io::Result<()>,
+    ) -> Result<(), StoreError> {
+        match append_with_rollback(&mut self.file, self.committed_len, &self.path, write_op) {
+            Ok(()) => {
+                self.committed_len = self
+                    .committed_len
+                    .saturating_add(u64::try_from(expected_len).unwrap_or(u64::MAX));
+                Ok(())
+            }
+            Err(AppendRollbackError::RolledBack(err)) => Err(err),
+            Err(AppendRollbackError::Poisoned(err)) => {
+                self.poisoned_reason = Some(err.to_string());
+                Err(err)
+            }
+        }
     }
 
     /// Borrow the owning `Session` directory path.
@@ -171,6 +199,13 @@ impl FileEventLogStore {
     pub const fn is_empty(&self) -> bool {
         self.accepted.is_empty() && self.rejected.is_empty()
     }
+
+    /// Return `true` when a failed write rollback poisoned this store against further mutations.
+    #[inline]
+    #[must_use]
+    pub const fn is_poisoned(&self) -> bool {
+        self.poisoned_reason.is_some()
+    }
 }
 
 impl EventLogStore for FileEventLogStore {
@@ -182,6 +217,7 @@ impl EventLogStore for FileEventLogStore {
     }
 
     fn persist_accepted(&mut self, event: &Accepted<Fact>) -> Result<(), StoreError> {
+        self.ensure_not_poisoned()?;
         let id = event.id();
         if self.accepted_ids.contains(&id) || self.rejected_ids.contains(&id) {
             return Err(StoreError::DuplicateEvent(id));
@@ -193,6 +229,7 @@ impl EventLogStore for FileEventLogStore {
     }
 
     fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
+        self.ensure_not_poisoned()?;
         if self.accepted_ids.contains(&id) {
             return Err(StoreError::DuplicateEvent(id));
         }
@@ -591,10 +628,32 @@ impl SessionPersistence {
     }
 }
 
-fn append_and_sync(file: &mut File, bytes: &[u8], path: &Path) -> Result<(), StoreError> {
-    file.write_all(bytes)
-        .and_then(|()| file.sync_data())
-        .map_err(|err| io_backend_error("persist event log", path, &err))
+enum AppendRollbackError {
+    RolledBack(StoreError),
+    Poisoned(StoreError),
+}
+
+fn append_with_rollback(
+    file: &mut File,
+    prev_len: u64,
+    path: &Path,
+    write_op: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<(), AppendRollbackError> {
+    match write_op(file) {
+        Ok(()) => Ok(()),
+        Err(write_err) => {
+            let original = io_backend_error("persist log line", path, &write_err);
+            match file.set_len(prev_len).and_then(|()| file.sync_data()) {
+                Ok(()) => Err(AppendRollbackError::RolledBack(original)),
+                Err(rollback_err) => {
+                    Err(AppendRollbackError::Poisoned(StoreError::Backend(format!(
+                        "failed to persist log line `{}` ({write_err}) and rollback to offset {prev_len} failed ({rollback_err})",
+                        path.display()
+                    ))))
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -615,7 +674,7 @@ mod tests {
 
     use super::{
         CONTEXTS_FILE_NAME, EVENT_LOG_FILE_NAME, FileEventLogStore, SessionPersistence,
-        append_and_sync, encode_context_snapshot, encode_jsonl_line, load_context_store,
+        encode_context_snapshot, encode_jsonl_line, load_context_store,
         load_context_store_with_limit, parse_event_log_reader, resolve_context_target,
         save_context_store, sync_dir, write_sync_and_rename, write_temp_and_rename,
     };
@@ -826,7 +885,7 @@ mod tests {
                     Err(StoreError::Backend(_))
                 ));
 
-                // Encoder errors (failing Serialize + size cap) and append_and_sync write error.
+                // Encoder errors (failing Serialize + size cap).
                 assert!(matches!(
                     encode_jsonl_line(&FailingSerialize, 1024),
                     Err(StoreError::Backend(_))
@@ -837,13 +896,8 @@ mod tests {
                 fs::create_dir_all(ro_dir.path()).ok()?;
                 let ro_path = ro_dir.path().join(EVENT_LOG_FILE_NAME);
                 fs::write(&ro_path, b"").ok()?;
-                let mut ro_file = File::open(&ro_path).ok()?;
-                assert!(matches!(
-                    append_and_sync(&mut ro_file, b"line\n", &ro_path),
-                    Err(StoreError::Backend(_))
-                ));
 
-                // Read-only event_log.jsonl passes replay but fails append open.
+                // Read-only event_log.jsonl fails open for append.
                 let orig_perms = fs::metadata(&ro_path).ok()?.permissions();
                 let mut perms = orig_perms.clone();
                 perms.set_readonly(true);
@@ -852,20 +906,58 @@ mod tests {
                 fs::set_permissions(&ro_path, orig_perms).ok()?;
                 assert!(matches!(open_res, Err(StoreError::Backend(_))));
 
-                // Write/size failure leaves in-memory mirror unchanged (fsync before mirror update).
-                let (ev1, _) = sample_two_accepted()?;
+                // Write/size failure leaves in-memory mirror unchanged and store healthy.
+                let (ev1, ev2) = sample_two_accepted()?;
                 let rej_id = EventId::try_new(2, 9).ok()?;
                 let mut fail_store = FileEventLogStore::open(ro_dir.path()).ok()?;
+                assert!(!fail_store.is_poisoned());
                 fail_store.max_line_bytes = 8;
                 assert!(matches!(
                     fail_store.persist_rejected(rej_id, "too-long-for-cap"),
                     Err(StoreError::Backend(_))
                 ));
                 assert_eq!(fail_store.rejected_reasons(), []);
+                assert!(!fail_store.is_poisoned());
+
+                // Partial write followed by simulated sync failure rolls back torn bytes cleanly
+                // so the store stays healthy and subsequent persist + reopen succeeds.
                 fail_store.max_line_bytes = super::super::MAX_EVENT_LOG_LINE_BYTES;
-                fail_store.file = File::open(&ro_path).ok()?;
-                assert!(matches!(fail_store.persist_accepted(&ev1), Err(StoreError::Backend(_))));
-                assert_eq!(fail_store.accepted(), []);
+                assert_eq!(fail_store.persist_accepted(&ev1), Ok(()));
+                let len_after_ev1 = fs::metadata(&ro_path).ok()?.len();
+                let partial_res = fail_store.append_with_op(16, |file| {
+                    use std::io::Write as _;
+                    file.write_all(b"{\"partial\":true")?;
+                    Err(std::io::Error::other("simulated sync_data failure"))
+                });
+                assert!(matches!(partial_res, Err(StoreError::Backend(_))));
+                assert!(!fail_store.is_poisoned());
+                assert_eq!(fs::metadata(&ro_path).ok()?.len(), len_after_ev1);
+                assert_eq!(fail_store.persist_accepted(&ev2), Ok(()));
+                drop(fail_store);
+                let reopened = FileEventLogStore::open(ro_dir.path()).ok()?;
+                assert_eq!(reopened.accepted(), &[ev1.clone(), ev2]);
+                drop(reopened);
+
+                // Failed write + failed rollback (read-only handle) poisons the store permanently
+                // so all subsequent mutations fail closed even before duplicate checks.
+                let poison_dir = TempSessionDir::new("poison-store");
+                let mut poison_store = FileEventLogStore::open(poison_dir.path()).ok()?;
+                let poison_path = poison_dir.path().join(EVENT_LOG_FILE_NAME);
+                poison_store.file = File::open(&poison_path).ok()?;
+                assert!(matches!(
+                    poison_store.persist_accepted(&ev1),
+                    Err(StoreError::Backend(msg)) if msg.contains("rollback")
+                ));
+                assert!(poison_store.is_poisoned());
+                assert_eq!(poison_store.accepted(), []);
+                assert!(matches!(
+                    poison_store.persist_accepted(&ev1),
+                    Err(StoreError::Backend(msg)) if msg.contains("poisoned")
+                ));
+                assert!(matches!(
+                    poison_store.persist_rejected(rej_id, "after poison"),
+                    Err(StoreError::Backend(msg)) if msg.contains("poisoned")
+                ));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
