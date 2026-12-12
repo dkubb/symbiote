@@ -316,6 +316,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "symbiote-kernel"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "symbiote-context",
+ "symbiote-event-log",
+ "symbiote-petri",
+ "verin",
+ "vstd",
+]
+
+[[package]]
 name = "symbiote-petri"
 version = "0.0.0"
 dependencies = [

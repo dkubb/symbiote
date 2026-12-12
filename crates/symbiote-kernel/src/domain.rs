@@ -1,0 +1,495 @@
+//! Bounded `verin` domain types, closed sets, and sealed retry evidence for `symbiote-kernel`.
+
+use core::fmt;
+
+use symbiote_context::ContextId;
+use symbiote_event_log::EventId;
+use symbiote_petri::{ColoredToken, GuardTag};
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::View;
+
+/// Bounded identifier for a top-level `Session` in `1..=9223372036854775807`.
+#[verin::domain(1..=9223372036854775807)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SessionId(u64);
+
+/// Bounded identifier for a `Revision` of a `WorkflowNet` in `1..=9223372036854775807`.
+#[verin::domain(1..=9223372036854775807)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RevisionId(u64);
+
+/// Bounded identifier for a materialized `Job` in `1..=9223372036854775807`.
+#[verin::domain(1..=9223372036854775807)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct JobId(u64);
+
+/// Bounded identifier for an isolated `ScopeInstance` in `1..=9223372036854775807`.
+#[verin::domain(1..=9223372036854775807)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ScopeInstanceId(u64);
+
+/// Bounded identifier for an atomic capability in `1..=65535`.
+#[verin::domain(1..=65535)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CapabilityId(u16);
+
+/// Canonical `ScopeInstanceId` assigned to the root `WorkflowNet` when a `Session` starts.
+pub const ROOT_SCOPE_ID: ScopeInstanceId = ScopeInstanceId::const_new::<1>();
+
+/// Initial `RevisionId` assigned when a `Session` starts.
+pub const INITIAL_REVISION_ID: RevisionId = RevisionId::const_new::<1>();
+
+/// Colored `Token` threaded through `WorkflowNet` places by the kernel.
+///
+/// Each `Token` carries provenance `(EventId, ContextId, GuardTag)` and zero raw payload bytes.
+pub type KernelToken = ColoredToken<EventId, ContextId, GuardTag>;
+
+/// Closed lifecycle phase of a materialized `Job`.
+///
+/// Admitted phases that hold one admission capacity unit are `Submitted`,
+/// `Running`, `InDoubt`, and `CancelObserved`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum JobPhase {
+    /// Materialized `Job` waiting for submission.
+    #[verin(wire = "created")]
+    Created,
+    /// Submitted `Job` awaiting running confirmation.
+    #[verin(wire = "submitted")]
+    Submitted,
+    /// Actively executing `Job`.
+    #[verin(wire = "running")]
+    Running,
+    /// Submitted `Job` whose execution acknowledgment is missing.
+    #[verin(wire = "in_doubt")]
+    InDoubt,
+    /// Running `Job` that observed a cooperative cancellation signal.
+    #[verin(wire = "cancel_observed")]
+    CancelObserved,
+    /// Terminal phase for a `Job` that completed with an output `Token`.
+    #[verin(wire = "succeeded")]
+    Succeeded,
+    /// Terminal phase for a `Job` that ended without emitting data tokens.
+    #[verin(wire = "failed")]
+    Failed,
+    /// Terminal phase for a `Job` that ended due to cancellation.
+    #[verin(wire = "cancelled")]
+    Cancelled,
+    /// Terminal phase for an `InDoubt` `Job` replaced by a fresh retry `Job`.
+    #[verin(wire = "retried")]
+    Retried,
+}
+
+/// Closed classification of a non-success `Job` termination reason.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FailureKind {
+    /// Target capability returned a runtime error.
+    #[verin(wire = "capability_error")]
+    CapabilityError,
+    /// Output failed validation rules.
+    #[verin(wire = "validation_rejected")]
+    ValidationRejected,
+    /// Execution exceeded its timeout bound.
+    #[verin(wire = "timed_out")]
+    TimedOut,
+    /// Execution terminated due to cancellation.
+    #[verin(wire = "cancelled")]
+    Cancelled,
+}
+
+/// Closed classification of accepted [`RetrySafetyEvidence`] sources.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RetrySafetyKind {
+    /// Evidence derived from typed idempotency or pure operation semantics.
+    #[verin(wire = "typed_semantics")]
+    TypedSemantics,
+    /// Evidence derived from an explicit authorization policy rule.
+    #[verin(wire = "explicit_policy")]
+    ExplicitPolicy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+enum RetrySafetyWitness {
+    TypedSemantics(u64),
+    ExplicitPolicy(u64),
+}
+
+/// Sealed proof witness authorizing retry of an `InDoubt` `Job`.
+///
+/// Callers must construct an explicit typed semantics or policy witness; a raw
+/// boolean cannot construct this type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
+pub struct RetrySafetyEvidence {
+    witness: RetrySafetyWitness,
+}
+
+impl RetrySafetyEvidence {
+    /// Construct evidence grounded in typed operation semantics.
+    #[inline]
+    #[must_use]
+    pub const fn typed_semantics(proof_id: u64) -> Self {
+        Self { witness: RetrySafetyWitness::TypedSemantics(proof_id) }
+    }
+
+    /// Construct evidence grounded in an explicit retry policy.
+    #[inline]
+    #[must_use]
+    pub const fn explicit_policy(policy_id: u64) -> Self {
+        Self { witness: RetrySafetyWitness::ExplicitPolicy(policy_id) }
+    }
+
+    /// Return the [`RetrySafetyKind`] of this witness.
+    #[inline]
+    #[must_use]
+    pub const fn kind(self) -> RetrySafetyKind {
+        match self.witness {
+            RetrySafetyWitness::TypedSemantics(_) => RetrySafetyKind::TypedSemantics,
+            RetrySafetyWitness::ExplicitPolicy(_) => RetrySafetyKind::ExplicitPolicy,
+        }
+    }
+
+    /// Return the numeric proof or policy identifier recorded in this witness.
+    #[inline]
+    #[must_use]
+    pub const fn proof_id(self) -> u64 {
+        match self.witness {
+            RetrySafetyWitness::TypedSemantics(id) | RetrySafetyWitness::ExplicitPolicy(id) => id,
+        }
+    }
+}
+
+impl fmt::Display for RetrySafetyEvidence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.kind().as_str(), self.proof_id())
+    }
+}
+
+verin::verus! {
+    impl SessionId {
+        /// Return the underlying raw `u64` value in `1..=9223372036854775807`.
+        #[inline]
+        #[must_use]
+        pub const fn as_u64(self) -> (out: u64)
+            ensures
+                out == self@,
+                1 <= out && out <= 9_223_372_036_854_775_807,
+        {
+            *self.as_inner()
+        }
+    }
+
+    impl RevisionId {
+        /// Return the underlying raw `u64` value in `1..=9223372036854775807`.
+        #[inline]
+        #[must_use]
+        pub const fn as_u64(self) -> (out: u64)
+            ensures
+                out == self@,
+                1 <= out && out <= 9_223_372_036_854_775_807,
+        {
+            *self.as_inner()
+        }
+    }
+
+    impl JobId {
+        /// Return the underlying raw `u64` value in `1..=9223372036854775807`.
+        #[inline]
+        #[must_use]
+        pub const fn as_u64(self) -> (out: u64)
+            ensures
+                out == self@,
+                1 <= out && out <= 9_223_372_036_854_775_807,
+        {
+            *self.as_inner()
+        }
+    }
+
+    impl ScopeInstanceId {
+        /// Return the underlying raw `u64` value in `1..=9223372036854775807`.
+        #[inline]
+        #[must_use]
+        pub const fn as_u64(self) -> (out: u64)
+            ensures
+                out == self@,
+                1 <= out && out <= 9_223_372_036_854_775_807,
+        {
+            *self.as_inner()
+        }
+    }
+
+    impl CapabilityId {
+        /// Return the underlying raw `u16` value in `1..=65535`.
+        #[inline]
+        #[must_use]
+        pub const fn as_u16(self) -> (out: u16)
+            ensures
+                out == self@,
+                1 <= out && out <= 65_535,
+        {
+            *self.as_inner()
+        }
+    }
+
+    impl JobPhase {
+        /// Specification predicate: `true` when this phase holds one admission capacity unit.
+        pub open spec fn spec_is_admitted(self) -> bool {
+            matches!(
+                self,
+                JobPhase::Submitted
+                    | JobPhase::Running
+                    | JobPhase::InDoubt
+                    | JobPhase::CancelObserved
+            )
+        }
+
+        /// Specification predicate: `true` when this phase is non-terminal.
+        pub open spec fn spec_is_open(self) -> bool {
+            matches!(
+                self,
+                JobPhase::Created
+                    | JobPhase::Submitted
+                    | JobPhase::Running
+                    | JobPhase::InDoubt
+                    | JobPhase::CancelObserved
+            )
+        }
+
+        /// Return `true` when this phase holds one admission capacity unit.
+        ///
+        /// Admitted phases are `Submitted`, `Running`, `InDoubt`, and `CancelObserved`.
+        #[inline]
+        #[must_use]
+        pub const fn is_admitted(self) -> (out: bool)
+            ensures
+                out == self.spec_is_admitted(),
+        {
+            matches!(
+                self,
+                Self::Submitted | Self::Running | Self::InDoubt | Self::CancelObserved
+            )
+        }
+
+        /// Return `true` when this phase is non-terminal (`Created` through `CancelObserved`).
+        #[inline]
+        #[must_use]
+        pub const fn is_open(self) -> (out: bool)
+            ensures
+                out == self.spec_is_open(),
+        {
+            matches!(
+                self,
+                Self::Created
+                    | Self::Submitted
+                    | Self::Running
+                    | Self::InDoubt
+                    | Self::CancelObserved
+            )
+        }
+
+        /// Return `true` when this phase is terminal (`Succeeded`, `Failed`, `Cancelled`, or `Retried`).
+        #[inline]
+        #[must_use]
+        pub const fn is_terminal(self) -> (out: bool)
+            ensures
+                out == !self.spec_is_open(),
+        {
+            !self.is_open()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::str::FromStr;
+
+    use verin::ClosedSet;
+
+    use super::{
+        CapabilityId, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase, ROOT_SCOPE_ID,
+        RetrySafetyEvidence, RetrySafetyKind, RevisionId, ScopeInstanceId, SessionId,
+    };
+
+    const MAX_I64_U64: u64 = 9_223_372_036_854_775_807;
+
+    #[test]
+    fn domain_identifiers_enforce_bounds_and_parse() {
+        assert_eq!(SessionId::try_new(1).map(SessionId::as_u64), Ok(1));
+        assert_eq!(SessionId::try_new(MAX_I64_U64).map(SessionId::as_u64), Ok(MAX_I64_U64));
+        assert!(SessionId::try_new(0).is_err());
+        assert!(SessionId::try_new(MAX_I64_U64 + 1).is_err());
+        assert_eq!(SessionId::from_str("7").map(SessionId::as_u64), Ok(7));
+        assert!(SessionId::from_str("0").is_err());
+        assert!(SessionId::from_str("bad").is_err());
+
+        assert_eq!(INITIAL_REVISION_ID.as_u64(), 1);
+        assert_eq!(RevisionId::try_new(MAX_I64_U64).map(RevisionId::as_u64), Ok(MAX_I64_U64));
+        assert!(RevisionId::try_new(0).is_err());
+        assert!(RevisionId::try_new(MAX_I64_U64 + 1).is_err());
+        assert_eq!(RevisionId::from_str("2").map(RevisionId::as_u64), Ok(2));
+        assert!(RevisionId::from_str("0").is_err());
+        assert!(RevisionId::from_str("bad").is_err());
+
+        assert_eq!(JobId::try_new(1).map(JobId::as_u64), Ok(1));
+        assert_eq!(JobId::try_new(MAX_I64_U64).map(JobId::as_u64), Ok(MAX_I64_U64));
+        assert!(JobId::try_new(0).is_err());
+        assert!(JobId::try_new(MAX_I64_U64 + 1).is_err());
+        assert_eq!(JobId::from_str("3").map(JobId::as_u64), Ok(3));
+        assert!(JobId::from_str("0").is_err());
+        assert!(JobId::from_str("bad").is_err());
+
+        assert_eq!(ROOT_SCOPE_ID.as_u64(), 1);
+        assert_eq!(
+            ScopeInstanceId::try_new(MAX_I64_U64).map(ScopeInstanceId::as_u64),
+            Ok(MAX_I64_U64)
+        );
+        assert!(ScopeInstanceId::try_new(0).is_err());
+        assert!(ScopeInstanceId::try_new(MAX_I64_U64 + 1).is_err());
+        assert_eq!(ScopeInstanceId::from_str("4").map(ScopeInstanceId::as_u64), Ok(4));
+        assert!(ScopeInstanceId::from_str("0").is_err());
+        assert!(ScopeInstanceId::from_str("bad").is_err());
+
+        assert_eq!(CapabilityId::try_new(1).map(CapabilityId::as_u16), Ok(1));
+        assert_eq!(CapabilityId::try_new(u16::MAX).map(CapabilityId::as_u16), Ok(u16::MAX));
+        assert!(CapabilityId::try_new(0).is_err());
+        assert_eq!(CapabilityId::from_str("5").map(CapabilityId::as_u16), Ok(5));
+        assert!(CapabilityId::from_str("0").is_err());
+        assert!(CapabilityId::from_str("bad").is_err());
+    }
+
+    #[test]
+    fn job_phase_closed_set_and_predicates() {
+        assert_eq!(JobPhase::members().len(), 9);
+        for (idx, &phase) in JobPhase::members().iter().enumerate() {
+            assert_eq!(phase.index(), idx);
+            assert_eq!(*phase.refined_index().as_inner(), idx);
+            assert_eq!(JobPhase::verus_from_index(idx), Some(phase));
+            assert_eq!(JobPhase::parse(phase.as_str()), Ok(phase));
+            assert_eq!(JobPhase::from_str(phase.as_str()), Ok(phase));
+            assert_eq!(JobPhase::verus_parse_bytes(phase.as_str().as_bytes()), Some(phase));
+            assert_eq!(phase.to_string(), phase.as_str());
+            assert_eq!(phase.is_open(), !phase.is_terminal());
+        }
+        assert_eq!(JobPhase::verus_from_index(9), None);
+        assert_eq!(JobPhase::verus_parse_bytes(b"unknown"), None);
+        assert!(JobPhase::parse("unknown").is_err());
+        assert!(JobPhase::from_str("unknown").is_err());
+
+        assert!(!JobPhase::Created.is_admitted());
+        assert!(JobPhase::Created.is_open());
+        assert!(JobPhase::Submitted.is_admitted());
+        assert!(JobPhase::Running.is_admitted());
+        assert!(JobPhase::InDoubt.is_admitted());
+        assert!(JobPhase::CancelObserved.is_admitted());
+        assert!(!JobPhase::Succeeded.is_admitted());
+        assert!(JobPhase::Succeeded.is_terminal());
+        assert!(!JobPhase::Failed.is_admitted());
+        assert!(JobPhase::Failed.is_terminal());
+        assert!(!JobPhase::Cancelled.is_admitted());
+        assert!(JobPhase::Cancelled.is_terminal());
+        assert!(!JobPhase::Retried.is_admitted());
+        assert!(JobPhase::Retried.is_terminal());
+    }
+
+    #[test]
+    fn failure_kind_and_retry_safety_evidence_round_trip() {
+        assert_eq!(FailureKind::members().len(), 4);
+        for (idx, &kind) in FailureKind::members().iter().enumerate() {
+            assert_eq!(kind.index(), idx);
+            assert_eq!(*kind.refined_index().as_inner(), idx);
+            assert_eq!(FailureKind::verus_from_index(idx), Some(kind));
+            assert_eq!(FailureKind::parse(kind.as_str()), Ok(kind));
+            assert_eq!(FailureKind::from_str(kind.as_str()), Ok(kind));
+            assert_eq!(FailureKind::verus_parse_bytes(kind.as_str().as_bytes()), Some(kind));
+            assert_eq!(kind.to_string(), kind.as_str());
+        }
+        assert_eq!(FailureKind::verus_from_index(4), None);
+        assert_eq!(FailureKind::verus_parse_bytes(b"other"), None);
+        assert!(FailureKind::parse("other").is_err());
+        assert!(FailureKind::from_str("other").is_err());
+
+        assert_eq!(RetrySafetyKind::members().len(), 2);
+        for (idx, &kind) in RetrySafetyKind::members().iter().enumerate() {
+            assert_eq!(kind.index(), idx);
+            assert_eq!(*kind.refined_index().as_inner(), idx);
+            assert_eq!(RetrySafetyKind::verus_from_index(idx), Some(kind));
+            assert_eq!(RetrySafetyKind::parse(kind.as_str()), Ok(kind));
+            assert_eq!(RetrySafetyKind::from_str(kind.as_str()), Ok(kind));
+            assert_eq!(RetrySafetyKind::verus_parse_bytes(kind.as_str().as_bytes()), Some(kind));
+            assert_eq!(kind.to_string(), kind.as_str());
+        }
+        assert_eq!(RetrySafetyKind::verus_from_index(2), None);
+        assert_eq!(RetrySafetyKind::verus_parse_bytes(b"other"), None);
+        assert!(RetrySafetyKind::parse("other").is_err());
+        assert!(RetrySafetyKind::from_str("other").is_err());
+
+        let typed = RetrySafetyEvidence::typed_semantics(42);
+        let policy = RetrySafetyEvidence::explicit_policy(99);
+        assert_eq!(typed.kind(), RetrySafetyKind::TypedSemantics);
+        assert_eq!(typed.proof_id(), 42);
+        assert_eq!(typed.to_string(), "typed_semantics:42");
+        assert_eq!(policy.kind(), RetrySafetyKind::ExplicitPolicy);
+        assert_eq!(policy.proof_id(), 99);
+        assert_eq!(policy.to_string(), "explicit_policy:99");
+        assert_ne!(typed, policy);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn domain_types_serde_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+        let evidence = RetrySafetyEvidence::typed_semantics(11);
+        let json = serde_json::to_string(&evidence)?;
+        let decoded: RetrySafetyEvidence = serde_json::from_str(&json)?;
+        assert_eq!(decoded, evidence);
+        assert!(serde_json::from_str::<RetrySafetyEvidence>("true").is_err());
+
+        let phase = JobPhase::CancelObserved;
+        let phase_json = serde_json::to_string(&phase)?;
+        assert_eq!(serde_json::from_str::<JobPhase>(&phase_json)?, phase);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use proptest::prelude::*;
+
+    use super::{
+        CapabilityId, JobId, RetrySafetyEvidence, RetrySafetyKind, RevisionId, ScopeInstanceId,
+        SessionId,
+    };
+
+    const MAX_I64_U64: u64 = 9_223_372_036_854_775_807;
+
+    proptest! {
+        #[test]
+        fn u64_domain_ids_match_positive_i64_range(raw in any::<u64>()) {
+            let expected = (1..=MAX_I64_U64).contains(&raw);
+            prop_assert_eq!(SessionId::try_new(raw).is_ok(), expected);
+            prop_assert_eq!(RevisionId::try_new(raw).is_ok(), expected);
+            prop_assert_eq!(JobId::try_new(raw).is_ok(), expected);
+            prop_assert_eq!(ScopeInstanceId::try_new(raw).is_ok(), expected);
+        }
+
+        #[test]
+        fn capability_id_matches_nonzero_u16(raw in any::<u16>()) {
+            prop_assert_eq!(CapabilityId::try_new(raw).is_ok(), raw >= 1);
+        }
+
+        #[test]
+        fn retry_safety_evidence_preserves_kind_and_id(id in any::<u64>()) {
+            let typed = RetrySafetyEvidence::typed_semantics(id);
+            prop_assert_eq!(typed.kind(), RetrySafetyKind::TypedSemantics);
+            prop_assert_eq!(typed.proof_id(), id);
+
+            let policy = RetrySafetyEvidence::explicit_policy(id);
+            prop_assert_eq!(policy.kind(), RetrySafetyKind::ExplicitPolicy);
+            prop_assert_eq!(policy.proof_id(), id);
+        }
+    }
+}
