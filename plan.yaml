@@ -708,7 +708,7 @@ tasks:
 - id: T-BUG-COORD-CMD-ORDER-AND-CANCEL
   title: Guard all Coordinator commands against buffered reports, redeliver cancel on recovery, and bind run identity
   description: 'Astra Deep Audit High #5 complete + durable run identity: (1) block conflicting request_cancel and record_retry_evidence (matching mark_in_doubt and retry_job) while pending_report awaits persistence; (2) idempotently redeliver outstanding CancelRequested on Coordinator::recover before polling launches queued work on retained workers; (3) bind retained worker ports to a durable run identity so recovering Session B with Session A worker cannot consume A JobId(1).'
-  status: active
+  status: completed
   assignee: antigravity:worker-coord-cmd-order
   depends_on:
   - T-BUG-RECOVERY-CANCEL-CODEX
@@ -716,7 +716,8 @@ tasks:
   git_branch: dkubb/fix/coord-cmd-order-cancel
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-coord-cmd-order
   git_base_revision: 0259cdf8dafc60f5ae9bd7085b67c66cd05391eb
-  git_head_revision: 0259cdf8dafc60f5ae9bd7085b67c66cd05391eb
+  git_head_revision: fd555a3cb51eae8c9d30d94266cc132109381911
+  evidence: 'HEAD fd555a3cb51eae8c9d30d94266cc132109381911: 7 atomic commits guarding all direct Coordinator commands against pending_report (@RT-19), idempotently redelivering outstanding CancelRequested on Coordinator::recover (@RT-21), and enforcing Verus-verified durable write-once SessionBinding across all 31 WorkerPort impls (@RT-22; symbiote-runtime 79 verified). cargo xtask ci, verus, deny, primitive-audit PASS with 0 siblings.'
 - id: T-BUG-SCHEMA-IDENTITY-AND-FEATURES
   title: Fix generic schemars schema_id collisions and isolated schemars-only Atlas build
   description: 'Astra Verin-Comparison Ledger (/private/tmp/symbiote-verin-ledger.5jVGLcFX): (1) delegate JsonSchema::schema_id() on all four generic manual impls (Pattern, WorkflowNet, PetriNet, Transition) to their parameterized raw types so (Pattern<String>, Pattern<u16>) never collide; (2) fix symbiote-atlas library compilation with --features schemars (without serde) and restore additionalProperties: false across all five schema object types under schemars-only; (3) ratchet isolated optional-feature library build checks (schemars-only, serde-only) into cargo xtask verify.'
