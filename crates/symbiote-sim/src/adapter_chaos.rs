@@ -7,17 +7,17 @@ use std::rc::Rc;
 
 use serde_json::json;
 use symbiote_adapter_cli::{
-    CliProviderConfig, CliProviderKind, CliWorkerPort, ExitCode, FakeProcessRunner, ProcessError,
-    ProcessExit, ProcessOutput,
+    CliArg, CliProviderConfig, CliProviderKind, CliWorkerPort, ExitCode, ExtraCliArgs,
+    FakeProcessRunner, ModelName as CliModelName, ProcessError, ProcessExit, ProcessOutput,
 };
 use symbiote_adapter_llm::{
     BearerToken, EndpointUrl, FakeHttpTransport, HttpResponse, HttpStatusCode, ModelName,
-    OpenResponsesConfig, OpenResponsesWorkerPort, TransportError,
+    OpenResponsesConfig, OpenResponsesWorkerPort, SystemInstructions, TransportError,
 };
 use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, sequence,
 };
-use symbiote_context::{Context, ContextStore};
+use symbiote_context::{Context, ContextStore, MAX_CONTEXT_ITEMS};
 use symbiote_kernel::{CapabilityId, Fact, FailureKind, JobId, SessionId};
 use symbiote_petri::{
     GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
@@ -276,15 +276,23 @@ pub fn build_adapter_chaos_workflow() -> Option<WorkflowNet<CapabilityId, GuardT
     WorkflowNet::try_new(net, p1, p4, vec![p6, p8, p10]).ok()
 }
 
-/// Build the `InMemoryPatternCatalog` holding the [`ADAPTER_SPLICE_PATTERN`] `Pattern`.
+/// Build the multi-version `InMemoryPatternCatalog` holding versions `v1`, `v2`, and `v3`
+/// of [`ADAPTER_SPLICE_PATTERN`] so both pinned `PatternRef` lookups and unpinned
+/// `version: None` (`PatternCatalog::latest()`) resolution are continuously exercised.
 #[must_use]
 pub fn build_adapter_chaos_catalog() -> InMemoryPatternCatalog<CapabilityId, GuardTag> {
     let mut catalog = InMemoryPatternCatalog::new();
     let pid = PatternId::try_new(ADAPTER_SPLICE_PATTERN.to_owned()).ok();
     let wf = sequence(vec![CAP_ADAPTER_SPLICE]).ok();
-    drop(pid.zip(wf).map(|(id, child_wf)| {
-        catalog.register(Pattern::new(id, PatternVersion::const_new::<1>(), child_wf))
-    }));
+    if let (Some(id), Some(child_wf)) = (pid, wf) {
+        for version in [
+            PatternVersion::const_new::<1>(),
+            PatternVersion::const_new::<2>(),
+            PatternVersion::const_new::<3>(),
+        ] {
+            drop(catalog.register(Pattern::new(id.clone(), version, child_wf.clone())));
+        }
+    }
     catalog
 }
 
@@ -419,7 +427,16 @@ pub fn run_cli_adapter_chaos(
         |workflow| {
             let catalog_ids: Vec<PatternId> =
                 PatternId::try_new(ADAPTER_SPLICE_PATTERN.to_owned()).into_iter().collect();
-            let config = CliProviderConfig::new(provider);
+            let mut config = CliProviderConfig::new(provider);
+            if seed.is_multiple_of(2) {
+                config.model = CliModelName::from_str("sim-model-v1").ok();
+                if let Some(extra) = CliArg::try_new("--verbose".to_owned())
+                    .ok()
+                    .and_then(|arg| ExtraCliArgs::try_new(vec![arg]).ok())
+                {
+                    config.extra_args = extra;
+                }
+            }
             let shared = SharedWorker::new(CliWorkerPort::new(
                 config,
                 FakeProcessRunner::new(),
@@ -462,7 +479,16 @@ pub fn run_llm_adapter_chaos(
         |(((workflow, base_url), model), bearer)| {
             let catalog_ids: Vec<PatternId> =
                 PatternId::try_new(ADAPTER_SPLICE_PATTERN.to_owned()).into_iter().collect();
-            let cfg = OpenResponsesConfig::new(base_url, model).with_bearer_token(bearer);
+            let mut cfg = OpenResponsesConfig::new(base_url, model);
+            if !seed.is_multiple_of(3) {
+                cfg = cfg.with_bearer_token(bearer);
+            }
+            if seed.is_multiple_of(2)
+                && let Ok(instructions) =
+                    SystemInstructions::try_new("Return strict Symbiote JSON only.".to_owned())
+            {
+                cfg = cfg.with_instructions(instructions);
+            }
             let shared = SharedWorker::new(OpenResponsesWorkerPort::new(
                 cfg,
                 FakeHttpTransport::new(),
@@ -699,18 +725,22 @@ fn finalize_adapter_report<S: EventLogStore, W: WorkerPort<String>>(
         })
 }
 
-fn build_main_provider_json(cap: CapabilityId, use_inline_splice: bool) -> serde_json::Value {
+fn build_main_provider_json(cap: CapabilityId, splice_mode: usize) -> serde_json::Value {
     if cap == CAP_ADAPTER_PLAN {
-        let expansion = if use_inline_splice {
-            let inline_wf = sequence(vec![CAP_ADAPTER_SPLICE])
-                .ok()
-                .and_then(|wf| serde_json::to_value(&wf).ok());
-            inline_wf.map_or_else(
-                || json!({ "PatternRef": { "id": ADAPTER_SPLICE_PATTERN, "version": 1 } }),
-                |wf_val| json!({ "InlineWorkflow": wf_val }),
-            )
-        } else {
-            json!({ "PatternRef": { "id": ADAPTER_SPLICE_PATTERN, "version": 1 } })
+        let expansion = match splice_mode % 4 {
+            0 => {
+                let inline_wf = sequence(vec![CAP_ADAPTER_SPLICE])
+                    .ok()
+                    .and_then(|wf| serde_json::to_value(&wf).ok());
+                inline_wf.map_or_else(
+                    || json!({ "PatternRef": { "id": ADAPTER_SPLICE_PATTERN, "version": 1 } }),
+                    |wf_val| json!({ "InlineWorkflow": wf_val }),
+                )
+            }
+            1 => json!({ "PatternRef": { "id": ADAPTER_SPLICE_PATTERN, "version": 1 } }),
+            2 => json!({ "PatternRef": { "id": ADAPTER_SPLICE_PATTERN, "version": 3 } }),
+            // Unpinned version: None exercises PatternCatalog::latest() and envelope.rs:166.
+            _ => json!({ "PatternRef": { "id": ADAPTER_SPLICE_PATTERN } }),
         };
         json!({ "outcome": 1, "context_delta": ["plan"], "expansion": expansion })
     } else if cap == CAP_ADAPTER_SPLICE {
@@ -728,7 +758,7 @@ fn format_cli_success(
     variant: usize,
 ) -> String {
     match provider {
-        CliProviderKind::Agy => match variant % 3 {
+        CliProviderKind::Agy => match variant % 5 {
             0 => json!({
                 "status": "SUCCESS",
                 "conversation_id": "conv-sim",
@@ -740,7 +770,7 @@ fn format_cli_success(
                 "response": payload.to_string()
             })
             .to_string(),
-            _ => {
+            2 => {
                 let text = format!("```json\n{payload}\n```");
                 let line1 = json!({"event": "progress", "detail": "sim"}).to_string();
                 let line2 = json!({
@@ -750,6 +780,8 @@ fn format_cli_success(
                 .to_string();
                 format!("{line1}\n{line2}")
             }
+            3 => payload.to_string(),
+            _ => format!("Result:\n```\n{payload}\n```"),
         },
         CliProviderKind::Codex => {
             let text = if variant.is_multiple_of(2) {
@@ -757,14 +789,102 @@ fn format_cli_success(
             } else {
                 format!("```json\n{payload}\n```")
             };
-            let l1 = json!({"type": "thread.started", "thread_id": "t-sim"}).to_string();
-            let l2 = json!({
-                "type": "item.completed",
-                "item": { "type": "agent_message", "text": text }
-            })
-            .to_string();
-            format!("{l1}\n{l2}")
+            match variant % 5 {
+                0 | 1 => {
+                    let l1 = json!({"type": "thread.started", "thread_id": "t-sim"}).to_string();
+                    let l2 = json!({
+                        "type": "item.completed",
+                        "item": { "type": "agent_message", "text": text }
+                    })
+                    .to_string();
+                    format!("{l1}\n{l2}")
+                }
+                2 => {
+                    let l1 = json!({"type": "thread.started", "thread_id": "t-sim"}).to_string();
+                    let l2 = json!({
+                        "type": "item.completed",
+                        "item": {
+                            "type": "message",
+                            "content": [
+                                { "type": "output_text", "text": text }
+                            ]
+                        }
+                    })
+                    .to_string();
+                    format!("{l1}\n{l2}")
+                }
+                3 => json!({ "type": "agent_message", "text": text }).to_string(),
+                _ => payload.to_string(),
+            }
         }
+    }
+}
+
+fn build_envelope_validation_fault_text(rng: &mut SimRng) -> String {
+    match rng.next_usize_below(9) {
+        0 => "```json\n{\"outcome\": 1".to_owned(),
+        1 => "```yaml\noutcome: 1\n```".to_owned(),
+        2 => "```json\n{\"outcome\":1,\"context_delta\":[]}\n```\n```json\n{}\n```".to_owned(),
+        3 => "```json\n   \n```".to_owned(),
+        4 => {
+            let bad_tag = if rng.chance_percent(50) { 0u16 } else { 1025u16 };
+            json!({ "outcome": bad_tag, "context_delta": ["bad-tag"] }).to_string()
+        }
+        5 => {
+            let too_many: Vec<String> =
+                (0..=MAX_CONTEXT_ITEMS).map(|i| format!("item-{i}")).collect();
+            json!({ "outcome": 1, "context_delta": too_many }).to_string()
+        }
+        6 => json!({
+            "outcome": 1,
+            "context_delta": ["bad-pat-id"],
+            "expansion": { "PatternRef": { "id": "bad pattern!", "version": 1 } }
+        })
+        .to_string(),
+        7 => json!({
+            "outcome": 1,
+            "context_delta": ["bad-pat-ver"],
+            "expansion": { "PatternRef": { "id": ADAPTER_SPLICE_PATTERN, "version": 0 } }
+        })
+        .to_string(),
+        _ => json!({
+            "outcome": 1,
+            "context_delta": ["bad"],
+            "expansion": {
+                "InlineWorkflow": {
+                    "net": { "places": [1], "transitions": [] },
+                    "entry": 1,
+                    "exit": 1,
+                    "terminals": []
+                }
+            }
+        })
+        .to_string(),
+    }
+}
+
+fn build_provider_grammar_fault_stdout(provider: CliProviderKind, rng: &mut SimRng) -> String {
+    match provider {
+        CliProviderKind::Agy => match rng.next_usize_below(6) {
+            0 => json!({"status": "ERROR", "error": "rate limit"}).to_string(),
+            1 => json!({"status": "SUCCESS"}).to_string(),
+            2 => "{bad-agy-json".to_owned(),
+            3 => "{\"event\":\"progress\"}\n123".to_owned(),
+            4 => "{\"event\":\"progress\"}\n{\"event\":\"heartbeat\"}".to_owned(),
+            _ => "{\"event\":\"result\",\"result\":\"not-an-object\"}".to_owned(),
+        },
+        CliProviderKind::Codex => match rng.next_usize_below(6) {
+            0 => json!({"type": "error", "message": "quota exceeded"}).to_string(),
+            1 => json!({
+                "type": "turn.failed",
+                "error": { "message": "sandbox denied" }
+            })
+            .to_string(),
+            2 => "{\"type\":\"thread.started\"}\n42".to_owned(),
+            3 => "{\"type\":\"thread.started\"}".to_owned(),
+            4 => "{\"type\":\"item.completed\",\"item\":{\"type\":\"tool_call\"}}".to_owned(),
+            _ => "{not-valid-jsonl".to_owned(),
+        },
     }
 }
 
@@ -777,63 +897,59 @@ fn stage_cli_response(
     pre_cancel_on_running: &mut BTreeSet<JobId>,
 ) {
     if [CAP_ADAPTER_PLAN, CAP_ADAPTER_SPLICE, CAP_ADAPTER_VERIFY, CAP_ADAPTER_SHIP].contains(&cap) {
-        let payload = build_main_provider_json(cap, rng.chance_percent(50));
-        let stdout = format_cli_success(provider, &payload, rng.next_usize_below(6));
+        let payload = build_main_provider_json(cap, rng.next_usize_below(4));
+        let stdout = format_cli_success(provider, &payload, rng.next_usize_below(10));
         shared.0.borrow_mut().runner_mut().push_stdout(stdout);
         return;
     }
 
-    match rng.next_usize_below(6) {
+    match rng.next_usize_below(8) {
         0 => {
-            // Pre-execution cancel on JobRunning (before subprocess spawns).
             let _ = pre_cancel_on_running.insert(job);
         }
         1 => {
-            // Non-zero exit code -> CapabilityError.
+            let exit = if rng.chance_percent(50) {
+                ProcessExit::Exited(ExitCode::const_new::<2>())
+            } else {
+                ProcessExit::Signaled
+            };
             shared.0.borrow_mut().runner_mut().push_output(ProcessOutput {
-                exit: ProcessExit::Exited(ExitCode::const_new::<2>()),
+                exit,
                 stdout: String::new(),
                 stderr: "cli crashed".to_owned(),
             });
         }
         2 => {
-            // Spawn error -> CapabilityError.
-            shared.0.borrow_mut().runner_mut().push_error(ProcessError::SpawnFailed {
-                program: provider.default_program().as_str().to_owned(),
-                detail: "simulated spawn failure".to_owned(),
-            });
+            let err = if rng.chance_percent(50) {
+                ProcessError::SpawnFailed {
+                    program: provider.default_program().as_str().to_owned(),
+                    detail: "simulated spawn failure".to_owned(),
+                }
+            } else {
+                ProcessError::IoFailed("simulated pipe broken".to_owned())
+            };
+            shared.0.borrow_mut().runner_mut().push_error(err);
         }
         3 => {
-            // Provider-reported error JSON -> CapabilityError.
-            let err_stdout = match provider {
-                CliProviderKind::Agy => {
-                    json!({"status": "ERROR", "error": "rate limit"}).to_string()
-                }
-                CliProviderKind::Codex => {
-                    json!({"type": "error", "message": "quota exceeded"}).to_string()
-                }
-            };
+            let err_stdout = build_provider_grammar_fault_stdout(provider, rng);
             shared.0.borrow_mut().runner_mut().push_stdout(err_stdout);
         }
         4 => {
-            // Malformed JSON -> ValidationRejected.
+            shared.0.borrow_mut().runner_mut().push_stdout("   \n  ");
+        }
+        5 => {
             shared.0.borrow_mut().runner_mut().push_stdout("{not-valid-json");
         }
         _ => {
-            // Invalid inline WorkflowNet (entry == exit) -> ValidationRejected.
-            let bad_payload = json!({
-                "outcome": 1,
-                "context_delta": ["bad"],
-                "expansion": {
-                    "InlineWorkflow": {
-                        "net": { "places": [1], "transitions": [] },
-                        "entry": 1,
-                        "exit": 1,
-                        "terminals": []
-                    }
+            let bad_text = build_envelope_validation_fault_text(rng);
+            let stdout = match provider {
+                CliProviderKind::Agy => {
+                    json!({ "status": "SUCCESS", "response": bad_text }).to_string()
                 }
-            });
-            let stdout = format_cli_success(provider, &bad_payload, 0);
+                CliProviderKind::Codex => {
+                    json!({ "type": "agent_message", "text": bad_text }).to_string()
+                }
+            };
             shared.0.borrow_mut().runner_mut().push_stdout(stdout);
         }
     }
@@ -848,6 +964,7 @@ fn completed_llm_envelope(output_text: &str) -> String {
             {
                 "type": "message",
                 "content": [
+                    { "type": "unknown_annotation", "label": "ignored" },
                     { "type": "output_text", "text": output_text }
                 ]
             }
@@ -864,48 +981,48 @@ fn stage_llm_response(
     pre_cancel_on_running: &mut BTreeSet<JobId>,
 ) {
     if [CAP_ADAPTER_PLAN, CAP_ADAPTER_SPLICE, CAP_ADAPTER_VERIFY, CAP_ADAPTER_SHIP].contains(&cap) {
-        let payload = build_main_provider_json(cap, rng.chance_percent(60));
-        let body = completed_llm_envelope(&payload.to_string());
+        let payload = build_main_provider_json(cap, rng.next_usize_below(4));
+        let text = if rng.chance_percent(35) {
+            format!("```json\n{payload}\n```")
+        } else {
+            payload.to_string()
+        };
+        let body = completed_llm_envelope(&text);
         shared.0.borrow_mut().transport_mut().push_json_ok(body);
         return;
     }
 
-    match rng.next_usize_below(8) {
+    match rng.next_usize_below(12) {
         0 => {
-            // Pre-execution cancel on JobRunning (before HTTP call fires).
             let _ = pre_cancel_on_running.insert(job);
         }
         1 => {
-            // HTTP 408 Request Timeout -> TimedOut.
             shared.0.borrow_mut().transport_mut().push_response(HttpResponse {
                 status_code: HttpStatusCode::REQUEST_TIMEOUT,
                 body: "timeout".to_owned(),
             });
         }
         2 => {
-            // HTTP 429 Too Many Requests -> CapabilityError.
             shared.0.borrow_mut().transport_mut().push_response(HttpResponse {
                 status_code: HttpStatusCode::const_new::<429>(),
                 body: "rate limited".to_owned(),
             });
         }
         3 => {
-            // HTTP 500 Internal Server Error -> CapabilityError.
             shared.0.borrow_mut().transport_mut().push_response(HttpResponse {
                 status_code: HttpStatusCode::const_new::<500>(),
                 body: "server error".to_owned(),
             });
         }
         4 => {
-            // Transport timeout -> TimedOut.
-            shared
-                .0
-                .borrow_mut()
-                .transport_mut()
-                .push_error(TransportError::TimedOut("socket deadline".to_owned()));
+            let err = match rng.next_usize_below(3) {
+                0 => TransportError::TimedOut("socket deadline".to_owned()),
+                1 => TransportError::IoFailed("connection reset".to_owned()),
+                _ => TransportError::InvalidResponse("truncated http header".to_owned()),
+            };
+            shared.0.borrow_mut().transport_mut().push_error(err);
         }
         5 => {
-            // HTTP 200 refusal content part -> ValidationRejected.
             let refusal = json!({
                 "id": "resp_refusal",
                 "status": "completed",
@@ -918,24 +1035,48 @@ fn stage_llm_response(
             shared.0.borrow_mut().transport_mut().push_json_ok(refusal);
         }
         6 => {
-            // HTTP 200 malformed inline WorkflowNet -> ValidationRejected.
-            let bad_wf = json!({
-                "outcome": 1,
-                "context_delta": ["bad"],
-                "expansion": {
-                    "InlineWorkflow": {
-                        "net": { "places": [1], "transitions": [] },
-                        "entry": 1,
-                        "exit": 1,
-                        "terminals": []
-                    }
-                }
-            });
-            let body = completed_llm_envelope(&bad_wf.to_string());
+            let api_err = if rng.chance_percent(50) {
+                json!({
+                    "id": "resp_err",
+                    "status": "failed",
+                    "error": { "code": "rate_limit", "message": "throttled" }
+                })
+            } else {
+                json!({
+                    "id": "resp_err_nocode",
+                    "status": "failed",
+                    "error": { "message": "internal provider error" }
+                })
+            };
+            shared.0.borrow_mut().transport_mut().push_json_ok(api_err.to_string());
+        }
+        7 => {
+            let incomplete = json!({
+                "id": "resp_incomplete",
+                "status": "incomplete",
+                "output": []
+            })
+            .to_string();
+            shared.0.borrow_mut().transport_mut().push_json_ok(incomplete);
+        }
+        8 => {
+            let missing_text = json!({
+                "id": "resp_empty",
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "content": [{ "type": "unknown_part", "ignored": true }]
+                }]
+            })
+            .to_string();
+            shared.0.borrow_mut().transport_mut().push_json_ok(missing_text);
+        }
+        9 | 10 => {
+            let bad_text = build_envelope_validation_fault_text(rng);
+            let body = completed_llm_envelope(&bad_text);
             shared.0.borrow_mut().transport_mut().push_json_ok(body);
         }
         _ => {
-            // HTTP 200 non-JSON garbage -> ValidationRejected.
             shared.0.borrow_mut().transport_mut().push_json_ok("<<<not-json>>>");
         }
     }
