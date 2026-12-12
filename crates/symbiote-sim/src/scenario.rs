@@ -121,6 +121,8 @@ pub struct SimReport {
     pub store_faults_recovered: usize,
     /// Count of dynamic `SpliceAdmitted` facts committed during the `Session`.
     pub splices_admitted: usize,
+    /// Count of inadmissible `SpliceRejected` facts recorded during the `Session`.
+    pub splices_rejected: usize,
     /// Count of `JobRetried` facts committed after accepted `RetrySafetyEvidence`.
     pub retries_executed: usize,
     /// Count of cooperative cancellation races initiated via [`Coordinator::request_cancel`].
@@ -512,11 +514,13 @@ impl DemoScenario {
         .map_err(SimError::Oracle)
         .map(|confluence| {
             let mut splices_admitted = 0usize;
+            let mut splices_rejected = 0usize;
             let mut retries_executed = 0usize;
             let mut cancel_races_tested = 0usize;
             for accepted in &snapshot.accepted {
                 match accepted.payload() {
                     Fact::SpliceAdmitted { .. } => splices_admitted += 1,
+                    Fact::SpliceRejected { .. } => splices_rejected += 1,
                     Fact::JobRetried { .. } => retries_executed += 1,
                     Fact::CancelRequested { .. } => cancel_races_tested += 1,
                     _ => {}
@@ -536,6 +540,7 @@ impl DemoScenario {
                 crashes_recovered,
                 store_faults_recovered,
                 splices_admitted,
+                splices_rejected,
                 retries_executed,
                 cancel_races_tested,
                 confluence_trials_passed: confluence.trials_passed,
@@ -593,6 +598,171 @@ pub fn run_seed_sweep(
         reports.push(run_hierarchical_splice_demo(start_seed.wrapping_add(offset), profile)?);
     }
     Ok(reports)
+}
+
+/// Build a 131-place, 130-transition valid inline `WorkflowNet` that executes
+/// only two atomic transitions on the happy path (`GuardTag(1)`), so two
+/// concurrent inline proposals overflow `MAX_PLACES` (`256`) and exercise both
+/// `Fact::SpliceAdmitted` and `Fact::SpliceRejected` under chaos.
+fn build_half_capacity_inline_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+    const TOTAL_PLACES: u16 = 131;
+    let p_entry = PlaceId::const_new::<1>();
+    let p_decision = PlaceId::const_new::<2>();
+    let p_exit = PlaceId::const_new::<3>();
+
+    let mut places = Vec::with_capacity(usize::from(TOTAL_PLACES));
+    places.push(p_entry);
+    places.push(p_decision);
+    places.push(p_exit);
+
+    let mut transitions = Vec::with_capacity(usize::from(TOTAL_PLACES) - 1);
+    transitions.push(
+        Transition::try_atomic(
+            TransitionId::const_new::<1>(),
+            vec![InputPort::dependency(p_entry, None)],
+            vec![p_decision],
+            CAP_INLINE_CHECK,
+        )
+        .ok()?,
+    );
+    transitions.push(
+        Transition::try_atomic(
+            TransitionId::const_new::<2>(),
+            vec![InputPort::dependency(p_decision, Some(GuardTag::const_new::<1>()))],
+            vec![p_exit],
+            CAP_REMEDIATE,
+        )
+        .ok()?,
+    );
+
+    let mut terminals = Vec::with_capacity(usize::from(TOTAL_PLACES) - 3);
+    for place_raw in 4..=TOTAL_PLACES {
+        let place = PlaceId::try_new(place_raw).ok()?;
+        let tr_id = TransitionId::try_new(place_raw - 1).ok()?;
+        let guard = GuardTag::try_new(place_raw - 2).ok()?;
+        places.push(place);
+        terminals.push(place);
+        transitions.push(
+            Transition::try_atomic(
+                tr_id,
+                vec![InputPort::dependency(p_decision, Some(guard))],
+                vec![place],
+                CAP_AUDIT,
+            )
+            .ok()?,
+        );
+    }
+
+    let net = PetriNet::try_new(places, transitions).ok()?;
+    WorkflowNet::try_new(net, p_entry, p_exit, terminals).ok()
+}
+
+/// Run a two-branch concurrent inline `Splice` overflow scenario under `seed`
+/// and `profile`, admitting the first inline `WorkflowNet` and rejecting the
+/// second via `Fact::SpliceRejected` (`PlaceLimitExceeded`) under chaos,
+/// transient store faults, mid-flight `Coordinator::recover`, and 15-field
+/// `StateFingerprint` replay confluence.
+///
+/// # Errors
+///
+/// Returns [`SimError`] if execution, invariants, store parity, or replay confluence fail.
+pub fn run_concurrent_splice_overflow_chaos(
+    seed: u64,
+    profile: FaultProfile,
+) -> Result<SimReport, SimError> {
+    run_concurrent_splice_overflow_with_trials(seed, profile, 12)
+}
+
+fn build_concurrent_overflow_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let p3 = PlaceId::const_new::<3>();
+    let p4 = PlaceId::const_new::<4>();
+    let p5 = PlaceId::const_new::<5>();
+    let p6 = PlaceId::const_new::<6>();
+    let p7 = PlaceId::const_new::<7>();
+    let p8 = PlaceId::const_new::<8>();
+
+    let t_plan = Transition::try_atomic(
+        TransitionId::const_new::<1>(),
+        vec![InputPort::dependency(p1, None)],
+        vec![p2, p5, p7],
+        CAP_PLAN,
+    )
+    .ok()?;
+    let t_verify = Transition::try_atomic(
+        TransitionId::const_new::<2>(),
+        vec![InputPort::dependency(p2, None)],
+        vec![p3],
+        CAP_VERIFY,
+    )
+    .ok()?;
+    let t_ship = Transition::try_atomic(
+        TransitionId::const_new::<3>(),
+        vec![InputPort::dependency(p3, None)],
+        vec![p4],
+        CAP_SHIP,
+    )
+    .ok()?;
+    let t_branch_a = Transition::try_atomic(
+        TransitionId::const_new::<4>(),
+        vec![InputPort::dependency(p5, None)],
+        vec![p6],
+        CAP_CODE,
+    )
+    .ok()?;
+    let t_branch_b = Transition::try_atomic(
+        TransitionId::const_new::<5>(),
+        vec![InputPort::dependency(p7, None)],
+        vec![p8],
+        CAP_TESTS,
+    )
+    .ok()?;
+
+    let net = PetriNet::try_new(
+        vec![p1, p2, p3, p4, p5, p6, p7, p8],
+        vec![t_plan, t_verify, t_ship, t_branch_a, t_branch_b],
+    )
+    .ok()?;
+    WorkflowNet::try_new(net, p1, p4, vec![p6, p8]).ok()
+}
+
+pub(crate) fn run_concurrent_splice_overflow_with_trials(
+    seed: u64,
+    profile: FaultProfile,
+    confluence_trials: usize,
+) -> Result<SimReport, SimError> {
+    let workflow = build_concurrent_overflow_workflow()
+        .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
+    let half_wf = build_half_capacity_inline_workflow()
+        .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
+    let mut worker = SimWorker::new(SimSeed(seed), profile);
+    let _ = worker
+        .register_capability(CAP_PLAN, CapabilityBehavior::ok("plan"))
+        .register_capability(CAP_VERIFY, CapabilityBehavior::ok("verify"))
+        .register_capability(CAP_SHIP, CapabilityBehavior::ok("ship"))
+        .register_capability(
+            CAP_CODE,
+            CapabilityBehavior::ok("code")
+                .with_expansion(ExpansionProposal::Inline(half_wf.clone()), true),
+        )
+        .register_capability(
+            CAP_TESTS,
+            CapabilityBehavior::ok("tests")
+                .with_expansion(ExpansionProposal::Inline(half_wf), true),
+        )
+        .register_capability(CAP_INLINE_CHECK, CapabilityBehavior::ok("splice-router"))
+        .register_capability(CAP_REMEDIATE, CapabilityBehavior::ok("splice-take"));
+
+    let initial_context = Context::try_new(vec!["goal".to_owned()]).unwrap_or_default();
+    DemoScenario::new().with_confluence_trials(confluence_trials).run_custom(
+        SimSeed(seed),
+        profile,
+        workflow,
+        &InMemoryPatternCatalog::new(),
+        worker,
+        initial_context,
+    )
 }
 
 #[cfg(test)]
@@ -781,6 +951,7 @@ mod tests {
                     assert_eq!(reports.len(), 56);
                     let mut total_crashes = 0usize;
                     let mut total_store_faults = 0usize;
+                    let mut total_splices_rejected = 0usize;
                     let mut total_retries = 0usize;
                     let mut total_cancels = 0usize;
                     let mut total_rejected = 0usize;
@@ -798,6 +969,7 @@ mod tests {
                         }));
                         total_crashes += rep.crashes_recovered;
                         total_store_faults += rep.store_faults_recovered;
+                        total_splices_rejected += rep.splices_rejected;
                         total_retries += rep.retries_executed;
                         total_cancels += rep.cancel_races_tested;
                         total_rejected += rep.rejected_events;
@@ -805,6 +977,7 @@ mod tests {
 
                     assert!(total_crashes > 0);
                     assert!(total_store_faults > 0);
+                    assert!(total_splices_rejected > 0);
                     assert!(total_retries > 0);
                     assert!(total_cancels > 0);
                     assert!(total_rejected > 0);
@@ -816,6 +989,32 @@ mod tests {
             let first = run_hierarchical_splice_demo(2026, FaultProfile::chaos());
             let second = run_hierarchical_splice_demo(2026, FaultProfile::chaos());
             assert_eq!(first, second);
+        }
+
+        #[test]
+        fn concurrent_splice_overflow_admits_first_and_rejects_second_under_chaos() {
+            let expected: Vec<String> =
+                ["goal", "plan", "verify", "ship"].into_iter().map(ToOwned::to_owned).collect();
+
+            let mut total_store_faults = 0usize;
+            let mut total_crashes = 0usize;
+            for seed in 1u64..=12 {
+                let rep =
+                    super::super::run_concurrent_splice_overflow_chaos(seed, FaultProfile::chaos());
+                assert_eq!(
+                    rep.map(|r| {
+                        assert_eq!(r.splices_admitted, 1);
+                        assert_eq!(r.splices_rejected, 1);
+                        assert_eq!(r.confluence_trials_passed, 12);
+                        assert_eq!(r.final_context_items, expected);
+                        total_store_faults += r.store_faults_recovered;
+                        total_crashes += r.crashes_recovered;
+                    }),
+                    Ok(())
+                );
+            }
+            assert!(total_store_faults > 0);
+            assert!(total_crashes > 0);
         }
     }
 }

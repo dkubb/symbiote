@@ -8,7 +8,9 @@ use crate::guarded_branching::{
 };
 use crate::oracle::OracleError;
 use crate::rng::SimSeed;
-use crate::scenario::{DemoScenario, EXPECTED_DEMO_CONTEXT, SimError};
+use crate::scenario::{
+    DemoScenario, EXPECTED_DEMO_CONTEXT, SimError, run_concurrent_splice_overflow_with_trials,
+};
 use crate::scheduler_stress::{EXPECTED_SCHEDULER_CONTEXT, SchedulerStressScenario};
 
 #[cfg(feature = "adapters")]
@@ -36,6 +38,8 @@ pub struct ContinuousSweepMetrics {
     pub total_store_faults_recovered: usize,
     /// Total dynamic `SpliceAdmitted` facts committed.
     pub total_splices_admitted: usize,
+    /// Total inadmissible `SpliceRejected` facts recorded.
+    pub total_splices_rejected: usize,
     /// Total `JobRetried` facts executed after accepted `RetrySafetyEvidence`.
     pub total_retries_executed: usize,
     /// Total cooperative cancellation races initiated.
@@ -69,6 +73,7 @@ impl ContinuousSweepMetrics {
             total_crashes_recovered: 0,
             total_store_faults_recovered: 0,
             total_splices_admitted: 0,
+            total_splices_rejected: 0,
             total_retries_executed: 0,
             total_cancel_races: 0,
             total_stuck_diagnosed: 0,
@@ -129,6 +134,7 @@ pub fn run_continuous_sweep(
         metrics.total_crashes_recovered += demo_rep.crashes_recovered;
         metrics.total_store_faults_recovered += demo_rep.store_faults_recovered;
         metrics.total_splices_admitted += demo_rep.splices_admitted;
+        metrics.total_splices_rejected += demo_rep.splices_rejected;
         metrics.total_retries_executed += demo_rep.retries_executed;
         metrics.total_cancel_races += demo_rep.cancel_races_tested;
         metrics.total_confluence_trials_passed += demo_rep.confluence_trials_passed;
@@ -145,9 +151,27 @@ pub fn run_continuous_sweep(
         metrics.total_crashes_recovered += deep_rep.crashes_recovered;
         metrics.total_store_faults_recovered += deep_rep.store_faults_recovered;
         metrics.total_splices_admitted += deep_rep.splices_admitted;
+        metrics.total_splices_rejected += deep_rep.splices_rejected;
         metrics.total_retries_executed += deep_rep.retries_executed;
         metrics.total_cancel_races += deep_rep.cancel_races_tested;
         metrics.total_confluence_trials_passed += deep_rep.confluence_trials_passed;
+
+        let overflow_rep =
+            run_concurrent_splice_overflow_with_trials(raw_seed, profile, confluence_trials)?;
+        if overflow_rep.splices_admitted != 1 || overflow_rep.splices_rejected != 1 {
+            return Err(SimError::Oracle(OracleError::StateMismatch {
+                field: "concurrent_splice_overflow",
+            }));
+        }
+        metrics.total_sessions += 1;
+        metrics.total_ticks += overflow_rep.ticks;
+        metrics.total_crashes_recovered += overflow_rep.crashes_recovered;
+        metrics.total_store_faults_recovered += overflow_rep.store_faults_recovered;
+        metrics.total_splices_admitted += overflow_rep.splices_admitted;
+        metrics.total_splices_rejected += overflow_rep.splices_rejected;
+        metrics.total_retries_executed += overflow_rep.retries_executed;
+        metrics.total_cancel_races += overflow_rep.cancel_races_tested;
+        metrics.total_confluence_trials_passed += overflow_rep.confluence_trials_passed;
 
         let guard_rep = guarded.run(seed, profile)?;
         verify_guarded_report(&guard_rep, &expected_guarded)?;
@@ -284,12 +308,13 @@ mod tests {
                     assert_eq!(m.start_seed, SimSeed(1));
                     assert_eq!(m.seed_count, 10);
                     assert_eq!(m.confluence_trials_per_run, 4);
-                    // Per seed: 1 demo + 1 deep + 1 guarded + 6 scheduler + 3 adapters = 12 sessions.
-                    assert_eq!(m.total_sessions, 120);
+                    // Per seed: 1 demo + 1 deep + 1 overflow + 1 guarded + 6 scheduler + 3 adapters = 13 sessions.
+                    assert_eq!(m.total_sessions, 130);
                     assert!(m.total_ticks > 1000);
                     assert!(m.total_crashes_recovered > 0);
                     assert!(m.total_store_faults_recovered > 0);
-                    assert_eq!(m.total_splices_admitted, 70);
+                    assert_eq!(m.total_splices_admitted, 80);
+                    assert!(m.total_splices_rejected >= 10);
                     assert!(m.total_retries_executed > 0);
                     assert!(m.total_cancel_races > 0);
                     assert_eq!(m.total_stuck_diagnosed, 4);
@@ -299,7 +324,7 @@ mod tests {
                     assert!(m.total_adapter_timeout_failures > 0);
                     assert!(m.total_adapter_cancelled_jobs > 0);
                     assert_eq!(m.total_artifact_faults_verified, 500);
-                    assert!(m.total_confluence_trials_passed >= 480);
+                    assert!(m.total_confluence_trials_passed >= 520);
                 }),
                 Ok(())
             );

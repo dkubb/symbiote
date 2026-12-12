@@ -66,6 +66,8 @@ pub struct FaultProfile {
     pub crash_recover_pct: Percent,
     /// Probability (`0..=100`) of injecting a transient `EventLogStore` persistence error.
     pub store_fault_pct: Percent,
+    /// Probability (`0..=100`) of proposing an oversized inline `WorkflowNet` exceeding `MAX_PLACES`.
+    pub oversized_splice_pct: Percent,
 }
 
 impl Default for FaultProfile {
@@ -87,6 +89,7 @@ impl FaultProfile {
             malformed_splice_pct: Percent::ZERO,
             crash_recover_pct: Percent::ZERO,
             store_fault_pct: Percent::ZERO,
+            oversized_splice_pct: Percent::ZERO,
         }
     }
 
@@ -101,6 +104,7 @@ impl FaultProfile {
             malformed_splice_pct: Percent::const_new::<25>(),
             crash_recover_pct: Percent::const_new::<25>(),
             store_fault_pct: Percent::const_new::<20>(),
+            oversized_splice_pct: Percent::const_new::<25>(),
         }
     }
 
@@ -109,6 +113,14 @@ impl FaultProfile {
     #[must_use]
     pub const fn with_store_fault_pct(mut self, pct: Percent) -> Self {
         self.store_fault_pct = pct;
+        self
+    }
+
+    /// Override `oversized_splice_pct` on this [`FaultProfile`].
+    #[inline]
+    #[must_use]
+    pub const fn with_oversized_splice_pct(mut self, pct: Percent) -> Self {
+        self.oversized_splice_pct = pct;
         self
     }
 
@@ -131,6 +143,7 @@ impl FaultProfile {
             malformed_splice_pct: Percent::try_new(malformed_splice)?,
             crash_recover_pct: Percent::try_new(crash_recover)?,
             store_fault_pct: Percent::ZERO,
+            oversized_splice_pct: Percent::ZERO,
         })
     }
 
@@ -144,6 +157,7 @@ impl FaultProfile {
             && self.malformed_splice_pct.is_zero()
             && self.crash_recover_pct.is_zero()
             && self.store_fault_pct.is_zero()
+            && self.oversized_splice_pct.is_zero()
     }
 
     /// Return `true` when at least one fault-injection probability is non-zero.
@@ -205,11 +219,18 @@ mod tests {
             assert!(chaos.malformed_splice_pct.is_nonzero());
             assert!(chaos.crash_recover_pct.is_nonzero());
             assert!(chaos.store_fault_pct.is_nonzero());
+            assert!(chaos.oversized_splice_pct.is_nonzero());
 
             let store_only = FaultProfile::clean().with_store_fault_pct(Percent::const_new::<25>());
             assert!(!store_only.is_clean());
             assert!(store_only.has_any_fault());
             assert_eq!(store_only.store_fault_pct, Percent::const_new::<25>());
+
+            let oversized_only =
+                FaultProfile::clean().with_oversized_splice_pct(Percent::const_new::<30>());
+            assert!(!oversized_only.is_clean());
+            assert!(oversized_only.has_any_fault());
+            assert_eq!(oversized_only.oversized_splice_pct, Percent::const_new::<30>());
         }
 
         mod try_from_raw {
@@ -227,6 +248,7 @@ mod tests {
                         malformed_splice_pct: Percent::const_new::<40>(),
                         crash_recover_pct: Percent::const_new::<50>(),
                         store_fault_pct: Percent::ZERO,
+                        oversized_splice_pct: Percent::ZERO,
                     })
                 );
 

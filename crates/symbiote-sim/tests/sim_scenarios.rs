@@ -18,9 +18,10 @@ use symbiote_sim::{
     EXPECTED_ADAPTER_CONTEXT, EXPECTED_DEEP_HIERARCHY_CONTEXT, EXPECTED_DEMO_CONTEXT,
     EXPECTED_GUARDED_CONTEXT, EXPECTED_SCHEDULER_CONTEXT, FaultProfile, GuardedOutcome,
     InvariantOracle, Percent, SimSeed, SimWorker, TAG_CONTROL_DENY, TAG_PATH_UNMATCHED,
-    run_artifact_store_chaos, run_cli_adapter_chaos, run_continuous_sweep,
-    run_deep_hierarchy_scenario, run_guarded_branching_scenario, run_hierarchical_splice_demo,
-    run_llm_adapter_chaos, run_scheduler_stress_scenario, run_seed_sweep, verify_replay_confluence,
+    run_artifact_store_chaos, run_cli_adapter_chaos, run_concurrent_splice_overflow_chaos,
+    run_continuous_sweep, run_deep_hierarchy_scenario, run_guarded_branching_scenario,
+    run_hierarchical_splice_demo, run_llm_adapter_chaos, run_scheduler_stress_scenario,
+    run_seed_sweep, verify_replay_confluence,
 };
 
 fn canonical_context() -> Vec<String> {
@@ -552,8 +553,9 @@ fn sim_13_continuous_multi_scenario_sweep_verifies_all_worlds_under_chaos() {
     assert_eq!(
         result.map(|m| {
             assert_eq!(m.seed_count, 10);
-            assert_eq!(m.total_sessions, 120);
-            assert_eq!(m.total_splices_admitted, 70);
+            assert_eq!(m.total_sessions, 130);
+            assert_eq!(m.total_splices_admitted, 80);
+            assert!(m.total_splices_rejected >= 10);
             assert_eq!(m.total_stuck_diagnosed, 4);
             assert!(m.total_crashes_recovered > 0);
             assert!(m.total_store_faults_recovered > 0);
@@ -565,7 +567,7 @@ fn sim_13_continuous_multi_scenario_sweep_verifies_all_worlds_under_chaos() {
             assert!(m.total_adapter_timeout_failures > 0);
             assert!(m.total_adapter_cancelled_jobs > 0);
             assert_eq!(m.total_artifact_faults_verified, 500);
-            assert!(m.total_confluence_trials_passed >= 480);
+            assert!(m.total_confluence_trials_passed >= 520);
         }),
         Ok(())
     );
@@ -588,6 +590,7 @@ fn stress_500_seeds_all_scenarios() {
             println!("total_crashes_recovered:    {}", m.total_crashes_recovered);
             println!("total_store_faults_recov:   {}", m.total_store_faults_recovered);
             println!("total_splices_admitted:     {}", m.total_splices_admitted);
+            println!("total_splices_rejected:     {}", m.total_splices_rejected);
             println!("total_retries_executed:     {}", m.total_retries_executed);
             println!("total_cancel_races:         {}", m.total_cancel_races);
             println!("total_stuck_diagnosed:      {}", m.total_stuck_diagnosed);
@@ -598,8 +601,9 @@ fn stress_500_seeds_all_scenarios() {
             println!("adapter_cancelled_jobs:     {}", m.total_adapter_cancelled_jobs);
             println!("artifact_faults_verified:   {}", m.total_artifact_faults_verified);
             println!("confluence_trials_passed:   {}", m.total_confluence_trials_passed);
-            assert_eq!(m.total_sessions, 6000);
-            assert_eq!(m.total_splices_admitted, 3500);
+            assert_eq!(m.total_sessions, 6500);
+            assert_eq!(m.total_splices_admitted, 4000);
+            assert!(m.total_splices_rejected >= 500);
             assert_eq!(m.total_stuck_diagnosed, 200);
             assert_eq!(m.total_artifact_faults_verified, 25_000);
             assert!(m.total_crashes_recovered > 0);
@@ -611,7 +615,7 @@ fn stress_500_seeds_all_scenarios() {
             assert!(m.total_adapter_capability_failures > 0);
             assert!(m.total_adapter_timeout_failures > 0);
             assert!(m.total_adapter_cancelled_jobs > 0);
-            assert!(m.total_confluence_trials_passed >= 24_000);
+            assert!(m.total_confluence_trials_passed >= 26_000);
         }),
         Ok(())
     );
@@ -643,4 +647,43 @@ fn sim_14_transient_store_faults_preserve_store_parity_and_report_durability() {
         }),
         Ok(())
     );
+}
+
+/// Bound to `spec/features/sim.feature` (`@SIM-15`).
+#[test]
+fn sim_15_oversized_and_concurrent_splice_overflow_reject_cleanly_under_chaos() {
+    // Track A: oversized inline expansion on isolated Terminal side-branches in DemoScenario.
+    let oversized_profile = FaultProfile::clean()
+        .with_oversized_splice_pct(Percent::HUNDRED)
+        .with_store_fault_pct(Percent::const_new::<25>());
+    let demo = run_hierarchical_splice_demo(77, oversized_profile);
+    assert_eq!(
+        demo.map(|rep| {
+            assert_eq!(rep.splices_admitted, 2);
+            assert!(rep.splices_rejected >= 1);
+            assert!(rep.store_faults_recovered > 0);
+            assert_eq!(rep.final_context_items, canonical_context());
+            assert_eq!(rep.confluence_trials_passed, 12);
+        }),
+        Ok(())
+    );
+
+    // Track B: two concurrent half-capacity inline splices overflowing MAX_PLACES under full chaos.
+    let mut total_crashes = 0usize;
+    let mut total_store_faults = 0usize;
+    for seed in 1u64..=16 {
+        let rep = run_concurrent_splice_overflow_chaos(seed, FaultProfile::chaos());
+        assert_eq!(
+            rep.map(|r| {
+                assert_eq!(r.splices_admitted, 1);
+                assert_eq!(r.splices_rejected, 1);
+                assert_eq!(r.confluence_trials_passed, 12);
+                total_crashes += r.crashes_recovered;
+                total_store_faults += r.store_faults_recovered;
+            }),
+            Ok(())
+        );
+    }
+    assert!(total_crashes > 0);
+    assert!(total_store_faults > 0);
 }

@@ -34,6 +34,7 @@ fn demo_report_json_value(report: &SimReport) -> Value {
         "accepted_events": report.accepted_events,
         "rejected_events": report.rejected_events,
         "splices_admitted": report.splices_admitted,
+        "splices_rejected": report.splices_rejected,
         "retries_executed": report.retries_executed,
         "crashes_recovered": report.crashes_recovered,
         "store_faults_recovered": report.store_faults_recovered,
@@ -76,6 +77,7 @@ pub fn format_demo_report(report: &SimReport, format: OutputFormat) -> String {
     let _ = writeln!(out, "accepted_events: {}", report.accepted_events);
     let _ = writeln!(out, "rejected_events: {}", report.rejected_events);
     let _ = writeln!(out, "splices_admitted: {}", report.splices_admitted);
+    let _ = writeln!(out, "splices_rejected: {}", report.splices_rejected);
     let _ = writeln!(out, "retries_executed: {}", report.retries_executed);
     let _ = writeln!(out, "crashes_recovered: {}", report.crashes_recovered);
     let _ = writeln!(out, "store_faults_recovered: {}", report.store_faults_recovered);
@@ -98,6 +100,7 @@ pub fn format_dst_reports(
     let total_accepted: usize = reports.iter().map(|r| r.accepted_events).sum();
     let total_rejected: usize = reports.iter().map(|r| r.rejected_events).sum();
     let total_splices: usize = reports.iter().map(|r| r.splices_admitted).sum();
+    let total_splices_rejected: usize = reports.iter().map(|r| r.splices_rejected).sum();
     let total_retries: usize = reports.iter().map(|r| r.retries_executed).sum();
     let total_crashes: usize = reports.iter().map(|r| r.crashes_recovered).sum();
     let total_store_faults: usize = reports.iter().map(|r| r.store_faults_recovered).sum();
@@ -114,6 +117,7 @@ pub fn format_dst_reports(
             "total_accepted_events": total_accepted,
             "total_rejected_events": total_rejected,
             "total_splices_admitted": total_splices,
+            "total_splices_rejected": total_splices_rejected,
             "total_retries_executed": total_retries,
             "total_crashes_recovered": total_crashes,
             "total_store_faults_recovered": total_store_faults,
@@ -133,6 +137,7 @@ pub fn format_dst_reports(
     let _ = writeln!(out, "total_accepted_events: {total_accepted}");
     let _ = writeln!(out, "total_rejected_events: {total_rejected}");
     let _ = writeln!(out, "total_splices_admitted: {total_splices}");
+    let _ = writeln!(out, "total_splices_rejected: {total_splices_rejected}");
     let _ = writeln!(out, "total_retries_executed: {total_retries}");
     let _ = writeln!(out, "total_crashes_recovered: {total_crashes}");
     let _ = writeln!(out, "total_store_faults_recovered: {total_store_faults}");
@@ -202,6 +207,8 @@ mod tests {
                 let text = format_demo_report(&rep, OutputFormat::Text);
                 assert!(text.contains("seed: 1"));
                 assert!(text.contains("splices_admitted: 2"));
+                assert!(text.contains("splices_rejected: 0"));
+                assert!(text.contains("store_faults_recovered: 0"));
                 assert!(text.contains("confluence_trials_passed: 12"));
                 assert!(text.contains("scope=1 parent=root"));
                 assert!(text.contains("scope=2 parent=1"));
@@ -213,7 +220,9 @@ mod tests {
                 if let Ok(val) = parsed {
                     assert_eq!(val["seed"], 1);
                     assert_eq!(val["splices_admitted"], 2);
+                    assert_eq!(val["splices_rejected"], 0);
                     assert_eq!(val["crashes_recovered"], 0);
+                    assert_eq!(val["store_faults_recovered"], 0);
                     assert_eq!(val["retries_executed"], 0);
                     assert_eq!(val["confluence_trials_passed"], 12);
                     assert_eq!(val["scope_rollup"].as_array().map(Vec::len), Some(2));
@@ -236,6 +245,8 @@ mod tests {
                 assert!(text.contains("seeds_executed: 3"));
                 assert!(text.contains("oracle_failures: 0"));
                 assert!(text.contains("total_splices_admitted: 6"));
+                assert!(text.contains("total_splices_rejected:"));
+                assert!(text.contains("total_store_faults_recovered:"));
 
                 let json_str = format_dst_reports(SimSeed::new(1), &reports, OutputFormat::Json);
                 let parsed = serde_json::from_str::<Value>(&json_str);
@@ -245,6 +256,8 @@ mod tests {
                     assert_eq!(val["seeds_executed"], 3);
                     assert_eq!(val["oracle_failures"], 0);
                     assert_eq!(val["total_splices_admitted"], 6);
+                    assert!(val["total_splices_rejected"].is_u64());
+                    assert!(val["total_store_faults_recovered"].is_u64());
                     assert_eq!(val["reports"].as_array().map(Vec::len), Some(3));
                 }
             }

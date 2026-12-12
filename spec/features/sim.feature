@@ -141,3 +141,13 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       Then check_store_parity holds on every failed and succeeded tick
       And pending WorkerReport values remain durable across retries until persisted
       And the Session completes with the exact canonical Context and passes causal replay confluence
+
+  Rule: Oversized inline WorkflowNet expansions trigger SpliceRejected cleanly under chaos
+
+    @SIM-15
+    Scenario: Oversized inline expansions and concurrent MAX_PLACES overflow reject via SpliceRejected without crashing
+      Given FaultProfile::chaos with oversized_splice_pct enabled and a two-branch concurrent splice overflow workflow
+      When DemoScenario injects MAX_PLACES inline expansions on isolated Terminal side-branches and run_concurrent_splice_overflow_chaos races two half-capacity inline nets
+      Then Coordinator admits Fact::SpliceRejected with PlaceLimitExceeded without crashing or corrupting the active Revision
+      And every Session completes cleanly under transient store faults and mid-flight Coordinator::recover
+      And every EventLogSnapshot passes exhaustive fifteen-field StateFingerprint replay confluence

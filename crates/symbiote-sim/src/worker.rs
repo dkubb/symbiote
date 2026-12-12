@@ -2,9 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use symbiote_atlas::PatternId;
+use symbiote_atlas::{PatternId, sequence};
 use symbiote_kernel::{CapabilityId, FailureKind, JobId, RetrySafetyEvidence, ScopeInstanceId};
-use symbiote_petri::{GuardTag, TransitionId};
+use symbiote_petri::{GuardTag, MAX_PLACES, TransitionId};
 use symbiote_runtime::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};
 
 use crate::fault::FaultProfile;
@@ -113,6 +113,7 @@ pub struct SimWorker {
     dispatched_count: usize,
     reorder_events: usize,
     malformed_splices_injected: usize,
+    oversized_splices_injected: usize,
     observed_cancel_races: usize,
     success_won_cancel_races: usize,
 }
@@ -136,6 +137,7 @@ impl SimWorker {
             dispatched_count: 0,
             reorder_events: 0,
             malformed_splices_injected: 0,
+            oversized_splices_injected: 0,
             observed_cancel_races: 0,
             success_won_cancel_races: 0,
         }
@@ -214,6 +216,13 @@ impl SimWorker {
     #[must_use]
     pub const fn malformed_splices_injected(&self) -> usize {
         self.malformed_splices_injected
+    }
+
+    /// Return how many oversized inline `WorkflowNet` expansions were injected under `oversized_splice_pct`.
+    #[inline]
+    #[must_use]
+    pub const fn oversized_splices_injected(&self) -> usize {
+        self.oversized_splices_injected
     }
 
     /// Return how many cancel races delivered `CancelAcknowledged` before stale `Succeeded`.
@@ -355,6 +364,14 @@ impl SimWorker {
             PatternId::try_new("missing/unregistered".to_owned())
                 .ok()
                 .map(|id| ExpansionProposal::PatternRef { id, version: None })
+        } else if allow_malformed_splice
+            && behavior.isolated_branch
+            && self.rng.chance_percent(self.profile.oversized_splice_pct.as_u8())
+        {
+            self.oversized_splices_injected += 1;
+            sequence(vec![CapabilityId::const_new::<999>(); MAX_PLACES - 1])
+                .ok()
+                .map(ExpansionProposal::Inline)
         } else if let Some(scope_exp) = self.scope_expansions.get(&cap) {
             if self.expanded_scopes.insert((dispatched.scope, cap)) {
                 Some(scope_exp.clone())
@@ -578,6 +595,27 @@ mod tests {
                 ));
             }
             assert!(worker.malformed_splices_injected() >= 1);
+
+            // Oversized inline expansion injection when malformed_splice_pct is 0.
+            let oversized_profile =
+                FaultProfile::clean().with_oversized_splice_pct(Percent::HUNDRED);
+            let mut oversized_worker = SimWorker::new(SimSeed(9), oversized_profile);
+            let _ = oversized_worker.register_capability(
+                CapabilityId::const_new::<10>(),
+                CapabilityBehavior::ok("audit").isolated(),
+            );
+            assert_eq!(oversized_worker.dispatch(dispatched(1, 10, 1)), Ok(()));
+            assert_eq!(oversized_worker.step_delivery(), 1);
+            drop(oversized_worker.poll_report());
+            assert_eq!(oversized_worker.step_delivery(), 1);
+            assert!(matches!(
+                oversized_worker.poll_report(),
+                Some(WorkerReport::Succeeded {
+                    expansion: Some(ExpansionProposal::Inline(wf)),
+                    ..
+                }) if wf.net().places().len() == symbiote_petri::MAX_PLACES
+            ));
+            assert_eq!(oversized_worker.oversized_splices_injected(), 1);
         }
 
         #[test]
