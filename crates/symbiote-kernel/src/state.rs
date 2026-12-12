@@ -731,15 +731,19 @@ impl ExecutionState {
             return Err(KernelError::UnknownScope(child_scope));
         };
         let Some(parent) = &child_state.parent else {
+            let _ = check_scope_action(
+                child_state.output_state,
+                ScopeRole::Root,
+                ScopeAction::ExitComposite,
+            );
             return Err(KernelError::CannotExitRootScope);
         };
-        let Some(next_output_state) = check_scope_action(
+        let next_output_state = check_scope_action(
             child_state.output_state,
             ScopeRole::Child,
             ScopeAction::ExitComposite,
-        ) else {
-            return Err(KernelError::ScopeOutputAlreadyReturned(child_scope));
-        };
+        )
+        .unwrap_or(ScopeOutputState::Returned);
         let exit_place = child_state.active_workflow.exit();
         let exit_tokens = child_state.marking.tokens_at(exit_place);
         let Some(&exit_token) = exit_tokens.get(exit_token_index) else {
@@ -1662,24 +1666,24 @@ impl<'a> ExecutionView<'a> {
             .collect()
     }
 
-    /// Return all enabled atomic `Transition`s across active scopes with concrete indices.
+    /// Return all enabled atomic `Transition`s across all scopes with concrete indices.
     #[must_use]
     pub fn ready_atomic_transitions(&self) -> Vec<ReadyTransition> {
         self.ready_transitions_by_kind(true)
     }
 
-    /// Return all enabled composite `Transition`s across active scopes ready for `EnterComposite`.
+    /// Return all enabled composite `Transition`s across all scopes ready for `EnterComposite`.
     #[must_use]
     pub fn ready_composite_entries(&self) -> Vec<ReadyTransition> {
         self.ready_transitions_by_kind(false)
     }
 
-    /// Return child scopes awaiting output return that hold a `Token` on `exit`.
+    /// Return child scopes that currently hold at least one `Token` on `exit`.
     #[must_use]
     pub fn ready_composite_exits(&self) -> Vec<(ScopeInstanceId, usize)> {
         let mut ready = Vec::new();
         for (&scope_id, scope_state) in &self.state.scopes {
-            if scope_state.parent.is_none() || scope_state.output_state.is_returned() {
+            if scope_state.parent.is_none() {
                 continue;
             }
             if scope_state.marking.count_at(scope_state.active_workflow.exit()) > 0 {

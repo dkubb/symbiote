@@ -441,11 +441,14 @@ verin::verus! {
 
     /// Canonical specification of valid `ScopeInstance` operations by role and output-return state.
     ///
-    /// Only `ExitComposite` requires `ScopeRole::Child` and `ScopeOutputState::Pending`,
-    /// enforcing at-most-once output return for child scopes. All remaining operations
-    /// (`CreateJob`, `EnterComposite`, `RejectCompositeEntry`, `AdmitSplice`, `RejectSplice`)
-    /// remain valid after output return so nested `Terminal` side-branches and concurrent
-    /// sibling branches execute identically to the root `WorkflowNet`.
+    /// `ExitComposite` requires `ScopeRole::Child` and is valid in both
+    /// `ScopeOutputState::Pending` and `ScopeOutputState::Returned`, advancing
+    /// monotonically to `ScopeOutputState::Returned` so multi-token child `exit`
+    /// places forward every `Token` isomorphically to root and `Splice`. All
+    /// remaining operations (`CreateJob`, `EnterComposite`, `RejectCompositeEntry`,
+    /// `AdmitSplice`, `RejectSplice`) preserve the current `ScopeOutputState` so
+    /// nested `Terminal` side-branches and concurrent sibling branches execute
+    /// identically to the root `WorkflowNet`.
     pub open spec fn spec_valid_scope_action(
         output_state: ScopeOutputState,
         role: ScopeRole,
@@ -457,9 +460,9 @@ verin::verus! {
             | ScopeAction::RejectCompositeEntry
             | ScopeAction::AdmitSplice
             | ScopeAction::RejectSplice => Some(output_state),
-            ScopeAction::ExitComposite => match (role, output_state) {
-                (ScopeRole::Child, ScopeOutputState::Pending) => Some(ScopeOutputState::Returned),
-                _ => None,
+            ScopeAction::ExitComposite => match role {
+                ScopeRole::Child => Some(ScopeOutputState::Returned),
+                ScopeRole::Root => None,
             },
         }
     }
@@ -475,8 +478,8 @@ verin::verus! {
         ensures
             out == spec_valid_scope_action(output_state, role, action),
             (action == ScopeAction::ExitComposite && role == ScopeRole::Root) ==> out is None,
-            (action == ScopeAction::ExitComposite && output_state == ScopeOutputState::Returned)
-                ==> out is None,
+            (action == ScopeAction::ExitComposite && role == ScopeRole::Child)
+                ==> out == Some(ScopeOutputState::Returned),
             (action != ScopeAction::ExitComposite) ==> out == Some(output_state),
     {
         match action {
@@ -485,21 +488,22 @@ verin::verus! {
             | ScopeAction::RejectCompositeEntry
             | ScopeAction::AdmitSplice
             | ScopeAction::RejectSplice => Some(output_state),
-            ScopeAction::ExitComposite => match (role, output_state) {
-                (ScopeRole::Child, ScopeOutputState::Pending) => Some(ScopeOutputState::Returned),
-                _ => None,
+            ScopeAction::ExitComposite => match role {
+                ScopeRole::Child => Some(ScopeOutputState::Returned),
+                ScopeRole::Root => None,
             },
         }
     }
 
-    /// Prove that `ExitComposite` succeeds at most once per `ScopeInstance`.
-    pub proof fn scope_output_return_at_most_once(role: ScopeRole)
+    /// Prove that `ExitComposite` on a child `ScopeInstance` is valid in both
+    /// `Pending` and `Returned` states and transitions monotonically to `Returned`.
+    pub proof fn child_exit_monotone_returned(output_state: ScopeOutputState)
         ensures
             spec_valid_scope_action(
-                ScopeOutputState::Returned,
-                role,
+                output_state,
+                ScopeRole::Child,
                 ScopeAction::ExitComposite,
-            ) is None,
+            ) == Some(ScopeOutputState::Returned),
     {
     }
 
@@ -998,7 +1002,7 @@ mod tests {
                 ScopeRole::Child,
                 ScopeAction::ExitComposite
             ),
-            None
+            Some(ScopeOutputState::Returned)
         );
         assert_eq!(
             check_scope_action(
@@ -1203,7 +1207,7 @@ mod proptests {
             let action = ALL_SCOPE_ACTIONS[action_idx];
             let res = check_scope_action(output_state, role, action);
             if action == ScopeAction::ExitComposite {
-                let expected = if role == ScopeRole::Child && !output_state.is_returned() {
+                let expected = if role == ScopeRole::Child {
                     Some(ScopeOutputState::Returned)
                 } else {
                     None

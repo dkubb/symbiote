@@ -128,14 +128,16 @@ vocabulary, enforced mechanically by `cargo xtask verify`.
     prerequisite or `exit` contributor, and does not gate `exit`. Failure or
     cancellation on a `Terminal` side-branch is isolated to that branch.
     Returning a child `ScopeInstance`'s `exit` output (`ExitComposite` /
-    `ScopeOutputState::Returned`) is enforced at most once per child scope and
-    is strictly separate from work draining (`ScopeDrainState::Drained`). A
-    `ScopeInstance` continues executing remaining enabled `Transition`s, open
-    `Job`s, nested composites, pending `Splice`s, and `Terminal` side-branches
-    after returning output, so nested `WorkflowNet`s behave isomorphically to
-    the root `WorkflowNet` and concurrent `CompositeExited` events replay
-    confluently. `Coordinator::tick` reports `TickOutcome::Completed` only after
-    the root `WorkflowNet` reaches `exit` and every `ScopeInstance` has drained.
+    `ScopeOutputState::Returned`) is monotone (`Pending -> Returned -> Returned`)
+    so multi-token child `exit` places forward every `Token` to the parent scope
+    isomorphically to root and `Splice`, and is strictly separate from work
+    draining (`ScopeDrainState::Drained`). A `ScopeInstance` remains
+    `ScopeDrainState::Active` while any `exit` `Token`, enabled `Transition`,
+    open `Job`, nested composite, pending `Splice`, or `Terminal` side-branch
+    remains, so nested `WorkflowNet`s behave isomorphically to the root
+    `WorkflowNet` and concurrent `CompositeExited` events replay confluently.
+    `Coordinator::tick` reports `TickOutcome::Completed` only after the root
+    `WorkflowNet` reaches `exit` and every `ScopeInstance` has drained.
 - **Admitted `Job` phases and `InDoubt` reconciliation:** `ExecutionView::admission_count`
     counts `{Submitted, Running, InDoubt, CancelObserved}` (every post-`SubmitJob`,
     pre-terminal phase holds one admission unit so `RetryJob` genuinely frees a

@@ -145,16 +145,17 @@ Feature: Lowered Petri execution authority and replayable kernel state
       And ExecutionView::scope_workflow reflects the spliced WorkflowNet after AdmitSplice
       And ExecutionView::scope_workflow returns None for an unknown ScopeInstanceId
 
-  Rule: Returning composite output enforces at-most-once exit without retiring remaining scope work
+  Rule: Returning composite output forwards every exit Token without retiring remaining scope work
 
     @KERNEL-12
-    Scenario: Child ScopeInstance executes remaining atomic, composite, and Splice work after ExitComposite
+    Scenario: Child ScopeInstance forwards all exit Tokens and executes remaining atomic, composite, and Splice work after ExitComposite
       Given a child ScopeInstance whose WorkflowNet forks to exit alongside an atomic Terminal branch, a composite Terminal branch, and a guarded Terminal branch
       When ExitComposite returns the child exit Token to the parent ScopeInstance
-      Then a second ExitComposite on that child ScopeInstance fails with KernelError::ScopeOutputAlreadyReturned
+      Then a second ExitComposite on an empty child exit Place fails with KernelError::MissingExitToken
       And scope_rollup reports ScopeOutputState::Returned and ScopeDrainState::Active for the child and root ScopeInstances
       And CreateJob, AdmitSplice, EnterComposite, and unmatched_guarded_tokens continue to operate in that child ScopeInstance
-      And ExecutionState::replay reproduces an identical ExecutionState across all admitted Facts
+      And when a child WorkflowNet writes two Tokens to its exit Place, ExitComposite forwards both Tokens to the parent ScopeInstance while keeping ScopeDrainState::Active until all exit Tokens drain
+      And ExecutionState::replay reproduces an identical ExecutionState across all admitted Facts and confluent ExitComposite linearizations
 
   Rule: Inadmissible pending Splices resolve at most once via RejectSplice without mutating state
 

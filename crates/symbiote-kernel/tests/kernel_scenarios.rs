@@ -840,7 +840,11 @@ fn kernel_04_composite_exit_rejections() -> TestResult {
     d.ok(Command::ExitComposite { child_scope: scope2, exit_token_index: 0 })?;
     assert_eq!(
         d.reject(Command::ExitComposite { child_scope: scope2, exit_token_index: 0 })?,
-        Refusal::DomainRejected(KernelError::ScopeOutputAlreadyReturned(scope2))
+        Refusal::DomainRejected(KernelError::MissingExitToken {
+            scope: scope2,
+            index: 0,
+            available: 0,
+        })
     );
     assert_eq!(
         d.reject(Command::CreateJob {
@@ -2302,7 +2306,11 @@ fn kernel_12_child_scope_continues_remaining_work_after_output_return() -> TestR
     assert_eq!(d.state.view().ready_composite_exits(), Vec::new());
     assert_eq!(
         d.reject(Command::ExitComposite { child_scope, exit_token_index: 0 })?,
-        Refusal::DomainRejected(KernelError::ScopeOutputAlreadyReturned(child_scope))
+        Refusal::DomainRejected(KernelError::MissingExitToken {
+            scope: child_scope,
+            index: 0,
+            available: 0,
+        })
     );
 
     let rollup_after_exit = d.state.view().scope_rollup();
@@ -3196,4 +3204,134 @@ fn kernel_14_reject_composite_entry_in_returned_child_scope_and_splice_confluenc
     assert!(splice_accepted.payload().causes().contains(&rej_ev));
 
     assert_confluent_replay_permutations(&state, child_scope)
+}
+
+fn double_exit_composite_workflow() -> TestResult<WorkflowNet<CapabilityId, GuardTag>> {
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let p3 = PlaceId::const_new::<3>();
+    let p4 = PlaceId::const_new::<4>();
+    let child_wf = WorkflowNet::try_new(
+        PetriNet::try_new(
+            vec![p1, p2, p3, p4],
+            vec![
+                Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2, p3],
+                    CapabilityId::const_new::<1>(),
+                )?,
+                Transition::try_atomic(
+                    TransitionId::const_new::<2>(),
+                    vec![InputPort::dependency(p2, None)],
+                    vec![p4],
+                    CapabilityId::const_new::<2>(),
+                )?,
+                Transition::try_atomic(
+                    TransitionId::const_new::<3>(),
+                    vec![InputPort::dependency(p3, None)],
+                    vec![p4],
+                    CapabilityId::const_new::<3>(),
+                )?,
+            ],
+        )?,
+        p1,
+        p4,
+        Vec::new(),
+    )?;
+    Ok(WorkflowNet::try_new(
+        PetriNet::try_new(
+            vec![p1, p2],
+            vec![Transition::try_composite(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, None)],
+                vec![p2],
+                child_wf,
+            )?],
+        )?,
+        p1,
+        p2,
+        Vec::new(),
+    )?)
+}
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-12`).
+#[test]
+fn kernel_12_child_scope_forwards_multiple_exit_tokens_confluently() -> TestResult {
+    let wf = double_exit_composite_workflow()?;
+    let ctx1 = ContextId::const_new::<1>();
+    let ctx2 = ContextId::const_new::<2>();
+    let ctx3 = ContextId::const_new::<3>();
+    let tag = GuardTag::const_new::<1>();
+    let child_scope = ScopeInstanceId::const_new::<2>();
+
+    let mut d = Driver::new();
+    d.start(12, wf, ctx1, tag)?;
+    d.ok(Command::EnterComposite {
+        parent_scope: ROOT_SCOPE_ID,
+        child_scope,
+        transition: TransitionId::const_new::<1>(),
+        selected_indices: vec![0],
+        entry_context_id: ctx1,
+        entry_outcome: tag,
+    })?;
+    d.run_atomic(
+        child_scope,
+        JobId::const_new::<1>(),
+        TransitionId::const_new::<1>(),
+        vec![0],
+        tag,
+        ctx1,
+    )?;
+    d.run_atomic(
+        child_scope,
+        JobId::const_new::<2>(),
+        TransitionId::const_new::<2>(),
+        vec![0],
+        tag,
+        ctx2,
+    )?;
+    d.run_atomic(
+        child_scope,
+        JobId::const_new::<3>(),
+        TransitionId::const_new::<3>(),
+        vec![0],
+        tag,
+        ctx3,
+    )?;
+
+    // Both tokens reside on child.exit(); first ExitComposite leaves the second token ready
+    // and keeps the child scope Active until every exit token is forwarded.
+    assert_eq!(d.state.view().ready_composite_exits(), vec![(child_scope, 0)]);
+    let exit_a = d.ok(Command::ExitComposite { child_scope, exit_token_index: 0 })?;
+    assert_eq!(d.state.view().scope_output_state(child_scope), Some(ScopeOutputState::Returned));
+    assert_eq!(d.state.view().ready_composite_exits(), vec![(child_scope, 0)]);
+    assert_eq!(d.state.view().scope_rollup()[1].drain_state, ScopeDrainState::Active);
+    assert_eq!(d.state.view().root_exit_tokens().len(), 1);
+
+    let exit_b = d.ok(Command::ExitComposite { child_scope, exit_token_index: 0 })?;
+    assert_eq!(d.state.view().ready_composite_exits(), Vec::new());
+    assert_eq!(d.state.view().scope_rollup()[1].output_state, ScopeOutputState::Returned);
+    assert_eq!(d.state.view().scope_rollup()[1].drain_state, ScopeDrainState::Drained);
+    assert_eq!(d.state.view().scope_rollup()[0].drain_state, ScopeDrainState::Drained);
+    let root_contexts: Vec<ContextId> =
+        d.state.view().root_exit_tokens().into_iter().map(|tok| *tok.data()).collect();
+    assert_eq!(root_contexts, vec![ctx2, ctx3]);
+
+    // Both causal linearizations of the two independent ExitComposite events replay confluently.
+    let accepted = d.state.event_log().accepted();
+    let n = accepted.len();
+    let mut swapped = accepted[..n - 2].to_vec();
+    swapped.push(exit_b);
+    swapped.push(exit_a);
+    let replayed_orig = ExecutionState::replay(accepted)?;
+    let replayed_swapped = ExecutionState::replay(&swapped)?;
+    assert_eq!(replayed_orig, d.state);
+    assert_eq!(replayed_swapped.view().scope_rollup(), d.state.view().scope_rollup());
+    assert_eq!(replayed_swapped.view().root_exit_tokens(), d.state.view().root_exit_tokens());
+    assert_eq!(
+        replayed_swapped.view().scope_marking(child_scope),
+        d.state.view().scope_marking(child_scope)
+    );
+    Ok(())
 }

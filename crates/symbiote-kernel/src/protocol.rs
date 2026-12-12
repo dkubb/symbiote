@@ -66,9 +66,9 @@ pub enum Command {
         /// Closed classification of why composite entry was rejected.
         reason: CompositeEntryRejectionReason,
     },
-    /// Exit a child `ScopeInstance` by consuming its `exit` token and emitting to parent outputs.
+    /// Forward one `exit` `Token` from a child `ScopeInstance` to its parent outputs.
     ExitComposite {
-        /// Active child `ScopeInstanceId`.
+        /// Target child `ScopeInstanceId`.
         child_scope: ScopeInstanceId,
         /// Index of the token on the child `WorkflowNet`'s `exit` place.
         exit_token_index: usize,
@@ -228,11 +228,11 @@ pub enum Fact {
         /// Causal ancestor `EventId`s.
         causes: Vec<EventId>,
     },
-    /// Isolated child `ScopeInstance` exited and emitted its output `Token` to parent outputs.
+    /// Isolated child `ScopeInstance` forwarded an `exit` `Token` to parent outputs.
     CompositeExited {
         /// Enclosing parent `ScopeInstanceId`.
         parent_scope: ScopeInstanceId,
-        /// Exited child `ScopeInstanceId`.
+        /// Child `ScopeInstanceId` that forwarded the `exit` `Token`.
         child_scope: ScopeInstanceId,
         /// Consumed child exit `Token`.
         exit_token: KernelToken,
@@ -392,8 +392,6 @@ pub enum KernelError {
     UnknownScope(ScopeInstanceId),
     /// Proposed child `ScopeInstanceId` already exists.
     ScopeAlreadyExists(ScopeInstanceId),
-    /// Referenced child `ScopeInstanceId` has already returned its composite output.
-    ScopeOutputAlreadyReturned(ScopeInstanceId),
     /// `ExitComposite` cannot target the root `ScopeInstance`.
     CannotExitRootScope,
     /// Requested `exit` token index is out of bounds for the child `ScopeInstance`.
@@ -490,9 +488,6 @@ impl fmt::Display for KernelError {
             Self::UnknownScope(id) => write!(f, "unknown scope instance {}", id.as_u64()),
             Self::ScopeAlreadyExists(id) => {
                 write!(f, "scope instance {} already exists", id.as_u64())
-            }
-            Self::ScopeOutputAlreadyReturned(id) => {
-                write!(f, "scope instance {} has already returned composite output", id.as_u64())
             }
             Self::CannotExitRootScope => f.write_str("cannot exit root scope via ExitComposite"),
             Self::MissingExitToken { scope, index, available } => write!(
@@ -804,7 +799,6 @@ mod tests {
                 KernelError::SessionNotStarted,
                 KernelError::UnknownScope(scope),
                 KernelError::ScopeAlreadyExists(scope),
-                KernelError::ScopeOutputAlreadyReturned(scope),
                 KernelError::CannotExitRootScope,
                 KernelError::MissingExitToken { scope, index: 0, available: 0 },
                 KernelError::UnknownJob(job),

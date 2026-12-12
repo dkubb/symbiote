@@ -87,18 +87,20 @@ pub enum JobPhase {
 
 /// Closed output-return state of a `ScopeInstance`.
 ///
-/// Tracks only whether a child `ScopeInstance` has already returned its `exit`
+/// Tracks whether a child `ScopeInstance` has returned at least one `exit`
 /// `Token` to its parent via `ExitComposite`, or whether the root `ScopeInstance`
 /// holds at least one `Token` on its `exit` `Place`. Returning composite output
-/// never retires the `ScopeInstance` or blocks remaining enabled `Transition`s,
-/// open `Job`s, pending `Splice`s, or `Terminal` side-branches.
+/// is monotone (`Pending -> Returned -> Returned`), so multi-token child `exit`
+/// places forward every `Token` to the parent scope and never retire remaining
+/// enabled `Transition`s, open `Job`s, pending `Splice`s, or `Terminal`
+/// side-branches.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ScopeOutputState {
-    /// The `ScopeInstance` has not yet returned its `exit` output.
+    /// The `ScopeInstance` has not yet returned any `exit` output.
     #[verin(wire = "pending")]
     Pending,
-    /// The `ScopeInstance` has already returned its `exit` output.
+    /// The `ScopeInstance` has returned at least one `exit` output.
     #[verin(wire = "returned")]
     Returned,
 }
