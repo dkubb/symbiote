@@ -5,8 +5,8 @@
 use std::error::Error;
 
 use symbiote_atlas::{
-    CatalogError, CombinatorError, InMemoryPatternCatalog, MAX_FAN_OUT_BRANCHES, Pattern,
-    PatternCatalog, PatternId, PatternVersion, composite_step, fan_out_join,
+    CatalogError, CombinatorError, InMemoryPatternCatalog, JoinerMode, MAX_FAN_OUT_BRANCHES,
+    Pattern, PatternCatalog, PatternId, PatternVersion, composite_step, fan_out_join,
     fan_out_join_place_count, guarded_branch, guarded_branch_place_count, pattern_json_schema,
     sequence, sequence_place_count, with_terminal_branch,
 };
@@ -212,8 +212,8 @@ fn atlas_08_fan_out_join_combinator_and_order() -> TestResult {
 fn atlas_09_guarded_branch_combinator() -> TestResult {
     let g1 = GuardTag::const_new::<1>();
     let g2 = GuardTag::const_new::<2>();
-    assert_eq!(guarded_branch_place_count(2, false), Some(3));
-    assert_eq!(guarded_branch_place_count(2, true), Some(4));
+    assert_eq!(guarded_branch_place_count(2, JoinerMode::DirectExit), Some(3));
+    assert_eq!(guarded_branch_place_count(2, JoinerMode::MergedJoiner), Some(4));
 
     assert_eq!(
         guarded_branch("router", Vec::<(GuardTag, &str)>::new(), None),

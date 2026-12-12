@@ -16,6 +16,19 @@ const _: () = assert!(PETRI_MAX_TRANSITIONS == MAX_TRANSITIONS);
 const _: () = assert!(PETRI_MAX_INPUT_PORTS == MAX_INPUT_PORTS);
 const _: () = assert!(PETRI_MAX_OUTPUT_PLACES == MAX_OUTPUT_PLACES);
 
+/// Closed set selecting whether [`guarded_branch`] routes branches directly to
+/// `exit` or through a shared merge `Place` and joiner `Transition`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum JoinerMode {
+    /// Every guarded branch writes directly to the workflow `exit` `Place`.
+    #[verin(wire = "direct_exit")]
+    DirectExit,
+    /// Every guarded branch writes to a shared merge `Place` read by a joiner `Transition`.
+    #[verin(wire = "merged_joiner")]
+    MergedJoiner,
+}
+
 verin::verus! {
     /// Local mirror of `symbiote_petri::MAX_PLACES` verified against it at compile time.
     pub const PETRI_MAX_PLACES: usize = 256;
@@ -88,25 +101,34 @@ verin::verus! {
     /// `branch_count` is zero or exceeds `PetriNet` transition capacity.
     #[inline]
     #[must_use]
-    pub fn guarded_branch_place_count(branch_count: usize, has_joiner: bool) -> (out: Option<usize>)
+    pub fn guarded_branch_place_count(
+        branch_count: usize,
+        joiner_mode: JoinerMode,
+    ) -> (out: Option<usize>)
         ensures
             out matches Some(places) ==> (
                 branch_count >= 1
-                && places == (if has_joiner { 4usize } else { 3usize })
+                && places == match joiner_mode {
+                    JoinerMode::MergedJoiner => 4usize,
+                    JoinerMode::DirectExit => 3usize,
+                }
                 && places <= PETRI_MAX_PLACES
-                && (if has_joiner { branch_count + 2 } else { branch_count + 1 })
-                    <= PETRI_MAX_TRANSITIONS
+                && match joiner_mode {
+                    JoinerMode::MergedJoiner => branch_count + 2,
+                    JoinerMode::DirectExit => branch_count + 1,
+                } <= PETRI_MAX_TRANSITIONS
             ),
             out.is_none() ==> (
                 branch_count == 0
-                || (if has_joiner { branch_count + 2 } else { branch_count + 1 })
-                    > PETRI_MAX_TRANSITIONS
+                || match joiner_mode {
+                    JoinerMode::MergedJoiner => branch_count + 2,
+                    JoinerMode::DirectExit => branch_count + 1,
+                } > PETRI_MAX_TRANSITIONS
             ),
     {
-        let (places, max_branches): (usize, usize) = if has_joiner {
-            (4, PETRI_MAX_TRANSITIONS - 2)
-        } else {
-            (3, PETRI_MAX_TRANSITIONS - 1)
+        let (places, max_branches): (usize, usize) = match joiner_mode {
+            JoinerMode::MergedJoiner => (4, PETRI_MAX_TRANSITIONS - 2),
+            JoinerMode::DirectExit => (3, PETRI_MAX_TRANSITIONS - 1),
         };
         if branch_count == 0 || branch_count > max_branches {
             return None;
@@ -326,10 +348,14 @@ pub fn guarded_branch<A>(
     if branches.is_empty() {
         return Err(CombinatorError::EmptyBranches);
     }
-    let has_joiner = joiner.is_some();
+    let joiner_mode =
+        if joiner.is_some() { JoinerMode::MergedJoiner } else { JoinerMode::DirectExit };
     let branch_count = branches.len();
-    let Some(place_count) = guarded_branch_place_count(branch_count, has_joiner) else {
-        let max = if has_joiner { MAX_TRANSITIONS - 2 } else { MAX_TRANSITIONS - 1 };
+    let Some(place_count) = guarded_branch_place_count(branch_count, joiner_mode) else {
+        let max = match joiner_mode {
+            JoinerMode::MergedJoiner => MAX_TRANSITIONS - 2,
+            JoinerMode::DirectExit => MAX_TRANSITIONS - 1,
+        };
         return Err(CombinatorError::BranchLimitExceeded { count: branch_count, max });
     };
 
@@ -464,16 +490,60 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
+    use core::str::FromStr;
+
     use symbiote_petri::{
         ColoredToken, GuardTag, MAX_PLACES, MAX_TRANSITIONS, PetriNetError, PlaceId, PortKind,
         TransitionBody, TransitionError, TransitionId, WorkflowNetError,
     };
+    use verin::ClosedSet;
 
     use super::{
-        CombinatorError, MAX_FAN_OUT_BRANCHES, composite_step, fan_out_join,
+        CombinatorError, JoinerMode, MAX_FAN_OUT_BRANCHES, composite_step, fan_out_join,
         fan_out_join_place_count, guarded_branch, guarded_branch_place_count, sequence,
         sequence_place_count, with_terminal_branch,
     };
+
+    mod joiner_mode {
+        use super::*;
+
+        #[test]
+        fn enforces_closed_set_wire_values_and_index_round_trips() {
+            assert_eq!(JoinerMode::members(), &[JoinerMode::DirectExit, JoinerMode::MergedJoiner]);
+            for (idx, &mode) in JoinerMode::members().iter().enumerate() {
+                assert_eq!(mode.index(), idx);
+                assert_eq!(*mode.refined_index().as_inner(), idx);
+                assert_eq!(JoinerMode::verus_from_index(idx), Some(mode));
+                assert_eq!(JoinerMode::parse(mode.as_str()), Ok(mode));
+                assert_eq!(JoinerMode::from_str(mode.as_str()), Ok(mode));
+                assert_eq!(JoinerMode::verus_parse_bytes(mode.as_str().as_bytes()), Some(mode));
+                assert_eq!(mode.to_string(), mode.as_str());
+            }
+            assert_eq!(JoinerMode::verus_from_index(2), None);
+            assert_eq!(JoinerMode::verus_parse_bytes(b"other"), None);
+            assert!(JoinerMode::parse("other").is_err());
+            assert!(JoinerMode::from_str("other").is_err());
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn round_trips_json_and_rejects_unknown_wire_values() {
+            for &mode in JoinerMode::members() {
+                let encoded = serde_json::to_string(&mode);
+                assert!(encoded.is_ok());
+                if let Ok(json) = encoded {
+                    assert_eq!(serde_json::from_str::<JoinerMode>(&json).ok(), Some(mode));
+                }
+            }
+            assert!(serde_json::from_str::<JoinerMode>("\"unknown\"").is_err());
+        }
+
+        #[cfg(feature = "schemars")]
+        #[test]
+        fn exports_json_schema() {
+            assert!(schemars::schema_for!(JoinerMode).as_object().is_some());
+        }
+    }
 
     mod combinator_error {
         use super::*;
@@ -699,14 +769,23 @@ mod tests {
 
         #[test]
         fn computes_places_with_and_without_joiner() {
-            assert_eq!(guarded_branch_place_count(0, false), None);
-            assert_eq!(guarded_branch_place_count(0, true), None);
-            assert_eq!(guarded_branch_place_count(2, false), Some(3));
-            assert_eq!(guarded_branch_place_count(2, true), Some(4));
-            assert_eq!(guarded_branch_place_count(MAX_TRANSITIONS - 1, false), Some(3));
-            assert_eq!(guarded_branch_place_count(MAX_TRANSITIONS, false), None);
-            assert_eq!(guarded_branch_place_count(MAX_TRANSITIONS - 2, true), Some(4));
-            assert_eq!(guarded_branch_place_count(MAX_TRANSITIONS - 1, true), None);
+            assert_eq!(guarded_branch_place_count(0, JoinerMode::DirectExit), None);
+            assert_eq!(guarded_branch_place_count(0, JoinerMode::MergedJoiner), None);
+            assert_eq!(guarded_branch_place_count(2, JoinerMode::DirectExit), Some(3));
+            assert_eq!(guarded_branch_place_count(2, JoinerMode::MergedJoiner), Some(4));
+            assert_eq!(
+                guarded_branch_place_count(MAX_TRANSITIONS - 1, JoinerMode::DirectExit),
+                Some(3)
+            );
+            assert_eq!(guarded_branch_place_count(MAX_TRANSITIONS, JoinerMode::DirectExit), None);
+            assert_eq!(
+                guarded_branch_place_count(MAX_TRANSITIONS - 2, JoinerMode::MergedJoiner),
+                Some(4)
+            );
+            assert_eq!(
+                guarded_branch_place_count(MAX_TRANSITIONS - 1, JoinerMode::MergedJoiner),
+                None
+            );
         }
     }
 
@@ -891,12 +970,28 @@ mod proptests {
 
     use proptest::prelude::*;
     use symbiote_petri::{GuardTag, MAX_PLACES, MAX_TRANSITIONS, PortKind, TransitionBody};
+    use verin::ClosedSet;
 
     use super::{
-        CombinatorError, MAX_FAN_OUT_BRANCHES, composite_step, fan_out_join,
+        CombinatorError, JoinerMode, MAX_FAN_OUT_BRANCHES, composite_step, fan_out_join,
         fan_out_join_place_count, guarded_branch, guarded_branch_place_count, sequence,
         sequence_place_count, with_terminal_branch,
     };
+
+    mod joiner_mode {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn index_and_wire_representation_round_trip(idx in 0usize..2) {
+                let mode = JoinerMode::members()[idx];
+                prop_assert_eq!(mode.index(), idx);
+                prop_assert_eq!(JoinerMode::verus_from_index(idx), Some(mode));
+                prop_assert_eq!(JoinerMode::parse(mode.as_str()), Ok(mode));
+                prop_assert_eq!(JoinerMode::verus_parse_bytes(mode.as_str().as_bytes()), Some(mode));
+            }
+        }
+    }
 
     mod sequence_place_count {
         use super::*;
@@ -1005,10 +1100,14 @@ mod proptests {
 
         proptest! {
             #[test]
-            fn matches_exact_transition_limits(count in 0usize..=270, has_joiner in any::<bool>()) {
-                let max = if has_joiner { MAX_TRANSITIONS - 2 } else { MAX_TRANSITIONS - 1 };
-                let expected = (1..=max).contains(&count).then_some(if has_joiner { 4 } else { 3 });
-                prop_assert_eq!(guarded_branch_place_count(count, has_joiner), expected);
+            fn matches_exact_transition_limits(count in 0usize..=270, mode_idx in 0usize..2) {
+                let joiner_mode = JoinerMode::members()[mode_idx];
+                let (expected_places, max) = match joiner_mode {
+                    JoinerMode::DirectExit => (3, MAX_TRANSITIONS - 1),
+                    JoinerMode::MergedJoiner => (4, MAX_TRANSITIONS - 2),
+                };
+                let expected = (1..=max).contains(&count).then_some(expected_places);
+                prop_assert_eq!(guarded_branch_place_count(count, joiner_mode), expected);
             }
         }
     }
