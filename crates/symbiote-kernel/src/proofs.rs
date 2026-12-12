@@ -59,6 +59,8 @@ pub enum ScopeAction {
     CreateJob,
     /// Enter a composite `Transition` to open a nested child `ScopeInstance`.
     EnterComposite,
+    /// Reject entering a composite `Transition` without opening a child `ScopeInstance`.
+    RejectCompositeEntry,
     /// Admit a pending dynamic `Splice` expansion into the scope's `WorkflowNet`.
     AdmitSplice,
     /// Reject an inadmissible pending dynamic `Splice` expansion in the scope.
@@ -99,6 +101,8 @@ mod verus_types {
             CreateJob,
             /// Enter a composite `Transition` to open a nested child `ScopeInstance`.
             EnterComposite,
+            /// Reject entering a composite `Transition` without opening a child `ScopeInstance`.
+            RejectCompositeEntry,
             /// Admit a pending dynamic `Splice` expansion into the scope's `WorkflowNet`.
             AdmitSplice,
             /// Reject an inadmissible pending dynamic `Splice` expansion in the scope.
@@ -439,9 +443,9 @@ verin::verus! {
     ///
     /// Only `ExitComposite` requires `ScopeRole::Child` and `ScopeOutputState::Pending`,
     /// enforcing at-most-once output return for child scopes. All remaining operations
-    /// (`CreateJob`, `EnterComposite`, `AdmitSplice`, `RejectSplice`) remain valid after
-    /// output return so nested `Terminal` side-branches and concurrent sibling branches
-    /// execute identically to the root `WorkflowNet`.
+    /// (`CreateJob`, `EnterComposite`, `RejectCompositeEntry`, `AdmitSplice`, `RejectSplice`)
+    /// remain valid after output return so nested `Terminal` side-branches and concurrent
+    /// sibling branches execute identically to the root `WorkflowNet`.
     pub open spec fn spec_valid_scope_action(
         output_state: ScopeOutputState,
         role: ScopeRole,
@@ -450,6 +454,7 @@ verin::verus! {
         match action {
             ScopeAction::CreateJob
             | ScopeAction::EnterComposite
+            | ScopeAction::RejectCompositeEntry
             | ScopeAction::AdmitSplice
             | ScopeAction::RejectSplice => Some(output_state),
             ScopeAction::ExitComposite => match (role, output_state) {
@@ -477,6 +482,7 @@ verin::verus! {
         match action {
             ScopeAction::CreateJob
             | ScopeAction::EnterComposite
+            | ScopeAction::RejectCompositeEntry
             | ScopeAction::AdmitSplice
             | ScopeAction::RejectSplice => Some(output_state),
             ScopeAction::ExitComposite => match (role, output_state) {
@@ -515,6 +521,17 @@ verin::verus! {
             action != ScopeAction::ExitComposite,
         ensures
             spec_valid_scope_action(output_state, role, action) == Some(output_state),
+    {
+    }
+
+    /// Prove that `RejectCompositeEntry` remains valid in both `Pending` and `Returned` scopes.
+    pub proof fn reject_composite_entry_preserves_output_state(
+        output_state: ScopeOutputState,
+        role: ScopeRole,
+    )
+        ensures
+            spec_valid_scope_action(output_state, role, ScopeAction::RejectCompositeEntry)
+                == Some(output_state),
     {
     }
 
@@ -876,6 +893,7 @@ mod tests {
                 for action in [
                     ScopeAction::CreateJob,
                     ScopeAction::EnterComposite,
+                    ScopeAction::RejectCompositeEntry,
                     ScopeAction::AdmitSplice,
                     ScopeAction::RejectSplice,
                 ] {
@@ -976,9 +994,10 @@ mod proptests {
     };
 
     const ALL_SCOPE_ROLES: [ScopeRole; 2] = [ScopeRole::Root, ScopeRole::Child];
-    const ALL_SCOPE_ACTIONS: [ScopeAction; 5] = [
+    const ALL_SCOPE_ACTIONS: [ScopeAction; 6] = [
         ScopeAction::CreateJob,
         ScopeAction::EnterComposite,
+        ScopeAction::RejectCompositeEntry,
         ScopeAction::AdmitSplice,
         ScopeAction::RejectSplice,
         ScopeAction::ExitComposite,
@@ -1047,7 +1066,7 @@ mod proptests {
         fn scope_action_preserves_work_after_output_return_and_limits_exit(
             state_idx in 0usize..2,
             role_idx in 0usize..2,
-            action_idx in 0usize..5,
+            action_idx in 0usize..6,
         ) {
             let output_state = ScopeOutputState::members()[state_idx];
             let role = ALL_SCOPE_ROLES[role_idx];
