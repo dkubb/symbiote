@@ -942,9 +942,13 @@ fn parse_block_scalar(
     let mut raw_lines: Vec<String> = Vec::new();
     let mut content_indent: Option<usize> =
         style.explicit_indent.map(|offset| field_indent + offset);
+    let mut max_leading_blank_spaces = 0usize;
 
     while let Some((line_no, line_text)) = cursor.peek() {
         if line_text.bytes().all(|b| b == b' ') {
+            if content_indent.is_none() {
+                max_leading_blank_spaces = max_leading_blank_spaces.max(line_text.len());
+            }
             raw_lines.push(String::new());
             cursor.advance();
             continue;
@@ -962,6 +966,13 @@ fn parse_block_scalar(
             }
             ci
         } else {
+            if max_leading_blank_spaces > indent {
+                return Err(PlanParseError::YamlSyntax {
+                    line: line_no,
+                    detail: "leading blank line is more indented than block scalar content"
+                        .to_owned(),
+                });
+            }
             content_indent = Some(indent);
             indent
         };
@@ -2186,6 +2197,27 @@ tasks:
                     .and_then(|t| t.description().map(|d| d.as_str().to_string()))),
                 Some(String::from("line one\n\tindented tab"))
             );
+        }
+
+        #[test]
+        fn rejects_over_indented_leading_blank_line_in_block_scalar() -> TestResult {
+            // Leading all-space blank line deeper than first non-empty content line
+            // must be rejected per YAML 1.2 §8.1.1.1 so sibling keys are not absorbed.
+            assert!(matches!(
+                TaskGraph::from_str(
+                    "tasks:\n- id: T-A\n  title: Task A\n  description: |\n      \n    depends_on: [A]\n  status: pending\n"
+                ),
+                Err(PlanParseError::YamlSyntax { line: 6, .. })
+            ));
+            // Leading blank lines no deeper than the first content line remain valid.
+            let valid = TaskGraph::from_str(
+                "tasks:\n- id: T-A\n  title: Task A\n  description: |\n    \n      Six-space content\n  status: pending\n",
+            )?;
+            assert_eq!(
+                valid.tasks()[0].description().map(TaskDescription::as_str),
+                Some("Six-space content")
+            );
+            Ok(())
         }
 
         #[test]
