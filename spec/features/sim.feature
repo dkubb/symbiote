@@ -1,0 +1,73 @@
+Feature: Deterministic Simulation Testing world, fault injection, and replay-confluence oracle
+  The symbiote-sim crate executes the production Runtime Coordinator against a
+  seeded SimWorker under a bounded five-class FaultProfile, verifies invariants
+  after every tick, and validates causal replay confluence across random
+  topological linearizations of the EventLogSnapshot.
+
+  Rule: DemoScenario executes a hierarchical WorkflowNet with dynamic Splices cleanly
+
+    @SIM-01
+    Scenario: Clean hierarchical Splice demo completes with PatternRef and Inline expansions
+      Given a DemoScenario initialized with SimSeed 1 and FaultProfile::clean
+      And an InMemoryPatternCatalog containing the distilled remediation Pattern
+      When run_hierarchical_splice_demo drives Coordinator through Plan, Composite Implement, Verify, and Ship
+      Then Coordinator admits both the PatternRef remediation Splice and the Inline post-verification Splice
+      And the root WorkflowNet reaches exit with the exact canonical Context
+      And ScopeRollup reports both the root ScopeInstance and the child Implement ScopeInstance as exited with zero open Jobs
+
+  Rule: Completion reordering preserves deterministic Context join and seed reproducibility
+
+    @SIM-02
+    Scenario: Full completion reordering keeps identical seed output and declared port-order Context
+      Given a FaultProfile with reorder_pct set to 100 and all other fault probabilities set to 0
+      When DemoScenario executes under repeated identical seeds and across distinct seeds
+      Then identical seeds produce identical SimReport results
+      And every reordered seed produces the exact same canonical Context at root exit regardless of parallel completion order
+
+  Rule: InDoubt Jobs reconcile or retry with RetrySafetyEvidence and isolate LateNotifications
+
+    @SIM-03
+    Scenario: Dropped Running acknowledgments trigger InDoubt reconciliation, guarded retries, and isolated LateNotifications
+      Given a FaultProfile with in_doubt_pct set to 100 and all other fault probabilities set to 0
+      When DemoScenario executes across multiple seeds with SimWorker dropping Running acknowledgments
+      Then InDoubt Jobs either reconcile back to Running or present RetrySafetyEvidence and supersede into Retried replacements
+      And resurfaced LateNotifications from superseded Jobs persist without mutating any Marking
+      And every Session completes with the exact canonical Context and passes replay confluence
+
+  Rule: Cooperative cancellation races enforce ObservedNoSuccess and persist refusals
+
+    @SIM-04
+    Scenario: Cancel races refuse stale Succeeded after CancelAcknowledged and refuse late CancelAcknowledged after Succeeded
+      Given a SimWorker configured for both AlwaysAckFirst and AlwaysSuccessFirst cancel race orders
+      When Coordinator invokes request_cancel on a Running Job in each cancel race mode
+      Then AlwaysAckFirst moves the Job to CancelObserved, refuses the stale Succeeded report, consumes its EventId, and admits JobCancelled with zero data Tokens
+      And AlwaysSuccessFirst admits JobSucceeded with the output Token and refuses the late CancelAcknowledged report
+
+  Rule: Mid-flight Coordinator crashes recover seamlessly from persisted EventLogSnapshot
+
+    @SIM-05
+    Scenario: Dropping and reconstructing Coordinator via Coordinator::recover completes with zero identifier collisions
+      Given a FaultProfile with crash_recover_pct set to 100 and all other fault probabilities set to 0
+      When DemoScenario drops the live Coordinator mid-flight and reconstructs it via Coordinator::recover with a fresh DeterministicEnv
+      Then every recovered tick passes InvariantOracle::check_step_invariants
+      And multiple mid-flight crashes recover without identifier collisions
+      And the Session completes with the exact canonical Context
+
+  Rule: Missing PatternRef proposals fail closed without crashing the Session
+
+    @SIM-06
+    Scenario: Malformed PatternRef fails the proposing Job with ValidationRejected while isolating Terminal side-branches
+      Given a FaultProfile with malformed_splice_pct set to 100 and all other fault probabilities set to 0
+      When SimWorker proposes a missing PatternRef on an isolated Terminal side-branch Job
+      Then Coordinator fails that side-branch Job with FailureKind::ValidationRejected without crashing
+      And the root WorkflowNet still completes with the exact canonical Context and zero unmatched guarded Tokens
+
+  Rule: Multi-seed chaos sweeps satisfy per-tick invariants and causal replay confluence
+
+    @SIM-07
+    Scenario: Sixty-seed chaos sweep exercises all five fault classes and passes replay-confluence verification
+      Given FaultProfile::chaos with non-zero probabilities across all five fault classes
+      When run_seed_sweep executes sixty consecutive seeds with per-tick InvariantOracle checks and verify_replay_confluence
+      Then every seed completes with the exact canonical Context and both dynamic Splices admitted
+      And the sweep triggers completion reordering, InDoubt retries, cancellation races, malformed PatternRef failures, and mid-flight crash recoveries
+      And every randomized Kahn causal linearization replays to an identical admission_count, is_root_exited, root_exit_tokens, and scope_rollup
