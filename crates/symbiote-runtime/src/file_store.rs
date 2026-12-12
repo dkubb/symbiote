@@ -637,7 +637,7 @@ struct ContextStoreSnapshotWire<Item> {
 ///
 /// Returns [`StoreError::Backend`] when `path` is invalid, serialization exceeds
 /// [`MAX_CONTEXTS_FILE_BYTES`], or disk write, sync, or atomic rename fails.
-pub fn save_context_store<Item: Clone + serde::Serialize>(
+pub fn save_context_store<Item: Clone + Eq + serde::Serialize>(
     path: impl AsRef<Path>,
     store: &ContextStore<Item>,
 ) -> Result<(), StoreError> {
@@ -1013,7 +1013,7 @@ fn encode_context_bytes<Item: serde::Serialize>(
         .map_err(|err| StoreError::Backend(format!("failed to serialize context value: {err}")))
 }
 
-impl<Item: serde::Serialize> ContextStoreSink<Item> for FileContextLog {
+impl<Item: Eq + serde::Serialize> ContextStoreSink<Item> for FileContextLog {
     fn persist_context(
         &mut self,
         id: ContextId,
@@ -1242,7 +1242,7 @@ impl SessionPersistence {
     /// # Errors
     ///
     /// Returns [`StoreError`] when serialization, sync, or atomic rename fails.
-    pub fn save_contexts<Item: Clone + serde::Serialize>(
+    pub fn save_contexts<Item: Clone + Eq + serde::Serialize>(
         &self,
         contexts: &ContextStore<Item>,
     ) -> Result<(), StoreError> {
@@ -1422,6 +1422,7 @@ mod tests {
         EventLogReplayLimits { line_bytes, rejected_events: 1024, rejected_reason_bytes: 64 * 1024 }
     }
 
+    #[derive(PartialEq, Eq)]
     struct FailingSerialize;
 
     impl serde::Serialize for FailingSerialize {

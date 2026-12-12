@@ -443,7 +443,6 @@ where
         context: Context<Item>,
     ) -> Result<ContextId, RuntimeError>
     where
-        Item: PartialEq,
         C: ContextStoreSink<Item>,
     {
         let sink = &mut self.context_sink;
