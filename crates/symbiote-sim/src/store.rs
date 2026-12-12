@@ -241,13 +241,20 @@ impl EventLogStore for FaultyEventLogStore {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
     use symbiote_atlas::{InMemoryPatternCatalog, sequence};
     use symbiote_context::{Context, ContextId, ContextStore};
     use symbiote_event_log::{Accepted, EventId, Proposal};
-    use symbiote_kernel::{CapabilityId, Command, ExecutionState, Fact, JobId, SessionId};
+    use symbiote_kernel::{
+        CapabilityId, Command, ExecutionState, Fact, JobId, JobPhase, RetrySafetyEvidence,
+        RetryWitnessId, SessionId,
+    };
     use symbiote_petri::GuardTag;
     use symbiote_runtime::{
-        Coordinator, DeterministicEnv, EventLogStore, RuntimeError, StoreError, TickOutcome,
+        Coordinator, DeterministicEnv, DispatchedJob, EventLogStore, InMemoryEventLogStore,
+        RuntimeError, StoreError, TickKind, TickOutcome, WorkerError, WorkerJobOwnership,
+        WorkerPort, WorkerReport,
     };
     use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
@@ -421,6 +428,189 @@ mod tests {
                     assert!(verify_replay_confluence(&snap, 55, 8).is_ok());
                 }
             });
+            assert_eq!(checked, Some(()));
+        }
+
+        struct ReconcilingSimWorker {
+            inner: SimWorker,
+            injected: VecDeque<WorkerReport<String>>,
+        }
+
+        impl WorkerPort<String> for ReconcilingSimWorker {
+            fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+                self.inner.dispatch(job)
+            }
+
+            fn send_cancel(&mut self, job: JobId) {
+                self.inner.send_cancel(job);
+            }
+
+            fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+                self.injected.pop_front().or_else(|| self.inner.poll_report())
+            }
+
+            fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+                if let Some(rep) = self.injected.front() {
+                    return Some(rep.clone());
+                }
+                self.inner.poll_durable_report()
+            }
+
+            fn acknowledge_report(&mut self, job: JobId) {
+                if self.injected.front().is_some_and(|rep| rep.job_id() == job) {
+                    drop(self.injected.pop_front());
+                } else {
+                    self.inner.acknowledge_report(job);
+                }
+            }
+
+            fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+                if self.injected.iter().any(|rep| rep.job_id() == job) {
+                    WorkerJobOwnership::Owned
+                } else {
+                    self.inner.job_ownership(job)
+                }
+            }
+        }
+
+        fn crash_on_failed_job_succeeded_append()
+        -> Option<(InMemoryEventLogStore, SimWorker, ContextStore<String>)> {
+            let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+            let init = Context::try_new(vec!["goal".to_owned()]).ok()?;
+            let tag = GuardTag::const_new::<1>();
+            let j1 = JobId::const_new::<1>();
+            let capacity = Capacity::const_new::<1>();
+
+            let mut worker = SimWorker::new(SimSeed(41), FaultProfile::clean());
+            let _ = worker.register_capability(
+                CapabilityId::const_new::<1>(),
+                CapabilityBehavior::ok("done"),
+            );
+
+            let mut before = Coordinator::new(
+                FaultyEventLogStore::new(SimSeed(19), Percent::ZERO),
+                InMemoryPatternCatalog::new(),
+                worker,
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(capacity, CausalFifoRanker),
+                ContextStore::new(),
+            );
+            before.start_session(SessionId::const_new::<1>(), wf, init, tag).ok()?;
+            assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            assert_eq!(before.worker_mut().step_delivery(), 1);
+            assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            assert_eq!(before.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+            assert_eq!(before.worker_mut().step_delivery(), 1);
+
+            let mut failing_store = FaultyEventLogStore::new(SimSeed(23), Percent::HUNDRED)
+                .with_max_consecutive_faults(1);
+            for ev in before.store().inner().accepted() {
+                failing_store.inner.persist_accepted(ev).ok()?;
+            }
+            let mut failing_coord = Coordinator::recover(
+                failing_store,
+                InMemoryPatternCatalog::new(),
+                before.worker().clone(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(capacity, CausalFifoRanker),
+                before.contexts().clone(),
+            )
+            .ok()?;
+
+            assert!(matches!(failing_coord.tick(), Err(RuntimeError::Store(_))));
+            assert_eq!(failing_coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+            let store = failing_coord.store().inner().clone();
+            let worker = failing_coord.worker().clone();
+            let contexts = failing_coord.contexts().clone();
+            drop(failing_coord);
+            Some((store, worker, contexts))
+        }
+
+        #[test]
+        fn failed_terminal_append_crash_recovers_with_retained_and_fresh_sim_workers() {
+            let checked = (|| -> Option<()> {
+                let capacity = Capacity::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                let (pre_crash_store, retained_worker, pre_crash_contexts) =
+                    crash_on_failed_job_succeeded_append()?;
+
+                // Path A: Retained SimWorker redelivers unacknowledged JobSucceeded and completes.
+                let mut retained = Coordinator::recover(
+                    pre_crash_store.clone(),
+                    InMemoryPatternCatalog::new(),
+                    retained_worker,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(capacity, CausalFifoRanker),
+                    pre_crash_contexts.clone(),
+                )
+                .ok()?;
+                assert_eq!(retained.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(retained.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+                assert_eq!(check_step_invariants(&retained.view(), capacity), Ok(()));
+                assert_eq!(check_store_parity(&retained.view(), retained.store()), Ok(()));
+                let retained_snap = retained.store().load_snapshot().ok()?;
+                assert!(verify_replay_confluence(&retained_snap, 101, 8).is_ok());
+
+                // Path B: Fresh empty worker transitions Running -> InDoubt, retries, and completes.
+                let mut fresh_inner = SimWorker::new(SimSeed(42), FaultProfile::clean());
+                let _ = fresh_inner.register_capability(
+                    CapabilityId::const_new::<1>(),
+                    CapabilityBehavior::ok("done"),
+                );
+                let mut fresh = Coordinator::recover(
+                    pre_crash_store,
+                    InMemoryPatternCatalog::new(),
+                    ReconcilingSimWorker { inner: fresh_inner, injected: VecDeque::new() },
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(capacity, CausalFifoRanker),
+                    pre_crash_contexts,
+                )
+                .ok()?;
+                let marked = fresh.tick().ok()?;
+                assert!(matches!(
+                    marked,
+                    TickOutcome::Progressed(ref acc)
+                        if matches!(acc.payload(), Fact::JobInDoubt { job, .. } if *job == j1)
+                ));
+                assert_eq!(fresh.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+
+                let evidence =
+                    RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>());
+                fresh
+                    .worker_mut()
+                    .injected
+                    .push_back(WorkerReport::RetryEvidence { job: j1, evidence });
+                let evidence_ev = match fresh.tick().ok()? {
+                    TickOutcome::Progressed(acc) => acc.id(),
+                    _ => return None,
+                };
+                assert!(fresh.retry_job(j1, evidence_ev).is_ok());
+
+                let mut completed_ctx = Vec::new();
+                for _ in 0..16 {
+                    match fresh.tick().ok()? {
+                        TickOutcome::Completed(toks) => {
+                            completed_ctx = toks
+                                .first()
+                                .and_then(|tok| fresh.contexts().get(*tok.data()))
+                                .map_or_default(|ctx| ctx.items().to_vec());
+                            break;
+                        }
+                        TickOutcome::Blocked(_) => {
+                            let _ = fresh.worker_mut().inner.step_delivery();
+                        }
+                        TickOutcome::Progressed(_) => {}
+                        _ => return None,
+                    }
+                    assert_eq!(check_step_invariants(&fresh.view(), capacity), Ok(()));
+                    assert_eq!(check_store_parity(&fresh.view(), fresh.store()), Ok(()));
+                }
+                assert_eq!(completed_ctx, vec!["goal".to_owned(), "done".to_owned()]);
+                let fresh_snap = fresh.store().load_snapshot().ok()?;
+                assert!(verify_replay_confluence(&fresh_snap, 202, 8).is_ok());
+                Some(())
+            })();
             assert_eq!(checked, Some(()));
         }
     }
