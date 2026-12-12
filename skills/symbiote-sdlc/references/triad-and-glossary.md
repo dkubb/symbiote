@@ -1,7 +1,8 @@
 # Lockstep Triad and Glossary Rules
 
-This reference defines how **Glossary**, **Gherkin (STE)**, **sparing Lean**,
-and **Rust** work together without bogging down design exploration.
+This reference defines how **Glossary + Gherkin (STE)**, **`verin` + Verus
+(with sparing Lean at cross-cutting edges)**, and **Rust** work together
+without bogging down design exploration.
 
 ## 1. Why three surfaces
 
@@ -10,9 +11,11 @@ Each surface exposes failure classes the other two miss:
 - **Gherkin in Simplified Technical English (STE)** — human-readable behavioral
   contract and concrete scenarios (`Given / When / Then`). Catches intent drift,
   vague terminology, and missing observable rejections.
-- **Sparing Lean** — universal invariants and impossibility laws across all
-  inputs and transition sequences. Catches combinatorial gaps and hidden
-  contradictions that finite examples miss.
+- **`verin` + Verus (+ sparing Lean at edges)** — universal invariants and
+  impossibility laws across all inputs and transition sequences. Use `verin`
+  refinement types and inline Verus proofs as the primary formal surface, and
+  reserve sparing Lean for subtle cross-cutting edge laws that outgrow local
+  Verus proofs.
 - **Rust (types + docstrings + tests)** — executable reality, parsing,
   ownership, operational errors, and I/O boundaries. Catches unrealizable
   abstractions and omitted real-world error cases.
@@ -23,26 +26,30 @@ Apply rigor proportionate to criticality and maturity (`daas`):
 
 | Surface | `provisional` (spike / exploration) | `publishable` (retained component) |
 | --- | --- | --- |
-| `spec/GLOSSARY.md` | Use existing terms. Flag new candidate terms. | Define every new domain term. Use zero silent synonyms. |
-| Gherkin `.feature` | Optional for throwaway spikes. Required once a public boundary forms. | Required at every component/public behavioral boundary, bound to executable tests. |
-| Sparing Lean | Skip during early shape discovery. Note candidate laws. | Required only for core state machines, admission laws, and composition seams once semantics stabilize. |
-| Rust + STE docstrings | Strong types encouraged early. Run fast local checks. | Full `data-modelling` types, STE docstrings on public items, tests, coverage, and mutation bar. |
+| `spec/GLOSSARY.md` | Use existing terms. Flag new candidate terms. | Define every new domain term. Use zero silent synonyms within scope. |
+| Gherkin `.feature` | Optional for throwaway spikes. Write first once a public boundary forms. | Written first at every component/public behavioral boundary, iterated with code, and bound 100% by `@TAG` to executable tests. |
+| `verin` + Verus (+ sparing Lean) | Use `verin` domain types early. Note candidate formal laws. | Inline `verin` + Verus proofs for core state machines, admission laws, and bounds. Add sparing Lean only for cross-cutting edge laws that outgrow Verus. |
+| Rust + STE docstrings | Strong types encouraged early. Run fast local checks. | Full `data-modelling` types, STE docstrings on public items, tests, 100% 4-axis coverage, and diff-scoped RTI bar. |
 
 Rules:
 
 - Never write per-private-helper Gherkin files. Keep Gherkin at component and
   public behavioral boundaries. Use STE Rust docstrings for type- and
   function-level contracts.
-- Never mirror every Rust function in Lean. Prove only the smallest set of
-  load-bearing laws whose violation would break system guarantees, and grow
-  proofs incrementally from real ambiguity or failure.
+- Never mirror every Rust function in Lean. Keep day-to-day invariants in
+  `verin` and Verus proofs close to the code, and add sparing Lean only when a
+  cross-cutting law genuinely outgrows local Verus proofs.
 
 ## 3. Project Glossary (`spec/GLOSSARY.md`)
 
 - Maintain one canonical glossary in `spec/GLOSSARY.md`.
 - Each entry needs: **term**, **part of speech / role**, **concise STE
   definition**, and **forbidden synonyms** (if any).
-- Reuse the exact same domain noun/verb across Gherkin scenarios, Lean
+- Scope forbidden synonyms cleanly by architectural layer (Tier 0/1 domain
+  vocabulary vs. Tier 3 external adapter/CLI boundary terms) so
+  `cargo xtask verify` can enforce them deterministically without false
+  positives on external protocol names.
+- Reuse the exact same domain noun/verb across Gherkin scenarios, Verus/Lean
   declarations, and Rust types/docstrings.
 - Introducing a new concept or renaming an existing one is an explicit glossary
   change, never casual prose variation.
@@ -73,28 +80,40 @@ Use the standard `asd-ste100` skill
   `spec/GLOSSARY.md` checking earns its cost, implement it in Rust inside
   `xtask` with `--baseline` ratchet support.
 
-## 5. Lockstep commit semantics
+## 5. Gherkin-first lockstep order and commit semantics
+
+Write Gherkin `.feature` scenarios **first**, before writing implementation
+code — never as a trailing wrap-up commit at the end of a branch:
+
+1. Draft or extend the `.feature` scenarios first using approved glossary terms
+   and `@TAG` identifiers.
+1. Write the Rust implementation, `verin`/Verus proofs (and sparing Lean where
+   applicable), and executable tests.
+1. Cross-check code against the spec and iterate until both agree at the level
+   of specificity appropriate to each medium.
+1. Commit them atomically (keeping spec deltas in lockstep with code and test
+   deltas) and run diff-scoped RTI on the commit.
 
 Every atomic commit is a semantic delta across its owned surfaces:
 
-- **Refactor**: leaves Gherkin behavioral scenarios and Lean laws unchanged.
+- **Refactor**: leaves Gherkin behavioral scenarios and formal laws unchanged.
   Changes only Rust structure under an unchanged test oracle.
-- **Fix**: reconciles Rust (or Lean) with the intended Gherkin/spec behavior,
-  adding a failing scenario/reproducer first.
-- **Feature**: extends Glossary (if needed), Gherkin scenarios, sparing Lean
-  laws (if at a core invariant seam), and Rust implementation + tests together
-  or in a valid prerequisite sequence.
+- **Fix**: reconciles Rust (or formal proofs) with the intended Gherkin/spec
+  behavior, adding a failing scenario/reproducer first.
+- **Feature**: extends Glossary (if needed), Gherkin scenarios, `verin`/Verus
+  proofs (plus sparing Lean if at a cross-cutting edge seam), and Rust
+  implementation + tests together or in a valid prerequisite sequence.
 
 ## 6. Cross-checking and disagreement protocol
 
 Having three surfaces only pays off if disagreements stay visible:
 
-- Maintain a lightweight trace link at boundaries (scenario/invariant IDs
-  referenced from Rust tests and applicable Lean theorems).
+- Enforce 100% `@TAG` trace parity between `spec/features/*.feature` and
+  executable tests (checked deterministically in `cargo xtask verify`).
 - Periodically spawn a fresh worker to derive behavior purely from the Rust
-  implementation and compare it against the Gherkin spec and Lean model.
+  implementation and compare it against the Gherkin spec and formal proofs.
 - When any two surfaces disagree:
-    1. Do **not** assume Lean, Gherkin, or Rust automatically wins.
+    1. Do **not** assume Verus/Lean, Gherkin, or Rust automatically wins.
     1. Identify the exact conflicting scenario, input, or transition.
     1. Record the ambiguity as a `dag-chart` question task (or escalate to the
        planner/Dan) with a concrete example and recommended resolution.

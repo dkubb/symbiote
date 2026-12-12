@@ -15,7 +15,7 @@ Keep names lowercase and hyphenated.
 
 | Skill | Purpose | Entry Point |
 | --- | --- | --- |
-| `symbiote-sdlc` | Standard operating procedure for developing Symbiote alongside its recursive self-improving SDLC. Coordinates `dag-chart` tasks, `vs-next` baseline conventions, exact trigger-to-gate verification and RTI feedback loops, lockstep Glossary/Gherkin/sparing-Lean/Rust specs, recorded preferences, and Clippy/`dylint` ratcheting. | [`symbiote-sdlc/SKILL.md`](symbiote-sdlc/SKILL.md) |
+| `symbiote-sdlc` | Standard operating procedure for developing Symbiote alongside its recursive self-improving SDLC. Coordinates `dag-chart` tasks, `vs-next` baseline conventions, exact trigger-to-gate verification and RTI feedback loops, lockstep Glossary/Gherkin-first/Verin-Verus/Rust specs, recorded preferences, and Clippy/`dylint` ratcheting. | [`symbiote-sdlc/SKILL.md`](symbiote-sdlc/SKILL.md) |
 
 ## Authoring Rules
 

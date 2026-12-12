@@ -3,10 +3,10 @@ name: symbiote-sdlc
 description: >-
   Standard operating procedure for developing Symbiote alongside a recursive
   self-improving SDLC aligned with daas. Coordinates dag-chart task execution,
-  lockstep Glossary/Gherkin/sparing-Lean/Rust specification, cross-surface
-  ambiguity resolution, reasoning provenance, and ratcheted SDLC improvement.
-  Trigger when planning or implementing any Symbiote component, task, spec, or
-  SDLC update.
+  lockstep Glossary/Gherkin/Verin-Verus/Rust specification (with sparing Lean
+  at cross-cutting edges), cross-surface ambiguity resolution, reasoning
+  provenance, and ratcheted SDLC improvement. Trigger when planning or
+  implementing any Symbiote component, task, spec, or SDLC update.
 compatibility: Unified agent skills CLI
 metadata:
   author: dkubb
@@ -34,15 +34,16 @@ instead of choosing silently:
 1. Dan's newest explicit intent, ratified policy decisions, and recorded
    preferences (`spec/PREFERENCES.md`).
 1. Living behavioral specs (`spec/GLOSSARY.md` and Gherkin `.feature` specs).
-1. Formal boundary laws (sparing Lean models where adopted).
+1. Formal boundary laws (`verin` + Verus proofs, plus sparing Lean models at
+   cross-cutting edges where adopted).
 1. Rust implementation, types, tests, and recorded execution evidence.
 
 ## When to Activate
 
 - Planning Symbiote architecture, components, interfaces, or `dag-chart` tasks.
 - Executing a bounded Symbiote task as a fresh subagent in a task worktree.
-- Writing or updating specs, glossary entries, sparing Lean laws, or Rust code
-  for a Symbiote component.
+- Writing or updating specs, glossary entries, Verus or sparing Lean laws, or
+  Rust code for a Symbiote component.
 - Reviewing task output, integrating branches, or proposing an SDLC ratchet
   from observed task friction.
 
@@ -60,8 +61,8 @@ instead of choosing silently:
 - Task contract: what, why, explicit dependencies, invariants, and declared
   maturity (`provisional` experiment vs. `publishable` change).
 - Relevant repo artifacts: `spec/GLOSSARY.md`, `spec/PREFERENCES.md`, affected
-  `.feature` specs, applicable Lean modules, target Rust modules, and project
-  gate commands.
+  `.feature` specs, applicable Verus or Lean proof modules, target Rust
+  modules, and project gate commands.
 
 ## Outputs
 
@@ -70,8 +71,8 @@ Report task handoffs in this exact order:
 1. **Identity & Maturity**: task ID, branch, exact commit OIDs, and declared
    maturity (`provisional` or `publishable`).
 1. **Contract & Spec Delta**: glossary additions/updates, Gherkin scenarios
-   added/changed, sparing Lean laws added/checked (or explicit `N/A` reason),
-   and Rust public surfaces changed.
+   added/changed (with `@TAG` test bindings), Verus or sparing Lean laws
+   added/checked (or explicit `N/A` reason), and Rust public surfaces changed.
 1. **Verification Evidence**: exact commands run, pass/fail status, scope, and
    any unavailable or deferred checks.
 1. **Ambiguities & Parent Q&A**: every clarifying question asked, its answer,
@@ -113,8 +114,9 @@ Load these local references when needed:
   (inner edit loop vs. `provisional` checkpoint vs. `publishable` commit vs.
   PR handoff vs. deep audit), RTI test layout, and failure diagnosis.
 - [`references/triad-and-glossary.md`](references/triad-and-glossary.md) —
-  lockstep rules for Glossary, Gherkin (STE), sparing Lean, Rust docstrings,
-  tiering by maturity, and cross-surface disagreement handling.
+  lockstep rules for Glossary, Gherkin-first STE specs, `verin` + Verus (with
+  sparing Lean at edges), Rust docstrings, tiering by maturity, and
+  cross-surface disagreement handling.
 - [`references/recursive-ratchet.md`](references/recursive-ratchet.md) —
   product-vs-policy separation, parent Q&A folding, provenance hygiene,
   cross-branch visibility, recorded preferences, Clippy/`dylint` ratcheting,
@@ -141,27 +143,32 @@ Load these local references when needed:
 - Follow `dag-chart` startup: inspect the task, claim ownership, and bind to
   its 1:1 worktree and branch.
 - Read only node-scoped context: this SOP, `spec/GLOSSARY.md`,
-  `spec/PREFERENCES.md`, referenced `.feature` specs, relevant Lean/Rust files,
-  and exact project gates.
+  `spec/PREFERENCES.md`, referenced `.feature` specs, relevant Verus/Lean and
+  Rust files, and exact project gates.
 - Preflight dependencies: if a prerequisite is missing or a hard dependency is
   unnecessary, stop and surface it before coding.
 
-### 3. Develop in lockstep (Glossary + Gherkin + Sparing Lean + Rust)
+### 3. Develop in lockstep (Glossary + Gherkin + Verus/Lean + Rust)
 
 Load [`references/triad-and-glossary.md`](references/triad-and-glossary.md)
 and apply the triad according to task maturity and boundary criticality:
 
-- **Glossary first**: use only approved terms from `spec/GLOSSARY.md`. Propose
-  and define any new domain term explicitly. Never introduce silent synonyms.
-- **Gherkin in STE at behavioral boundaries**: express observable behavior,
-  rejections, and edge cases as concise `Given / When / Then` scenarios using
-  approved glossary terms and lintable STE prose.
-- **Sparing Lean at core invariants**: model only load-bearing state machines,
-  invariants, and composition seams once semantics are concrete. Skip Lean for
-  trivial glue, formatting, or disposable spikes (record the explicit reason).
+- **Glossary first**: use only approved terms from `spec/GLOSSARY.md` (scoped
+  by architectural layer). Propose and define any new domain term explicitly.
+  Never introduce silent synonyms.
+- **Gherkin first at behavioral boundaries**: write `Given / When / Then`
+  scenarios first using approved glossary terms, `@TAG` IDs, and `asd-ste100`
+  Strict prose. Never defer `.feature` specs to a trailing wrap-up commit.
+  Cross-check and iterate with code until both match at the specificity proper
+  to each medium.
+- **`verin` + Verus first (+ sparing Lean at edges)**: encode domain bounds and
+  core state-machine invariants with `verin` and inline Verus proofs. Reserve
+  sparing Lean for subtle cross-cutting edge laws that outgrow local Verus
+  proofs. Skip formal proofs for trivial glue or disposable spikes (record the
+  explicit reason).
 - **Rust implementation + STE docstrings**: encode invariants in types per
   `data-modelling`, document public types and functions in clear STE using
-  glossary words, and bind Gherkin scenarios to executable tests.
+  glossary words, and bind every `@TAG` Gherkin scenario to executable tests.
 - **Verify every artifact class**: whenever adding or modifying any artifact
   (code, spec, glossary, skill, doc, or config), ask *"How do we verify this
   deterministically?"* Encode mechanical invariants (such as skill `symbiote-*`
@@ -169,9 +176,9 @@ and apply the triad according to task maturity and boundary criticality:
   in `cargo xtask`. When an invariant cannot be checked deterministically,
   document it explicitly in a skill, checklist, or `spec/PREFERENCES.md` and
   state whether it is enforced in pre-work context, post-work review, or both.
-- **Treat disagreement as signal**: if Gherkin, Lean, and Rust disagree, do not
-  silently bend one to match another. Capture the exact ambiguity and escalate
-  it as a question task or planner query.
+- **Treat disagreement as signal**: if Gherkin, Verus/Lean, and Rust disagree,
+  do not silently bend one to match another. Capture the exact ambiguity and
+  escalate it as a question task or planner query.
 
 ### 4. Verify and shape history
 
@@ -211,8 +218,9 @@ Load [`references/recursive-ratchet.md`](references/recursive-ratchet.md):
 - All public specs, Gherkin scenarios, and Rust docstrings use approved
   `spec/GLOSSARY.md` terms with no silent synonyms and follow `asd-ste100`
   **Strict** mode without weakening precision or modality.
-- Gherkin, sparing Lean (where applicable), and Rust agree on observable
-  behavior, or any disagreement was surfaced explicitly as a decision.
+- Gherkin (written first with 100% `@TAG` test binding), Verus/sparing Lean
+  (where applicable), and Rust agree on observable behavior, or any
+  disagreement was surfaced explicitly as a decision.
 - Every claim matches executed verification evidence and exact commit OIDs.
 - Parent Q&A gaps were folded back into durable specs or task docs.
 - Every new or changed artifact class (code, specs, skills, docs, configs)
