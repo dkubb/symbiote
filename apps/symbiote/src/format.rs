@@ -214,6 +214,7 @@ pub fn format_plan_dry_run(summary: &PlanDryRunSummary, format: OutputFormat) ->
             "plan_path": summary.plan_path.as_str(),
             "filter": summary.filter.as_str(),
             "provider": summary.provider.as_str(),
+            "worker_mode": summary.worker_mode.as_str(),
             "capacity": summary.capacity.into_inner(),
             "task_count": summary.task_count.into_inner(),
             "transition_count": summary.transition_count.into_inner(),
@@ -230,6 +231,7 @@ pub fn format_plan_dry_run(summary: &PlanDryRunSummary, format: OutputFormat) ->
     let _ = writeln!(out, "plan_path: {}", summary.plan_path.as_str());
     let _ = writeln!(out, "filter: {}", summary.filter.as_str());
     let _ = writeln!(out, "provider: {}", summary.provider.as_str());
+    let _ = writeln!(out, "worker_mode: {}", summary.worker_mode.as_str());
     let _ = writeln!(out, "capacity: {}", summary.capacity.into_inner());
     let _ = writeln!(out, "task_count: {}", summary.task_count.into_inner());
     let _ = writeln!(out, "transition_count: {}", summary.transition_count.into_inner());
@@ -262,6 +264,7 @@ pub fn format_plan_run_summary(summary: &PlanRunSummary, format: OutputFormat) -
             "mode": "execute",
             "plan_path": summary.plan_path.as_str(),
             "provider": summary.provider.as_str(),
+            "worker_mode": summary.worker_mode.as_str(),
             "filter": summary.filter.as_str(),
             "capacity": summary.capacity.into_inner(),
             "resume": summary.resume.as_str(),
@@ -283,6 +286,7 @@ pub fn format_plan_run_summary(summary: &PlanRunSummary, format: OutputFormat) -
     let _ = writeln!(out, "Symbiote Plan Execution Summary");
     let _ = writeln!(out, "plan_path: {}", summary.plan_path.as_str());
     let _ = writeln!(out, "provider: {}", summary.provider.as_str());
+    let _ = writeln!(out, "worker_mode: {}", summary.worker_mode.as_str());
     let _ = writeln!(out, "filter: {}", summary.filter.as_str());
     let _ = writeln!(out, "capacity: {}", summary.capacity.into_inner());
     let _ = writeln!(out, "resume: {}", summary.resume.as_str());
@@ -548,7 +552,7 @@ mod tests {
     mod format_plan_output {
         use core::str::FromStr;
 
-        use symbiote_adapter_cli::WorkingDir;
+        use symbiote_adapter_cli::{CliExecutionMode, WorkingDir};
         use symbiote_kernel::{CapabilityId, SessionId};
         use symbiote_petri::TransitionId;
         use symbiote_plan::{PlanStepKind, TaskBranch, TaskId, TaskStatus, TaskTitle};
@@ -600,6 +604,7 @@ mod tests {
                     plan_path: plan_path.clone(),
                     filter: PlanFilterMode::Runnable,
                     provider: CliProviderChoice::Agy,
+                    worker_mode: CliExecutionMode::ReadOnly,
                     capacity: Capacity::const_new::<2>(),
                     task_count: EventCount::const_new::<1>(),
                     transition_count: EventCount::const_new::<2>(),
@@ -611,10 +616,12 @@ mod tests {
 
                 let dry_text = super::super::format_plan_execution_output(&dry, OutputFormat::Text);
                 assert!(dry_text.contains("Symbiote Compiled Plan (Dry Run)"));
+                assert!(dry_text.contains("worker_mode: read-only"));
                 assert!(dry_text.contains("label=T-1"));
                 let dry_json = super::super::format_plan_execution_output(&dry, OutputFormat::Json);
                 let dry_val = serde_json::from_str::<Value>(&dry_json).ok()?;
                 assert_eq!(dry_val["mode"], "dry-run");
+                assert_eq!(dry_val["worker_mode"], "read-only");
                 assert_eq!(dry_val["has_plan_fork"], true);
                 assert_eq!(dry_val["steps"].as_array().map(Vec::len), Some(2));
 
@@ -632,6 +639,7 @@ mod tests {
                 let executed = PlanExecutionOutput::Executed(PlanRunSummary {
                     plan_path,
                     provider: CliProviderChoice::Codex,
+                    worker_mode: CliExecutionMode::WorkspaceWrite,
                     filter: PlanFilterMode::All,
                     capacity: Capacity::const_new::<4>(),
                     resume: ResumeMode::Resume,
@@ -650,11 +658,13 @@ mod tests {
                 let exec_text =
                     super::super::format_plan_execution_output(&executed, OutputFormat::Text);
                 assert!(exec_text.contains("Symbiote Plan Execution Summary"));
+                assert!(exec_text.contains("worker_mode: workspace-write"));
                 assert!(exec_text.contains("state_dir: .symbiote/s1"));
                 let exec_json =
                     super::super::format_plan_execution_output(&executed, OutputFormat::Json);
                 let exec_val = serde_json::from_str::<Value>(&exec_json).ok()?;
                 assert_eq!(exec_val["mode"], "execute");
+                assert_eq!(exec_val["worker_mode"], "workspace-write");
                 assert_eq!(exec_val["resume"], "resume");
                 assert_eq!(exec_val["blocked_polls"], 2);
                 Some(())

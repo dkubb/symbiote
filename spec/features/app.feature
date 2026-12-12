@@ -111,3 +111,13 @@ Feature: Symbiote thin composition root CLI binary
       When execute_plan_with_spawner drives ConcurrentCliWorkerPort with synthetic PlanFork routing, interrupts mid-plan, and resumes with --resume
       Then the parallel PlanTasks execute concurrently, synthetic PlanFork spawns zero subprocesses, and live NDJSON Fact lines record every transition
       And symbiote status inspects the durable state directory read-only in text and JSON with SessionId, StatusDisposition, ScopeRollup, per-Job summaries, and final Context
+
+  Rule: Local CLI workers default to read-only sandbox mode with explicit workspace-write opt-in
+
+    @APP-13
+    Scenario: --worker-mode forwards workspace-write sandbox flags, persists mode in plan_bindings.json, and fails closed on mismatched resume or openresponses
+      Given run and run-plan invocations with explicit --worker-mode workspace-write and a durable state directory
+      When execute_plan_with_spawner executes with agy in workspace-write mode, interrupts, and resumes with mismatched then matched --worker-mode
+      Then run --provider openresponses --worker-mode fails closed with CliParseError::UnsupportedFlagForProvider
+      And agy subprocess invocations include --sandbox --output-format json --mode auto while plan_bindings.json persists worker_mode
+      And resuming with a mismatched --worker-mode fails closed while resuming with the persisted mode completes the Session

@@ -289,6 +289,8 @@ pub struct RunPlanOptions {
     pub plan_path: PlanPath,
     /// Selected local CLI provider backend (`agy` or `codex`).
     pub provider: CliProviderChoice,
+    /// Sandbox execution mode forwarded to local CLI workers (`read-only` by default).
+    pub worker_mode: CliExecutionMode,
     /// Optional validated model identifier forwarded to the CLI adapter.
     pub model: Option<ModelName>,
     /// Concurrent `Job` admission capacity (`1..=64`).
@@ -429,7 +431,7 @@ pub const fn usage_text() -> &'static str {
         "  dst      [--start-seed <u64>] [--seeds <1..=100000>] [--json]\n",
         "  schema\n",
         "  run      --provider <agy|codex|openresponses> --goal <TEXT> [--model <NAME>] [--base-url <URL>] [--worker-mode <read-only|workspace-write>] [--max-ticks <1..=10000>] [--json]\n",
-        "  run-plan <plan.yaml> [--provider <agy|codex>] [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=1000000>] [--json]\n",
+        "  run-plan <plan.yaml> [--provider <agy|codex>] [--worker-mode <read-only|workspace-write>] [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=1000000>] [--json]\n",
         "  status   <state-dir> [--json]",
     )
 }
@@ -724,6 +726,7 @@ fn parse_domain_string_flag<T, E: fmt::Display>(
 fn parse_run_plan_args(args: &[String]) -> Result<RunPlanOptions, CliParseError> {
     let mut plan_path: Option<PlanPath> = None;
     let mut provider = CliProviderChoice::Agy;
+    let mut worker_mode = CliExecutionMode::ReadOnly;
     let mut model: Option<ModelName> = None;
     let mut capacity = Capacity::const_new::<DEFAULT_PLAN_CAPACITY>();
     let mut filter = PlanFilterMode::Runnable;
@@ -746,6 +749,9 @@ fn parse_run_plan_args(args: &[String]) -> Result<RunPlanOptions, CliParseError>
                         value: raw.to_owned(),
                         detail: "expected one of: agy, codex".to_owned(),
                     })?;
+            }
+            "--worker-mode" => {
+                worker_mode = parse_worker_mode(next_flag_value("--worker-mode", &mut iter)?)?;
             }
             "--model" => {
                 let raw = next_flag_value("--model", &mut iter)?;
@@ -805,6 +811,7 @@ fn parse_run_plan_args(args: &[String]) -> Result<RunPlanOptions, CliParseError>
     Ok(RunPlanOptions {
         plan_path,
         provider,
+        worker_mode,
         model,
         capacity,
         filter,
@@ -1408,6 +1415,7 @@ mod tests {
                         Ok(CliCommand::RunPlan(RunPlanOptions {
                             plan_path: path.clone(),
                             provider: CliProviderChoice::Agy,
+                            worker_mode: CliExecutionMode::ReadOnly,
                             model: None,
                             capacity: Capacity::const_new::<DEFAULT_PLAN_CAPACITY>(),
                             filter: PlanFilterMode::Runnable,
@@ -1429,6 +1437,8 @@ mod tests {
                             "  plan.yaml  ",
                             "--provider",
                             "codex",
+                            "--worker-mode",
+                            "workspace-write",
                             "--model",
                             "gemini-3.1-pro",
                             "--capacity",
@@ -1449,6 +1459,7 @@ mod tests {
                         Ok(CliCommand::RunPlan(RunPlanOptions {
                             plan_path: path.clone(),
                             provider: CliProviderChoice::Codex,
+                            worker_mode: CliExecutionMode::WorkspaceWrite,
                             model: Some(model),
                             capacity: Capacity::const_new::<8>(),
                             filter: PlanFilterMode::Pending,
@@ -1467,6 +1478,7 @@ mod tests {
                         Ok(CliCommand::RunPlan(RunPlanOptions {
                             plan_path: path,
                             provider: CliProviderChoice::Agy,
+                            worker_mode: CliExecutionMode::ReadOnly,
                             model: None,
                             capacity: Capacity::const_new::<DEFAULT_PLAN_CAPACITY>(),
                             filter: PlanFilterMode::All,
@@ -1501,6 +1513,7 @@ mod tests {
             ));
             for flag in [
                 "--provider",
+                "--worker-mode",
                 "--model",
                 "--capacity",
                 "--filter",
@@ -1517,6 +1530,10 @@ mod tests {
             assert!(matches!(
                 parse_cli_args(["run-plan", "plan.yaml", "--provider", "openresponses"]),
                 Err(CliParseError::InvalidFlagValue { flag: "--provider", .. })
+            ));
+            assert!(matches!(
+                parse_cli_args(["run-plan", "plan.yaml", "--worker-mode", "full-access"]),
+                Err(CliParseError::InvalidFlagValue { flag: "--worker-mode", .. })
             ));
             assert!(matches!(
                 parse_cli_args(["run-plan", "plan.yaml", "--model", "   "]),
@@ -1587,6 +1604,7 @@ mod tests {
         fn rejects_flag_like_values_instead_of_consuming_next_flag() {
             for flag in [
                 "--provider",
+                "--worker-mode",
                 "--model",
                 "--capacity",
                 "--filter",
@@ -1779,11 +1797,12 @@ mod proptests {
 
             #[test]
             fn rejects_flag_like_values_instead_of_consuming_next_flag(
-                flag_idx in 0usize..8,
+                flag_idx in 0usize..9,
                 next_flag in "-[a-zA-Z0-9-]{1,16}",
             ) {
-                const RUN_PLAN_VALUE_FLAGS: [&str; 8] = [
+                const RUN_PLAN_VALUE_FLAGS: [&str; 9] = [
                     "--provider",
+                    "--worker-mode",
                     "--model",
                     "--capacity",
                     "--filter",

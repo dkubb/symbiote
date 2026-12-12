@@ -12,12 +12,13 @@ use std::sync::{Arc, Barrier, Mutex};
 
 use serde_json::{Value, json};
 use symbiote::{
-    AppError, CAP_PLAN, CAP_REMEDIATE, CAP_VERIFY, CliParseError, CliProviderChoice,
-    ContextRecoveryStatus, ExecutionMode, GoalText, HaltKind, MaxBlockedPolls, MaxTicks,
-    OutputFormat, PlanExecutionOutput, PlanFilterMode, PlanPath, PollIntervalMs, ProviderChoice,
-    ResumeMode, RunPlanOptions, StateDirPath, StatusDisposition, execute_command_with,
-    execute_plan_with_spawner, execute_session_with_worker, inspect_session_status, parse_cli_args,
-    resolve_openresponses_config, run_cli, starter_catalog_ids,
+    AppError, CAP_PLAN, CAP_REMEDIATE, CAP_VERIFY, CliExecutionMode, CliParseError,
+    CliProviderChoice, ContextRecoveryStatus, ExecutionMode, GoalText, HaltKind, MaxBlockedPolls,
+    MaxTicks, OutputFormat, PlanExecutionOutput, PlanFilterMode, PlanPath, PollIntervalMs,
+    ProviderChoice, ResumeMode, RunPlanOptions, StateDirPath, StatusDisposition,
+    execute_command_with, execute_plan_with_spawner, execute_session_with_worker,
+    inspect_session_status, parse_cli_args, resolve_openresponses_config, run_cli,
+    starter_catalog_ids,
 };
 use symbiote_adapter_cli::{
     CommandSpec, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput, ProcessRunner,
@@ -687,6 +688,7 @@ fn app_11_run_plan_dry_run_compiles_live_plan_yaml_in_text_and_json() {
         if let Ok(text) = text_res {
             assert!(text.contains("Symbiote Compiled Plan (Dry Run)"));
             assert!(text.contains("filter: all"));
+            assert!(text.contains("worker_mode: read-only"));
             assert!(text.contains("label=T-RUN-PLAN-CLI"));
         }
 
@@ -698,6 +700,7 @@ fn app_11_run_plan_dry_run_compiles_live_plan_yaml_in_text_and_json() {
             if let Ok(val) = parsed {
                 assert_eq!(val["mode"], "dry-run");
                 assert_eq!(val["filter"], "all");
+                assert_eq!(val["worker_mode"], "read-only");
                 assert!(val["task_count"].as_u64().is_some_and(|n| n > 0));
                 assert!(val["steps"].as_array().is_some_and(|arr| !arr.is_empty()));
             }
@@ -706,7 +709,16 @@ fn app_11_run_plan_dry_run_compiles_live_plan_yaml_in_text_and_json() {
         // 2. Compiled binary symbiote run-plan --dry-run --json exits 0 with valid JSON stdout.
         let bin = env!("CARGO_BIN_EXE_symbiote");
         let out = Command::new(bin)
-            .args(["run-plan", plan_str, "--filter", "all", "--dry-run", "--json"])
+            .args([
+                "run-plan",
+                plan_str,
+                "--filter",
+                "all",
+                "--worker-mode",
+                "workspace-write",
+                "--dry-run",
+                "--json",
+            ])
             .output();
         assert!(out.is_ok());
         if let Ok(res) = out {
@@ -716,6 +728,7 @@ fn app_11_run_plan_dry_run_compiles_live_plan_yaml_in_text_and_json() {
             assert!(parsed.is_ok());
             if let Ok(val) = parsed {
                 assert_eq!(val["mode"], "dry-run");
+                assert_eq!(val["worker_mode"], "workspace-write");
                 assert!(val["transition_count"].as_u64().is_some_and(|n| n > 0));
             }
         }
@@ -853,6 +866,7 @@ fn app_12_run_plan_executes_concurrent_diamond_recovers_via_resume_and_reports_s
         let part1_opts = RunPlanOptions {
             plan_path,
             provider: CliProviderChoice::Agy,
+            worker_mode: CliExecutionMode::ReadOnly,
             model: None,
             capacity: Capacity::const_new::<2>(),
             filter: PlanFilterMode::Runnable,
@@ -939,6 +953,7 @@ fn run_plan_resume_auto_retries_interrupted_synthetic_plan_fork_to_completion() 
         let part1_opts = RunPlanOptions {
             plan_path,
             provider: CliProviderChoice::Agy,
+            worker_mode: CliExecutionMode::ReadOnly,
             model: None,
             capacity: Capacity::const_new::<2>(),
             filter: PlanFilterMode::Runnable,
@@ -1057,6 +1072,7 @@ tasks:
             let part1_opts = RunPlanOptions {
                 plan_path,
                 provider: CliProviderChoice::Agy,
+                worker_mode: CliExecutionMode::ReadOnly,
                 model: None,
                 capacity: Capacity::const_new::<1>(),
                 filter: PlanFilterMode::Runnable,
@@ -1122,4 +1138,129 @@ tasks:
         })();
         assert_eq!(checked, Some(()));
     }
+}
+
+fn agy_success_stdout(delta: &str) -> String {
+    json!({
+        "status": "SUCCESS",
+        "structured_output": { "outcome": 1, "context_delta": [delta] }
+    })
+    .to_string()
+}
+
+fn make_workspace_write_plan_opts(plan_path: PlanPath, state_dir: StateDirPath) -> RunPlanOptions {
+    RunPlanOptions {
+        plan_path,
+        provider: CliProviderChoice::Agy,
+        worker_mode: CliExecutionMode::WorkspaceWrite,
+        model: None,
+        capacity: Capacity::const_new::<1>(),
+        filter: PlanFilterMode::Runnable,
+        state_dir: Some(state_dir),
+        resume: ResumeMode::Fresh,
+        execution_mode: ExecutionMode::Execute,
+        max_ticks: MaxTicks::const_new::<4>(),
+        poll_ms: PollIntervalMs::const_new::<1>(),
+        max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
+        format: OutputFormat::Json,
+    }
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-13`).
+#[test]
+fn app_13_worker_mode_opt_in_forwards_sandbox_flags_and_enforces_resume_parity() {
+    const TWO_TASK_YAML: &str = "\
+tasks:
+- id: T-EDIT-1
+  title: First edit task
+  status: pending
+- id: T-EDIT-2
+  title: Second edit task
+  status: pending
+  depends_on:
+  - T-EDIT-1
+";
+    assert_eq!(
+        parse_cli_args([
+            "run",
+            "--provider",
+            "openresponses",
+            "--goal",
+            "audit",
+            "--worker-mode",
+            "workspace-write",
+        ]),
+        Err(CliParseError::UnsupportedFlagForProvider {
+            flag: "--worker-mode",
+            provider: ProviderChoice::OpenResponses,
+        })
+    );
+
+    let tmp = ScenarioTempDir::new("worker-mode-scenario");
+    let plan_file = tmp.0.join("edits.yaml");
+    assert!(fs::write(&plan_file, TWO_TASK_YAML).is_ok());
+
+    let checked = (|| -> Option<()> {
+        let plan_path = PlanPath::from_str(plan_file.to_str()?).ok()?;
+        let state_dir = StateDirPath::from_str(tmp.0.join("state").to_str()?).ok()?;
+
+        let mut part1_fake = FakeProcessRunner::new();
+        part1_fake.push_stdout(agy_success_stdout("edit-1"));
+        let part1_shared = Arc::new(Mutex::new(part1_fake));
+        let part1_opts = make_workspace_write_plan_opts(plan_path, state_dir);
+        assert_eq!(
+            execute_plan_with_spawner(
+                &part1_opts,
+                ThreadedProcessSpawner::new(Arc::clone(&part1_shared)),
+                std::thread::sleep,
+                |_| {},
+            ),
+            Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<4>() })
+        );
+        let recorded = part1_shared.lock().ok().map_or_default(|r| r.recorded().to_vec());
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            &recorded[0].args.as_slice()[..5],
+            &["--sandbox", "--output-format", "json", "--mode", "auto"]
+        );
+
+        let mismatched = RunPlanOptions {
+            resume: ResumeMode::Resume,
+            worker_mode: CliExecutionMode::ReadOnly,
+            max_ticks: MaxTicks::const_new::<32>(),
+            ..part1_opts.clone()
+        };
+        assert!(matches!(
+            execute_plan_with_spawner(
+                &mismatched,
+                ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                |_| {},
+                |_| {},
+            ),
+            Err(AppError::InvalidConfig { field: "worker_mode", .. })
+        ));
+
+        let mut part2_fake = FakeProcessRunner::new();
+        part2_fake.push_stdout(agy_success_stdout("edit-2"));
+        let matched = RunPlanOptions {
+            resume: ResumeMode::Resume,
+            max_ticks: MaxTicks::const_new::<32>(),
+            ..part1_opts
+        };
+        let PlanExecutionOutput::Executed(summary) = execute_plan_with_spawner(
+            &matched,
+            ThreadedProcessSpawner::new(part2_fake),
+            std::thread::sleep,
+            |_| {},
+        )
+        .ok()?
+        else {
+            return None;
+        };
+        assert_eq!(summary.worker_mode, CliExecutionMode::WorkspaceWrite);
+        assert!(summary.final_context.items().iter().any(|item| item == "edit-1"));
+        assert!(summary.final_context.items().iter().any(|item| item == "edit-2"));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
 }

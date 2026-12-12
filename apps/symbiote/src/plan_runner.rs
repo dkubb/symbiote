@@ -71,6 +71,8 @@ struct PersistedPlanBinding {
 #[serde(deny_unknown_fields)]
 struct PersistedPlanBindings {
     filter: String,
+    #[serde(default)]
+    worker_mode: CliExecutionMode,
     bindings: Vec<PersistedPlanBinding>,
 }
 
@@ -310,6 +312,8 @@ pub struct PlanDryRunSummary {
     pub filter: PlanFilterMode,
     /// Selected [`CliProviderChoice`].
     pub provider: CliProviderChoice,
+    /// Configured local CLI sandbox [`CliExecutionMode`].
+    pub worker_mode: CliExecutionMode,
     /// Configured scheduler [`Capacity`].
     pub capacity: Capacity,
     /// Number of real `PlanTask` transitions compiled.
@@ -333,6 +337,8 @@ pub struct PlanRunSummary {
     pub plan_path: PlanPath,
     /// Selected [`CliProviderChoice`].
     pub provider: CliProviderChoice,
+    /// Configured local CLI sandbox [`CliExecutionMode`].
+    pub worker_mode: CliExecutionMode,
     /// Applied [`PlanFilterMode`].
     pub filter: PlanFilterMode,
     /// Configured scheduler [`Capacity`].
@@ -1036,6 +1042,7 @@ where
     Ok(PlanRunSummary {
         plan_path: params.options.plan_path.clone(),
         provider: params.options.provider,
+        worker_mode: params.options.worker_mode,
         filter: params.options.filter,
         capacity: params.options.capacity,
         resume: params.options.resume,
@@ -1090,6 +1097,7 @@ fn build_persisted_plan_bindings(
     compiled: &CompiledPlan,
     steps: &CompiledStepList,
     filter: PlanFilterMode,
+    worker_mode: CliExecutionMode,
 ) -> PersistedPlanBindings {
     let bindings = steps
         .iter()
@@ -1111,7 +1119,7 @@ fn build_persisted_plan_bindings(
             }
         })
         .collect();
-    PersistedPlanBindings { filter: filter.as_str().to_owned(), bindings }
+    PersistedPlanBindings { filter: filter.as_str().to_owned(), worker_mode, bindings }
 }
 
 fn save_plan_bindings(state_dir: &Path, bindings: &PersistedPlanBindings) -> Result<(), AppError> {
@@ -1208,6 +1216,16 @@ fn verify_resumed_plan(
         });
     }
     let persisted_bindings = load_plan_bindings(state_dir)?;
+    if persisted_bindings.worker_mode != expected_bindings.worker_mode {
+        return Err(AppError::InvalidConfig {
+            field: "worker_mode",
+            detail: format!(
+                "resumed worker_mode `{}` does not match persisted worker_mode `{}` in plan_bindings.json",
+                expected_bindings.worker_mode.as_str(),
+                persisted_bindings.worker_mode.as_str(),
+            ),
+        });
+    }
     if persisted_bindings != *expected_bindings {
         return Err(AppError::InvalidConfig {
             field: "plan_path",
@@ -1334,6 +1352,7 @@ where
             plan_path: options.plan_path.clone(),
             filter: options.filter,
             provider: options.provider,
+            worker_mode: options.worker_mode,
             capacity: options.capacity,
             task_count: checked_event_count("task_count", compiled.task_order().len())?,
             transition_count: checked_event_count(
@@ -1351,11 +1370,12 @@ where
         return Ok(PlanExecutionOutput::DryRun(dry_run));
     }
 
-    let persisted_bindings = build_persisted_plan_bindings(&compiled, &steps, options.filter);
+    let persisted_bindings =
+        build_persisted_plan_bindings(&compiled, &steps, options.filter, options.worker_mode);
     let provider_config = build_cli_provider_config(
         options.provider.to_cli_provider_kind(),
         options.model.clone(),
-        CliExecutionMode::ReadOnly,
+        options.worker_mode,
     );
     let worker =
         ConcurrentCliWorkerPort::new(provider_config, spawner, Vec::new()).with_task_router(router);
@@ -1405,8 +1425,8 @@ mod tests {
 
     use serde_json::{Value, json};
     use symbiote_adapter_cli::{
-        CommandSpec, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput, ProcessRunner,
-        ProcessSpawner, SpawnedProcess, ThreadedProcessSpawner,
+        CliExecutionMode, CommandSpec, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput,
+        ProcessRunner, ProcessSpawner, SpawnedProcess, ThreadedProcessSpawner,
     };
     use symbiote_plan::PlanStepKind;
     use symbiote_scheduler::Capacity;
@@ -1467,6 +1487,7 @@ mod tests {
         RunPlanOptions {
             plan_path,
             provider: CliProviderChoice::Agy,
+            worker_mode: CliExecutionMode::ReadOnly,
             model: None,
             capacity: Capacity::const_new::<2>(),
             filter: PlanFilterMode::Runnable,
@@ -2337,6 +2358,237 @@ tasks:
             })();
             assert_eq!(checked, Some(()));
         }
+
+        #[test]
+        fn forwards_worker_mode_to_agy_codex_and_enforces_resume_consistency() {
+            let tmp = TempPlanDir::new("worker-mode");
+            let checked = (|| -> Option<()> {
+                let plan_path = tmp.write_plan(
+                    "two.yaml",
+                    "tasks:\n- id: T-A\n  title: First\n  status: pending\n- id: T-B\n  title: Second\n  status: pending\n  depends_on:\n  - T-A\n",
+                )?;
+
+                // Dry-run reflects configured worker_mode.
+                let mut dry_opts = base_options(plan_path.clone());
+                dry_opts.execution_mode = ExecutionMode::DryRun;
+                dry_opts.worker_mode = CliExecutionMode::WorkspaceWrite;
+                let dry_out = execute_plan_with_spawner(
+                    &dry_opts,
+                    ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                    |_| {},
+                    |_| {},
+                )
+                .ok()?;
+                assert!(matches!(
+                    dry_out,
+                    PlanExecutionOutput::DryRun(dry)
+                        if dry.worker_mode == CliExecutionMode::WorkspaceWrite
+                ));
+
+                // Workspace-write execution forwards `--mode auto` for agy and persists worker_mode.
+                let state_dir = tmp.state_dir("state-agy")?;
+                let mut agy_fake = FakeProcessRunner::new();
+                agy_fake.push_stdout(agy_ok("a-done"));
+                let agy_shared = Arc::new(Mutex::new(agy_fake));
+                let mut part1 = base_options(plan_path.clone());
+                part1.state_dir = Some(state_dir.clone());
+                part1.worker_mode = CliExecutionMode::WorkspaceWrite;
+                part1.max_ticks = MaxTicks::const_new::<4>();
+                let interrupted = execute_plan_with_spawner(
+                    &part1,
+                    ThreadedProcessSpawner::new(Arc::clone(&agy_shared)),
+                    std::thread::sleep,
+                    |_| {},
+                );
+                assert_eq!(
+                    interrupted,
+                    Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<4>() })
+                );
+                let agy_recorded = agy_shared.lock().ok().map_or_default(|r| r.recorded().to_vec());
+                assert_eq!(agy_recorded.len(), 1);
+                assert_eq!(
+                    &agy_recorded[0].args.as_slice()[..5],
+                    &["--sandbox", "--output-format", "json", "--mode", "auto"]
+                );
+
+                let persisted_raw =
+                    fs::read_to_string(tmp.path.join("state-agy/plan_bindings.json")).ok()?;
+                let persisted_json = serde_json::from_str::<Value>(&persisted_raw).ok()?;
+                assert_eq!(persisted_json["worker_mode"], "workspace-write");
+
+                // Resuming with mismatched worker_mode fails closed with field == "worker_mode".
+                let mut mismatched_resume = part1.clone();
+                mismatched_resume.resume = ResumeMode::Resume;
+                mismatched_resume.worker_mode = CliExecutionMode::ReadOnly;
+                mismatched_resume.max_ticks = MaxTicks::const_new::<32>();
+                assert!(matches!(
+                    execute_plan_with_spawner(
+                        &mismatched_resume,
+                        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                        |_| {},
+                        |_| {},
+                    ),
+                    Err(AppError::InvalidConfig { field: "worker_mode", .. })
+                ));
+
+                // Resuming with matching workspace-write completes T-B.
+                let mut resume_fake = FakeProcessRunner::new();
+                resume_fake.push_stdout(agy_ok("b-done"));
+                let resume_shared = Arc::new(Mutex::new(resume_fake));
+                let mut matched_resume = part1;
+                matched_resume.resume = ResumeMode::Resume;
+                matched_resume.max_ticks = MaxTicks::const_new::<32>();
+                let resumed = execute_plan_with_spawner(
+                    &matched_resume,
+                    ThreadedProcessSpawner::new(Arc::clone(&resume_shared)),
+                    std::thread::sleep,
+                    |_| {},
+                )
+                .ok()?;
+                assert!(matches!(
+                    resumed,
+                    PlanExecutionOutput::Executed(summary)
+                        if summary.worker_mode == CliExecutionMode::WorkspaceWrite
+                ));
+                let resume_recorded =
+                    resume_shared.lock().ok().map_or_default(|r| r.recorded().to_vec());
+                assert_eq!(resume_recorded.len(), 1);
+                assert_eq!(
+                    &resume_recorded[0].args.as_slice()[..5],
+                    &["--sandbox", "--output-format", "json", "--mode", "auto"]
+                );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn forwards_worker_mode_workspace_write_to_codex() {
+            let tmp = TempPlanDir::new("worker-mode-codex");
+            let checked = (|| -> Option<()> {
+                let plan_path = tmp.write_plan(
+                    "two.yaml",
+                    "tasks:\n- id: T-A\n  title: First\n  status: pending\n- id: T-B\n  title: Second\n  status: pending\n  depends_on:\n  - T-A\n",
+                )?;
+                let mut codex_fake = FakeProcessRunner::new();
+                for delta in ["ca", "cb"] {
+                    codex_fake.push_stdout(
+                        json!({
+                            "type": "item.completed",
+                            "item": {
+                                "type": "agent_message",
+                                "text": json!({ "outcome": 1, "context_delta": [delta] }).to_string()
+                            }
+                        })
+                        .to_string(),
+                    );
+                }
+                let codex_shared = Arc::new(Mutex::new(codex_fake));
+                let mut codex_opts = base_options(plan_path);
+                codex_opts.provider = CliProviderChoice::Codex;
+                codex_opts.worker_mode = CliExecutionMode::WorkspaceWrite;
+                let codex_out = execute_plan_with_spawner(
+                    &codex_opts,
+                    ThreadedProcessSpawner::new(Arc::clone(&codex_shared)),
+                    std::thread::sleep,
+                    |_| {},
+                )
+                .ok()?;
+                assert!(matches!(
+                    codex_out,
+                    PlanExecutionOutput::Executed(summary)
+                        if summary.worker_mode == CliExecutionMode::WorkspaceWrite
+                ));
+                let codex_recorded =
+                    codex_shared.lock().ok().map_or_default(|r| r.recorded().to_vec());
+                assert_eq!(codex_recorded.len(), 2);
+                for spec in codex_recorded {
+                    assert_eq!(
+                        &spec.args.as_slice()[..7],
+                        &[
+                            "exec",
+                            "--json",
+                            "--ephemeral",
+                            "--sandbox",
+                            "workspace-write",
+                            "--color",
+                            "never",
+                        ]
+                    );
+                }
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn legacy_plan_bindings_without_worker_mode_defaults_to_read_only() {
+            let tmp = TempPlanDir::new("legacy-bindings");
+            let checked = (|| -> Option<()> {
+                let plan_path = tmp.write_plan(
+                    "two.yaml",
+                    "tasks:\n- id: T-A\n  title: First\n  status: pending\n- id: T-B\n  title: Second\n  status: pending\n  depends_on:\n  - T-A\n",
+                )?;
+                let state_dir = tmp.state_dir("state")?;
+                let mut fake = FakeProcessRunner::new();
+                fake.push_stdout(agy_ok("a-done"));
+                let mut part1 = base_options(plan_path);
+                part1.state_dir = Some(state_dir);
+                part1.max_ticks = MaxTicks::const_new::<4>();
+                assert_eq!(
+                    execute_plan_with_spawner(
+                        &part1,
+                        ThreadedProcessSpawner::new(fake),
+                        std::thread::sleep,
+                        |_| {},
+                    ),
+                    Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<4>() })
+                );
+
+                // Strip `worker_mode` from plan_bindings.json to simulate pre-worker-mode state.
+                let bindings_path = tmp.path.join("state/plan_bindings.json");
+                let mut raw_val =
+                    serde_json::from_str::<Value>(&fs::read_to_string(&bindings_path).ok()?)
+                        .ok()?;
+                if let Some(obj) = raw_val.as_object_mut() {
+                    drop(obj.remove("worker_mode"));
+                }
+                fs::write(&bindings_path, serde_json::to_vec(&raw_val).ok()?).ok()?;
+
+                // Resuming with workspace-write fails closed against legacy read-only state.
+                let mut bad_resume = part1.clone();
+                bad_resume.resume = ResumeMode::Resume;
+                bad_resume.worker_mode = CliExecutionMode::WorkspaceWrite;
+                bad_resume.max_ticks = MaxTicks::const_new::<32>();
+                assert!(matches!(
+                    execute_plan_with_spawner(
+                        &bad_resume,
+                        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                        |_| {},
+                        |_| {},
+                    ),
+                    Err(AppError::InvalidConfig { field: "worker_mode", .. })
+                ));
+
+                // Resuming with read-only succeeds cleanly.
+                let mut resume_fake = FakeProcessRunner::new();
+                resume_fake.push_stdout(agy_ok("b-done"));
+                let mut ok_resume = part1;
+                ok_resume.resume = ResumeMode::Resume;
+                ok_resume.max_ticks = MaxTicks::const_new::<32>();
+                assert!(
+                    execute_plan_with_spawner(
+                        &ok_resume,
+                        ThreadedProcessSpawner::new(resume_fake),
+                        std::thread::sleep,
+                        |_| {},
+                    )
+                    .is_ok()
+                );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
     }
 }
 
@@ -2456,6 +2708,7 @@ mod proptests {
                     let opts = RunPlanOptions {
                         plan_path,
                         provider: CliProviderChoice::Agy,
+                        worker_mode: symbiote_adapter_cli::CliExecutionMode::ReadOnly,
                         model: None,
                         capacity,
                         filter: PlanFilterMode::Runnable,
