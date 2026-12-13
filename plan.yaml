@@ -872,7 +872,7 @@ tasks:
 - id: T-BUG-ADAPTER-CLOCK-CODEX
   title: Harden adapter stop-capacity retention, deadline enforcement, process-group cleanup, and transport redaction
   description: 'Codex Pass 28 follow-up on T-BUG-ADAPTER-BOUNDS-AND-CLOCK (7 P1 + 8 P2): (1) P1: never release scheduler capacity or discard an unconfirmed handle after stop retries fail in CLI and LLM workers (keep job owned/in-flight until termination is confirmed); (2) P1: enforce hard deadlines even when polling returns late or during post-exit draining instead of checking expiry only on pending polls; (3) P1: do not return TimedOut from synchronous try_wait when group termination failed while the child stays alive; (4) P1: preserve safe group cleanup without abandoning descendants on leader reap, without blocking Child::wait() on ESRCH after setpgid, and without falsely treating macOS EPERM as empty group; (5) P1: record deadline metadata cleanly in protocol/facts so crash recovery preserves expiry rather than dropping process-local deadlines; (6) P2: remove ImmediateFailure cancellability in LLM worker, count repeated send_cancel against stop retry budget, forbid with_clock replacement with active deadlines, fix Codex schema dir PID-reuse startup exhaustion and unbounded temp-dir scanning/starvation, preserve run_cancellable overrides in run_cancellable_with_timeout, redact injected ProcessError strings in LLM transport, and add Verus ensures on CliTimeoutSecs::as_u16/as_millis.'
-  status: pending
+  status: active
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-ADAPTER-BOUNDS-AND-CLOCK
@@ -976,7 +976,7 @@ tasks:
 - id: T-VERIFY-GATE-HARDENING-CODEX
   title: Fix xtask scanner edge cases for YAML, module cycles, macro forwarding, and coverage execution
   description: 'Codex Pass 29 follow-up on T-VERIFY-GATE-HARDENING-R3 + remaining R3 siblings: (1) restore macro-forwarded forbidden-attribute detection (macro_rules! mark { ($m:meta) => { #[$m] } } mark!(coverage(off))), handle trailing commas and env!(CARGO_MANIFEST_DIR) in include!(), fix top-level #[path] sibling precedence, and carry namespace context cleanly across repeated includes; (2) prevent exponential cyclic module-alias scope replication and fixed-point 32-pass truncation in verify_checks.rs, fix out-of-line crate::defs::JsonSchema / Verin alias fallback, handle use $crate:: inside macro transcribers, and avoid false positives on macro invocations; (3) parse GitHub Actions workflow YAML with a real YAML parser (or handle flow sequence mappings, matrix name runners, double-quoted line continuations, and strict SemVer leading-zero rejection); (4) fix acronym plural splitting (LLMIsReady), env -S \_ argument separator and combined uv short flags (-qs); (5) migrate remaining ad-hoc TOML manifest checks (parse_crate_verus_manifest, discover_verus_packages) onto toml::Table and add direct execution tests for stdout coverage capture under relative and non-Unicode TMPDIR.'
-  status: pending
+  status: active
   assignee: https://github.com/dkubb
   depends_on:
   - T-VERIFY-GATE-HARDENING-R3
