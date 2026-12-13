@@ -253,14 +253,96 @@ impl<T: HttpTransport> WorkerPort<String> for OpenResponsesWorkerPort<T> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CancelState {
-    Active,
-    CancelPending,
+enum HttpStopReason {
+    Cancelled,
+    PollFailure(FailureKind),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveExchangeState {
+    Running,
+    Stopping(HttpStopReason),
+}
+
+#[derive(Debug)]
+struct CompletedHttpJob {
+    report: WorkerReport<String>,
+    follow_up: Option<WorkerReport<String>>,
+}
+
+#[derive(Debug)]
+enum ExchangeLifecycle<H> {
+    Live { handle: H, state: LiveExchangeState },
+    Exited(Box<CompletedHttpJob>),
+}
+
+impl<H: SpawnedHttpRequest> ExchangeLifecycle<H> {
+    fn poll_step(&mut self, job_id: JobId) -> bool {
+        let completed = match self {
+            Self::Exited(_) => return true,
+            Self::Live { handle, state } => match state {
+                LiveExchangeState::Running => match handle.try_poll() {
+                    Ok(Some(response)) => Some(CompletedHttpJob {
+                        report: translate_http_response(job_id, &response),
+                        follow_up: None,
+                    }),
+                    Ok(None) => None,
+                    Err(err) => {
+                        let reason = map_transport_error(&err);
+                        if handle.cancel().is_ok() {
+                            Some(CompletedHttpJob {
+                                report: WorkerReport::Failed { job: job_id, reason },
+                                follow_up: None,
+                            })
+                        } else {
+                            *state =
+                                LiveExchangeState::Stopping(HttpStopReason::PollFailure(reason));
+                            None
+                        }
+                    }
+                },
+                LiveExchangeState::Stopping(reason) => {
+                    if handle.cancel().is_ok() {
+                        let done = match *reason {
+                            HttpStopReason::Cancelled => CompletedHttpJob {
+                                report: WorkerReport::CancelAcknowledged { job: job_id },
+                                follow_up: Some(WorkerReport::Failed {
+                                    job: job_id,
+                                    reason: FailureKind::Cancelled,
+                                }),
+                            },
+                            HttpStopReason::PollFailure(failure_reason) => CompletedHttpJob {
+                                report: WorkerReport::Failed {
+                                    job: job_id,
+                                    reason: failure_reason,
+                                },
+                                follow_up: None,
+                            },
+                        };
+                        Some(done)
+                    } else {
+                        match handle.try_poll() {
+                            Ok(Some(response)) => Some(CompletedHttpJob {
+                                report: translate_http_response(job_id, &response),
+                                follow_up: None,
+                            }),
+                            Ok(None) | Err(_) => None,
+                        }
+                    }
+                }
+            },
+        };
+        if let Some(done) = completed {
+            *self = Self::Exited(Box::new(done));
+            return true;
+        }
+        false
+    }
 }
 
 #[derive(Debug)]
 enum InFlightHttpJob<H> {
-    Exchange { handle: H, cancel_state: CancelState },
+    Exchange(ExchangeLifecycle<H>),
     ImmediateFailure(FailureKind),
 }
 
@@ -374,9 +456,10 @@ impl<S: HttpTransportSpawner> WorkerPort<String> for ConcurrentOpenResponsesWork
         let in_flight_job =
             match build_open_responses_http_request(&self.config, &self.catalog_ids, &job) {
                 Ok(request) => match self.spawner.spawn_post_json(&request) {
-                    Ok(handle) => {
-                        InFlightHttpJob::Exchange { handle, cancel_state: CancelState::Active }
-                    }
+                    Ok(handle) => InFlightHttpJob::Exchange(ExchangeLifecycle::Live {
+                        handle,
+                        state: LiveExchangeState::Running,
+                    }),
                     Err(err) => InFlightHttpJob::ImmediateFailure(map_transport_error(&err)),
                 },
                 Err(reason) => InFlightHttpJob::ImmediateFailure(reason),
@@ -391,11 +474,16 @@ impl<S: HttpTransportSpawner> WorkerPort<String> for ConcurrentOpenResponsesWork
         let Some(in_flight_job) = self.in_flight.get_mut(&job) else {
             return;
         };
-        if let InFlightHttpJob::Exchange { handle, cancel_state } = in_flight_job
-            && handle.cancel().is_err()
-        {
-            *cancel_state = CancelState::CancelPending;
-            return;
+        if let InFlightHttpJob::Exchange(lifecycle) = in_flight_job {
+            match lifecycle {
+                ExchangeLifecycle::Live { handle, state } => {
+                    if handle.cancel().is_err() {
+                        *state = LiveExchangeState::Stopping(HttpStopReason::Cancelled);
+                        return;
+                    }
+                }
+                ExchangeLifecycle::Exited(_) => return,
+            }
         }
         drop(self.in_flight.remove(&job));
         self.reports.push_back(WorkerReport::CancelAcknowledged { job });
@@ -410,58 +498,32 @@ impl<S: HttpTransportSpawner> WorkerPort<String> for ConcurrentOpenResponsesWork
             return Some(report);
         }
 
-        let mut completed: Option<(JobId, WorkerReport<String>, Option<WorkerReport<String>>)> =
-            None;
+        let mut ready_job: Option<JobId> = None;
         for (&job_id, in_flight_job) in &mut self.in_flight {
-            match in_flight_job {
-                InFlightHttpJob::ImmediateFailure(reason) => {
-                    completed =
-                        Some((job_id, WorkerReport::Failed { job: job_id, reason: *reason }, None));
-                    break;
-                }
-                InFlightHttpJob::Exchange { handle, cancel_state } => {
-                    if *cancel_state == CancelState::CancelPending && handle.cancel().is_ok() {
-                        completed = Some((
-                            job_id,
-                            WorkerReport::CancelAcknowledged { job: job_id },
-                            Some(WorkerReport::Failed {
-                                job: job_id,
-                                reason: FailureKind::Cancelled,
-                            }),
-                        ));
-                        break;
-                    }
-                    match handle.try_poll() {
-                        Ok(Some(response)) => {
-                            completed =
-                                Some((job_id, translate_http_response(job_id, &response), None));
-                            break;
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            completed = Some((
-                                job_id,
-                                WorkerReport::Failed {
-                                    job: job_id,
-                                    reason: map_transport_error(&err),
-                                },
-                                None,
-                            ));
-                            break;
-                        }
-                    }
-                }
+            let exited = match in_flight_job {
+                InFlightHttpJob::ImmediateFailure(_) => true,
+                InFlightHttpJob::Exchange(lifecycle) => lifecycle.poll_step(job_id),
+            };
+            if exited {
+                ready_job = Some(job_id);
+                break;
             }
         }
 
-        if let Some((job_id, report, follow_up)) = completed {
-            drop(self.in_flight.remove(&job_id));
-            if let Some(next_report) = follow_up {
-                self.reports.push_back(next_report);
-            }
-            return Some(report);
+        let job_id = ready_job?;
+        let done = match self.in_flight.remove(&job_id)? {
+            InFlightHttpJob::ImmediateFailure(reason) => CompletedHttpJob {
+                report: WorkerReport::Failed { job: job_id, reason },
+                follow_up: None,
+            },
+            InFlightHttpJob::Exchange(ExchangeLifecycle::Exited(done)) => *done,
+            InFlightHttpJob::Exchange(ExchangeLifecycle::Live { .. }) => return None,
+        };
+
+        if let Some(next_report) = done.follow_up {
+            self.reports.push_back(next_report);
         }
-        None
+        Some(done.report)
     }
 
     fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
@@ -1192,6 +1254,91 @@ mod tests {
                 assert!(!cancelled.load(AtomicOrdering::Acquire));
                 assert_eq!(port.in_flight_count(), 0);
                 assert_eq!(port.poll_report(), None);
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn failed_cancel_plus_poll_io_error_retains_handle_until_stop_confirmed() {
+            let checked = sample_config(false).map(|cfg| {
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let mut spawner = ScriptedHttpSpawner::default();
+                spawner.next.push_back(Ok(ScriptedHttpHandle {
+                    ready: Some(Err(TransportError::IoFailed("wait unavailable".to_owned()))),
+                    cancelled: Arc::clone(&cancelled),
+                    cancel_results: VecDeque::from([
+                        Err(TransportError::IoFailed("stop refused".to_owned())),
+                        Err(TransportError::IoFailed("stop refused again".to_owned())),
+                        Ok(()),
+                    ]),
+                }));
+
+                let mut port = ConcurrentOpenResponsesWorkerPort::new(cfg, spawner, Vec::new());
+                let job_id = JobId::const_new::<10>();
+                assert_eq!(
+                    port.dispatch(make_job(job_id, CapabilityId::const_new::<1>(), vec![])),
+                    Ok(())
+                );
+                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+
+                port.send_cancel(job_id);
+                assert_eq!(port.in_flight_count(), 1);
+                assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Owned);
+
+                // Poll fails cancel AND try_poll returns IoFailed: MUST keep handle in flight.
+                assert_eq!(port.poll_report(), None);
+                assert_eq!(port.in_flight_count(), 1);
+                assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Owned);
+
+                // Next poll succeeds cancel and emits CancelAcknowledged + Failed(Cancelled).
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::CancelAcknowledged { job: job_id })
+                );
+                assert!(cancelled.load(AtomicOrdering::Acquire));
+                assert_eq!(port.in_flight_count(), 0);
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Failed { job: job_id, reason: FailureKind::Cancelled })
+                );
+                assert_eq!(port.poll_report(), None);
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn running_poll_error_with_failed_cancel_retains_handle_until_stop_succeeds() {
+            let checked = sample_config(false).map(|cfg| {
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let mut spawner = ScriptedHttpSpawner::default();
+                spawner.next.push_back(Ok(ScriptedHttpHandle {
+                    ready: Some(Err(TransportError::TimedOut("deadline".to_owned()))),
+                    cancelled: Arc::clone(&cancelled),
+                    cancel_results: VecDeque::from([
+                        Err(TransportError::IoFailed("EPERM".to_owned())),
+                        Ok(()),
+                    ]),
+                }));
+
+                let mut port = ConcurrentOpenResponsesWorkerPort::new(cfg, spawner, Vec::new());
+                let job_id = JobId::const_new::<11>();
+                assert_eq!(
+                    port.dispatch(make_job(job_id, CapabilityId::const_new::<1>(), vec![])),
+                    Ok(())
+                );
+                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+
+                // Running try_poll errors AND cancel fails: stays in Stopping(PollFailure).
+                assert_eq!(port.poll_report(), None);
+                assert_eq!(port.in_flight_count(), 1);
+
+                // Next poll succeeds cancel and emits Failed(TimedOut).
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Failed { job: job_id, reason: FailureKind::TimedOut })
+                );
+                assert!(cancelled.load(AtomicOrdering::Acquire));
+                assert_eq!(port.in_flight_count(), 0);
             });
             assert_eq!(checked, Some(()));
         }
