@@ -323,13 +323,39 @@ impl fmt::Debug for HttpHeaderValue {
     }
 }
 
+fn is_sensitive_header_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("x-api-key")
+        || name.eq_ignore_ascii_case("api-key")
+        || name.eq_ignore_ascii_case("x-auth-token")
+        || name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("set-cookie")
+}
+
 /// Validated single HTTP request header whose name and value cannot contain CR/LF.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+///
+/// The [`fmt::Debug`] implementation redacts sensitive authentication and cookie
+/// headers (case-insensitive) even when constructed with [`HttpHeaderValue::Plain`].
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct HttpHeader {
     /// Validated HTTP header field name.
     pub name: HttpHeaderName,
     /// Validated HTTP header value (plain or redacted bearer credential).
     pub value: HttpHeaderValue,
+}
+
+impl fmt::Debug for HttpHeader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("HttpHeader");
+        let _ = s.field("name", &self.name);
+        if is_sensitive_header_name(self.name.as_str()) {
+            let _ = s.field("value", &"<redacted>");
+        } else {
+            let _ = s.field("value", &self.value);
+        }
+        s.finish()
+    }
 }
 
 impl HttpHeader {
@@ -444,7 +470,7 @@ impl fmt::Debug for HttpRequest {
             .headers
             .iter()
             .map(|header| {
-                let shown = if header.name.as_str().eq_ignore_ascii_case("authorization") {
+                let shown = if is_sensitive_header_name(header.name.as_str()) {
                     "<redacted>"
                 } else {
                     match &header.value {
@@ -1202,6 +1228,37 @@ mod tests {
                     assert_eq!(val_debug, "Bearer(<redacted>)");
                     let plain_debug = format!("{:?}", req.headers[0].value);
                     assert!(plain_debug.contains("application/json"));
+
+                    // Direct HttpHeader and HttpHeaders Debug MUST also redact plain
+                    // Authorization and other sensitive authentication headers.
+                    let direct_auth_debug = format!("{:?}", req.headers[2]);
+                    assert!(!direct_auth_debug.contains("sk-secret-456"));
+                    assert!(direct_auth_debug.contains("<redacted>"));
+                    let headers_debug = format!("{:?}", req.headers);
+                    assert!(!headers_debug.contains("sk-secret-123"));
+                    assert!(!headers_debug.contains("sk-secret-456"));
+                    assert!(!headers_debug.contains("sk-secret-789"));
+                    assert!(headers_debug.contains("application/json"));
+
+                    for sensitive in [
+                        "Authorization",
+                        "proxy-authorization",
+                        "X-Api-Key",
+                        "api-key",
+                        "X-Auth-Token",
+                        "Cookie",
+                        "Set-Cookie",
+                    ] {
+                        if let (Ok(name), Ok(val)) = (
+                            HttpHeaderName::from_str(sensitive),
+                            HttpHeaderPlainValue::from_str("sk-sensitive-canary"),
+                        ) {
+                            let hdr = HttpHeader::plain(name, val);
+                            let hdr_debug = format!("{hdr:?}");
+                            assert!(!hdr_debug.contains("sk-sensitive-canary"));
+                            assert!(hdr_debug.contains("<redacted>"));
+                        }
+                    }
                 });
             assert_eq!(checked, Some(()));
         }
