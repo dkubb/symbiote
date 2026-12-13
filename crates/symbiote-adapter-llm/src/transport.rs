@@ -2270,6 +2270,46 @@ mod tests {
         }
 
         #[test]
+        fn curl_post_json_cancellable_preserves_custom_run_cancellable_override() {
+            use std::sync::atomic::AtomicUsize;
+
+            use symbiote_adapter_cli::ProcessRunner;
+
+            #[derive(Default)]
+            struct CustomCancellableRunner {
+                run_calls: AtomicUsize,
+                cancellable_calls: AtomicUsize,
+            }
+            impl ProcessRunner for CustomCancellableRunner {
+                fn run(&mut self, _: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                    let _ = self.run_calls.fetch_add(1, AtomicOrdering::AcqRel);
+                    Ok(ProcessOutput {
+                        exit: ProcessExit::SUCCESS,
+                        stdout: "{}\n200".to_owned(),
+                        stderr: String::new(),
+                    })
+                }
+                fn run_cancellable(
+                    &mut self,
+                    _: &CommandSpec,
+                    _: &AtomicBool,
+                ) -> Result<Option<ProcessOutput>, ProcessError> {
+                    let _ = self.cancellable_calls.fetch_add(1, AtomicOrdering::AcqRel);
+                    Ok(None)
+                }
+            }
+
+            let checked = sample_request(Vec::new(), "{}").map(|req| {
+                let mut curl = CurlHttpTransport::new(CustomCancellableRunner::default());
+                let flag = AtomicBool::new(false);
+                assert_eq!(curl.post_json_cancellable(&req, &flag), Ok(None));
+                assert_eq!(curl.runner().cancellable_calls.load(AtomicOrdering::Acquire), 1);
+                assert_eq!(curl.runner().run_calls.load(AtomicOrdering::Acquire), 0);
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
         fn curl_prepare_threaded_delegates_to_inner_runner_and_preserves_non_clone_runners() {
             use symbiote_adapter_cli::ProcessRunner;
 

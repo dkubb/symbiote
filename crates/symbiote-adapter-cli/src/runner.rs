@@ -864,6 +864,12 @@ pub trait ProcessRunner {
     /// Execute `spec` synchronously with a per-invocation wall-clock `timeout`
     /// unless `cancelled` is already set.
     ///
+    /// Defaults to delegating to [`ProcessRunner::run_cancellable`] so custom
+    /// runners that override `run_cancellable` preserve their cancellation
+    /// checks across timed dispatches. Runners enforcing per-call timeouts
+    /// (such as [`StdProcessRunner`]) override both `run_with_timeout` and
+    /// `run_cancellable_with_timeout`.
+    ///
     /// # Errors
     ///
     /// Returns [`ProcessError`] if spawning, stream I/O, or timeout enforcement fails.
@@ -873,10 +879,8 @@ pub trait ProcessRunner {
         timeout: CliTimeoutSecs,
         cancelled: &AtomicBool,
     ) -> Result<Option<ProcessOutput>, ProcessError> {
-        if cancelled.load(AtomicOrdering::Acquire) {
-            return Ok(None);
-        }
-        self.run_with_timeout(spec, timeout).map(Some)
+        let _ = timeout;
+        self.run_cancellable(spec, cancelled)
     }
 }
 
@@ -1723,6 +1727,43 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessRunner for StdProcessRunner<C
         loop {
             if let Some(output) = handle.try_wait()? {
                 return Ok(output);
+            }
+            if yields < 8 {
+                yields += 1;
+                thread::yield_now();
+            } else {
+                self.clock.sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    fn run_cancellable(
+        &mut self,
+        spec: &CommandSpec,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<ProcessOutput>, ProcessError> {
+        self.run_cancellable_with_timeout(spec, self.timeout, cancelled)
+    }
+
+    fn run_cancellable_with_timeout(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<ProcessOutput>, ProcessError> {
+        if cancelled.load(AtomicOrdering::Acquire) {
+            return Ok(None);
+        }
+        let effective = if timeout < self.timeout { timeout } else { self.timeout };
+        let mut handle = self.spawn_with_timeout(spec, effective)?;
+        let mut yields = 0u8;
+        loop {
+            if cancelled.load(AtomicOrdering::Acquire) {
+                handle.kill()?;
+                return Ok(None);
+            }
+            if let Some(output) = handle.try_wait()? {
+                return Ok(Some(output));
             }
             if yields < 8 {
                 yields += 1;
@@ -3805,6 +3846,84 @@ mod tests {
                 assert_eq!(draining.try_wait(), Err(ProcessError::TimedOut { timeout }));
                 assert!(!draining.is_active());
                 assert_eq!(reaps2.load(Ordering::Acquire), 1);
+            }
+
+            #[test]
+            fn run_cancellable_with_timeout_preserves_custom_run_cancellable_override() {
+                use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+                #[derive(Clone, Default)]
+                struct CustomCancellableRunner {
+                    run_calls: Arc<AtomicUsize>,
+                    cancellable_calls: Arc<AtomicUsize>,
+                }
+
+                impl ProcessRunner for CustomCancellableRunner {
+                    fn run(&mut self, _: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                        let _ = self.run_calls.fetch_add(1, Ordering::AcqRel);
+                        Ok(ProcessOutput {
+                            exit: ProcessExit::SUCCESS,
+                            stdout: "ran".to_owned(),
+                            stderr: String::new(),
+                        })
+                    }
+
+                    fn run_cancellable(
+                        &mut self,
+                        _: &CommandSpec,
+                        cancelled: &AtomicBool,
+                    ) -> Result<Option<ProcessOutput>, ProcessError> {
+                        let _ = self.cancellable_calls.fetch_add(1, Ordering::AcqRel);
+                        // Simulate cancellation discovered after waiting for an internal resource.
+                        cancelled.store(true, Ordering::Release);
+                        if cancelled.load(Ordering::Acquire) {
+                            return Ok(None);
+                        }
+                        Ok(None)
+                    }
+                }
+
+                let checked = sample_spec("/bin/sh", &["-c", "echo ok"], "").map(|spec| {
+                    let mut custom = CustomCancellableRunner::default();
+                    let flag = AtomicBool::new(false);
+                    assert_eq!(
+                        custom.run_cancellable_with_timeout(
+                            &spec,
+                            CliTimeoutSecs::const_new::<5>(),
+                            &flag,
+                        ),
+                        Ok(None)
+                    );
+                    assert_eq!(custom.cancellable_calls.load(Ordering::Acquire), 1);
+                    assert_eq!(custom.run_calls.load(Ordering::Acquire), 0);
+
+                    // StdProcessRunner::run_cancellable_with_timeout still enforces timeout and cancel.
+                    let mut std_runner = StdProcessRunner::new();
+                    let cancelled = AtomicBool::new(true);
+                    assert_eq!(
+                        std_runner.run_cancellable_with_timeout(
+                            &spec,
+                            CliTimeoutSecs::const_new::<1>(),
+                            &cancelled,
+                        ),
+                        Ok(None)
+                    );
+                    let live = AtomicBool::new(false);
+                    let out = std_runner.run_cancellable_with_timeout(
+                        &spec,
+                        CliTimeoutSecs::const_new::<5>(),
+                        &live,
+                    );
+                    assert_eq!(
+                        out,
+                        Ok(Some(ProcessOutput {
+                            exit: ProcessExit::SUCCESS,
+                            stdout: "ok\n".to_owned(),
+                            stderr: String::new(),
+                        }))
+                    );
+                });
+                assert_eq!(checked, Some(()));
             }
 
             #[test]
