@@ -107,8 +107,42 @@ impl CliFailureClass {
     }
 }
 
-/// Bounded UTF-8 diagnostic summary describing a CLI `Job` failure (`1..=1024` bytes).
-#[verin::domain(normalize(trim_ascii), bytes(1..=1024))]
+/// Error returned when a [`CliFailureSummary`] contains an embedded line break
+/// or control character.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SingleLineSummaryError;
+
+impl core::fmt::Display for SingleLineSummaryError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("failure summary must be a single line without line breaks or control chars")
+    }
+}
+
+impl core::error::Error for SingleLineSummaryError {}
+
+/// Pure `verin` predicate rejecting embedded line breaks (`\n`, `\r`, `\u{0085}`,
+/// `\u{2028}`, `\u{2029}`) and control characters in [`CliFailureSummary`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SingleLineSummary;
+
+impl verin::Predicate<str> for SingleLineSummary {
+    type Error = SingleLineSummaryError;
+
+    fn check(value: &str) -> Result<(), Self::Error> {
+        if value.chars().any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}')) {
+            return Err(SingleLineSummaryError);
+        }
+        Ok(())
+    }
+}
+
+/// Bounded single-line UTF-8 diagnostic summary describing a CLI `Job` failure (`1..=1024` bytes).
+#[verin::domain(
+    normalize(trim_ascii),
+    bytes(1..=1024),
+    predicate(SingleLineSummary),
+    error_copy
+)]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CliFailureSummary(String);
 
@@ -985,6 +1019,32 @@ mod tests {
             );
             assert!(CliFailureSummary::try_new(String::new()).is_err());
             assert!(CliFailureSummary::try_new("x".repeat(MAX_FAILURE_SUMMARY_BYTES + 1)).is_err());
+            for bad in [
+                "line1\nline2",
+                "line1\rline2",
+                "line1\r\nline2",
+                "tab\tinside",
+                "nel\u{0085}line",
+                "lsep\u{2028}line",
+                "psep\u{2029}line",
+                "nul\0inside",
+            ] {
+                let err = CliFailureSummary::try_new(bad.to_owned());
+                assert!(err.as_ref().is_err_and(|e| !e.to_string().is_empty()));
+                if let Err(e) = err {
+                    let dyn_err: &dyn core::error::Error = &e;
+                    assert_eq!(dyn_err.to_string(), e.to_string());
+                }
+            }
+            assert_eq!(
+                CliFailureSummary::try_new("invalid token ‘foo’".to_owned())
+                    .as_ref()
+                    .map(CliFailureSummary::as_str),
+                Ok("invalid token ‘foo’")
+            );
+            let single_err = super::super::SingleLineSummaryError;
+            let dyn_single_err: &dyn core::error::Error = &single_err;
+            assert_eq!(dyn_single_err.to_string(), single_err.to_string());
             if let Ok(summary) = detail {
                 let diag = CliFailureDiagnostic::new(
                     CliFailureClass::ProcessExit,
