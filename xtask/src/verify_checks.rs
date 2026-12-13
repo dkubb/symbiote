@@ -628,7 +628,8 @@ pub(crate) fn check_verus_feature_forwarding(repo_root: &Path) -> Result<(), Str
     manifest_paths.sort();
 
     let mut manifests = Vec::new();
-    let mut verified_crates = BTreeSet::from(["verin".to_owned()]);
+    let mut verified_crates: BTreeSet<String> =
+        VERIN_PACKAGES.iter().map(|pkg| (*pkg).to_owned()).collect();
     for manifest_path in manifest_paths {
         let content = fs::read_to_string(&manifest_path)
             .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
@@ -644,8 +645,8 @@ pub(crate) fn check_verus_feature_forwarding(repo_root: &Path) -> Result<(), Str
         if !parsed.verus_verified {
             continue;
         }
-        for (dep_key, dep_pkg) in &parsed.verus_candidate_deps {
-            if !verified_crates.contains(dep_pkg) {
+        for (dep_key, dep_pkg, from_verin_git) in &parsed.verus_candidate_deps {
+            if !*from_verin_git && !verified_crates.contains(dep_pkg) {
                 continue;
             }
             let expected = format!("{dep_key}/verus");
@@ -670,7 +671,7 @@ pub(crate) fn check_verus_feature_forwarding(repo_root: &Path) -> Result<(), Str
 struct CrateVerusManifest {
     package_name: String,
     verus_verified: bool,
-    verus_candidate_deps: Vec<(String, String)>,
+    verus_candidate_deps: Vec<(String, String, bool)>,
     verus_feature_entries: Option<Vec<String>>,
 }
 
@@ -694,18 +695,40 @@ fn resolve_dep_package_from_spec(
     dep_key.to_owned()
 }
 
+fn dep_uses_verin_git_url(
+    dep_key: &str,
+    dep_val: &toml::Value,
+    workspace_deps: &toml::Table,
+    allow_workspace_lookup: bool,
+) -> bool {
+    let Some(spec) = dep_val.as_table() else {
+        return false;
+    };
+    if spec.get("git").and_then(toml::Value::as_str).is_some_and(is_verin_git_url) {
+        return true;
+    }
+    if allow_workspace_lookup
+        && spec.get("workspace").and_then(toml::Value::as_bool) == Some(true)
+        && let Some(ws_val) = workspace_deps.get(dep_key)
+    {
+        return dep_uses_verin_git_url(dep_key, ws_val, workspace_deps, false);
+    }
+    false
+}
+
 fn collect_verus_candidate_deps(
     table: &toml::Table,
     workspace_deps: &toml::Table,
-    out: &mut Vec<(String, String)>,
+    out: &mut Vec<(String, String, bool)>,
 ) {
     let Some(deps) = table.get("dependencies").and_then(toml::Value::as_table) else {
         return;
     };
     for (dep_key, dep_val) in deps {
         let pkg = resolve_dep_package_from_spec(dep_key, dep_val, workspace_deps, true);
-        if pkg == "verin" || pkg.starts_with("symbiote-") {
-            out.push((dep_key.clone(), pkg));
+        let from_verin_git = dep_uses_verin_git_url(dep_key, dep_val, workspace_deps, true);
+        if is_verin_package_name(&pkg) || pkg.starts_with("symbiote-") || from_verin_git {
+            out.push((dep_key.clone(), pkg, from_verin_git));
         }
     }
 }
@@ -4487,9 +4510,26 @@ fn extract_scenario_tags(line: &str) -> Vec<String> {
     tags
 }
 
+const VERIN_PACKAGES: &[&str] = &["verin", "verin-core", "verin-macros", "verin-macros-impl"];
 const VERIN_GIT_URL: &str = "https://github.com/dkubb/verin.git";
+const VERIN_GIT_URL_CANONICAL_BASE: &str = "https://github.com/dkubb/verin";
 const FORBIDDEN_MANIFEST_VERIN_PATH_MARKERS: &[&str] = &[".tools/verin-pin", "symbiote-2026-dec"];
 const DEP_SECTIONS: &[&str] = &["dependencies", "dev-dependencies", "build-dependencies"];
+
+fn is_verin_package_name(name: &str) -> bool {
+    VERIN_PACKAGES.contains(&name)
+}
+
+fn is_verin_git_url(url: &str) -> bool {
+    let without_git_plus = url.strip_prefix("git+").unwrap_or(url);
+    let base = without_git_plus.split(['?', '#']).next().unwrap_or(without_git_plus);
+    let trimmed = base.trim_end_matches('/');
+    let stripped = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    let normalized = stripped.to_ascii_lowercase();
+    normalized == VERIN_GIT_URL_CANONICAL_BASE
+        || normalized == "ssh://git@github.com/dkubb/verin"
+        || normalized == "git@github.com:dkubb/verin"
+}
 
 /// Enforce portable `verin` GitHub pin parity across root `Cargo.toml`,
 /// `xtask/Cargo.toml`, workspace crate manifests, and `docs/verification.md`.
@@ -5124,8 +5164,8 @@ symbiote-kernel = { path = "../symbiote-kernel" }
         assert_eq!(
             parsed.verus_candidate_deps,
             vec![
-                ("petri_alias".to_owned(), "symbiote-atlas".to_owned()),
-                ("symbiote-petri".to_owned(), "symbiote-petri".to_owned()),
+                ("petri_alias".to_owned(), "symbiote-atlas".to_owned(), false),
+                ("symbiote-petri".to_owned(), "symbiote-petri".to_owned(), false),
             ]
         );
         assert_eq!(
@@ -5152,8 +5192,8 @@ petri = { package = "symbiote-petri", path = "../symbiote-petri" }
         assert_eq!(
             parsed_dotted.verus_candidate_deps,
             vec![
-                ("ctx".to_owned(), "symbiote-context".to_owned()),
-                ("petri".to_owned(), "symbiote-petri".to_owned()),
+                ("ctx".to_owned(), "symbiote-context".to_owned(), false),
+                ("petri".to_owned(), "symbiote-petri".to_owned(), false),
             ]
         );
         assert!(
@@ -5267,6 +5307,62 @@ petri = { package = "symbiote-petri", path = "../symbiote-petri" }
             "[package]\nname = \"symbiote-atlas\"\n[package.metadata.verus]\nverify = true\n[features]\nverus = [\"verin/verus\", \"symbiote-petri/verus\"]\n[dependencies]\nsymbiote-petri = { workspace = true }\n",
         )?;
         assert_eq!(check_verus_feature_forwarding(&dir.path), Ok(()));
+        Ok(())
+    }
+
+    #[test]
+    fn verus_feature_forwarding_enforces_full_verin_package_family() -> Result<(), String> {
+        let dir = TempDir::new("verus-forwarding-verin-family")?;
+
+        for (label, dep_line, expected_feature) in [
+            (
+                "verin-core without .git suffix",
+                "verin-core = { git = \"https://github.com/dkubb/verin\", branch = \"main\" }",
+                "verin-core/verus",
+            ),
+            (
+                "verin-macros local path",
+                "verin-macros = { path = \"../verin-macros\" }",
+                "verin-macros/verus",
+            ),
+            (
+                "renamed verin-macros-impl",
+                "vmi = { package = \"verin-macros-impl\", path = \"../verin-macros-impl\" }",
+                "vmi/verus",
+            ),
+            (
+                "custom alias from dkubb/verin git url without .git",
+                "v_custom = { git = \"https://github.com/dkubb/verin\" }",
+                "v_custom/verus",
+            ),
+        ] {
+            dir.write(
+                "crates/symbiote-petri/Cargo.toml",
+                &format!(
+                    "[package]\nname = \"symbiote-petri\"\n[package.metadata.verus]\nverify = true\n[features]\nverus = [\"verin/verus\"]\n[dependencies]\nverin = {{ version = \"0.0.0\" }}\n{dep_line}\n"
+                ),
+            )?;
+            let err = check_verus_feature_forwarding(&dir.path)
+                .err()
+                .ok_or_else(|| format!("expected forwarding error for `{label}`"))?;
+            assert!(
+                err.contains(expected_feature),
+                "case `{label}` expected `{expected_feature}`, got: {err}"
+            );
+
+            dir.write(
+                "crates/symbiote-petri/Cargo.toml",
+                &format!(
+                    "[package]\nname = \"symbiote-petri\"\n[package.metadata.verus]\nverify = true\n[features]\nverus = [\"verin/verus\", \"{expected_feature}\"]\n[dependencies]\nverin = {{ version = \"0.0.0\" }}\n{dep_line}\n"
+                ),
+            )?;
+            assert_eq!(
+                check_verus_feature_forwarding(&dir.path),
+                Ok(()),
+                "case `{label}` should pass once `{expected_feature}` is forwarded"
+            );
+        }
+
         Ok(())
     }
 
