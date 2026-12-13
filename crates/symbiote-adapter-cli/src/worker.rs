@@ -14,13 +14,14 @@ use symbiote_runtime::{
     WorkerSessionSlot,
 };
 
-use crate::envelope::{parse_provider_response, provider_response_openai_strict_schema};
+use crate::envelope::parse_provider_response;
 use crate::provider::{
     CliArg, CliGatewayError, CliProviderConfig, CliProviderKind, PromptText,
     build_command_spec_with_output_schema, extract_cli_assistant_text,
 };
 use crate::routing::{
-    CapabilityTaskRouter, SyntheticOutcome, TaskRoute, UnroutedJobPolicy, render_routed_job_prompt,
+    CapabilityTaskRouter, SyntheticOutcome, TaskRoute, UnroutedJobPolicy,
+    render_routed_job_prompt_for_profile,
 };
 use crate::runner::{
     CommandSpec, FailedProcessExit, ProcessError, ProcessExit, ProcessOutput, ProcessRunner,
@@ -515,7 +516,7 @@ struct CodexSchemaTempFile {
 
 impl CodexSchemaTempFile {
     fn create() -> io::Result<Self> {
-        let schema_json = provider_response_openai_strict_schema().to_string();
+        let schema_json = CliProviderKind::Codex.schema_profile().json_schema().to_string();
         Self::create_in(&std::env::temp_dir(), &schema_json)
     }
 
@@ -614,8 +615,12 @@ fn prepare_cli_job(
         }
     };
 
-    let Ok(prompt) = PromptText::try_new(render_routed_job_prompt(job, catalog_ids, instructions))
-    else {
+    let Ok(prompt) = PromptText::try_new(render_routed_job_prompt_for_profile(
+        job,
+        catalog_ids,
+        instructions,
+        config.provider.schema_profile(),
+    )) else {
         return Err(CliFailureDiagnostic::from_kind(CliFailureKind::PromptTooLarge, None));
     };
 
@@ -4021,6 +4026,184 @@ mod tests {
                 port.failure_diagnostic(job).map(CliFailureDiagnostic::class),
                 Some(CliFailureClass::PollFailed)
             );
+        }
+
+        #[test]
+        fn agy_workers_embed_standard_schema_matching_json_schema_flag() {
+            let expected = crate::envelope::provider_response_json_schema();
+            let marker = "Return only one JSON object matching this schema:\n";
+            let ok_stdout = r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"agy-ok\"]}"}"#;
+
+            let mut sync_runner = FakeProcessRunner::new();
+            sync_runner.push_stdout(ok_stdout);
+            let mut sync_port =
+                CliWorkerPort::new(CliProviderConfig::agy(), sync_runner, Vec::new());
+            let sync_job =
+                make_job(JobId::const_new::<1>(), CapabilityId::const_new::<1>(), vec![]);
+            assert_eq!(sync_port.dispatch(sync_job), Ok(()));
+            assert_eq!(
+                sync_port.poll_report(),
+                Some(WorkerReport::Started { job: JobId::const_new::<1>() })
+            );
+            assert!(matches!(sync_port.poll_report(), Some(WorkerReport::Succeeded { .. })));
+
+            let mut conc_runner = FakeProcessRunner::new();
+            conc_runner.push_stdout(ok_stdout);
+            let mut conc_port = ConcurrentCliWorkerPort::from_runner(
+                CliProviderConfig::agy(),
+                conc_runner,
+                Vec::new(),
+            );
+            let conc_job =
+                make_job(JobId::const_new::<2>(), CapabilityId::const_new::<1>(), vec![]);
+            assert_eq!(conc_port.dispatch(conc_job), Ok(()));
+            assert_eq!(
+                conc_port.poll_report(),
+                Some(WorkerReport::Started { job: JobId::const_new::<2>() })
+            );
+            let conc_terminal = loop {
+                if let Some(report) = conc_port.poll_report() {
+                    break report;
+                }
+                std::thread::yield_now();
+            };
+            assert!(matches!(conc_terminal, WorkerReport::Succeeded { .. }));
+
+            for recorded in [sync_port.runner().recorded(), conc_port.spawner().runner().recorded()]
+            {
+                assert_eq!(recorded.len(), 1);
+                let spec = &recorded[0];
+                let flag_schema = spec
+                    .args
+                    .windows(2)
+                    .find_map(|pair| (pair[0] == "--json-schema").then(|| pair[1].clone()))
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+                let prompt_schema = spec
+                    .args
+                    .iter()
+                    .find_map(|arg| arg.strip_prefix("--print="))
+                    .and_then(|prompt| prompt.split_once(marker))
+                    .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok());
+
+                assert_eq!(flag_schema.as_ref(), Some(&expected));
+                assert_eq!(prompt_schema, flag_schema);
+                let input_port = prompt_schema.as_ref().and_then(|s| s.pointer("/$defs/InputPort"));
+                let required = input_port
+                    .and_then(|d| d.get("required"))
+                    .and_then(serde_json::Value::as_array);
+                assert_eq!(
+                    required,
+                    Some(&vec![serde_json::json!("place"), serde_json::json!("kind")])
+                );
+                assert_eq!(
+                    input_port
+                        .and_then(|d| d.pointer("/properties/guard/anyOf"))
+                        .and_then(serde_json::Value::as_array),
+                    None
+                );
+            }
+        }
+
+        #[test]
+        fn codex_workers_embed_strict_schema_matching_output_schema_file() {
+            #[derive(Clone)]
+            struct ObservedCodexRun {
+                prompt: String,
+                file_schema: Option<serde_json::Value>,
+            }
+
+            #[derive(Clone)]
+            struct PromptAndSchemaRunner {
+                observed: Arc<Mutex<Vec<ObservedCodexRun>>>,
+            }
+
+            impl ProcessRunner for PromptAndSchemaRunner {
+                fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                    let file_schema = spec
+                        .args
+                        .windows(2)
+                        .find_map(|pair| (pair[0] == "--output-schema").then(|| pair[1].clone()))
+                        .and_then(|path| std::fs::read_to_string(path).ok())
+                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+                    if let Ok(mut guard) = self.observed.lock() {
+                        guard.push(ObservedCodexRun {
+                            prompt: spec.stdin.as_str().to_owned(),
+                            file_schema,
+                        });
+                    }
+                    Ok(ProcessOutput {
+                        exit: ProcessExit::SUCCESS,
+                        stdout: r#"{"outcome":1,"context_delta":["codex-ok"],"expansion":null}"#
+                            .to_owned(),
+                        stderr: String::new(),
+                    })
+                }
+            }
+
+            let expected = crate::envelope::provider_response_openai_strict_schema();
+            let marker = "Return only one JSON object matching this schema:\n";
+
+            let sync_observed = Arc::new(Mutex::new(Vec::new()));
+            let mut sync_port = CliWorkerPort::new(
+                CliProviderConfig::codex(),
+                PromptAndSchemaRunner { observed: Arc::clone(&sync_observed) },
+                Vec::new(),
+            );
+            let sync_job =
+                make_job(JobId::const_new::<1>(), CapabilityId::const_new::<1>(), vec![]);
+            assert_eq!(sync_port.dispatch(sync_job), Ok(()));
+            assert_eq!(
+                sync_port.poll_report(),
+                Some(WorkerReport::Started { job: JobId::const_new::<1>() })
+            );
+            assert!(matches!(sync_port.poll_report(), Some(WorkerReport::Succeeded { .. })));
+
+            let conc_observed = Arc::new(Mutex::new(Vec::new()));
+            let mut conc_port = ConcurrentCliWorkerPort::from_runner(
+                CliProviderConfig::codex(),
+                PromptAndSchemaRunner { observed: Arc::clone(&conc_observed) },
+                Vec::new(),
+            );
+            let conc_job =
+                make_job(JobId::const_new::<2>(), CapabilityId::const_new::<1>(), vec![]);
+            assert_eq!(conc_port.dispatch(conc_job), Ok(()));
+            assert_eq!(
+                conc_port.poll_report(),
+                Some(WorkerReport::Started { job: JobId::const_new::<2>() })
+            );
+            let conc_terminal = loop {
+                if let Some(report) = conc_port.poll_report() {
+                    break report;
+                }
+                std::thread::yield_now();
+            };
+            assert!(matches!(conc_terminal, WorkerReport::Succeeded { .. }));
+
+            for bucket in [sync_observed, conc_observed] {
+                let entries = bucket.lock().ok().map_or_default(|g| g.clone());
+                assert_eq!(entries.len(), 1);
+                let run = &entries[0];
+                let prompt_schema = run
+                    .prompt
+                    .split_once(marker)
+                    .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok());
+
+                assert_eq!(run.file_schema.as_ref(), Some(&expected));
+                assert_eq!(prompt_schema, run.file_schema);
+                let input_port = prompt_schema.as_ref().and_then(|s| s.pointer("/$defs/InputPort"));
+                let required = input_port
+                    .and_then(|d| d.get("required"))
+                    .and_then(serde_json::Value::as_array);
+                assert!(required.is_some_and(|req| req.contains(&serde_json::json!("guard"))));
+                assert!(
+                    input_port
+                        .and_then(|d| d.pointer("/properties/guard/anyOf"))
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|variants| {
+                            variants.iter().any(|v| v == &serde_json::json!({"type": "null"}))
+                        })
+                );
+            }
         }
     }
 }
