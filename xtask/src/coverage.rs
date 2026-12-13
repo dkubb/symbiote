@@ -658,11 +658,14 @@ impl<'a> JsonParser<'a> {
 #[cfg(test)]
 mod tests {
     use std::ffi::{OsStr, OsString};
-    use std::path::Path;
+    use std::fs;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        AxisCounts, CoverageMode, CoverageTotals, DEFAULT_COVERAGE_TOOLCHAIN, build_command_specs,
-        evaluate_gate, format_report, parse_llvm_cov_totals, parse_mode,
+        AxisCounts, CoverageMode, CoverageTotals, DEFAULT_COVERAGE_TOOLCHAIN, TempFileGuard,
+        build_command_specs, evaluate_gate, format_report, parse_llvm_cov_totals, parse_mode,
         resolve_coverage_toolchain,
     };
 
@@ -864,5 +867,52 @@ mod tests {
         );
         let covered_gt_count = sample_json((10, 11, 0), (5, 5), (5, 5), (0, 0, 0));
         assert!(parse_llvm_cov_totals(&covered_gt_count).is_err());
+    }
+
+    #[test]
+    fn temp_report_guard_preserves_preexisting_file_on_collision_and_drop() -> Result<(), String> {
+        struct SandboxDir(PathBuf);
+        impl Drop for SandboxDir {
+            fn drop(&mut self) {
+                drop(fs::remove_dir_all(&self.0));
+            }
+        }
+
+        static SANDBOX_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let base = std::env::temp_dir();
+        let mut sandbox_path = None;
+        for _ in 0..64 {
+            let seq = SANDBOX_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = base.join(format!("symbiote-cov-guard-sandbox-{pid}-{seq}"));
+            match fs::create_dir(&candidate) {
+                Ok(()) => {
+                    sandbox_path = Some(candidate);
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+        let sandbox = SandboxDir(
+            sandbox_path.ok_or_else(|| "failed to allocate exclusive sandbox dir".to_owned())?,
+        );
+
+        let colliding = sandbox.0.join(format!("symbiote-llvm-cov-{pid}-0.json"));
+        fs::write(&colliding, b"existing report marker").map_err(|err| err.to_string())?;
+
+        // 1. Exhausted retry budget: pre-existing file is neither truncated nor deleted.
+        assert!(TempFileGuard::create_json_in(&sandbox.0, &AtomicU64::new(0), 1).is_err());
+        assert_eq!(fs::read_to_string(&colliding).ok().as_deref(), Some("existing report marker"));
+
+        // 2. Retry succeeds past colliding path: owned report is cleaned on drop, colliding intact.
+        let owned = TempFileGuard::create_json_in(&sandbox.0, &AtomicU64::new(0), 4)?;
+        let owned_path = owned.path.clone();
+        assert_ne!(owned_path, colliding);
+        fs::write(&owned_path, b"owned payload").map_err(|err| err.to_string())?;
+        drop(owned);
+        assert!(!owned_path.exists());
+        assert_eq!(fs::read_to_string(&colliding).ok().as_deref(), Some("existing report marker"));
+        Ok(())
     }
 }
