@@ -25,10 +25,17 @@ struct TempFileGuard {
 
 impl TempFileGuard {
     fn create_json() -> Result<Self, String> {
-        let base = env::temp_dir();
+        Self::create_json_in(&env::temp_dir(), &COVERAGE_REPORT_COUNTER, MAX_TEMP_REPORT_ATTEMPTS)
+    }
+
+    fn create_json_in(
+        base: &Path,
+        counter: &AtomicU64,
+        max_attempts: usize,
+    ) -> Result<Self, String> {
         let pid = std::process::id();
-        for _ in 0..MAX_TEMP_REPORT_ATTEMPTS {
-            let seq = COVERAGE_REPORT_COUNTER.fetch_add(1, Ordering::Relaxed);
+        for _ in 0..max_attempts {
+            let seq = counter.fetch_add(1, Ordering::Relaxed);
             let path = base.join(format!("symbiote-llvm-cov-{pid}-{seq}.json"));
             match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(_) => return Ok(Self { path }),
