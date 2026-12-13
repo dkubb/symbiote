@@ -1,9 +1,11 @@
 //! Verus-verified structural capacity, capability-disjointness, and topological-order proofs.
 
+use alloc::vec::Vec;
+
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{Seq, int};
 
-use symbiote_petri::{MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS};
+use symbiote_petri::{MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS, PortKind};
 
 use crate::domain::{CAP_PLAN_FORK, CAP_PLAN_JOIN, FIRST_TASK_CAPABILITY_ID};
 
@@ -519,14 +521,677 @@ verin::verus! {
     {
         check_topological_range(positions, edges, 0, edges.len())
     }
+
+    /// Specification predicate: every directed edge `(u, v)` in `edges` satisfies
+    /// `u < v < node_count`.
+    pub open spec fn spec_edges_strictly_topological(
+        node_count: usize,
+        edges: Seq<(usize, usize)>,
+    ) -> bool {
+        forall|k: int|
+            0 <= k < edges.len() ==> (
+                (#[trigger] edges[k]).0 < edges[k].1
+                && edges[k].1 < node_count
+            )
+    }
+
+    /// Specification predicate: `true` when directed edge `(u, v)` appears in `edges`.
+    pub open spec fn spec_has_edge(edges: Seq<(usize, usize)>, u: int, v: int) -> bool {
+        exists|k: int|
+            0 <= k < edges.len()
+            && (#[trigger] edges[k]).0 as int == u
+            && edges[k].1 as int == v
+    }
+
+    /// Specification predicate: `true` when `path` is a valid non-empty forward edge
+    /// path from `u` to `v` in `edges`.
+    pub open spec fn spec_is_path(
+        edges: Seq<(usize, usize)>,
+        path: Seq<int>,
+        u: int,
+        v: int,
+    ) -> bool {
+        path.len() >= 2
+            && path[0] == u
+            && path[path.len() - 1] == v
+            && (forall|i: int|
+                0 <= i && i < path.len() - 1 ==> (
+                    #[trigger] path[i] < path[i + 1]
+                    && spec_has_edge(edges, path[i], path[i + 1])
+                ))
+    }
+
+    /// Specification predicate: `true` when `u` strictly reaches `v` (`u ->+ v`)
+    /// along forward topological edges in `edges`.
+    pub open spec fn spec_reachable(edges: Seq<(usize, usize)>, u: int, v: int) -> bool {
+        exists|path: Seq<int>| #[trigger] spec_is_path(edges, path, u, v)
+    }
+
+    /// Specification predicate: `true` when `(u, v)` is transitively redundant
+    /// (`u ->+ w -> v` for some intermediate dependency `w` of `v`).
+    pub open spec fn spec_is_transitive_edge(edges: Seq<(usize, usize)>, u: int, v: int) -> bool {
+        exists|w: int|
+            u < w && w < v
+            && #[trigger] spec_reachable(edges, u, w)
+            && spec_has_edge(edges, w, v)
+    }
+
+    /// Specification predicate: `true` when `(u, v)` is a non-transitive dependency edge.
+    pub open spec fn spec_has_reduced_edge(edges: Seq<(usize, usize)>, u: int, v: int) -> bool {
+        spec_has_edge(edges, u, v) && !spec_is_transitive_edge(edges, u, v)
+    }
+
+    /// Specification predicate: `true` when `path` is a valid non-empty forward path
+    /// from `u` to `v` using only non-transitive (`PortKind::Dependency`) edges.
+    pub open spec fn spec_is_reduced_path(
+        edges: Seq<(usize, usize)>,
+        path: Seq<int>,
+        u: int,
+        v: int,
+    ) -> bool {
+        path.len() >= 2
+            && path[0] == u
+            && path[path.len() - 1] == v
+            && (forall|i: int|
+                0 <= i && i < path.len() - 1 ==> (
+                    #[trigger] path[i] < path[i + 1]
+                    && spec_has_reduced_edge(edges, path[i], path[i + 1])
+                ))
+    }
+
+    /// Specification predicate: `true` when `u` strictly reaches `v` using only
+    /// non-transitive (`PortKind::Dependency`) edges.
+    pub open spec fn spec_reduced_reachable(edges: Seq<(usize, usize)>, u: int, v: int) -> bool {
+        exists|path: Seq<int>| #[trigger] spec_is_reduced_path(edges, path, u, v)
+    }
+
+    /// Prove that every valid forward path is strictly increasing from `path[0]` to `path[len - 1]`.
+    proof fn lemma_path_strictly_increasing(
+        edges: Seq<(usize, usize)>,
+        path: Seq<int>,
+        u: int,
+        v: int,
+    )
+        requires
+            spec_is_path(edges, path, u, v),
+        ensures
+            u < v,
+        decreases path.len(),
+    {
+        if path.len() == 2 {
+            assert(path[0] < path[1]);
+        } else {
+            let prefix = path.subrange(0, path.len() - 1);
+            let w = path[path.len() - 2];
+            assert forall|i: int| 0 <= i && i < prefix.len() - 1 implies (
+                #[trigger] prefix[i] < prefix[i + 1]
+                && spec_has_edge(edges, prefix[i], prefix[i + 1])
+            ) by {
+                assert(prefix[i] == path[i]);
+                assert(prefix[i + 1] == path[i + 1]);
+            };
+            lemma_path_strictly_increasing(edges, prefix, u, w);
+            assert(path[path.len() - 2] < path[path.len() - 1]);
+        }
+    }
+
+    /// Forward direction: `spec_reachable(edges, u, v)` implies `u < v` and either a direct
+    /// edge `(u, v)` or a transitive witness `u ->+ w -> v`.
+    proof fn lemma_reachable_to_edge_or_transitive(edges: Seq<(usize, usize)>, u: int, v: int)
+        requires
+            spec_reachable(edges, u, v),
+        ensures
+            u < v,
+            spec_has_edge(edges, u, v) || spec_is_transitive_edge(edges, u, v),
+    {
+        let path = choose|path: Seq<int>| #[trigger] spec_is_path(edges, path, u, v);
+        lemma_path_strictly_increasing(edges, path, u, v);
+        if path.len() == 2 {
+            assert(path[0] == u && path[1] == v);
+            assert(spec_has_edge(edges, u, v));
+        } else {
+            let prefix = path.subrange(0, path.len() - 1);
+            let w = path[path.len() - 2];
+            assert forall|i: int| 0 <= i && i < prefix.len() - 1 implies (
+                #[trigger] prefix[i] < prefix[i + 1]
+                && spec_has_edge(edges, prefix[i], prefix[i + 1])
+            ) by {
+                assert(prefix[i] == path[i]);
+                assert(prefix[i + 1] == path[i + 1]);
+            };
+            assert(spec_is_path(edges, prefix, u, w));
+            lemma_path_strictly_increasing(edges, prefix, u, w);
+            assert(spec_reachable(edges, u, w));
+            assert(path[path.len() - 2] < path[path.len() - 1]);
+            assert(spec_has_edge(edges, w, v));
+            assert(spec_is_transitive_edge(edges, u, v));
+        }
+    }
+
+    /// Reverse direction: a direct forward edge or transitive witness implies `spec_reachable`.
+    proof fn lemma_edge_or_transitive_to_reachable(edges: Seq<(usize, usize)>, u: int, v: int)
+        requires
+            u < v,
+            spec_has_edge(edges, u, v) || spec_is_transitive_edge(edges, u, v),
+        ensures
+            spec_reachable(edges, u, v),
+    {
+        if spec_has_edge(edges, u, v) {
+            let path = vstd::prelude::seq![u, v];
+            assert(path.len() == 2);
+            assert(path[0] == u && path[1] == v);
+            assert forall|i: int| 0 <= i && i < path.len() - 1 implies (
+                #[trigger] path[i] < path[i + 1]
+                && spec_has_edge(edges, path[i], path[i + 1])
+            ) by {
+                assert(i == 0);
+            };
+            assert(spec_is_path(edges, path, u, v));
+        } else {
+            let w = choose|w: int|
+                u < w && w < v
+                && #[trigger] spec_reachable(edges, u, w)
+                && spec_has_edge(edges, w, v);
+            let prefix = choose|path: Seq<int>| #[trigger] spec_is_path(edges, path, u, w);
+            let full = prefix.push(v);
+            assert forall|i: int| 0 <= i && i < full.len() - 1 implies (
+                #[trigger] full[i] < full[i + 1]
+                && spec_has_edge(edges, full[i], full[i + 1])
+            ) by {
+                if i < prefix.len() - 1 {
+                    assert(full[i] == prefix[i]);
+                    assert(full[i + 1] == prefix[i + 1]);
+                } else {
+                    assert(full[i] == w);
+                    assert(full[i + 1] == v);
+                }
+            };
+            assert(spec_is_path(edges, full, u, v));
+        }
+    }
+
+    /// Characterize `spec_reachable(edges, u, v)` as direct edge OR transitive path through some `w`.
+    proof fn lemma_reachable_iff_edge_or_transitive(edges: Seq<(usize, usize)>, u: int, v: int)
+        ensures
+            spec_reachable(edges, u, v) <==> (
+                u < v && (spec_has_edge(edges, u, v) || spec_is_transitive_edge(edges, u, v))
+            ),
+    {
+        if spec_reachable(edges, u, v) {
+            lemma_reachable_to_edge_or_transitive(edges, u, v);
+        }
+        if u < v && (spec_has_edge(edges, u, v) || spec_is_transitive_edge(edges, u, v)) {
+            lemma_edge_or_transitive_to_reachable(edges, u, v);
+        }
+    }
+
+    /// Prove that reachability along reduced (`Dependency`) edges is transitive.
+    proof fn lemma_reduced_reachable_transitive(
+        edges: Seq<(usize, usize)>,
+        a: int,
+        b: int,
+        c: int,
+    )
+        requires
+            spec_reduced_reachable(edges, a, b),
+            spec_reduced_reachable(edges, b, c),
+        ensures
+            spec_reduced_reachable(edges, a, c),
+    {
+        let p1 = choose|path: Seq<int>| #[trigger] spec_is_reduced_path(edges, path, a, b);
+        let p2 = choose|path: Seq<int>| #[trigger] spec_is_reduced_path(edges, path, b, c);
+        let combined = p1 + p2.subrange(1, p2.len() as int);
+        assert forall|i: int| 0 <= i && i < combined.len() - 1 implies (
+            #[trigger] combined[i] < combined[i + 1]
+            && spec_has_reduced_edge(edges, combined[i], combined[i + 1])
+        ) by {
+            if i < p1.len() - 1 {
+                assert(combined[i] == p1[i]);
+                assert(combined[i + 1] == p1[i + 1]);
+            } else if i == p1.len() - 1 {
+                assert(combined[i] == p1[p1.len() - 1]);
+                assert(combined[i] == p2[0]);
+                assert(combined[i + 1] == p2[1]);
+            } else {
+                let j = i - (p1.len() - 1);
+                assert(combined[i] == p2[j]);
+                assert(combined[i + 1] == p2[j + 1]);
+            }
+        };
+        assert(spec_is_reduced_path(edges, combined, a, c));
+    }
+
+    /// Prove that reduced (`Dependency`-only) reachability implies full reachability.
+    proof fn lemma_reduced_reachable_implies_reachable(
+        edges: Seq<(usize, usize)>,
+        u: int,
+        v: int,
+    )
+        requires
+            spec_reduced_reachable(edges, u, v),
+        ensures
+            spec_reachable(edges, u, v),
+    {
+        let path = choose|path: Seq<int>| #[trigger] spec_is_reduced_path(edges, path, u, v);
+        assert forall|i: int| 0 <= i && i < path.len() - 1 implies (
+            #[trigger] path[i] < path[i + 1]
+            && spec_has_edge(edges, path[i], path[i + 1])
+        ) by {
+            assert(spec_has_reduced_edge(edges, path[i], path[i + 1]));
+        };
+        assert(spec_is_path(edges, path, u, v));
+    }
+
+    /// Prove that full reachability implies reduced (`Dependency`-only) reachability.
+    proof fn lemma_reachable_implies_reduced_reachable(
+        edges: Seq<(usize, usize)>,
+        u: int,
+        v: int,
+    )
+        requires
+            spec_reachable(edges, u, v),
+        ensures
+            spec_reduced_reachable(edges, u, v),
+        decreases (if v > u { v - u } else { 0 }),
+    {
+        lemma_reachable_iff_edge_or_transitive(edges, u, v);
+        if spec_is_transitive_edge(edges, u, v) {
+            let w = choose|w: int|
+                u < w && w < v
+                && #[trigger] spec_reachable(edges, u, w)
+                && spec_has_edge(edges, w, v);
+            lemma_reachable_implies_reduced_reachable(edges, u, w);
+            lemma_reachable_iff_edge_or_transitive(edges, w, v);
+            lemma_reachable_implies_reduced_reachable(edges, w, v);
+            lemma_reduced_reachable_transitive(edges, u, w, v);
+        } else {
+            assert(spec_has_reduced_edge(edges, u, v));
+            let path = vstd::prelude::seq![u, v];
+            assert(path.len() == 2);
+            assert(path[0] == u && path[1] == v);
+            assert forall|i: int| 0 <= i && i < path.len() - 1 implies (
+                #[trigger] path[i] < path[i + 1]
+                && spec_has_reduced_edge(edges, path[i], path[i + 1])
+            ) by {
+                assert(i == 0);
+            };
+            assert(spec_is_reduced_path(edges, path, u, v));
+        }
+    }
+
+    /// Prove that transitive reduction preserves exact causal reachability and
+    /// ancestor-data coverage: `u ->+ v` holds in `edges` if and only if `u ->+ v`
+    /// holds using only non-transitive `PortKind::Dependency` edges.
+    pub proof fn lemma_transitive_reduction_preserves_reachability(
+        edges: Seq<(usize, usize)>,
+        u: int,
+        v: int,
+    )
+        ensures
+            spec_reachable(edges, u, v) <==> spec_reduced_reachable(edges, u, v),
+    {
+        if spec_reduced_reachable(edges, u, v) {
+            lemma_reduced_reachable_implies_reachable(edges, u, v);
+        }
+        if spec_reachable(edges, u, v) {
+            lemma_reachable_implies_reduced_reachable(edges, u, v);
+        }
+    }
+
+    /// Find the maximum-index direct predecessor of `v` strictly below `bound`.
+    proof fn lemma_max_predecessor(
+        edges: Seq<(usize, usize)>,
+        v: int,
+        u_witness: int,
+        bound: int,
+    ) -> (u_max: int)
+        requires
+            0 <= u_witness && u_witness < bound && bound <= v,
+            spec_has_edge(edges, u_witness, v),
+        ensures
+            0 <= u_max && u_max < bound,
+            spec_has_edge(edges, u_max, v),
+            forall|w: int| u_max < w && w < bound ==> !#[trigger] spec_has_edge(edges, w, v),
+        decreases bound,
+    {
+        if spec_has_edge(edges, bound - 1, v) {
+            bound - 1
+        } else {
+            assert(u_witness < bound - 1);
+            lemma_max_predecessor(edges, v, u_witness, bound - 1)
+        }
+    }
+
+    /// Prove that every task `v` with at least one incoming dependency retains at
+    /// least one non-transitive `PortKind::Dependency` incoming edge.
+    pub proof fn lemma_nonempty_dependencies_keep_dependency_port(
+        edges: Seq<(usize, usize)>,
+        u: int,
+        v: int,
+    )
+        requires
+            0 <= u && u < v,
+            spec_has_edge(edges, u, v),
+        ensures
+            exists|u_dep: int|
+                0 <= u_dep && u_dep < v
+                && #[trigger] spec_has_reduced_edge(edges, u_dep, v),
+    {
+        let u_max = lemma_max_predecessor(edges, v, u, v);
+        if spec_is_transitive_edge(edges, u_max, v) {
+            let w = choose|w: int|
+                u_max < w && w < v
+                && #[trigger] spec_reachable(edges, u_max, w)
+                && spec_has_edge(edges, w, v);
+            assert(!spec_has_edge(edges, w, v));
+        }
+        assert(spec_has_reduced_edge(edges, u_max, v));
+    }
+
+    /// Scan `edges` for directed edge `(u, v)`.
+    fn contains_edge(edges: &[(usize, usize)], u: usize, v: usize) -> (out: bool)
+        ensures
+            out <==> spec_has_edge(edges@, u as int, v as int),
+    {
+        let mut k: usize = 0;
+        while k < edges.len()
+            invariant
+                k <= edges@.len(),
+                forall|j: int|
+                    0 <= j < k ==> !((#[trigger] edges@[j]).0 == u && edges@[j].1 == v),
+            decreases edges@.len() - k,
+        {
+            let (src, dst) = edges[k];
+            if src == u && dst == v {
+                proof {
+                    assert(edges@[k as int].0 as int == u as int && edges@[k as int].1 as int == v as int);
+                }
+                return true;
+            }
+            k += 1;
+        }
+        false
+    }
+
+    /// Build the lower-triangular incoming adjacency table `adj_in[v][u]` (`u < v`, `u -> v`)
+    /// for a strictly topological DAG on `0..node_count`.
+    fn build_incoming_adjacency(
+        node_count: usize,
+        edges: &[(usize, usize)],
+    ) -> (out: Vec<Vec<bool>>)
+        requires
+            node_count <= PETRI_MAX_TRANSITIONS,
+            spec_edges_strictly_topological(node_count, edges@),
+        ensures
+            out@.len() == node_count,
+            forall|v: int| 0 <= v < node_count ==> (#[trigger] out@[v])@.len() == v,
+            forall|v: int, u: int|
+                0 <= v < node_count && 0 <= u < v
+                    ==> ((#[trigger] out@[v]@[u]) <==> spec_has_edge(edges@, u, v)),
+    {
+        let mut adj_in: Vec<Vec<bool>> = Vec::with_capacity(node_count);
+        let mut v: usize = 0;
+        while v < node_count
+            invariant
+                v <= node_count <= PETRI_MAX_TRANSITIONS,
+                spec_edges_strictly_topological(node_count, edges@),
+                adj_in@.len() == v,
+                forall|rv: int| 0 <= rv < v ==> (#[trigger] adj_in@[rv])@.len() == rv,
+                forall|rv: int, u: int|
+                    0 <= rv < v && 0 <= u < rv
+                        ==> ((#[trigger] adj_in@[rv]@[u]) <==> spec_has_edge(edges@, u, rv)),
+            decreases node_count - v,
+        {
+            let mut row: Vec<bool> = Vec::with_capacity(v);
+            let mut u: usize = 0;
+            while u < v
+                invariant
+                    u <= v && v < node_count <= PETRI_MAX_TRANSITIONS,
+                    row@.len() == u,
+                    forall|x: int|
+                        0 <= x < u ==> ((#[trigger] row@[x]) <==> spec_has_edge(edges@, x, v as int)),
+                decreases v - u,
+            {
+                row.push(contains_edge(edges, u, v));
+                u += 1;
+            }
+            adj_in.push(row);
+            v += 1;
+        }
+        adj_in
+    }
+
+    /// Specification predicate: `true` when task `dst` receives at least one
+    /// `PortKind::Dependency` incoming edge in `(edges, ports)`.
+    pub open spec fn spec_has_dependency_port_for(
+        edges: Seq<(usize, usize)>,
+        ports: Seq<PortKind>,
+        dst: usize,
+    ) -> bool {
+        exists|m: int|
+            0 <= m < edges.len()
+            && m < ports.len()
+            && edges[m].1 == dst
+            && #[trigger] ports[m] == PortKind::Dependency
+    }
+
+    /// Classify every dependency edge in a topologically ordered `TaskGraph` as
+    /// `PortKind::Control` when transitively redundant (`u ->+ w -> v`) or
+    /// `PortKind::Dependency` when non-transitive.
+    ///
+    /// Returns `None` when `node_count > PETRI_MAX_TRANSITIONS` or any edge `(u, v)`
+    /// violates strict topological order `u < v < node_count`.
+    #[must_use]
+    pub fn classify_dependency_ports(
+        node_count: usize,
+        edges: &[(usize, usize)],
+    ) -> (out: Option<Vec<PortKind>>)
+        ensures
+            out.is_some() <==> (
+                node_count <= PETRI_MAX_TRANSITIONS
+                && spec_edges_strictly_topological(node_count, edges@)
+            ),
+            out matches Some(ports) ==> ports@.len() == edges@.len(),
+            out matches Some(ports) ==> (forall|k: int|
+                0 <= k < edges@.len() ==> (
+                    (#[trigger] ports@[k] == PortKind::Control
+                        <==> spec_is_transitive_edge(edges@, edges@[k].0 as int, edges@[k].1 as int))
+                    && (ports@[k] == PortKind::Dependency
+                        <==> !spec_is_transitive_edge(edges@, edges@[k].0 as int, edges@[k].1 as int))
+                )),
+            out matches Some(ports) ==> (forall|k: int|
+                0 <= k < edges@.len()
+                    ==> spec_has_dependency_port_for(edges@, ports@, (#[trigger] edges@[k]).1)),
+            out matches Some(_) ==> (forall|u: int, v: int|
+                #![trigger spec_reachable(edges@, u, v)]
+                0 <= u && u < v && v < node_count
+                    ==> (spec_reachable(edges@, u, v)
+                        <==> spec_reduced_reachable(edges@, u, v))),
+    {
+        if node_count > PETRI_MAX_TRANSITIONS {
+            return None;
+        }
+        let mut check_idx: usize = 0;
+        while check_idx < edges.len()
+            invariant
+                check_idx <= edges@.len(),
+                node_count <= PETRI_MAX_TRANSITIONS,
+                forall|k: int|
+                    0 <= k < check_idx ==> (
+                        (#[trigger] edges@[k]).0 < edges@[k].1
+                        && edges@[k].1 < node_count
+                    ),
+            decreases edges@.len() - check_idx,
+        {
+            let (u, v) = edges[check_idx];
+            if u >= v || v >= node_count {
+                return None;
+            }
+            check_idx += 1;
+        }
+
+        let adj_in = build_incoming_adjacency(node_count, edges);
+        let mut reach_in: Vec<Vec<bool>> = Vec::with_capacity(node_count);
+        let mut trans_in: Vec<Vec<bool>> = Vec::with_capacity(node_count);
+
+        let mut v: usize = 0;
+        while v < node_count
+            invariant
+                v <= node_count <= PETRI_MAX_TRANSITIONS,
+                spec_edges_strictly_topological(node_count, edges@),
+                adj_in@.len() == node_count,
+                forall|rv: int| 0 <= rv < node_count ==> (#[trigger] adj_in@[rv])@.len() == rv,
+                forall|rv: int, u: int|
+                    0 <= rv < node_count && 0 <= u < rv
+                        ==> ((#[trigger] adj_in@[rv]@[u]) <==> spec_has_edge(edges@, u, rv)),
+                reach_in@.len() == v,
+                trans_in@.len() == v,
+                forall|rv: int| 0 <= rv < v ==> (#[trigger] reach_in@[rv])@.len() == rv,
+                forall|rv: int| 0 <= rv < v ==> (#[trigger] trans_in@[rv])@.len() == rv,
+                forall|rv: int, u: int|
+                    0 <= rv < v && 0 <= u < rv
+                        ==> ((#[trigger] reach_in@[rv]@[u]) <==> spec_reachable(edges@, u, rv)),
+                forall|rv: int, u: int|
+                    0 <= rv < v && 0 <= u < rv
+                        ==> ((#[trigger] trans_in@[rv]@[u]) <==> spec_is_transitive_edge(edges@, u, rv)),
+            decreases node_count - v,
+        {
+            let mut reach_row: Vec<bool> = Vec::with_capacity(v);
+            let mut trans_row: Vec<bool> = Vec::with_capacity(v);
+            let mut u: usize = 0;
+            while u < v
+                invariant
+                    u <= v && v < node_count <= PETRI_MAX_TRANSITIONS,
+                    spec_edges_strictly_topological(node_count, edges@),
+                    adj_in@.len() == node_count,
+                    forall|rv: int| 0 <= rv < node_count ==> (#[trigger] adj_in@[rv])@.len() == rv,
+                    forall|rv: int, x: int|
+                        0 <= rv < node_count && 0 <= x < rv
+                            ==> ((#[trigger] adj_in@[rv]@[x]) <==> spec_has_edge(edges@, x, rv)),
+                    reach_in@.len() == v,
+                    forall|rv: int| 0 <= rv < v ==> (#[trigger] reach_in@[rv])@.len() == rv,
+                    forall|rv: int, x: int|
+                        0 <= rv < v && 0 <= x < rv
+                            ==> ((#[trigger] reach_in@[rv]@[x]) <==> spec_reachable(edges@, x, rv)),
+                    reach_row@.len() == u,
+                    trans_row@.len() == u,
+                    forall|x: int|
+                        0 <= x < u ==> ((#[trigger] reach_row@[x]) <==> spec_reachable(edges@, x, v as int)),
+                    forall|x: int|
+                        0 <= x < u ==> ((#[trigger] trans_row@[x]) <==> spec_is_transitive_edge(edges@, x, v as int)),
+                decreases v - u,
+            {
+                let mut is_trans = false;
+                let mut w: usize = u + 1;
+                while w < v && !is_trans
+                    invariant
+                        u < w && w <= v && v < node_count <= PETRI_MAX_TRANSITIONS,
+                        adj_in@.len() == node_count,
+                        forall|rv: int| 0 <= rv < node_count ==> (#[trigger] adj_in@[rv])@.len() == rv,
+                        forall|rv: int, x: int|
+                            0 <= rv < node_count && 0 <= x < rv
+                                ==> ((#[trigger] adj_in@[rv]@[x]) <==> spec_has_edge(edges@, x, rv)),
+                        reach_in@.len() == v,
+                        forall|rv: int| 0 <= rv < v ==> (#[trigger] reach_in@[rv])@.len() == rv,
+                        forall|rv: int, x: int|
+                            0 <= rv < v && 0 <= x < rv
+                                ==> ((#[trigger] reach_in@[rv]@[x]) <==> spec_reachable(edges@, x, rv)),
+                        is_trans ==> spec_is_transitive_edge(edges@, u as int, v as int),
+                        !is_trans ==> (forall|mid: int|
+                            u < mid && mid < w ==> !(#[trigger] spec_reachable(edges@, u as int, mid)
+                                && spec_has_edge(edges@, mid, v as int))),
+                    decreases v - w,
+                {
+                    if reach_in[w][u] && adj_in[v][w] {
+                        is_trans = true;
+                    }
+                    w += 1;
+                }
+                trans_row.push(is_trans);
+                reach_row.push(adj_in[v][u] || is_trans);
+                proof {
+                    lemma_reachable_iff_edge_or_transitive(edges@, u as int, v as int);
+                }
+                u += 1;
+            }
+            reach_in.push(reach_row);
+            trans_in.push(trans_row);
+            v += 1;
+        }
+
+        let mut ports: Vec<PortKind> = Vec::with_capacity(edges.len());
+        let mut p_idx: usize = 0;
+        while p_idx < edges.len()
+            invariant
+                p_idx <= edges@.len(),
+                node_count <= PETRI_MAX_TRANSITIONS,
+                spec_edges_strictly_topological(node_count, edges@),
+                trans_in@.len() == node_count,
+                forall|rv: int| 0 <= rv < node_count ==> (#[trigger] trans_in@[rv])@.len() == rv,
+                forall|rv: int, u: int|
+                    0 <= rv < node_count && 0 <= u < rv
+                        ==> ((#[trigger] trans_in@[rv]@[u]) <==> spec_is_transitive_edge(edges@, u, rv)),
+                ports@.len() == p_idx,
+                forall|k: int|
+                    0 <= k < p_idx ==> (
+                        (#[trigger] ports@[k] == PortKind::Control
+                            <==> spec_is_transitive_edge(edges@, edges@[k].0 as int, edges@[k].1 as int))
+                        && (ports@[k] == PortKind::Dependency
+                            <==> !spec_is_transitive_edge(edges@, edges@[k].0 as int, edges@[k].1 as int))
+                    ),
+            decreases edges@.len() - p_idx,
+        {
+            let (u, dst) = edges[p_idx];
+            if trans_in[dst][u] {
+                ports.push(PortKind::Control);
+            } else {
+                ports.push(PortKind::Dependency);
+            }
+            p_idx += 1;
+        }
+
+        proof {
+            assert forall|k: int|
+                0 <= k < edges@.len()
+                implies spec_has_dependency_port_for(edges@, ports@, (#[trigger] edges@[k]).1) by {
+                let uk = edges@[k].0 as int;
+                let vk = edges@[k].1 as int;
+                assert(spec_has_edge(edges@, uk, vk));
+                lemma_nonempty_dependencies_keep_dependency_port(edges@, uk, vk);
+                let u_dep = choose|u_dep: int|
+                    0 <= u_dep && u_dep < vk
+                    && #[trigger] spec_has_reduced_edge(edges@, u_dep, vk);
+                let m = choose|m: int|
+                    0 <= m < edges@.len()
+                    && (#[trigger] edges@[m]).0 as int == u_dep
+                    && edges@[m].1 as int == vk;
+                assert(edges@[m].1 == edges@[k].1);
+                assert(!spec_is_transitive_edge(edges@, edges@[m].0 as int, edges@[m].1 as int));
+                assert(ports@[m] == PortKind::Dependency);
+            };
+            assert forall|u: int, v: int|
+                #![trigger spec_reachable(edges@, u, v)]
+                0 <= u && u < v && v < node_count
+                implies (spec_reachable(edges@, u, v)
+                    <==> spec_reduced_reachable(edges@, u, v)) by {
+                lemma_transitive_reduction_preserves_reachability(edges@, u, v);
+            };
+        }
+
+        Some(ports)
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+    use symbiote_petri::PortKind;
+
     use super::{
         CompiledBudget, CompiledBudgetError, PETRI_MAX_INPUT_PORTS, PETRI_MAX_OUTPUT_PLACES,
         PETRI_MAX_PLACES, PETRI_MAX_TRANSITIONS, PLAN_FIRST_TASK_CAP, PlanTopology,
-        compiled_net_budget, is_topologically_ordered, task_capability_raw,
+        classify_dependency_ports, compiled_net_budget, is_topologically_ordered,
+        task_capability_raw,
     };
 
     mod plan_topology {
@@ -889,16 +1554,74 @@ mod tests {
             assert!(!is_topologically_ordered(&pos, &[(0, 4)]));
         }
     }
+
+    mod classify_dependency_ports {
+        use super::*;
+
+        #[test]
+        fn classifies_transitive_edges_as_control_and_keeps_non_transitive_dependencies() {
+            // Empty DAG and edgeless DAG.
+            assert_eq!(classify_dependency_ports(0, &[]), Some(vec![]));
+            assert_eq!(classify_dependency_ports(3, &[]), Some(vec![]));
+
+            // Triangle: 0->1, 1->2, 0->2 -> (0, 2) is transitive Control, others Dependency.
+            assert_eq!(
+                classify_dependency_ports(3, &[(0, 1), (1, 2), (0, 2)]),
+                Some(vec![PortKind::Dependency, PortKind::Dependency, PortKind::Control])
+            );
+
+            // Diamond with transitive shortcut: 0->1, 0->2, 1->3, 2->3, 0->3.
+            assert_eq!(
+                classify_dependency_ports(4, &[(0, 1), (0, 2), (1, 3), (2, 3), (0, 3)]),
+                Some(vec![
+                    PortKind::Dependency,
+                    PortKind::Dependency,
+                    PortKind::Dependency,
+                    PortKind::Dependency,
+                    PortKind::Control,
+                ])
+            );
+
+            // Overlapping non-transitive diamond: 0->1, 0->2, 1->3, 2->3, 2->4, 3->5, 4->5.
+            // None of these edges are transitive!
+            let overlap = [(0, 1), (0, 2), (1, 3), (2, 3), (2, 4), (3, 5), (4, 5)];
+            assert_eq!(
+                classify_dependency_ports(6, &overlap),
+                Some(vec![PortKind::Dependency; overlap.len()])
+            );
+
+            // Longer multi-hop chain shortcut: 0->1, 1->2, 2->3, 0->3, 1->3.
+            assert_eq!(
+                classify_dependency_ports(4, &[(0, 1), (1, 2), (2, 3), (0, 3), (1, 3)]),
+                Some(vec![
+                    PortKind::Dependency,
+                    PortKind::Dependency,
+                    PortKind::Dependency,
+                    PortKind::Control,
+                    PortKind::Control,
+                ])
+            );
+
+            // Boundary rejections: node_count > PETRI_MAX_TRANSITIONS, backward/self/oob edges.
+            assert_eq!(classify_dependency_ports(PETRI_MAX_TRANSITIONS + 1, &[]), None);
+            assert_eq!(classify_dependency_ports(3, &[(1, 1)]), None);
+            assert_eq!(classify_dependency_ports(3, &[(2, 1)]), None);
+            assert_eq!(classify_dependency_ports(3, &[(0, 3)]), None);
+        }
+    }
 }
 
 #[cfg(test)]
 mod proptests {
+    use alloc::vec;
+    use alloc::vec::Vec;
     use proptest::prelude::*;
+    use symbiote_petri::PortKind;
 
     use super::{
         CompiledBudget, CompiledBudgetError, PETRI_MAX_INPUT_PORTS, PETRI_MAX_OUTPUT_PLACES,
-        PETRI_MAX_PLACES, PETRI_MAX_TRANSITIONS, PlanTopology, compiled_net_budget,
-        task_capability_raw,
+        PETRI_MAX_PLACES, PETRI_MAX_TRANSITIONS, PlanTopology, classify_dependency_ports,
+        compiled_net_budget, task_capability_raw,
     };
 
     mod compiled_budget {
@@ -1013,6 +1736,84 @@ mod proptests {
                 prop_assert!(ci < cj);
             } else {
                 prop_assert_eq!(task_capability_raw(j), None);
+            }
+        }
+    }
+
+    mod classify_dependency_ports {
+        use super::*;
+
+        fn reachability_matrix(n: usize, edges: &[(usize, usize)]) -> Vec<Vec<bool>> {
+            let mut reach = vec![vec![false; n]; n];
+            for &(u, v) in edges {
+                reach[u][v] = true;
+            }
+            for mid in 0..n {
+                for u in 0..mid {
+                    if reach[u][mid] {
+                        for v in (mid + 1)..n {
+                            if reach[mid][v] {
+                                reach[u][v] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            reach
+        }
+
+        proptest! {
+            #[test]
+            fn preserves_reachability_and_retains_dependency_port_for_every_non_root(
+                n in 1usize..=12,
+                edge_mask in prop::collection::vec(any::<bool>(), 0..=66),
+            ) {
+                let mut edges = Vec::new();
+                let mut bit = 0usize;
+                for u in 0..n {
+                    for v in (u + 1)..n {
+                        if bit < edge_mask.len() && edge_mask[bit] {
+                            edges.push((u, v));
+                        }
+                        bit += 1;
+                    }
+                }
+                let classified = classify_dependency_ports(n, &edges);
+                prop_assert!(classified.is_some());
+                if let Some(ports) = classified {
+                    prop_assert_eq!(ports.len(), edges.len());
+                    let full_reach = reachability_matrix(n, &edges);
+                    let reduced_edges: Vec<(usize, usize)> = edges
+                        .iter()
+                        .copied()
+                        .zip(ports.iter().copied())
+                        .filter(|&(_, kind)| kind == PortKind::Dependency)
+                        .map(|(edge, _)| edge)
+                        .collect();
+                    let reduced_reach = reachability_matrix(n, &reduced_edges);
+                    prop_assert_eq!(reduced_reach, full_reach);
+
+                    for v in 0..n {
+                        let has_incoming = edges.iter().any(|&(_, dst)| dst == v);
+                        let has_dep = reduced_edges.iter().any(|&(_, dst)| dst == v);
+                        prop_assert_eq!(has_dep, has_incoming);
+                    }
+                }
+            }
+
+            #[test]
+            fn rejects_out_of_bounds_node_count_and_non_topological_edges(
+                extra in 1usize..=64,
+                n in 1usize..=16,
+                u in 0usize..20,
+                v in 0usize..20,
+            ) {
+                prop_assert_eq!(
+                    classify_dependency_ports(PETRI_MAX_TRANSITIONS + extra, &[]),
+                    None
+                );
+                let valid = u < v && v < n;
+                prop_assert_eq!(classify_dependency_ports(n, &[(u, v)]).is_some(), valid);
             }
         }
     }
