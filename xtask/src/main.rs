@@ -1232,8 +1232,7 @@ fn scan_stream_hygiene(
             .map_err(|err| format!("failed to parse Rust AST: {err}"))?;
     }
 
-    let mut verus_namespaces = collect_verus_namespaces(stream.clone());
-    verus_namespaces.extend(inherited_namespaces.iter().cloned());
+    let verus_namespaces = collect_verus_namespaces(stream.clone(), inherited_namespaces);
     let mut violations = Vec::new();
     scan_code_tokens(
         stream.clone(),
@@ -1351,7 +1350,10 @@ fn collect_namespace_bindings(stream: TokenStream, out: &mut Vec<(Vec<String>, O
     }
 }
 
-fn collect_verus_namespaces(stream: TokenStream) -> BTreeSet<String> {
+fn collect_verus_namespaces(
+    stream: TokenStream,
+    inherited_namespaces: &BTreeSet<String>,
+) -> BTreeSet<String> {
     let mut bindings = Vec::new();
     collect_namespace_bindings(stream, &mut bindings);
     let mut namespaces: BTreeSet<String> =
@@ -1359,6 +1361,7 @@ fn collect_verus_namespaces(stream: TokenStream) -> BTreeSet<String> {
             .into_iter()
             .map(str::to_owned)
             .collect();
+    namespaces.extend(inherited_namespaces.iter().cloned());
     loop {
         let prev_len = namespaces.len();
         for (path, local) in &bindings {
@@ -2835,6 +2838,19 @@ TOTAL                                         600                70    88.33%   
             "expected src/a/inner/leaf.inc violation over src/inner/leaf.inc decoy, got: {err:?}"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn hygiene_propagates_inherited_verus_aliases_through_local_realiases() -> Result<(), String> {
+        let dir = TestTempDir::new("hygiene-inherited-realias")?;
+        dir.write("crates/demo/src/lib.rs", "use vstd::prelude as V;\ninclude!(\"child.inc\");\n")?;
+        dir.write("crates/demo/src/child.inc", "use V as X;\npub fn bypass() { X::admit(); }\n")?;
+        let err = check_rust_hygiene(&dir.path);
+        assert!(
+            err.as_ref().is_err_and(|m| m.contains("child.inc") && m.contains("`admit`")),
+            "expected inherited realias violation in child.inc, got: {err:?}"
+        );
         Ok(())
     }
 
