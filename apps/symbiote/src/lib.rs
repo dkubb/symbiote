@@ -17,8 +17,8 @@ use std::sync::atomic::AtomicBool;
 
 pub use symbiote_adapter_cli::CliExecutionMode;
 use symbiote_adapter_cli::{
-    CliProviderKind, CliWorkerPort, CommandSpec, ProcessError, ProcessOutput, ProcessRunner,
-    ProcessSpawner, SpawnedProcess, StdProcessRunner,
+    CliProviderKind, CliTimeoutSecs, CliWorkerPort, CommandSpec, ProcessError, ProcessOutput,
+    ProcessRunner, ProcessSpawner, SpawnedProcess, StdProcessRunner,
 };
 use symbiote_adapter_llm::{CurlHttpTransport, OpenResponsesWorkerPort};
 use symbiote_sim::{FaultProfile, run_hierarchical_splice_demo, run_seed_sweep};
@@ -30,12 +30,29 @@ impl ProcessRunner for DynProcessRunner<'_> {
         self.0.run(spec)
     }
 
+    fn run_with_timeout(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+    ) -> Result<ProcessOutput, ProcessError> {
+        self.0.run_with_timeout(spec, timeout)
+    }
+
     fn run_cancellable(
         &mut self,
         spec: &CommandSpec,
         cancelled: &AtomicBool,
     ) -> Result<Option<ProcessOutput>, ProcessError> {
         self.0.run_cancellable(spec, cancelled)
+    }
+
+    fn run_cancellable_with_timeout(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<ProcessOutput>, ProcessError> {
+        self.0.run_cancellable_with_timeout(spec, timeout, cancelled)
     }
 }
 
@@ -62,6 +79,14 @@ impl ProcessSpawner for SyncRunnerSpawner<'_> {
 
     fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
         self.0.run(spec).map(|output| ReadyProcessHandle(Some(output)))
+    }
+
+    fn spawn_with_timeout(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+    ) -> Result<Self::Handle, ProcessError> {
+        self.0.run_with_timeout(spec, timeout).map(|output| ReadyProcessHandle(Some(output)))
     }
 }
 

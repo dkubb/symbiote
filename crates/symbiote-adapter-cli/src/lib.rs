@@ -26,12 +26,12 @@ pub use crate::routing::{
     TaskRouteError, TaskRouteKey, UnroutedJobPolicy, render_routed_job_prompt,
 };
 pub use crate::runner::{
-    CommandArgs, CommandArgsError, CommandSpec, CommandStdin, CommandStdinError, ExitCode,
-    FailedProcessExit, FakeProcessRunner, MAX_COMMAND_ARGS, MAX_COMMAND_STDIN_BYTES,
-    MAX_PROCESS_OUTPUT_BYTES, NonZeroExitCode, ProcessError, ProcessExit, ProcessOutput,
-    ProcessRunner, ProcessSpawner, ProgramName, ProgramNameError, SpawnedProcess, StdProcessRunner,
-    StdSpawnedProcess, ThreadedProcessHandle, ThreadedProcessSpawner, WorkingDir,
-    ZeroExitCodeError,
+    CliTimeoutSecs, CommandArgs, CommandArgsError, CommandSpec, CommandStdin, CommandStdinError,
+    DEFAULT_CLI_TIMEOUT_SECS, ExitCode, FailedProcessExit, FakeProcessRunner, MAX_CLI_TIMEOUT_SECS,
+    MAX_COMMAND_ARGS, MAX_COMMAND_STDIN_BYTES, MAX_PROCESS_OUTPUT_BYTES, NonZeroExitCode,
+    ProcessError, ProcessExit, ProcessOutput, ProcessRunner, ProcessSpawner, ProgramName,
+    ProgramNameError, SpawnedProcess, StdProcessRunner, StdSpawnedProcess, ThreadedProcessHandle,
+    ThreadedProcessSpawner, WorkingDir, ZeroExitCodeError,
 };
 pub use crate::worker::{
     CliFailureClass, CliFailureDiagnostic, CliFailureDiagnosticError, CliFailureSummary,

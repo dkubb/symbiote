@@ -7,6 +7,7 @@
 use core::cmp::Ordering;
 use core::fmt;
 use core::hash::{Hash, Hasher};
+use core::num::NonZeroU16;
 use core::ops::Deref;
 use core::str::FromStr;
 use core::time::Duration;
@@ -17,7 +18,61 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+
+use symbiote_runtime::{ClockPort, MonotonicInstant, SystemClock};
+
+/// Default per-job wall-clock timeout in seconds for local CLI processes (`300`).
+pub const DEFAULT_CLI_TIMEOUT_SECS: u16 = 300;
+
+/// Maximum permitted per-job wall-clock timeout in seconds for local CLI processes (`3_600`).
+pub const MAX_CLI_TIMEOUT_SECS: u16 = 3_600;
+
+/// Bounded per-job wall-clock timeout in seconds for local CLI processes (`1..=3_600`).
+///
+/// Backed by [`NonZeroU16`] so `0` is unrepresentable in layout and
+/// `Option<CliTimeoutSecs>` carries zero size overhead.
+#[verin::domain(1..=3_600)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CliTimeoutSecs(NonZeroU16);
+
+const _: () =
+    assert!(core::mem::size_of::<Option<CliTimeoutSecs>>() == core::mem::size_of::<u16>());
+
+impl CliTimeoutSecs {
+    /// Default bounded wall-clock timeout (`300s`).
+    pub const DEFAULT: Self = Self::const_new::<DEFAULT_CLI_TIMEOUT_SECS>();
+
+    /// Maximum bounded wall-clock timeout (`3_600s`).
+    pub const MAX: Self = Self::const_new::<MAX_CLI_TIMEOUT_SECS>();
+
+    /// Return the underlying timeout duration in seconds (`1..=3_600`).
+    #[inline]
+    #[must_use]
+    pub const fn as_u16(self) -> u16 {
+        self.as_inner().get()
+    }
+
+    /// Return the timeout duration in milliseconds (`1_000..=3_600_000`).
+    #[inline]
+    #[must_use]
+    pub const fn as_millis(self) -> u64 {
+        (self.as_u16() as u64) * 1_000
+    }
+
+    /// Return the timeout as a [`Duration`].
+    #[inline]
+    #[must_use]
+    pub const fn as_duration(self) -> Duration {
+        Duration::from_secs(self.as_u16() as u64)
+    }
+}
+
+impl Default for CliTimeoutSecs {
+    #[inline]
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
 
 /// Maximum number of command-line arguments permitted in [`CommandArgs`].
 pub const MAX_COMMAND_ARGS: usize = 128;
@@ -695,6 +750,11 @@ pub enum ProcessError {
     },
     /// Writing to standard input or waiting for output failed.
     IoFailed(String),
+    /// Child process exceeded its bounded wall-clock timeout and was terminated.
+    TimedOut {
+        /// Enforced wall-clock timeout bound.
+        timeout: CliTimeoutSecs,
+    },
     /// Scripted [`FakeProcessRunner`] had no queued outcome for the invocation.
     NoScriptedResponse,
 }
@@ -706,6 +766,9 @@ impl fmt::Display for ProcessError {
                 write!(f, "failed to spawn `{program}`: {detail}")
             }
             Self::IoFailed(detail) => write!(f, "process stream I/O failed: {detail}"),
+            Self::TimedOut { timeout } => {
+                write!(f, "process exceeded wall-clock timeout of {}s", timeout.as_u16())
+            }
             Self::NoScriptedResponse => write!(f, "no scripted process response remaining"),
         }
     }
@@ -719,8 +782,26 @@ pub trait ProcessRunner {
     ///
     /// # Errors
     ///
-    /// Returns [`ProcessError`] if spawning or stream I/O fails.
+    /// Returns [`ProcessError`] if spawning, stream I/O, or timeout enforcement fails.
     fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError>;
+
+    /// Execute `spec` synchronously enforcing a per-invocation wall-clock `timeout`.
+    ///
+    /// Defaults to delegating to [`ProcessRunner::run`] for scripted runners.
+    /// [`StdProcessRunner`] overrides this to enforce `min(self.timeout(), timeout)`
+    /// via its injected [`ClockPort`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessError`] if spawning, stream I/O, or timeout enforcement fails.
+    fn run_with_timeout(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+    ) -> Result<ProcessOutput, ProcessError> {
+        let _ = timeout;
+        self.run(spec)
+    }
 
     /// Prepare a worker-thread [`ProcessRunner`] instance for one concurrent
     /// dispatch of `spec`.
@@ -779,6 +860,24 @@ pub trait ProcessRunner {
         }
         self.run(spec).map(Some)
     }
+
+    /// Execute `spec` synchronously with a per-invocation wall-clock `timeout`
+    /// unless `cancelled` is already set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessError`] if spawning, stream I/O, or timeout enforcement fails.
+    fn run_cancellable_with_timeout(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<ProcessOutput>, ProcessError> {
+        if cancelled.load(AtomicOrdering::Acquire) {
+            return Ok(None);
+        }
+        self.run_with_timeout(spec, timeout).map(Some)
+    }
 }
 
 /// Injectable handle to a running child process supporting non-blocking
@@ -829,6 +928,24 @@ pub trait ProcessSpawner {
     ///
     /// Returns [`ProcessError`] if spawning the executable or setting up pipes fails.
     fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError>;
+
+    /// Spawn `spec` without blocking while enforcing a per-invocation wall-clock `timeout`.
+    ///
+    /// Defaults to delegating to [`ProcessSpawner::spawn`] for scripted spawners.
+    /// [`StdProcessRunner`] and [`ThreadedProcessSpawner`] override this so the
+    /// spawned handle enforces `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessError`] if spawning the executable or setting up pipes fails.
+    fn spawn_with_timeout(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+    ) -> Result<Self::Handle, ProcessError> {
+        let _ = timeout;
+        self.spawn(spec)
+    }
 }
 
 const ALLOWED_CHILD_ENV_EXACT: &[&str] = &[
@@ -924,8 +1041,8 @@ fn status_to_process_exit(status: ExitStatus) -> ProcessExit {
 }
 
 /// Bounded grace period waited after the direct child exits when a background
-/// descendant still holds `stdout` or `stderr` pipes open.
-const POST_EXIT_STREAM_DRAIN_GRACE: Duration = Duration::from_millis(750);
+/// descendant still holds `stdout` or `stderr` pipes open (`750 ms`).
+const POST_EXIT_STREAM_DRAIN_GRACE_MS: u64 = 750;
 
 enum StreamChunk {
     Data(Vec<u8>),
@@ -1182,22 +1299,25 @@ impl ManagedChild for Child {
 
 enum ActiveChild<C> {
     Running(C),
-    Exited { exit: ProcessExit, exited_at: Instant },
+    Exited { exit: ProcessExit, exited_at: MonotonicInstant },
 }
 
-struct ManagedProcess<C> {
+struct ManagedProcess<C, Clk = SystemClock> {
     lifecycle: Option<ActiveChild<C>>,
     streams: StreamSlots,
-    post_exit_grace: Duration,
+    clock: Clk,
+    deadline: MonotonicInstant,
+    timeout: CliTimeoutSecs,
+    post_exit_grace_ms: u64,
 }
 
-impl<C> ManagedProcess<C> {
+impl<C, Clk> ManagedProcess<C, Clk> {
     const fn is_active(&self) -> bool {
         self.lifecycle.is_some()
     }
 }
 
-impl<C: ManagedChild> ManagedProcess<C> {
+impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
     fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
         let Some(active) = self.lifecycle.as_mut() else {
             return Err(ProcessError::IoFailed("process handle already completed".to_owned()));
@@ -1229,9 +1349,18 @@ impl<C: ManagedChild> ManagedProcess<C> {
                 let Some(exit) =
                     child.try_wait_exit().map_err(|err| ProcessError::IoFailed(err.to_string()))?
                 else {
+                    if self.clock.now().has_reached(self.deadline) {
+                        let terminated = try_kill_and_reap(child).is_ok()
+                            || matches!(child.try_wait_exit(), Ok(Some(_)));
+                        if terminated {
+                            self.lifecycle = None;
+                            self.streams.clear();
+                        }
+                        return Err(ProcessError::TimedOut { timeout: self.timeout });
+                    }
                     return Ok(None);
                 };
-                let exited_at = Instant::now();
+                let exited_at = self.clock.now();
                 *active = ActiveChild::Exited { exit, exited_at };
                 if !stream_status.all_ready() {
                     stream_status = match self.streams.poll_all() {
@@ -1249,7 +1378,7 @@ impl<C: ManagedChild> ManagedProcess<C> {
         };
 
         if !stream_status.all_ready() {
-            if exited_at.elapsed() < self.post_exit_grace {
+            if self.clock.now().saturating_duration_since(exited_at) < self.post_exit_grace_ms {
                 return Ok(None);
             }
             if matches!(stream_status.stdin, StdinPoll::Pending) {
@@ -1302,23 +1431,81 @@ fn kill_and_reap<C: ManagedChild>(child: &mut C) {
 
 /// Production [`ProcessRunner`] and [`ProcessSpawner`] backed by [`std::process::Command`].
 ///
-/// Pipes `stdin`, captures `stdout` and `stderr`, and closes `stdin` before
-/// waiting so headless CLIs never hang reading terminal input.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct StdProcessRunner;
+/// Pipes `stdin`, captures `stdout` and `stderr`, enforces a bounded per-process
+/// wall-clock timeout driven by its injected [`ClockPort`], and closes `stdin`
+/// before waiting so headless CLIs never hang reading terminal input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StdProcessRunner<C = SystemClock> {
+    clock: C,
+    timeout: CliTimeoutSecs,
+}
 
-impl StdProcessRunner {
-    /// Construct a new [`StdProcessRunner`].
+impl Default for StdProcessRunner<SystemClock> {
     #[inline]
-    #[must_use]
-    pub const fn new() -> Self {
-        Self
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-impl ProcessRunner for StdProcessRunner {
+impl StdProcessRunner<SystemClock> {
+    /// Construct a new [`StdProcessRunner`] using [`SystemClock`] and [`CliTimeoutSecs::DEFAULT`].
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { clock: SystemClock::new(), timeout: CliTimeoutSecs::DEFAULT }
+    }
+}
+
+impl<C> StdProcessRunner<C> {
+    /// Construct a [`StdProcessRunner`] with an explicit [`ClockPort`] and [`CliTimeoutSecs::DEFAULT`].
+    #[inline]
+    #[must_use]
+    pub const fn with_clock(clock: C) -> Self {
+        Self { clock, timeout: CliTimeoutSecs::DEFAULT }
+    }
+
+    /// Construct a [`StdProcessRunner`] with an explicit [`ClockPort`] and wall-clock timeout.
+    #[inline]
+    #[must_use]
+    pub const fn with_clock_and_timeout(clock: C, timeout: CliTimeoutSecs) -> Self {
+        Self { clock, timeout }
+    }
+
+    /// Override the bounded wall-clock timeout enforced by this runner.
+    #[inline]
+    #[must_use]
+    pub const fn with_timeout(mut self, timeout: CliTimeoutSecs) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Return the configured bounded wall-clock timeout.
+    #[inline]
+    #[must_use]
+    pub const fn timeout(&self) -> CliTimeoutSecs {
+        self.timeout
+    }
+
+    /// Borrow the injected [`ClockPort`].
+    #[inline]
+    #[must_use]
+    pub const fn clock(&self) -> &C {
+        &self.clock
+    }
+}
+
+impl<C: ClockPort + Clone + Send + 'static> ProcessRunner for StdProcessRunner<C> {
     fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
-        let mut handle = self.spawn(spec)?;
+        self.run_with_timeout(spec, self.timeout)
+    }
+
+    fn run_with_timeout(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+    ) -> Result<ProcessOutput, ProcessError> {
+        let effective = if timeout < self.timeout { timeout } else { self.timeout };
+        let mut handle = self.spawn_with_timeout(spec, effective)?;
         let mut yields = 0u8;
         loop {
             if let Some(output) = handle.try_wait()? {
@@ -1328,7 +1515,7 @@ impl ProcessRunner for StdProcessRunner {
                 yields += 1;
                 thread::yield_now();
             } else {
-                thread::sleep(Duration::from_millis(1));
+                self.clock.sleep(Duration::from_millis(1));
             }
         }
     }
@@ -1338,15 +1525,15 @@ impl ProcessRunner for StdProcessRunner {
 ///
 /// Drains `stdout` and `stderr` on background threads into bounded buffers
 /// capped at [`MAX_PROCESS_OUTPUT_BYTES`] to prevent OS pipe-buffer deadlocks
-/// and unbounded buffer growth, polls both exit status and pipe completion
+/// and unbounded buffer growth, enforces its bounded wall-clock deadline via
+/// its injected [`ClockPort`], polls both exit status and pipe completion
 /// without blocking via [`SpawnedProcess::try_wait`], and terminates plus
-/// reaps the child process (detaching streams cleanly) on
-/// [`SpawnedProcess::kill`] or drop.
-pub struct StdSpawnedProcess {
-    inner: ManagedProcess<Child>,
+/// reaps the child process group on [`SpawnedProcess::kill`] or drop.
+pub struct StdSpawnedProcess<C: ClockPort = SystemClock> {
+    inner: ManagedProcess<Child, C>,
 }
 
-impl fmt::Debug for StdSpawnedProcess {
+impl<C: ClockPort> fmt::Debug for StdSpawnedProcess<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StdSpawnedProcess")
             .field("active", &self.inner.is_active())
@@ -1354,7 +1541,7 @@ impl fmt::Debug for StdSpawnedProcess {
     }
 }
 
-impl SpawnedProcess for StdSpawnedProcess {
+impl<C: ClockPort + Send> SpawnedProcess for StdSpawnedProcess<C> {
     fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
         self.inner.try_wait()
     }
@@ -1364,16 +1551,25 @@ impl SpawnedProcess for StdSpawnedProcess {
     }
 }
 
-impl Drop for StdSpawnedProcess {
+impl<C: ClockPort> Drop for StdSpawnedProcess<C> {
     fn drop(&mut self) {
         drop(self.inner.kill());
     }
 }
 
-impl ProcessSpawner for StdProcessRunner {
-    type Handle = StdSpawnedProcess;
+impl<C: ClockPort + Clone + Send + 'static> ProcessSpawner for StdProcessRunner<C> {
+    type Handle = StdSpawnedProcess<C>;
 
     fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+        self.spawn_with_timeout(spec, self.timeout)
+    }
+
+    fn spawn_with_timeout(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+    ) -> Result<Self::Handle, ProcessError> {
+        let effective = if timeout < self.timeout { timeout } else { self.timeout };
         let mut command = build_std_command(spec);
         let mut child = command.spawn().map_err(|err| ProcessError::SpawnFailed {
             program: spec.program.as_str().to_owned(),
@@ -1411,6 +1607,8 @@ impl ProcessSpawner for StdProcessRunner {
             None => None,
         };
 
+        let deadline = self.clock.now().saturating_add_millis(effective.as_millis());
+
         Ok(StdSpawnedProcess {
             inner: ManagedProcess {
                 lifecycle: Some(ActiveChild::Running(child)),
@@ -1419,7 +1617,10 @@ impl ProcessSpawner for StdProcessRunner {
                     stdout: stdout_state,
                     stderr: stderr_state,
                 },
-                post_exit_grace: POST_EXIT_STREAM_DRAIN_GRACE,
+                clock: self.clock.clone(),
+                deadline,
+                timeout: effective,
+                post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
             },
         })
     }
@@ -1535,6 +1736,24 @@ impl<R: ProcessRunner + Clone + Send + 'static> ProcessSpawner for ThreadedProce
     type Handle = ThreadedProcessHandle;
 
     fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+        self.spawn_inner(spec, None)
+    }
+
+    fn spawn_with_timeout(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+    ) -> Result<Self::Handle, ProcessError> {
+        self.spawn_inner(spec, Some(timeout))
+    }
+}
+
+impl<R: ProcessRunner + Clone + Send + 'static> ThreadedProcessSpawner<R> {
+    fn spawn_inner(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: Option<CliTimeoutSecs>,
+    ) -> Result<ThreadedProcessHandle, ProcessError> {
         let mut runner = self.runner.prepare_threaded(spec);
         let owned_spec = spec.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -1548,10 +1767,23 @@ impl<R: ProcessRunner + Clone + Send + 'static> ProcessSpawner for ThreadedProce
                 if cancelled_worker.load(AtomicOrdering::Acquire) {
                     return;
                 }
-                let outcome = match runner.run_cancellable(&owned_spec, &cancelled_worker) {
-                    Ok(Some(output)) => Ok(output),
-                    Ok(None) => return,
-                    Err(err) => Err(err),
+                let outcome = match timeout {
+                    Some(limit) => {
+                        match runner.run_cancellable_with_timeout(
+                            &owned_spec,
+                            limit,
+                            &cancelled_worker,
+                        ) {
+                            Ok(Some(output)) => Ok(output),
+                            Ok(None) => return,
+                            Err(err) => Err(err),
+                        }
+                    }
+                    None => match runner.run_cancellable(&owned_spec, &cancelled_worker) {
+                        Ok(Some(output)) => Ok(output),
+                        Ok(None) => return,
+                        Err(err) => Err(err),
+                    },
                 };
                 if !cancelled_worker.load(AtomicOrdering::Acquire) {
                     drop(tx.send(outcome));
@@ -1652,6 +1884,17 @@ impl<R: ProcessRunner> ProcessRunner for Arc<Mutex<R>> {
         guard.run(spec)
     }
 
+    fn run_with_timeout(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+    ) -> Result<ProcessOutput, ProcessError> {
+        let mut guard = self.lock().map_err(|_| {
+            ProcessError::IoFailed("shared process runner lock poisoned".to_owned())
+        })?;
+        guard.run_with_timeout(spec, timeout)
+    }
+
     fn run_cancellable(
         &mut self,
         spec: &CommandSpec,
@@ -1668,6 +1911,24 @@ impl<R: ProcessRunner> ProcessRunner for Arc<Mutex<R>> {
         }
         guard.run_cancellable(spec, cancelled)
     }
+
+    fn run_cancellable_with_timeout(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<ProcessOutput>, ProcessError> {
+        if cancelled.load(AtomicOrdering::Acquire) {
+            return Ok(None);
+        }
+        let mut guard = self.lock().map_err(|_| {
+            ProcessError::IoFailed("shared process runner lock poisoned".to_owned())
+        })?;
+        if cancelled.load(AtomicOrdering::Acquire) {
+            return Ok(None);
+        }
+        guard.run_cancellable_with_timeout(spec, timeout, cancelled)
+    }
 }
 
 #[cfg(test)]
@@ -1678,11 +1939,14 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use symbiote_runtime::{ClockPort, ManualClock, MonotonicInstant};
+
     use super::{
-        CommandArgs, CommandSpec, CommandStdin, ExitCode, FailedProcessExit, FakeProcessRunner,
-        MAX_COMMAND_ARGS, MAX_COMMAND_STDIN_BYTES, MAX_PROCESS_OUTPUT_BYTES, NonZeroExitCode,
-        ProcessError, ProcessExit, ProcessOutput, ProcessRunner, ProcessSpawner, ProgramName,
-        SpawnedProcess, StdProcessRunner, ThreadedProcessSpawner, WorkingDir,
+        CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, DEFAULT_CLI_TIMEOUT_SECS, ExitCode,
+        FailedProcessExit, FakeProcessRunner, MAX_CLI_TIMEOUT_SECS, MAX_COMMAND_ARGS,
+        MAX_COMMAND_STDIN_BYTES, MAX_PROCESS_OUTPUT_BYTES, NonZeroExitCode, ProcessError,
+        ProcessExit, ProcessOutput, ProcessRunner, ProcessSpawner, ProgramName, SpawnedProcess,
+        StdProcessRunner, ThreadedProcessSpawner, WorkingDir,
     };
 
     fn poll_until_done<H: SpawnedProcess>(
@@ -1887,6 +2151,39 @@ mod tests {
         }
     }
 
+    mod cli_timeout_secs {
+        use core::num::NonZeroU16;
+
+        use super::*;
+
+        #[test]
+        fn enforces_domain_bounds_and_default() {
+            assert_eq!(CliTimeoutSecs::DEFAULT.as_u16(), DEFAULT_CLI_TIMEOUT_SECS);
+            assert_eq!(CliTimeoutSecs::default(), CliTimeoutSecs::DEFAULT);
+
+            let too_big = NonZeroU16::new(MAX_CLI_TIMEOUT_SECS + 1)
+                .map(CliTimeoutSecs::try_new)
+                .is_some_and(|res| res.is_err());
+            assert!(too_big);
+
+            let min = NonZeroU16::new(1).and_then(|nz| CliTimeoutSecs::try_new(nz).ok());
+            let max = NonZeroU16::new(MAX_CLI_TIMEOUT_SECS)
+                .and_then(|nz| CliTimeoutSecs::try_new(nz).ok());
+            assert_eq!(min.map(CliTimeoutSecs::as_millis), Some(1_000));
+            assert_eq!(min.map(CliTimeoutSecs::as_duration), Some(Duration::from_secs(1)));
+            assert_eq!(max.map(CliTimeoutSecs::as_u16), Some(MAX_CLI_TIMEOUT_SECS));
+
+            let serialized = serde_json::to_string(&CliTimeoutSecs::DEFAULT);
+            assert_eq!(serialized.ok().as_deref(), Some("300"));
+            let roundtrip: Result<CliTimeoutSecs, _> = serde_json::from_str("45");
+            assert_eq!(roundtrip.ok().map(CliTimeoutSecs::as_u16), Some(45));
+            let invalid: Result<CliTimeoutSecs, _> = serde_json::from_str("0");
+            assert!(invalid.is_err());
+            let too_large: Result<CliTimeoutSecs, _> = serde_json::from_str("3601");
+            assert!(too_large.is_err());
+        }
+    }
+
     mod process_error {
         use super::*;
 
@@ -1898,6 +2195,7 @@ mod tests {
                     detail: "not found".to_owned(),
                 },
                 ProcessError::IoFailed("broken pipe".to_owned()),
+                ProcessError::TimedOut { timeout: CliTimeoutSecs::DEFAULT },
                 ProcessError::NoScriptedResponse,
             ];
             for err in variants {
@@ -1916,7 +2214,19 @@ mod tests {
 
             #[test]
             fn constructs_default_runner() {
-                assert_eq!(StdProcessRunner::new(), StdProcessRunner);
+                let runner = StdProcessRunner::new();
+                assert_eq!(runner, StdProcessRunner::default());
+                assert_eq!(runner.timeout(), CliTimeoutSecs::DEFAULT);
+
+                let custom = runner.with_timeout(CliTimeoutSecs::const_new::<15>());
+                assert_eq!(custom.timeout(), CliTimeoutSecs::const_new::<15>());
+
+                let manual = StdProcessRunner::with_clock_and_timeout(
+                    ManualClock::new(),
+                    CliTimeoutSecs::const_new::<5>(),
+                );
+                assert_eq!(manual.timeout(), CliTimeoutSecs::const_new::<5>());
+                assert_eq!(manual.clock().now(), MonotonicInstant::ZERO);
             }
         }
 
@@ -2665,7 +2975,7 @@ mod tests {
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
                 use super::super::super::{
-                    ActiveChild, ManagedProcess, OutputStreamSlot, POST_EXIT_STREAM_DRAIN_GRACE,
+                    ActiveChild, ManagedProcess, OutputStreamSlot, POST_EXIT_STREAM_DRAIN_GRACE_MS,
                     StreamSlots,
                 };
 
@@ -2685,7 +2995,10 @@ mod tests {
                         stdout: Some(OutputStreamSlot::ready_ok(b"preserved-stdout".to_vec())),
                         stderr: Some(OutputStreamSlot::ready_ok(b"preserved-stderr".to_vec())),
                     },
-                    post_exit_grace: POST_EXIT_STREAM_DRAIN_GRACE,
+                    clock: ManualClock::new(),
+                    deadline: MonotonicInstant::from_millis(60_000),
+                    timeout: CliTimeoutSecs::DEFAULT,
+                    post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
                 };
 
                 assert!(matches!(
@@ -2713,7 +3026,7 @@ mod tests {
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
                 use super::super::super::{
-                    ActiveChild, ManagedProcess, OutputStreamSlot, POST_EXIT_STREAM_DRAIN_GRACE,
+                    ActiveChild, ManagedProcess, OutputStreamSlot, POST_EXIT_STREAM_DRAIN_GRACE_MS,
                     StreamSlots,
                 };
 
@@ -2733,7 +3046,10 @@ mod tests {
                         stdout: Some(OutputStreamSlot::ready_ok(b"real-stdout".to_vec())),
                         stderr: Some(OutputStreamSlot::ready_ok(b"real-stderr".to_vec())),
                     },
-                    post_exit_grace: POST_EXIT_STREAM_DRAIN_GRACE,
+                    clock: ManualClock::new(),
+                    deadline: MonotonicInstant::from_millis(60_000),
+                    timeout: CliTimeoutSecs::DEFAULT,
+                    post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
                 };
 
                 assert!(matches!(
@@ -2760,7 +3076,7 @@ mod tests {
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
                 use super::super::super::{
-                    ActiveChild, ManagedProcess, POST_EXIT_STREAM_DRAIN_GRACE, StreamSlots,
+                    ActiveChild, ManagedProcess, POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlots,
                     kill_and_reap,
                 };
 
@@ -2776,7 +3092,10 @@ mod tests {
                 let mut managed = ManagedProcess {
                     lifecycle: Some(ActiveChild::Running(child)),
                     streams: StreamSlots { stdin: None, stdout: None, stderr: None },
-                    post_exit_grace: POST_EXIT_STREAM_DRAIN_GRACE,
+                    clock: ManualClock::new(),
+                    deadline: MonotonicInstant::from_millis(60_000),
+                    timeout: CliTimeoutSecs::DEFAULT,
+                    post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
                 };
 
                 assert_eq!(managed.kill(), Ok(()));
@@ -2803,7 +3122,7 @@ mod tests {
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
                 use super::super::super::{
-                    ActiveChild, ManagedProcess, OutputStreamSlot, POST_EXIT_STREAM_DRAIN_GRACE,
+                    ActiveChild, ManagedProcess, OutputStreamSlot, POST_EXIT_STREAM_DRAIN_GRACE_MS,
                     StreamSlots,
                 };
 
@@ -2825,7 +3144,10 @@ mod tests {
                         )),
                         stderr: None,
                     },
-                    post_exit_grace: POST_EXIT_STREAM_DRAIN_GRACE,
+                    clock: ManualClock::new(),
+                    deadline: MonotonicInstant::from_millis(60_000),
+                    timeout: CliTimeoutSecs::DEFAULT,
+                    post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
                 };
 
                 // Stream overflow triggers cleanup kill, which fails -> handle MUST stay active.
@@ -2850,7 +3172,7 @@ mod tests {
                 use std::sync::mpsc;
 
                 use super::super::super::{
-                    ActiveChild, ManagedProcess, OutputStreamSlot, POST_EXIT_STREAM_DRAIN_GRACE,
+                    ActiveChild, ManagedProcess, OutputStreamSlot, POST_EXIT_STREAM_DRAIN_GRACE_MS,
                     StreamSlot, StreamSlots,
                 };
 
@@ -2870,7 +3192,10 @@ mod tests {
                         stdout: Some(OutputStreamSlot::ready_ok(b"ok".to_vec())),
                         stderr: None,
                     },
-                    post_exit_grace: POST_EXIT_STREAM_DRAIN_GRACE,
+                    clock: ManualClock::new(),
+                    deadline: MonotonicInstant::from_millis(60_000),
+                    timeout: CliTimeoutSecs::DEFAULT,
+                    post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
                 };
                 assert!(matches!(
                     managed_err.try_wait(),
@@ -2893,7 +3218,10 @@ mod tests {
                         stdout: Some(OutputStreamSlot::ready_ok(b"ok".to_vec())),
                         stderr: None,
                     },
-                    post_exit_grace: Duration::ZERO,
+                    clock: ManualClock::new(),
+                    deadline: MonotonicInstant::from_millis(60_000),
+                    timeout: CliTimeoutSecs::DEFAULT,
+                    post_exit_grace_ms: 0,
                 };
                 assert!(matches!(
                     managed_pending.try_wait(),
@@ -2910,7 +3238,7 @@ mod tests {
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
                 use super::super::super::{
-                    ActiveChild, ManagedProcess, OutputStreamSlot, POST_EXIT_STREAM_DRAIN_GRACE,
+                    ActiveChild, ManagedProcess, OutputStreamSlot, POST_EXIT_STREAM_DRAIN_GRACE_MS,
                     StreamSlots,
                 };
 
@@ -2932,7 +3260,10 @@ mod tests {
                         )),
                         stderr: None,
                     },
-                    post_exit_grace: POST_EXIT_STREAM_DRAIN_GRACE,
+                    clock: ManualClock::new(),
+                    deadline: MonotonicInstant::from_millis(60_000),
+                    timeout: CliTimeoutSecs::DEFAULT,
+                    post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
                 };
 
                 // First try_wait fails stream + EPERM kill while child is still alive -> stays active.
@@ -2952,7 +3283,7 @@ mod tests {
                 use std::io;
 
                 use super::super::super::{
-                    ActiveChild, ManagedChild, ManagedProcess, POST_EXIT_STREAM_DRAIN_GRACE,
+                    ActiveChild, ManagedChild, ManagedProcess, POST_EXIT_STREAM_DRAIN_GRACE_MS,
                     StreamSlots,
                 };
 
@@ -2978,7 +3309,10 @@ mod tests {
                 let mut managed = ManagedProcess {
                     lifecycle: Some(ActiveChild::Running(ReapFailsOnce { reap_failed: false })),
                     streams: StreamSlots { stdin: None, stdout: None, stderr: None },
-                    post_exit_grace: POST_EXIT_STREAM_DRAIN_GRACE,
+                    clock: ManualClock::new(),
+                    deadline: MonotonicInstant::from_millis(60_000),
+                    timeout: CliTimeoutSecs::DEFAULT,
+                    post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
                 };
                 assert!(matches!(
                     managed.kill(),
@@ -2987,6 +3321,132 @@ mod tests {
                 assert!(managed.is_active());
                 assert_eq!(managed.kill(), Ok(()));
                 assert!(!managed.is_active());
+            }
+
+            #[test]
+            fn manual_clock_enforces_exact_wall_clock_deadline_without_sleeping() {
+                use std::collections::VecDeque;
+                use std::io;
+                use std::sync::atomic::{AtomicUsize, Ordering};
+
+                use super::super::super::{
+                    ActiveChild, ManagedProcess, POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlots,
+                };
+
+                let clock = Arc::new(ManualClock::new());
+                let wait_calls = Arc::new(AtomicUsize::new(0));
+                let timeout = CliTimeoutSecs::const_new::<2>();
+                let child = FakeManagedChild {
+                    try_wait_outcomes: VecDeque::from([Ok(None), Ok(None)]),
+                    kill_outcomes: VecDeque::from([Ok(())]),
+                    wait_calls: Arc::clone(&wait_calls),
+                };
+                let mut managed = ManagedProcess {
+                    lifecycle: Some(ActiveChild::Running(child)),
+                    streams: StreamSlots { stdin: None, stdout: None, stderr: None },
+                    clock: Arc::clone(&clock),
+                    deadline: clock.now().saturating_add_millis(timeout.as_millis()),
+                    timeout,
+                    post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                };
+
+                assert_eq!(clock.advance_millis(1_999), MonotonicInstant::from_millis(1_999));
+                assert_eq!(managed.try_wait(), Ok(None));
+                assert!(managed.is_active());
+                assert_eq!(wait_calls.load(Ordering::Acquire), 0);
+
+                assert_eq!(clock.advance_millis(1), MonotonicInstant::from_millis(2_000));
+                assert_eq!(managed.try_wait(), Err(ProcessError::TimedOut { timeout }));
+                assert!(!managed.is_active());
+                assert_eq!(wait_calls.load(Ordering::Acquire), 1);
+
+                // When timeout cleanup kill fails, handle remains active so caller can retry kill.
+                let clock2 = Arc::new(ManualClock::new());
+                let wait_calls2 = Arc::new(AtomicUsize::new(0));
+                let child2 = FakeManagedChild {
+                    try_wait_outcomes: VecDeque::from([Ok(None)]),
+                    kill_outcomes: VecDeque::from([
+                        Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")),
+                        Ok(()),
+                    ]),
+                    wait_calls: Arc::clone(&wait_calls2),
+                };
+                let mut managed2 = ManagedProcess {
+                    lifecycle: Some(ActiveChild::Running(child2)),
+                    streams: StreamSlots { stdin: None, stdout: None, stderr: None },
+                    clock: Arc::clone(&clock2),
+                    deadline: clock2.now().saturating_add_millis(timeout.as_millis()),
+                    timeout,
+                    post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                };
+                assert_eq!(
+                    clock2.advance_millis(timeout.as_millis()),
+                    MonotonicInstant::from_millis(timeout.as_millis())
+                );
+                assert_eq!(managed2.try_wait(), Err(ProcessError::TimedOut { timeout }));
+                assert!(managed2.is_active());
+                assert_eq!(managed2.kill(), Ok(()));
+                assert!(!managed2.is_active());
+                assert_eq!(wait_calls2.load(Ordering::Acquire), 1);
+            }
+
+            #[test]
+            fn kills_hung_child_and_descendant_group_when_wall_clock_timeout_expires() {
+                use std::fs;
+                use std::process::Command;
+
+                let timeout = CliTimeoutSecs::const_new::<1>();
+                let mut runner = StdProcessRunner::new().with_timeout(timeout);
+                let marker_file = std::env::temp_dir()
+                    .join(format!("symbiote-timeout-descendant-pid-{}", std::process::id()));
+                drop(fs::remove_file(&marker_file));
+
+                let script = format!("sleep 30 & echo $! > '{}'; wait", marker_file.display());
+                let checked = sample_spec("/bin/sh", &["-c", &script], "").map(|spec| {
+                    let started = Instant::now();
+                    let run_out = runner.run(&spec);
+                    assert!(
+                        started.elapsed() < Duration::from_secs(6),
+                        "StdProcessRunner::run hung past wall-clock timeout"
+                    );
+                    assert_eq!(run_out, Err(ProcessError::TimedOut { timeout }));
+
+                    if let Ok(pid_text) = fs::read_to_string(&marker_file)
+                        && let Ok(descendant_pid) = pid_text.trim().parse::<u32>()
+                    {
+                        // Give the kernel a brief window to reap the killed descendant.
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        let mut alive = true;
+                        while Instant::now() < deadline {
+                            let status = Command::new("/bin/kill")
+                                .env_clear()
+                                .args(["-0", &descendant_pid.to_string()])
+                                .status();
+                            if status.is_ok_and(|s| !s.success()) {
+                                alive = false;
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        assert!(
+                            !alive,
+                            "descendant PID {descendant_pid} survived wall-clock timeout group kill"
+                        );
+                    }
+
+                    // Also verify spawn_with_timeout enforces the tighter per-call timeout.
+                    let mut long_runner = StdProcessRunner::new();
+                    let spawned = long_runner.spawn_with_timeout(&spec, timeout);
+                    assert!(spawned.is_ok());
+                    if let Ok(mut handle) = spawned {
+                        let poll_started = Instant::now();
+                        let wait_out = poll_until_done(&mut handle, Duration::from_secs(6));
+                        assert!(poll_started.elapsed() < Duration::from_secs(6));
+                        assert_eq!(wait_out, Err(ProcessError::TimedOut { timeout }));
+                    }
+                });
+                drop(fs::remove_file(&marker_file));
+                assert_eq!(checked, Some(()));
             }
 
             #[test]
@@ -3446,9 +3906,31 @@ mod proptests {
     use proptest::prelude::*;
 
     use super::{
-        CommandArgs, CommandSpec, CommandStdin, ExitCode, FakeProcessRunner, ProcessError,
-        ProcessExit, ProcessOutput, ProcessRunner, ProgramName,
+        CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ExitCode, FakeProcessRunner,
+        MAX_CLI_TIMEOUT_SECS, ProcessError, ProcessExit, ProcessOutput, ProcessRunner, ProgramName,
     };
+
+    mod cli_timeout_secs {
+        use core::num::NonZeroU16;
+
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn accepts_only_bounded_range(raw in any::<u16>()) {
+                let parsed = NonZeroU16::new(raw).and_then(|nz| CliTimeoutSecs::try_new(nz).ok());
+                if (1..=MAX_CLI_TIMEOUT_SECS).contains(&raw) {
+                    prop_assert_eq!(parsed.map(CliTimeoutSecs::as_u16), Some(raw));
+                    prop_assert_eq!(
+                        parsed.map(CliTimeoutSecs::as_millis),
+                        Some(u64::from(raw) * 1_000)
+                    );
+                } else {
+                    prop_assert_eq!(parsed, None);
+                }
+            }
+        }
+    }
 
     mod program_name {
         use super::*;

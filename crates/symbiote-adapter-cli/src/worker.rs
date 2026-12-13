@@ -358,7 +358,9 @@ fn make_summary_detail(raw: &str) -> Option<CliFailureSummary> {
 fn diagnostic_from_process_error(err: &ProcessError) -> CliFailureDiagnostic {
     let kind = match err {
         ProcessError::SpawnFailed { .. } => CliFailureKind::SpawnFailed,
-        ProcessError::IoFailed(_) | ProcessError::NoScriptedResponse => CliFailureKind::PollFailed,
+        ProcessError::IoFailed(_)
+        | ProcessError::TimedOut { .. }
+        | ProcessError::NoScriptedResponse => CliFailureKind::PollFailed,
     };
     CliFailureDiagnostic::from_kind(kind, None)
 }
