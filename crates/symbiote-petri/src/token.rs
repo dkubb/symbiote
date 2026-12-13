@@ -10,12 +10,80 @@ pub trait GuardedToken<G> {
 
 /// Generic immutable colored `Token` carrying provenance, data reference, and guard tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct ColoredToken<R, D, G = GuardTag> {
     origin: R,
     data: D,
     tag: G,
+}
+
+#[cfg(feature = "serde")]
+impl<'de, R, D, G> serde::Deserialize<'de> for ColoredToken<R, D, G>
+where
+    R: serde::Deserialize<'de>,
+    D: serde::Deserialize<'de>,
+    G: serde::Deserialize<'de>,
+{
+    fn deserialize<De>(deserializer: De) -> Result<Self, De::Error>
+    where
+        De: serde::Deserializer<'de>,
+    {
+        struct ColoredTokenVisitor<R, D, G>(core::marker::PhantomData<(R, D, G)>);
+
+        impl<'de, R, D, G> serde::de::Visitor<'de> for ColoredTokenVisitor<R, D, G>
+        where
+            R: serde::Deserialize<'de>,
+            D: serde::Deserialize<'de>,
+            G: serde::Deserialize<'de>,
+        {
+            type Value = ColoredToken<R, D, G>;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a JSON object representing ColoredToken")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                const FIELDS: &[&str] = &["origin", "data", "tag"];
+                let mut origin: Option<R> = None;
+                let mut data: Option<D> = None;
+                let mut tag: Option<G> = None;
+
+                while let Some(key) = map.next_key::<alloc::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "origin" => {
+                            if origin.is_some() {
+                                return Err(serde::de::Error::duplicate_field("origin"));
+                            }
+                            origin = Some(map.next_value()?);
+                        }
+                        "data" => {
+                            if data.is_some() {
+                                return Err(serde::de::Error::duplicate_field("data"));
+                            }
+                            data = Some(map.next_value()?);
+                        }
+                        "tag" => {
+                            if tag.is_some() {
+                                return Err(serde::de::Error::duplicate_field("tag"));
+                            }
+                            tag = Some(map.next_value()?);
+                        }
+                        other => return Err(serde::de::Error::unknown_field(other, FIELDS)),
+                    }
+                }
+
+                let origin = origin.ok_or_else(|| serde::de::Error::missing_field("origin"))?;
+                let data = data.ok_or_else(|| serde::de::Error::missing_field("data"))?;
+                let tag = tag.ok_or_else(|| serde::de::Error::missing_field("tag"))?;
+                Ok(ColoredToken::new(origin, data, tag))
+            }
+        }
+
+        deserializer.deserialize_map(ColoredTokenVisitor(core::marker::PhantomData))
+    }
 }
 
 impl<R, D, G> ColoredToken<R, D, G> {

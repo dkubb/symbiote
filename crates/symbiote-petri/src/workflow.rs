@@ -371,21 +371,10 @@ where
     }
 }
 
-#[cfg(any(feature = "serde", feature = "schemars"))]
-#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
-#[cfg_attr(
-    feature = "serde",
-    serde(
-        deny_unknown_fields,
-        bound(deserialize = "A: serde::Deserialize<'de>, G: serde::Deserialize<'de> + Eq")
-    )
-)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "schemars", schemars(deny_unknown_fields))]
-#[cfg_attr(
-    not(feature = "serde"),
-    expect(dead_code, reason = "fields exist to derive JsonSchema when serde is disabled")
-)]
+#[cfg(feature = "schemars")]
+#[derive(schemars::JsonSchema)]
+#[schemars(deny_unknown_fields)]
+#[expect(dead_code, reason = "fields exist to derive JsonSchema for WorkflowNet")]
 struct RawWorkflowNet<A, G = GuardTag> {
     net: PetriNet<A, G>,
     entry: PlaceId,
@@ -403,8 +392,69 @@ where
     where
         D: serde::Deserializer<'de>,
     {
-        let raw = RawWorkflowNet::<A, G>::deserialize(deserializer)?;
-        Self::try_new(raw.net, raw.entry, raw.exit, raw.terminals).map_err(serde::de::Error::custom)
+        struct WorkflowNetVisitor<A, G>(core::marker::PhantomData<(A, G)>);
+
+        impl<'de, A, G> serde::de::Visitor<'de> for WorkflowNetVisitor<A, G>
+        where
+            A: serde::Deserialize<'de>,
+            G: serde::Deserialize<'de> + Eq,
+        {
+            type Value = WorkflowNet<A, G>;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a JSON object representing WorkflowNet")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                const FIELDS: &[&str] = &["net", "entry", "exit", "terminals"];
+                let mut net: Option<PetriNet<A, G>> = None;
+                let mut entry: Option<PlaceId> = None;
+                let mut exit: Option<PlaceId> = None;
+                let mut terminals: Option<Vec<PlaceId>> = None;
+
+                while let Some(key) = map.next_key::<alloc::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "net" => {
+                            if net.is_some() {
+                                return Err(serde::de::Error::duplicate_field("net"));
+                            }
+                            net = Some(map.next_value()?);
+                        }
+                        "entry" => {
+                            if entry.is_some() {
+                                return Err(serde::de::Error::duplicate_field("entry"));
+                            }
+                            entry = Some(map.next_value()?);
+                        }
+                        "exit" => {
+                            if exit.is_some() {
+                                return Err(serde::de::Error::duplicate_field("exit"));
+                            }
+                            exit = Some(map.next_value()?);
+                        }
+                        "terminals" => {
+                            if terminals.is_some() {
+                                return Err(serde::de::Error::duplicate_field("terminals"));
+                            }
+                            terminals = Some(map.next_value()?);
+                        }
+                        other => return Err(serde::de::Error::unknown_field(other, FIELDS)),
+                    }
+                }
+
+                let net = net.ok_or_else(|| serde::de::Error::missing_field("net"))?;
+                let entry = entry.ok_or_else(|| serde::de::Error::missing_field("entry"))?;
+                let exit = exit.ok_or_else(|| serde::de::Error::missing_field("exit"))?;
+                let terminals =
+                    terminals.ok_or_else(|| serde::de::Error::missing_field("terminals"))?;
+                WorkflowNet::try_new(net, entry, exit, terminals).map_err(serde::de::Error::custom)
+            }
+        }
+
+        deserializer.deserialize_map(WorkflowNetVisitor(core::marker::PhantomData))
     }
 }
 

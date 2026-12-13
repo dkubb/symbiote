@@ -2,39 +2,78 @@
 
 use crate::id::{GuardTag, PlaceId, PortKind};
 
-#[cfg(feature = "serde")]
-const fn default_none<G>() -> Option<G> {
-    None
-}
-
-#[cfg(feature = "serde")]
-fn deserialize_present_guard<'de, D, G>(deserializer: D) -> Result<Option<G>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    G: serde::Deserialize<'de>,
-{
-    G::deserialize(deserializer).map(Some)
-}
-
 /// Guarded input arc connecting a `Place` to a `Transition`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(
-    feature = "serde",
-    serde(deny_unknown_fields, bound(deserialize = "G: serde::Deserialize<'de>"))
-)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct InputPort<G = GuardTag> {
     place: PlaceId,
     kind: PortKind,
-    #[cfg_attr(
-        feature = "serde",
-        serde(
-            default = "default_none",
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "deserialize_present_guard"
-        )
-    )]
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     guard: Option<G>,
+}
+
+#[cfg(feature = "serde")]
+impl<'de, G> serde::Deserialize<'de> for InputPort<G>
+where
+    G: serde::Deserialize<'de>,
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct InputPortVisitor<G>(core::marker::PhantomData<G>);
+
+        impl<'de, G> serde::de::Visitor<'de> for InputPortVisitor<G>
+        where
+            G: serde::Deserialize<'de>,
+        {
+            type Value = InputPort<G>;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a JSON object representing InputPort")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                const FIELDS: &[&str] = &["place", "kind", "guard"];
+                let mut place: Option<PlaceId> = None;
+                let mut kind: Option<PortKind> = None;
+                let mut guard: Option<G> = None;
+
+                while let Some(key) = map.next_key::<alloc::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "place" => {
+                            if place.is_some() {
+                                return Err(serde::de::Error::duplicate_field("place"));
+                            }
+                            place = Some(map.next_value()?);
+                        }
+                        "kind" => {
+                            if kind.is_some() {
+                                return Err(serde::de::Error::duplicate_field("kind"));
+                            }
+                            kind = Some(map.next_value()?);
+                        }
+                        "guard" => {
+                            if guard.is_some() {
+                                return Err(serde::de::Error::duplicate_field("guard"));
+                            }
+                            guard = Some(map.next_value()?);
+                        }
+                        other => return Err(serde::de::Error::unknown_field(other, FIELDS)),
+                    }
+                }
+
+                let place = place.ok_or_else(|| serde::de::Error::missing_field("place"))?;
+                let kind = kind.ok_or_else(|| serde::de::Error::missing_field("kind"))?;
+                Ok(InputPort::new(place, kind, guard))
+            }
+        }
+
+        deserializer.deserialize_map(InputPortVisitor(core::marker::PhantomData))
+    }
 }
 
 impl<G> InputPort<G> {

@@ -484,21 +484,10 @@ const _: () = {
     assert!(MAX_TRANSITIONS == 256);
 };
 
-#[cfg(any(feature = "serde", feature = "schemars"))]
-#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
-#[cfg_attr(
-    feature = "serde",
-    serde(
-        deny_unknown_fields,
-        bound(deserialize = "A: serde::Deserialize<'de>, G: serde::Deserialize<'de> + Eq")
-    )
-)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "schemars", schemars(deny_unknown_fields))]
-#[cfg_attr(
-    not(feature = "serde"),
-    expect(dead_code, reason = "fields exist to derive JsonSchema when serde is disabled")
-)]
+#[cfg(feature = "schemars")]
+#[derive(schemars::JsonSchema)]
+#[schemars(deny_unknown_fields)]
+#[expect(dead_code, reason = "fields exist to derive JsonSchema for Transition")]
 struct RawTransition<A, G = GuardTag> {
     id: TransitionId,
     #[cfg_attr(feature = "schemars", schemars(length(min = 1, max = 64)))]
@@ -518,8 +507,68 @@ where
     where
         D: serde::Deserializer<'de>,
     {
-        let raw = RawTransition::<A, G>::deserialize(deserializer)?;
-        Self::try_new(raw.id, raw.inputs, raw.outputs, raw.body).map_err(serde::de::Error::custom)
+        struct TransitionVisitor<A, G>(core::marker::PhantomData<(A, G)>);
+
+        impl<'de, A, G> serde::de::Visitor<'de> for TransitionVisitor<A, G>
+        where
+            A: serde::Deserialize<'de>,
+            G: serde::Deserialize<'de> + Eq,
+        {
+            type Value = Transition<A, G>;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a JSON object representing Transition")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                const FIELDS: &[&str] = &["id", "inputs", "outputs", "body"];
+                let mut id: Option<TransitionId> = None;
+                let mut inputs: Option<Vec<InputPort<G>>> = None;
+                let mut outputs: Option<Vec<PlaceId>> = None;
+                let mut body: Option<TransitionBody<A, G>> = None;
+
+                while let Some(key) = map.next_key::<alloc::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "id" => {
+                            if id.is_some() {
+                                return Err(serde::de::Error::duplicate_field("id"));
+                            }
+                            id = Some(map.next_value()?);
+                        }
+                        "inputs" => {
+                            if inputs.is_some() {
+                                return Err(serde::de::Error::duplicate_field("inputs"));
+                            }
+                            inputs = Some(map.next_value()?);
+                        }
+                        "outputs" => {
+                            if outputs.is_some() {
+                                return Err(serde::de::Error::duplicate_field("outputs"));
+                            }
+                            outputs = Some(map.next_value()?);
+                        }
+                        "body" => {
+                            if body.is_some() {
+                                return Err(serde::de::Error::duplicate_field("body"));
+                            }
+                            body = Some(map.next_value()?);
+                        }
+                        other => return Err(serde::de::Error::unknown_field(other, FIELDS)),
+                    }
+                }
+
+                let id = id.ok_or_else(|| serde::de::Error::missing_field("id"))?;
+                let inputs = inputs.ok_or_else(|| serde::de::Error::missing_field("inputs"))?;
+                let outputs = outputs.ok_or_else(|| serde::de::Error::missing_field("outputs"))?;
+                let body = body.ok_or_else(|| serde::de::Error::missing_field("body"))?;
+                Transition::try_new(id, inputs, outputs, body).map_err(serde::de::Error::custom)
+            }
+        }
+
+        deserializer.deserialize_map(TransitionVisitor(core::marker::PhantomData))
     }
 }
 
@@ -547,21 +596,10 @@ where
     }
 }
 
-#[cfg(any(feature = "serde", feature = "schemars"))]
-#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
-#[cfg_attr(
-    feature = "serde",
-    serde(
-        deny_unknown_fields,
-        bound(deserialize = "A: serde::Deserialize<'de>, G: serde::Deserialize<'de> + Eq")
-    )
-)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "schemars", schemars(deny_unknown_fields))]
-#[cfg_attr(
-    not(feature = "serde"),
-    expect(dead_code, reason = "fields exist to derive JsonSchema when serde is disabled")
-)]
+#[cfg(feature = "schemars")]
+#[derive(schemars::JsonSchema)]
+#[schemars(deny_unknown_fields)]
+#[expect(dead_code, reason = "fields exist to derive JsonSchema for PetriNet")]
 struct RawPetriNet<A, G = GuardTag> {
     #[cfg_attr(feature = "schemars", schemars(length(min = 1, max = 256)))]
     places: Vec<PlaceId>,
@@ -579,8 +617,53 @@ where
     where
         D: serde::Deserializer<'de>,
     {
-        let raw = RawPetriNet::<A, G>::deserialize(deserializer)?;
-        Self::try_new(raw.places, raw.transitions).map_err(serde::de::Error::custom)
+        struct PetriNetVisitor<A, G>(core::marker::PhantomData<(A, G)>);
+
+        impl<'de, A, G> serde::de::Visitor<'de> for PetriNetVisitor<A, G>
+        where
+            A: serde::Deserialize<'de>,
+            G: serde::Deserialize<'de> + Eq,
+        {
+            type Value = PetriNet<A, G>;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a JSON object representing PetriNet")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                const FIELDS: &[&str] = &["places", "transitions"];
+                let mut places: Option<Vec<PlaceId>> = None;
+                let mut transitions: Option<Vec<Transition<A, G>>> = None;
+
+                while let Some(key) = map.next_key::<alloc::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "places" => {
+                            if places.is_some() {
+                                return Err(serde::de::Error::duplicate_field("places"));
+                            }
+                            places = Some(map.next_value()?);
+                        }
+                        "transitions" => {
+                            if transitions.is_some() {
+                                return Err(serde::de::Error::duplicate_field("transitions"));
+                            }
+                            transitions = Some(map.next_value()?);
+                        }
+                        other => return Err(serde::de::Error::unknown_field(other, FIELDS)),
+                    }
+                }
+
+                let places = places.ok_or_else(|| serde::de::Error::missing_field("places"))?;
+                let transitions =
+                    transitions.ok_or_else(|| serde::de::Error::missing_field("transitions"))?;
+                PetriNet::try_new(places, transitions).map_err(serde::de::Error::custom)
+            }
+        }
+
+        deserializer.deserialize_map(PetriNetVisitor(core::marker::PhantomData))
     }
 }
 

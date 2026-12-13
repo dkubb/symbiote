@@ -1168,3 +1168,79 @@ proptest! {
         }
     }
 }
+
+#[cfg(feature = "serde")]
+#[test]
+fn petri_serde_decoders_reject_positional_arrays_duplicates_and_unknown_fields() {
+    // Positional JSON arrays must fail closed on every Petri struct type.
+    assert!(serde_json::from_str::<InputPort<GuardTag>>(r#"[1,"dependency",null]"#).is_err());
+    assert!(serde_json::from_str::<ColoredToken<u64, String, GuardTag>>(r#"[1,"ctx",1]"#).is_err());
+    assert!(
+        serde_json::from_str::<Transition<String, GuardTag>>(
+            r#"[1,[{"place":1,"kind":"dependency"}],[2],{"Atomic":"work"}]"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<PetriNet<String, GuardTag>>(
+            r#"[[1,2],[{"id":1,"inputs":[{"place":1,"kind":"dependency"}],"outputs":[2],"body":{"Atomic":"work"}}]]"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<WorkflowNet<String, GuardTag>>(
+            r#"[{"places":[1,2],"transitions":[{"id":1,"inputs":[{"place":1,"kind":"dependency"}],"outputs":[2],"body":{"Atomic":"work"}}]},1,2,[]]"#
+        )
+        .is_err()
+    );
+
+    // Duplicate and unknown fields must fail closed on every Petri struct type.
+    assert!(
+        serde_json::from_str::<InputPort<GuardTag>>(r#"{"place":1,"place":1,"kind":"dependency"}"#)
+            .is_err()
+    );
+    assert!(
+        serde_json::from_str::<InputPort<GuardTag>>(
+            r#"{"place":1,"kind":"dependency","guard":1,"guard":1}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<InputPort<GuardTag>>(r#"{"place":1,"kind":"dependency","extra":1}"#)
+            .is_err()
+    );
+    assert!(
+        serde_json::from_str::<ColoredToken<u64, String, GuardTag>>(
+            r#"{"origin":1,"origin":1,"data":"x","tag":1}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<ColoredToken<u64, String, GuardTag>>(
+            r#"{"origin":1,"data":"x","tag":1,"extra":true}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<Transition<String, GuardTag>>(
+            r#"{"id":1,"id":1,"inputs":[{"place":1,"kind":"dependency"}],"outputs":[2],"body":{"Atomic":"a"}}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<PetriNet<String, GuardTag>>(
+            r#"{"places":[1,2],"places":[1,2],"transitions":[]}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<WorkflowNet<String, GuardTag>>(
+            r#"{"net":{"places":[1,2],"transitions":[{"id":1,"inputs":[{"place":1,"kind":"dependency"}],"outputs":[2],"body":{"Atomic":"a"}}]},"entry":1,"entry":1,"exit":2,"terminals":[]}"#
+        )
+        .is_err()
+    );
+
+    // Valid object wire form round-trips cleanly.
+    let valid_wf = r#"{"net":{"places":[1,2],"transitions":[{"id":1,"inputs":[{"place":1,"kind":"dependency"}],"outputs":[2],"body":{"Atomic":"a"}}]},"entry":1,"exit":2,"terminals":[]}"#;
+    assert!(serde_json::from_str::<WorkflowNet<String, GuardTag>>(valid_wf).is_ok());
+}
