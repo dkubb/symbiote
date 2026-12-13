@@ -718,6 +718,13 @@ tasks:
   git_base_revision: 0259cdf8dafc60f5ae9bd7085b67c66cd05391eb
   git_head_revision: fd555a3cb51eae8c9d30d94266cc132109381911
   evidence: 'HEAD fd555a3cb51eae8c9d30d94266cc132109381911: 7 atomic commits guarding all direct Coordinator commands against pending_report (@RT-19), idempotently redelivering outstanding CancelRequested on Coordinator::recover (@RT-21), and enforcing Verus-verified durable write-once SessionBinding across all 31 WorkerPort impls (@RT-22; symbiote-runtime 79 verified). cargo xtask ci, verus, deny, primitive-audit PASS with 0 siblings.'
+- id: T-BUG-COORD-RECOVERY-CODEX
+  title: Harden Coordinator recovery report-ordering, worker binding virginity, and SimWorker cancel
+  description: 'Codex Trailing Review Pass 15 follow-up on T-BUG-COORD-CMD-ORDER-AND-CANCEL: (1) check/re-seed worker.poll_durable_report() on Coordinator::recover and ensure_direct_command_ready so direct commands before the first recovered tick cannot overtake an unacknowledged durable worker report; (2) reconcile already-persisted CancelAcknowledged / terminal reports on recovery by acknowledging them on the worker instead of resubmitting against CancelObserved; (3) ensure worker_mut() replacement cannot bypass outstanding CancelRequested redelivery (redeliver idempotently before polling launches queued work); (4) reject bind_session on any unbound worker that already holds foreign dispatched/in-flight/buffered work across CLI, LLM, and Sim workers, and avoid dropping/destroying a foreign worker on mismatch (or expose non-consuming pre-check/return-on-mismatch); (5) fix SimWorker::send_cancel to honor cancellation on Submitted/Dispatched entries too (not only Running); (6) add per-run unique binding option or explicit SessionOriginDigest disambiguation for identical deterministic restarts and mirror RTI unit/proptest module paths + Serde proptests for SessionBinding/WorkerSessionSlot.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-BUG-COORD-CMD-ORDER-AND-CANCEL
 - id: T-BUG-SCHEMA-IDENTITY-AND-FEATURES
   title: Fix generic schemars schema_id collisions and isolated schemars-only Atlas build
   description: 'Astra Verin-Comparison Ledger (/private/tmp/symbiote-verin-ledger.5jVGLcFX): (1) delegate JsonSchema::schema_id() on all four generic manual impls (Pattern, WorkflowNet, PetriNet, Transition) to their parameterized raw types so (Pattern<String>, Pattern<u16>) never collide; (2) fix symbiote-atlas library compilation with --features schemars (without serde) and restore additionalProperties: false across all five schema object types under schemars-only; (3) ratchet isolated optional-feature library build checks (schemars-only, serde-only) into cargo xtask verify.'
