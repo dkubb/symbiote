@@ -1706,7 +1706,8 @@ fn collect_token_use_bindings(tokens: &[TokenTree]) -> Vec<SynUseBinding> {
                 {
                     let end = i + 1 + semi_rel;
                     let stmt_stream: TokenStream = tokens[i..=end].iter().cloned().collect();
-                    if let Ok(item_use) = syn::parse2::<syn::ItemUse>(stmt_stream) {
+                    let normalized = rewrite_dollar_crate_tokens(stmt_stream);
+                    if let Ok(item_use) = syn::parse2::<syn::ItemUse>(normalized) {
                         let is_exported = !matches!(item_use.vis, syn::Visibility::Inherited);
                         flatten_syn_use_tree(
                             &item_use.tree,
@@ -5059,6 +5060,35 @@ Ignore `[fake](missing.md)`.
             }
         ";
         assert_eq!(super::source_uses_verin_macros(dollar_crate_verin_alias), Ok(true));
+    }
+
+    #[test]
+    fn macro_transcriber_use_statements_normalize_dollar_crate() {
+        let dollar_crate_use_schema = "
+            pub mod defs { pub use schemars::JsonSchema as JS; }
+            macro_rules! impl_schema {
+                ($ty:ident) => {
+                    use $crate::defs as d;
+                    impl<T> d::JS for $ty<T> {}
+                };
+            }
+        ";
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(dollar_crate_use_schema),
+            Ok(Some(6))
+        );
+
+        let dollar_crate_use_verin = "
+            pub mod defs { pub use verin::domain as bounded; }
+            macro_rules! mk {
+                ($n:ident) => {
+                    use $crate::defs as d;
+                    #[d::bounded(1..=7)]
+                    pub struct $n(u8);
+                };
+            }
+        ";
+        assert_eq!(super::source_uses_verin_macros(dollar_crate_use_verin), Ok(true));
     }
 
     #[test]
