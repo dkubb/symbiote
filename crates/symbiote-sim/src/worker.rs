@@ -737,7 +737,10 @@ impl WorkerPort<String> for SimWorker {
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
         if self.unacked_report.as_ref().is_some_and(|report| report.job_id() == job)
             || self.ready_reports.iter().any(|report| report.job_id() == job)
-            || self.in_flight.iter().any(|entry| entry.job.job_id == job)
+            || self
+                .in_flight
+                .iter()
+                .any(|entry| entry.job.job_id == job && entry.phase != InFlightPhase::AwaitingRetry)
         {
             WorkerJobOwnership::Owned
         } else {
@@ -1001,6 +1004,58 @@ mod tests {
             rand_worker.send_cancel(JobId::const_new::<2>());
             assert!(rand_worker.step_delivery() >= 4);
             assert!(rand_worker.success_won_cancel_races() >= 1);
+        }
+
+        #[test]
+        fn job_ownership_releases_only_after_awaiting_retry_report_is_acknowledged() {
+            let profile = FaultProfile { in_doubt_pct: Percent::HUNDRED, ..FaultProfile::clean() };
+            let mut saw_retry_release = false;
+            let mut saw_reconcile_stay_owned = false;
+
+            for seed in 1_u64..=32 {
+                let mut worker = SimWorker::new(SimSeed(seed), profile);
+                let j1 = JobId::const_new::<1>();
+                assert_eq!(worker.job_ownership(j1), WorkerJobOwnership::Unknown);
+
+                assert_eq!(worker.dispatch(dispatched(1, 1, 1)), Ok(()));
+                assert_eq!(worker.job_ownership(j1), WorkerJobOwnership::Owned);
+
+                // Step 1: Dispatched -> InDoubt { will_retry }, emits WorkerReport::InDoubt.
+                assert_eq!(worker.step_delivery(), 1);
+                assert_eq!(worker.job_ownership(j1), WorkerJobOwnership::Owned);
+                assert!(matches!(worker.poll_durable_report(), Some(WorkerReport::InDoubt { .. })));
+                worker.acknowledge_report(j1);
+                // Still genuinely owned while in InDoubt phase.
+                assert_eq!(worker.job_ownership(j1), WorkerJobOwnership::Owned);
+
+                // Step 2: either RetryEvidence (-> AwaitingRetry) or Reconciled (-> Running).
+                assert_eq!(worker.step_delivery(), 1);
+                assert_eq!(worker.job_ownership(j1), WorkerJobOwnership::Owned);
+                let report = worker.poll_durable_report();
+                assert!(matches!(
+                    report,
+                    Some(WorkerReport::RetryEvidence { .. } | WorkerReport::Reconciled { .. })
+                ));
+                if matches!(report, Some(WorkerReport::RetryEvidence { .. })) {
+                    // Still Owned while RetryEvidence is unacknowledged.
+                    assert_eq!(worker.job_ownership(j1), WorkerJobOwnership::Owned);
+                    worker.acknowledge_report(j1);
+                    // Once acknowledged and parked in AwaitingRetry, ownership is released.
+                    assert_eq!(worker.job_ownership(j1), WorkerJobOwnership::Unknown);
+                    saw_retry_release = true;
+                } else {
+                    assert_eq!(worker.job_ownership(j1), WorkerJobOwnership::Owned);
+                    worker.acknowledge_report(j1);
+                    // Still Owned while Running.
+                    assert_eq!(worker.job_ownership(j1), WorkerJobOwnership::Owned);
+                    saw_reconcile_stay_owned = true;
+                }
+                if saw_retry_release && saw_reconcile_stay_owned {
+                    break;
+                }
+            }
+            assert!(saw_retry_release);
+            assert!(saw_reconcile_stay_owned);
         }
 
         mod register_context_outcome {

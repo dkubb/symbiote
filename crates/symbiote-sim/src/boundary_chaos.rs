@@ -2317,7 +2317,10 @@ impl WorkerPort<String> for AdversarialLoopWorker {
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
         if self.unacked_report.as_ref().is_some_and(|report| report.job_id() == job)
             || self.ready_reports.iter().any(|report| report.job_id() == job)
-            || self.in_flight.iter().any(|entry| entry.job.job_id == job)
+            || self
+                .in_flight
+                .iter()
+                .any(|entry| entry.job.job_id == job && entry.phase != LoopJobPhase::AwaitingRetry)
         {
             WorkerJobOwnership::Owned
         } else {
