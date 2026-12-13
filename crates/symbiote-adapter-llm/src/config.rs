@@ -144,13 +144,17 @@ fn validate_port(port_str: &str) -> Result<(), HttpSchemeError> {
     }
 }
 
+const MAX_DNS_LABEL_LEN: usize = 63;
+const MAX_DNS_HOSTNAME_LEN: usize = 253;
+
 fn validate_hostname(host: &str) -> Result<(), HttpSchemeError> {
     let trimmed = host.strip_suffix('.').unwrap_or(host);
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.len() > MAX_DNS_HOSTNAME_LEN {
         return Err(HttpSchemeError::InvalidHost);
     }
     for label in trimmed.split('.') {
         if label.is_empty()
+            || label.len() > MAX_DNS_LABEL_LEN
             || label.starts_with('-')
             || label.ends_with('-')
             || !label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
@@ -549,6 +553,45 @@ mod tests {
                         Err(HttpSchemeError::ContainsWhitespace)
                     );
                 }
+
+                #[test]
+                fn enforces_rfc_1035_dns_label_and_hostname_length_bounds() {
+                    assert_eq!(
+                        HttpScheme::check("https://example.com../v1"),
+                        Err(HttpSchemeError::InvalidHost)
+                    );
+                    assert_eq!(
+                        HttpScheme::check("https://.example.com/v1"),
+                        Err(HttpSchemeError::InvalidHost)
+                    );
+                    assert_eq!(
+                        HttpScheme::check("https://bad-/v1"),
+                        Err(HttpSchemeError::InvalidHost)
+                    );
+
+                    // RFC 1035 DNS label (<= 63) and total hostname (<= 253) bounds.
+                    let lbl63 = "a".repeat(63);
+                    let lbl64 = "a".repeat(64);
+                    assert_eq!(HttpScheme::check(&format!("https://{lbl63}/v1")), Ok(()));
+                    assert_eq!(
+                        HttpScheme::check(&format!("https://{lbl64}/v1")),
+                        Err(HttpSchemeError::InvalidHost)
+                    );
+                    let host_253 = format!("{lbl63}.{lbl63}.{lbl63}.{}", "b".repeat(61));
+                    let host_254 = format!("{lbl63}.{lbl63}.{lbl63}.{}", "b".repeat(62));
+                    assert_eq!(host_253.len(), 253);
+                    assert_eq!(host_254.len(), 254);
+                    assert_eq!(HttpScheme::check(&format!("https://{host_253}/v1")), Ok(()));
+                    assert_eq!(HttpScheme::check(&format!("https://{host_253}./v1")), Ok(()));
+                    assert_eq!(
+                        HttpScheme::check(&format!("https://{host_254}/v1")),
+                        Err(HttpSchemeError::InvalidHost)
+                    );
+                    assert_eq!(
+                        HttpScheme::check(&format!("https://{host_254}./v1")),
+                        Err(HttpSchemeError::InvalidHost)
+                    );
+                }
             }
         }
     }
@@ -889,6 +932,26 @@ mod proptests {
                             None => base,
                         };
                         prop_assert_eq!(HttpScheme::check(&url), Ok(()));
+                    }
+
+                    #[test]
+                    fn enforces_rfc_1035_label_and_hostname_length_bounds(
+                        label_len in 1usize..=80,
+                        tail_len in 55usize..=63,
+                        trailing_dot in any::<bool>(),
+                    ) {
+                        let single_label = "a".repeat(label_len);
+                        let single_url = format!("https://{single_label}/v1");
+                        prop_assert_eq!(HttpScheme::check(&single_url).is_ok(), label_len <= 63);
+                        prop_assert_eq!(EndpointUrl::try_new(single_url).is_ok(), label_len <= 63);
+
+                        let lbl63 = "a".repeat(63);
+                        let base_host = format!("{lbl63}.{lbl63}.{lbl63}.{}", "b".repeat(tail_len));
+                        let dot = if trailing_dot { "." } else { "" };
+                        let total_url = format!("https://{base_host}{dot}/v1");
+                        let expected_ok = base_host.len() <= 253;
+                        prop_assert_eq!(HttpScheme::check(&total_url).is_ok(), expected_ok);
+                        prop_assert_eq!(EndpointUrl::try_new(total_url).is_ok(), expected_ok);
                     }
                 }
             }
