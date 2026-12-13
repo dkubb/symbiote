@@ -668,3 +668,44 @@ fn transition_and_petri_net_schemas_enforce_constructor_array_bounds() {
     #[cfg(feature = "serde")]
     assert!(serde_json::from_value::<PetriNet<String, GuardTag>>(too_many_transitions).is_err());
 }
+
+#[test]
+fn colored_token_schema_and_deserialize_agree_on_required_option_fields() {
+    type OptToken = ColoredToken<Option<u64>, Option<String>, Option<GuardTag>>;
+    let schema = schemars::schema_for!(OptToken);
+
+    let accepted = [
+        json!({"origin": null, "data": null, "tag": null}),
+        json!({"origin": 1, "data": null, "tag": 2}),
+        json!({"origin": null, "data": "ctx", "tag": null}),
+        json!({"origin": 7, "data": "ctx", "tag": 1}),
+    ];
+    for candidate in &accepted {
+        assert!(validate_schema(&schema, candidate), "schema should accept {candidate}");
+        #[cfg(feature = "serde")]
+        {
+            let decoded = serde_json::from_value::<OptToken>(candidate.clone());
+            assert!(decoded.is_ok(), "deserialize should accept {candidate}");
+            if let Ok(tok) = decoded {
+                let reencoded = serde_json::to_value(&tok);
+                assert_eq!(reencoded.ok().as_ref(), Some(candidate));
+            }
+        }
+    }
+
+    let rejected = [
+        json!({}),
+        json!({"origin": 1, "data": "ctx"}),
+        json!({"origin": 1, "tag": 1}),
+        json!({"data": "ctx", "tag": 1}),
+        json!({"origin": null, "data": null, "tag": null, "extra": true}),
+    ];
+    for candidate in &rejected {
+        assert!(!validate_schema(&schema, candidate), "schema should reject {candidate}");
+        #[cfg(feature = "serde")]
+        assert!(
+            serde_json::from_value::<OptToken>(candidate.clone()).is_err(),
+            "deserialize should reject {candidate}"
+        );
+    }
+}

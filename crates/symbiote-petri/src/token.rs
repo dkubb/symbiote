@@ -125,16 +125,6 @@ impl<R, D, G: PartialEq> GuardedToken<G> for ColoredToken<R, D, G> {
 }
 
 #[cfg(feature = "schemars")]
-#[derive(schemars::JsonSchema)]
-#[schemars(deny_unknown_fields)]
-#[expect(dead_code, reason = "fields exist to derive JsonSchema for ColoredToken")]
-struct RawColoredToken<R, D, G = GuardTag> {
-    origin: R,
-    data: D,
-    tag: G,
-}
-
-#[cfg(feature = "schemars")]
 impl<R, D, G> schemars::JsonSchema for ColoredToken<R, D, G>
 where
     R: schemars::JsonSchema,
@@ -156,7 +146,19 @@ where
     }
 
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        RawColoredToken::<R, D, G>::json_schema(generator)
+        let origin_schema = generator.subschema_for::<R>();
+        let data_schema = generator.subschema_for::<D>();
+        let tag_schema = generator.subschema_for::<G>();
+        schemars::json_schema!({
+            "type": "object",
+            "properties": {
+                "origin": origin_schema,
+                "data": data_schema,
+                "tag": tag_schema,
+            },
+            "required": ["origin", "data", "tag"],
+            "additionalProperties": false,
+        })
     }
 }
 
@@ -260,6 +262,30 @@ mod tests {
                     );
                 }
             }
+
+            mod required_fields {
+                use alloc::string::String;
+                use serde_json::Value;
+
+                use crate::id::GuardTag;
+                use crate::token::ColoredToken;
+
+                #[test]
+                fn requires_all_three_fields_even_when_option_typed() {
+                    let schema = schemars::schema_for!(
+                        ColoredToken<Option<u64>, Option<String>, Option<GuardTag>>
+                    );
+                    let value = schema.as_value();
+                    assert_eq!(
+                        value.get("additionalProperties").and_then(Value::as_bool),
+                        Some(false)
+                    );
+                    assert_eq!(
+                        value.get("required"),
+                        Some(&serde_json::json!(["origin", "data", "tag"]))
+                    );
+                }
+            }
         }
     }
 }
@@ -307,6 +333,38 @@ mod proptests {
                         prop_assert_eq!(id1 == id2, (r1, d1, g1) == (r2, d2, g2));
                         prop_assert!(id1.starts_with("symbiote_petri::token::ColoredToken<"));
                         prop_assert!(id1.ends_with('>'));
+                    }
+                }
+            }
+
+            mod required_fields {
+                use alloc::string::String;
+                use proptest::prelude::*;
+                use serde_json::Value;
+
+                use crate::id::GuardTag;
+                use crate::token::ColoredToken;
+
+                proptest! {
+                    #[test]
+                    fn always_marks_origin_data_and_tag_required_and_closed(kind in 0u8..4) {
+                        let schema = match kind {
+                            0 => schemars::schema_for!(ColoredToken<u64, String, GuardTag>),
+                            1 => schemars::schema_for!(ColoredToken<Option<u64>, String, GuardTag>),
+                            2 => schemars::schema_for!(ColoredToken<u64, Option<String>, GuardTag>),
+                            _ => schemars::schema_for!(
+                                ColoredToken<Option<u64>, Option<String>, Option<GuardTag>>
+                            ),
+                        };
+                        let value = schema.as_value();
+                        prop_assert_eq!(
+                            value.get("additionalProperties").and_then(Value::as_bool),
+                            Some(false)
+                        );
+                        prop_assert_eq!(
+                            value.get("required"),
+                            Some(&serde_json::json!(["origin", "data", "tag"]))
+                        );
                     }
                 }
             }
