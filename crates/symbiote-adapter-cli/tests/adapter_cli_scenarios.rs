@@ -1583,10 +1583,11 @@ fn recover_rejects_retained_cli_worker_from_another_session_without_consuming_re
     assert_eq!(checked, Some(()));
 }
 
-/// Regression test (`T-BUG-WORKER-POLL-AND-IO-PARITY`, Astra Finding #7):
+/// Regression test (`T-BUG-WORKER-POLL-AND-IO-PARITY` + `BUG-008`):
 /// synchronous `CliWorkerPort` and concurrent `ConcurrentCliWorkerPort` must
 /// agree on exact `MAX_PROCESS_OUTPUT_BYTES` (4 MiB), `MAX_PROCESS_OUTPUT_BYTES + 1`
-/// overflow, and broken-pipe unread `stdin` delivery failure.
+/// overflow, clean exit `0` after early `BrokenPipe` on closed `stdin`, and
+/// non-zero exit after closed `stdin`.
 #[test]
 fn both_cli_worker_modes_require_delivered_stdin_and_bounded_output() {
     use symbiote_adapter_cli::MAX_PROCESS_OUTPUT_BYTES;
@@ -1661,14 +1662,15 @@ fn both_cli_worker_modes_require_delivered_stdin_and_bounded_output() {
         (
             "exact limit",
             "cat >/dev/null; dd if=/dev/zero bs=65536 count=64 >&2 2>/dev/null",
-            success,
+            success.clone(),
         ),
         (
             "overflow",
             "cat >/dev/null; dd if=/dev/zero bs=65536 count=64 >&2 2>/dev/null; printf x >&2",
             failure.clone(),
         ),
-        ("closed stdin", "exec 0<&-", failure),
+        ("closed stdin exit 0", "exec 0<&-", success),
+        ("closed stdin exit nonzero", "exec 0<&-; exit 7", failure),
     ] {
         let sync =
             run_one(CliWorkerPort::new(CliProviderConfig::codex(), LocalShell(script), Vec::new()));

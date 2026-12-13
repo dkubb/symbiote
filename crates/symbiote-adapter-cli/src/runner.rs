@@ -1072,6 +1072,25 @@ impl OutputStreamSlot {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StdinPoll {
+    Complete,
+    Pending,
+    BrokenPipe,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StreamPollStatus {
+    stdin: StdinPoll,
+    outputs_ready: bool,
+}
+
+impl StreamPollStatus {
+    const fn all_ready(self) -> bool {
+        !matches!(self.stdin, StdinPoll::Pending) && self.outputs_ready
+    }
+}
+
 struct StreamSlots {
     stdin: Option<StreamSlot<()>>,
     stdout: Option<OutputStreamSlot>,
@@ -1085,11 +1104,19 @@ impl StreamSlots {
         self.stderr = None;
     }
 
-    fn poll_all(&mut self) -> Result<bool, ProcessError> {
+    fn poll_all(&mut self) -> Result<StreamPollStatus, ProcessError> {
         let stdin_ready = poll_stream_slot(&mut self.stdin, "stdin")?;
-        if let Some(StreamSlot::Ready(Err(err))) = &self.stdin {
-            return Err(ProcessError::IoFailed(err.to_string()));
-        }
+        let stdin = if !stdin_ready {
+            StdinPoll::Pending
+        } else if let Some(StreamSlot::Ready(Err(err))) = &self.stdin {
+            if err.kind() == io::ErrorKind::BrokenPipe {
+                StdinPoll::BrokenPipe
+            } else {
+                return Err(ProcessError::IoFailed(err.to_string()));
+            }
+        } else {
+            StdinPoll::Complete
+        };
 
         let stdout_ready = match self.stdout.as_mut() {
             Some(slot) => slot.poll("stdout")?,
@@ -1100,7 +1127,7 @@ impl StreamSlots {
             None => true,
         };
 
-        Ok(stdin_ready && stdout_ready && stderr_ready)
+        Ok(StreamPollStatus { stdin, outputs_ready: stdout_ready && stderr_ready })
     }
 
     fn take_ready_outputs(&mut self) -> (Vec<u8>, Vec<u8>) {
@@ -1176,8 +1203,8 @@ impl<C: ManagedChild> ManagedProcess<C> {
             return Err(ProcessError::IoFailed("process handle already completed".to_owned()));
         };
 
-        let mut streams_ready = match self.streams.poll_all() {
-            Ok(ready) => ready,
+        let mut stream_status = match self.streams.poll_all() {
+            Ok(status) => status,
             Err(err) => {
                 match active {
                     ActiveChild::Running(child) => {
@@ -1206,9 +1233,9 @@ impl<C: ManagedChild> ManagedProcess<C> {
                 };
                 let exited_at = Instant::now();
                 *active = ActiveChild::Exited { exit, exited_at };
-                if !streams_ready {
-                    streams_ready = match self.streams.poll_all() {
-                        Ok(ready) => ready,
+                if !stream_status.all_ready() {
+                    stream_status = match self.streams.poll_all() {
+                        Ok(status) => status,
                         Err(err) => {
                             self.lifecycle = None;
                             self.streams.clear();
@@ -1221,8 +1248,17 @@ impl<C: ManagedChild> ManagedProcess<C> {
             ActiveChild::Exited { exit, exited_at } => (*exit, *exited_at),
         };
 
-        if !streams_ready && exited_at.elapsed() < self.post_exit_grace {
-            return Ok(None);
+        if !stream_status.all_ready() {
+            if exited_at.elapsed() < self.post_exit_grace {
+                return Ok(None);
+            }
+            if matches!(stream_status.stdin, StdinPoll::Pending) {
+                self.lifecycle = None;
+                self.streams.clear();
+                return Err(ProcessError::IoFailed(
+                    "stdin write did not complete before post-exit drain deadline".to_owned(),
+                ));
+            }
         }
 
         self.lifecycle = None;
@@ -2028,11 +2064,34 @@ mod tests {
                             }
 
                             let sync_broken = runner.run(&closed_stdin);
-                            assert!(matches!(sync_broken, Err(ProcessError::IoFailed(_))));
+                            assert_eq!(
+                                sync_broken,
+                                Ok(ProcessOutput {
+                                    exit: ProcessExit::SUCCESS,
+                                    stdout: "ok".to_owned(),
+                                    stderr: String::new(),
+                                })
+                            );
                             let conc_broken = runner
                                 .spawn(&closed_stdin)
                                 .and_then(|mut h| poll_until_done(&mut h, Duration::from_secs(10)));
-                            assert!(matches!(conc_broken, Err(ProcessError::IoFailed(_))));
+                            assert_eq!(conc_broken, sync_broken);
+
+                            // Non-zero exit with BrokenPipe preserves the child's exit code
+                            // rather than masking it as a BrokenPipe stream failure.
+                            if let Some(nonzero_broken) =
+                                sample_spec("/bin/sh", &["-c", "exec 0<&-; exit 7"], &big_stdin)
+                            {
+                                let out = runner.run(&nonzero_broken);
+                                assert_eq!(
+                                    out,
+                                    Ok(ProcessOutput {
+                                        exit: ProcessExit::Exited(ExitCode::const_new::<7>()),
+                                        stdout: String::new(),
+                                        stderr: String::new(),
+                                    })
+                                );
+                            }
                         });
                     assert_eq!(checked, Some(()));
                 }
@@ -2781,6 +2840,67 @@ mod tests {
                 assert_eq!(managed.kill(), Ok(()));
                 assert_eq!(wait_calls.load(Ordering::Acquire), 1);
                 assert!(!managed.is_active());
+            }
+
+            #[test]
+            fn stdin_non_broken_pipe_error_fails_and_pending_stdin_fails_at_drain_deadline() {
+                use std::collections::VecDeque;
+                use std::io;
+                use std::sync::atomic::AtomicUsize;
+                use std::sync::mpsc;
+
+                use super::super::super::{
+                    ActiveChild, ManagedProcess, OutputStreamSlot, POST_EXIT_STREAM_DRAIN_GRACE,
+                    StreamSlot, StreamSlots,
+                };
+
+                // Genuine non-BrokenPipe stdin error fails closed immediately.
+                let child_err = FakeManagedChild {
+                    try_wait_outcomes: VecDeque::from([Ok(Some(ProcessExit::SUCCESS))]),
+                    kill_outcomes: VecDeque::from([Ok(())]),
+                    wait_calls: Arc::new(AtomicUsize::new(0)),
+                };
+                let mut managed_err = ManagedProcess {
+                    lifecycle: Some(ActiveChild::Running(child_err)),
+                    streams: StreamSlots {
+                        stdin: Some(StreamSlot::Ready(Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "stdin EACCES",
+                        )))),
+                        stdout: Some(OutputStreamSlot::ready_ok(b"ok".to_vec())),
+                        stderr: None,
+                    },
+                    post_exit_grace: POST_EXIT_STREAM_DRAIN_GRACE,
+                };
+                assert!(matches!(
+                    managed_err.try_wait(),
+                    Err(ProcessError::IoFailed(ref detail)) if detail.contains("stdin EACCES")
+                ));
+                assert!(!managed_err.is_active());
+
+                // Pending stdin held open past post-exit drain deadline fails closed instead of
+                // discarding the incomplete write and returning success.
+                let (_tx, rx) = mpsc::sync_channel::<io::Result<()>>(1);
+                let child_pending = FakeManagedChild {
+                    try_wait_outcomes: VecDeque::from([Ok(Some(ProcessExit::SUCCESS))]),
+                    kill_outcomes: VecDeque::from([Ok(())]),
+                    wait_calls: Arc::new(AtomicUsize::new(0)),
+                };
+                let mut managed_pending = ManagedProcess {
+                    lifecycle: Some(ActiveChild::Running(child_pending)),
+                    streams: StreamSlots {
+                        stdin: Some(StreamSlot::Pending(rx)),
+                        stdout: Some(OutputStreamSlot::ready_ok(b"ok".to_vec())),
+                        stderr: None,
+                    },
+                    post_exit_grace: Duration::ZERO,
+                };
+                assert!(matches!(
+                    managed_pending.try_wait(),
+                    Err(ProcessError::IoFailed(ref detail))
+                        if detail.contains("stdin write did not complete")
+                ));
+                assert!(!managed_pending.is_active());
             }
 
             #[test]
