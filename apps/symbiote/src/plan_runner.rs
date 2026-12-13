@@ -631,7 +631,7 @@ pub fn compiled_binding_for_job(
 const fn default_failure_summary(reason: FailureKind) -> &'static str {
     match reason {
         FailureKind::CapabilityError => "target capability returned a runtime error",
-        FailureKind::ValidationRejected => "output failed validation rules",
+        FailureKind::ValidationRejected => "job rejected by validation rules",
         FailureKind::TimedOut => "execution exceeded timeout bound",
         FailureKind::Cancelled => "execution terminated due to cancellation",
     }
@@ -1985,11 +1985,15 @@ tasks:
                 let mut log = symbiote_event_log::EventLog::new();
 
                 // Every FailureKind emits fallback failure_class, diagnostic, and null exit_code.
-                for (seq, reason) in [
-                    (1u64, FailureKind::CapabilityError),
-                    (2u64, FailureKind::ValidationRejected),
-                    (3u64, FailureKind::TimedOut),
-                    (4u64, FailureKind::Cancelled),
+                for (seq, reason, expected_diag) in [
+                    (
+                        1u64,
+                        FailureKind::CapabilityError,
+                        "target capability returned a runtime error",
+                    ),
+                    (2u64, FailureKind::ValidationRejected, "job rejected by validation rules"),
+                    (3u64, FailureKind::TimedOut, "execution exceeded timeout bound"),
+                    (4u64, FailureKind::Cancelled, "execution terminated due to cancellation"),
                 ] {
                     let id = symbiote_event_log::EventId::try_new(1, seq).ok()?;
                     let accepted = log
@@ -2009,7 +2013,7 @@ tasks:
                     assert_eq!(val["event"], "job_failed");
                     assert_eq!(val["reason"], reason.as_str());
                     assert_eq!(val["failure_class"], reason.as_str());
-                    assert!(val["diagnostic"].as_str().is_some_and(|s| !s.is_empty()));
+                    assert_eq!(val["diagnostic"], expected_diag);
                     assert_eq!(val["exit_code"], Value::Null);
                 }
 
@@ -2947,6 +2951,54 @@ tasks:
                         ]
                     );
                 }
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn pre_dispatch_context_overflow_emits_neutral_validation_fallback_diagnostic() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("ctx-overflow-diag").ok()?;
+                let plan_path = tmp.write_plan("diamond.yaml", DIAMOND_PLAN_YAML)?;
+                let mut opts = base_options(plan_path);
+                opts.capacity = Capacity::const_new::<1>();
+
+                let big_a: Vec<String> = (0..140).map(|i| format!("a-{i}")).collect();
+                let big_b: Vec<String> = (0..140).map(|i| format!("b-{i}")).collect();
+                let mut runner = FakeProcessRunner::new();
+                runner.push_stdout(
+                    json!({
+                        "status": "SUCCESS",
+                        "structured_output": { "outcome": 1, "context_delta": big_a }
+                    })
+                    .to_string(),
+                );
+                runner.push_stdout(
+                    json!({
+                        "status": "SUCCESS",
+                        "structured_output": { "outcome": 1, "context_delta": big_b }
+                    })
+                    .to_string(),
+                );
+
+                let mut events = Vec::new();
+                let res = execute_plan_with_spawner(
+                    &opts,
+                    ThreadedProcessSpawner::new(runner),
+                    std::thread::sleep,
+                    |line| {
+                        if let Ok(val) = serde_json::from_str::<Value>(line) {
+                            events.push(val);
+                        }
+                    },
+                );
+                assert_eq!(res, Err(AppError::SessionHalted(HaltKind::Idle)));
+                let failed = events.iter().find(|ev| ev["event"] == "job_failed")?;
+                assert_eq!(failed["reason"], "validation_rejected");
+                assert_eq!(failed["failure_class"], "validation_rejected");
+                assert_eq!(failed["diagnostic"], "job rejected by validation rules");
+                assert_eq!(failed["exit_code"], Value::Null);
                 Some(())
             })();
             assert_eq!(checked, Some(()));
