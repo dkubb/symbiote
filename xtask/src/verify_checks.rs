@@ -5101,12 +5101,9 @@ fn check_verification_doc_verin_pin(
     if !docs_md.contains(VERIN_GIT_URL) {
         return Err(format!("`{}` must reference `{VERIN_GIT_URL}`", docs_path.display()));
     }
-    let short_rev = &expected_rev[..7];
-    if !contains_hex_bounded_token(docs_md, expected_rev)
-        && !contains_hex_bounded_token(docs_md, short_rev)
-    {
+    if !contains_hex_bounded_token(docs_md, expected_rev) {
         return Err(format!(
-            "`{}` does not reference pinned `verin` rev `{expected_rev}` (or `{short_rev}`)",
+            "`{}` does not reference exact pinned `verin` rev `{expected_rev}`",
             docs_path.display(),
         ));
     }
@@ -7403,12 +7400,18 @@ runs:
         dir.write("docs/verification.md", &docs_ok)?;
         assert_eq!(super::check_verin_pin_parity(&dir.path), Ok(()));
 
-        // 7-char short SHA prefix in docs/verification.md is also accepted when word-bounded.
+        // 7-char short SHA prefix alone in docs/verification.md must NOT pass.
         dir.write(
             "docs/verification.md",
             "# Verification\n\n- `https://github.com/dkubb/verin.git` rev `125026e`\n",
         )?;
-        assert_eq!(super::check_verin_pin_parity(&dir.path), Ok(()));
+        let short_doc_err = super::check_verin_pin_parity(&dir.path)
+            .err()
+            .ok_or_else(|| "expected short SHA in docs/verification.md to fail".to_owned())?;
+        assert!(
+            short_doc_err.contains("exact pinned `verin` rev"),
+            "unexpected error: {short_doc_err}"
+        );
 
         // 40-char SHA sharing the 7-char prefix but differing at the end must NOT pass.
         dir.write(
