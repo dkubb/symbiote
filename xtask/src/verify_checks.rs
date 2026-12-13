@@ -1286,311 +1286,440 @@ const MAX_SCOPE_FIXPOINT_ITERS: usize = 32;
 const MAX_SCOPE_MODULE_DEPTH: usize = 16;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct VerinScope {
+struct VerinNs {
     crates: BTreeSet<String>,
     preludes: BTreeSet<String>,
     attrs: BTreeSet<String>,
-    modules: BTreeMap<String, Self>,
+    mod_edges: BTreeMap<String, BTreeSet<usize>>,
 }
 
-impl VerinScope {
-    fn root() -> Self {
+impl VerinNs {
+    fn with_root_verin() -> Self {
         Self {
             crates: BTreeSet::from(["verin".to_owned()]),
             preludes: BTreeSet::new(),
             attrs: BTreeSet::new(),
-            modules: BTreeMap::new(),
+            mod_edges: BTreeMap::new(),
         }
     }
 
-    fn merge_from(&mut self, other: &Self, remaining_depth: usize) {
-        self.crates.extend(other.crates.iter().cloned());
-        self.preludes.extend(other.preludes.iter().cloned());
-        self.attrs.extend(other.attrs.iter().cloned());
-        if remaining_depth == 0 {
-            return;
+    fn insert_all_attrs(&mut self) -> bool {
+        let mut changed = false;
+        for &macro_name in VERIN_ATTR_MACROS {
+            changed |= self.attrs.insert(macro_name.to_owned());
         }
-        for (name, sub) in &other.modules {
-            self.modules.entry(name.clone()).or_default().merge_from(sub, remaining_depth - 1);
-        }
+        changed
     }
 
-    fn insert_module(&mut self, name: &str, sub: &Self) {
-        self.modules.entry(name.to_owned()).or_default().merge_from(sub, MAX_SCOPE_MODULE_DEPTH);
+    fn insert_mod_edge(&mut self, name: &str, target: usize) -> bool {
+        self.mod_edges.entry(name.to_owned()).or_default().insert(target)
     }
 
-    fn resolve_module_path<'a>(&'a self, path: &[&str]) -> Option<&'a Self> {
-        let mut current = self;
-        for &seg in path {
-            current = current.modules.get(seg)?;
+    fn merge_from(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        for item in &other.crates {
+            changed |= self.crates.insert(item.clone());
         }
-        Some(current)
-    }
-
-    fn apply_bindings(&mut self, bindings: &[SynUseBinding], ancestors: &[&Self]) {
-        for _ in 0..MAX_SCOPE_FIXPOINT_ITERS {
-            let prev = self.clone();
-            for binding in bindings {
-                let snapshot = self.clone();
-                self.apply_single_binding(binding, &snapshot, ancestors);
+        for item in &other.preludes {
+            changed |= self.preludes.insert(item.clone());
+        }
+        for item in &other.attrs {
+            changed |= self.attrs.insert(item.clone());
+        }
+        for (name, targets) in &other.mod_edges {
+            let entry = self.mod_edges.entry(name.clone()).or_default();
+            for &target in targets {
+                changed |= entry.insert(target);
             }
-            if *self == prev {
+        }
+        changed
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct VerinModuleNode {
+    parent: Option<usize>,
+    bindings: Vec<SynUseBinding>,
+    scope: VerinNs,
+    exports: VerinNs,
+    inline_children: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone)]
+struct VerinScopeGraph {
+    nodes: Vec<VerinModuleNode>,
+}
+
+impl VerinScopeGraph {
+    fn from_items(items: &[syn::Item]) -> Self {
+        let mut graph = Self {
+            nodes: vec![VerinModuleNode {
+                parent: None,
+                bindings: Vec::new(),
+                scope: VerinNs::with_root_verin(),
+                exports: VerinNs::default(),
+                inline_children: BTreeMap::new(),
+            }],
+        };
+        let item_refs: Vec<&syn::Item> = items.iter().collect();
+        graph.register_module_items(0, &item_refs);
+        graph.solve_fixpoint();
+        graph
+    }
+
+    fn register_module_items(&mut self, mod_id: usize, items: &[&syn::Item]) {
+        let bindings = collect_item_use_bindings(items.iter().copied());
+        self.nodes[mod_id].bindings.extend(bindings);
+        for &item in items {
+            if let syn::Item::Mod(m) = item
+                && let Some((_, mod_items)) = &m.content
+            {
+                let name = unraw_ident(&m.ident);
+                let child_id = self.nodes.len();
+                self.nodes.push(VerinModuleNode {
+                    parent: Some(mod_id),
+                    bindings: Vec::new(),
+                    scope: VerinNs::with_root_verin(),
+                    exports: VerinNs::default(),
+                    inline_children: BTreeMap::new(),
+                });
+                self.nodes[mod_id].inline_children.insert(name.clone(), child_id);
+                self.nodes[mod_id].scope.insert_mod_edge(&name, child_id);
+                if !matches!(m.vis, syn::Visibility::Inherited) {
+                    self.nodes[mod_id].exports.insert_mod_edge(&name, child_id);
+                }
+                let child_refs: Vec<&syn::Item> = mod_items.iter().collect();
+                self.register_module_items(child_id, &child_refs);
+            }
+        }
+    }
+
+    fn fork_with_items(&self, enclosing: usize, items: &[&syn::Item]) -> (Self, usize) {
+        let mut forked = self.clone();
+        let block_id = forked.nodes.len();
+        let parent = forked.nodes[enclosing].parent;
+        let scope = forked.nodes[enclosing].scope.clone();
+        forked.nodes.push(VerinModuleNode {
+            parent,
+            bindings: Vec::new(),
+            scope,
+            exports: VerinNs::default(),
+            inline_children: BTreeMap::new(),
+        });
+        forked.register_module_items(block_id, items);
+        forked.solve_fixpoint();
+        (forked, block_id)
+    }
+
+    fn fork_with_bindings(&self, enclosing: usize, bindings: Vec<SynUseBinding>) -> (Self, usize) {
+        let mut forked = self.clone();
+        let local_id = forked.nodes.len();
+        let parent = forked.nodes[enclosing].parent;
+        let scope = forked.nodes[enclosing].scope.clone();
+        forked.nodes.push(VerinModuleNode {
+            parent,
+            bindings,
+            scope,
+            exports: VerinNs::default(),
+            inline_children: BTreeMap::new(),
+        });
+        forked.solve_fixpoint();
+        (forked, local_id)
+    }
+
+    fn is_self_or_ancestor(&self, candidate: usize, mut viewer: usize) -> bool {
+        loop {
+            if candidate == viewer {
+                return true;
+            }
+            let Some(parent) = self.nodes[viewer].parent else {
+                return false;
+            };
+            viewer = parent;
+        }
+    }
+
+    fn view_ns(&self, viewer: usize, target: usize) -> &VerinNs {
+        if self.is_self_or_ancestor(target, viewer) {
+            &self.nodes[target].scope
+        } else {
+            &self.nodes[target].exports
+        }
+    }
+
+    fn walk_super(&self, mut mod_id: usize, count: usize) -> Option<usize> {
+        for _ in 0..count {
+            mod_id = self.nodes[mod_id].parent?;
+        }
+        Some(mod_id)
+    }
+
+    fn solve_fixpoint(&mut self) {
+        loop {
+            let mut changed = false;
+            for mod_id in 0..self.nodes.len() {
+                let bindings = self.nodes[mod_id].bindings.clone();
+                for binding in &bindings {
+                    let delta = self.eval_binding(mod_id, binding);
+                    if self.nodes[mod_id].scope.merge_from(&delta) {
+                        changed = true;
+                    }
+                    if binding.is_exported && self.nodes[mod_id].exports.merge_from(&delta) {
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
                 break;
             }
         }
     }
 
-    fn apply_single_binding(
-        &mut self,
-        binding: &SynUseBinding,
-        lookup: &Self,
-        ancestors: &[&Self],
-    ) {
+    fn eval_binding(&self, mod_id: usize, binding: &SynUseBinding) -> VerinNs {
+        let mut delta = VerinNs::default();
         let segs: Vec<&str> = binding.path.iter().map(String::as_str).collect();
+        let local_name = binding.local_name.as_deref();
         if !binding.leading_colon {
             if let ["crate", rest @ ..] = segs.as_slice() {
-                let root = ancestors.first().copied().unwrap_or(lookup);
-                self.apply_from_scope(root, rest, binding.local_name.as_deref());
-                return;
+                self.eval_from_nodes(mod_id, BTreeSet::from([0]), rest, local_name, &mut delta);
+                return delta;
             }
             let super_count = segs.iter().take_while(|&&seg| seg == "super").count();
             if super_count > 0 {
-                if super_count <= ancestors.len() {
-                    let target = ancestors[ancestors.len() - super_count];
-                    self.apply_from_scope(
-                        target,
+                if let Some(target_id) = self.walk_super(mod_id, super_count) {
+                    self.eval_from_nodes(
+                        mod_id,
+                        BTreeSet::from([target_id]),
                         &segs[super_count..],
-                        binding.local_name.as_deref(),
+                        local_name,
+                        &mut delta,
                     );
                 }
-                return;
+                return delta;
             }
             if let [head, rest @ ..] = segs.as_slice()
-                && let Some(child_mod) = lookup.modules.get(*head)
+                && let Some(targets) = self.nodes[mod_id].scope.mod_edges.get(*head)
             {
-                self.apply_from_scope(child_mod, rest, binding.local_name.as_deref());
-                return;
+                self.eval_from_nodes(mod_id, targets.clone(), rest, local_name, &mut delta);
+                return delta;
             }
         }
-        self.apply_direct_binding(
-            lookup,
+        eval_direct_verin_binding(
+            &self.nodes[mod_id].scope,
             binding.leading_colon,
             &segs,
-            binding.local_name.as_deref(),
+            local_name,
+            &mut delta,
         );
+        delta
     }
 
-    fn apply_from_scope(&mut self, source: &Self, rest: &[&str], local_name: Option<&str>) {
-        match rest {
-            [] => {
-                if let Some(alias) = local_name {
-                    self.insert_module(alias, source);
-                } else {
-                    self.merge_from(source, MAX_SCOPE_MODULE_DEPTH);
-                }
-            }
-            [name] => {
-                if source.crates.contains(*name) {
-                    if let Some(alias) = local_name {
-                        self.crates.insert(alias.to_owned());
-                    } else {
-                        self.preludes.insert("prelude".to_owned());
-                        self.insert_all_verin_macros();
-                    }
-                }
-                if source.preludes.contains(*name) {
-                    if let Some(alias) = local_name {
-                        self.preludes.insert(alias.to_owned());
-                    } else {
-                        self.insert_all_verin_macros();
-                    }
-                }
-                if source.attrs.contains(*name)
-                    && let Some(alias) = local_name
-                {
-                    self.attrs.insert(alias.to_owned());
-                }
-                if let Some(sub) = source.modules.get(*name) {
-                    if let Some(alias) = local_name {
-                        self.insert_module(alias, sub);
-                    } else {
-                        self.apply_from_scope(sub, &[], None);
-                    }
-                }
-            }
-            [head, tail @ ..] if source.modules.contains_key(*head) => {
-                if let Some(sub) = source.modules.get(*head) {
-                    self.apply_from_scope(sub, tail, local_name);
-                }
-            }
-            [root, "prelude"] if source.crates.contains(*root) => {
-                if let Some(alias) = local_name {
-                    self.preludes.insert(alias.to_owned());
-                } else {
-                    self.insert_all_verin_macros();
-                }
-            }
-            [root, item] if source.crates.contains(*root) && VERIN_ATTR_MACROS.contains(item) => {
-                if let Some(alias) = local_name {
-                    self.attrs.insert(alias.to_owned());
-                }
-            }
-            [root, "prelude", item]
-                if source.crates.contains(*root) && VERIN_ATTR_MACROS.contains(item) =>
-            {
-                if let Some(alias) = local_name {
-                    self.attrs.insert(alias.to_owned());
-                }
-            }
-            [pre, item] if source.preludes.contains(*pre) && VERIN_ATTR_MACROS.contains(item) => {
-                if let Some(alias) = local_name {
-                    self.attrs.insert(alias.to_owned());
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn apply_direct_binding(
-        &mut self,
-        lookup: &Self,
-        leading_colon: bool,
-        segs: &[&str],
+    fn eval_from_nodes(
+        &self,
+        viewer: usize,
+        mut frontier: BTreeSet<usize>,
+        mut rest: &[&str],
         local_name: Option<&str>,
+        delta: &mut VerinNs,
     ) {
-        let is_verin_root = |root: &str| {
-            if leading_colon { root == "verin" } else { lookup.crates.contains(root) }
-        };
-        match segs {
-            [root] if is_verin_root(root) => {
-                if let Some(alias) = local_name {
-                    self.crates.insert(alias.to_owned());
-                } else {
-                    self.preludes.insert("prelude".to_owned());
-                    self.insert_all_verin_macros();
+        loop {
+            if frontier.is_empty() {
+                return;
+            }
+            match rest {
+                [] => {
+                    for &id in &frontier {
+                        if let Some(alias) = local_name {
+                            delta.insert_mod_edge(alias, id);
+                        } else {
+                            delta.merge_from(self.view_ns(viewer, id));
+                        }
+                    }
+                    return;
+                }
+                [name] => {
+                    for &id in &frontier {
+                        let source = self.view_ns(viewer, id);
+                        eval_verin_leaf_in_ns(source, name, local_name, delta);
+                        if let Some(targets) = source.mod_edges.get(*name) {
+                            for &target in targets {
+                                if let Some(alias) = local_name {
+                                    delta.insert_mod_edge(alias, target);
+                                } else {
+                                    delta.merge_from(self.view_ns(viewer, target));
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+                [head, tail @ ..] => {
+                    for &id in &frontier {
+                        let source = self.view_ns(viewer, id);
+                        eval_verin_multi_in_ns(source, rest, local_name, delta);
+                    }
+                    let mut next = BTreeSet::new();
+                    for &id in &frontier {
+                        if let Some(targets) = self.view_ns(viewer, id).mod_edges.get(*head) {
+                            next.extend(targets.iter().copied());
+                        }
+                    }
+                    frontier = next;
+                    rest = tail;
                 }
             }
-            [root, "prelude"] if is_verin_root(root) => {
-                if let Some(alias) = local_name {
-                    self.preludes.insert(alias.to_owned());
-                } else {
-                    self.insert_all_verin_macros();
-                }
-            }
-            [root, item] if is_verin_root(root) && VERIN_ATTR_MACROS.contains(item) => {
-                if let Some(alias) = local_name {
-                    self.attrs.insert(alias.to_owned());
-                }
-            }
-            [root, "prelude", item] if is_verin_root(root) && VERIN_ATTR_MACROS.contains(item) => {
-                if let Some(alias) = local_name {
-                    self.attrs.insert(alias.to_owned());
-                }
-            }
-            [pre] if !leading_colon && lookup.preludes.contains(*pre) => {
-                if let Some(alias) = local_name {
-                    self.preludes.insert(alias.to_owned());
-                } else {
-                    self.insert_all_verin_macros();
-                }
-            }
-            [pre, item]
-                if !leading_colon
-                    && lookup.preludes.contains(*pre)
-                    && VERIN_ATTR_MACROS.contains(item) =>
-            {
-                if let Some(alias) = local_name {
-                    self.attrs.insert(alias.to_owned());
-                }
-            }
-            [item] if !leading_colon && lookup.attrs.contains(*item) => {
-                if let Some(alias) = local_name {
-                    self.attrs.insert(alias.to_owned());
-                }
-            }
-            _ => {}
         }
     }
+}
 
-    fn insert_all_verin_macros(&mut self) {
-        for &macro_name in VERIN_ATTR_MACROS {
-            self.attrs.insert(macro_name.to_owned());
+fn eval_verin_leaf_in_ns(
+    source: &VerinNs,
+    name: &str,
+    local_name: Option<&str>,
+    delta: &mut VerinNs,
+) {
+    if source.crates.contains(name) {
+        if let Some(alias) = local_name {
+            delta.crates.insert(alias.to_owned());
+        } else {
+            delta.preludes.insert("prelude".to_owned());
+            delta.insert_all_attrs();
         }
+    }
+    if source.preludes.contains(name) {
+        if let Some(alias) = local_name {
+            delta.preludes.insert(alias.to_owned());
+        } else {
+            delta.insert_all_attrs();
+        }
+    }
+    if source.attrs.contains(name)
+        && let Some(alias) = local_name
+    {
+        delta.attrs.insert(alias.to_owned());
+    }
+}
+
+fn eval_verin_multi_in_ns(
+    source: &VerinNs,
+    rest: &[&str],
+    local_name: Option<&str>,
+    delta: &mut VerinNs,
+) {
+    match rest {
+        [root, "prelude"] if source.crates.contains(*root) => {
+            if let Some(alias) = local_name {
+                delta.preludes.insert(alias.to_owned());
+            } else {
+                delta.insert_all_attrs();
+            }
+        }
+        [root, item] if source.crates.contains(*root) && VERIN_ATTR_MACROS.contains(item) => {
+            if let Some(alias) = local_name {
+                delta.attrs.insert(alias.to_owned());
+            }
+        }
+        [root, "prelude", item]
+            if source.crates.contains(*root) && VERIN_ATTR_MACROS.contains(item) =>
+        {
+            if let Some(alias) = local_name {
+                delta.attrs.insert(alias.to_owned());
+            }
+        }
+        [pre, item] if source.preludes.contains(*pre) && VERIN_ATTR_MACROS.contains(item) => {
+            if let Some(alias) = local_name {
+                delta.attrs.insert(alias.to_owned());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn eval_direct_verin_binding(
+    lookup: &VerinNs,
+    leading_colon: bool,
+    segs: &[&str],
+    local_name: Option<&str>,
+    delta: &mut VerinNs,
+) {
+    let is_verin_root = |root: &str| {
+        if leading_colon { root == "verin" } else { lookup.crates.contains(root) }
+    };
+    match segs {
+        [root] if is_verin_root(root) => {
+            if let Some(alias) = local_name {
+                delta.crates.insert(alias.to_owned());
+            } else {
+                delta.preludes.insert("prelude".to_owned());
+                delta.insert_all_attrs();
+            }
+        }
+        [root, "prelude"] if is_verin_root(root) => {
+            if let Some(alias) = local_name {
+                delta.preludes.insert(alias.to_owned());
+            } else {
+                delta.insert_all_attrs();
+            }
+        }
+        [root, item] if is_verin_root(root) && VERIN_ATTR_MACROS.contains(item) => {
+            if let Some(alias) = local_name {
+                delta.attrs.insert(alias.to_owned());
+            }
+        }
+        [root, "prelude", item] if is_verin_root(root) && VERIN_ATTR_MACROS.contains(item) => {
+            if let Some(alias) = local_name {
+                delta.attrs.insert(alias.to_owned());
+            }
+        }
+        [pre] if !leading_colon && lookup.preludes.contains(*pre) => {
+            if let Some(alias) = local_name {
+                delta.preludes.insert(alias.to_owned());
+            } else {
+                delta.insert_all_attrs();
+            }
+        }
+        [pre, item]
+            if !leading_colon
+                && lookup.preludes.contains(*pre)
+                && VERIN_ATTR_MACROS.contains(item) =>
+        {
+            if let Some(alias) = local_name {
+                delta.attrs.insert(alias.to_owned());
+            }
+        }
+        [item] if !leading_colon && lookup.attrs.contains(*item) => {
+            if let Some(alias) = local_name {
+                delta.attrs.insert(alias.to_owned());
+            }
+        }
+        _ => {}
     }
 }
 
 #[derive(Clone, Copy)]
 struct VerinEnv<'a> {
-    scope: &'a VerinScope,
-    ancestors: &'a [&'a VerinScope],
+    graph: &'a VerinScopeGraph,
+    mod_id: usize,
 }
 
-impl<'a> VerinEnv<'a> {
-    fn crate_root(self) -> &'a VerinScope {
-        self.ancestors.first().copied().unwrap_or(self.scope)
-    }
-
-    fn resolve_relative_scope<'b>(
-        self,
-        segs: &'b [&'b str],
-    ) -> Option<(&'a VerinScope, &'b [&'b str])> {
+impl VerinEnv<'_> {
+    fn resolve_relative_root<'b>(self, segs: &'b [&'b str]) -> Option<(usize, &'b [&'b str])> {
         if let ["crate", rest @ ..] = segs {
-            return Some((self.crate_root(), rest));
+            return Some((0, rest));
         }
         if let ["self", rest @ ..] = segs {
-            return Some((self.scope, rest));
+            return Some((self.mod_id, rest));
         }
         let super_count = segs.iter().take_while(|&&seg| seg == "super").count();
         if super_count > 0 {
-            if super_count <= self.ancestors.len() {
-                return Some((
-                    self.ancestors[self.ancestors.len() - super_count],
-                    &segs[super_count..],
-                ));
-            }
-            return None;
+            let target = self.graph.walk_super(self.mod_id, super_count)?;
+            return Some((target, &segs[super_count..]));
         }
-        Some((self.scope, segs))
+        Some((self.mod_id, segs))
     }
 }
 
-fn build_verin_scope(items: &[syn::Item], ancestors: &[&VerinScope]) -> (VerinScope, VerinScope) {
-    let bindings = collect_item_use_bindings(items.iter());
-    let mut scope = VerinScope::root();
-    let mut exports = VerinScope::default();
-
-    for _ in 0..MAX_SCOPE_FIXPOINT_ITERS {
-        let prev_scope = scope.clone();
-        let prev_exports = exports.clone();
-
-        scope.apply_bindings(&bindings, ancestors);
-        for item in items {
-            if let syn::Item::Mod(m) = item
-                && let Some((_, mod_items)) = &m.content
-            {
-                let name = unraw_ident(&m.ident);
-                let mut child_ancestors = ancestors.to_vec();
-                child_ancestors.push(&scope);
-                let (_, child_exports) = build_verin_scope(mod_items, &child_ancestors);
-                scope.insert_module(&name, &child_exports);
-                if !matches!(m.vis, syn::Visibility::Inherited) {
-                    exports.insert_module(&name, &child_exports);
-                }
-            }
-        }
-        scope.apply_bindings(&bindings, ancestors);
-        for binding in bindings.iter().filter(|b| b.is_exported) {
-            exports.apply_single_binding(binding, &scope, ancestors);
-        }
-
-        if scope == prev_scope && exports == prev_exports {
-            break;
-        }
-    }
-    (scope, exports)
-}
-
-fn scope_matches_verin_path(scope: &VerinScope, has_leading: bool, seg_refs: &[&str]) -> bool {
+fn scope_matches_verin_path(scope: &VerinNs, has_leading: bool, seg_refs: &[&str]) -> bool {
     let is_verin_root = |root: &str| {
         if has_leading { root == "verin" } else { scope.crates.contains(root) }
     };
@@ -1610,19 +1739,33 @@ fn meta_uses_verin(meta: &syn::Meta, env: VerinEnv<'_>) -> bool {
     let segs: Vec<String> = path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
     let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
 
-    if scope_matches_verin_path(env.scope, has_leading, &seg_refs) {
+    if scope_matches_verin_path(&env.graph.nodes[env.mod_id].scope, has_leading, &seg_refs) {
         return true;
     }
 
-    if !has_leading && let Some((base_scope, rel_segs)) = env.resolve_relative_scope(&seg_refs) {
-        if scope_matches_verin_path(base_scope, false, rel_segs) {
-            return true;
-        }
-        for split in 1..rel_segs.len() {
-            if let Some(target_scope) = base_scope.resolve_module_path(&rel_segs[..split])
-                && scope_matches_verin_path(target_scope, false, &rel_segs[split..])
-            {
+    if !has_leading && let Some((base_id, rel_segs)) = env.resolve_relative_root(&seg_refs) {
+        let mut frontier = BTreeSet::from([base_id]);
+        for split in 0..rel_segs.len() {
+            if frontier.iter().any(|&id| {
+                scope_matches_verin_path(
+                    env.graph.view_ns(env.mod_id, id),
+                    false,
+                    &rel_segs[split..],
+                )
+            }) {
                 return true;
+            }
+            let mut next = BTreeSet::new();
+            for &id in &frontier {
+                if let Some(targets) =
+                    env.graph.view_ns(env.mod_id, id).mod_edges.get(rel_segs[split])
+                {
+                    next.extend(targets.iter().copied());
+                }
+            }
+            frontier = next;
+            if frontier.is_empty() {
+                break;
             }
         }
     }
@@ -1754,41 +1897,6 @@ fn collect_token_use_bindings(tokens: &[TokenTree]) -> Vec<SynUseBinding> {
     bindings
 }
 
-fn extend_verin_scope_from_item_refs(
-    scope: &mut VerinScope,
-    items: &[&syn::Item],
-    ancestors: &[&VerinScope],
-) {
-    let bindings = collect_item_use_bindings(items.iter().copied());
-    for _ in 0..MAX_SCOPE_FIXPOINT_ITERS {
-        let prev = scope.clone();
-        scope.apply_bindings(&bindings, ancestors);
-        for item in items {
-            if let syn::Item::Mod(m) = item
-                && let Some((_, mod_items)) = &m.content
-            {
-                let mut child_ancestors = ancestors.to_vec();
-                child_ancestors.push(scope);
-                let (_, child_exports) = build_verin_scope(mod_items, &child_ancestors);
-                scope.insert_module(&unraw_ident(&m.ident), &child_exports);
-            }
-        }
-        scope.apply_bindings(&bindings, ancestors);
-        if *scope == prev {
-            break;
-        }
-    }
-}
-
-fn extend_verin_scope_from_items(
-    scope: &mut VerinScope,
-    items: &[syn::Item],
-    ancestors: &[&VerinScope],
-) {
-    let item_refs: Vec<&syn::Item> = items.iter().collect();
-    extend_verin_scope_from_item_refs(scope, &item_refs, ancestors);
-}
-
 fn rewrite_dollar_crate_tokens(stream: TokenStream) -> TokenStream {
     let tokens: Vec<TokenTree> = stream.into_iter().collect();
     let mut out = Vec::with_capacity(tokens.len());
@@ -1825,19 +1933,23 @@ fn attr_tokens_use_verin(stream: TokenStream, env: VerinEnv<'_>) -> bool {
 
 fn tokens_use_verin(stream: TokenStream, enclosing: VerinEnv<'_>) -> bool {
     if let Ok(parsed) = syn::parse2::<syn::File>(stream.clone()) {
-        let mut scope = enclosing.scope.clone();
-        extend_verin_scope_from_items(&mut scope, &parsed.items, enclosing.ancestors);
-        let env = VerinEnv { scope: &scope, ancestors: enclosing.ancestors };
+        let item_refs: Vec<&syn::Item> = parsed.items.iter().collect();
+        let (forked, local_id) = enclosing.graph.fork_with_items(enclosing.mod_id, &item_refs);
+        let env = VerinEnv { graph: &forked, mod_id: local_id };
         return attrs_use_verin(&parsed.attrs, env) || items_use_verin(&parsed.items, env);
     }
 
     let tokens: Vec<TokenTree> = stream.into_iter().collect();
-    let mut scope = enclosing.scope.clone();
     let local_bindings = collect_token_use_bindings(&tokens);
-    if !local_bindings.is_empty() {
-        scope.apply_bindings(&local_bindings, enclosing.ancestors);
-    }
-    let env = VerinEnv { scope: &scope, ancestors: enclosing.ancestors };
+    let forked_storage;
+    let env = if local_bindings.is_empty() {
+        enclosing
+    } else {
+        let (forked, local_id) =
+            enclosing.graph.fork_with_bindings(enclosing.mod_id, local_bindings);
+        forked_storage = forked;
+        VerinEnv { graph: &forked_storage, mod_id: local_id }
+    };
 
     let mut idx = 0;
     while idx < tokens.len() {
@@ -1948,7 +2060,6 @@ fn expr_uses_verin(expr: &syn::Expr, env: VerinEnv<'_>) -> bool {
 }
 
 fn block_uses_verin(block: &syn::Block, enclosing: VerinEnv<'_>) -> bool {
-    let mut scope = enclosing.scope.clone();
     let local_items: Vec<&syn::Item> = block
         .stmts
         .iter()
@@ -1957,10 +2068,14 @@ fn block_uses_verin(block: &syn::Block, enclosing: VerinEnv<'_>) -> bool {
             _ => None,
         })
         .collect();
-    if !local_items.is_empty() {
-        extend_verin_scope_from_item_refs(&mut scope, &local_items, enclosing.ancestors);
-    }
-    let env = VerinEnv { scope: &scope, ancestors: enclosing.ancestors };
+    let forked_storage;
+    let env = if local_items.is_empty() {
+        enclosing
+    } else {
+        let (forked, block_id) = enclosing.graph.fork_with_items(enclosing.mod_id, &local_items);
+        forked_storage = forked;
+        VerinEnv { graph: &forked_storage, mod_id: block_id }
+    };
     for stmt in &block.stmts {
         match stmt {
             syn::Stmt::Item(item) if item_uses_verin(item, env) => return true,
@@ -2005,11 +2120,11 @@ fn item_uses_verin(item: &syn::Item, env: VerinEnv<'_>) -> bool {
                 return true;
             }
             if let Some((_, mod_items)) = &m.content {
-                let mut child_ancestors = env.ancestors.to_vec();
-                child_ancestors.push(env.scope);
-                let (child_scope, _) = build_verin_scope(mod_items, &child_ancestors);
-                let child_env = VerinEnv { scope: &child_scope, ancestors: &child_ancestors };
-                return items_use_verin(mod_items, child_env);
+                let name = unraw_ident(&m.ident);
+                if let Some(&child_id) = env.graph.nodes[env.mod_id].inline_children.get(&name) {
+                    let child_env = VerinEnv { graph: env.graph, mod_id: child_id };
+                    return items_use_verin(mod_items, child_env);
+                }
             }
             false
         }
@@ -2053,8 +2168,8 @@ fn item_uses_verin(item: &syn::Item, env: VerinEnv<'_>) -> bool {
 
 fn source_uses_verin_macros(source: &str) -> Result<bool, String> {
     let parsed = syn::parse_file(source).map_err(|err| err.to_string())?;
-    let (root_scope, _) = build_verin_scope(&parsed.items, &[]);
-    let root_env = VerinEnv { scope: &root_scope, ancestors: &[] };
+    let graph = VerinScopeGraph::from_items(&parsed.items);
+    let root_env = VerinEnv { graph: &graph, mod_id: 0 };
     Ok(attrs_use_verin(&parsed.attrs, root_env) || items_use_verin(&parsed.items, root_env))
 }
 
@@ -5089,6 +5204,43 @@ Ignore `[fake](missing.md)`.
             }
         ";
         assert_eq!(super::source_uses_verin_macros(dollar_crate_use_verin), Ok(true));
+    }
+
+    #[test]
+    fn verin_scope_graph_handles_cyclic_module_aliases_and_deep_reverse_chains() {
+        let cyclic_fanout = "
+            pub mod a {
+                pub use crate::a as x;
+                pub use crate::a as y;
+                pub use crate::a as z;
+                pub use verin::domain as bounded;
+            }
+            #[a::x::y::z::bounded(1..=7)]
+            pub struct Count(u8);
+        ";
+        assert_eq!(super::source_uses_verin_macros(cyclic_fanout), Ok(true));
+
+        let cyclic_clean = "
+            pub mod a {
+                pub use crate::a as x;
+                pub use crate::a as y;
+                pub use crate::a as z;
+            }
+            pub struct Plain;
+        ";
+        assert_eq!(super::source_uses_verin_macros(cyclic_clean), Ok(false));
+
+        let mut deep_chain = String::new();
+        for idx in 0..40 {
+            let next = idx + 1;
+            let _ = std::fmt::Write::write_fmt(
+                &mut deep_chain,
+                format_args!("mod m{idx} {{ pub use super::m{next}::bounded; }}\n"),
+            );
+        }
+        deep_chain.push_str("mod m40 { pub use verin::domain as bounded; }\n");
+        deep_chain.push_str("#[m0::bounded(1..=7)]\npub struct DeepCount(u8);\n");
+        assert_eq!(super::source_uses_verin_macros(&deep_chain), Ok(true));
     }
 
     #[test]
