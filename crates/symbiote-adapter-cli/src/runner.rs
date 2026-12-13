@@ -1529,6 +1529,11 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
             return Err(ProcessError::IoFailed("process handle already completed".to_owned()));
         }
 
+        if self.clock.now().has_reached(self.deadline) {
+            let _ = self.try_abort_active();
+            return Err(ProcessError::TimedOut { timeout: self.timeout });
+        }
+
         let mut stream_status = match self.streams.poll_all() {
             Ok(status) => status,
             Err(err) => {
@@ -1541,6 +1546,11 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
             && !self.advance_running_leader(&mut stream_status)?
         {
             return Ok(None);
+        }
+
+        if self.clock.now().has_reached(self.deadline) {
+            let _ = self.try_abort_active();
+            return Err(ProcessError::TimedOut { timeout: self.timeout });
         }
 
         let Some(ActiveChild::Draining { child, exited_at, reaped_exit }) = self.lifecycle.as_mut()
@@ -3710,6 +3720,84 @@ mod tests {
                 assert_eq!(managed2.kill(), Ok(()));
                 assert!(!managed2.is_active());
                 assert_eq!(reap_calls2.load(Ordering::Acquire), 1);
+            }
+
+            #[test]
+            fn hard_deadline_overrides_late_completion_and_post_exit_draining() {
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                use std::sync::mpsc;
+
+                use super::super::super::{
+                    ActiveChild, LeaderPoll, ManagedProcess, OutputStreamSlot,
+                    POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamChunk, StreamSlots,
+                };
+
+                // Case 1: leader exited late with ready stdout, polled at/after deadline -> TimedOut.
+                let timeout = CliTimeoutSecs::const_new::<2>();
+                let clock = Arc::new(ManualClock::new());
+                let reaps = Arc::new(AtomicUsize::new(0));
+                let child = FakeManagedChild::new(
+                    vec![Ok(LeaderPoll::ExitedUnreaped)],
+                    vec![Ok(Some(ProcessExit::SUCCESS))],
+                    vec![Ok(())],
+                    Arc::clone(&reaps),
+                );
+                let mut managed = ManagedProcess {
+                    lifecycle: Some(ActiveChild::Running(child)),
+                    streams: StreamSlots {
+                        stdin: None,
+                        stdout: Some(OutputStreamSlot::ready_ok(b"late-success".to_vec())),
+                        stderr: None,
+                    },
+                    clock: Arc::clone(&clock),
+                    deadline: clock.now().saturating_add_millis(timeout.as_millis()),
+                    timeout,
+                    post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    leader_probe_interval_ms: 0,
+                    last_leader_probe: None,
+                };
+                assert_eq!(clock.advance_millis(2_500), MonotonicInstant::from_millis(2_500));
+                assert_eq!(managed.try_wait(), Err(ProcessError::TimedOut { timeout }));
+                assert!(!managed.is_active());
+                assert_eq!(reaps.load(Ordering::Acquire), 1);
+
+                // Case 2: leader exits before deadline and enters post-exit drain, then
+                // hard deadline expires before post_exit_grace_ms -> TimedOut even if
+                // stream completes on the late poll.
+                let (tx, rx) = mpsc::channel::<StreamChunk>();
+                let clock2 = Arc::new(ManualClock::new());
+                let reaps2 = Arc::new(AtomicUsize::new(0));
+                let child2 = FakeManagedChild::new(
+                    vec![Ok(LeaderPoll::ExitedUnreaped)],
+                    vec![Ok(Some(ProcessExit::SUCCESS))],
+                    vec![Ok(())],
+                    Arc::clone(&reaps2),
+                );
+                let mut draining = ManagedProcess {
+                    lifecycle: Some(ActiveChild::Running(child2)),
+                    streams: StreamSlots {
+                        stdin: None,
+                        stdout: Some(OutputStreamSlot::pending(rx)),
+                        stderr: None,
+                    },
+                    clock: Arc::clone(&clock2),
+                    deadline: clock2.now().saturating_add_millis(timeout.as_millis()),
+                    timeout,
+                    post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    leader_probe_interval_ms: 0,
+                    last_leader_probe: None,
+                };
+                assert_eq!(clock2.advance_millis(1_800), MonotonicInstant::from_millis(1_800));
+                assert_eq!(draining.try_wait(), Ok(None));
+                assert!(draining.is_active());
+
+                // Send EOF after deadline passes (still within 750ms grace from 1800ms).
+                assert!(tx.send(StreamChunk::Data(b"late-drain".to_vec())).is_ok());
+                assert!(tx.send(StreamChunk::Eof).is_ok());
+                assert_eq!(clock2.advance_millis(200), MonotonicInstant::from_millis(2_000));
+                assert_eq!(draining.try_wait(), Err(ProcessError::TimedOut { timeout }));
+                assert!(!draining.is_active());
+                assert_eq!(reaps2.load(Ordering::Acquire), 1);
             }
 
             #[test]
