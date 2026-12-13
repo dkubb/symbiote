@@ -177,9 +177,9 @@ Feature: Lowered Petri execution authority and replayable kernel state
       Given a ScopeInstance holding enabled input Tokens for a Composite Transition
       When Command::RejectCompositeEntry targets a non-composite Transition or unknown ScopeInstance
       Then apply returns ExpectedCompositeTransition or UnknownScope without modifying any Marking
-      When Command::RejectCompositeEntry targets a Composite Transition whose consumed Dependency Tokens have fewer than two distinct ContextIds
+      When Command::RejectCompositeEntry targets a Composite Transition with ContextLimitExceeded whose consumed Dependency Tokens have fewer than two distinct ContextIds
       Then apply returns CompositeEntryStillAdmissible without modifying any Marking
-      When Command::RejectCompositeEntry targets an enabled Composite Transition with distinct Dependency ContextIds in a Pending or Returned ScopeInstance
+      When Command::RejectCompositeEntry targets an enabled Composite Transition with ContextLimitExceeded, RecordTooLarge, or InvalidRecord in a Pending or Returned ScopeInstance
       Then Fact::CompositeEntryRejected records the consumed Tokens, active RevisionId, and CompositeEntryRejectionReason
       And the matched Tokens are removed without creating a child ScopeInstance, advancing RevisionId, or emitting output Tokens
       And a subsequent same-scope SpliceAdmitted cites the CompositeEntryRejected EventId so all valid causal linearizations with CompositeExited replay confluently

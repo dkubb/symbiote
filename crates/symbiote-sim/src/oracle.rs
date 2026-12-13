@@ -2761,6 +2761,7 @@ mod tests {
                 parent_scope: c_scope,
                 transition: TransitionId::const_new::<3>(),
                 selected_indices: vec![0, 0],
+                reason: symbiote_kernel::CompositeEntryRejectionReason::ContextLimitExceeded,
             };
             apply_seq_with_contexts(
                 vec![

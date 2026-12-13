@@ -162,6 +162,7 @@ enum TransitionEffect {
         parent_scope: ScopeInstanceId,
         transition: TransitionId,
         consumed_pairs: Vec<(PortKind, KernelToken)>,
+        reason: CompositeEntryRejectionReason,
         next_parent_marking: Marking<KernelToken>,
     },
     ExitComposite {
@@ -610,13 +611,18 @@ impl ExecutionState {
                 &selected_indices,
                 entry_context_id,
             ),
-            Command::RejectCompositeEntry { parent_scope, transition, selected_indices } => self
-                .validate_reject_composite_entry(
-                    event_id,
-                    parent_scope,
-                    transition,
-                    &selected_indices,
-                ),
+            Command::RejectCompositeEntry {
+                parent_scope,
+                transition,
+                selected_indices,
+                reason,
+            } => self.validate_reject_composite_entry(
+                event_id,
+                parent_scope,
+                transition,
+                &selected_indices,
+                reason,
+            ),
             Command::ExitComposite { child_scope, exit_token_index } => {
                 self.validate_exit_composite(event_id, child_scope, exit_token_index)
             }
@@ -807,6 +813,7 @@ impl ExecutionState {
         parent_scope: ScopeInstanceId,
         transition_id: TransitionId,
         selected_indices: &[usize],
+        reason: CompositeEntryRejectionReason,
     ) -> Result<WitnessedTransition, KernelError> {
         let parent_state = self.scope(parent_scope)?;
         let role = if parent_state.parent.is_some() { ScopeRole::Child } else { ScopeRole::Root };
@@ -821,7 +828,9 @@ impl ExecutionState {
         let TransitionBody::Composite(_) = transition.body() else {
             return Err(KernelError::ExpectedCompositeTransition(transition_id));
         };
-        if !has_distinct_dependency_contexts(&consumed_pairs) {
+        if reason == CompositeEntryRejectionReason::ContextLimitExceeded
+            && !has_distinct_dependency_contexts(&consumed_pairs)
+        {
             return Err(KernelError::CompositeEntryStillAdmissible {
                 scope: parent_scope,
                 transition: transition_id,
@@ -838,7 +847,7 @@ impl ExecutionState {
             parent_revision: parent_state.active_revision,
             transition: transition_id,
             consumed_tokens,
-            reason: CompositeEntryRejectionReason::ContextLimitExceeded,
+            reason,
             causes,
         };
         Ok(WitnessedTransition {
@@ -848,6 +857,7 @@ impl ExecutionState {
                 parent_scope,
                 transition: transition_id,
                 consumed_pairs,
+                reason,
                 next_parent_marking,
             },
         })
@@ -1351,10 +1361,11 @@ impl ExecutionState {
         parent_scope: ScopeInstanceId,
         transition: TransitionId,
         consumed_tokens: &[KernelToken],
+        reason: CompositeEntryRejectionReason,
     ) -> Result<Command, KernelError> {
         let selected_indices =
             self.find_replay_indices(event_id, parent_scope, transition, consumed_tokens)?;
-        Ok(Command::RejectCompositeEntry { parent_scope, transition, selected_indices })
+        Ok(Command::RejectCompositeEntry { parent_scope, transition, selected_indices, reason })
     }
 
     fn command_from_fact(&self, event_id: EventId, fact: &Fact) -> Result<Command, KernelError> {
@@ -1393,13 +1404,19 @@ impl ExecutionState {
                 consumed_tokens,
                 *entry_context_id,
             ),
-            Fact::CompositeEntryRejected { parent_scope, transition, consumed_tokens, .. } => self
-                .composite_entry_rejected_command(
-                    event_id,
-                    *parent_scope,
-                    *transition,
-                    consumed_tokens,
-                ),
+            Fact::CompositeEntryRejected {
+                parent_scope,
+                transition,
+                consumed_tokens,
+                reason,
+                ..
+            } => self.composite_entry_rejected_command(
+                event_id,
+                *parent_scope,
+                *transition,
+                consumed_tokens,
+                *reason,
+            ),
             Fact::CompositeExited { child_scope, exit_token, .. } => {
                 let exit_token_index =
                     self.find_replay_exit_index(event_id, *child_scope, *exit_token)?;
@@ -1815,14 +1832,23 @@ impl ExecutionState {
                 parent_scope,
                 transition,
                 consumed_pairs,
+                reason,
                 ..
-            } => match self.join_dependency_contexts(consumed_pairs, contexts) {
-                Err(KernelError::Context(ContextError::LimitExceeded)) => Ok(()),
-                Err(err) => Err(err),
-                Ok(_) => Err(KernelError::CompositeEntryStillAdmissible {
-                    scope: *parent_scope,
-                    transition: *transition,
-                }),
+            } => match reason {
+                CompositeEntryRejectionReason::ContextLimitExceeded => {
+                    match self.join_dependency_contexts(consumed_pairs, contexts) {
+                        Err(KernelError::Context(ContextError::LimitExceeded)) => Ok(()),
+                        Err(err) => Err(err),
+                        Ok(_) => Err(KernelError::CompositeEntryStillAdmissible {
+                            scope: *parent_scope,
+                            transition: *transition,
+                        }),
+                    }
+                }
+                CompositeEntryRejectionReason::RecordTooLarge
+                | CompositeEntryRejectionReason::InvalidRecord => {
+                    self.join_dependency_contexts(consumed_pairs, contexts).map(|_| ())
+                }
             },
             TransitionEffect::SucceedJob(eff) => {
                 let Some(output_ctx) = contexts.get(eff.output_context_id) else {
@@ -3403,6 +3429,7 @@ mod tests {
                             parent_scope: ROOT_SCOPE_ID,
                             transition: TransitionId::const_new::<4>(),
                             selected_indices: vec![0, 0],
+                            reason: crate::CompositeEntryRejectionReason::ContextLimitExceeded,
                         };
                         seq += 1;
                         assert_eq!(
@@ -3514,6 +3541,7 @@ mod tests {
                                             parent_scope: ROOT_SCOPE_ID,
                                             transition: TransitionId::const_new::<4>(),
                                             selected_indices: vec![0, 0],
+                                            reason: crate::CompositeEntryRejectionReason::ContextLimitExceeded,
                                         },
                                     ),
                                     &ov_store,
@@ -4013,6 +4041,7 @@ mod tests {
                                         parent_scope: ROOT_SCOPE_ID,
                                         transition: TransitionId::const_new::<4>(),
                                         selected_indices: vec![0, 0],
+                                        reason: crate::CompositeEntryRejectionReason::ContextLimitExceeded,
                                     },
                                 ))
                                 .ok()?,
@@ -5396,6 +5425,7 @@ mod tests {
                                     parent_scope: child_scope,
                                     transition: TransitionId::const_new::<4>(),
                                     selected_indices: vec![0, 0],
+                                    reason: CompositeEntryRejectionReason::ContextLimitExceeded,
                                 },
                             ),
                             &fixture.contexts,

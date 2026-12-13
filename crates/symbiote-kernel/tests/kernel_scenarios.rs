@@ -2969,6 +2969,7 @@ fn kernel_14_reject_composite_entry_forbids_single_and_same_context_without_stor
             parent_scope: ROOT_SCOPE_ID,
             transition: TransitionId::const_new::<2>(),
             selected_indices: vec![0, 0],
+            reason: CompositeEntryRejectionReason::ContextLimitExceeded,
         })?,
         Refusal::DomainRejected(KernelError::CompositeEntryStillAdmissible {
             scope: ROOT_SCOPE_ID,
@@ -2984,6 +2985,7 @@ fn kernel_14_reject_composite_entry_forbids_single_and_same_context_without_stor
             parent_scope: ROOT_SCOPE_ID,
             transition: TransitionId::const_new::<1>(),
             selected_indices: vec![0],
+            reason: CompositeEntryRejectionReason::ContextLimitExceeded,
         })?,
         Refusal::DomainRejected(KernelError::CompositeEntryStillAdmissible {
             scope: ROOT_SCOPE_ID,
@@ -3011,6 +3013,7 @@ fn kernel_14_reject_composite_entry_consumes_tokens_and_enforces_validation() ->
             parent_scope: ROOT_SCOPE_ID,
             transition: TransitionId::const_new::<1>(),
             selected_indices: vec![0],
+            reason: CompositeEntryRejectionReason::ContextLimitExceeded,
         })?,
         Refusal::DomainRejected(KernelError::ExpectedCompositeTransition(
             TransitionId::const_new::<1>(),
@@ -3023,6 +3026,7 @@ fn kernel_14_reject_composite_entry_consumes_tokens_and_enforces_validation() ->
             parent_scope: ScopeInstanceId::const_new::<99>(),
             transition: TransitionId::const_new::<4>(),
             selected_indices: vec![0, 0],
+            reason: CompositeEntryRejectionReason::ContextLimitExceeded,
         })?,
         Refusal::DomainRejected(KernelError::UnknownScope(ScopeInstanceId::const_new::<99>()))
     );
@@ -3063,6 +3067,7 @@ fn kernel_14_reject_composite_entry_consumes_tokens_and_enforces_validation() ->
         parent_scope: ROOT_SCOPE_ID,
         transition: TransitionId::const_new::<4>(),
         selected_indices: vec![0, 0],
+        reason: CompositeEntryRejectionReason::ContextLimitExceeded,
     })?;
     assert_eq!(
         rejected.payload(),
@@ -3090,6 +3095,7 @@ fn kernel_14_reject_composite_entry_consumes_tokens_and_enforces_validation() ->
             parent_scope: ROOT_SCOPE_ID,
             transition: TransitionId::const_new::<4>(),
             selected_indices: vec![0, 0],
+            reason: CompositeEntryRejectionReason::ContextLimitExceeded,
         })?,
         Refusal::DomainRejected(KernelError::Petri(FireError::TokenIndexOutOfBounds {
             place: PlaceId::const_new::<4>(),
@@ -3103,6 +3109,68 @@ fn kernel_14_reject_composite_entry_consumes_tokens_and_enforces_validation() ->
         replayed.restore_rejected(rej)?;
     }
     assert_eq!(replayed, d.state);
+    Ok(())
+}
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-14`).
+#[test]
+fn kernel_14_reject_composite_entry_supports_store_record_reasons() -> TestResult {
+    let tag = GuardTag::const_new::<1>();
+    for store_reason in [
+        CompositeEntryRejectionReason::RecordTooLarge,
+        CompositeEntryRejectionReason::InvalidRecord,
+    ] {
+        let mut store = ContextStore::<String>::new();
+        let c1 = store.intern(Context::try_new(vec!["goal".to_owned()])?)?;
+        let c2 = store.intern(Context::try_new(vec!["goal".to_owned(), "left".to_owned()])?)?;
+        let c3 = store.intern(Context::try_new(vec!["goal".to_owned(), "right".to_owned()])?)?;
+        let mut s = Driver::new();
+        s.start(14, two_branch_composite_workflow()?, c1, tag)?;
+        s.run_atomic(
+            ROOT_SCOPE_ID,
+            JobId::const_new::<1>(),
+            TransitionId::const_new::<1>(),
+            vec![0],
+            tag,
+            c1,
+        )?;
+        s.run_atomic(
+            ROOT_SCOPE_ID,
+            JobId::const_new::<2>(),
+            TransitionId::const_new::<2>(),
+            vec![0],
+            tag,
+            c2,
+        )?;
+        s.run_atomic(
+            ROOT_SCOPE_ID,
+            JobId::const_new::<3>(),
+            TransitionId::const_new::<3>(),
+            vec![0],
+            tag,
+            c3,
+        )?;
+        let eid = EventId::try_new(1, 50)?;
+        let fact = s.state.apply_with_contexts(
+            Proposal::new(
+                eid,
+                Command::RejectCompositeEntry {
+                    parent_scope: ROOT_SCOPE_ID,
+                    transition: TransitionId::const_new::<4>(),
+                    selected_indices: vec![0, 0],
+                    reason: store_reason,
+                },
+            ),
+            &store,
+        )?;
+        assert!(matches!(
+            fact.payload(),
+            Fact::CompositeEntryRejected { reason, .. } if *reason == store_reason
+        ));
+        let replayed_checked =
+            ExecutionState::replay_with_contexts(s.state.event_log().accepted(), &store)?;
+        assert_eq!(replayed_checked, s.state);
+    }
     Ok(())
 }
 
@@ -3313,6 +3381,7 @@ fn kernel_14_reject_composite_entry_in_returned_child_scope_and_splice_confluenc
             parent_scope: child_scope,
             transition: TransitionId::const_new::<4>(),
             selected_indices: vec![0, 0],
+            reason: CompositeEntryRejectionReason::ContextLimitExceeded,
         },
     )?;
 
@@ -3798,6 +3867,7 @@ fn kernel_15_apply_with_contexts_rejects_forged_multi_port_and_zero_port_entries
                     parent_scope: ROOT_SCOPE_ID,
                     transition: TransitionId::const_new::<4>(),
                     selected_indices: vec![0, 0],
+                    reason: CompositeEntryRejectionReason::ContextLimitExceeded,
                 },
             ),
             &store,

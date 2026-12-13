@@ -206,6 +206,12 @@ pub enum CompositeEntryRejectionReason {
     /// Joining `Dependency` input `Context`s exceeded `MAX_CONTEXT_ITEMS`.
     #[verin(wire = "context_limit_exceeded")]
     ContextLimitExceeded,
+    /// Persisting the joined entry `Context` or `CompositeEntered` record exceeded store byte limits.
+    #[verin(wire = "record_too_large")]
+    RecordTooLarge,
+    /// Persisting the joined entry `Context` failed permanent store encoding or round-trip checks.
+    #[verin(wire = "invalid_record")]
+    InvalidRecord,
 }
 
 /// Closed classification of a non-success `Job` termination reason.
@@ -913,7 +919,11 @@ mod tests {
     fn composite_entry_rejection_reason_closed_set_round_trips() {
         assert_eq!(
             CompositeEntryRejectionReason::members(),
-            &[CompositeEntryRejectionReason::ContextLimitExceeded]
+            &[
+                CompositeEntryRejectionReason::ContextLimitExceeded,
+                CompositeEntryRejectionReason::RecordTooLarge,
+                CompositeEntryRejectionReason::InvalidRecord,
+            ]
         );
         for (idx, &reason) in CompositeEntryRejectionReason::members().iter().enumerate() {
             assert_eq!(reason.index(), idx);
@@ -927,7 +937,7 @@ mod tests {
             );
             assert_eq!(reason.to_string(), reason.as_str());
         }
-        assert_eq!(CompositeEntryRejectionReason::verus_from_index(1), None);
+        assert_eq!(CompositeEntryRejectionReason::verus_from_index(3), None);
         assert_eq!(CompositeEntryRejectionReason::verus_parse_bytes(b"unknown"), None);
         assert!(CompositeEntryRejectionReason::parse("unknown").is_err());
         assert!(CompositeEntryRejectionReason::from_str("unknown").is_err());
@@ -1182,9 +1192,9 @@ mod proptests {
         }
 
         #[test]
-        fn composite_entry_rejection_reason_index_round_trips(idx in 0usize..=3) {
+        fn composite_entry_rejection_reason_index_round_trips(idx in 0usize..=5) {
             let parsed = CompositeEntryRejectionReason::verus_from_index(idx);
-            prop_assert_eq!(parsed.is_some(), idx == 0);
+            prop_assert_eq!(parsed.is_some(), idx < 3);
             if let Some(reason) = parsed {
                 prop_assert_eq!(
                     CompositeEntryRejectionReason::verus_parse_bytes(reason.as_str().as_bytes()),

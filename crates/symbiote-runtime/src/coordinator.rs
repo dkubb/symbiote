@@ -1114,6 +1114,7 @@ where
                     parent_scope: ready.scope,
                     transition: ready.transition,
                     selected_indices: ready.selected_indices,
+                    reason: symbiote_kernel::CompositeEntryRejectionReason::ContextLimitExceeded,
                 })
                 .map(TickOutcome::Progressed),
             Err(err) => Err(RuntimeError::Kernel(err)),
