@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -o errexit -o errtrace -o nounset -o pipefail {0}
+
+jobs:
+  ci:
+    name: CI Gate (fmt, check, clippy, test, docs, doc-build, verify, verus)
+    runs-on: ubuntu-24.04
+    env:
+      VERUS_Z3_PATH: ${{ github.workspace }}/.tools/verus-x86-linux/z3
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust 1.100.1 (rustfmt, clippy)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - name: Cache Cargo registry and targets
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            xtask -> target
+          env-vars: VERUS_Z3_PATH
+      - name: Cache mado 0.4.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/mado
+          key: mado-0.4.0-${{ runner.os }}-${{ runner.arch }}
+      - name: Install mado 0.4.0
+        run: |
+          if [[ ! -x "${HOME}/.cargo/bin/mado" ]]; then
+              tmp="$(mktemp --directory)"
+              trap 'rm --force --recursive "${tmp}"' EXIT
+              curl --fail --location --output "${tmp}/mado.tar.gz" --show-error --silent \
+                  "https://github.com/akiomik/mado/releases/download/v0.4.0/mado-Linux-gnu-x86_64.tar.gz"
+              printf '%s  %s\n' "cb540bf0af659b7add3507f57bcd4025f2b6382d1509fb56bf9dd3f624eed380" "${tmp}/mado.tar.gz" | sha256sum --check -
+              tar --directory "${tmp}" --extract --file "${tmp}/mado.tar.gz" --gzip mado
+              install --mode 0755 "${tmp}/mado" "${HOME}/.cargo/bin/mado"
+          fi
+          mado --version
+      - name: Cache Verus 0.2026.12.06.d8ac11a
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools/verus-x86-linux
+          key: verus-0.2026.12.06.d8ac11a-${{ runner.os }}-${{ runner.arch }}
+      - name: Install Verus 0.2026.12.06.d8ac11a
+        run: |
+          if [[ ! -x .tools/verus-x86-linux/cargo-verus ]]; then
+              tmp="$(mktemp --directory)"
+              trap 'rm --force --recursive "${tmp}"' EXIT
+              mkdir --parents .tools
+              curl --fail --location --output "${tmp}/verus.zip" --show-error --silent \
+                  "https://github.com/verus-lang/verus/releases/download/release/0.2026.12.06.d8ac11a/verus-0.2026.12.06.d8ac11a-x86-linux.zip"
+              printf '%s  %s\n' "48b15010f46aa5a8f9bf3452dd8729643db2b99bd536dc74367310e15a156d0e" "${tmp}/verus.zip" | sha256sum --check -
+              unzip -q "${tmp}/verus.zip" -d .tools
+          fi
+          printf '%s\n' "${PWD}/.tools/verus-x86-linux" >> "${GITHUB_PATH:?}"
+      - name: Run cargo xtask ci
+        run: cargo xtask ci
+
+  deny:
+    name: Supply-Chain Gate (cargo-deny)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: 1.100.1
+      - name: Cache Cargo registry and xtask target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: xtask -> target
+      - name: Install cargo-deny 0.22.3
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-deny@0.22.3
+      - name: Run cargo xtask deny
+        run: cargo xtask deny
