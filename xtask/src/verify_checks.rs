@@ -1699,162 +1699,10 @@ fn source_uses_verin_macros(source: &str) -> Result<bool, String> {
     Ok(attrs_use_verin(&parsed.attrs, &root_scope) || items_use_verin(&parsed.items, &root_scope))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct UseBinding {
-    path: Vec<String>,
-    local_name: Option<String>,
-}
-
-fn is_double_colon(tokens: &[RustToken], idx: usize) -> bool {
-    matches!(
-        (tokens.get(idx), tokens.get(idx + 1)),
-        (
-            Some(RustToken { kind: RustTokenKind::Punct(b':'), .. }),
-            Some(RustToken { kind: RustTokenKind::Punct(b':'), .. }),
-        )
-    )
-}
-
-fn parse_use_tree(
-    tokens: &[RustToken],
-    idx: &mut usize,
-    prefix: &[String],
-    out: &mut Vec<UseBinding>,
-) {
-    if prefix.is_empty() && is_double_colon(tokens, *idx) {
-        *idx += 2;
-    }
-
-    let mut path = prefix.to_vec();
-    loop {
-        match tokens.get(*idx).map(|t| &t.kind) {
-            Some(RustTokenKind::Punct(b'*')) => {
-                *idx += 1;
-                out.push(UseBinding { path, local_name: None });
-                return;
-            }
-            Some(RustTokenKind::Punct(b'{')) => {
-                *idx += 1;
-                while *idx < tokens.len()
-                    && !matches!(tokens[*idx].kind, RustTokenKind::Punct(b'}'))
-                {
-                    let before = *idx;
-                    parse_use_tree(tokens, idx, &path, out);
-                    if matches!(tokens.get(*idx).map(|t| &t.kind), Some(RustTokenKind::Punct(b',')))
-                        || *idx == before
-                    {
-                        *idx += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if matches!(tokens.get(*idx).map(|t| &t.kind), Some(RustTokenKind::Punct(b'}'))) {
-                    *idx += 1;
-                }
-                return;
-            }
-            Some(RustTokenKind::Ident(seg)) => {
-                let seg = seg.clone();
-                *idx += 1;
-                if seg != "self" {
-                    path.push(seg);
-                }
-                if is_double_colon(tokens, *idx) {
-                    *idx += 2;
-                    continue;
-                }
-                if matches!(
-                    tokens.get(*idx).map(|t| &t.kind),
-                    Some(RustTokenKind::Ident(kw)) if kw == "as"
-                ) {
-                    *idx += 1;
-                    if let Some(RustToken { kind: RustTokenKind::Ident(alias), .. }) =
-                        tokens.get(*idx)
-                    {
-                        let alias = alias.clone();
-                        *idx += 1;
-                        if alias != "_" && !path.is_empty() {
-                            out.push(UseBinding { path, local_name: Some(alias) });
-                        }
-                    }
-                    return;
-                }
-                if let Some(last) = path.last().cloned() {
-                    out.push(UseBinding { path, local_name: Some(last) });
-                }
-                return;
-            }
-            _ => return,
-        }
-    }
-}
-
-fn collect_use_bindings(tokens: &[RustToken]) -> Vec<UseBinding> {
-    let mut bindings = Vec::new();
-    let mut idx = 0usize;
-    while idx < tokens.len() {
-        if matches!(&tokens[idx].kind, RustTokenKind::Ident(kw) if kw == "use") {
-            let next_is_capture =
-                matches!(tokens.get(idx + 1).map(|t| &t.kind), Some(RustTokenKind::Punct(b'<')));
-            idx += 1;
-            if !next_is_capture {
-                parse_use_tree(tokens, &mut idx, &[], &mut bindings);
-            }
-            continue;
-        }
-        if matches!(&tokens[idx].kind, RustTokenKind::Ident(kw) if kw == "extern")
-            && matches!(tokens.get(idx + 1).map(|t| &t.kind), Some(RustTokenKind::Ident(kw)) if kw == "crate")
-            && let Some(RustToken { kind: RustTokenKind::Ident(crate_name), .. }) =
-                tokens.get(idx + 2)
-        {
-            if matches!(tokens.get(idx + 3).map(|t| &t.kind), Some(RustTokenKind::Ident(kw)) if kw == "as")
-                && let Some(RustToken { kind: RustTokenKind::Ident(alias), .. }) =
-                    tokens.get(idx + 4)
-            {
-                if alias != "_" {
-                    bindings.push(UseBinding {
-                        path: vec![crate_name.clone()],
-                        local_name: Some(alias.clone()),
-                    });
-                }
-                idx += 5;
-                continue;
-            }
-            idx += 3;
-            continue;
-        }
-        idx += 1;
-    }
-    bindings
-}
-
-fn find_matching_delimiter(
-    tokens: &[RustToken],
-    open_idx: usize,
-    open: u8,
-    close: u8,
-) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut idx = open_idx;
-    while idx < tokens.len() {
-        match tokens[idx].kind {
-            RustTokenKind::Punct(b) if b == open => depth += 1,
-            RustTokenKind::Punct(b) if b == close => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(idx);
-                }
-            }
-            _ => {}
-        }
-        idx += 1;
-    }
-    None
-}
-
 /// Enforce that every manual generic `impl<...> ... JsonSchema for ...` in
-/// `crates/` and `apps/` overrides `fn schema_id()` so distinct type
-/// parameterizations never collide on a shared constant `$defs` identity.
+/// `crates/` and `apps/` overrides `fn schema_id()` unconditionally so
+/// distinct type parameterizations never collide on a shared constant `$defs`
+/// identity.
 pub(crate) fn check_generic_json_schema_id(repo_root: &Path) -> Result<(), String> {
     for root in ["crates", "apps"] {
         let mut files = Vec::new();
@@ -1866,9 +1714,11 @@ pub(crate) fn check_generic_json_schema_id(repo_root: &Path) -> Result<(), Strin
             }
             let content = fs::read_to_string(&file)
                 .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
-            if let Some(line) = find_generic_json_schema_impl_missing_schema_id(&content) {
+            if let Some(line) = find_generic_json_schema_impl_missing_schema_id(&content)
+                .map_err(|err| format!("failed to parse `{}`: {err}", file.display()))?
+            {
                 return Err(format!(
-                    "generic `JsonSchema` impl missing `fn schema_id` in `{}:{line}`",
+                    "generic `JsonSchema` impl missing unconditional `fn schema_id` in `{}:{line}`",
                     file.display(),
                 ));
             }
@@ -1877,302 +1727,208 @@ pub(crate) fn check_generic_json_schema_id(repo_root: &Path) -> Result<(), Strin
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RustToken {
-    kind: RustTokenKind,
-    line: usize,
+#[derive(Debug, Clone)]
+struct JsonSchemaScope {
+    crates: BTreeSet<String>,
+    traits: BTreeSet<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum RustTokenKind {
-    Ident(String),
-    Lifetime,
-    Punct(u8),
-}
-
-fn tokenize_rust_tokens(source: &str) -> Vec<RustToken> {
-    let bytes = source.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    let mut line = 1usize;
-    let mut tokens = Vec::new();
-
-    while i < len {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            if b == b'\n' {
-                line += 1;
-            }
-            i += 1;
-            continue;
+impl JsonSchemaScope {
+    fn root() -> Self {
+        Self {
+            crates: BTreeSet::from(["schemars".to_owned()]),
+            traits: BTreeSet::from(["JsonSchema".to_owned()]),
         }
-        if let Some((next_i, added_lines)) = try_skip_comment(bytes, i) {
-            i = next_i;
-            line += added_lines;
-            continue;
-        }
-        if b == b'\'' && i + 1 < len && is_ident_start(bytes[i + 1]) {
-            let mut j = i + 2;
-            while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-                j += 1;
-            }
-            if j < len && bytes[j] == b'\'' {
-                i = j + 1;
-                continue;
-            }
-            tokens.push(RustToken { kind: RustTokenKind::Lifetime, line });
-            i = j;
-            continue;
-        }
-        if let Some((next_i, added_lines)) = try_skip_literal_or_raw_ident(source, i) {
-            i = next_i;
-            line += added_lines;
-            continue;
-        }
-        if is_ident_start(b) {
-            let start = i;
-            let ident_line = line;
-            i += 1;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            tokens.push(RustToken {
-                kind: RustTokenKind::Ident(source[start..i].to_owned()),
-                line: ident_line,
-            });
-            continue;
-        }
-        tokens.push(RustToken { kind: RustTokenKind::Punct(b), line });
-        i += 1;
     }
 
-    tokens
-}
-
-fn collect_json_schema_aliases(bindings: &[UseBinding]) -> (BTreeSet<String>, BTreeSet<String>) {
-    let mut crate_aliases: BTreeSet<String> = BTreeSet::from(["schemars".to_owned()]);
-    let mut trait_aliases: BTreeSet<String> = BTreeSet::from(["JsonSchema".to_owned()]);
-
-    loop {
-        let prev = (crate_aliases.len(), trait_aliases.len());
-        for binding in bindings {
-            match binding.path.as_slice() {
-                [root] if crate_aliases.contains(root) => {
-                    if let Some(alias) = &binding.local_name {
-                        crate_aliases.insert(alias.clone());
+    fn apply_bindings(&mut self, bindings: &[SynUseBinding], parent: Option<&Self>) {
+        loop {
+            let prev = (self.crates.len(), self.traits.len());
+            for binding in bindings {
+                let segs: Vec<&str> = binding.path.iter().map(String::as_str).collect();
+                if !binding.leading_colon
+                    && let Some(parent_scope) = parent
+                    && let ["super", rest @ ..] = segs.as_slice()
+                {
+                    self.apply_super_binding(rest, binding.local_name.as_deref(), parent_scope);
+                    continue;
+                }
+                let is_schemars_root = |root: &str| {
+                    if binding.leading_colon {
+                        root == "schemars"
+                    } else {
+                        self.crates.contains(root)
                     }
-                }
-                [root, item] if crate_aliases.contains(root) && item == "JsonSchema" => {
-                    if let Some(alias) = &binding.local_name {
-                        trait_aliases.insert(alias.clone());
+                };
+                match segs.as_slice() {
+                    [root] if is_schemars_root(root) => {
+                        if let Some(alias) = &binding.local_name {
+                            self.crates.insert(alias.clone());
+                        }
                     }
-                }
-                _ => {}
-            }
-        }
-        if (crate_aliases.len(), trait_aliases.len()) == prev {
-            break;
-        }
-    }
-
-    (crate_aliases, trait_aliases)
-}
-
-fn find_matching_angle_bracket(tokens: &[RustToken], open_idx: usize) -> Option<(usize, bool)> {
-    let mut angle = 0usize;
-    let mut brace = 0usize;
-    let mut paren = 0usize;
-    let mut bracket = 0usize;
-    let mut has_type_param = false;
-    let mut idx = open_idx;
-    while idx < tokens.len() {
-        let prev_is_minus =
-            idx > open_idx && matches!(tokens[idx - 1].kind, RustTokenKind::Punct(b'-'));
-        match &tokens[idx].kind {
-            RustTokenKind::Punct(b'{') => brace += 1,
-            RustTokenKind::Punct(b'}') => brace = brace.saturating_sub(1),
-            RustTokenKind::Punct(b'(') => paren += 1,
-            RustTokenKind::Punct(b')') => paren = paren.saturating_sub(1),
-            RustTokenKind::Punct(b'[') => bracket += 1,
-            RustTokenKind::Punct(b']') => bracket = bracket.saturating_sub(1),
-            RustTokenKind::Punct(b'<') if brace == 0 => angle += 1,
-            RustTokenKind::Punct(b'>') if brace == 0 && !prev_is_minus => {
-                angle = angle.saturating_sub(1);
-                if angle == 0 {
-                    return Some((idx, has_type_param));
+                    [root, "JsonSchema"] if is_schemars_root(root) => {
+                        if let Some(alias) = &binding.local_name {
+                            self.traits.insert(alias.clone());
+                        }
+                    }
+                    [.., "JsonSchema"] => {
+                        if let Some(alias) = &binding.local_name {
+                            self.traits.insert(alias.clone());
+                        }
+                    }
+                    [item] if !binding.leading_colon && self.traits.contains(*item) => {
+                        if let Some(alias) = &binding.local_name {
+                            self.traits.insert(alias.clone());
+                        }
+                    }
+                    _ => {}
                 }
             }
-            RustTokenKind::Ident(name)
-                if angle == 1 && brace == 0 && paren == 0 && bracket == 0 && name != "const" =>
-            {
-                has_type_param = true;
-            }
-            _ => {}
-        }
-        idx += 1;
-    }
-    None
-}
-
-fn find_impl_body_open_brace(tokens: &[RustToken], start: usize) -> Option<usize> {
-    let mut angle = 0usize;
-    let mut bracket = 0usize;
-    let mut paren = 0usize;
-    let mut brace = 0usize;
-    let mut cursor = start;
-    while cursor < tokens.len() {
-        let at_top_level = angle == 0 && bracket == 0 && paren == 0 && brace == 0;
-        let prev_is_minus =
-            cursor > start && matches!(tokens[cursor - 1].kind, RustTokenKind::Punct(b'-'));
-        match tokens[cursor].kind {
-            RustTokenKind::Punct(b'{') if at_top_level => return Some(cursor),
-            RustTokenKind::Punct(b';') if at_top_level => return None,
-            RustTokenKind::Punct(b'{') => brace += 1,
-            RustTokenKind::Punct(b'}') => brace = brace.saturating_sub(1),
-            RustTokenKind::Punct(b'[') => bracket += 1,
-            RustTokenKind::Punct(b']') => bracket = bracket.saturating_sub(1),
-            RustTokenKind::Punct(b'(') => paren += 1,
-            RustTokenKind::Punct(b')') => paren = paren.saturating_sub(1),
-            RustTokenKind::Punct(b'<') if brace == 0 => angle += 1,
-            RustTokenKind::Punct(b'>') if brace == 0 && !prev_is_minus => {
-                angle = angle.saturating_sub(1);
-            }
-            _ => {}
-        }
-        cursor += 1;
-    }
-    None
-}
-
-fn header_implements_json_schema(
-    header: &[RustToken],
-    crate_aliases: &BTreeSet<String>,
-    trait_aliases: &BTreeSet<String>,
-) -> bool {
-    let mut angle = 0usize;
-    let mut bracket = 0usize;
-    let mut paren = 0usize;
-    let mut brace = 0usize;
-    let mut for_idx = None;
-    for (idx, token) in header.iter().enumerate() {
-        let at_top_level = angle == 0 && bracket == 0 && paren == 0 && brace == 0;
-        let prev_is_minus = idx > 0 && matches!(header[idx - 1].kind, RustTokenKind::Punct(b'-'));
-        match &token.kind {
-            RustTokenKind::Ident(kw) if at_top_level && kw == "for" => {
-                for_idx = Some(idx);
+            if (self.crates.len(), self.traits.len()) == prev {
                 break;
             }
-            RustTokenKind::Punct(b'{') => brace += 1,
-            RustTokenKind::Punct(b'}') => brace = brace.saturating_sub(1),
-            RustTokenKind::Punct(b'[') => bracket += 1,
-            RustTokenKind::Punct(b']') => bracket = bracket.saturating_sub(1),
-            RustTokenKind::Punct(b'(') => paren += 1,
-            RustTokenKind::Punct(b')') => paren = paren.saturating_sub(1),
-            RustTokenKind::Punct(b'<') if brace == 0 => angle += 1,
-            RustTokenKind::Punct(b'>') if brace == 0 && !prev_is_minus => {
-                angle = angle.saturating_sub(1);
+        }
+    }
+
+    fn apply_super_binding(&mut self, rest: &[&str], local_name: Option<&str>, parent: &Self) {
+        match rest {
+            [] if local_name.is_none() => {
+                self.crates.extend(parent.crates.iter().cloned());
+                self.traits.extend(parent.traits.iter().cloned());
             }
-            _ => {}
-        }
-    }
-
-    let Some(for_pos) = for_idx else {
-        return false;
-    };
-    let trait_tokens = &header[..for_pos];
-    let mut cursor = 0usize;
-    let has_leading_colons = is_double_colon(trait_tokens, cursor);
-    if has_leading_colons {
-        cursor += 2;
-    }
-
-    let mut segments = Vec::new();
-    while let Some(RustToken { kind: RustTokenKind::Ident(seg), .. }) = trait_tokens.get(cursor) {
-        segments.push(seg.as_str());
-        cursor += 1;
-        if is_double_colon(trait_tokens, cursor) {
-            cursor += 2;
-        } else {
-            break;
-        }
-    }
-
-    match segments.as_slice() {
-        [name] if !has_leading_colons => trait_aliases.contains(*name),
-        [root, "JsonSchema"] => {
-            if has_leading_colons {
-                *root == "schemars"
-            } else {
-                crate_aliases.contains(*root)
-            }
-        }
-        [.., "JsonSchema"] => true,
-        _ => false,
-    }
-}
-
-fn body_defines_schema_id(body: &[RustToken]) -> bool {
-    let mut depth = 0usize;
-    let mut idx = 0usize;
-    while idx < body.len() {
-        match &body[idx].kind {
-            RustTokenKind::Punct(b'{') => depth += 1,
-            RustTokenKind::Punct(b'}') => depth = depth.saturating_sub(1),
-            RustTokenKind::Ident(kw) if depth == 0 && kw == "fn" => {
-                if let Some(RustToken { kind: RustTokenKind::Ident(name), .. }) = body.get(idx + 1)
-                    && name == "schema_id"
+            [name] => {
+                if parent.crates.contains(*name)
+                    && let Some(alias) = local_name
                 {
-                    return true;
+                    self.crates.insert(alias.to_owned());
+                }
+                if parent.traits.contains(*name)
+                    && let Some(alias) = local_name
+                {
+                    self.traits.insert(alias.to_owned());
+                }
+            }
+            [root, "JsonSchema"] if parent.crates.contains(*root) => {
+                if let Some(alias) = local_name {
+                    self.traits.insert(alias.to_owned());
                 }
             }
             _ => {}
         }
-        idx += 1;
+    }
+}
+
+fn path_is_json_schema(path: &syn::Path, scope: &JsonSchemaScope) -> bool {
+    let segs: Vec<String> = path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
+    if segs.last().map(String::as_str) == Some("JsonSchema") {
+        return true;
+    }
+    if path.leading_colon.is_none()
+        && let [single] = segs.as_slice()
+    {
+        return scope.traits.contains(single);
     }
     false
 }
 
-fn find_generic_json_schema_impl_missing_schema_id(source: &str) -> Option<usize> {
-    let tokens = tokenize_rust_tokens(source);
-    let bindings = collect_use_bindings(&tokens);
-    let (crate_aliases, trait_aliases) = collect_json_schema_aliases(&bindings);
-    let mut idx = 0usize;
-    while idx < tokens.len() {
-        if !matches!(&tokens[idx].kind, RustTokenKind::Ident(kw) if kw == "impl") {
-            idx += 1;
-            continue;
+fn attrs_have_cfg(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        let segs: Vec<String> =
+            attr.path().segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
+        let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+        matches!(seg_refs.as_slice(), ["cfg"] | ["core" | "std", "cfg"])
+    })
+}
+
+fn impl_has_unconditional_schema_id(item_impl: &syn::ItemImpl) -> bool {
+    item_impl.items.iter().any(|item| {
+        if let syn::ImplItem::Fn(method) = item {
+            unraw_ident(&method.sig.ident) == "schema_id" && !attrs_have_cfg(&method.attrs)
+        } else {
+            false
         }
-        let impl_line = tokens[idx].line;
-        if !matches!(tokens.get(idx + 1).map(|t| &t.kind), Some(RustTokenKind::Punct(b'<'))) {
-            idx += 1;
-            continue;
-        }
-        let Some((close_angle, has_type_param)) = find_matching_angle_bracket(&tokens, idx + 1)
-        else {
-            idx += 1;
-            continue;
-        };
-        if !has_type_param {
-            idx = close_angle + 1;
-            continue;
-        }
-        let Some(open_brace) = find_impl_body_open_brace(&tokens, close_angle + 1) else {
-            idx = close_angle + 1;
-            continue;
-        };
-        let header = &tokens[(close_angle + 1)..open_brace];
-        let Some(close_brace) = find_matching_delimiter(&tokens, open_brace, b'{', b'}') else {
-            break;
-        };
-        if header_implements_json_schema(header, &crate_aliases, &trait_aliases) {
-            let body = &tokens[(open_brace + 1)..close_brace];
-            if !body_defines_schema_id(body) {
-                return Some(impl_line);
+    })
+}
+
+fn find_missing_schema_id_in_items(items: &[syn::Item], scope: &JsonSchemaScope) -> Option<usize> {
+    for item in items {
+        match item {
+            syn::Item::Impl(item_impl) => {
+                let has_type_param = item_impl
+                    .generics
+                    .params
+                    .iter()
+                    .any(|param| matches!(param, syn::GenericParam::Type(_)));
+                if has_type_param
+                    && let Some((trait_path, _)) = &item_impl.trait_
+                    && path_is_json_schema(trait_path, scope)
+                    && !impl_has_unconditional_schema_id(item_impl)
+                {
+                    return Some(item_impl.impl_token.span.start().line);
+                }
+                for impl_item in &item_impl.items {
+                    if let syn::ImplItem::Fn(method) = impl_item
+                        && let Some(line) = find_missing_schema_id_in_block(&method.block, scope)
+                    {
+                        return Some(line);
+                    }
+                }
             }
+            syn::Item::Mod(item_mod) => {
+                if let Some((_, mod_items)) = &item_mod.content {
+                    let mut child_scope = JsonSchemaScope::root();
+                    let bindings = collect_item_use_bindings(mod_items.iter());
+                    child_scope.apply_bindings(&bindings, Some(scope));
+                    if let Some(line) = find_missing_schema_id_in_items(mod_items, &child_scope) {
+                        return Some(line);
+                    }
+                }
+            }
+            syn::Item::Fn(item_fn) => {
+                if let Some(line) = find_missing_schema_id_in_block(&item_fn.block, scope) {
+                    return Some(line);
+                }
+            }
+            _ => {}
         }
-        idx = close_brace + 1;
     }
     None
+}
+
+fn find_missing_schema_id_in_block(
+    block: &syn::Block,
+    enclosing: &JsonSchemaScope,
+) -> Option<usize> {
+    let local_items: Vec<&syn::Item> = block
+        .stmts
+        .iter()
+        .filter_map(|stmt| match stmt {
+            syn::Stmt::Item(item) => Some(item),
+            _ => None,
+        })
+        .collect();
+    if local_items.is_empty() {
+        return None;
+    }
+    let mut scope = enclosing.clone();
+    let bindings = collect_item_use_bindings(local_items.iter().copied());
+    scope.apply_bindings(&bindings, None);
+    for stmt in &block.stmts {
+        if let syn::Stmt::Item(item) = stmt
+            && let Some(line) = find_missing_schema_id_in_items(std::slice::from_ref(item), &scope)
+        {
+            return Some(line);
+        }
+    }
+    None
+}
+
+fn find_generic_json_schema_impl_missing_schema_id(source: &str) -> Result<Option<usize>, String> {
+    let parsed = syn::parse_file(source).map_err(|err| err.to_string())?;
+    let mut root_scope = JsonSchemaScope::root();
+    let bindings = collect_item_use_bindings(parsed.items.iter());
+    root_scope.apply_bindings(&bindings, None);
+    Ok(find_missing_schema_id_in_items(&parsed.items, &root_scope))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3088,7 +2844,7 @@ Ignore `[fake](missing.md)`.
             // impl<T> JsonSchema for CommentedOut<T> { fn schema_name() {} }
             const EXAMPLE: &str = "impl<T> JsonSchema for StringLiteral<T> {}";
         "#;
-        assert_eq!(super::find_generic_json_schema_impl_missing_schema_id(valid), None);
+        assert_eq!(super::find_generic_json_schema_impl_missing_schema_id(valid), Ok(None));
 
         let missing = r#"
             impl<A, G> schemars::JsonSchema for Bad<A, G> {
@@ -3097,7 +2853,7 @@ Ignore `[fake](missing.md)`.
                 fn json_schema(g: &mut SchemaGenerator) -> Schema { todo!() }
             }
         "#;
-        assert_eq!(super::find_generic_json_schema_impl_missing_schema_id(missing), Some(2));
+        assert_eq!(super::find_generic_json_schema_impl_missing_schema_id(missing), Ok(Some(2)));
 
         let imported = r#"
             impl<T: JsonSchema> JsonSchema for ImportedBad<T> {
@@ -3105,9 +2861,9 @@ Ignore `[fake](missing.md)`.
                 fn json_schema(g: &mut SchemaGenerator) -> Schema { todo!() }
             }
         "#;
-        assert_eq!(super::find_generic_json_schema_impl_missing_schema_id(imported), Some(2));
+        assert_eq!(super::find_generic_json_schema_impl_missing_schema_id(imported), Ok(Some(2)));
 
-        // Codex Pass 14 edge case 1: aliased `use schemars::JsonSchema as SchemaTrait`.
+        // Aliased `use schemars::JsonSchema as SchemaTrait`.
         let aliased_bad = r#"
             use schemars::JsonSchema as SchemaTrait;
             impl<T> SchemaTrait for AliasedBad<T> {
@@ -3115,7 +2871,10 @@ Ignore `[fake](missing.md)`.
                 fn json_schema(g: &mut SchemaGenerator) -> Schema { todo!() }
             }
         "#;
-        assert_eq!(super::find_generic_json_schema_impl_missing_schema_id(aliased_bad), Some(3));
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(aliased_bad),
+            Ok(Some(3))
+        );
         let aliased_ok = r#"
             use schemars::JsonSchema as SchemaTrait;
             impl<T> SchemaTrait for AliasedOk<T> {
@@ -3124,44 +2883,7 @@ Ignore `[fake](missing.md)`.
                 fn json_schema(g: &mut SchemaGenerator) -> Schema { todo!() }
             }
         "#;
-        assert_eq!(super::find_generic_json_schema_impl_missing_schema_id(aliased_ok), None);
-
-        // Codex Pass 14 edge case 2: array types with `;` inside `[]`/`<>` (e.g., `Wrapper<[T; 2]>`).
-        let array_bad = r#"
-            impl<T> schemars::JsonSchema for Wrapper<[T; 2]> {
-                fn schema_name() -> Cow<'static, str> { Cow::Borrowed("Wrapper") }
-                fn json_schema(g: &mut SchemaGenerator) -> Schema { todo!() }
-            }
-        "#;
-        assert_eq!(super::find_generic_json_schema_impl_missing_schema_id(array_bad), Some(2));
-        let array_ok = r#"
-            impl<T> schemars::JsonSchema for Wrapper<[T; 2]> {
-                fn schema_name() -> Cow<'static, str> { Cow::Borrowed("Wrapper") }
-                fn schema_id() -> Cow<'static, str> { Cow::Borrowed("Wrapper") }
-                fn json_schema(g: &mut SchemaGenerator) -> Schema { todo!() }
-            }
-        "#;
-        assert_eq!(super::find_generic_json_schema_impl_missing_schema_id(array_ok), None);
-
-        // Codex Pass 14 edge case 3: const-generic brace expressions inside `<>` (e.g., `Wrapper<T, { 1 + 1 }>`).
-        let const_brace_bad = r#"
-            impl<T> schemars::JsonSchema for Wrapper<T, { 1 + 1 }> {
-                fn schema_name() -> Cow<'static, str> { Cow::Borrowed("Wrapper") }
-                fn json_schema(g: &mut SchemaGenerator) -> Schema { todo!() }
-            }
-        "#;
-        assert_eq!(
-            super::find_generic_json_schema_impl_missing_schema_id(const_brace_bad),
-            Some(2)
-        );
-        let const_brace_ok = r#"
-            impl<T> schemars::JsonSchema for Wrapper<T, { 1 + 1 }> {
-                fn schema_name() -> Cow<'static, str> { Cow::Borrowed("Wrapper") }
-                fn schema_id() -> Cow<'static, str> { Cow::Borrowed("Wrapper") }
-                fn json_schema(g: &mut SchemaGenerator) -> Schema { todo!() }
-            }
-        "#;
-        assert_eq!(super::find_generic_json_schema_impl_missing_schema_id(const_brace_ok), None);
+        assert_eq!(super::find_generic_json_schema_impl_missing_schema_id(aliased_ok), Ok(None));
 
         let dir = TempDir::new("generic-schema-id")?;
         dir.write("crates/demo/src/lib.rs", valid)?;
@@ -3170,5 +2892,107 @@ Ignore `[fake](missing.md)`.
         dir.write("crates/demo/src/lib.rs", missing)?;
         assert!(super::check_generic_json_schema_id(&dir.path).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn generic_json_schema_id_ratchet_handles_syn_ast_and_cfg_edge_cases() {
+        // Array types with `;` and bit-shift `<<` inside `[]`, plus const-generic braces.
+        let array_shift_bad = r#"
+            impl<T> schemars::JsonSchema for Wrapper<[T; 1 << 1]> {
+                fn schema_name() -> Cow<'static, str> { Cow::Borrowed("Wrapper") }
+                fn json_schema(g: &mut SchemaGenerator) -> Schema { todo!() }
+            }
+        "#;
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(array_shift_bad),
+            Ok(Some(2))
+        );
+        let array_shift_ok = r#"
+            impl<T> schemars::JsonSchema for Wrapper<[T; 1 << 1]> {
+                fn schema_name() -> Cow<'static, str> { Cow::Borrowed("Wrapper") }
+                fn schema_id() -> Cow<'static, str> { Cow::Borrowed("Wrapper") }
+                fn json_schema(g: &mut SchemaGenerator) -> Schema { todo!() }
+            }
+        "#;
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(array_shift_ok),
+            Ok(None)
+        );
+
+        let const_brace_bad = r#"
+            impl<T> schemars::JsonSchema for Wrapper<T, { 1 + 1 }> {
+                fn schema_name() -> Cow<'static, str> { Cow::Borrowed("Wrapper") }
+                fn json_schema(g: &mut SchemaGenerator) -> Schema { todo!() }
+            }
+        "#;
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(const_brace_bad),
+            Ok(Some(2))
+        );
+        let const_brace_ok = r#"
+            impl<T> schemars::JsonSchema for Wrapper<T, { 1 + 1 }> {
+                fn schema_name() -> Cow<'static, str> { Cow::Borrowed("Wrapper") }
+                fn schema_id() -> Cow<'static, str> { Cow::Borrowed("Wrapper") }
+                fn json_schema(g: &mut SchemaGenerator) -> Schema { todo!() }
+            }
+        "#;
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(const_brace_ok),
+            Ok(None)
+        );
+
+        let reexport_bad = r#"
+            impl<T> api::JsonSchema for Wrapper<T> {
+                fn schema_name() -> Cow<'static, str> { Cow::Borrowed("Wrapper") }
+            }
+        "#;
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(reexport_bad),
+            Ok(Some(2))
+        );
+
+        let raw_ident_bad = r#"
+            impl<T> schemars::r#JsonSchema for Wrapper<T> {
+                fn schema_name() -> Cow<'static, str> { Cow::Borrowed("Wrapper") }
+            }
+        "#;
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(raw_ident_bad),
+            Ok(Some(2))
+        );
+
+        let cfg_gated_schema_id = r#"
+            impl<T> schemars::JsonSchema for Wrapper<T> {
+                fn schema_name() -> Cow<'static, str> { Cow::Borrowed("Wrapper") }
+                #[cfg(feature = "serde")]
+                fn schema_id() -> Cow<'static, str> { Cow::Borrowed("Wrapper") }
+            }
+        "#;
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(cfg_gated_schema_id),
+            Ok(Some(2))
+        );
+
+        let cfg_any_schema_id = r#"
+            impl<T> schemars::JsonSchema for Wrapper<T> {
+                #[core::cfg(any())]
+                fn schema_id() -> Cow<'static, str> { Cow::Borrowed("Wrapper") }
+            }
+        "#;
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(cfg_any_schema_id),
+            Ok(Some(2))
+        );
+
+        let scoped_alias_non_leak = "
+            pub mod sub {
+                pub use schemars::JsonSchema as LocalTrait;
+            }
+            impl<T> LocalTrait for Unrelated<T> {}
+        ";
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(scoped_alias_non_leak),
+            Ok(None)
+        );
     }
 }
