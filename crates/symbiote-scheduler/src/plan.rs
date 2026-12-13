@@ -727,6 +727,40 @@ mod tests {
                 vec![j1.job_id, j4.job_id, j3.job_id, j2.job_id]
             );
         }
+
+        #[test]
+        fn preserves_all_six_jobs_without_truncation() {
+            let jobs = [
+                summary(6, 3, 2),
+                summary(5, 1, 2),
+                summary(4, 4, 1),
+                summary(3, 2, 1),
+                summary(2, 5, 0),
+                summary(1, 2, 0),
+            ];
+            assert_eq!(
+                rank_created_jobs(&jobs, &CausalFifoRanker),
+                vec![
+                    jobs[5].job_id,
+                    jobs[4].job_id,
+                    jobs[3].job_id,
+                    jobs[2].job_id,
+                    jobs[1].job_id,
+                    jobs[0].job_id,
+                ]
+            );
+            assert_eq!(
+                rank_created_jobs(&jobs, &CapabilityPriorityRanker),
+                vec![
+                    jobs[1].job_id,
+                    jobs[5].job_id,
+                    jobs[3].job_id,
+                    jobs[0].job_id,
+                    jobs[2].job_id,
+                    jobs[4].job_id,
+                ]
+            );
+        }
     }
 
     mod plan_submissions {
@@ -1118,11 +1152,18 @@ mod proptests {
                     rotated.rotate_left(shift);
                 }
 
+                let mut expected_multiset: Vec<JobId> =
+                    summaries.iter().map(|summary| summary.job_id).collect();
+                expected_multiset.sort();
+
                 let fifo_a = rank_created_jobs(&summaries, &CausalFifoRanker);
                 let fifo_b = rank_created_jobs(&reversed, &CausalFifoRanker);
                 let fifo_c = rank_created_jobs(&rotated, &CausalFifoRanker);
                 prop_assert_eq!(&fifo_a, &fifo_b);
                 prop_assert_eq!(&fifo_a, &fifo_c);
+                let mut fifo_multiset = fifo_a.clone();
+                fifo_multiset.sort();
+                prop_assert_eq!(&fifo_multiset, &expected_multiset);
                 for pair in fifo_a.windows(2) {
                     let ordered =
                         by_id.get(&pair[0]).zip(by_id.get(&pair[1])).is_some_and(|(lhs, rhs)| {
@@ -1136,6 +1177,9 @@ mod proptests {
                 let cap_c = rank_created_jobs(&rotated, &CapabilityPriorityRanker);
                 prop_assert_eq!(&cap_a, &cap_b);
                 prop_assert_eq!(&cap_a, &cap_c);
+                let mut cap_multiset = cap_a.clone();
+                cap_multiset.sort();
+                prop_assert_eq!(&cap_multiset, &expected_multiset);
                 for pair in cap_a.windows(2) {
                     let ordered =
                         by_id.get(&pair[0]).zip(by_id.get(&pair[1])).is_some_and(|(lhs, rhs)| {
