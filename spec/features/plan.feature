@@ -81,12 +81,12 @@ Feature: Plan YAML to Validated WorkflowNet Compilation
       And tuples with zero remaining PlanTask Transitions fail closed with MissingTask
       And tuples violating compiled WorkflowNet place or transition lower bounds fail closed with InconsistentCounts
 
-  Rule: Transitive dependency edges lower to Control ports without weakening causal ordering
+  Rule: Declared dependency edges stay Dependency ports to preserve ancestor data across dynamic splices
 
     @PLAN-10
-    Scenario: Transitive dependency edges lower to Control ports while preserving declared metadata
+    Scenario: Transitive dependency edges stay Dependency ports while classify_dependency_ports identifies redundancy
       Given a TaskGraph containing a transitive dependency edge alongside an intermediate dependency path
       When TaskGraph::compile runs with PlanFilter::All
-      Then the transitive dependency edge lowers to PortKind::Control while every non-transitive edge stays PortKind::Dependency
-      And every task with dependencies retains at least one PortKind::Dependency input port and its full declared depends_on list
-      And firing the compiled WorkflowNet preserves causal blocking across all declared dependencies
+      Then every declared dependency edge stays PortKind::Dependency so dynamic splices on intermediate transitions retain direct ancestor Context
+      And classify_dependency_ports identifies the transitively redundant edge as PortKind::Control
+      And firing the compiled WorkflowNet preserves declared depends_on order and causal blocking across all declared dependencies

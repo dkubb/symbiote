@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use symbiote_atlas::InMemoryPatternCatalog;
 use symbiote_context::{Context, ContextId, ContextStore};
 use symbiote_kernel::{CapabilityId, Fact, JobId, SessionId};
-use symbiote_petri::{GuardTag, InputPort, PortKind, TransitionId};
+use symbiote_petri::{GuardTag, PortKind, TransitionId};
 use symbiote_plan::{
     CompileError, CompiledPlan, PlanFilter, PlanStepKind, PlanTask, PlanYaml, TaskAssignee,
     TaskBranch, TaskDescription, TaskGraph, TaskId, TaskStatus, TaskTitle, TaskWorktreePath,
@@ -54,8 +54,8 @@ pub struct PlanChaosReport {
     pub has_plan_fork: bool,
     /// Whether the compiled `WorkflowNet` inserted synthetic `PlanJoin`.
     pub has_plan_join: bool,
-    /// Count of transitively redundant dependency edges lowered to `PortKind::Control`.
-    pub control_ports: usize,
+    /// Count of transitively redundant dependency edges identified by `classify_dependency_ports`.
+    pub transitive_edges: usize,
     /// Total `Coordinator::tick` calls executed during the bimodal chaos run.
     pub ticks: usize,
     /// Mid-flight `Coordinator::recover` crashes survived.
@@ -472,16 +472,24 @@ fn fuzz_hostile_yaml_and_graphs(seed: u64, valid_yaml: &str) -> (usize, usize) {
     (yaml_rejected, graph_rejected)
 }
 
-fn count_control_ports(compiled: &CompiledPlan) -> usize {
-    compiled
-        .task_order()
-        .iter()
-        .filter_map(|task_id| compiled.binding_for_task(task_id))
-        .filter_map(|binding| compiled.workflow().net().transition(binding.transition_id()))
-        .map(|transition| {
-            transition.inputs().iter().filter(|port| port.kind() == PortKind::Control).count()
-        })
-        .sum()
+fn count_transitive_edges(compiled: &CompiledPlan) -> usize {
+    let index_by_id: BTreeMap<&TaskId, usize> =
+        compiled.task_order().iter().enumerate().map(|(idx, id)| (id, idx)).collect();
+    let mut edges = Vec::new();
+    for (dst_idx, task_id) in compiled.task_order().iter().enumerate() {
+        if let Some(binding) = compiled.binding_for_task(task_id) {
+            for dep_id in binding.depends_on() {
+                if let Some(&src_idx) = index_by_id.get(dep_id) {
+                    edges.push((src_idx, dst_idx));
+                }
+            }
+        }
+    }
+    classify_dependency_ports(compiled.task_order().len(), &edges)
+        .into_iter()
+        .flatten()
+        .filter(|&kind| kind == PortKind::Control)
+        .count()
 }
 
 fn verify_compiled_plan_metadata(graph: &TaskGraph, compiled: &CompiledPlan) -> bool {
@@ -494,10 +502,7 @@ fn verify_compiled_plan_metadata(graph: &TaskGraph, compiled: &CompiledPlan) -> 
     }
     let filtered_deps: BTreeMap<&TaskId, Vec<TaskId>> =
         filtered.tasks().iter().map(|task| (task.id(), task.depends_on().to_vec())).collect();
-    let index_by_id: BTreeMap<&TaskId, usize> =
-        compiled.task_order().iter().enumerate().map(|(idx, id)| (id, idx)).collect();
-    let mut edges = Vec::new();
-    for (dst_idx, task_id) in compiled.task_order().iter().enumerate() {
+    for task_id in compiled.task_order() {
         let Some(binding) = compiled.binding_for_task(task_id) else {
             return false;
         };
@@ -508,43 +513,17 @@ fn verify_compiled_plan_metadata(graph: &TaskGraph, compiled: &CompiledPlan) -> 
         {
             return false;
         }
-        for dep_id in binding.depends_on() {
-            let Some(&src_idx) = index_by_id.get(dep_id) else {
-                return false;
-            };
-            edges.push((src_idx, dst_idx));
-        }
-    }
-    let Some(expected_kinds) = classify_dependency_ports(compiled.task_order().len(), &edges)
-    else {
-        return false;
-    };
-    let mut edge_cursor = 0usize;
-    for task_id in compiled.task_order() {
-        let Some(binding) = compiled.binding_for_task(task_id) else {
-            return false;
-        };
         let Some(transition) = compiled.workflow().net().transition(binding.transition_id()) else {
             return false;
         };
-        let actual_kinds: Vec<PortKind> = transition.inputs().iter().map(InputPort::kind).collect();
-        let deps_len = binding.depends_on().len();
-        if deps_len == 0 {
-            if actual_kinds != [PortKind::Dependency] {
-                return false;
-            }
-        } else {
-            let next_cursor = edge_cursor + deps_len;
-            if next_cursor > expected_kinds.len()
-                || actual_kinds != expected_kinds[edge_cursor..next_cursor]
-                || !actual_kinds.contains(&PortKind::Dependency)
-            {
-                return false;
-            }
-            edge_cursor = next_cursor;
+        let expected_inputs = binding.depends_on().len().max(1);
+        if transition.inputs().len() != expected_inputs
+            || !transition.inputs().iter().all(|port| port.kind() == PortKind::Dependency)
+        {
+            return false;
         }
     }
-    edge_cursor == expected_kinds.len()
+    true
 }
 
 fn task_output_labels(task_id: &TaskId, task_outputs: usize) -> Vec<String> {
@@ -1032,7 +1011,7 @@ pub fn run_plan_to_petri_chaos(seed: u64) -> Result<PlanChaosReport, SimError> {
         compiled_tasks: compiled.task_order().len(),
         has_plan_fork: compiled.has_plan_fork(),
         has_plan_join: compiled.has_plan_join(),
-        control_ports: count_control_ports(&compiled),
+        transitive_edges: count_transitive_edges(&compiled),
         ticks: chaos_run.ticks,
         crashes_recovered: chaos_run.crashes_recovered,
         store_faults_recovered: chaos_run.store_faults_recovered,
@@ -1058,7 +1037,7 @@ mod tests {
     use symbiote_scheduler::{CapabilityPriorityRanker, Capacity, CausalFifoRanker};
 
     use super::{
-        PlanRunOptions, count_control_ports, execute_compiled_plan, run_plan_to_petri_chaos,
+        PlanRunOptions, count_transitive_edges, execute_compiled_plan, run_plan_to_petri_chaos,
         verify_compiled_plan_metadata,
     };
     use crate::fault::{FaultProfile, Percent};
@@ -1148,7 +1127,7 @@ mod tests {
                 assert!(run1.confluence_trials_passed >= 4);
                 assert!(run4.confluence_trials_passed >= 4);
             }
-            count_control_ports(&compiled)
+            count_transitive_edges(&compiled)
         } else {
             0
         }
@@ -1164,7 +1143,7 @@ mod tests {
             let mut saw_pending = false;
             let mut saw_fork = false;
             let mut saw_join = false;
-            let mut total_control_ports = 0usize;
+            let mut total_transitive_edges = 0usize;
             let mut total_crashes = 0usize;
             let mut total_store_faults = 0usize;
             let mut total_refused = 0usize;
@@ -1189,7 +1168,7 @@ mod tests {
                     if rep.has_plan_join {
                         saw_join = true;
                     }
-                    total_control_ports += rep.control_ports;
+                    total_transitive_edges += rep.transitive_edges;
                     total_crashes += rep.crashes_recovered;
                     total_store_faults += rep.store_faults_recovered;
                     total_refused += rep.reports_refused;
@@ -1201,10 +1180,112 @@ mod tests {
             assert!(saw_pending);
             assert!(saw_fork);
             assert!(saw_join);
-            assert!(total_control_ports > 0);
+            assert!(total_transitive_edges > 0);
             assert!(total_crashes > 0);
             assert!(total_store_faults > 0);
             assert!(total_refused > 0);
+        }
+
+        #[test]
+        fn transitive_shortcut_retains_direct_ancestor_data_after_control_input_splice() {
+            use symbiote_atlas::InMemoryPatternCatalog;
+            use symbiote_context::{Context, ContextStore};
+            use symbiote_kernel::{CapabilityId, SessionId};
+            use symbiote_petri::{
+                GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
+            };
+            use symbiote_runtime::{
+                Coordinator, DeterministicEnv, ExpansionProposal, InMemoryEventLogStore,
+                TickOutcome,
+            };
+            use symbiote_scheduler::SchedulerPolicy;
+
+            use crate::rng::SimSeed;
+            use crate::worker::{CapabilityBehavior, SimWorker};
+
+            let checked = (|| -> Option<()> {
+                // Compile A -> B -> C plus transitive shortcut A -> C.
+                let graph = TaskGraph::try_new(vec![
+                    make_task(0, &[])?,
+                    make_task(1, &[0])?,
+                    make_task(2, &[0, 1])?,
+                ])
+                .ok()?;
+                let compiled = graph.compile(PlanFilter::All).ok()?;
+                let cap_a =
+                    compiled.binding_for_task(&TaskId::from_str("T-00").ok()?)?.capability_id();
+                let cap_b =
+                    compiled.binding_for_task(&TaskId::from_str("T-01").ok()?)?.capability_id();
+                let cap_c =
+                    compiled.binding_for_task(&TaskId::from_str("T-02").ok()?)?.capability_id();
+                let cap_child = CapabilityId::const_new::<900>();
+
+                // Child workflow whose sole input is PortKind::Control so it resets B's lineage to [x].
+                let p_in = PlaceId::const_new::<1>();
+                let p_out = PlaceId::const_new::<2>();
+                let child_tr = Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::control(p_in, None)],
+                    vec![p_out],
+                    cap_child,
+                )
+                .ok()?;
+                let child_net = PetriNet::try_new(vec![p_in, p_out], vec![child_tr]).ok()?;
+                let child_wf = WorkflowNet::try_new(child_net, p_in, p_out, Vec::new()).ok()?;
+
+                let g1 = GuardTag::const_new::<1>();
+                let mut worker = SimWorker::new(SimSeed(7), FaultProfile::clean());
+                let _ = worker.register_capability(cap_a, CapabilityBehavior::ok("a"));
+                let _ = worker.register_capability(
+                    cap_b,
+                    CapabilityBehavior {
+                        expansion: Some(ExpansionProposal::Inline(child_wf)),
+                        ..CapabilityBehavior::ok("b")
+                    },
+                );
+                let _ = worker.register_capability(cap_child, CapabilityBehavior::ok("x"));
+                let _ = worker.register_capability(cap_c, CapabilityBehavior::ok("c"));
+
+                let mut coord = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::new(),
+                    worker,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::new(),
+                );
+                drop(
+                    coord
+                        .start_session(
+                            SessionId::const_new::<99>(),
+                            compiled.workflow().clone(),
+                            Context::empty(),
+                            g1,
+                        )
+                        .ok()?,
+                );
+
+                let mut exit_tokens = Vec::new();
+                for _ in 0..64 {
+                    match coord.tick().ok()? {
+                        TickOutcome::Completed(tokens) => {
+                            exit_tokens = tokens;
+                            break;
+                        }
+                        TickOutcome::Blocked(_) => {
+                            let _ = coord.worker_mut().step_delivery();
+                        }
+                        TickOutcome::Progressed(_) | TickOutcome::ReportRefused { .. } => {}
+                        TickOutcome::Stuck(_) | TickOutcome::Idle => break,
+                    }
+                }
+                assert_eq!(exit_tokens.len(), 1);
+                let final_ctx = coord.contexts().get(*exit_tokens[0].data())?;
+                // C must retain A's direct dependency item `a` alongside spliced child's `x` and own `c`.
+                assert_eq!(final_ctx.items(), &["a", "x", "c"]);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
         }
 
         #[test]

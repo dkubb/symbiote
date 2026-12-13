@@ -168,7 +168,7 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
     Scenario: Randomized TaskGraph plans round-trip YAML, compile to WorkflowNets, and preserve capacity equivalence
       Given a seeded acyclic TaskGraph generator covering chains, diamonds, multi-root forks, multi-leaf joins, mixed TaskStatus values, and hostile YAML mutations
       When run_plan_to_petri_chaos parses YAML, rejects malformed YAML and invalid task structures fail-closed, compiles filtered subgraphs, and executes them under bimodal faults and differential capacities
-      Then every compiled WorkflowNet lowers transitively redundant edges to Control ports while preserving declared causal order and exact duplicate-free Context retention identically across Capacity 1 and Capacity 4
+      Then every compiled WorkflowNet retains declared Dependency ports while provenance-aware joins preserve declared causal order and exact duplicate-free Context retention identically across Capacity 1 and Capacity 4
       And every EventLogSnapshot passes context-verified replay_with_contexts confluence
 
   Rule: Durable on-disk SessionPersistence preserves in-memory parity and fails closed on corruption

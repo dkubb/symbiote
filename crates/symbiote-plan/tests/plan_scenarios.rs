@@ -587,9 +587,9 @@ fn plan_09_compiled_budget_requires_at_least_one_task_transition() -> TestResult
     Ok(())
 }
 
-/// Scenario `@PLAN-10`: Transitive dependency edges lower to `PortKind::Control` while preserving metadata.
+/// Scenario `@PLAN-10`: Declared dependency edges stay `PortKind::Dependency` across splices while `classify_dependency_ports` identifies transitive redundancy.
 #[test]
-fn plan_10_transitive_dependency_edges_lower_to_control_ports_preserving_metadata() -> TestResult {
+fn plan_10_transitive_dependency_edges_stay_dependency_ports_preserving_metadata() -> TestResult {
     let yaml = PlanYaml::try_new(
         "\
 tasks:
@@ -623,7 +623,20 @@ tasks:
     let td_tr = compiled.workflow().net().transition(td.transition_id()).ok_or("missing T-D tr")?;
     let td_kinds: Vec<PortKind> =
         td_tr.inputs().iter().map(symbiote_petri::InputPort::kind).collect();
-    assert_eq!(td_kinds, vec![PortKind::Control, PortKind::Dependency, PortKind::Dependency]);
+    assert_eq!(td_kinds, vec![PortKind::Dependency, PortKind::Dependency, PortKind::Dependency]);
+
+    let classified =
+        symbiote_plan::classify_dependency_ports(4, &[(0, 1), (0, 2), (0, 3), (1, 3), (2, 3)]);
+    assert_eq!(
+        classified,
+        Some(vec![
+            PortKind::Dependency,
+            PortKind::Dependency,
+            PortKind::Control,
+            PortKind::Dependency,
+            PortKind::Dependency,
+        ])
+    );
 
     for task in graph.tasks() {
         let binding = compiled.binding_for_task(task.id()).ok_or("missing task binding")?;
@@ -632,7 +645,7 @@ tasks:
             .net()
             .transition(binding.transition_id())
             .ok_or("missing task transition")?;
-        assert!(tr.inputs().iter().any(|p| p.kind() == PortKind::Dependency));
+        assert!(tr.inputs().iter().all(|p| p.kind() == PortKind::Dependency));
     }
 
     fire_topologically(&compiled)?;
