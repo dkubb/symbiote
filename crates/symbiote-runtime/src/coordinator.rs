@@ -677,7 +677,7 @@ where
         env.advance_past_state(&persisted.view());
         let recovered_jobs = collect_recovered_active_jobs(persisted.view());
         redeliver_outstanding_cancels(persisted.view(), &mut worker);
-        reconcile_persisted_unacknowledged_report(&persisted, &contexts, &mut worker);
+        let _ = reconcile_persisted_unacknowledged_report(&persisted, &contexts, &mut worker);
         let pending_report = worker.unacknowledged_report().map(normalize_worker_report);
         Ok(Self {
             persisted,
@@ -1002,13 +1002,16 @@ where
     /// derivation, or worker dispatch fails.
     pub fn tick(&mut self) -> Result<TickOutcome, RuntimeError> {
         verify_or_bind_worker(&mut self.worker, self.session_binding)?;
+        let mut dropped_capped = 0_usize;
         if self.needs_cancel_redelivery {
             redeliver_outstanding_cancels(self.persisted.view(), &mut self.worker);
-            reconcile_persisted_unacknowledged_report(
+            if reconcile_persisted_unacknowledged_report(
                 &self.persisted,
                 &self.contexts,
                 &mut self.worker,
-            );
+            ) {
+                dropped_capped += 1;
+            }
             self.needs_cancel_redelivery = false;
         }
 
@@ -1021,7 +1024,6 @@ where
             return Ok(TickOutcome::Progressed(accepted));
         }
 
-        let mut dropped_capped = 0_usize;
         loop {
             if self.pending_report.is_none() {
                 self.pending_report =
@@ -1036,7 +1038,7 @@ where
                 self.worker.acknowledge_report(report_job);
                 dropped_capped += 1;
                 if dropped_capped >= MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK {
-                    break;
+                    return Ok(self.diagnose_without_mutation());
                 }
                 continue;
             }
@@ -1274,6 +1276,14 @@ where
         }
     }
 
+    fn diagnose_without_mutation(&self) -> TickOutcome {
+        match plan_submissions(&self.persisted.view(), &self.policy) {
+            SessionDisposition::Blocked(counts) => TickOutcome::Blocked(counts),
+            SessionDisposition::Stuck(tokens) => TickOutcome::Stuck(tokens.into_vec()),
+            SessionDisposition::Selected(_) | SessionDisposition::Waiting => TickOutcome::Idle,
+        }
+    }
+
     fn schedule_or_diagnose(&mut self) -> Result<TickOutcome, RuntimeError> {
         match plan_submissions(&self.persisted.view(), &self.policy) {
             SessionDisposition::Selected(batch) => batch
@@ -1482,13 +1492,19 @@ fn reconcile_persisted_unacknowledged_report<Item: Clone + Eq, S, W: WorkerPort<
     persisted: &PersistedState<S>,
     contexts: &ContextStore<Item>,
     worker: &mut W,
-) {
-    if let Some(report) = worker.unacknowledged_report()
-        && (is_unacknowledged_report_already_persisted(persisted, contexts, &report)
-            || is_capped_late_notification(persisted.view(), &report))
-    {
+) -> bool {
+    let Some(report) = worker.unacknowledged_report() else {
+        return false;
+    };
+    if is_unacknowledged_report_already_persisted(persisted, contexts, &report) {
         worker.acknowledge_report(report.job_id());
+        return false;
     }
+    if is_capped_late_notification(persisted.view(), &report) {
+        worker.acknowledge_report(report.job_id());
+        return true;
+    }
+    false
 }
 
 struct Fnv1a128Hasher {
@@ -7064,6 +7080,194 @@ mod tests {
                 assert_eq!(recovered.worker().unacked, None);
                 assert_eq!(recovered.view().event_log().accepted().len(), accepted_at_cap);
                 assert_eq!(recovered.view().event_log().rejected().len(), rejected_before_flood);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn reconcile_capped_late_notification_counts_toward_per_tick_drop_cap() {
+            use symbiote_kernel::MAX_LATE_NOTIFICATIONS_PER_JOB;
+
+            use crate::MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK;
+
+            let checked = (|| -> Option<()> {
+                let tag = GuardTag::const_new::<1>();
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let j1 = JobId::const_new::<1>();
+                let mut coord = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::new(),
+                    FloodDurableWorker::new(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                drop(
+                    coord
+                        .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                coord.worker_mut().reports.push_back(WorkerReport::Failed {
+                    job: j1,
+                    reason: FailureKind::CapabilityError,
+                });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                for idx in 0..MAX_LATE_NOTIFICATIONS_PER_JOB {
+                    coord.worker_mut().reports.push_back(WorkerReport::LateNotification {
+                        job: j1,
+                        detail: format!("fill-{idx}"),
+                    });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+
+                // 1 unacknowledged capped notification + 1,024 queued must drop only 1,024 total.
+                {
+                    let w = coord.worker_mut();
+                    w.unacked = Some(WorkerReport::LateNotification {
+                        job: j1,
+                        detail: "reconcile-1".to_owned(),
+                    });
+                    for idx in 0..MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK {
+                        w.reports.push_back(WorkerReport::LateNotification {
+                            job: j1,
+                            detail: format!("queued-{idx}"),
+                        });
+                    }
+                }
+                let acked_before = coord.worker().acked;
+                assert_eq!(coord.tick(), Ok(TickOutcome::Idle));
+                assert_eq!(
+                    coord.worker().acked - acked_before,
+                    MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK
+                );
+                assert_eq!(coord.worker().reports.len(), 1);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        fn make_flood_split_wf() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+            let (p_in, p_a, p_b, p_out, p_term) = (
+                PlaceId::const_new::<1>(),
+                PlaceId::const_new::<2>(),
+                PlaceId::const_new::<3>(),
+                PlaceId::const_new::<4>(),
+                PlaceId::const_new::<5>(),
+            );
+            let t_split = Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p_in, None)],
+                vec![p_a, p_b],
+                CapabilityId::const_new::<1>(),
+            )
+            .ok()?;
+            let t_main = Transition::try_atomic(
+                TransitionId::const_new::<2>(),
+                vec![InputPort::dependency(p_a, None)],
+                vec![p_out],
+                CapabilityId::const_new::<2>(),
+            )
+            .ok()?;
+            let t_side = Transition::try_atomic(
+                TransitionId::const_new::<3>(),
+                vec![InputPort::dependency(p_b, None)],
+                vec![p_term],
+                CapabilityId::const_new::<3>(),
+            )
+            .ok()?;
+            let net = PetriNet::try_new(
+                vec![p_in, p_a, p_b, p_out, p_term],
+                vec![t_split, t_main, t_side],
+            )
+            .ok()?;
+            WorkflowNet::try_new(net, p_in, p_out, vec![p_term]).ok()
+        }
+
+        #[test]
+        fn flood_drop_ceiling_does_not_mark_recovered_running_job_in_doubt() {
+            use symbiote_kernel::MAX_LATE_NOTIFICATIONS_PER_JOB;
+
+            use crate::MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK;
+
+            let checked = (|| -> Option<()> {
+                let tag = GuardTag::const_new::<1>();
+                let (j1, j2, j3) =
+                    (JobId::const_new::<1>(), JobId::const_new::<2>(), JobId::const_new::<3>());
+                let mut before = make_coordinator(4);
+                drop(
+                    before
+                        .start_session(
+                            SessionId::const_new::<90>(),
+                            make_flood_split_wf()?,
+                            Context::empty(),
+                            tag,
+                        )
+                        .ok()?,
+                );
+                for _ in 0..2 {
+                    assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+                before.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                before.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: Vec::new(),
+                    expansion: None,
+                });
+                for _ in 0..6 {
+                    assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+                before.worker_mut().reports.push_back(WorkerReport::Started { job: j2 });
+                before.worker_mut().reports.push_back(WorkerReport::Started { job: j3 });
+                before.worker_mut().reports.push_back(WorkerReport::Failed {
+                    job: j3,
+                    reason: FailureKind::CapabilityError,
+                });
+                for _ in 0..3 {
+                    assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+                for idx in 0..MAX_LATE_NOTIFICATIONS_PER_JOB {
+                    before.worker_mut().reports.push_back(WorkerReport::LateNotification {
+                        job: j3,
+                        detail: format!("fill-{idx}"),
+                    });
+                    assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+
+                let mut flood_worker = MockWorker::default();
+                for idx in 0..(MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK + 20) {
+                    flood_worker.reports.push_back(WorkerReport::LateNotification {
+                        job: j3,
+                        detail: format!("flood-{idx}"),
+                    });
+                }
+                flood_worker.reports.push_back(WorkerReport::Succeeded {
+                    job: j2,
+                    outcome: tag,
+                    context_delta: vec!["ok".to_owned()],
+                    expansion: None,
+                });
+
+                let mut recovered = Coordinator::recover(
+                    before.store().clone(),
+                    InMemoryPatternCatalog::new(),
+                    flood_worker,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+                    before.contexts().clone(),
+                )
+                .ok()?;
+
+                assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
+                assert_eq!(recovered.view().job(j2).map(|r| r.phase), Some(JobPhase::Running));
+                assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(recovered.view().job(j2).map(|r| r.phase), Some(JobPhase::Succeeded));
+                assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Completed));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
