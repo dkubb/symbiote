@@ -176,9 +176,9 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
     @SIM-18
     Scenario: FileEventLogStore and FileContextLog survive mid-flight disk reopens and reject on-disk corruption
       Given a DemoScenario backed by real on-disk SessionPersistence with FileEventLogStore and FileContextLog
-      When run_file_store_chaos drops and reopens Coordinator mid-flight, saves and reloads contexts.json, and injects torn lines, unknown fields, duplicates, and OS lock contention
+      When run_file_store_chaos drops and reopens Coordinator mid-flight, saves and reloads contexts.json, and injects unacknowledged torn trailing lines, complete-line corruption, unknown fields, duplicates, and OS lock contention
       Then the reopened disk stores match an InMemoryEventLogStore twin identically and pass replay_with_contexts confluence
-      And every corruption and lock-contention probe fails closed without corrupting durable state
+      And unacknowledged incomplete trailing lines auto-truncate cleanly on writable open while every complete-line corruption and lock-contention probe fails closed without corrupting durable state
 
   Rule: Concurrent CLI and OpenResponses adapters preserve parallel execution and CancelPending retries
 

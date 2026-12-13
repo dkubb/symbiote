@@ -417,9 +417,9 @@ fn probe_event_log_corruptions(base_dir: &Path, good_event_log: &Path) -> usize 
 
     let event_corruptions: [(&str, String, &str); 4] = [
         (
-            "ev-torn",
-            "{\"kind\":\"rejected\",\"id\":{\"producer\":2,\"seq\":99999}".to_owned(),
-            "truncated without trailing newline",
+            "ev-truncated-line",
+            "{\"kind\":\"rejected\",\"id\":{\"producer\":2,\"seq\":99999}\n".to_owned(),
+            "corrupt event log",
         ),
         (
             "ev-unknown",
@@ -471,9 +471,9 @@ fn probe_context_and_snapshot_corruptions(base_dir: &Path, good_ctx_log: &Path) 
     let oversized_items = vec!["\"x\""; 257].join(",");
     let ctx_corruptions: [(&str, String, &str); 5] = [
         (
-            "ctx-torn",
-            "{\"kind\":\"entry\",\"id\":9000".to_owned(),
-            "truncated without trailing newline",
+            "ctx-truncated-line",
+            "{\"kind\":\"entry\",\"id\":9000\n".to_owned(),
+            "corrupt context log",
         ),
         ("ctx-unknown", valid_wm.replace("9051}", "9051,\"bogus\":true}"), "unknown field `bogus`"),
         ("ctx-dup-id", valid_entry.replace("9050", "1"), "duplicate context id 1"),
@@ -562,21 +562,47 @@ fn probe_disk_corruptions(base_dir: &Path, good_event_log: &Path, good_ctx_log: 
     rejected += probe_event_log_corruptions(base_dir, good_event_log);
     rejected += probe_context_and_snapshot_corruptions(base_dir, good_ctx_log);
     rejected += probe_event_log_tamper_and_duplicates(base_dir, good_event_log);
-    rejected += probe_readonly_and_context_bijection(base_dir, good_ctx_log);
+    rejected += probe_readonly_and_context_bijection(base_dir, good_event_log, good_ctx_log);
     rejected
 }
 
-fn probe_readonly_and_context_bijection(base_dir: &Path, good_ctx_log: &Path) -> usize {
+fn probe_readonly_and_context_bijection(
+    base_dir: &Path,
+    good_event_log: &Path,
+    good_ctx_log: &Path,
+) -> usize {
     let mut verified = 0usize;
 
-    // 8. Lock-free read-only ignores torn trailing lines while writer open fails closed.
+    // 8. Lock-free read-only reports torn trailing lines and writable open safely auto-truncates them.
     let ev_torn_dir = base_dir.join("ev-torn");
-    if FileEventLogStore::load_snapshot_readonly(&ev_torn_dir).is_ok() {
-        verified += 1;
+    if fs::create_dir_all(&ev_torn_dir).is_ok() {
+        let target = ev_torn_dir.join(symbiote_runtime::EVENT_LOG_FILE_NAME);
+        drop(fs::copy(good_event_log, &target));
+        let clean_len = fs::metadata(&target).map_or(0, |m| m.len());
+        if append_raw_bytes(
+            &target,
+            b"{\"kind\":\"rejected\",\"id\":{\"producer\":2,\"seq\":99999}",
+        ) && FileEventLogStore::load_snapshot_readonly_with_health(&ev_torn_dir)
+            .is_ok_and(|(_, health)| health.is_torn())
+            && FileEventLogStore::open(&ev_torn_dir).is_ok()
+            && fs::metadata(&target).map(|m| m.len()).ok() == Some(clean_len)
+        {
+            verified += 1;
+        }
     }
     let ctx_torn_dir = base_dir.join("ctx-torn");
-    if FileContextLog::<String>::load_readonly(&ctx_torn_dir).is_ok() {
-        verified += 1;
+    if fs::create_dir_all(&ctx_torn_dir).is_ok() {
+        let target = ctx_torn_dir.join(symbiote_runtime::CONTEXT_LOG_FILE_NAME);
+        drop(fs::copy(good_ctx_log, &target));
+        let clean_len = fs::metadata(&target).map_or(0, |m| m.len());
+        if append_raw_bytes(&target, b"{\"kind\":\"entry\",\"id\":9000")
+            && FileContextLog::<String>::load_readonly_with_health(&ctx_torn_dir)
+                .is_ok_and(|(_, health)| health.is_torn())
+            && FileContextLog::<String>::open(&ctx_torn_dir).is_ok()
+            && fs::metadata(&target).map(|m| m.len()).ok() == Some(clean_len)
+        {
+            verified += 1;
+        }
     }
     if SessionPersistence::open_readonly(base_dir.join("missing-dir-does-not-exist")).is_err() {
         verified += 1;

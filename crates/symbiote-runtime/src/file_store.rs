@@ -10,6 +10,7 @@ use symbiote_context::{Context, ContextError, ContextId, ContextStore};
 use symbiote_event_log::{Accepted, CausalDepth, DEFAULT_MAX_EVENTS, EventId, EventLog, Proposal};
 use symbiote_kernel::Fact;
 
+use crate::domain::LogTailHealth;
 use crate::event_store::{ContextStoreSink, EventLogSnapshot, EventLogStore, StoreError};
 
 /// File name of the append-only JSONL `EventLog` inside a `Session` directory.
@@ -74,6 +75,7 @@ struct ReplayedLog {
     rejected: Vec<(EventId, String)>,
     rejected_reason_bytes: usize,
     committed_len: u64,
+    tail_health: LogTailHealth,
 }
 
 impl ReplayedLog {
@@ -83,6 +85,7 @@ impl ReplayedLog {
             rejected: Vec::new(),
             rejected_reason_bytes: 0,
             committed_len: 0,
+            tail_health: LogTailHealth::Clean,
         }
     }
 }
@@ -132,9 +135,9 @@ impl FileEventLogStore {
             .append(true)
             .open(&path)
             .map_err(|err| io_backend_error("open event log", &path, &err))?;
-        let file = LockedFile::lock(file, &path)?;
+        let mut file = LockedFile::lock(file, &path)?;
         sync_dir(&dir)?;
-        let replayed = parse_event_log_reader(
+        let replayed = parse_event_log_reader_with_policy(
             BufReader::new(file.as_file()),
             &path,
             EventLogReplayLimits {
@@ -142,7 +145,16 @@ impl FileEventLogStore {
                 rejected_events: MAX_REJECTED_EVENTS,
                 rejected_reason_bytes: MAX_REJECTED_REASON_TOTAL_BYTES,
             },
+            TrailingLinePolicy::IgnoreIncomplete,
         )?;
+        if replayed.tail_health.is_torn() {
+            file.as_file_mut()
+                .set_len(replayed.committed_len)
+                .and_then(|()| file.as_file_mut().sync_data())
+                .map_err(|err| {
+                    io_backend_error("truncate incomplete trailing event log line", &path, &err)
+                })?;
+        }
 
         Ok(Self {
             dir,
@@ -181,6 +193,20 @@ impl FileEventLogStore {
     /// `event_log.jsonl` does not exist or cannot be read, or any complete line
     /// fails validation.
     pub fn load_snapshot_readonly(dir: impl AsRef<Path>) -> Result<EventLogSnapshot, StoreError> {
+        Self::load_snapshot_readonly_with_health(dir).map(|(snapshot, _)| snapshot)
+    }
+
+    /// Read and validate `<dir>/event_log.jsonl` without acquiring the exclusive
+    /// writer lock, returning both the [`EventLogSnapshot`] and [`LogTailHealth`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Backend`] when `dir` is invalid or missing,
+    /// `event_log.jsonl` does not exist or cannot be read, or any complete line
+    /// fails validation.
+    pub fn load_snapshot_readonly_with_health(
+        dir: impl AsRef<Path>,
+    ) -> Result<(EventLogSnapshot, LogTailHealth), StoreError> {
         let dir = dir.as_ref();
         ensure_existing_session_dir(dir)?;
         let path = dir.join(EVENT_LOG_FILE_NAME);
@@ -196,10 +222,13 @@ impl FileEventLogStore {
             },
             TrailingLinePolicy::IgnoreIncomplete,
         )?;
-        Ok(EventLogSnapshot {
-            accepted: replayed.causal_log.accepted().to_vec(),
-            rejected: replayed.rejected.into_iter().map(|(id, _)| id).collect(),
-        })
+        Ok((
+            EventLogSnapshot {
+                accepted: replayed.causal_log.accepted().to_vec(),
+                rejected: replayed.rejected.into_iter().map(|(id, _)| id).collect(),
+            },
+            replayed.tail_health,
+        ))
     }
 
     fn ensure_not_poisoned(&self) -> Result<(), StoreError> {
@@ -479,8 +508,15 @@ fn ensure_existing_session_dir(dir: &Path) -> Result<(), StoreError> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TrailingLinePolicy {
+    #[cfg(test)]
     FailClosed,
     IgnoreIncomplete,
+}
+
+enum BoundedLine {
+    Eof,
+    Complete(Vec<u8>),
+    IncompleteTrailing,
 }
 
 fn read_bounded_line<R: BufRead>(
@@ -489,7 +525,7 @@ fn read_bounded_line<R: BufRead>(
     max_line_bytes: usize,
     line_num: usize,
     trailing_policy: TrailingLinePolicy,
-) -> Result<Option<Vec<u8>>, StoreError> {
+) -> Result<BoundedLine, StoreError> {
     let limit = u64::try_from(max_line_bytes).unwrap_or(u64::MAX).saturating_add(1);
     let mut buf = Vec::new();
     let read = reader
@@ -497,7 +533,7 @@ fn read_bounded_line<R: BufRead>(
         .read_until(b'\n', &mut buf)
         .map_err(|err| io_backend_error("read event log", path, &err))?;
     if read == 0 {
-        return Ok(None);
+        return Ok(BoundedLine::Eof);
     }
     if buf.len() > max_line_bytes {
         return Err(StoreError::Backend(format!(
@@ -506,16 +542,17 @@ fn read_bounded_line<R: BufRead>(
         )));
     }
     if !buf.ends_with(b"\n") {
-        if trailing_policy == TrailingLinePolicy::IgnoreIncomplete {
-            return Ok(None);
-        }
-        return Err(StoreError::Backend(format!(
-            "event log `{}` line {line_num} is truncated without trailing newline",
-            path.display()
-        )));
+        return match trailing_policy {
+            TrailingLinePolicy::IgnoreIncomplete => Ok(BoundedLine::IncompleteTrailing),
+            #[cfg(test)]
+            TrailingLinePolicy::FailClosed => Err(StoreError::Backend(format!(
+                "event log `{}` line {line_num} is truncated without trailing newline",
+                path.display()
+            ))),
+        };
     }
     let _ = buf.pop();
-    Ok(Some(buf))
+    Ok(BoundedLine::Complete(buf))
 }
 
 #[derive(Clone, Copy)]
@@ -546,6 +583,7 @@ fn check_rejected_bounds(
     Ok(next_bytes)
 }
 
+#[cfg(test)]
 fn parse_event_log_reader<R: BufRead>(
     reader: R,
     path: &Path,
@@ -563,9 +601,21 @@ fn parse_event_log_reader_with_policy<R: BufRead>(
     let mut replayed = ReplayedLog::empty();
     let mut line_num = 0usize;
 
-    while let Some(line) =
-        read_bounded_line(&mut reader, path, limits.line_bytes, line_num + 1, trailing_policy)?
-    {
+    loop {
+        let line = match read_bounded_line(
+            &mut reader,
+            path,
+            limits.line_bytes,
+            line_num + 1,
+            trailing_policy,
+        )? {
+            BoundedLine::Eof => break,
+            BoundedLine::IncompleteTrailing => {
+                replayed.tail_health = LogTailHealth::TornTrailingLine;
+                break;
+            }
+            BoundedLine::Complete(line) => line,
+        };
         line_num += 1;
         let raw_line_len = u64::try_from(line.len()).unwrap_or(u64::MAX).saturating_add(1);
         replayed.committed_len = replayed.committed_len.saturating_add(raw_line_len);
@@ -1027,15 +1077,24 @@ impl<Item: Clone + Eq + serde::de::DeserializeOwned> FileContextLog<Item> {
             .append(true)
             .open(&path)
             .map_err(|err| io_backend_error("open context log", &path, &err))?;
-        let file = LockedFile::lock(file, &path)?;
+        let mut file = LockedFile::lock(file, &path)?;
         sync_dir(&dir)?;
-        let replayed = parse_context_log_reader::<_, Item>(
+        let replayed = parse_context_log_reader_with_policy::<_, Item>(
             BufReader::new(file.as_file()),
             &path,
             MAX_CONTEXT_LOG_LINE_BYTES,
             MAX_CONTEXT_LOG_ENTRIES,
             MAX_CONTEXT_LOG_LINES,
+            TrailingLinePolicy::IgnoreIncomplete,
         )?;
+        if replayed.tail_health.is_torn() {
+            file.as_file_mut()
+                .set_len(replayed.committed_len)
+                .and_then(|()| file.as_file_mut().sync_data())
+                .map_err(|err| {
+                    io_backend_error("truncate incomplete trailing context log line", &path, &err)
+                })?;
+        }
         Ok((
             Self {
                 dir,
@@ -1073,12 +1132,27 @@ impl<Item: Clone + Eq + serde::de::DeserializeOwned> FileContextLog<Item> {
     /// Returns [`StoreError::Backend`] when `dir` is invalid or missing, I/O fails,
     /// or any complete line fails validation.
     pub fn load_readonly(dir: impl AsRef<Path>) -> Result<ContextStore<Item>, StoreError> {
+        Self::load_readonly_with_health(dir).map(|(store, _)| store)
+    }
+
+    /// Read and replay `<dir>/contexts.jsonl` without acquiring the exclusive
+    /// writer lock, returning both the [`ContextStore`] and [`LogTailHealth`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Backend`] when `dir` is invalid or missing, I/O fails,
+    /// or any complete line fails validation.
+    pub fn load_readonly_with_health(
+        dir: impl AsRef<Path>,
+    ) -> Result<(ContextStore<Item>, LogTailHealth), StoreError> {
         let dir = dir.as_ref();
         ensure_existing_session_dir(dir)?;
         let path = dir.join(CONTEXT_LOG_FILE_NAME);
         let file = match File::open(&path) {
             Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(ContextStore::new()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok((ContextStore::new(), LogTailHealth::Clean));
+            }
             Err(err) => return Err(io_backend_error("open context log read-only", &path, &err)),
         };
         let replayed = parse_context_log_reader_with_policy::<_, Item>(
@@ -1089,7 +1163,7 @@ impl<Item: Clone + Eq + serde::de::DeserializeOwned> FileContextLog<Item> {
             MAX_CONTEXT_LOG_LINES,
             TrailingLinePolicy::IgnoreIncomplete,
         )?;
-        Ok(replayed.store)
+        Ok((replayed.store, replayed.tail_health))
     }
 }
 
@@ -1197,6 +1271,7 @@ struct ReplayedContextLog<Item> {
     persisted_entries: BTreeMap<ContextId, Context<Item>>,
     committed_len: u64,
     line_count: usize,
+    tail_health: LogTailHealth,
 }
 
 impl<Item: Clone + Eq + serde::Serialize + serde::de::DeserializeOwned> ContextStoreSink<Item>
@@ -1276,6 +1351,7 @@ impl<Item: Clone + Eq + serde::Serialize + serde::de::DeserializeOwned> ContextS
     }
 }
 
+#[cfg(test)]
 fn parse_context_log_reader<R: BufRead, Item: Clone + Eq + serde::de::DeserializeOwned>(
     reader: R,
     path: &Path,
@@ -1308,10 +1384,23 @@ fn parse_context_log_reader_with_policy<
     let mut watermark: Option<Option<ContextId>> = None;
     let mut committed_len = 0u64;
     let mut line_num = 0usize;
+    let mut tail_health = LogTailHealth::Clean;
 
-    while let Some(line) =
-        read_bounded_line(&mut reader, path, max_line_bytes, line_num + 1, trailing_policy)?
-    {
+    loop {
+        let line = match read_bounded_line(
+            &mut reader,
+            path,
+            max_line_bytes,
+            line_num + 1,
+            trailing_policy,
+        )? {
+            BoundedLine::Eof => break,
+            BoundedLine::IncompleteTrailing => {
+                tail_health = LogTailHealth::TornTrailingLine;
+                break;
+            }
+            BoundedLine::Complete(line) => line,
+        };
         if line_num >= max_lines {
             return Err(StoreError::Backend(format!(
                 "context log `{}` line count exceeds maximum {max_lines}",
@@ -1361,7 +1450,13 @@ fn parse_context_log_reader_with_policy<
     let persisted_entries: BTreeMap<ContextId, Context<Item>> =
         store.entries().into_iter().collect();
 
-    Ok(ReplayedContextLog { store, persisted_entries, committed_len, line_count: line_num })
+    Ok(ReplayedContextLog {
+        store,
+        persisted_entries,
+        committed_len,
+        line_count: line_num,
+        tail_health,
+    })
 }
 
 /// Single durable owner coupling a typed [`ContextStore<Item>`] with its
@@ -1606,6 +1701,18 @@ impl SessionPersistence {
         FileEventLogStore::load_snapshot_readonly(&self.dir)
     }
 
+    /// Read and validate `<dir>/event_log.jsonl` without acquiring the exclusive
+    /// writer lock, returning both the [`EventLogSnapshot`] and [`LogTailHealth`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the event log is missing, unreadable, or corrupt.
+    pub fn load_readonly_event_log_snapshot_with_health(
+        &self,
+    ) -> Result<(EventLogSnapshot, LogTailHealth), StoreError> {
+        FileEventLogStore::load_snapshot_readonly_with_health(&self.dir)
+    }
+
     /// Read and replay `<dir>/contexts.jsonl` (falling back to `<dir>/contexts.json`
     /// when no append-only context log exists) without acquiring writer locks.
     ///
@@ -1622,10 +1729,25 @@ impl SessionPersistence {
     >(
         &self,
     ) -> Result<ContextStore<Item>, StoreError> {
+        self.load_readonly_contexts_with_health().map(|(store, _)| store)
+    }
+
+    /// Read and replay `<dir>/contexts.jsonl` (or legacy `<dir>/contexts.json`)
+    /// without acquiring writer locks, returning both the [`ContextStore`] and
+    /// [`LogTailHealth`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the stored contexts fail reading or validation.
+    pub fn load_readonly_contexts_with_health<
+        Item: Clone + Eq + serde::Serialize + serde::de::DeserializeOwned,
+    >(
+        &self,
+    ) -> Result<(ContextStore<Item>, LogTailHealth), StoreError> {
         if self.context_log_path().exists() {
-            FileContextLog::<Item>::load_readonly(&self.dir)
+            FileContextLog::<Item>::load_readonly_with_health(&self.dir)
         } else {
-            self.load_contexts()
+            self.load_contexts().map(|store| (store, LogTailHealth::Clean))
         }
     }
 }
@@ -1682,7 +1804,8 @@ mod tests {
         resolve_context_target, save_context_store, sync_dir, write_sync_and_rename,
         write_temp_and_rename,
     };
-    use crate::event_store::{ContextStoreSink, EventLogSnapshot, EventLogStore, StoreError};
+    use crate::domain::LogTailHealth;
+use crate::event_store::{ContextStoreSink, EventLogSnapshot, EventLogStore, StoreError};
 
     static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
     const MAX_TEMP_DIR_ATTEMPTS: usize = 64;
@@ -3249,6 +3372,8 @@ mod tests {
                 assert_eq!(ro_contexts.get(id1), Some(&c1));
 
                 // Simulate mid-flush partial trailing line without '\n' on both logs.
+                let ev_clean_len = fs::metadata(ro.event_log_path()).ok()?.len();
+                let ctx_clean_len = fs::metadata(ro.context_log_path()).ok()?.len();
                 drop(event_store);
                 drop(context_log);
                 let mut ev_append =
@@ -3258,14 +3383,45 @@ mod tests {
                     fs::OpenOptions::new().append(true).open(ro.context_log_path()).ok()?;
                 ctx_append.write_all(br#"{"kind":"entry","id":99"#).ok()?;
 
-                // Strict writer open rejects truncated trailing lines, while read-only ignores them.
-                assert!(FileEventLogStore::open(dir.path()).is_err());
-                assert!(FileContextLog::<String>::open(dir.path()).is_err());
-                let partial_snap = ro.load_readonly_event_log_snapshot().ok()?;
-                assert_eq!(partial_snap.accepted, vec![ev1, ev2]);
+                // Read-only inspection reports torn trailing line health while preserving committed lines.
+                let (partial_snap, ev_health) =
+                    ro.load_readonly_event_log_snapshot_with_health().ok()?;
+                assert_eq!(ev_health, LogTailHealth::TornTrailingLine);
+                assert_eq!(partial_snap.accepted, vec![ev1.clone(), ev2.clone()]);
                 assert_eq!(partial_snap.rejected, vec![rej_id]);
-                let partial_ctx = ro.load_readonly_contexts::<String>().ok()?;
+                let (partial_ctx, ctx_health) = ro.load_readonly_contexts_with_health::<String>().ok()?;
+                assert_eq!(ctx_health, LogTailHealth::TornTrailingLine);
                 assert_eq!(partial_ctx.get(id1), Some(&c1));
+
+                // Writable open auto-truncates the unacknowledged trailing partial line and fsyncs,
+                // aligning status and resume while keeping subsequent appends clean.
+                let mut recovered_ev = FileEventLogStore::open(dir.path()).ok()?;
+                let (mut recovered_ctx_log, recovered_contexts) =
+                    FileContextLog::<String>::open(dir.path()).ok()?;
+                assert_eq!(fs::metadata(ro.event_log_path()).ok()?.len(), ev_clean_len);
+                assert_eq!(fs::metadata(ro.context_log_path()).ok()?.len(), ctx_clean_len);
+                assert_eq!(recovered_ev.accepted(), &[ev1.clone(), ev2.clone()]);
+                assert_eq!(recovered_contexts.get(id1), Some(&c1));
+                let rej2 = EventId::try_new(2, 2).ok()?;
+                assert_eq!(recovered_ev.persist_rejected(rej2, "after-truncate"), Ok(()));
+                let c2 = Context::try_new(vec!["after-truncate".to_owned()]).ok()?;
+                assert_eq!(
+                    recovered_ctx_log.persist_context(ContextId::const_new::<2>(), &c2),
+                    Ok(())
+                );
+                drop(recovered_ev);
+                drop(recovered_ctx_log);
+
+                let (clean_snap, clean_ev_health) =
+                    ro.load_readonly_event_log_snapshot_with_health().ok()?;
+                assert_eq!(clean_ev_health, LogTailHealth::Clean);
+                assert_eq!(clean_snap.accepted, vec![ev1, ev2]);
+                assert_eq!(clean_snap.rejected, vec![rej_id, rej2]);
+                let (clean_ctx, clean_ctx_health) =
+                    ro.load_readonly_contexts_with_health::<String>().ok()?;
+                assert_eq!(clean_ctx_health, LogTailHealth::Clean);
+                assert_eq!(clean_ctx.get(id1), Some(&c1));
+                assert_eq!(clean_ctx.get(ContextId::const_new::<2>()), Some(&c2));
                 Some(())
             })();
             assert_eq!(checked, Some(()));

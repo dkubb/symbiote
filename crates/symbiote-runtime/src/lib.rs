@@ -31,9 +31,9 @@ pub use crate::coordinator::{
     TickOutcome, WORKER_PRODUCER,
 };
 pub use crate::domain::{
-    ArtifactDigest, ArtifactDigestError, ArtifactStatus, SessionBinding, SessionOriginDigest,
-    SessionRunSalt, SessionRunSaltError, TickKind, WorkerJobOwnership, WorkerRetentionState,
-    WorkerSessionError, WorkerSessionSlot, fnv1a_128_hex,
+    ArtifactDigest, ArtifactDigestError, ArtifactStatus, LogTailHealth, SessionBinding,
+    SessionOriginDigest, SessionRunSalt, SessionRunSaltError, TickKind, WorkerJobOwnership,
+    WorkerRetentionState, WorkerSessionError, WorkerSessionSlot, fnv1a_128_hex,
 };
 pub use crate::env::{DeterministicEnv, EnvError, RuntimeEnv};
 pub use crate::event_store::{

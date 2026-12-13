@@ -91,6 +91,20 @@ pub enum WorkerRetentionState {
     RetainingWork,
 }
 
+/// Closed two-state classification of whether an append-only JSONL durable log
+/// ends cleanly at a newline or carries an unacknowledged incomplete trailing
+/// line from an interrupted append.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LogTailHealth {
+    /// Every byte in the log belongs to a complete newline-terminated record.
+    #[verin(wire = "clean")]
+    Clean,
+    /// One incomplete unacknowledged trailing line without `\n` is present at EOF.
+    #[verin(wire = "torn_trailing_line")]
+    TornTrailingLine,
+}
+
 /// Compute the 128-bit FNV-1a hash value for `bytes`.
 #[inline]
 #[must_use]
@@ -515,6 +529,18 @@ verin::verus! {
             matches!(self, Self::RetainingWork)
         }
     }
+
+    impl LogTailHealth {
+        /// Return `true` when an unacknowledged incomplete trailing line was observed at EOF.
+        #[inline]
+        #[must_use]
+        pub const fn is_torn(self) -> (out: bool)
+            ensures
+                out <==> matches!(self, LogTailHealth::TornTrailingLine),
+        {
+            matches!(self, Self::TornTrailingLine)
+        }
+    }
 }
 
 impl SessionOriginDigest {
@@ -643,9 +669,9 @@ mod tests {
     use verin::{ClosedSet, DomainType};
 
     use super::{
-        ArtifactDigest, ArtifactStatus, SessionBinding, SessionOriginDigest, SessionRunSalt,
-        TickKind, WorkerJobOwnership, WorkerRetentionState, WorkerSessionError, WorkerSessionSlot,
-        fnv1a_128_hex,
+        ArtifactDigest, ArtifactStatus, LogTailHealth, SessionBinding, SessionOriginDigest,
+        SessionRunSalt, TickKind, WorkerJobOwnership, WorkerRetentionState, WorkerSessionError,
+        WorkerSessionSlot, fnv1a_128_hex,
     };
 
     mod fnv1a_128_hex {
@@ -1335,6 +1361,31 @@ mod tests {
             assert!(WorkerSessionError::DirtyUnbound.to_string().contains("retained work"));
         }
     }
+
+    mod log_tail_health {
+        use super::*;
+
+        #[test]
+        fn round_trips_closed_set_and_reports_torn_state() {
+            assert_eq!(
+                LogTailHealth::members(),
+                &[LogTailHealth::Clean, LogTailHealth::TornTrailingLine]
+            );
+            assert!(!LogTailHealth::Clean.is_torn());
+            assert!(LogTailHealth::TornTrailingLine.is_torn());
+            for (idx, &health) in LogTailHealth::members().iter().enumerate() {
+                assert_eq!(LogTailHealth::verus_from_index(idx), Some(health));
+                assert_eq!(LogTailHealth::parse(health.as_str()), Ok(health));
+                assert_eq!(LogTailHealth::from_str(health.as_str()), Ok(health));
+                assert_eq!(
+                    LogTailHealth::verus_parse_bytes(health.as_str().as_bytes()),
+                    Some(health)
+                );
+            }
+            assert_eq!(LogTailHealth::verus_from_index(2), None);
+            assert!(LogTailHealth::parse("unknown").is_err());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1344,9 +1395,9 @@ mod proptests {
     use verin::ClosedSet;
 
     use super::{
-        ArtifactDigest, ArtifactStatus, SessionBinding, SessionOriginDigest, SessionRunSalt,
-        TickKind, WorkerJobOwnership, WorkerRetentionState, WorkerSessionError, WorkerSessionSlot,
-        fnv1a_128_hex,
+        ArtifactDigest, ArtifactStatus, LogTailHealth, SessionBinding, SessionOriginDigest,
+        SessionRunSalt, TickKind, WorkerJobOwnership, WorkerRetentionState, WorkerSessionError,
+        WorkerSessionSlot, fnv1a_128_hex,
     };
 
     mod fnv1a_128_hex {
@@ -1952,6 +2003,20 @@ mod proptests {
                         state == WorkerRetentionState::RetainingWork
                     );
                 }
+            }
+        }
+    }
+
+    mod log_tail_health {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn round_trips_closed_set_and_is_torn_predicate(idx in 0usize..2) {
+                let health = LogTailHealth::members()[idx];
+                prop_assert_eq!(LogTailHealth::verus_from_index(idx), Some(health));
+                prop_assert_eq!(LogTailHealth::parse(health.as_str()), Ok(health));
+                prop_assert_eq!(health.is_torn(), health == LogTailHealth::TornTrailingLine);
             }
         }
     }
