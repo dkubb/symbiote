@@ -195,9 +195,8 @@ fn compiled_steps_json(steps: &[CompiledStepSummary]) -> Vec<Value> {
                 "transition_id": *transition_id.as_inner(),
                 "kind": symbiote_plan::PlanStepKind::PlanFork.as_str(),
             }),
-            CompiledStepSummary::PlanJoin { transition_id, depends_on } => {
-                let deps: Vec<&str> =
-                    depends_on.iter().map(symbiote_plan::TaskId::as_str).collect();
+            CompiledStepSummary::PlanJoin { transition_id, leaves } => {
+                let deps: Vec<&str> = leaves.iter().map(symbiote_plan::TaskId::as_str).collect();
                 json!({
                     "capability_id": *s.capability_id().as_inner(),
                     "transition_id": *transition_id.as_inner(),
@@ -205,27 +204,18 @@ fn compiled_steps_json(steps: &[CompiledStepSummary]) -> Vec<Value> {
                     "depends_on": deps,
                 })
             }
-            CompiledStepSummary::Task {
-                capability_id,
-                transition_id,
-                task_id,
-                title,
-                status,
-                depends_on,
-                git_branch,
-                working_dir,
-            } => {
+            CompiledStepSummary::Task { transition_id, task, working_dir } => {
                 let deps: Vec<&str> =
-                    depends_on.iter().map(symbiote_plan::TaskId::as_str).collect();
+                    task.depends_on().iter().map(symbiote_plan::TaskId::as_str).collect();
                 json!({
-                    "capability_id": *capability_id.as_inner(),
+                    "capability_id": *task.capability_id().as_inner(),
                     "transition_id": *transition_id.as_inner(),
                     "kind": symbiote_plan::PlanStepKind::Task.as_str(),
-                    "task_id": task_id.as_str(),
-                    "title": title.as_str(),
-                    "status": status.as_str(),
+                    "task_id": task.task_id().as_str(),
+                    "title": task.title().as_str(),
+                    "status": task.status().as_str(),
                     "depends_on": deps,
-                    "git_branch": git_branch.as_ref().map(symbiote_plan::TaskBranch::as_str),
+                    "git_branch": task.git_branch().map(symbiote_plan::TaskBranch::as_str),
                     "working_dir": working_dir.as_str(),
                 })
             }
@@ -635,14 +625,16 @@ mod tests {
         use symbiote_adapter_cli::{CliExecutionMode, WorkingDir};
         use symbiote_kernel::{CapabilityId, SessionId};
         use symbiote_petri::TransitionId;
-        use symbiote_plan::{TaskBranch, TaskId, TaskStatus, TaskTitle};
+        use symbiote_plan::{
+            BoundTask, JoinedLeaves, PlanTask, TaskBranch, TaskId, TaskStatus, TaskTitle,
+        };
         use symbiote_scheduler::Capacity;
 
         use super::*;
         use crate::cli::{CliProviderChoice, PlanFilterMode, PlanPath, ResumeMode, StateDirPath};
         use crate::plan_runner::{
             CompiledStepList, CompiledStepSummary, PlanDryRunSummary, PlanExecutionOutput,
-            PlanRunSummary, SyntheticStepPresence, TaskDependencyList,
+            PlanRunSummary, SyntheticStepPresence,
         };
 
         fn sample_compiled_steps() -> Option<CompiledStepList> {
@@ -652,32 +644,32 @@ mod tests {
             let t_title2 = TaskTitle::from_str("Verify feature").ok()?;
             let t_branch = TaskBranch::from_str("dkubb/add/t1").ok()?;
             let wdir = WorkingDir::from_str(".").ok()?;
-            let join_deps = TaskDependencyList::try_new(vec![t_id1.clone(), t_id2.clone()]).ok()?;
+            let join_leaves = JoinedLeaves::try_new(vec![t_id1.clone(), t_id2.clone()]).ok()?;
+            let task1 = BoundTask::try_from_plan_task(
+                CapabilityId::const_new::<1001>(),
+                &PlanTask::new(t_id1, t_title1, TaskStatus::Pending).with_git_branch(t_branch),
+            )
+            .ok()?;
+            let task2 = BoundTask::try_from_plan_task(
+                CapabilityId::const_new::<1002>(),
+                &PlanTask::new(t_id2, t_title2, TaskStatus::Pending),
+            )
+            .ok()?;
             CompiledStepList::try_new(vec![
                 CompiledStepSummary::PlanFork { transition_id: TransitionId::const_new::<1>() },
                 CompiledStepSummary::Task {
-                    capability_id: CapabilityId::const_new::<1001>(),
                     transition_id: TransitionId::const_new::<2>(),
-                    task_id: t_id1,
-                    title: t_title1,
-                    status: TaskStatus::Pending,
-                    depends_on: TaskDependencyList::default(),
-                    git_branch: Some(t_branch),
+                    task: task1,
                     working_dir: wdir.clone(),
                 },
                 CompiledStepSummary::Task {
-                    capability_id: CapabilityId::const_new::<1002>(),
                     transition_id: TransitionId::const_new::<3>(),
-                    task_id: t_id2,
-                    title: t_title2,
-                    status: TaskStatus::Pending,
-                    depends_on: TaskDependencyList::default(),
-                    git_branch: None,
+                    task: task2,
                     working_dir: wdir,
                 },
                 CompiledStepSummary::PlanJoin {
                     transition_id: TransitionId::const_new::<4>(),
-                    depends_on: join_deps,
+                    leaves: join_leaves,
                 },
             ])
             .ok()

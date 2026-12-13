@@ -25,9 +25,9 @@ use symbiote_kernel::{
 };
 use symbiote_petri::{GuardTag, TransitionId};
 use symbiote_plan::{
-    BoundTask, CAP_PLAN_FORK, CAP_PLAN_JOIN, CompiledPlan, MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS,
-    MAX_PLAN_YAML_BYTES, PlanStepKind, PlanYaml, TaskBinding, TaskBindingBody, TaskBranch, TaskId,
-    TaskStatus, TaskTitle, parse_plan_yaml,
+    BoundTask, CAP_PLAN_FORK, CAP_PLAN_JOIN, CompiledPlan, JoinedLeaves, MAX_DEPENDS_PER_TASK,
+    MAX_PLAN_TASKS, MAX_PLAN_YAML_BYTES, PlanStepKind, PlanYaml, TaskBinding, TaskBindingBody,
+    TaskBranch, TaskId, TaskStatus, TaskTitle, parse_plan_yaml,
 };
 use symbiote_runtime::{
     ContextStoreSink, Coordinator, DeterministicEnv, EventLogStore, FileContextLog,
@@ -209,9 +209,10 @@ impl Deref for TaskDependencyList {
 /// Observable summary of one compiled `Transition` binding inside a `CompiledPlan`.
 ///
 /// Role determines field presence by construction: `PlanFork` carries zero
-/// task metadata or prerequisites, `PlanJoin` carries only its joined leaf
-/// prerequisites, and `Task` carries required `TaskId`, `TaskTitle`,
-/// `TaskStatus`, and resolved `WorkingDir` plus optional `TaskBranch`.
+/// task metadata or prerequisites, `PlanJoin` carries its validated
+/// [`JoinedLeaves`] (`2..=MAX_INPUT_PORTS` distinct leaves), and `Task`
+/// carries a validated [`BoundTask`] (`capability_id` in `1001..=1256`,
+/// unique non-self prerequisites) paired with its resolved [`WorkingDir`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompiledStepSummary {
     /// Synthetic multi-root `PlanFork` step (`CAP_PLAN_FORK`).
@@ -219,22 +220,12 @@ pub enum CompiledStepSummary {
         /// `TransitionId` inside the compiled `WorkflowNet`.
         transition_id: TransitionId,
     },
-    /// Real compiled `PlanTask` step with resolved execution directory.
+    /// Real compiled `PlanTask` step with validated [`BoundTask`] and resolved [`WorkingDir`].
     Task {
-        /// Deterministic [`CapabilityId`] bound to this `Transition`.
-        capability_id: CapabilityId,
         /// `TransitionId` inside the compiled `WorkflowNet`.
         transition_id: TransitionId,
-        /// Bound [`TaskId`].
-        task_id: TaskId,
-        /// Bound [`TaskTitle`].
-        title: TaskTitle,
-        /// Bound [`TaskStatus`].
-        status: TaskStatus,
-        /// In-subgraph prerequisite [`TaskId`]s in declared port order.
-        depends_on: TaskDependencyList,
-        /// Optional Git branch associated with this `PlanTask`.
-        git_branch: Option<TaskBranch>,
+        /// Validated task binding payload (`1001..=1256`, unique non-self prerequisites).
+        task: BoundTask,
         /// Resolved [`WorkingDir`] for executing this `PlanTask`.
         working_dir: WorkingDir,
     },
@@ -242,8 +233,8 @@ pub enum CompiledStepSummary {
     PlanJoin {
         /// `TransitionId` inside the compiled `WorkflowNet`.
         transition_id: TransitionId,
-        /// Joined leaf [`TaskId`]s in canonical compiler port order.
-        depends_on: TaskDependencyList,
+        /// Validated `2..=MAX_INPUT_PORTS` distinct joined leaf [`TaskId`]s in canonical port order.
+        leaves: JoinedLeaves,
     },
 }
 
@@ -254,7 +245,7 @@ impl CompiledStepSummary {
     pub const fn capability_id(&self) -> CapabilityId {
         match self {
             Self::PlanFork { .. } => CAP_PLAN_FORK,
-            Self::Task { capability_id, .. } => *capability_id,
+            Self::Task { task, .. } => task.capability_id(),
             Self::PlanJoin { .. } => CAP_PLAN_JOIN,
         }
     }
@@ -281,12 +272,32 @@ impl CompiledStepSummary {
         }
     }
 
+    /// Borrow the validated [`BoundTask`] payload for `Task`, or `None` for synthetic steps.
+    #[inline]
+    #[must_use]
+    pub const fn task(&self) -> Option<&BoundTask> {
+        match self {
+            Self::Task { task, .. } => Some(task),
+            Self::PlanFork { .. } | Self::PlanJoin { .. } => None,
+        }
+    }
+
+    /// Borrow the validated [`JoinedLeaves`] payload for `PlanJoin`, or `None` for other steps.
+    #[inline]
+    #[must_use]
+    pub const fn joined_leaves(&self) -> Option<&JoinedLeaves> {
+        match self {
+            Self::PlanJoin { leaves, .. } => Some(leaves),
+            Self::PlanFork { .. } | Self::Task { .. } => None,
+        }
+    }
+
     /// Return the bound [`TaskId`] for `Task`, or `None` for synthetic steps.
     #[inline]
     #[must_use]
     pub const fn task_id(&self) -> Option<&TaskId> {
         match self {
-            Self::Task { task_id, .. } => Some(task_id),
+            Self::Task { task, .. } => Some(task.task_id()),
             Self::PlanFork { .. } | Self::PlanJoin { .. } => None,
         }
     }
@@ -296,8 +307,29 @@ impl CompiledStepSummary {
     #[must_use]
     pub const fn title(&self) -> Option<&TaskTitle> {
         match self {
-            Self::Task { title, .. } => Some(title),
+            Self::Task { task, .. } => Some(task.title()),
             Self::PlanFork { .. } | Self::PlanJoin { .. } => None,
+        }
+    }
+
+    /// Return the bound [`TaskStatus`] for `Task`, or `None` for synthetic steps.
+    #[inline]
+    #[must_use]
+    pub const fn status(&self) -> Option<TaskStatus> {
+        match self {
+            Self::Task { task, .. } => Some(task.status()),
+            Self::PlanFork { .. } | Self::PlanJoin { .. } => None,
+        }
+    }
+
+    /// Return the prerequisite [`TaskId`] slice (`depends_on` for `Task`, joined leaves for `PlanJoin`).
+    #[inline]
+    #[must_use]
+    pub fn depends_on(&self) -> &[TaskId] {
+        match self {
+            Self::PlanFork { .. } => &[],
+            Self::Task { task, .. } => task.depends_on(),
+            Self::PlanJoin { leaves, .. } => leaves.as_slice(),
         }
     }
 
@@ -306,7 +338,7 @@ impl CompiledStepSummary {
     #[must_use]
     pub const fn git_branch(&self) -> Option<&TaskBranch> {
         match self {
-            Self::Task { git_branch, .. } => git_branch.as_ref(),
+            Self::Task { task, .. } => task.git_branch(),
             Self::PlanFork { .. } | Self::PlanJoin { .. } => None,
         }
     }
@@ -690,56 +722,44 @@ fn build_plan_router_with_base(
 
     for binding in compiled.bindings().values() {
         let route_key = TaskRouteKey::root(binding.transition_id(), binding.capability_id());
-        let step = match binding.body() {
-            TaskBindingBody::PlanFork => {
-                let route =
-                    TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>()));
-                drop(router.insert(route_key, route).map_err(|err| AppError::InvalidConfig {
-                    field: "task_router",
-                    detail: err.to_string(),
-                })?);
-                CompiledStepSummary::PlanFork { transition_id: binding.transition_id() }
-            }
-            TaskBindingBody::PlanJoin(leaves) => {
-                let route =
-                    TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>()));
-                drop(router.insert(route_key, route).map_err(|err| AppError::InvalidConfig {
-                    field: "task_router",
-                    detail: err.to_string(),
-                })?);
-                let depends_on =
-                    TaskDependencyList::try_new(leaves.as_slice().to_vec()).map_err(|err| {
-                        AppError::InvalidConfig { field: "depends_on", detail: err.to_string() }
-                    })?;
-                CompiledStepSummary::PlanJoin { transition_id: binding.transition_id(), depends_on }
-            }
-            TaskBindingBody::Task(task) => {
-                let instructions = render_task_instructions(task)?;
-                let working_dir = resolve_task_working_dir(task, &fallback_dir, mode)?;
-                let route = TaskRoute::Cli(CliTaskRoute::new(
-                    Some(instructions),
-                    Some(working_dir.clone()),
-                ));
-                drop(router.insert(route_key, route).map_err(|err| AppError::InvalidConfig {
-                    field: "task_router",
-                    detail: err.to_string(),
-                })?);
-                let depends_on =
-                    TaskDependencyList::try_new(task.depends_on().to_vec()).map_err(|err| {
-                        AppError::InvalidConfig { field: "depends_on", detail: err.to_string() }
-                    })?;
-                CompiledStepSummary::Task {
-                    capability_id: task.capability_id(),
-                    transition_id: binding.transition_id(),
-                    task_id: task.task_id().clone(),
-                    title: task.title().clone(),
-                    status: task.status(),
-                    depends_on,
-                    git_branch: task.git_branch().cloned(),
-                    working_dir,
+        let step =
+            match binding.body() {
+                TaskBindingBody::PlanFork => {
+                    let route =
+                        TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>()));
+                    drop(router.insert(route_key, route).map_err(|err| {
+                        AppError::InvalidConfig { field: "task_router", detail: err.to_string() }
+                    })?);
+                    CompiledStepSummary::PlanFork { transition_id: binding.transition_id() }
                 }
-            }
-        };
+                TaskBindingBody::PlanJoin(leaves) => {
+                    let route =
+                        TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>()));
+                    drop(router.insert(route_key, route).map_err(|err| {
+                        AppError::InvalidConfig { field: "task_router", detail: err.to_string() }
+                    })?);
+                    CompiledStepSummary::PlanJoin {
+                        transition_id: binding.transition_id(),
+                        leaves: leaves.clone(),
+                    }
+                }
+                TaskBindingBody::Task(task) => {
+                    let instructions = render_task_instructions(task)?;
+                    let working_dir = resolve_task_working_dir(task, &fallback_dir, mode)?;
+                    let route = TaskRoute::Cli(CliTaskRoute::new(
+                        Some(instructions),
+                        Some(working_dir.clone()),
+                    ));
+                    drop(router.insert(route_key, route).map_err(|err| {
+                        AppError::InvalidConfig { field: "task_router", detail: err.to_string() }
+                    })?);
+                    CompiledStepSummary::Task {
+                        transition_id: binding.transition_id(),
+                        task: task.clone(),
+                        working_dir,
+                    }
+                }
+            };
         steps.push(step);
     }
 
@@ -2124,7 +2144,71 @@ tasks:
             let dummy = super::super::CompiledStepSummary::PlanFork {
                 transition_id: symbiote_petri::TransitionId::const_new::<1>(),
             };
+            assert_eq!(dummy.capability_id(), symbiote_plan::CAP_PLAN_FORK);
+            assert_eq!(dummy.kind(), PlanStepKind::PlanFork);
+            assert_eq!(dummy.task(), None);
+            assert_eq!(dummy.joined_leaves(), None);
+            assert_eq!(dummy.task_id(), None);
+            assert_eq!(dummy.title(), None);
+            assert_eq!(dummy.status(), None);
+            assert_eq!(dummy.depends_on(), &[]);
+            assert_eq!(dummy.git_branch(), None);
+            assert_eq!(dummy.working_dir(), None);
             assert!(CompiledStepList::try_new(vec![dummy; MAX_COMPILED_STEPS + 1]).is_err());
+
+            if let (Ok(t1), Ok(t2), Ok(title), Ok(branch), Ok(dir)) = (
+                symbiote_plan::TaskId::try_new("T-1".to_owned()),
+                symbiote_plan::TaskId::try_new("T-2".to_owned()),
+                symbiote_plan::TaskTitle::try_new("Build".to_owned()),
+                symbiote_plan::TaskBranch::try_new("dkubb/add/t1".to_owned()),
+                symbiote_adapter_cli::WorkingDir::try_new(".".to_owned()),
+            ) && let (Ok(bound), Ok(leaves)) = (
+                symbiote_plan::BoundTask::try_from_plan_task(
+                    symbiote_kernel::CapabilityId::const_new::<1001>(),
+                    &symbiote_plan::PlanTask::new(
+                        t1.clone(),
+                        title.clone(),
+                        symbiote_plan::TaskStatus::Pending,
+                    )
+                    .with_depends_on(vec![t2.clone()])
+                    .with_git_branch(branch.clone()),
+                ),
+                symbiote_plan::JoinedLeaves::try_new(vec![t1.clone(), t2.clone()]),
+            ) {
+                let task_step = super::super::CompiledStepSummary::Task {
+                    transition_id: symbiote_petri::TransitionId::const_new::<2>(),
+                    task: bound.clone(),
+                    working_dir: dir.clone(),
+                };
+                assert_eq!(
+                    task_step.capability_id(),
+                    symbiote_kernel::CapabilityId::const_new::<1001>()
+                );
+                assert_eq!(task_step.kind(), PlanStepKind::Task);
+                assert_eq!(task_step.task(), Some(&bound));
+                assert_eq!(task_step.joined_leaves(), None);
+                assert_eq!(task_step.task_id(), Some(&t1));
+                assert_eq!(task_step.title(), Some(&title));
+                assert_eq!(task_step.status(), Some(symbiote_plan::TaskStatus::Pending));
+                assert_eq!(task_step.depends_on(), core::slice::from_ref(&t2));
+                assert_eq!(task_step.git_branch(), Some(&branch));
+                assert_eq!(task_step.working_dir(), Some(&dir));
+
+                let join_step = super::super::CompiledStepSummary::PlanJoin {
+                    transition_id: symbiote_petri::TransitionId::const_new::<3>(),
+                    leaves: leaves.clone(),
+                };
+                assert_eq!(join_step.capability_id(), symbiote_plan::CAP_PLAN_JOIN);
+                assert_eq!(join_step.kind(), PlanStepKind::PlanJoin);
+                assert_eq!(join_step.task(), None);
+                assert_eq!(join_step.joined_leaves(), Some(&leaves));
+                assert_eq!(join_step.task_id(), None);
+                assert_eq!(join_step.title(), None);
+                assert_eq!(join_step.status(), None);
+                assert_eq!(join_step.depends_on(), &[t1, t2]);
+                assert_eq!(join_step.git_branch(), None);
+                assert_eq!(join_step.working_dir(), None);
+            }
 
             assert!(InDoubtJobList::default().is_empty());
             let in_doubt_entry = InDoubtJobSummary {
