@@ -888,9 +888,13 @@ fn map_process_error(err: &ProcessError) -> TransportError {
         ProcessError::TimedOut { .. } => {
             TransportError::TimedOut("curl process exceeded wall-clock timeout".to_owned())
         }
-        ProcessError::SpawnFailed { .. }
-        | ProcessError::IoFailed(_)
-        | ProcessError::NoScriptedResponse => TransportError::IoFailed(err.to_string()),
+        ProcessError::SpawnFailed { .. } => {
+            TransportError::IoFailed("curl process failed to spawn".to_owned())
+        }
+        ProcessError::IoFailed(_) => TransportError::IoFailed("curl process I/O failed".to_owned()),
+        ProcessError::NoScriptedResponse => {
+            TransportError::IoFailed("curl runner had no scripted response".to_owned())
+        }
     }
 }
 
@@ -1930,7 +1934,8 @@ mod tests {
                             assert!(matches!(
                                 err_handle.cancel(),
                                 Err(TransportError::IoFailed(ref detail))
-                                    if detail.contains("kill denied")
+                                    if detail == "curl process I/O failed"
+                                        && !detail.contains("kill denied")
                             ));
                             assert!(!killed_err.load(AtomicOrdering::Acquire));
                         }
@@ -2305,6 +2310,34 @@ mod tests {
                 assert_eq!(curl.post_json_cancellable(&req, &flag), Ok(None));
                 assert_eq!(curl.runner().cancellable_calls.load(AtomicOrdering::Acquire), 1);
                 assert_eq!(curl.runner().run_calls.load(AtomicOrdering::Acquire), 0);
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn curl_map_process_error_redacts_injected_spawn_and_io_details() {
+            let checked = sample_request(Vec::new(), "{}").map(|req| {
+                let mut runner = FakeProcessRunner::new();
+                runner.push_error(ProcessError::IoFailed("Bearer sk-io-secret".to_owned()));
+                runner.push_error(ProcessError::SpawnFailed {
+                    program: "curl".to_owned(),
+                    detail: "Bearer sk-spawn-secret".to_owned(),
+                });
+                let mut curl = CurlHttpTransport::new(runner);
+
+                let io_err = curl.post_json(&req);
+                assert!(matches!(
+                    io_err,
+                    Err(TransportError::IoFailed(ref detail))
+                        if !detail.contains("sk-io-secret") && !detail.contains("Bearer")
+                ));
+
+                let spawn_err = curl.post_json(&req);
+                assert!(matches!(
+                    spawn_err,
+                    Err(TransportError::IoFailed(ref detail))
+                        if !detail.contains("sk-spawn-secret") && !detail.contains("Bearer")
+                ));
             });
             assert_eq!(checked, Some(()));
         }
