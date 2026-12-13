@@ -30,6 +30,5 @@ pub use crate::parser::{PlanParseError, parse_plan_yaml};
 pub use crate::proofs::{
     CompiledBudget, CompiledBudgetError, PETRI_MAX_INPUT_PORTS, PETRI_MAX_OUTPUT_PLACES,
     PETRI_MAX_PLACES, PETRI_MAX_TRANSITIONS, PLAN_FIRST_TASK_CAP, PLAN_FORK_CAP_RAW,
-    PLAN_JOIN_CAP_RAW, PlanTopology, compiled_net_budget, is_topologically_ordered,
-    task_capability_raw,
+    PLAN_JOIN_CAP_RAW, is_topologically_ordered, task_capability_raw,
 };

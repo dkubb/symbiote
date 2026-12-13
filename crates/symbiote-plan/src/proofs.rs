@@ -53,6 +53,12 @@ pub struct PlanTopology {
     exec = Self::check_has_task,
     spec = Self::spec_has_task
 )]
+#[verin::check(
+    InconsistentCounts,
+    "compiled budget place and transition counts must satisfy compiled workflow structural lower bounds",
+    exec = Self::check_consistent_counts,
+    spec = Self::spec_consistent_counts
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompiledBudget {
     /// Exact `Place` count in `2..=256`.
@@ -133,8 +139,10 @@ verin::verus! {
                     && max_out_degree <= tasks - roots
                     && max_out_degree <= edges
                     && edges >= tasks - roots
+                    && max_in_degree - 1 <= edges - (tasks - roots)
                     && (edges - 1) / (max_in_degree as int) < tasks - roots
                     && edges >= tasks - leaves
+                    && max_out_degree - 1 <= edges - (tasks - leaves)
                     && (edges - 1) / (max_out_degree as int) < tasks - leaves
                     && (edges as int) <= (tasks as int) * ((tasks - 1) as int) / 2
                         - if (roots as int) + (leaves as int) <= (tasks as int) {
@@ -195,8 +203,10 @@ verin::verus! {
                 && max_out_degree <= tasks - roots
                 && max_out_degree <= edges
                 && edges >= tasks - roots
+                && max_in_degree - 1 <= edges - (tasks - roots)
                 && (edges - 1) / max_in_degree < tasks - roots
                 && edges >= tasks - leaves
+                && max_out_degree - 1 <= edges - (tasks - leaves)
                 && (edges - 1) / max_out_degree < tasks - leaves
             {
                 let t = tasks as u128;
@@ -257,6 +267,45 @@ verin::verus! {
         {
             let _ = places;
             *fork < *transitions && *join < *transitions - *fork
+        }
+
+        /// Specification predicate enforcing compiled `WorkflowNet` place and
+        /// transition structural lower bounds:
+        ///
+        /// - Single-root single-leaf plans (`fork == 0 && join == 0`) require
+        ///   `places >= transitions + 1`.
+        /// - Plans with a synthetic `PlanFork` or `PlanJoin` (`fork == 1 || join == 1`)
+        ///   require at least four transitions (`>= 2` tasks with fork+join or `>= 3`
+        ///   tasks with one synthetic transition) and `places >= transitions + 2`.
+        pub open spec fn spec_consistent_counts(
+            places: usize,
+            transitions: usize,
+            fork: usize,
+            join: usize,
+        ) -> bool {
+            if fork == 0 && join == 0 {
+                places >= transitions + 1
+            } else {
+                transitions >= 4 && places >= transitions + 2
+            }
+        }
+
+        /// Executable predicate matching [`Self::spec_consistent_counts`].
+        #[inline]
+        const fn check_consistent_counts(
+            places: &usize,
+            transitions: &usize,
+            fork: &usize,
+            join: &usize,
+        ) -> (ok: bool)
+            ensures
+                ok == Self::spec_consistent_counts(*places, *transitions, *fork, *join),
+        {
+            if *fork == 0 && *join == 0 {
+                *places > *transitions
+            } else {
+                *transitions >= 4 && *places >= 2 && *places - 2 >= *transitions
+            }
         }
 
         /// Return `true` when compilation inserts a synthetic `PlanFork` `Transition`.
@@ -555,6 +604,12 @@ mod tests {
                 (4, 2, 3, 3, 2, 2),
                 (4, 2, 3, 3, 1, 1),
                 (5, 9, 2, 2, 3, 3),
+                // Exceeding degree-excess bounds `max_deg - 1 <= edges - (tasks - roots|leaves)`.
+                (3, 2, 1, 1, 2, 1),
+                (3, 2, 1, 1, 1, 2),
+                (4, 2, 2, 2, 1, 2),
+                (5, 3, 3, 3, 1, 2),
+                (6, 4, 4, 4, 1, 2),
             ];
             for (tasks, edges, roots, leaves, max_in, max_out) in inconsistent {
                 assert!(
@@ -593,7 +648,7 @@ mod tests {
             #[test]
             fn accepts_budgets_with_at_least_one_task_and_rejects_missing_task() {
                 for (places, transitions, fork, join) in
-                    [(2, 1, 0, 0), (2, 2, 1, 0), (2, 2, 0, 1), (2, 3, 1, 1), (256, 256, 1, 1)]
+                    [(2, 1, 0, 0), (6, 4, 1, 0), (6, 4, 0, 1), (6, 4, 1, 1), (256, 254, 1, 1)]
                 {
                     let budget = CompiledBudget::try_new(places, transitions, fork, join);
                     assert_eq!(
@@ -618,6 +673,25 @@ mod tests {
                     );
                 }
 
+                for (places, transitions, fork, join) in [
+                    (2, 2, 0, 0),
+                    (3, 3, 0, 0),
+                    (2, 2, 1, 0),
+                    (2, 2, 0, 1),
+                    (2, 3, 1, 1),
+                    (5, 4, 1, 0),
+                    (5, 4, 0, 1),
+                    (5, 4, 1, 1),
+                    (6, 3, 1, 0),
+                    (6, 3, 0, 1),
+                    (6, 3, 1, 1),
+                ] {
+                    assert_eq!(
+                        CompiledBudget::try_new(places, transitions, fork, join),
+                        Err(CompiledBudgetError::InconsistentCounts)
+                    );
+                }
+
                 assert!(CompiledBudget::try_new(1, 1, 0, 0).is_err());
                 assert!(CompiledBudget::try_new(257, 1, 0, 0).is_err());
                 assert!(CompiledBudget::try_new(2, 0, 0, 0).is_err());
@@ -629,10 +703,9 @@ mod tests {
             #[cfg(feature = "serde")]
             #[test]
             fn serde_round_trips_valid_budgets_and_rejects_missing_task() {
-                // Include asymmetric tight-boundary valid JSON fixtures where
-                // `transitions == fork + join + 1` and `fork != join`.
+                // Include tight-boundary valid JSON fixtures across all four (fork, join) modes.
                 for (places, transitions, fork, join) in
-                    [(2, 1, 0, 0), (3, 2, 1, 0), (4, 2, 0, 1), (5, 3, 1, 1), (6, 4, 1, 1)]
+                    [(2, 1, 0, 0), (3, 2, 0, 0), (6, 4, 1, 0), (6, 4, 0, 1), (6, 4, 1, 1)]
                 {
                     let raw = alloc::format!(
                         r#"{{"places":{places},"transitions":{transitions},"fork_transitions":{fork},"join_transitions":{join}}}"#
@@ -657,9 +730,18 @@ mod tests {
                     }
                 }
 
-                for (transitions, fork, join) in [(1, 1, 0), (1, 0, 1), (1, 1, 1), (2, 1, 1)] {
+                for (places, transitions, fork, join) in [
+                    (2, 1, 1, 0),
+                    (2, 1, 0, 1),
+                    (2, 1, 1, 1),
+                    (2, 2, 1, 1),
+                    (2, 2, 1, 0),
+                    (2, 3, 1, 1),
+                    (3, 3, 0, 0),
+                    (5, 4, 1, 1),
+                ] {
                     let raw = alloc::format!(
-                        r#"{{"places":2,"transitions":{transitions},"fork_transitions":{fork},"join_transitions":{join}}}"#
+                        r#"{{"places":{places},"transitions":{transitions},"fork_transitions":{fork},"join_transitions":{join}}}"#
                     );
                     assert!(serde_json::from_str::<CompiledBudget>(&raw).is_err());
                 }
@@ -829,7 +911,7 @@ mod proptests {
                 #[test]
                 fn matches_bounds_and_requires_task_transition(
                     places in 0usize..=260,
-                    transitions in prop_oneof![0usize..=4, 5usize..=260],
+                    transitions in prop_oneof![0usize..=6, 7usize..=260],
                     fork in 0usize..=3,
                     join in 0usize..=3,
                 ) {
@@ -837,11 +919,19 @@ mod proptests {
                         && (1..=256).contains(&transitions)
                         && fork <= 1
                         && join <= 1;
-                    let expected_ok = fields_ok && fork + join < transitions;
+                    let has_task = fork + join < transitions;
+                    let counts_ok = if fork == 0 && join == 0 {
+                        places > transitions
+                    } else {
+                        transitions >= 4 && places >= transitions + 2
+                    };
+                    let expected_ok = fields_ok && has_task && counts_ok;
                     let res = CompiledBudget::try_new(places, transitions, fork, join);
                     prop_assert_eq!(res.is_ok(), expected_ok);
-                    if fields_ok && !expected_ok {
+                    if fields_ok && !has_task {
                         prop_assert_eq!(res, Err(CompiledBudgetError::MissingTask));
+                    } else if fields_ok && !counts_ok {
+                        prop_assert_eq!(res, Err(CompiledBudgetError::InconsistentCounts));
                     }
                 }
 
@@ -850,11 +940,20 @@ mod proptests {
                     places in 2usize..=256,
                     fork in 0usize..=1,
                     join in 0usize..=1,
-                    delta in 0usize..=2,
+                    delta in 0usize..=4,
                 ) {
                     let transitions = (fork + join + delta).max(1);
                     let res = CompiledBudget::try_new(places, transitions, fork, join);
-                    if transitions > fork + join {
+                    let counts_ok = if fork == 0 && join == 0 {
+                        places > transitions
+                    } else {
+                        transitions >= 4 && places >= transitions + 2
+                    };
+                    if transitions <= fork + join {
+                        prop_assert_eq!(res, Err(CompiledBudgetError::MissingTask));
+                    } else if !counts_ok {
+                        prop_assert_eq!(res, Err(CompiledBudgetError::InconsistentCounts));
+                    } else {
                         prop_assert!(res.is_ok());
                         if let Ok(budget) = res {
                             prop_assert_eq!(*budget.places(), places);
@@ -864,8 +963,6 @@ mod proptests {
                             prop_assert_eq!(budget.has_fork(), fork == 1);
                             prop_assert_eq!(budget.has_join(), join == 1);
                         }
-                    } else {
-                        prop_assert_eq!(res, Err(CompiledBudgetError::MissingTask));
                     }
                 }
             }

@@ -71,11 +71,12 @@ Feature: Plan YAML to Validated WorkflowNet Compilation
       Then both compiled WorkflowNets pass WorkflowNet validation with complete TaskBinding catalogs
       And firing every Transition in topological order delivers one Token to exit with zero residual Tokens elsewhere
 
-  Rule: CompiledBudget enforces PetriNet bounds and leaves at least one PlanTask Transition
+  Rule: CompiledBudget enforces PetriNet bounds and compiled WorkflowNet count invariants
 
     @PLAN-09
-    Scenario: CompiledBudget rejects synthetic fork and join counts with zero remaining PlanTask Transitions
+    Scenario: CompiledBudget rejects missing task transitions and structurally impossible count tuples
       Given CompiledBudget counts within Place, Transition, and synthetic fork or join bounds
       When CompiledBudget::try_new validates each count tuple
-      Then tuples where fork_transitions plus join_transitions is strictly less than transitions succeed
+      Then tuples satisfying task presence and compiled WorkflowNet place and transition lower bounds succeed
       And tuples with zero remaining PlanTask Transitions fail closed with MissingTask
+      And tuples violating compiled WorkflowNet place or transition lower bounds fail closed with InconsistentCounts

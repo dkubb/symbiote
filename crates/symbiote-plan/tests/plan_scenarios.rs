@@ -514,11 +514,11 @@ fn plan_08_live_repository_plan_yaml_parses_compiles_and_fires_end_to_end() -> T
     Ok(())
 }
 
-/// Scenario `@PLAN-09`: `CompiledBudget` rejects synthetic fork and join counts with zero remaining `PlanTask` `Transition`s.
+/// Scenario `@PLAN-09`: `CompiledBudget` rejects missing `PlanTask` `Transition`s and structurally impossible count tuples.
 #[test]
 fn plan_09_compiled_budget_requires_at_least_one_task_transition() -> TestResult {
     for (places, transitions, fork, join) in
-        [(2, 1, 0, 0), (2, 2, 1, 0), (2, 2, 0, 1), (2, 3, 1, 1)]
+        [(2, 1, 0, 0), (3, 2, 0, 0), (6, 4, 1, 0), (6, 4, 0, 1), (6, 4, 1, 1)]
     {
         let budget = CompiledBudget::try_new(places, transitions, fork, join)?;
         assert_eq!(*budget.places(), places);
@@ -534,6 +534,54 @@ fn plan_09_compiled_budget_requires_at_least_one_task_transition() -> TestResult
             CompiledBudget::try_new(places, transitions, fork, join),
             Err(CompiledBudgetError::MissingTask)
         );
+    }
+
+    for (places, transitions, fork, join) in
+        [(2, 2, 0, 0), (2, 2, 1, 0), (2, 2, 0, 1), (2, 3, 1, 1), (5, 4, 1, 1)]
+    {
+        assert_eq!(
+            CompiledBudget::try_new(places, transitions, fork, join),
+            Err(CompiledBudgetError::InconsistentCounts)
+        );
+    }
+
+    // Exhaustive differential check over all simple DAGs with 1..=5 tasks:
+    // TaskGraph::compiled_budget() must match TaskGraph::compile(PlanFilter::All) identically.
+    for n in 1usize..=5 {
+        let mut pairs = Vec::new();
+        for u in 0..n {
+            for v in (u + 1)..n {
+                pairs.push((u, v));
+            }
+        }
+        let mask_count = 1usize << pairs.len();
+        for mask in 0..mask_count {
+            let mut tasks = Vec::with_capacity(n);
+            for v in 0..n {
+                let mut deps = Vec::new();
+                for (bit, &(u, dst)) in pairs.iter().enumerate() {
+                    if dst == v && (mask & (1usize << bit)) != 0 {
+                        deps.push(TaskId::try_new(format!("T-{u}"))?);
+                    }
+                }
+                tasks.push(
+                    PlanTask::new(
+                        TaskId::try_new(format!("T-{v}"))?,
+                        TaskTitle::try_new(format!("Task {v}"))?,
+                        TaskStatus::Pending,
+                    )
+                    .with_depends_on(deps),
+                );
+            }
+            let graph = TaskGraph::try_new(tasks)?;
+            let budget =
+                graph.compiled_budget().ok_or("small DAG must yield a valid CompiledBudget")?;
+            let compiled = graph.compile(PlanFilter::All)?;
+            assert_eq!(*budget.places(), compiled.workflow().net().places().len());
+            assert_eq!(*budget.transitions(), compiled.workflow().net().transitions().len());
+            assert_eq!(budget.has_fork(), compiled.has_plan_fork());
+            assert_eq!(budget.has_join(), compiled.has_plan_join());
+        }
     }
 
     Ok(())
