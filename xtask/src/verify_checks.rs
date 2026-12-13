@@ -70,6 +70,7 @@ pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
     check_gherkin_scenario_tag_parity(repo_root)?;
     check_generic_json_schema_id(repo_root)?;
     check_github_workflows_pinned(repo_root)?;
+    check_verin_pin_parity(repo_root)?;
     Ok(())
 }
 
@@ -4501,6 +4502,300 @@ fn extract_scenario_tags(line: &str) -> Vec<String> {
     tags
 }
 
+const VERIN_GIT_URL: &str = "https://github.com/dkubb/verin.git";
+const FORBIDDEN_MANIFEST_VERIN_PATH_MARKERS: &[&str] = &[".tools/verin-pin", "symbiote-2026-dec"];
+const DEP_SECTIONS: &[&str] = &["dependencies", "dev-dependencies", "build-dependencies"];
+
+/// Enforce portable `verin` GitHub pin parity across root `Cargo.toml`,
+/// `xtask/Cargo.toml`, workspace crate manifests, and `docs/verification.md`.
+pub(crate) fn check_verin_pin_parity(repo_root: &Path) -> Result<(), String> {
+    let root_path = repo_root.join("Cargo.toml");
+    let root_raw = fs::read_to_string(&root_path)
+        .map_err(|err| format!("failed to read `{}`: {err}", root_path.display()))?;
+    check_manifest_no_legacy_verin_paths(&root_path, &root_raw)?;
+    let root_table: toml::Table = toml::from_str(&root_raw)
+        .map_err(|err| format!("failed to parse `{}`: {err}", root_path.display()))?;
+    let root_rev = extract_root_verin_pin(&root_table, &root_path)?;
+
+    let xtask_path = repo_root.join("xtask/Cargo.toml");
+    let xtask_raw = fs::read_to_string(&xtask_path)
+        .map_err(|err| format!("failed to read `{}`: {err}", xtask_path.display()))?;
+    check_manifest_no_legacy_verin_paths(&xtask_path, &xtask_raw)?;
+    let xtask_table: toml::Table = toml::from_str(&xtask_raw)
+        .map_err(|err| format!("failed to parse `{}`: {err}", xtask_path.display()))?;
+    check_xtask_verin_pin(&xtask_table, &xtask_path, &root_rev)?;
+
+    let mut member_manifests = Vec::new();
+    for root in ["crates", "apps"] {
+        let dir = repo_root.join(root);
+        if !dir.is_dir() {
+            continue;
+        }
+        let entries = fs::read_dir(&dir)
+            .map_err(|err| format!("failed to read `{}`: {err}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| format!("failed to read workspace entry: {err}"))?;
+            let manifest = entry.path().join("Cargo.toml");
+            if manifest.is_file() {
+                member_manifests.push(manifest);
+            }
+        }
+    }
+    member_manifests.sort();
+
+    for manifest_path in member_manifests {
+        let raw = fs::read_to_string(&manifest_path)
+            .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
+        check_manifest_no_legacy_verin_paths(&manifest_path, &raw)?;
+        let table: toml::Table = toml::from_str(&raw)
+            .map_err(|err| format!("failed to parse `{}`: {err}", manifest_path.display()))?;
+        check_member_verin_inheritance(&table, &manifest_path)?;
+    }
+
+    let docs_path = repo_root.join("docs/verification.md");
+    let docs_md = fs::read_to_string(&docs_path)
+        .map_err(|err| format!("failed to read `{}`: {err}", docs_path.display()))?;
+    check_verification_doc_verin_pin(&docs_path, &docs_md, &root_rev)?;
+
+    Ok(())
+}
+
+fn is_full_lowercase_git_sha(rev: &str) -> bool {
+    rev.len() == 40 && rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn check_manifest_no_legacy_verin_paths(manifest_path: &Path, raw: &str) -> Result<(), String> {
+    let normalized = raw.replace('\\', "/");
+    for marker in FORBIDDEN_MANIFEST_VERIN_PATH_MARKERS {
+        if normalized.contains(marker) {
+            return Err(format!(
+                "manifest `{}` references forbidden legacy path marker `{marker}`",
+                manifest_path.display(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_verin_dependency(dep_key: &str, dep_val: &toml::Value) -> bool {
+    if dep_key == "verin" {
+        return true;
+    }
+    let Some(spec) = dep_val.as_table() else {
+        return false;
+    };
+    spec.get("package").and_then(toml::Value::as_str) == Some("verin")
+        || spec.get("git").and_then(toml::Value::as_str) == Some(VERIN_GIT_URL)
+}
+
+fn validate_verin_git_pin_spec(spec: &toml::Value, label: &str) -> Result<String, String> {
+    let Some(table) = spec.as_table() else {
+        return Err(format!("{label} must be an inline or standard TOML table"));
+    };
+    if table.get("git").and_then(toml::Value::as_str) != Some(VERIN_GIT_URL) {
+        return Err(format!("{label} must set `git = \"{VERIN_GIT_URL}\"`"));
+    }
+    let Some(rev) = table.get("rev").and_then(toml::Value::as_str) else {
+        return Err(format!("{label} must pin an immutable 40-char `rev`"));
+    };
+    if !is_full_lowercase_git_sha(rev) {
+        return Err(format!("{label} `rev = \"{rev}\"` must be a 40-char lowercase git SHA"));
+    }
+    for forbidden in ["path", "branch", "tag", "version", "workspace"] {
+        if table.contains_key(forbidden) {
+            return Err(format!("{label} must not set `{forbidden}` alongside a git `rev` pin"));
+        }
+    }
+    if table.get("default-features").and_then(toml::Value::as_bool) != Some(false) {
+        return Err(format!("{label} must set `default-features = false`"));
+    }
+    Ok(rev.to_owned())
+}
+
+fn extract_root_verin_pin(root: &toml::Table, path: &Path) -> Result<String, String> {
+    let Some(ws_deps) = root
+        .get("workspace")
+        .and_then(toml::Value::as_table)
+        .and_then(|ws| ws.get("dependencies"))
+        .and_then(toml::Value::as_table)
+    else {
+        return Err(format!("`{}` must define `[workspace.dependencies]`", path.display()));
+    };
+    let Some(verin_spec) = ws_deps.get("verin") else {
+        return Err(format!("`{}` must define `[workspace.dependencies].verin`", path.display()));
+    };
+    let rev = validate_verin_git_pin_spec(
+        verin_spec,
+        &format!("`{}` `[workspace.dependencies].verin`", path.display()),
+    )?;
+    for (dep_key, dep_val) in ws_deps {
+        if dep_key != "verin" && is_verin_dependency(dep_key, dep_val) {
+            return Err(format!(
+                "`{}` defines duplicate `verin` workspace dependency `{dep_key}`",
+                path.display(),
+            ));
+        }
+    }
+    Ok(rev)
+}
+
+fn check_xtask_verin_pin(
+    xtask: &toml::Table,
+    path: &Path,
+    expected_rev: &str,
+) -> Result<(), String> {
+    let Some(deps) = xtask.get("dependencies").and_then(toml::Value::as_table) else {
+        return Err(format!("`{}` must define `[dependencies]`", path.display()));
+    };
+    let Some(verin_spec) = deps.get("verin") else {
+        return Err(format!("`{}` must define `[dependencies].verin`", path.display()));
+    };
+    let rev = validate_verin_git_pin_spec(
+        verin_spec,
+        &format!("`{}` `[dependencies].verin`", path.display()),
+    )?;
+    if rev != expected_rev {
+        return Err(format!(
+            "`{}` pins `verin` rev `{rev}` but root `Cargo.toml` pins `{expected_rev}`",
+            path.display(),
+        ));
+    }
+    check_no_extra_verin_dep_tables(xtask, path, true)?;
+    if let Some(targets) = xtask.get("target").and_then(toml::Value::as_table) {
+        for target_val in targets.values() {
+            if let Some(target_tbl) = target_val.as_table() {
+                check_no_extra_verin_dep_tables(target_tbl, path, false)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_no_extra_verin_dep_tables(
+    table: &toml::Table,
+    path: &Path,
+    allow_top_level_dependencies_verin: bool,
+) -> Result<(), String> {
+    for section in DEP_SECTIONS {
+        let Some(deps) = table.get(*section).and_then(toml::Value::as_table) else {
+            continue;
+        };
+        for (dep_key, dep_val) in deps {
+            if allow_top_level_dependencies_verin
+                && *section == "dependencies"
+                && dep_key == "verin"
+            {
+                continue;
+            }
+            if is_verin_dependency(dep_key, dep_val) {
+                return Err(format!(
+                    "`{}` defines duplicate `verin` dependency `{dep_key}` in `[{section}]`",
+                    path.display(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_member_verin_inheritance(member: &toml::Table, path: &Path) -> Result<(), String> {
+    check_member_verin_dep_tables(member, path)?;
+    if let Some(targets) = member.get("target").and_then(toml::Value::as_table) {
+        for target_val in targets.values() {
+            if let Some(target_tbl) = target_val.as_table() {
+                check_member_verin_dep_tables(target_tbl, path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_member_verin_dep_tables(table: &toml::Table, path: &Path) -> Result<(), String> {
+    for section in DEP_SECTIONS {
+        let Some(deps) = table.get(*section).and_then(toml::Value::as_table) else {
+            continue;
+        };
+        for (dep_key, dep_val) in deps {
+            if !is_verin_dependency(dep_key, dep_val) {
+                continue;
+            }
+            if dep_key != "verin" {
+                return Err(format!(
+                    "`{}` `[{section}].{dep_key}` must inherit `verin = {{ workspace = true }}` directly",
+                    path.display(),
+                ));
+            }
+            let Some(spec) = dep_val.as_table() else {
+                return Err(format!(
+                    "`{}` `[{section}].verin` must use `{{ workspace = true }}`",
+                    path.display(),
+                ));
+            };
+            if spec.get("workspace").and_then(toml::Value::as_bool) != Some(true) {
+                return Err(format!(
+                    "`{}` `[{section}].verin` must set `workspace = true`",
+                    path.display(),
+                ));
+            }
+            for forbidden in ["path", "git", "rev", "branch", "tag", "version", "package"] {
+                if spec.contains_key(forbidden) {
+                    return Err(format!(
+                        "`{}` `[{section}].verin` must not duplicate `{forbidden}` inline",
+                        path.display(),
+                    ));
+                }
+            }
+            if spec.get("default-features").and_then(toml::Value::as_bool) == Some(true) {
+                return Err(format!(
+                    "`{}` `[{section}].verin` must not re-enable `default-features = true`",
+                    path.display(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn contains_hex_bounded_token(text: &str, token: &str) -> bool {
+    let bytes = text.as_bytes();
+    for (idx, _) in text.match_indices(token) {
+        let prev_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let next_idx = idx + token.len();
+        let next_ok = next_idx == bytes.len() || !bytes[next_idx].is_ascii_alphanumeric();
+        if prev_ok && next_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_verification_doc_verin_pin(
+    docs_path: &Path,
+    docs_md: &str,
+    expected_rev: &str,
+) -> Result<(), String> {
+    let normalized = docs_md.replace('\\', "/");
+    if normalized.contains(".tools/verin-pin") {
+        return Err(format!(
+            "`{}` still references legacy `.tools/verin-pin`",
+            docs_path.display()
+        ));
+    }
+    if !docs_md.contains(VERIN_GIT_URL) {
+        return Err(format!("`{}` must reference `{VERIN_GIT_URL}`", docs_path.display()));
+    }
+    let short_rev = &expected_rev[..7];
+    if !contains_hex_bounded_token(docs_md, expected_rev)
+        && !contains_hex_bounded_token(docs_md, short_rev)
+    {
+        return Err(format!(
+            "`{}` does not reference pinned `verin` rev `{expected_rev}` (or `{short_rev}`)",
+            docs_path.display(),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -6579,5 +6874,104 @@ runs:
                 "case `{label}` expected violation containing `{expected}`, got: {violation:?}"
             );
         }
+    }
+
+    #[test]
+    fn verin_pin_parity_enforces_root_xtask_members_and_docs() -> Result<(), String> {
+        const REV: &str = "125026ed390ff25d6d20344377719a699ed61cb8";
+        const OTHER_REV: &str = "125026ed390ff25d6d20344377719a699ed61cb9";
+        let root_ok = format!(
+            "[workspace]\nmembers = [\"crates/*\", \"apps/*\"]\nexclude = [\"xtask\", \".tools\"]\n\n[workspace.dependencies]\nverin = {{ git = \"https://github.com/dkubb/verin.git\", rev = \"{REV}\", default-features = false }}\n"
+        );
+        let xtask_ok = format!(
+            "[package]\nname = \"xtask\"\n[dependencies]\nverin = {{ git = \"https://github.com/dkubb/verin.git\", rev = \"{REV}\", default-features = false }}\n"
+        );
+        let crate_ok = "[package]\nname = \"symbiote-petri\"\n[dependencies]\nverin = { workspace = true, features = [\"serde\"] }\n";
+        let docs_ok =
+            format!("# Verification\n\n- `https://github.com/dkubb/verin.git` rev `{REV}`\n");
+
+        let dir = TempDir::new("verin-pin-parity")?;
+        dir.write("Cargo.toml", &root_ok)?;
+        dir.write("xtask/Cargo.toml", &xtask_ok)?;
+        dir.write("crates/symbiote-petri/Cargo.toml", crate_ok)?;
+        dir.write(
+            "apps/symbiote/Cargo.toml",
+            "[package]\nname = \"symbiote\"\n[dependencies]\nverin = { workspace = true }\n",
+        )?;
+        dir.write("docs/verification.md", &docs_ok)?;
+        assert_eq!(super::check_verin_pin_parity(&dir.path), Ok(()));
+
+        // 7-char short SHA prefix in docs/verification.md is also accepted when word-bounded.
+        dir.write(
+            "docs/verification.md",
+            "# Verification\n\n- `https://github.com/dkubb/verin.git` rev `125026e`\n",
+        )?;
+        assert_eq!(super::check_verin_pin_parity(&dir.path), Ok(()));
+
+        // 40-char SHA sharing the 7-char prefix but differing at the end must NOT pass.
+        dir.write(
+            "docs/verification.md",
+            &format!(
+                "# Verification\n\n- `https://github.com/dkubb/verin.git` rev `{OTHER_REV}`\n"
+            ),
+        )?;
+        assert!(super::check_verin_pin_parity(&dir.path).is_err());
+
+        // Legacy `.tools/verin-pin` in docs must fail even if URL and rev are present.
+        dir.write(
+            "docs/verification.md",
+            &format!("# Verification\n\n- `.tools/verin-pin` `https://github.com/dkubb/verin.git` `{REV}`\n"),
+        )?;
+        assert!(super::check_verin_pin_parity(&dir.path).is_err());
+        dir.write("docs/verification.md", &docs_ok)?;
+
+        // Mismatched xtask rev must fail.
+        dir.write(
+            "xtask/Cargo.toml",
+            &format!(
+                "[package]\nname = \"xtask\"\n[dependencies]\nverin = {{ git = \"https://github.com/dkubb/verin.git\", rev = \"{OTHER_REV}\", default-features = false }}\n"
+            ),
+        )?;
+        assert!(super::check_verin_pin_parity(&dir.path).is_err());
+        dir.write("xtask/Cargo.toml", &xtask_ok)?;
+
+        // Duplicate inline pin or renamed package in a workspace crate must fail.
+        for bad_member in [
+            format!(
+                "[package]\nname = \"symbiote-petri\"\n[dependencies]\nverin = {{ git = \"https://github.com/dkubb/verin.git\", rev = \"{REV}\", default-features = false }}\n"
+            ),
+            "[package]\nname = \"symbiote-petri\"\n[dependencies]\nverin = { path = \"../../../symbiote-2026-dec/.tools/verin-pin\", default-features = false }\n".to_owned(),
+            "[package]\nname = \"symbiote-petri\"\n[dependencies]\nv = { package = \"verin\", workspace = true }\n".to_owned(),
+            "[package]\nname = \"symbiote-petri\"\n[dependencies]\nverin = { workspace = true, default-features = true }\n".to_owned(),
+        ] {
+            dir.write("crates/symbiote-petri/Cargo.toml", &bad_member)?;
+            assert!(
+                super::check_verin_pin_parity(&dir.path).is_err(),
+                "expected failure for member manifest:\n{bad_member}"
+            );
+        }
+        dir.write("crates/symbiote-petri/Cargo.toml", crate_ok)?;
+
+        // Legacy marker in root Cargo.toml or short/branch rev must fail.
+        for bad_root in [
+            format!(
+                "[workspace]\nexclude = [\"xtask\", \".tools/verin-pin\"]\n[workspace.dependencies]\nverin = {{ git = \"https://github.com/dkubb/verin.git\", rev = \"{REV}\", default-features = false }}\n"
+            ),
+            "[workspace.dependencies]\nverin = { git = \"https://github.com/dkubb/verin.git\", rev = \"125026e\", default-features = false }\n".to_owned(),
+            format!(
+                "[workspace.dependencies]\nverin = {{ git = \"https://github.com/dkubb/verin.git\", rev = \"{REV}\", branch = \"main\", default-features = false }}\n"
+            ),
+            format!(
+                "[workspace.dependencies]\nverin = {{ git = \"https://github.com/dkubb/verin.git\", rev = \"{REV}\" }}\n"
+            ),
+        ] {
+            dir.write("Cargo.toml", &bad_root)?;
+            assert!(
+                super::check_verin_pin_parity(&dir.path).is_err(),
+                "expected failure for root manifest:\n{bad_root}"
+            );
+        }
+
+        Ok(())
     }
 }
