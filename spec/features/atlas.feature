@@ -98,3 +98,19 @@ Feature: Externalized WorkflowNet Pattern Catalog and Combinators
       When a second Pattern with core/review at version 1 registers
       Then registration fails with DuplicateVersion
       And the original Pattern remains stored unchanged
+
+  Rule: WorkflowAction separates zero-token native transitions from routed LLM transitions
+
+    @ATLAS-14
+    Scenario: WorkflowAction distinguishes NativeTransition and LlmTransition in JSON and JSON Schema
+      Given a NativeTransition with a StepLabel and NativeOperation and an LlmTransition with a StepLabel and CapabilityClass
+      When both WorkflowAction values serialize to JSON and deserialize back
+      Then both round-trip with kind tags native and llm
+      And NativeTransition has a zero token cost bound
+      And pattern_json_schema for WorkflowAction closes additionalProperties on both variants
+
+    @ATLAS-15
+    Scenario: WorkflowAction rejects unknown fields, duplicate keys, and invalid domain values
+      Given JSON payloads with an LLM field on a native variant, a raw model on an LLM variant, duplicate keys, or invalid StepLabel values
+      When WorkflowAction deserialization runs on each payload
+      Then deserialization fails for every invalid payload

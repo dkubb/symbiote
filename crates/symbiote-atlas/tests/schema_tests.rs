@@ -5,7 +5,7 @@
 
 use schemars::JsonSchema;
 use serde_json::{Map, Value, json};
-use symbiote_atlas::{Pattern, pattern_json_schema};
+use symbiote_atlas::{Pattern, WorkflowAction, pattern_json_schema};
 use symbiote_petri::GuardTag;
 
 fn resolve_def<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
@@ -342,4 +342,41 @@ fn pattern_and_nested_object_schemas_close_additional_properties_without_serde()
         drop(obj.insert("extra".to_owned(), json!(true)));
     }
     assert!(!validate_schema(&schema, &nested_extra));
+}
+
+#[test]
+fn workflow_action_pattern_schema_validates_native_and_llm_and_rejects_extra_fields() {
+    let schema = pattern_json_schema::<WorkflowAction, GuardTag>();
+    let native = sample_pattern_json(
+        &json!({"kind": "native", "label": "format-check", "operation": "format_check"}),
+        None,
+    );
+    let llm = sample_pattern_json(
+        &json!({"kind": "llm", "label": "implement", "capability": "implement"}),
+        None,
+    );
+    assert!(validate_schema(&schema, &native));
+    assert!(validate_schema(&schema, &llm));
+
+    let native_with_model = sample_pattern_json(
+        &json!({
+            "kind": "native",
+            "label": "format-check",
+            "operation": "format_check",
+            "model": "gpt-5.4"
+        }),
+        None,
+    );
+    assert!(!validate_schema(&schema, &native_with_model));
+
+    let llm_with_operation = sample_pattern_json(
+        &json!({
+            "kind": "llm",
+            "label": "implement",
+            "capability": "implement",
+            "operation": "format_check"
+        }),
+        None,
+    );
+    assert!(!validate_schema(&schema, &llm_with_operation));
 }

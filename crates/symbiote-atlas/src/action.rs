@@ -1,0 +1,1252 @@
+//! Zero-token native and capability-routed LLM `Transition` payloads for `symbiote-atlas`.
+
+use alloc::string::String;
+#[cfg(feature = "serde")]
+use core::fmt;
+use core::num::NonZeroU32;
+
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::View;
+
+/// Maximum LLM token budget permitted on one `ModelRoute` (`2_000_000`).
+pub const MAX_TOKEN_BUDGET: u32 = 2_000_000;
+
+/// Closed set of deterministic zero-token mechanical operations executed without an LLM call.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NativeOperation {
+    /// Prepare or verify a task Git worktree without LLM tokens.
+    #[verin(wire = "worktree_setup")]
+    WorktreeSetup,
+    /// Execute deterministic formatting verification (`cargo xtask fmt-check`).
+    #[verin(wire = "format_check")]
+    FormatCheck,
+    /// Execute deterministic linter verification (`cargo xtask lint`).
+    #[verin(wire = "lint_check")]
+    LintCheck,
+    /// Execute deterministic unit and integration test gates (`cargo xtask test`).
+    #[verin(wire = "unit_test_gate")]
+    UnitTestGate,
+    /// Execute deterministic repository hygiene checks (`cargo xtask verify`).
+    #[verin(wire = "verify_gate")]
+    VerifyGate,
+    /// Execute deterministic Verus formal verification (`cargo xtask verus`).
+    #[verin(wire = "verus_gate")]
+    VerusGate,
+    /// Rebase and integrate a verified branch onto the target branch.
+    #[verin(wire = "rebase_and_integrate")]
+    RebaseAndIntegrate,
+    /// Record deterministic plan status updates after verification.
+    #[verin(wire = "plan_status_record")]
+    PlanStatusRecord,
+}
+
+/// Closed set of LLM task capability classes used for deterministic model routing.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CapabilityClass {
+    /// Task planning and decomposition into bounded work units.
+    #[verin(wire = "plan")]
+    Plan,
+    /// Code, test, proof, and specification authoring.
+    #[verin(wire = "implement")]
+    Implement,
+    /// Independent adversarial or trailing code review.
+    #[verin(wire = "review")]
+    Review,
+    /// Targeted defect or review-finding remediation.
+    #[verin(wire = "fixup")]
+    Fixup,
+    /// Lightweight status compaction and handoff synthesis.
+    #[verin(wire = "summarize")]
+    Summarize,
+}
+
+/// Closed set of supported LLM or CLI execution provider families.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ProviderFamily {
+    /// `OpenAI` API provider family.
+    #[verin(wire = "openai")]
+    OpenAi,
+    /// Google Gemini API provider family.
+    #[verin(wire = "gemini")]
+    Gemini,
+    /// Anthropic API provider family.
+    #[verin(wire = "anthropic")]
+    Anthropic,
+    /// Local Codex CLI provider family.
+    #[verin(wire = "codex_cli")]
+    CodexCli,
+    /// Local Antigravity CLI provider family.
+    #[verin(wire = "antigravity_cli")]
+    AntigravityCli,
+}
+
+/// Validated model identifier paired with a [`ProviderFamily`] on a `ModelRoute`.
+///
+/// Trims leading and trailing ASCII whitespace on construction and permits `1`
+/// to `128` ASCII bytes from `[A-Za-z0-9._:/-]`.
+#[verin::domain(
+    normalize(trim_ascii),
+    bytes(1..=128),
+    each_char(ascii_alphanumeric | '-' | '_' | '.' | ':' | '/')
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ModelName(String);
+
+/// Bounded positive LLM token budget in `1..=2_000_000` backed by [`NonZeroU32`].
+///
+/// Zero is unrepresentable in layout and `Option<TokenBudget>` uses niche
+/// optimization (`size_of::<Option<TokenBudget>>() == size_of::<u32>()`).
+#[verin::domain(1..=2_000_000)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TokenBudget(NonZeroU32);
+
+const _: () = assert!(core::mem::size_of::<Option<TokenBudget>>() == core::mem::size_of::<u32>());
+
+/// Bounded non-empty ASCII label identifying a `Transition` inside a `WorkflowNet`.
+///
+/// Trims leading and trailing ASCII whitespace on construction and permits `1`
+/// to `64` ASCII bytes from `[A-Za-z0-9._:/-]`.
+#[verin::domain(
+    normalize(trim_ascii),
+    bytes(1..=64),
+    each_char(ascii_alphanumeric | '-' | '_' | '.' | ':' | '/')
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StepLabel(String);
+
+/// Deterministic zero-token mechanical `Transition` payload.
+///
+/// Structurally cannot hold an LLM [`ProviderFamily`], [`ModelName`], or
+/// non-zero [`TokenBudget`].
+#[verin::model]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NativeTransition {
+    /// Bounded ASCII label identifying this native `Transition`.
+    label: StepLabel,
+    /// Deterministic zero-token operation executed by this `Transition`.
+    operation: NativeOperation,
+}
+
+/// LLM-backed `Transition` payload carrying a [`CapabilityClass`] without a raw model identifier.
+///
+/// Concrete provider, model, and token-budget binding is resolved
+/// deterministically through a `RoutingPolicy`.
+#[verin::model]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LlmTransition {
+    /// Bounded ASCII label identifying this LLM `Transition`.
+    label: StepLabel,
+    /// Capability class resolved deterministically through a `RoutingPolicy`.
+    capability: CapabilityClass,
+}
+
+verin::verus! {
+    /// Closed union classifying an atomic `WorkflowNet` `Transition` payload as
+    /// either a zero-token [`NativeTransition`] or a routed [`LlmTransition`].
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[cfg_attr(
+        feature = "schemars",
+        derive(schemars::JsonSchema),
+        schemars(tag = "kind", rename_all = "snake_case", deny_unknown_fields)
+    )]
+    pub enum WorkflowAction {
+        /// Deterministic zero-token mechanical `Transition`.
+        Native(NativeTransition),
+        /// Capability-routed LLM `Transition`.
+        Llm(LlmTransition),
+    }
+
+    impl TokenBudget {
+        /// Return the underlying raw `u32` token budget in `1..=2_000_000`.
+        #[inline]
+        #[must_use]
+        pub const fn as_u32(self) -> (out: u32)
+            ensures
+                out == self@,
+                1 <= out && out <= 2_000_000,
+        {
+            self.as_inner().get()
+        }
+    }
+
+    impl NativeTransition {
+        /// Return the upper bound on LLM tokens consumed by a [`NativeTransition`], always `0`.
+        #[inline]
+        #[must_use]
+        pub const fn token_cost_bound(&self) -> (out: u32)
+            ensures
+                out == 0u32,
+        {
+            0
+        }
+    }
+
+    impl WorkflowAction {
+        /// Construct a zero-token [`WorkflowAction::Native`] payload.
+        #[inline]
+        #[must_use]
+        pub fn native(label: StepLabel, operation: NativeOperation) -> (out: Self)
+            ensures
+                out matches Self::Native(tr)
+                    && tr.spec_label() == label
+                    && tr.spec_operation() == operation,
+        {
+            Self::Native(NativeTransition::new(label, operation))
+        }
+
+        /// Construct a capability-routed [`WorkflowAction::Llm`] payload.
+        #[inline]
+        #[must_use]
+        pub fn llm(label: StepLabel, capability: CapabilityClass) -> (out: Self)
+            ensures
+                out matches Self::Llm(tr)
+                    && tr.spec_label() == label
+                    && tr.spec_capability() == capability,
+        {
+            Self::Llm(LlmTransition::new(label, capability))
+        }
+
+        /// Return the bounded [`StepLabel`] identifying this `Transition` payload.
+        #[inline]
+        #[must_use]
+        pub fn label(&self) -> (out: &StepLabel)
+            ensures
+                match self {
+                    Self::Native(tr) => *out == tr.spec_label(),
+                    Self::Llm(tr) => *out == tr.spec_label(),
+                },
+        {
+            match self {
+                Self::Native(tr) => tr.label(),
+                Self::Llm(tr) => tr.label(),
+            }
+        }
+
+        /// Return `true` when this payload is a zero-token [`WorkflowAction::Native`].
+        #[inline]
+        #[must_use]
+        pub const fn is_native(&self) -> (out: bool)
+            ensures
+                out == matches!(*self, Self::Native(_)),
+        {
+            matches!(self, Self::Native(_))
+        }
+
+        /// Return `true` when this payload is a routed [`WorkflowAction::Llm`].
+        #[inline]
+        #[must_use]
+        pub const fn is_llm(&self) -> (out: bool)
+            ensures
+                out == matches!(*self, Self::Llm(_)),
+        {
+            matches!(self, Self::Llm(_))
+        }
+
+        /// Borrow the inner [`NativeTransition`] when this payload is [`WorkflowAction::Native`].
+        #[inline]
+        #[must_use]
+        pub const fn as_native(&self) -> (out: Option<&NativeTransition>)
+            ensures
+                match self {
+                    Self::Native(tr) => out == Some(tr),
+                    Self::Llm(_) => out is None,
+                },
+        {
+            match self {
+                Self::Native(tr) => Some(tr),
+                Self::Llm(_) => None,
+            }
+        }
+
+        /// Borrow the inner [`LlmTransition`] when this payload is [`WorkflowAction::Llm`].
+        #[inline]
+        #[must_use]
+        pub const fn as_llm(&self) -> (out: Option<&LlmTransition>)
+            ensures
+                match self {
+                    Self::Native(_) => out is None,
+                    Self::Llm(tr) => out == Some(tr),
+                },
+        {
+            match self {
+                Self::Native(_) => None,
+                Self::Llm(tr) => Some(tr),
+            }
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum WorkflowActionWire<'a> {
+    Native(&'a NativeTransition),
+    Llm(&'a LlmTransition),
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for WorkflowAction {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let wire = match self {
+            Self::Native(tr) => WorkflowActionWire::Native(tr),
+            Self::Llm(tr) => WorkflowActionWire::Llm(tr),
+        };
+        wire.serialize(serializer)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for WorkflowAction {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Clone, Copy)]
+        enum ActionKind {
+            Native,
+            Llm,
+        }
+
+        struct WorkflowActionVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for WorkflowActionVisitor {
+            type Value = WorkflowAction;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a tagged WorkflowAction JSON object with kind `native` or `llm`")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                const FIELDS: &[&str] = &["kind", "label", "operation", "capability"];
+                let mut kind: Option<ActionKind> = None;
+                let mut label: Option<StepLabel> = None;
+                let mut operation: Option<NativeOperation> = None;
+                let mut capability: Option<CapabilityClass> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "kind" => {
+                            if kind.is_some() {
+                                return Err(serde::de::Error::duplicate_field("kind"));
+                            }
+                            let raw_kind: String = map.next_value()?;
+                            kind = Some(match raw_kind.as_str() {
+                                "native" => ActionKind::Native,
+                                "llm" => ActionKind::Llm,
+                                other => {
+                                    return Err(serde::de::Error::unknown_variant(
+                                        other,
+                                        &["native", "llm"],
+                                    ));
+                                }
+                            });
+                        }
+                        "label" => {
+                            if label.is_some() {
+                                return Err(serde::de::Error::duplicate_field("label"));
+                            }
+                            label = Some(map.next_value()?);
+                        }
+                        "operation" => {
+                            if operation.is_some() {
+                                return Err(serde::de::Error::duplicate_field("operation"));
+                            }
+                            operation = Some(map.next_value()?);
+                        }
+                        "capability" => {
+                            if capability.is_some() {
+                                return Err(serde::de::Error::duplicate_field("capability"));
+                            }
+                            capability = Some(map.next_value()?);
+                        }
+                        other => return Err(serde::de::Error::unknown_field(other, FIELDS)),
+                    }
+                }
+
+                let kind = kind.ok_or_else(|| serde::de::Error::missing_field("kind"))?;
+                let label = label.ok_or_else(|| serde::de::Error::missing_field("label"))?;
+                match kind {
+                    ActionKind::Native => {
+                        if capability.is_some() {
+                            return Err(serde::de::Error::unknown_field(
+                                "capability",
+                                &["kind", "label", "operation"],
+                            ));
+                        }
+                        let operation = operation
+                            .ok_or_else(|| serde::de::Error::missing_field("operation"))?;
+                        Ok(WorkflowAction::native(label, operation))
+                    }
+                    ActionKind::Llm => {
+                        if operation.is_some() {
+                            return Err(serde::de::Error::unknown_field(
+                                "operation",
+                                &["kind", "label", "capability"],
+                            ));
+                        }
+                        let capability = capability
+                            .ok_or_else(|| serde::de::Error::missing_field("capability"))?;
+                        Ok(WorkflowAction::llm(label, capability))
+                    }
+                }
+            }
+        }
+
+        deserializer.deserialize_map(WorkflowActionVisitor)
+    }
+}
+
+#[cfg(feature = "proptest")]
+impl proptest::arbitrary::Arbitrary for WorkflowAction {
+    type Parameters = ();
+    type Strategy = proptest::strategy::BoxedStrategy<Self>;
+
+    fn arbitrary_with((): Self::Parameters) -> Self::Strategy {
+        use proptest::prelude::*;
+
+        prop_oneof![
+            any::<NativeTransition>().prop_map(Self::Native),
+            any::<LlmTransition>().prop_map(Self::Llm),
+        ]
+        .boxed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::borrow::ToOwned;
+    use alloc::string::{String, ToString};
+    use core::num::NonZeroU32;
+    use core::str::FromStr;
+
+    use verin::ClosedSet;
+
+    use super::{
+        CapabilityClass, LlmTransition, MAX_TOKEN_BUDGET, ModelName, NativeOperation,
+        NativeTransition, ProviderFamily, StepLabel, TokenBudget, WorkflowAction,
+    };
+
+    mod native_operation {
+        use super::*;
+
+        #[test]
+        fn enforces_closed_set_wire_values_and_index_round_trips() {
+            let expected = [
+                (NativeOperation::WorktreeSetup, "worktree_setup"),
+                (NativeOperation::FormatCheck, "format_check"),
+                (NativeOperation::LintCheck, "lint_check"),
+                (NativeOperation::UnitTestGate, "unit_test_gate"),
+                (NativeOperation::VerifyGate, "verify_gate"),
+                (NativeOperation::VerusGate, "verus_gate"),
+                (NativeOperation::RebaseAndIntegrate, "rebase_and_integrate"),
+                (NativeOperation::PlanStatusRecord, "plan_status_record"),
+            ];
+            assert_eq!(NativeOperation::members().len(), expected.len());
+            for (idx, (variant, wire)) in expected.into_iter().enumerate() {
+                assert_eq!(variant.as_str(), wire);
+                assert_eq!(variant.to_string(), wire);
+                assert_eq!(NativeOperation::parse(wire), Ok(variant));
+                assert_eq!(NativeOperation::from_str(wire), Ok(variant));
+                assert_eq!(variant.index(), idx);
+                assert_eq!(*variant.refined_index().as_inner(), idx);
+                assert_eq!(NativeOperation::verus_from_index(idx), Some(variant));
+                assert_eq!(NativeOperation::verus_parse_bytes(wire.as_bytes()), Some(variant));
+                assert_eq!(NativeOperation::members().get(idx).copied(), Some(variant));
+            }
+            assert_eq!(NativeOperation::verus_from_index(expected.len()), None);
+            assert_eq!(NativeOperation::verus_parse_bytes(b"unknown_op"), None);
+            assert_eq!(NativeOperation::members().get(expected.len()), None);
+            assert!(NativeOperation::parse("unknown_op").is_err());
+            assert!(NativeOperation::from_str("unknown_op").is_err());
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn round_trips_json_and_rejects_unknown_wire_values() {
+            for &variant in NativeOperation::members() {
+                let encoded = serde_json::to_string(&variant);
+                assert_eq!(
+                    encoded.as_deref().ok(),
+                    Some(alloc::format!("\"{}\"", variant.as_str())).as_deref()
+                );
+                assert_eq!(
+                    encoded.ok().and_then(|raw| serde_json::from_str::<NativeOperation>(&raw).ok()),
+                    Some(variant)
+                );
+            }
+            assert!(serde_json::from_str::<NativeOperation>("\"shell_exec\"").is_err());
+            assert!(serde_json::from_str::<NativeOperation>("123").is_err());
+        }
+
+        #[cfg(feature = "schemars")]
+        #[test]
+        fn exports_json_schema() {
+            let schema = schemars::schema_for!(NativeOperation);
+            assert!(schema.as_object().is_some());
+        }
+    }
+
+    mod capability_class {
+        use super::*;
+
+        #[test]
+        fn enforces_closed_set_wire_values_and_index_round_trips() {
+            let expected = [
+                (CapabilityClass::Plan, "plan"),
+                (CapabilityClass::Implement, "implement"),
+                (CapabilityClass::Review, "review"),
+                (CapabilityClass::Fixup, "fixup"),
+                (CapabilityClass::Summarize, "summarize"),
+            ];
+            assert_eq!(CapabilityClass::members().len(), expected.len());
+            for (idx, (variant, wire)) in expected.into_iter().enumerate() {
+                assert_eq!(variant.as_str(), wire);
+                assert_eq!(variant.to_string(), wire);
+                assert_eq!(CapabilityClass::parse(wire), Ok(variant));
+                assert_eq!(CapabilityClass::from_str(wire), Ok(variant));
+                assert_eq!(variant.index(), idx);
+                assert_eq!(*variant.refined_index().as_inner(), idx);
+                assert_eq!(CapabilityClass::verus_from_index(idx), Some(variant));
+                assert_eq!(CapabilityClass::verus_parse_bytes(wire.as_bytes()), Some(variant));
+                assert_eq!(CapabilityClass::members().get(idx).copied(), Some(variant));
+            }
+            assert_eq!(CapabilityClass::verus_from_index(expected.len()), None);
+            assert_eq!(CapabilityClass::verus_parse_bytes(b"deploy"), None);
+            assert_eq!(CapabilityClass::members().get(expected.len()), None);
+            assert!(CapabilityClass::parse("deploy").is_err());
+            assert!(CapabilityClass::from_str("deploy").is_err());
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn round_trips_json_and_rejects_unknown_wire_values() {
+            for &variant in CapabilityClass::members() {
+                let encoded = serde_json::to_string(&variant);
+                assert_eq!(
+                    encoded.ok().and_then(|raw| serde_json::from_str::<CapabilityClass>(&raw).ok()),
+                    Some(variant)
+                );
+            }
+            assert!(serde_json::from_str::<CapabilityClass>("\"unknown\"").is_err());
+            assert!(serde_json::from_str::<CapabilityClass>("123").is_err());
+        }
+
+        #[cfg(feature = "schemars")]
+        #[test]
+        fn exports_json_schema() {
+            let schema = schemars::schema_for!(CapabilityClass);
+            assert!(schema.as_object().is_some());
+        }
+    }
+
+    mod provider_family {
+        use super::*;
+
+        #[test]
+        fn enforces_closed_set_wire_values_and_index_round_trips() {
+            let expected = [
+                (ProviderFamily::OpenAi, "openai"),
+                (ProviderFamily::Gemini, "gemini"),
+                (ProviderFamily::Anthropic, "anthropic"),
+                (ProviderFamily::CodexCli, "codex_cli"),
+                (ProviderFamily::AntigravityCli, "antigravity_cli"),
+            ];
+            assert_eq!(ProviderFamily::members().len(), expected.len());
+            for (idx, (variant, wire)) in expected.into_iter().enumerate() {
+                assert_eq!(variant.as_str(), wire);
+                assert_eq!(variant.to_string(), wire);
+                assert_eq!(ProviderFamily::parse(wire), Ok(variant));
+                assert_eq!(ProviderFamily::from_str(wire), Ok(variant));
+                assert_eq!(variant.index(), idx);
+                assert_eq!(*variant.refined_index().as_inner(), idx);
+                assert_eq!(ProviderFamily::verus_from_index(idx), Some(variant));
+                assert_eq!(ProviderFamily::verus_parse_bytes(wire.as_bytes()), Some(variant));
+                assert_eq!(ProviderFamily::members().get(idx).copied(), Some(variant));
+            }
+            assert_eq!(ProviderFamily::verus_from_index(expected.len()), None);
+            assert_eq!(ProviderFamily::verus_parse_bytes(b"local_raw"), None);
+            assert_eq!(ProviderFamily::members().get(expected.len()), None);
+            assert!(ProviderFamily::parse("local_raw").is_err());
+            assert!(ProviderFamily::from_str("local_raw").is_err());
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn round_trips_json_and_rejects_unknown_wire_values() {
+            for &variant in ProviderFamily::members() {
+                let encoded = serde_json::to_string(&variant);
+                assert_eq!(
+                    encoded.ok().and_then(|raw| serde_json::from_str::<ProviderFamily>(&raw).ok()),
+                    Some(variant)
+                );
+            }
+            assert!(serde_json::from_str::<ProviderFamily>("\"other\"").is_err());
+            assert!(serde_json::from_str::<ProviderFamily>("123").is_err());
+        }
+
+        #[cfg(feature = "schemars")]
+        #[test]
+        fn exports_json_schema() {
+            let schema = schemars::schema_for!(ProviderFamily);
+            assert!(schema.as_object().is_some());
+        }
+    }
+
+    mod model_name {
+        use super::*;
+
+        #[test]
+        fn trims_and_enforces_ascii_charset_and_length() {
+            let trimmed = ModelName::try_new("  openai/gpt-5.4:latest_1  ".to_owned());
+            assert_eq!(trimmed.as_ref().map(ModelName::as_str), Ok("openai/gpt-5.4:latest_1"));
+            assert_eq!(
+                trimmed.as_ref().map(ToString::to_string).as_deref(),
+                Ok("openai/gpt-5.4:latest_1")
+            );
+            assert_eq!(
+                ModelName::from_str("gemini-2.5-pro").as_ref().map(ModelName::as_str),
+                Ok("gemini-2.5-pro")
+            );
+            assert_eq!(
+                ModelName::try_from("claude-sonnet-4-6").as_ref().map(ModelName::as_str),
+                Ok("claude-sonnet-4-6")
+            );
+            let max_raw = "m".repeat(128);
+            assert_eq!(
+                ModelName::try_new(max_raw.clone()).as_ref().map(ModelName::as_str),
+                Ok(max_raw.as_str())
+            );
+
+            assert!(ModelName::try_new(String::new()).is_err());
+            assert!(ModelName::try_new("   \t\n ".to_owned()).is_err());
+            assert!(ModelName::try_new("m".repeat(129)).is_err());
+            assert!(ModelName::try_new("has space".to_owned()).is_err());
+            assert!(ModelName::try_new("bad\nline".to_owned()).is_err());
+            assert!(ModelName::try_new("bad\u{0000}nul".to_owned()).is_err());
+            assert!(ModelName::try_new("caf\u{00e9}".to_owned()).is_err());
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn round_trips_json_and_rejects_invalid_values() {
+            let name = ModelName::try_new("  gpt-5.4  ".to_owned());
+            assert_eq!(
+                name.as_ref().ok().and_then(|v| serde_json::to_string(v).ok()).as_deref(),
+                Some("\"gpt-5.4\"")
+            );
+            assert_eq!(serde_json::from_str::<ModelName>("\"  gpt-5.4  \"").ok(), name.ok());
+            assert!(serde_json::from_str::<ModelName>("\"\"").is_err());
+            assert!(serde_json::from_str::<ModelName>("\"has space\"").is_err());
+            assert!(serde_json::from_str::<ModelName>("42").is_err());
+        }
+
+        #[cfg(feature = "schemars")]
+        #[test]
+        fn exports_json_schema() {
+            let schema = schemars::schema_for!(ModelName);
+            assert!(schema.as_object().is_some());
+        }
+    }
+
+    mod token_budget {
+        use super::*;
+
+        #[test]
+        fn enforces_positive_nonzero_bounds_up_to_two_million() {
+            let min = TokenBudget::const_new::<1>();
+            let max = TokenBudget::const_new::<2_000_000>();
+            assert_eq!(min.as_u32(), 1);
+            assert_eq!(max.as_u32(), MAX_TOKEN_BUDGET);
+            assert_eq!(min.into_inner().get(), 1);
+            assert_eq!(max.as_inner().get(), MAX_TOKEN_BUDGET);
+            assert!(min < max);
+
+            let parsed_min = NonZeroU32::new(1).and_then(|nz| TokenBudget::try_new(nz).ok());
+            assert_eq!(parsed_min, Some(min));
+            let parsed_max =
+                NonZeroU32::new(MAX_TOKEN_BUDGET).and_then(|nz| TokenBudget::try_new(nz).ok());
+            assert_eq!(parsed_max, Some(max));
+            let over_max = NonZeroU32::new(MAX_TOKEN_BUDGET + 1).map(TokenBudget::try_new);
+            assert!(matches!(over_max, Some(Err(_))));
+
+            assert_eq!(TokenBudget::from_str("64000").map(TokenBudget::as_u32), Ok(64_000));
+            assert!(TokenBudget::from_str("0").is_err());
+            assert!(TokenBudget::from_str("2000001").is_err());
+            assert!(TokenBudget::from_str("bad").is_err());
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn round_trips_json_and_rejects_zero_or_oversized() {
+            let budget = TokenBudget::const_new::<32_768>();
+            assert_eq!(serde_json::to_string(&budget).ok().as_deref(), Some("32768"));
+            assert_eq!(serde_json::from_str::<TokenBudget>("32768").ok(), Some(budget));
+            assert!(serde_json::from_str::<TokenBudget>("0").is_err());
+            assert!(serde_json::from_str::<TokenBudget>("2000001").is_err());
+            assert!(serde_json::from_str::<TokenBudget>("\"32768\"").is_err());
+        }
+
+        #[cfg(feature = "schemars")]
+        #[test]
+        fn exports_json_schema() {
+            let schema = schemars::schema_for!(TokenBudget);
+            assert!(schema.as_object().is_some());
+        }
+    }
+
+    mod step_label {
+        use super::*;
+
+        #[test]
+        fn trims_and_enforces_ascii_bounds() {
+            let label = StepLabel::try_new("  verify-gate_1:v1  ".to_owned());
+            assert_eq!(label.as_ref().map(StepLabel::as_str), Ok("verify-gate_1:v1"));
+            assert_eq!(label.as_ref().map(|v| v.as_inner().as_str()), Ok("verify-gate_1:v1"));
+            assert_eq!(label.as_ref().map(ToString::to_string).as_deref(), Ok("verify-gate_1:v1"));
+            assert_eq!(label.clone().map(StepLabel::into_inner).as_deref(), Ok("verify-gate_1:v1"));
+            assert_eq!(
+                StepLabel::from_str("lint/check").as_ref().map(StepLabel::as_str),
+                Ok("lint/check")
+            );
+            assert_eq!(
+                StepLabel::try_from("build.1").as_ref().map(StepLabel::as_str),
+                Ok("build.1")
+            );
+
+            let max_raw = "s".repeat(64);
+            assert_eq!(
+                StepLabel::try_new(max_raw.clone()).as_ref().map(StepLabel::as_str),
+                Ok(max_raw.as_str())
+            );
+
+            assert!(StepLabel::try_new(String::new()).is_err());
+            assert!(StepLabel::try_new("   \r\n ".to_owned()).is_err());
+            assert!(StepLabel::try_new("s".repeat(65)).is_err());
+            assert!(StepLabel::try_new("bad space".to_owned()).is_err());
+            assert!(StepLabel::try_new("bad\tchar".to_owned()).is_err());
+            assert!(StepLabel::try_new("caf\u{00e9}".to_owned()).is_err());
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn round_trips_json_and_rejects_invalid_values() {
+            let label = StepLabel::try_new("format-check".to_owned());
+            assert_eq!(
+                label.as_ref().ok().and_then(|v| serde_json::to_string(v).ok()).as_deref(),
+                Some("\"format-check\"")
+            );
+            assert_eq!(serde_json::from_str::<StepLabel>("\"  format-check \"").ok(), label.ok());
+            assert!(serde_json::from_str::<StepLabel>("\"\"").is_err());
+            assert!(serde_json::from_str::<StepLabel>("\"bad label\"").is_err());
+            assert!(serde_json::from_str::<StepLabel>("123").is_err());
+        }
+
+        #[cfg(feature = "schemars")]
+        #[test]
+        fn exports_json_schema() {
+            let schema = schemars::schema_for!(StepLabel);
+            assert!(schema.as_object().is_some());
+        }
+    }
+
+    mod native_transition {
+        use super::*;
+
+        #[test]
+        fn exposes_label_operation_and_zero_token_cost_bound() {
+            let checked = StepLabel::try_new("format-check".to_owned()).map(|label| {
+                let tr = NativeTransition::new(label.clone(), NativeOperation::FormatCheck);
+                assert_eq!(tr.label(), &label);
+                assert_eq!(*tr.operation(), NativeOperation::FormatCheck);
+                assert_eq!(tr.token_cost_bound(), 0);
+                assert_eq!(tr.into_parts(), (label, NativeOperation::FormatCheck));
+            });
+            assert_eq!(checked, Ok(()));
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn round_trips_json_and_rejects_unknown_fields() {
+            let checked = StepLabel::try_new("lint-check".to_owned()).map(|label| {
+                let tr = NativeTransition::new(label, NativeOperation::LintCheck);
+                let encoded = serde_json::to_string(&tr);
+                assert_eq!(
+                    encoded
+                        .ok()
+                        .and_then(|raw| serde_json::from_str::<NativeTransition>(&raw).ok()),
+                    Some(tr.clone())
+                );
+                assert!(
+                    serde_json::from_str::<NativeTransition>(
+                        r#"{"label":"lint-check","operation":"lint_check","model":"gpt-5"}"#
+                    )
+                    .is_err()
+                );
+                assert!(
+                    serde_json::from_str::<NativeTransition>(r#"["lint-check","lint_check"]"#)
+                        .is_err()
+                );
+                assert!(serde_json::from_str::<NativeTransition>("123").is_err());
+            });
+            assert_eq!(checked, Ok(()));
+        }
+
+        #[cfg(feature = "schemars")]
+        #[test]
+        fn exports_json_schema() {
+            let schema = schemars::schema_for!(NativeTransition);
+            assert!(schema.as_object().is_some());
+        }
+    }
+
+    mod llm_transition {
+        use super::*;
+
+        #[test]
+        fn exposes_label_and_capability() {
+            let checked = StepLabel::try_new("code-review".to_owned()).map(|label| {
+                let tr = LlmTransition::new(label.clone(), CapabilityClass::Review);
+                assert_eq!(tr.label(), &label);
+                assert_eq!(*tr.capability(), CapabilityClass::Review);
+                assert_eq!(tr.into_parts(), (label, CapabilityClass::Review));
+            });
+            assert_eq!(checked, Ok(()));
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn round_trips_json_and_rejects_unknown_fields() {
+            let checked = StepLabel::try_new("implement".to_owned()).map(|label| {
+                let tr = LlmTransition::new(label, CapabilityClass::Implement);
+                let encoded = serde_json::to_string(&tr);
+                assert_eq!(
+                    encoded.ok().and_then(|raw| serde_json::from_str::<LlmTransition>(&raw).ok()),
+                    Some(tr.clone())
+                );
+                assert!(
+                    serde_json::from_str::<LlmTransition>(
+                        r#"{"label":"implement","capability":"implement","model":"gpt-5"}"#
+                    )
+                    .is_err()
+                );
+                assert!(
+                    serde_json::from_str::<LlmTransition>(r#"["implement","implement"]"#).is_err()
+                );
+                assert!(serde_json::from_str::<LlmTransition>("123").is_err());
+            });
+            assert_eq!(checked, Ok(()));
+        }
+
+        #[cfg(feature = "schemars")]
+        #[test]
+        fn exports_json_schema() {
+            let schema = schemars::schema_for!(LlmTransition);
+            assert!(schema.as_object().is_some());
+        }
+    }
+
+    mod workflow_action {
+        use super::*;
+
+        #[test]
+        fn constructs_and_inspects_native_and_llm_variants() {
+            let pair = StepLabel::try_new("verify-gate".to_owned())
+                .ok()
+                .zip(StepLabel::try_new("implement".to_owned()).ok());
+            let checked = pair.map(|(native_label, llm_label)| {
+                let native =
+                    WorkflowAction::native(native_label.clone(), NativeOperation::VerifyGate);
+                assert!(native.is_native());
+                assert!(!native.is_llm());
+                assert_eq!(native.label(), &native_label);
+                assert_eq!(
+                    native.as_native(),
+                    Some(&NativeTransition::new(native_label, NativeOperation::VerifyGate))
+                );
+                assert_eq!(native.as_llm(), None);
+
+                let llm = WorkflowAction::llm(llm_label.clone(), CapabilityClass::Implement);
+                assert!(!llm.is_native());
+                assert!(llm.is_llm());
+                assert_eq!(llm.label(), &llm_label);
+                assert_eq!(llm.as_native(), None);
+                assert_eq!(
+                    llm.as_llm(),
+                    Some(&LlmTransition::new(llm_label, CapabilityClass::Implement))
+                );
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn round_trips_json_and_rejects_malformed_duplicate_and_unknown_fields() {
+            let pair = StepLabel::try_new("verus-gate".to_owned())
+                .ok()
+                .zip(StepLabel::try_new("fixup".to_owned()).ok());
+            let checked = pair.map(|(native_label, llm_label)| {
+                let native = WorkflowAction::native(native_label, NativeOperation::VerusGate);
+                let native_json = serde_json::to_string(&native);
+                assert_eq!(
+                    native_json.as_deref().ok(),
+                    Some(r#"{"kind":"native","label":"verus-gate","operation":"verus_gate"}"#)
+                );
+                assert_eq!(
+                    native_json
+                        .ok()
+                        .and_then(|raw| serde_json::from_str::<WorkflowAction>(&raw).ok()),
+                    Some(native)
+                );
+
+                let llm = WorkflowAction::llm(llm_label, CapabilityClass::Fixup);
+                let llm_json = serde_json::to_string(&llm);
+                assert_eq!(
+                    llm_json.as_deref().ok(),
+                    Some(r#"{"kind":"llm","label":"fixup","capability":"fixup"}"#)
+                );
+                assert_eq!(
+                    llm_json
+                        .ok()
+                        .and_then(|raw| serde_json::from_str::<WorkflowAction>(&raw).ok()),
+                    Some(llm)
+                );
+
+                let invalid_payloads = [
+                    "123",
+                    r#"{"label":"a","operation":"format_check"}"#,
+                    r#"{"kind":"native","kind":"native","label":"a","operation":"format_check"}"#,
+                    r#"{"kind":123,"label":"a","operation":"format_check"}"#,
+                    r#"{"kind":"unknown","label":"a","operation":"format_check"}"#,
+                    r#"{"kind":"native","operation":"format_check"}"#,
+                    r#"{"kind":"native","label":"a","label":"b","operation":"format_check"}"#,
+                    r#"{"kind":"native","label":"bad label","operation":"format_check"}"#,
+                    r#"{"kind":"native","label":"a"}"#,
+                    r#"{"kind":"native","label":"a","operation":"format_check","operation":"lint_check"}"#,
+                    r#"{"kind":"native","label":"a","operation":"bogus"}"#,
+                    r#"{"kind":"native","label":"a","operation":"format_check","capability":"plan"}"#,
+                    r#"{"kind":"native","label":"a","operation":"format_check","model":"gpt-5"}"#,
+                    r#"{"kind":"llm","label":"a"}"#,
+                    r#"{"kind":"llm","label":"a","capability":"plan","capability":"review"}"#,
+                    r#"{"kind":"llm","label":"a","capability":"bogus"}"#,
+                    r#"{"kind":"llm","label":"a","capability":"plan","operation":"format_check"}"#,
+                    r#"{"kind":"llm","label":"a","capability":"plan","token_budget":1000}"#,
+                    r"{1:2}",
+                ];
+                for payload in invalid_payloads {
+                    assert!(
+                        serde_json::from_str::<WorkflowAction>(payload).is_err(),
+                        "expected invalid WorkflowAction JSON to be rejected: {payload}"
+                    );
+                }
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(feature = "schemars")]
+        #[test]
+        fn exports_closed_json_schema() {
+            let schema = schemars::schema_for!(WorkflowAction);
+            assert!(schema.as_object().is_some());
+        }
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use alloc::borrow::ToOwned;
+    use core::num::NonZeroU32;
+
+    use proptest::prelude::*;
+    use verin::ClosedSet;
+
+    use super::{
+        CapabilityClass, LlmTransition, MAX_TOKEN_BUDGET, ModelName, NativeOperation,
+        NativeTransition, ProviderFamily, StepLabel, TokenBudget, WorkflowAction,
+    };
+
+    fn is_identifier_byte(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':' | b'/')
+    }
+
+    mod native_operation {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn index_and_wire_representation_round_trip(idx in 0usize..NativeOperation::members().len()) {
+                let op = NativeOperation::members().get(idx).copied();
+                prop_assert!(op.is_some());
+                if let Some(op) = op {
+                    prop_assert_eq!(op.index(), idx);
+                    prop_assert_eq!(NativeOperation::parse(op.as_str()), Ok(op));
+                }
+            }
+        }
+
+        #[cfg(feature = "proptest")]
+        proptest! {
+            #[test]
+            fn arbitrary_values_are_valid_closed_set_members(op in any::<NativeOperation>()) {
+                prop_assert_eq!(NativeOperation::parse(op.as_str()), Ok(op));
+            }
+        }
+    }
+
+    mod capability_class {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn index_and_wire_representation_round_trip(idx in 0usize..CapabilityClass::members().len()) {
+                let cap = CapabilityClass::members().get(idx).copied();
+                prop_assert!(cap.is_some());
+                if let Some(cap) = cap {
+                    prop_assert_eq!(cap.index(), idx);
+                    prop_assert_eq!(CapabilityClass::parse(cap.as_str()), Ok(cap));
+                }
+            }
+        }
+
+        #[cfg(feature = "proptest")]
+        proptest! {
+            #[test]
+            fn arbitrary_values_are_valid_closed_set_members(cap in any::<CapabilityClass>()) {
+                prop_assert_eq!(CapabilityClass::parse(cap.as_str()), Ok(cap));
+            }
+        }
+    }
+
+    mod provider_family {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn index_and_wire_representation_round_trip(idx in 0usize..ProviderFamily::members().len()) {
+                let family = ProviderFamily::members().get(idx).copied();
+                prop_assert!(family.is_some());
+                if let Some(family) = family {
+                    prop_assert_eq!(family.index(), idx);
+                    prop_assert_eq!(ProviderFamily::parse(family.as_str()), Ok(family));
+                }
+            }
+        }
+
+        #[cfg(feature = "proptest")]
+        proptest! {
+            #[test]
+            fn arbitrary_values_are_valid_closed_set_members(family in any::<ProviderFamily>()) {
+                prop_assert_eq!(ProviderFamily::parse(family.as_str()), Ok(family));
+            }
+        }
+    }
+
+    mod model_name {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn try_new_matches_trimmed_charset_and_length(raw in "[a-zA-Z0-9._:/ \\t-]{0,140}") {
+                let trimmed = raw.trim_ascii().to_owned();
+                let expected_ok = !trimmed.is_empty()
+                    && trimmed.len() <= 128
+                    && trimmed.bytes().all(is_identifier_byte);
+                let result = ModelName::try_new(raw);
+                prop_assert_eq!(result.is_ok(), expected_ok);
+                if let Ok(name) = result {
+                    prop_assert_eq!(name.as_str(), trimmed.as_str());
+                }
+            }
+        }
+
+        #[cfg(feature = "proptest")]
+        proptest! {
+            #[test]
+            fn arbitrary_values_satisfy_model_name_bounds(name in any::<ModelName>()) {
+                prop_assert!(!name.as_str().is_empty());
+                prop_assert!(name.as_str().len() <= 128);
+            }
+        }
+    }
+
+    mod token_budget {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn try_new_matches_bounded_positive_range(raw in 1u32..=3_000_000u32) {
+                let nz = NonZeroU32::new(raw);
+                prop_assert!(nz.is_some());
+                if let Some(nz) = nz {
+                    let result = TokenBudget::try_new(nz);
+                    prop_assert_eq!(result.is_ok(), raw <= MAX_TOKEN_BUDGET);
+                    if let Ok(budget) = result {
+                        prop_assert_eq!(budget.as_u32(), raw);
+                    }
+                }
+            }
+        }
+
+        #[cfg(feature = "proptest")]
+        proptest! {
+            #[test]
+            fn arbitrary_values_satisfy_positive_bounds(budget in any::<TokenBudget>()) {
+                prop_assert!(budget.as_u32() >= 1);
+                prop_assert!(budget.as_u32() <= MAX_TOKEN_BUDGET);
+            }
+        }
+    }
+
+    mod step_label {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn try_new_matches_trimmed_charset_and_length(raw in "[a-zA-Z0-9._:/ \\t-]{0,76}") {
+                let trimmed = raw.trim_ascii().to_owned();
+                let expected_ok = !trimmed.is_empty()
+                    && trimmed.len() <= 64
+                    && trimmed.bytes().all(is_identifier_byte);
+                let result = StepLabel::try_new(raw);
+                prop_assert_eq!(result.is_ok(), expected_ok);
+                if let Ok(label) = result {
+                    prop_assert_eq!(label.as_str(), trimmed.as_str());
+                }
+            }
+        }
+
+        #[cfg(feature = "proptest")]
+        proptest! {
+            #[test]
+            fn arbitrary_values_satisfy_step_label_bounds(label in any::<StepLabel>()) {
+                prop_assert!(!label.as_str().is_empty());
+                prop_assert!(label.as_str().len() <= 64);
+            }
+        }
+    }
+
+    mod native_transition {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn always_has_zero_token_cost_bound(
+                raw_label in "[a-zA-Z0-9._:/-]{1,64}",
+                op_idx in 0usize..NativeOperation::members().len(),
+            ) {
+                let built = StepLabel::try_new(raw_label).ok().zip(
+                    NativeOperation::members().get(op_idx).copied(),
+                );
+                prop_assert!(built.is_some());
+                if let Some((label, op)) = built {
+                    let tr = NativeTransition::new(label, op);
+                    prop_assert_eq!(tr.token_cost_bound(), 0);
+                }
+            }
+        }
+
+        #[cfg(feature = "proptest")]
+        proptest! {
+            #[test]
+            fn arbitrary_native_transitions_have_zero_token_cost(tr in any::<NativeTransition>()) {
+                prop_assert_eq!(tr.token_cost_bound(), 0);
+            }
+        }
+    }
+
+    mod llm_transition {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn preserves_capability_round_trip(
+                raw_label in "[a-zA-Z0-9._:/-]{1,64}",
+                cap_idx in 0usize..CapabilityClass::members().len(),
+            ) {
+                let built = StepLabel::try_new(raw_label).ok().zip(
+                    CapabilityClass::members().get(cap_idx).copied(),
+                );
+                prop_assert!(built.is_some());
+                if let Some((label, cap)) = built {
+                    let tr = LlmTransition::new(label, cap);
+                    prop_assert_eq!(CapabilityClass::parse(tr.capability().as_str()), Ok(cap));
+                }
+            }
+        }
+
+        #[cfg(feature = "proptest")]
+        proptest! {
+            #[test]
+            fn arbitrary_llm_transitions_preserve_capability(tr in any::<LlmTransition>()) {
+                prop_assert_eq!(
+                    CapabilityClass::parse(tr.capability().as_str()),
+                    Ok(*tr.capability())
+                );
+            }
+        }
+    }
+
+    mod workflow_action {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn preserves_label_and_disjoint_variant_classification(
+                raw_label in "[a-zA-Z0-9._:/-]{1,64}",
+                is_native in any::<bool>(),
+                op_idx in 0usize..NativeOperation::members().len(),
+                cap_idx in 0usize..CapabilityClass::members().len(),
+            ) {
+                let built = StepLabel::try_new(raw_label).ok().map(|label| {
+                    if is_native {
+                        let op = NativeOperation::members()
+                            .get(op_idx)
+                            .copied()
+                            .unwrap_or(NativeOperation::FormatCheck);
+                        (label.clone(), WorkflowAction::native(label, op))
+                    } else {
+                        let cap = CapabilityClass::members()
+                            .get(cap_idx)
+                            .copied()
+                            .unwrap_or(CapabilityClass::Implement);
+                        (label.clone(), WorkflowAction::llm(label, cap))
+                    }
+                });
+                prop_assert!(built.is_some());
+                if let Some((label, action)) = built {
+                    prop_assert_eq!(action.label(), &label);
+                    prop_assert_eq!(action.is_native(), is_native);
+                    prop_assert_eq!(action.is_llm(), !is_native);
+                    prop_assert_eq!(action.as_native().is_some(), is_native);
+                    prop_assert_eq!(action.as_llm().is_some(), !is_native);
+                    #[cfg(feature = "serde")]
+                    {
+                        let encoded = serde_json::to_string(&action);
+                        prop_assert_eq!(
+                            encoded
+                                .ok()
+                                .and_then(|raw| serde_json::from_str::<WorkflowAction>(&raw).ok()),
+                            Some(action)
+                        );
+                    }
+                }
+            }
+        }
+
+        #[cfg(feature = "proptest")]
+        proptest! {
+            #[test]
+            fn arbitrary_actions_partition_into_native_or_llm(action in any::<WorkflowAction>()) {
+                prop_assert_ne!(action.is_native(), action.is_llm());
+            }
+        }
+    }
+}

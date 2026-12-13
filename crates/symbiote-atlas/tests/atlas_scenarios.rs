@@ -11,10 +11,11 @@ use symbiote_atlas::PatternJson;
 #[cfg(feature = "schemars")]
 use symbiote_atlas::pattern_json_schema;
 use symbiote_atlas::{
-    CatalogError, CombinatorError, InMemoryPatternCatalog, JoinerMode, MAX_FAN_OUT_BRANCHES,
-    Pattern, PatternCatalog, PatternId, PatternVersion, composite_step, fan_out_join,
-    fan_out_join_place_count, guarded_branch, guarded_branch_place_count, sequence,
-    sequence_place_count, with_terminal_branch,
+    CapabilityClass, CatalogError, CombinatorError, InMemoryPatternCatalog, JoinerMode,
+    MAX_FAN_OUT_BRANCHES, NativeOperation, Pattern, PatternCatalog, PatternId, PatternVersion,
+    StepLabel, WorkflowAction, composite_step, fan_out_join, fan_out_join_place_count,
+    guarded_branch, guarded_branch_place_count, sequence, sequence_place_count,
+    with_terminal_branch,
 };
 use symbiote_petri::{
     ColoredToken, GuardTag, MAX_PLACES, PlaceId, PortKind, TransitionBody, TransitionId,
@@ -392,4 +393,74 @@ fn atlas_13_in_memory_catalog_rejects_duplicate_version() -> TestResult {
     );
     assert_eq!(catalog.get(&id, v1), Some(&original));
     Ok(())
+}
+
+/// Scenario `@ATLAS-14`: `WorkflowAction` distinguishes `NativeTransition` and `LlmTransition` in JSON and JSON Schema.
+#[test]
+fn atlas_14_workflow_action_distinguishes_native_and_llm() -> TestResult {
+    let native = WorkflowAction::native(
+        StepLabel::try_new("format-check".to_owned())?,
+        NativeOperation::FormatCheck,
+    );
+    let llm = WorkflowAction::llm(
+        StepLabel::try_new("implement".to_owned())?,
+        CapabilityClass::Implement,
+    );
+
+    assert!(native.is_native());
+    assert_eq!(native.as_native().map(symbiote_atlas::NativeTransition::token_cost_bound), Some(0));
+    assert!(llm.is_llm());
+
+    #[cfg(feature = "serde")]
+    {
+        let native_json = serde_json::to_string(&native)?;
+        let llm_json = serde_json::to_string(&llm)?;
+        assert!(native_json.contains(r#""kind":"native""#));
+        assert!(llm_json.contains(r#""kind":"llm""#));
+        assert_eq!(serde_json::from_str::<WorkflowAction>(&native_json)?, native);
+        assert_eq!(serde_json::from_str::<WorkflowAction>(&llm_json)?, llm);
+    }
+
+    #[cfg(feature = "schemars")]
+    {
+        let schema = pattern_json_schema::<WorkflowAction, GuardTag>();
+        let root = schema.as_value();
+        let action_def = root
+            .get("$defs")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|defs| defs.get("WorkflowAction"))
+            .ok_or("missing WorkflowAction schema def")?;
+        let variants = action_def
+            .get("oneOf")
+            .and_then(serde_json::Value::as_array)
+            .ok_or("missing oneOf variants on WorkflowAction schema")?;
+        assert_eq!(variants.len(), 2);
+        for variant in variants {
+            assert_eq!(
+                variant.get("additionalProperties").and_then(serde_json::Value::as_bool),
+                Some(false)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Scenario `@ATLAS-15`: `WorkflowAction` rejects unknown fields, duplicate keys, and invalid domain values.
+#[cfg(feature = "serde")]
+#[test]
+fn atlas_15_workflow_action_rejects_invalid_json_payloads() {
+    let invalid_payloads = [
+        r#"{"kind":"native","label":"format-check","operation":"format_check","capability":"implement"}"#,
+        r#"{"kind":"native","label":"format-check","operation":"format_check","model":"gpt-5.4"}"#,
+        r#"{"kind":"llm","label":"implement","capability":"implement","model":"gpt-5.4"}"#,
+        r#"{"kind":"llm","kind":"native","label":"implement","capability":"implement"}"#,
+        r#"{"kind":"native","label":"   ","operation":"format_check"}"#,
+        r#"{"kind":"native","label":"bad label","operation":"format_check"}"#,
+    ];
+    for payload in invalid_payloads {
+        assert!(
+            serde_json::from_str::<WorkflowAction>(payload).is_err(),
+            "expected invalid WorkflowAction payload to fail: {payload}"
+        );
+    }
 }

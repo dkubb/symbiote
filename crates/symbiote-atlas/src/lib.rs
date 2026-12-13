@@ -9,11 +9,16 @@
 
 extern crate alloc;
 
+mod action;
 mod catalog;
 mod combinators;
 mod id;
 mod pattern;
 
+pub use crate::action::{
+    CapabilityClass, LlmTransition, MAX_TOKEN_BUDGET, ModelName, NativeOperation, NativeTransition,
+    ProviderFamily, StepLabel, TokenBudget, WorkflowAction,
+};
 pub use crate::catalog::{CatalogError, InMemoryPatternCatalog, PatternCatalog};
 pub use crate::combinators::{
     CombinatorError, JoinerMode, MAX_FAN_OUT_BRANCHES, composite_step, fan_out_join,
