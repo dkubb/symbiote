@@ -1426,7 +1426,10 @@ fn collect_item_use_bindings<'a>(
     bindings
 }
 
-#[derive(Debug, Clone, Default)]
+const MAX_SCOPE_FIXPOINT_ITERS: usize = 32;
+const MAX_SCOPE_MODULE_DEPTH: usize = 16;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct VerinScope {
     crates: BTreeSet<String>,
     preludes: BTreeSet<String>,
@@ -1444,8 +1447,20 @@ impl VerinScope {
         }
     }
 
-    fn size_fingerprint(&self) -> (usize, usize, usize, usize) {
-        (self.crates.len(), self.preludes.len(), self.attrs.len(), self.modules.len())
+    fn merge_from(&mut self, other: &Self, remaining_depth: usize) {
+        self.crates.extend(other.crates.iter().cloned());
+        self.preludes.extend(other.preludes.iter().cloned());
+        self.attrs.extend(other.attrs.iter().cloned());
+        if remaining_depth == 0 {
+            return;
+        }
+        for (name, sub) in &other.modules {
+            self.modules.entry(name.clone()).or_default().merge_from(sub, remaining_depth - 1);
+        }
+    }
+
+    fn insert_module(&mut self, name: &str, sub: &Self) {
+        self.modules.entry(name.to_owned()).or_default().merge_from(sub, MAX_SCOPE_MODULE_DEPTH);
     }
 
     fn resolve_module_path<'a>(&'a self, path: &[&str]) -> Option<&'a Self> {
@@ -1457,13 +1472,13 @@ impl VerinScope {
     }
 
     fn apply_bindings(&mut self, bindings: &[SynUseBinding], parent: Option<&Self>) {
-        loop {
-            let prev = self.size_fingerprint();
+        for _ in 0..MAX_SCOPE_FIXPOINT_ITERS {
+            let prev = self.clone();
             for binding in bindings {
                 let snapshot = self.clone();
                 self.apply_single_binding(binding, &snapshot, parent);
             }
-            if self.size_fingerprint() == prev {
+            if *self == prev {
                 break;
             }
         }
@@ -1501,12 +1516,7 @@ impl VerinScope {
     fn apply_from_scope(&mut self, source: &Self, rest: &[&str], local_name: Option<&str>) {
         match rest {
             [] if local_name.is_none() => {
-                self.crates.extend(source.crates.iter().cloned());
-                self.preludes.extend(source.preludes.iter().cloned());
-                self.attrs.extend(source.attrs.iter().cloned());
-                for (name, sub) in &source.modules {
-                    self.modules.entry(name.clone()).or_insert_with(|| sub.clone());
-                }
+                self.merge_from(source, MAX_SCOPE_MODULE_DEPTH);
             }
             [name] => {
                 if source.crates.contains(*name) {
@@ -1531,7 +1541,7 @@ impl VerinScope {
                 }
                 if let Some(sub) = source.modules.get(*name) {
                     if let Some(alias) = local_name {
-                        self.modules.insert(alias.to_owned(), sub.clone());
+                        self.insert_module(alias, sub);
                     } else {
                         self.apply_from_scope(sub, &[], None);
                     }
@@ -1641,29 +1651,33 @@ impl VerinScope {
 fn build_verin_scope(items: &[syn::Item], parent: Option<&VerinScope>) -> (VerinScope, VerinScope) {
     let bindings = collect_item_use_bindings(items.iter());
     let mut scope = VerinScope::root();
-    scope.apply_bindings(&bindings, parent);
+    let mut exports = VerinScope::default();
 
-    let mut exported_submods = Vec::new();
-    for item in items {
-        if let syn::Item::Mod(m) = item
-            && let Some((_, mod_items)) = &m.content
-        {
-            let name = unraw_ident(&m.ident);
-            let (_, child_exports) = build_verin_scope(mod_items, Some(&scope));
-            scope.modules.insert(name.clone(), child_exports.clone());
-            if !matches!(m.vis, syn::Visibility::Inherited) {
-                exported_submods.push((name, child_exports));
+    for _ in 0..MAX_SCOPE_FIXPOINT_ITERS {
+        let prev_scope = scope.clone();
+        let prev_exports = exports.clone();
+
+        scope.apply_bindings(&bindings, parent);
+        for item in items {
+            if let syn::Item::Mod(m) = item
+                && let Some((_, mod_items)) = &m.content
+            {
+                let name = unraw_ident(&m.ident);
+                let (_, child_exports) = build_verin_scope(mod_items, Some(&scope));
+                scope.insert_module(&name, &child_exports);
+                if !matches!(m.vis, syn::Visibility::Inherited) {
+                    exports.insert_module(&name, &child_exports);
+                }
             }
         }
-    }
-    scope.apply_bindings(&bindings, parent);
+        scope.apply_bindings(&bindings, parent);
+        for binding in bindings.iter().filter(|b| b.is_exported) {
+            exports.apply_single_binding(binding, &scope, parent);
+        }
 
-    let mut exports = VerinScope::default();
-    for (name, sub) in exported_submods {
-        exports.modules.insert(name, sub);
-    }
-    for binding in bindings.iter().filter(|b| b.is_exported) {
-        exports.apply_single_binding(binding, &scope, parent);
+        if scope == prev_scope && exports == prev_exports {
+            break;
+        }
     }
     (scope, exports)
 }
@@ -1795,18 +1809,29 @@ fn collect_token_use_bindings(tokens: &[TokenTree]) -> Vec<SynUseBinding> {
     bindings
 }
 
-fn extend_verin_scope_from_items(scope: &mut VerinScope, items: &[syn::Item]) {
-    let bindings = collect_item_use_bindings(items.iter());
-    scope.apply_bindings(&bindings, None);
-    for item in items {
-        if let syn::Item::Mod(m) = item
-            && let Some((_, mod_items)) = &m.content
-        {
-            let (_, child_exports) = build_verin_scope(mod_items, Some(scope));
-            scope.modules.insert(unraw_ident(&m.ident), child_exports);
+fn extend_verin_scope_from_item_refs(scope: &mut VerinScope, items: &[&syn::Item]) {
+    let bindings = collect_item_use_bindings(items.iter().copied());
+    for _ in 0..MAX_SCOPE_FIXPOINT_ITERS {
+        let prev = scope.clone();
+        scope.apply_bindings(&bindings, None);
+        for item in items {
+            if let syn::Item::Mod(m) = item
+                && let Some((_, mod_items)) = &m.content
+            {
+                let (_, child_exports) = build_verin_scope(mod_items, Some(scope));
+                scope.insert_module(&unraw_ident(&m.ident), &child_exports);
+            }
+        }
+        scope.apply_bindings(&bindings, None);
+        if *scope == prev {
+            break;
         }
     }
-    scope.apply_bindings(&bindings, None);
+}
+
+fn extend_verin_scope_from_items(scope: &mut VerinScope, items: &[syn::Item]) {
+    let item_refs: Vec<&syn::Item> = items.iter().collect();
+    extend_verin_scope_from_item_refs(scope, &item_refs);
 }
 
 fn tokens_use_verin(stream: TokenStream, enclosing: &VerinScope) -> bool {
@@ -1922,17 +1947,7 @@ fn block_uses_verin(block: &syn::Block, enclosing: &VerinScope) -> bool {
         })
         .collect();
     if !local_items.is_empty() {
-        let bindings = collect_item_use_bindings(local_items.iter().copied());
-        scope.apply_bindings(&bindings, None);
-        for item in &local_items {
-            if let syn::Item::Mod(m) = item
-                && let Some((_, mod_items)) = &m.content
-            {
-                let (_, child_exports) = build_verin_scope(mod_items, Some(&scope));
-                scope.modules.insert(unraw_ident(&m.ident), child_exports);
-            }
-        }
-        scope.apply_bindings(&bindings, None);
+        extend_verin_scope_from_item_refs(&mut scope, &local_items);
     }
     for stmt in &block.stmts {
         match stmt {
@@ -2055,7 +2070,7 @@ pub(crate) fn check_generic_json_schema_id(repo_root: &Path) -> Result<(), Strin
     Ok(())
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct JsonSchemaScope {
     crates: BTreeSet<String>,
     traits: BTreeSet<String>,
@@ -2071,8 +2086,19 @@ impl JsonSchemaScope {
         }
     }
 
-    fn size_fingerprint(&self) -> (usize, usize, usize) {
-        (self.crates.len(), self.traits.len(), self.modules.len())
+    fn merge_from(&mut self, other: &Self, remaining_depth: usize) {
+        self.crates.extend(other.crates.iter().cloned());
+        self.traits.extend(other.traits.iter().cloned());
+        if remaining_depth == 0 {
+            return;
+        }
+        for (name, sub) in &other.modules {
+            self.modules.entry(name.clone()).or_default().merge_from(sub, remaining_depth - 1);
+        }
+    }
+
+    fn insert_module(&mut self, name: &str, sub: &Self) {
+        self.modules.entry(name.to_owned()).or_default().merge_from(sub, MAX_SCOPE_MODULE_DEPTH);
     }
 
     fn resolve_module_path<'a>(&'a self, path: &[&str]) -> Option<&'a Self> {
@@ -2084,13 +2110,13 @@ impl JsonSchemaScope {
     }
 
     fn apply_bindings(&mut self, bindings: &[SynUseBinding], parent: Option<&Self>) {
-        loop {
-            let prev = self.size_fingerprint();
+        for _ in 0..MAX_SCOPE_FIXPOINT_ITERS {
+            let prev = self.clone();
             for binding in bindings {
                 let snapshot = self.clone();
                 self.apply_single_binding(binding, &snapshot, parent);
             }
-            if self.size_fingerprint() == prev {
+            if *self == prev {
                 break;
             }
         }
@@ -2148,11 +2174,7 @@ impl JsonSchemaScope {
     fn apply_from_scope(&mut self, source: &Self, rest: &[&str], local_name: Option<&str>) {
         match rest {
             [] if local_name.is_none() => {
-                self.crates.extend(source.crates.iter().cloned());
-                self.traits.extend(source.traits.iter().cloned());
-                for (name, sub) in &source.modules {
-                    self.modules.entry(name.clone()).or_insert_with(|| sub.clone());
-                }
+                self.merge_from(source, MAX_SCOPE_MODULE_DEPTH);
             }
             [name] => {
                 if source.crates.contains(*name)
@@ -2167,7 +2189,7 @@ impl JsonSchemaScope {
                 }
                 if let Some(sub) = source.modules.get(*name) {
                     if let Some(alias) = local_name {
-                        self.modules.insert(alias.to_owned(), sub.clone());
+                        self.insert_module(alias, sub);
                     } else {
                         self.apply_from_scope(sub, &[], None);
                     }
@@ -2194,29 +2216,33 @@ fn build_json_schema_scope(
 ) -> (JsonSchemaScope, JsonSchemaScope) {
     let bindings = collect_item_use_bindings(items.iter());
     let mut scope = JsonSchemaScope::root();
-    scope.apply_bindings(&bindings, parent);
+    let mut exports = JsonSchemaScope::default();
 
-    let mut exported_submods = Vec::new();
-    for item in items {
-        if let syn::Item::Mod(m) = item
-            && let Some((_, mod_items)) = &m.content
-        {
-            let name = unraw_ident(&m.ident);
-            let (_, child_exports) = build_json_schema_scope(mod_items, Some(&scope));
-            scope.modules.insert(name.clone(), child_exports.clone());
-            if !matches!(m.vis, syn::Visibility::Inherited) {
-                exported_submods.push((name, child_exports));
+    for _ in 0..MAX_SCOPE_FIXPOINT_ITERS {
+        let prev_scope = scope.clone();
+        let prev_exports = exports.clone();
+
+        scope.apply_bindings(&bindings, parent);
+        for item in items {
+            if let syn::Item::Mod(m) = item
+                && let Some((_, mod_items)) = &m.content
+            {
+                let name = unraw_ident(&m.ident);
+                let (_, child_exports) = build_json_schema_scope(mod_items, Some(&scope));
+                scope.insert_module(&name, &child_exports);
+                if !matches!(m.vis, syn::Visibility::Inherited) {
+                    exports.insert_module(&name, &child_exports);
+                }
             }
         }
-    }
-    scope.apply_bindings(&bindings, parent);
+        scope.apply_bindings(&bindings, parent);
+        for binding in bindings.iter().filter(|b| b.is_exported) {
+            exports.apply_single_binding(binding, &scope, parent);
+        }
 
-    let mut exports = JsonSchemaScope::default();
-    for (name, sub) in exported_submods {
-        exports.modules.insert(name, sub);
-    }
-    for binding in bindings.iter().filter(|b| b.is_exported) {
-        exports.apply_single_binding(binding, &scope, parent);
+        if scope == prev_scope && exports == prev_exports {
+            break;
+        }
     }
     (scope, exports)
 }
@@ -2304,18 +2330,29 @@ fn impl_has_unconditional_schema_id(item_impl: &syn::ItemImpl) -> bool {
     })
 }
 
-fn extend_json_schema_scope_from_items(scope: &mut JsonSchemaScope, items: &[syn::Item]) {
-    let bindings = collect_item_use_bindings(items.iter());
-    scope.apply_bindings(&bindings, None);
-    for item in items {
-        if let syn::Item::Mod(m) = item
-            && let Some((_, mod_items)) = &m.content
-        {
-            let (_, child_exports) = build_json_schema_scope(mod_items, Some(scope));
-            scope.modules.insert(unraw_ident(&m.ident), child_exports);
+fn extend_json_schema_scope_from_item_refs(scope: &mut JsonSchemaScope, items: &[&syn::Item]) {
+    let bindings = collect_item_use_bindings(items.iter().copied());
+    for _ in 0..MAX_SCOPE_FIXPOINT_ITERS {
+        let prev = scope.clone();
+        scope.apply_bindings(&bindings, None);
+        for item in items {
+            if let syn::Item::Mod(m) = item
+                && let Some((_, mod_items)) = &m.content
+            {
+                let (_, child_exports) = build_json_schema_scope(mod_items, Some(scope));
+                scope.insert_module(&unraw_ident(&m.ident), &child_exports);
+            }
+        }
+        scope.apply_bindings(&bindings, None);
+        if *scope == prev {
+            break;
         }
     }
-    scope.apply_bindings(&bindings, None);
+}
+
+fn extend_json_schema_scope_from_items(scope: &mut JsonSchemaScope, items: &[syn::Item]) {
+    let item_refs: Vec<&syn::Item> = items.iter().collect();
+    extend_json_schema_scope_from_item_refs(scope, &item_refs);
 }
 
 fn find_matching_angle_close(tokens: &[TokenTree], open_idx: usize) -> Option<usize> {
@@ -2703,17 +2740,7 @@ fn find_missing_schema_id_in_block(
         .collect();
     let mut scope = enclosing.clone();
     if !local_items.is_empty() {
-        let bindings = collect_item_use_bindings(local_items.iter().copied());
-        scope.apply_bindings(&bindings, None);
-        for item in &local_items {
-            if let syn::Item::Mod(m) = item
-                && let Some((_, mod_items)) = &m.content
-            {
-                let (_, child_exports) = build_json_schema_scope(mod_items, Some(&scope));
-                scope.modules.insert(unraw_ident(&m.ident), child_exports);
-            }
-        }
-        scope.apply_bindings(&bindings, None);
+        extend_json_schema_scope_from_item_refs(&mut scope, &local_items);
     }
     for stmt in &block.stmts {
         match stmt {
@@ -4465,6 +4492,46 @@ Ignore `[fake](missing.md)`.
             super::find_generic_json_schema_impl_missing_schema_id(glob_reexport),
             Ok(Some(4))
         );
+
+        let reverse_order_reexport = "
+            mod exports { pub use super::defs::JS; }
+            mod defs { pub use schemars::JsonSchema as JS; }
+            use exports::JS;
+            impl<T> JS for Bad<T> {}
+        ";
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(reverse_order_reexport),
+            Ok(Some(5))
+        );
+
+        let multi_hop_reverse_reexport = "
+            mod a { pub use super::b::JS; }
+            mod b { pub use super::c::JS; }
+            mod c { pub use schemars::JsonSchema as JS; }
+            impl<T> a::JS for Bad<T> {}
+        ";
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(multi_hop_reverse_reexport),
+            Ok(Some(5))
+        );
+
+        let reverse_order_verin = "
+            mod exports { pub use super::defs::bounded; }
+            mod defs { pub use verin::domain as bounded; }
+            use exports::bounded;
+            #[bounded(1..=7)]
+            pub struct Count(u8);
+        ";
+        assert_eq!(super::source_uses_verin_macros(reverse_order_verin), Ok(true));
+
+        // Cyclic module re-exports terminate cleanly within the bounded fixpoint.
+        let cyclic = "
+            mod a { pub use super::b as b_alias; }
+            mod b { pub use super::a as a_alias; }
+            pub struct Plain;
+        ";
+        assert_eq!(super::source_uses_verin_macros(cyclic), Ok(false));
+        assert_eq!(super::find_generic_json_schema_impl_missing_schema_id(cyclic), Ok(None));
     }
 
     #[test]
