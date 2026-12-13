@@ -846,7 +846,14 @@ fn check_rust_hygiene(repo_root: &Path) -> Result<(), String> {
             if file.extension().and_then(|e| e.to_str()) != Some("rs") {
                 continue;
             }
-            scan_rust_file_hygiene(&file, true, &empty_namespaces, &mut visited, &mut violations)?;
+            scan_rust_file_hygiene(
+                repo_root,
+                &file,
+                true,
+                &empty_namespaces,
+                &mut visited,
+                &mut violations,
+            )?;
         }
     }
     if !violations.is_empty() {
@@ -855,7 +862,27 @@ fn check_rust_hygiene(repo_root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn find_crate_manifest_dir(file: &Path, repo_root: &Path) -> Option<PathBuf> {
+    let abs_root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let abs_file = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let mut current = abs_file.parent();
+    while let Some(dir) = current {
+        if !dir.starts_with(&abs_root) {
+            break;
+        }
+        if dir.join("Cargo.toml").is_file() {
+            return Some(dir.to_path_buf());
+        }
+        if dir == abs_root {
+            break;
+        }
+        current = dir.parent();
+    }
+    None
+}
+
 fn scan_rust_file_hygiene(
+    repo_root: &Path,
     file: &Path,
     require_syn_file: bool,
     inherited_namespaces: &BTreeSet<String>,
@@ -889,9 +916,11 @@ fn scan_rust_file_hygiene(
 
     let mut included = Vec::new();
     let parent_dir = file.parent().unwrap_or_else(|| Path::new(""));
+    let manifest_dir = find_crate_manifest_dir(file, repo_root);
     let (primary_mod_dir, fallback_mod_dir) = rust_module_dirs(file);
     let ctx = IncludeScanContext {
         file_dir: parent_dir,
+        manifest_dir: manifest_dir.as_deref(),
         primary_mod_dir: &primary_mod_dir,
         fallback_mod_dir: fallback_mod_dir.as_deref(),
         in_macro: false,
@@ -900,11 +929,25 @@ fn scan_rust_file_hygiene(
     for target in included {
         match target {
             IncludedSource::Include(path) => {
-                scan_rust_file_hygiene(&path, false, &verus_namespaces, visited, violations)?;
+                scan_rust_file_hygiene(
+                    repo_root,
+                    &path,
+                    false,
+                    &verus_namespaces,
+                    visited,
+                    violations,
+                )?;
             }
             IncludedSource::ModPath { path, require_syn_file: mod_requires_syn } => {
                 let empty = BTreeSet::new();
-                scan_rust_file_hygiene(&path, mod_requires_syn, &empty, visited, violations)?;
+                scan_rust_file_hygiene(
+                    repo_root,
+                    &path,
+                    mod_requires_syn,
+                    &empty,
+                    visited,
+                    violations,
+                )?;
             }
         }
     }
@@ -928,20 +971,9 @@ fn rust_module_dirs(file: &Path) -> (PathBuf, Option<PathBuf>) {
     (parent, None)
 }
 
-fn eval_static_string_expr(stream: TokenStream) -> Option<String> {
-    let mut tokens: Vec<TokenTree> = stream.into_iter().collect();
-    if matches!(tokens.last(), Some(TokenTree::Punct(p)) if p.as_char() == ',') {
-        tokens.pop();
-    }
-    match tokens.as_slice() {
-        [TokenTree::Literal(_)] => {
-            syn::parse2::<syn::LitStr>(tokens.into_iter().collect()).ok().map(|lit| lit.value())
-        }
-        _ => eval_concat_macro_expr(&tokens),
-    }
-}
-
-fn eval_concat_macro_expr(tokens: &[TokenTree]) -> Option<String> {
+fn strip_std_macro_prefix(
+    tokens: &[TokenTree],
+) -> Option<(&proc_macro2::Ident, &proc_macro2::Group)> {
     let mut idx = 0;
     if matches!(
         tokens.get(idx..idx + 2),
@@ -964,26 +996,62 @@ fn eval_concat_macro_expr(tokens: &[TokenTree]) -> Option<String> {
     else {
         return None;
     };
-    if unraw_ident(name) != "concat" || bang.as_char() != '!' {
-        return None;
+    (bang.as_char() == '!').then_some((name, group))
+}
+
+fn eval_static_string_expr(stream: TokenStream, manifest_dir: Option<&Path>) -> Option<String> {
+    let mut tokens: Vec<TokenTree> = stream.into_iter().collect();
+    if matches!(tokens.last(), Some(TokenTree::Punct(p)) if p.as_char() == ',') {
+        tokens.pop();
     }
-    let mut out = String::new();
-    let mut part_tokens = Vec::new();
-    for tt in group.stream() {
-        if matches!(&tt, TokenTree::Punct(p) if p.as_char() == ',') {
+    match tokens.as_slice() {
+        [TokenTree::Literal(_)] => {
+            syn::parse2::<syn::LitStr>(tokens.into_iter().collect()).ok().map(|lit| lit.value())
+        }
+        _ => eval_static_macro_expr(&tokens, manifest_dir),
+    }
+}
+
+fn eval_static_macro_expr(tokens: &[TokenTree], manifest_dir: Option<&Path>) -> Option<String> {
+    let (name, group) = strip_std_macro_prefix(tokens)?;
+    match unraw_ident(name).as_str() {
+        "concat" => {
+            let mut out = String::new();
+            let mut part_tokens = Vec::new();
+            for tt in group.stream() {
+                if matches!(&tt, TokenTree::Punct(p) if p.as_char() == ',') {
+                    if !part_tokens.is_empty() {
+                        let part =
+                            eval_static_string_expr(part_tokens.drain(..).collect(), manifest_dir)?;
+                        out.push_str(&part);
+                    }
+                } else {
+                    part_tokens.push(tt);
+                }
+            }
             if !part_tokens.is_empty() {
-                let part = eval_static_string_expr(part_tokens.drain(..).collect())?;
+                let part =
+                    eval_static_string_expr(part_tokens.into_iter().collect(), manifest_dir)?;
                 out.push_str(&part);
             }
-        } else {
-            part_tokens.push(tt);
+            Some(out)
         }
+        "env" => {
+            let mut first_arg = Vec::new();
+            for tt in group.stream() {
+                if matches!(&tt, TokenTree::Punct(p) if p.as_char() == ',') {
+                    break;
+                }
+                first_arg.push(tt);
+            }
+            let var_name = eval_static_string_expr(first_arg.into_iter().collect(), manifest_dir)?;
+            if var_name == "CARGO_MANIFEST_DIR" {
+                return manifest_dir.and_then(Path::to_str).map(str::to_owned);
+            }
+            None
+        }
+        _ => None,
     }
-    if !part_tokens.is_empty() {
-        let part = eval_static_string_expr(part_tokens.into_iter().collect())?;
-        out.push_str(&part);
-    }
-    Some(out)
 }
 
 fn extract_path_attrs_from_meta(meta: &syn::Meta, out: &mut Vec<String>) {
@@ -1051,6 +1119,7 @@ fn resolve_mod_path_target(
 #[derive(Clone, Copy)]
 struct IncludeScanContext<'a> {
     file_dir: &'a Path,
+    manifest_dir: Option<&'a Path>,
     primary_mod_dir: &'a Path,
     fallback_mod_dir: Option<&'a Path>,
     in_macro: bool,
@@ -1075,6 +1144,7 @@ fn collect_inline_mod_sources(
     pending_mod_paths.clear();
     let inner_ctx = IncludeScanContext {
         file_dir: ctx.file_dir,
+        manifest_dir: ctx.manifest_dir,
         primary_mod_dir: &inner_primary,
         fallback_mod_dir: inner_fallback.as_deref(),
         in_macro: ctx.in_macro,
@@ -1114,7 +1184,8 @@ fn collect_included_sources(
                 pending_mod_paths.clear();
                 if !matches!(unraw_ident(name).as_str(), "stringify" | "concat") {
                     if is_include_macro_invocation(&tokens[..idx], name) {
-                        if let Some(rel) = eval_static_string_expr(group.stream()) {
+                        if let Some(rel) = eval_static_string_expr(group.stream(), ctx.manifest_dir)
+                        {
                             out.push(IncludedSource::Include(ctx.file_dir.join(rel)));
                         }
                     } else {
@@ -2710,6 +2781,20 @@ TOTAL                                         600                70    88.33%   
         assert!(
             err.as_ref().is_err_and(|m| m.contains("hidden.inc") && m.contains("coverage(...)")),
             "expected trailing-comma include! violation in hidden.inc, got: {err:?}"
+        );
+
+        let manifest_env_inc = TestTempDir::new("hygiene-inc-manifest-env")?;
+        manifest_env_inc
+            .write("crates/demo/Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.0.0\"\n")?;
+        manifest_env_inc.write(
+            "crates/demo/src/sub/mod.rs",
+            "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/hidden.inc\"));\n",
+        )?;
+        manifest_env_inc.write("crates/demo/src/hidden.inc", "#[coverage(off)]\nfn f() {}\n")?;
+        let err = check_rust_hygiene(&manifest_env_inc.path);
+        assert!(
+            err.as_ref().is_err_and(|m| m.contains("hidden.inc") && m.contains("coverage(...)")),
+            "expected CARGO_MANIFEST_DIR include! violation in hidden.inc, got: {err:?}"
         );
 
         // 3. Expression/statement fragment via core::include!(concat!(...)) inherits Verus aliases.
