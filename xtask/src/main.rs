@@ -748,20 +748,40 @@ fn extract_shebang_command(tokens: &[String]) -> Option<(&str, &[String])> {
     None
 }
 
+fn has_uv_run_script_flag(run_args: &[String]) -> bool {
+    for arg in run_args {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--script" || arg.starts_with("--script=") {
+            return true;
+        }
+        if let Some(short_flags) = arg.strip_prefix('-')
+            && !short_flags.starts_with('-')
+        {
+            for flag in short_flags.chars() {
+                if flag == 's' {
+                    return true;
+                }
+                if matches!(flag, 'p' | 'w' | 'm' | 'C') {
+                    break;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn is_python_command(cmd: &str, args: &[String]) -> bool {
     if is_python_program(cmd) {
         return true;
     }
     let base = cmd.rsplit(['/', '\\']).next().unwrap_or(cmd).to_ascii_lowercase();
     match base.as_str() {
-        "uv" => {
-            if let Some(run_idx) = args.iter().position(|arg| arg == "run") {
-                return args[run_idx + 1..]
-                    .iter()
-                    .any(|arg| arg == "--script" || arg.starts_with("--script=") || arg == "-s");
-            }
-            false
-        }
+        "uv" => args
+            .iter()
+            .position(|arg| arg == "run")
+            .is_some_and(|run_idx| has_uv_run_script_flag(&args[run_idx + 1..])),
         "pipx" => args.iter().find(|arg| !arg.starts_with('-')).is_some_and(|sub| sub == "run"),
         _ => false,
     }
@@ -3056,6 +3076,8 @@ TOTAL                                         600                70    88.33%   
             b"#!/usr/bin/env -S uv run --script\n".as_slice(),
             b"#!/usr/bin/env -S uv --quiet run --with requests --script\n".as_slice(),
             b"#!/usr/bin/env -S uv run -s\n".as_slice(),
+            b"#!/usr/bin/env -S uv run -qs\n".as_slice(),
+            b"#!/usr/bin/env -S uv run -vqs\n".as_slice(),
             b"#!/usr/local/bin/uv run --script\n".as_slice(),
             b"#!/usr/bin/env -S pipx run\n".as_slice(),
             b"#!/usr/bin/env -S pipx --quiet run black\n".as_slice(),
@@ -3075,6 +3097,7 @@ TOTAL                                         600                70    88.33%   
             b"#!/usr/bin/env -S FOO=\"python3\" bash\n".as_slice(),
             b"#!/usr/bin/env -S FOO=\"uv run --script\" bash\n".as_slice(),
             b"#!/usr/bin/env uv --version\n".as_slice(),
+            b"#!/usr/bin/env -S uv run -- echo -s\n".as_slice(),
             b"#!/bin/sh\necho python3\n".as_slice(),
             b"#![forbid(unsafe_code)]\n".as_slice(),
             b"#!/usr/bin/env pythonic-tool\n".as_slice(),
