@@ -43,8 +43,7 @@ const FORBIDDEN_PERSONAL_PATH_PREFIXES: &[&str] =
 /// This list is a shrinking ratchet: any new unverified `verin` crate fails
 /// `cargo xtask verify`, and any allow-listed crate that enables Verus (or stops
 /// using `#[verin::...]` macros) fails until its stale entry is removed here.
-const UNVERIFIED_VERIN_CRATE_ALLOWLIST: &[&str] =
-    &["apps/symbiote", "crates/symbiote-adapter-cli", "crates/symbiote-adapter-llm"];
+const UNVERIFIED_VERIN_CRATE_ALLOWLIST: &[&str] = &["apps/symbiote", "crates/symbiote-adapter-llm"];
 
 /// Inherited-debt allow-list of Gherkin `@TAG` scenarios in `spec/features/`
 /// not yet referenced in `crates/` or `apps/` Rust tests.

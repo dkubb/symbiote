@@ -37,6 +37,6 @@ pub use crate::runner::{
 };
 pub use crate::worker::{
     CliFailureClass, CliFailureDiagnostic, CliFailureDiagnosticError, CliFailureSummary,
-    CliWorkerPort, ConcurrentCliWorkerPort, MAX_FAILURE_SUMMARY_BYTES, SingleLineSummary,
-    SingleLineSummaryError,
+    CliFailureSummaryError, CliWorkerPort, ConcurrentCliWorkerPort, MAX_FAILURE_SUMMARY_BYTES,
+    SingleLineSummary, SingleLineSummaryError,
 };

@@ -146,15 +146,74 @@ impl verin::Predicate<str> for SingleLineSummary {
     }
 }
 
-/// Bounded single-line UTF-8 diagnostic summary describing a CLI `Job` failure (`1..=1024` bytes).
-#[verin::domain(
-    normalize(trim_ascii),
-    bytes(1..=1024),
-    predicate(SingleLineSummary),
-    error_copy
-)]
+/// Error returned when a [`CliFailureSummary`] fails byte-length or single-line validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CliFailureSummaryError {
+    /// Trimmed summary was empty or exceeded 1024 UTF-8 bytes.
+    ByteLen {
+        /// Actual UTF-8 byte length after ASCII trimming.
+        actual: usize,
+    },
+    /// Trimmed summary contained a control character or Unicode line separator.
+    SingleLine(SingleLineSummaryError),
+}
+
+impl core::fmt::Display for CliFailureSummaryError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::ByteLen { actual } => write!(
+                f,
+                "failure summary byte length {actual} is outside 1..={MAX_FAILURE_SUMMARY_BYTES}"
+            ),
+            Self::SingleLine(err) => err.fmt(f),
+        }
+    }
+}
+
+impl core::error::Error for CliFailureSummaryError {}
+
+#[verin::domain(bytes(1..=1024), predicate(SingleLineSummary), error_copy)]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CliFailureSummary(String);
+struct SingleLineSummaryText(String);
+
+/// Bounded single-line UTF-8 diagnostic summary describing a CLI `Job` failure (`1..=1024` bytes).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CliFailureSummary(SingleLineSummaryText);
+
+impl CliFailureSummary {
+    /// Trim leading and trailing ASCII whitespace and construct a validated
+    /// single-line [`CliFailureSummary`] (`1..=1024` UTF-8 bytes).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliFailureSummaryError`] if the trimmed string is empty,
+    /// exceeds 1024 UTF-8 bytes, or contains control characters or line breaks.
+    pub fn try_new(raw: String) -> Result<Self, CliFailureSummaryError> {
+        let trimmed = raw.trim_ascii();
+        let normalized = if trimmed.len() == raw.len() { raw } else { trimmed.to_owned() };
+        SingleLineSummaryText::try_new(normalized).map(Self).map_err(|err| match err {
+            SingleLineSummaryTextError::ByteLen { actual } => {
+                CliFailureSummaryError::ByteLen { actual }
+            }
+            SingleLineSummaryTextError::SingleLineSummary(e) => {
+                CliFailureSummaryError::SingleLine(e)
+            }
+        })
+    }
+
+    /// Borrow the validated single-line summary text.
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl core::fmt::Display for CliFailureSummary {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Typed error returned when constructing a [`CliFailureDiagnostic`] with an
 /// inconsistent `(CliFailureClass, Option<ProcessExit>)` combination.
