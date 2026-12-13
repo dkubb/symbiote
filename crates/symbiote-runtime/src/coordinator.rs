@@ -949,6 +949,9 @@ where
                 self.persisted.apply_and_persist(proposal, &self.contexts).and_then(|outcome| {
                     match outcome {
                         PersistedOutcome::Accepted(accepted) => Ok(accepted),
+                        PersistedOutcome::Refused { refusal: Refusal::CapacityExceeded, .. } => {
+                            Err(RuntimeError::EventLogCapacityExceeded)
+                        }
                         PersistedOutcome::Refused { id, refusal } => {
                             Err(RuntimeError::Refused { id, refusal })
                         }
@@ -1152,17 +1155,20 @@ where
     ) -> Result<TickOutcome, (RuntimeError, PersistErrorOrigin)> {
         let proposal =
             Proposal::with_diagnostic(event_id, command, self.env.diagnostic_timestamp());
-        self.persisted.apply_and_persist_with_origin(proposal, &self.contexts).map(|outcome| {
+        self.persisted.apply_and_persist_with_origin(proposal, &self.contexts).and_then(|outcome| {
             match outcome {
                 PersistedOutcome::Accepted(accepted) => {
                     self.pending_report = None;
                     self.worker.acknowledge_report(report_job);
-                    TickOutcome::Progressed(accepted)
+                    Ok(TickOutcome::Progressed(accepted))
+                }
+                PersistedOutcome::Refused { refusal: Refusal::CapacityExceeded, .. } => {
+                    Err((RuntimeError::EventLogCapacityExceeded, PersistErrorOrigin::Other))
                 }
                 PersistedOutcome::Refused { id, refusal } => {
                     self.pending_report = None;
                     self.worker.acknowledge_report(report_job);
-                    TickOutcome::ReportRefused { id, reason: refusal.to_string() }
+                    Ok(TickOutcome::ReportRefused { id, reason: refusal.to_string() })
                 }
             }
         })
@@ -1178,6 +1184,9 @@ where
         self.persisted.apply_and_persist_with_origin(proposal, &self.contexts).and_then(|outcome| {
             match outcome {
                 PersistedOutcome::Accepted(accepted) => Ok(accepted),
+                PersistedOutcome::Refused { refusal: Refusal::CapacityExceeded, .. } => {
+                    Err((RuntimeError::EventLogCapacityExceeded, PersistErrorOrigin::Other))
+                }
                 PersistedOutcome::Refused { id, refusal } => {
                     Err((RuntimeError::Refused { id, refusal }, PersistErrorOrigin::Other))
                 }
@@ -7055,6 +7064,62 @@ mod tests {
                 assert_eq!(recovered.worker().unacked, None);
                 assert_eq!(recovered.view().event_log().accepted().len(), accepted_at_cap);
                 assert_eq!(recovered.view().event_log().rejected().len(), rejected_before_flood);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn refused_worker_report_at_rejected_cap_fails_closed_without_acknowledging() {
+            let checked = (|| -> Option<()> {
+                let tag = GuardTag::const_new::<1>();
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let j1 = JobId::const_new::<1>();
+
+                // Capacity 4 accepted AND 4 rejected: after StartSession + CreateJob + SubmitJob
+                // (3 accepted), 4 refused reports fill max_rejected while accepted still has room.
+                let mut coord = Coordinator {
+                    persisted: super::super::PersistedState::with_max_events(
+                        InMemoryEventLogStore::new(),
+                        4,
+                    ),
+                    catalog: InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    worker: FloodDurableWorker::new(),
+                    env: DeterministicEnv::new(),
+                    policy: SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    contexts: ContextStore::<String>::new(),
+                    context_sink: super::super::NoopContextSink,
+                    pending_report: None,
+                    pending_dispatch_failure: None,
+                    recovered_jobs: BTreeSet::new(),
+                    session_binding: None,
+                    run_salt: None,
+                    needs_cancel_redelivery: false,
+                };
+                drop(
+                    coord
+                        .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.view().event_log().len(), 3);
+
+                let invalid = WorkerReport::Reconciled { job: j1 };
+                for _ in 0..4 {
+                    coord.worker_mut().reports.push_back(invalid.clone());
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                }
+                assert_eq!(coord.view().event_log().rejected().len(), 4);
+                let acked_at_cap = coord.worker().acked;
+
+                // 5th invalid report hits Refusal::CapacityExceeded: must NOT acknowledge report.
+                coord.worker_mut().reports.push_back(invalid.clone());
+                assert_eq!(coord.tick(), Err(RuntimeError::EventLogCapacityExceeded));
+                assert_eq!(coord.worker().acked, acked_at_cap);
+                assert_eq!(coord.worker().unacked, Some(invalid));
+                assert!(coord.pending_report.is_some());
+                assert_eq!(coord.view().event_log().rejected().len(), 4);
                 Some(())
             })();
             assert_eq!(checked, Some(()));
