@@ -1,9 +1,10 @@
 //! Deterministic `TaskGraph` to validated `WorkflowNet` compiler and `TaskBinding` catalog.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
+use core::ops::Deref;
 
 use symbiote_kernel::CapabilityId;
 use symbiote_petri::{
@@ -13,8 +14,9 @@ use symbiote_petri::{
 };
 
 use crate::domain::{
-    CAP_PLAN_FORK, CAP_PLAN_JOIN, PlanFilter, PlanStepKind, TaskAssignee, TaskBranch,
-    TaskDescription, TaskId, TaskStatus, TaskTitle, TaskWorktreePath,
+    CAP_PLAN_FORK, CAP_PLAN_JOIN, FIRST_TASK_CAPABILITY_ID, MAX_DEPENDS_PER_TASK, PlanFilter,
+    PlanStepKind, PlanTask, TaskAssignee, TaskBranch, TaskDescription, TaskId, TaskStatus,
+    TaskTitle, TaskWorktreePath,
 };
 use crate::graph::TaskGraph;
 use crate::proofs::task_capability_raw;
@@ -101,30 +103,345 @@ impl fmt::Display for CompileError {
 
 impl core::error::Error for CompileError {}
 
-/// Deterministic binding between one compiled `Transition`'s `CapabilityId` and its plan role.
+/// Rejection returned when constructing or decoding a [`TaskBinding`] violates role invariants.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
-pub struct TaskBinding {
+pub enum TaskBindingError {
+    /// A synthetic `PlanFork` or `PlanJoin` binding carried the wrong reserved [`CapabilityId`].
+    InvalidSyntheticCapability {
+        /// Expected synthetic [`PlanStepKind`].
+        kind: PlanStepKind,
+        /// Reserved [`CapabilityId`] required for `kind`.
+        expected: CapabilityId,
+        /// Supplied [`CapabilityId`].
+        actual: CapabilityId,
+    },
+    /// A `PlanStepKind::Task` binding carried a capability below [`FIRST_TASK_CAPABILITY_ID`].
+    ReservedTaskCapability(CapabilityId),
+    /// A `PlanStepKind::Task` binding declared more than [`MAX_DEPENDS_PER_TASK`] prerequisites.
+    TooManyDependencies {
+        /// Identifier of the violating task.
+        task_id: TaskId,
+        /// Number of supplied dependencies.
+        count: usize,
+        /// Maximum permitted dependencies per task.
+        max: usize,
+    },
+    /// A `PlanStepKind::Task` binding listed itself as a prerequisite.
+    SelfDependency(TaskId),
+    /// A binding repeated the same prerequisite [`TaskId`].
+    DuplicateDependency(TaskId),
+    /// A `PlanStepKind::PlanJoin` binding declared fewer than two joined leaves.
+    TooFewJoinedLeaves {
+        /// Number of supplied leaf identifiers.
+        count: usize,
+    },
+    /// A `PlanStepKind::PlanJoin` binding exceeded [`MAX_INPUT_PORTS`] joined leaves.
+    TooManyJoinedLeaves {
+        /// Number of supplied leaf identifiers.
+        count: usize,
+        /// Maximum permitted joined leaves.
+        max: usize,
+    },
+}
+
+impl fmt::Display for TaskBindingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSyntheticCapability { kind, expected, actual } => write!(
+                f,
+                "synthetic `{}` binding requires capability {}, got {}",
+                kind.as_str(),
+                expected.as_u16(),
+                actual.as_u16()
+            ),
+            Self::ReservedTaskCapability(cap) => write!(
+                f,
+                "task binding capability {} is below minimum task capability {FIRST_TASK_CAPABILITY_ID}",
+                cap.as_u16()
+            ),
+            Self::TooManyDependencies { task_id, count, max } => write!(
+                f,
+                "task `{}` declares {count} dependencies, exceeding maximum {max}",
+                task_id.as_str()
+            ),
+            Self::SelfDependency(id) => {
+                write!(f, "task `{}` must not depend on itself", id.as_str())
+            }
+            Self::DuplicateDependency(id) => {
+                write!(f, "binding declares duplicate dependency `{}`", id.as_str())
+            }
+            Self::TooFewJoinedLeaves { count } => {
+                write!(f, "synthetic plan join requires at least 2 leaves, got {count}")
+            }
+            Self::TooManyJoinedLeaves { count, max } => {
+                write!(f, "synthetic plan join declares {count} leaves, exceeding maximum {max}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for TaskBindingError {}
+
+/// Validated ordered list of `2..=MAX_INPUT_PORTS` distinct leaf [`TaskId`]s
+/// synchronized by a synthetic `PlanJoin` transition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinedLeaves {
+    leaves: Vec<TaskId>,
+}
+
+impl JoinedLeaves {
+    /// Validate and wrap `2..=MAX_INPUT_PORTS` distinct leaf [`TaskId`]s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TaskBindingError`] when `leaves` has fewer than 2 items, exceeds
+    /// [`MAX_INPUT_PORTS`], or contains a duplicate [`TaskId`].
+    pub fn try_new(leaves: Vec<TaskId>) -> Result<Self, TaskBindingError> {
+        if leaves.len() < 2 {
+            return Err(TaskBindingError::TooFewJoinedLeaves { count: leaves.len() });
+        }
+        if leaves.len() > MAX_INPUT_PORTS {
+            return Err(TaskBindingError::TooManyJoinedLeaves {
+                count: leaves.len(),
+                max: MAX_INPUT_PORTS,
+            });
+        }
+        let mut seen = BTreeSet::new();
+        for leaf in &leaves {
+            if !seen.insert(leaf) {
+                return Err(TaskBindingError::DuplicateDependency(leaf.clone()));
+            }
+        }
+        Ok(Self { leaves })
+    }
+
+    const fn from_verified_leaves(leaves: Vec<TaskId>) -> Self {
+        Self { leaves }
+    }
+
+    /// Borrow the validated joined leaf [`TaskId`] slice in canonical port order.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[TaskId] {
+        &self.leaves
+    }
+}
+
+impl Deref for JoinedLeaves {
+    type Target = [TaskId];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.leaves
+    }
+}
+
+/// Validated metadata payload carried exclusively by a compiled `PlanStepKind::Task` binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundTask {
     capability_id: CapabilityId,
-    transition_id: TransitionId,
-    kind: PlanStepKind,
-    task_id: Option<TaskId>,
-    title: Option<TaskTitle>,
+    task_id: TaskId,
+    title: TaskTitle,
     description: Option<TaskDescription>,
-    status: Option<TaskStatus>,
+    status: TaskStatus,
     depends_on: Vec<TaskId>,
     git_branch: Option<TaskBranch>,
     git_worktree_path: Option<TaskWorktreePath>,
     assignee: Option<TaskAssignee>,
 }
 
-impl TaskBinding {
-    /// Return the deterministic [`CapabilityId`] bound to this `Transition`.
+impl BoundTask {
+    /// Validate and build a [`BoundTask`] from a `CapabilityId` and [`PlanTask`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TaskBindingError`] when `capability_id` is reserved (`< FIRST_TASK_CAPABILITY_ID`)
+    /// or `task.depends_on()` violates bound, self-dependency, or uniqueness invariants.
+    pub fn try_from_plan_task(
+        capability_id: CapabilityId,
+        task: &PlanTask,
+    ) -> Result<Self, TaskBindingError> {
+        if capability_id.as_u16() < FIRST_TASK_CAPABILITY_ID {
+            return Err(TaskBindingError::ReservedTaskCapability(capability_id));
+        }
+        let deps = task.depends_on();
+        if deps.len() > MAX_DEPENDS_PER_TASK {
+            return Err(TaskBindingError::TooManyDependencies {
+                task_id: task.id().clone(),
+                count: deps.len(),
+                max: MAX_DEPENDS_PER_TASK,
+            });
+        }
+        let mut seen = BTreeSet::new();
+        for dep in deps {
+            if dep == task.id() {
+                return Err(TaskBindingError::SelfDependency(task.id().clone()));
+            }
+            if !seen.insert(dep) {
+                return Err(TaskBindingError::DuplicateDependency(dep.clone()));
+            }
+        }
+        Ok(Self {
+            capability_id,
+            task_id: task.id().clone(),
+            title: task.title().clone(),
+            description: task.description().cloned(),
+            status: task.status(),
+            depends_on: deps.to_vec(),
+            git_branch: task.git_branch().cloned(),
+            git_worktree_path: task.git_worktree_path().cloned(),
+            assignee: task.assignee().cloned(),
+        })
+    }
+
+    fn from_compiled_task(capability_id: CapabilityId, task: &PlanTask) -> Self {
+        Self {
+            capability_id,
+            task_id: task.id().clone(),
+            title: task.title().clone(),
+            description: task.description().cloned(),
+            status: task.status(),
+            depends_on: task.depends_on().to_vec(),
+            git_branch: task.git_branch().cloned(),
+            git_worktree_path: task.git_worktree_path().cloned(),
+            assignee: task.assignee().cloned(),
+        }
+    }
+
+    /// Return the deterministic task [`CapabilityId`] (`>= FIRST_TASK_CAPABILITY_ID`).
     #[inline]
     #[must_use]
     pub const fn capability_id(&self) -> CapabilityId {
         self.capability_id
+    }
+
+    /// Return the required [`TaskId`].
+    #[inline]
+    #[must_use]
+    pub const fn task_id(&self) -> &TaskId {
+        &self.task_id
+    }
+
+    /// Return the required [`TaskTitle`].
+    #[inline]
+    #[must_use]
+    pub const fn title(&self) -> &TaskTitle {
+        &self.title
+    }
+
+    /// Return the optional [`TaskDescription`].
+    #[inline]
+    #[must_use]
+    pub const fn description(&self) -> Option<&TaskDescription> {
+        self.description.as_ref()
+    }
+
+    /// Return the required [`TaskStatus`].
+    #[inline]
+    #[must_use]
+    pub const fn status(&self) -> TaskStatus {
+        self.status
+    }
+
+    /// Return the in-subgraph prerequisite [`TaskId`] slice in declared port order.
+    #[inline]
+    #[must_use]
+    pub fn depends_on(&self) -> &[TaskId] {
+        &self.depends_on
+    }
+
+    /// Return the optional [`TaskBranch`].
+    #[inline]
+    #[must_use]
+    pub const fn git_branch(&self) -> Option<&TaskBranch> {
+        self.git_branch.as_ref()
+    }
+
+    /// Return the optional [`TaskWorktreePath`].
+    #[inline]
+    #[must_use]
+    pub const fn git_worktree_path(&self) -> Option<&TaskWorktreePath> {
+        self.git_worktree_path.as_ref()
+    }
+
+    /// Return the optional [`TaskAssignee`].
+    #[inline]
+    #[must_use]
+    pub const fn assignee(&self) -> Option<&TaskAssignee> {
+        self.assignee.as_ref()
+    }
+}
+
+/// Closed role payload inside [`TaskBinding`] where role determines field presence by construction.
+///
+/// - `PlanFork`: carries zero task metadata and zero prerequisites (`CAP_PLAN_FORK`).
+/// - `Task`: carries required `TaskId`, `TaskTitle`, and `TaskStatus` plus optional metadata.
+/// - `PlanJoin`: carries only `2..=MAX_INPUT_PORTS` distinct joined leaves (`CAP_PLAN_JOIN`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskBindingBody {
+    /// Synthetic multi-root `PlanFork` step (`CAP_PLAN_FORK`).
+    PlanFork,
+    /// Real compiled `PlanTask` step (`capability_id >= FIRST_TASK_CAPABILITY_ID`).
+    Task(BoundTask),
+    /// Synthetic multi-leaf `PlanJoin` step (`CAP_PLAN_JOIN`).
+    PlanJoin(JoinedLeaves),
+}
+
+/// Deterministic binding between one compiled `Transition` and its closed plan role.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskBinding {
+    transition_id: TransitionId,
+    body: TaskBindingBody,
+}
+
+impl TaskBinding {
+    /// Construct a synthetic `PlanFork` binding for `transition_id`.
+    #[inline]
+    #[must_use]
+    pub const fn plan_fork(transition_id: TransitionId) -> Self {
+        Self { transition_id, body: TaskBindingBody::PlanFork }
+    }
+
+    /// Construct a validated `PlanStepKind::Task` binding for `transition_id`.
+    #[inline]
+    #[must_use]
+    pub const fn for_task(transition_id: TransitionId, task: BoundTask) -> Self {
+        Self { transition_id, body: TaskBindingBody::Task(task) }
+    }
+
+    /// Construct a synthetic `PlanJoin` binding for `transition_id` and validated `leaves`.
+    #[inline]
+    #[must_use]
+    pub const fn plan_join(transition_id: TransitionId, leaves: JoinedLeaves) -> Self {
+        Self { transition_id, body: TaskBindingBody::PlanJoin(leaves) }
+    }
+
+    /// Borrow the closed [`TaskBindingBody`] role payload.
+    #[inline]
+    #[must_use]
+    pub const fn body(&self) -> &TaskBindingBody {
+        &self.body
+    }
+
+    /// Borrow the [`BoundTask`] payload for `PlanStepKind::Task`, or `None` for synthetic steps.
+    #[inline]
+    #[must_use]
+    pub const fn task(&self) -> Option<&BoundTask> {
+        match &self.body {
+            TaskBindingBody::Task(task) => Some(task),
+            TaskBindingBody::PlanFork | TaskBindingBody::PlanJoin(_) => None,
+        }
+    }
+
+    /// Return the deterministic [`CapabilityId`] bound to this `Transition`.
+    #[inline]
+    #[must_use]
+    pub const fn capability_id(&self) -> CapabilityId {
+        match &self.body {
+            TaskBindingBody::PlanFork => CAP_PLAN_FORK,
+            TaskBindingBody::Task(task) => task.capability_id(),
+            TaskBindingBody::PlanJoin(_) => CAP_PLAN_JOIN,
+        }
     }
 
     /// Return the [`TransitionId`] in `CompiledPlan::workflow` bound to this entry.
@@ -138,63 +455,219 @@ impl TaskBinding {
     #[inline]
     #[must_use]
     pub const fn kind(&self) -> PlanStepKind {
-        self.kind
+        match &self.body {
+            TaskBindingBody::PlanFork => PlanStepKind::PlanFork,
+            TaskBindingBody::Task(_) => PlanStepKind::Task,
+            TaskBindingBody::PlanJoin(_) => PlanStepKind::PlanJoin,
+        }
     }
 
     /// Return the bound [`TaskId`] for `PlanStepKind::Task`, or `None` for synthetic steps.
     #[inline]
     #[must_use]
     pub const fn task_id(&self) -> Option<&TaskId> {
-        self.task_id.as_ref()
+        match &self.body {
+            TaskBindingBody::Task(task) => Some(task.task_id()),
+            TaskBindingBody::PlanFork | TaskBindingBody::PlanJoin(_) => None,
+        }
     }
 
     /// Return the [`TaskTitle`] for `PlanStepKind::Task`, or `None` for synthetic steps.
     #[inline]
     #[must_use]
     pub const fn title(&self) -> Option<&TaskTitle> {
-        self.title.as_ref()
+        match &self.body {
+            TaskBindingBody::Task(task) => Some(task.title()),
+            TaskBindingBody::PlanFork | TaskBindingBody::PlanJoin(_) => None,
+        }
     }
 
     /// Return the optional [`TaskDescription`] of the bound `PlanTask`.
     #[inline]
     #[must_use]
     pub const fn description(&self) -> Option<&TaskDescription> {
-        self.description.as_ref()
+        match &self.body {
+            TaskBindingBody::Task(task) => task.description(),
+            TaskBindingBody::PlanFork | TaskBindingBody::PlanJoin(_) => None,
+        }
     }
 
     /// Return the [`TaskStatus`] of the bound `PlanTask`, or `None` for synthetic steps.
     #[inline]
     #[must_use]
     pub const fn status(&self) -> Option<TaskStatus> {
-        self.status
+        match &self.body {
+            TaskBindingBody::Task(task) => Some(task.status()),
+            TaskBindingBody::PlanFork | TaskBindingBody::PlanJoin(_) => None,
+        }
     }
 
     /// Return the in-subgraph prerequisite [`TaskId`] slice in declared port order.
     #[inline]
     #[must_use]
     pub fn depends_on(&self) -> &[TaskId] {
-        &self.depends_on
+        match &self.body {
+            TaskBindingBody::PlanFork => &[],
+            TaskBindingBody::Task(task) => task.depends_on(),
+            TaskBindingBody::PlanJoin(leaves) => leaves.as_slice(),
+        }
     }
 
     /// Return the optional [`TaskBranch`] of the bound `PlanTask`.
     #[inline]
     #[must_use]
     pub const fn git_branch(&self) -> Option<&TaskBranch> {
-        self.git_branch.as_ref()
+        match &self.body {
+            TaskBindingBody::Task(task) => task.git_branch(),
+            TaskBindingBody::PlanFork | TaskBindingBody::PlanJoin(_) => None,
+        }
     }
 
     /// Return the optional [`TaskWorktreePath`] of the bound `PlanTask`.
     #[inline]
     #[must_use]
     pub const fn git_worktree_path(&self) -> Option<&TaskWorktreePath> {
-        self.git_worktree_path.as_ref()
+        match &self.body {
+            TaskBindingBody::Task(task) => task.git_worktree_path(),
+            TaskBindingBody::PlanFork | TaskBindingBody::PlanJoin(_) => None,
+        }
     }
 
     /// Return the optional [`TaskAssignee`] of the bound `PlanTask`.
     #[inline]
     #[must_use]
     pub const fn assignee(&self) -> Option<&TaskAssignee> {
-        self.assignee.as_ref()
+        match &self.body {
+            TaskBindingBody::Task(task) => task.assignee(),
+            TaskBindingBody::PlanFork | TaskBindingBody::PlanJoin(_) => None,
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+enum RawTaskBinding {
+    #[serde(rename = "plan_fork")]
+    PlanFork { capability_id: CapabilityId, transition_id: TransitionId },
+    #[serde(rename = "task")]
+    Task {
+        capability_id: CapabilityId,
+        transition_id: TransitionId,
+        task_id: TaskId,
+        title: TaskTitle,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<TaskDescription>,
+        status: TaskStatus,
+        #[serde(default)]
+        depends_on: Vec<TaskId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git_branch: Option<TaskBranch>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git_worktree_path: Option<TaskWorktreePath>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assignee: Option<TaskAssignee>,
+    },
+    #[serde(rename = "plan_join")]
+    PlanJoin { capability_id: CapabilityId, transition_id: TransitionId, depends_on: Vec<TaskId> },
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for TaskBinding {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let raw = match &self.body {
+            TaskBindingBody::PlanFork => RawTaskBinding::PlanFork {
+                capability_id: CAP_PLAN_FORK,
+                transition_id: self.transition_id,
+            },
+            TaskBindingBody::Task(task) => RawTaskBinding::Task {
+                capability_id: task.capability_id(),
+                transition_id: self.transition_id,
+                task_id: task.task_id().clone(),
+                title: task.title().clone(),
+                description: task.description().cloned(),
+                status: task.status(),
+                depends_on: task.depends_on().to_vec(),
+                git_branch: task.git_branch().cloned(),
+                git_worktree_path: task.git_worktree_path().cloned(),
+                assignee: task.assignee().cloned(),
+            },
+            TaskBindingBody::PlanJoin(leaves) => RawTaskBinding::PlanJoin {
+                capability_id: CAP_PLAN_JOIN,
+                transition_id: self.transition_id,
+                depends_on: leaves.as_slice().to_vec(),
+            },
+        };
+        raw.serialize(serializer)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for TaskBinding {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match RawTaskBinding::deserialize(deserializer)? {
+            RawTaskBinding::PlanFork { capability_id, transition_id } => {
+                if capability_id != CAP_PLAN_FORK {
+                    return Err(serde::de::Error::custom(
+                        TaskBindingError::InvalidSyntheticCapability {
+                            kind: PlanStepKind::PlanFork,
+                            expected: CAP_PLAN_FORK,
+                            actual: capability_id,
+                        },
+                    ));
+                }
+                Ok(Self::plan_fork(transition_id))
+            }
+            RawTaskBinding::Task {
+                capability_id,
+                transition_id,
+                task_id,
+                title,
+                description,
+                status,
+                depends_on,
+                git_branch,
+                git_worktree_path,
+                assignee,
+            } => {
+                let mut plan_task =
+                    PlanTask::new(task_id, title, status).with_depends_on(depends_on);
+                if let Some(desc) = description {
+                    plan_task = plan_task.with_description(desc);
+                }
+                if let Some(branch) = git_branch {
+                    plan_task = plan_task.with_git_branch(branch);
+                }
+                if let Some(wt) = git_worktree_path {
+                    plan_task = plan_task.with_git_worktree_path(wt);
+                }
+                if let Some(who) = assignee {
+                    plan_task = plan_task.with_assignee(who);
+                }
+                let bound = BoundTask::try_from_plan_task(capability_id, &plan_task)
+                    .map_err(serde::de::Error::custom)?;
+                Ok(Self::for_task(transition_id, bound))
+            }
+            RawTaskBinding::PlanJoin { capability_id, transition_id, depends_on } => {
+                if capability_id != CAP_PLAN_JOIN {
+                    return Err(serde::de::Error::custom(
+                        TaskBindingError::InvalidSyntheticCapability {
+                            kind: PlanStepKind::PlanJoin,
+                            expected: CAP_PLAN_JOIN,
+                            actual: capability_id,
+                        },
+                    ));
+                }
+                let leaves = JoinedLeaves::try_new(depends_on).map_err(serde::de::Error::custom)?;
+                Ok(Self::plan_join(transition_id, leaves))
+            }
+        }
     }
 }
 
@@ -468,27 +941,6 @@ struct BuiltTransitions {
     task_order: Vec<TaskId>,
 }
 
-fn synthetic_binding(
-    capability_id: CapabilityId,
-    transition_id: TransitionId,
-    kind: PlanStepKind,
-    depends_on: Vec<TaskId>,
-) -> TaskBinding {
-    TaskBinding {
-        capability_id,
-        transition_id,
-        kind,
-        task_id: None,
-        title: None,
-        description: None,
-        status: None,
-        depends_on,
-        git_branch: None,
-        git_worktree_path: None,
-        assignee: None,
-    }
-}
-
 fn build_transitions_and_bindings(
     sub: &TaskGraph,
     layout: &SubgraphLayout,
@@ -510,10 +962,7 @@ fn build_transitions_and_bindings(
         )
         .map_err(CompileError::Transition)?;
         transitions.push(tr);
-        let _prev = bindings.insert(
-            CAP_PLAN_FORK,
-            synthetic_binding(CAP_PLAN_FORK, tr_id, PlanStepKind::PlanFork, Vec::new()),
-        );
+        let _prev = bindings.insert(CAP_PLAN_FORK, TaskBinding::plan_fork(tr_id));
     }
 
     let mut task_order = Vec::with_capacity(tasks.len());
@@ -561,19 +1010,7 @@ fn build_transitions_and_bindings(
 
         let _prev = bindings.insert(
             cap_id,
-            TaskBinding {
-                capability_id: cap_id,
-                transition_id: tr_id,
-                kind: PlanStepKind::Task,
-                task_id: Some(task.id().clone()),
-                title: Some(task.title().clone()),
-                description: task.description().cloned(),
-                status: Some(task.status()),
-                depends_on: task.depends_on().to_vec(),
-                git_branch: task.git_branch().cloned(),
-                git_worktree_path: task.git_worktree_path().cloned(),
-                assignee: task.assignee().cloned(),
-            },
+            TaskBinding::for_task(tr_id, BoundTask::from_compiled_task(cap_id, task)),
         );
     }
 
@@ -591,7 +1028,7 @@ fn build_transitions_and_bindings(
             layout.leaves.iter().map(|&leaf_idx| tasks[leaf_idx].id().clone()).collect();
         let _prev = bindings.insert(
             CAP_PLAN_JOIN,
-            synthetic_binding(CAP_PLAN_JOIN, tr_id, PlanStepKind::PlanJoin, joined_leaves),
+            TaskBinding::plan_join(tr_id, JoinedLeaves::from_verified_leaves(joined_leaves)),
         );
     }
 
@@ -976,6 +1413,202 @@ mod tests {
             Ok(())
         }
     }
+
+    mod task_binding {
+        use super::*;
+        use crate::compile::{
+            BoundTask, JoinedLeaves, TaskBinding, TaskBindingBody, TaskBindingError,
+        };
+        use crate::domain::MAX_DEPENDS_PER_TASK;
+
+        #[test]
+        fn enforces_closed_role_payloads_and_error_variants() -> TestResult {
+            let t1 = id("T-1")?;
+            let t2 = id("T-2")?;
+            let tr1 = TransitionId::const_new::<1>();
+            let tr2 = TransitionId::const_new::<2>();
+            let tr3 = TransitionId::const_new::<3>();
+            let cap_task = CapabilityId::const_new::<1001>();
+
+            let fork = TaskBinding::plan_fork(tr1);
+            assert_eq!(fork.body(), &TaskBindingBody::PlanFork);
+            assert_eq!(fork.capability_id(), CAP_PLAN_FORK);
+            assert_eq!(fork.kind(), PlanStepKind::PlanFork);
+            assert_eq!(fork.task(), None);
+            assert_eq!(fork.task_id(), None);
+            assert_eq!(fork.title(), None);
+            assert_eq!(fork.description(), None);
+            assert_eq!(fork.status(), None);
+            assert_eq!(fork.depends_on(), []);
+            assert_eq!(fork.git_branch(), None);
+            assert_eq!(fork.git_worktree_path(), None);
+            assert_eq!(fork.assignee(), None);
+
+            let leaves = JoinedLeaves::try_new(vec![t1.clone(), t2.clone()])?;
+            assert_eq!(leaves.as_slice(), &[t1.clone(), t2.clone()]);
+            assert_eq!(&*leaves, &[t1.clone(), t2.clone()]);
+            let join = TaskBinding::plan_join(tr3, leaves);
+            assert!(matches!(join.body(), TaskBindingBody::PlanJoin(_)));
+            assert_eq!(join.capability_id(), CAP_PLAN_JOIN);
+            assert_eq!(join.kind(), PlanStepKind::PlanJoin);
+            assert_eq!(join.task(), None);
+            assert_eq!(join.depends_on(), &[t1.clone(), t2.clone()]);
+
+            let plan_task =
+                PlanTask::new(t1.clone(), TaskTitle::from_str("Work")?, TaskStatus::Pending)
+                    .with_depends_on(vec![t2.clone()]);
+            let bound = BoundTask::try_from_plan_task(cap_task, &plan_task)?;
+            let task_b = TaskBinding::for_task(tr2, bound.clone());
+            assert_eq!(task_b.task(), Some(&bound));
+            assert_eq!(task_b.capability_id(), cap_task);
+            assert_eq!(task_b.kind(), PlanStepKind::Task);
+            assert_eq!(task_b.task_id(), Some(&t1));
+            assert_eq!(task_b.depends_on(), core::slice::from_ref(&t2));
+            Ok(())
+        }
+
+        #[test]
+        fn rejects_invalid_joined_leaves_and_bound_task_inputs_with_clear_display() -> TestResult {
+            let t1 = id("T-1")?;
+            let t2 = id("T-2")?;
+            let cap_task = CapabilityId::const_new::<1001>();
+
+            // JoinedLeaves rejections.
+            assert_eq!(
+                JoinedLeaves::try_new(Vec::new()),
+                Err(TaskBindingError::TooFewJoinedLeaves { count: 0 })
+            );
+            assert_eq!(
+                JoinedLeaves::try_new(vec![t1.clone()]),
+                Err(TaskBindingError::TooFewJoinedLeaves { count: 1 })
+            );
+            assert_eq!(
+                JoinedLeaves::try_new(vec![t1.clone(), t1.clone()]),
+                Err(TaskBindingError::DuplicateDependency(t1.clone()))
+            );
+            let mut too_many_leaves = Vec::new();
+            for i in 0..=MAX_INPUT_PORTS {
+                too_many_leaves.push(id(&format!("L-{i:03}"))?);
+            }
+            assert_eq!(
+                JoinedLeaves::try_new(too_many_leaves),
+                Err(TaskBindingError::TooManyJoinedLeaves {
+                    count: MAX_INPUT_PORTS + 1,
+                    max: MAX_INPUT_PORTS,
+                })
+            );
+
+            // BoundTask rejections.
+            let plan_task =
+                PlanTask::new(t1.clone(), TaskTitle::from_str("Work")?, TaskStatus::Pending)
+                    .with_depends_on(vec![t2.clone()]);
+            assert_eq!(
+                BoundTask::try_from_plan_task(CAP_PLAN_FORK, &plan_task),
+                Err(TaskBindingError::ReservedTaskCapability(CAP_PLAN_FORK))
+            );
+            let self_dep =
+                PlanTask::new(t1.clone(), TaskTitle::from_str("Self")?, TaskStatus::Pending)
+                    .with_depends_on(vec![t1.clone()]);
+            assert_eq!(
+                BoundTask::try_from_plan_task(cap_task, &self_dep),
+                Err(TaskBindingError::SelfDependency(t1.clone()))
+            );
+            let dup_dep =
+                PlanTask::new(t1.clone(), TaskTitle::from_str("Dup")?, TaskStatus::Pending)
+                    .with_depends_on(vec![t2.clone(), t2.clone()]);
+            assert_eq!(
+                BoundTask::try_from_plan_task(cap_task, &dup_dep),
+                Err(TaskBindingError::DuplicateDependency(t2.clone()))
+            );
+            let mut too_many_deps = Vec::new();
+            for i in 0..=MAX_DEPENDS_PER_TASK {
+                too_many_deps.push(id(&format!("D-{i:03}"))?);
+            }
+            let over_dep =
+                PlanTask::new(t1.clone(), TaskTitle::from_str("Over")?, TaskStatus::Pending)
+                    .with_depends_on(too_many_deps);
+            assert_eq!(
+                BoundTask::try_from_plan_task(cap_task, &over_dep),
+                Err(TaskBindingError::TooManyDependencies {
+                    task_id: t1.clone(),
+                    count: MAX_DEPENDS_PER_TASK + 1,
+                    max: MAX_DEPENDS_PER_TASK,
+                })
+            );
+
+            let errs = [
+                TaskBindingError::InvalidSyntheticCapability {
+                    kind: PlanStepKind::PlanFork,
+                    expected: CAP_PLAN_FORK,
+                    actual: CAP_PLAN_JOIN,
+                },
+                TaskBindingError::ReservedTaskCapability(CAP_PLAN_FORK),
+                TaskBindingError::TooManyDependencies { task_id: t1.clone(), count: 65, max: 64 },
+                TaskBindingError::SelfDependency(t1),
+                TaskBindingError::DuplicateDependency(t2),
+                TaskBindingError::TooFewJoinedLeaves { count: 0 },
+                TaskBindingError::TooManyJoinedLeaves { count: 65, max: 64 },
+            ];
+            for err in errs {
+                assert_ne!(err.to_string(), "");
+            }
+
+            Ok(())
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn serde_round_trips_and_rejects_impossible_role_payloads() -> TestResult {
+            let t1 = id("T-1")?;
+            let t2 = id("T-2")?;
+            let fork = TaskBinding::plan_fork(TransitionId::const_new::<1>());
+            let leaves = JoinedLeaves::try_new(vec![t1.clone(), t2.clone()])?;
+            let join = TaskBinding::plan_join(TransitionId::const_new::<3>(), leaves);
+            let plan_task = PlanTask::new(t1, TaskTitle::from_str("Work")?, TaskStatus::Pending)
+                .with_depends_on(vec![t2]);
+            let bound =
+                BoundTask::try_from_plan_task(CapabilityId::const_new::<1001>(), &plan_task)?;
+            let task_b = TaskBinding::for_task(TransitionId::const_new::<2>(), bound);
+
+            for binding in [&fork, &task_b, &join] {
+                let wire = serde_json::to_string(binding)?;
+                assert_eq!(serde_json::from_str::<TaskBinding>(&wire)?, *binding);
+            }
+
+            // Astra audit_planmodel.log attack witnesses must all fail closed.
+            let invalid_payloads = [
+                r#"{"kind":"task","capability_id":1001,"transition_id":2,"title":"A","status":"pending","depends_on":[]}"#,
+                r#"{"kind":"task","capability_id":1001,"transition_id":2,"task_id":null,"title":"A","status":"pending","depends_on":[]}"#,
+                r#"{"kind":"task","capability_id":1,"transition_id":1,"task_id":"T-1","title":"A","status":"pending","depends_on":[]}"#,
+                r#"{"kind":"plan_join","capability_id":2,"transition_id":4,"depends_on":[]}"#,
+                r#"{"kind":"plan_join","capability_id":2,"transition_id":4,"depends_on":["T-1"]}"#,
+                r#"{"kind":"plan_join","capability_id":2,"transition_id":4,"depends_on":["T-1","T-1"]}"#,
+                r#"{"kind":"plan_join","capability_id":1001,"transition_id":4,"depends_on":["T-1","T-2"]}"#,
+                r#"{"kind":"plan_fork","capability_id":2,"transition_id":1}"#,
+                r#"{"kind":"plan_fork","capability_id":1,"transition_id":1,"task_id":"T-1"}"#,
+                r#"{"kind":"plan_fork","capability_id":1,"transition_id":1,"depends_on":[]}"#,
+                r#"{"kind":"plan_join","capability_id":2,"transition_id":4,"depends_on":["T-1","T-2"],"title":"X"}"#,
+                r#"{"kind":"task","capability_id":1001,"transition_id":2,"task_id":"T-1","title":"A","status":"pending","depends_on":["T-1"]}"#,
+                r#"{"kind":"task","capability_id":1001,"transition_id":2,"task_id":"T-1","title":"A","status":"pending","depends_on":["T-2","T-2"]}"#,
+            ];
+            for payload in invalid_payloads {
+                assert!(
+                    serde_json::from_str::<TaskBinding>(payload).is_err(),
+                    "expected TaskBinding serde rejection for: {payload}"
+                );
+            }
+
+            let deps65: Vec<alloc::string::String> =
+                (0..65).map(|i| format!("\"D-{i:03}\"")).collect();
+            let over65 = format!(
+                r#"{{"kind":"task","capability_id":1001,"transition_id":2,"task_id":"T-1","title":"A","status":"pending","depends_on":[{}]}}"#,
+                deps65.join(",")
+            );
+            assert!(serde_json::from_str::<TaskBinding>(&over65).is_err());
+
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1057,6 +1690,16 @@ mod proptests {
                     prop_assert_eq!(marking.count_at(wf.exit()), 1);
                     let total: usize = wf.net().places().iter().map(|&p| marking.count_at(p)).sum();
                     prop_assert_eq!(total, 1);
+
+                    #[cfg(feature = "serde")]
+                    for binding in compiled.bindings().values() {
+                        let wire = serde_json::to_string(binding);
+                        prop_assert!(wire.is_ok());
+                        if let Ok(json) = wire {
+                            let decoded = serde_json::from_str::<crate::TaskBinding>(&json).ok();
+                            prop_assert_eq!(decoded.as_ref(), Some(binding));
+                        }
+                    }
                 }
             }
         }
