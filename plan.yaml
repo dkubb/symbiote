@@ -959,7 +959,7 @@ tasks:
 - id: T-DEPS-VERIN-PORTABLE-PIN
   title: Unify portable workspace verin dependency and upgrade pin to latest vs-next release
   description: 'Opus Audit Medium #8 + DST Ledger BUG-019 + latest vs-next verin upgrade (cdf12ef+): (1) replace all 14 hardcoded ../../../symbiote-2026-dec/.tools/verin-pin crate paths with verin = { workspace = true } in root Cargo.toml so renamed checkouts and worktrees resolve from a single root manifest without depending on the parent folder name; (2) upgrade the pinned verin revision from e65f92d to latest vs-next main (cdf12ef+), record the exact pinned commit in one machine-checked location, add a cargo xtask verify ratchet keeping docs/verification.md and docs/verin-feature-requests.md in sync with the recorded pin, and verify full cargo xtask ci + cargo xtask verus under both verus and verus,serde.'
-  status: pending
+  status: active
   assignee: https://github.com/dkubb
   depends_on:
   - T-VERIFY-SYN-CODEX
