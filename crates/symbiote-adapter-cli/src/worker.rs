@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use symbiote_atlas::PatternId;
 use symbiote_kernel::{FailureKind, JobId};
 use symbiote_runtime::{
-    ClockPort, DispatchedJob, MonotonicInstant, SessionBinding, SystemClock, WorkerError,
-    WorkerJobOwnership, WorkerPort, WorkerReport, WorkerRetentionState, WorkerSessionError,
-    WorkerSessionSlot,
+    ClockPort, DispatchedJob, EpochMillis, MonotonicInstant, SessionBinding, SystemClock,
+    WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport, WorkerRetentionState,
+    WorkerSessionError, WorkerSessionSlot,
 };
 
 use crate::envelope::parse_provider_response;
@@ -1112,6 +1112,18 @@ impl<R: ProcessRunner> WorkerPort<String> for CliWorkerPort<R> {
         let retention = self.retention_state();
         self.session.bind_or_verify_with_state(binding, retention)
     }
+
+    fn next_job_deadline(&self) -> Option<EpochMillis> {
+        Some(
+            SystemClock::new()
+                .now_epoch_millis()
+                .saturating_add_millis(self.config.timeout_secs.as_millis()),
+        )
+    }
+
+    fn current_epoch_millis(&self) -> Option<EpochMillis> {
+        Some(SystemClock::new().now_epoch_millis())
+    }
 }
 
 const MAX_STOPPING_KILL_ATTEMPTS: u16 = 16;
@@ -1664,6 +1676,18 @@ impl<S: ProcessSpawner, C: ClockPort> WorkerPort<String> for ConcurrentCliWorker
     fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
         let retention = self.retention_state();
         self.session.bind_or_verify_with_state(binding, retention)
+    }
+
+    fn next_job_deadline(&self) -> Option<EpochMillis> {
+        Some(
+            self.clock
+                .now_epoch_millis()
+                .saturating_add_millis(self.config.timeout_secs.as_millis()),
+        )
+    }
+
+    fn current_epoch_millis(&self) -> Option<EpochMillis> {
+        Some(self.clock.now_epoch_millis())
     }
 }
 
