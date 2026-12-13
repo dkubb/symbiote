@@ -4,6 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
+use proc_macro2::{TokenStream, TokenTree};
+use syn::ext::IdentExt as _;
+
 use crate::collect_files;
 
 /// Polysemous English or external-protocol terms that appear in `spec/GLOSSARY.md`
@@ -1263,7 +1266,9 @@ fn check_verin_crates_enable_verus_with_allowlist(
                 }
                 let content = fs::read_to_string(&file)
                     .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
-                if source_uses_verin_macros(&content) {
+                if source_uses_verin_macros(&content)
+                    .map_err(|err| format!("failed to parse `{}`: {err}", file.display()))?
+                {
                     uses_verin = true;
                     break;
                 }
@@ -1304,6 +1309,395 @@ fn check_verin_crates_enable_verus_with_allowlist(
 }
 
 const VERIN_ATTR_MACROS: &[&str] = &["domain", "model", "closed_set"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SynUseBinding {
+    leading_colon: bool,
+    path: Vec<String>,
+    local_name: Option<String>,
+}
+
+fn unraw_ident(ident: &syn::Ident) -> String {
+    ident.unraw().to_string()
+}
+
+fn flatten_syn_use_tree(
+    tree: &syn::UseTree,
+    leading_colon: bool,
+    prefix: &[String],
+    out: &mut Vec<SynUseBinding>,
+) {
+    match tree {
+        syn::UseTree::Path(path_node) => {
+            let mut next = prefix.to_vec();
+            let seg = unraw_ident(&path_node.ident);
+            if seg != "self" {
+                next.push(seg);
+            }
+            flatten_syn_use_tree(&path_node.tree, leading_colon, &next, out);
+        }
+        syn::UseTree::Name(name_node) => {
+            let seg = unraw_ident(&name_node.ident);
+            let mut full = prefix.to_vec();
+            if seg != "self" {
+                full.push(seg);
+            }
+            if let Some(last) = full.last().cloned() {
+                out.push(SynUseBinding { leading_colon, path: full, local_name: Some(last) });
+            }
+        }
+        syn::UseTree::Rename(rename_node) => {
+            let alias = unraw_ident(&rename_node.rename);
+            if alias == "_" {
+                return;
+            }
+            let seg = unraw_ident(&rename_node.ident);
+            let mut full = prefix.to_vec();
+            if seg != "self" {
+                full.push(seg);
+            }
+            if !full.is_empty() {
+                out.push(SynUseBinding { leading_colon, path: full, local_name: Some(alias) });
+            }
+        }
+        syn::UseTree::Glob(_) => {
+            out.push(SynUseBinding { leading_colon, path: prefix.to_vec(), local_name: None });
+        }
+        syn::UseTree::Group(group) => {
+            for item in &group.items {
+                flatten_syn_use_tree(item, leading_colon, prefix, out);
+            }
+        }
+    }
+}
+
+fn collect_item_use_bindings<'a>(
+    items: impl IntoIterator<Item = &'a syn::Item>,
+) -> Vec<SynUseBinding> {
+    let mut bindings = Vec::new();
+    for item in items {
+        match item {
+            syn::Item::Use(item_use) => {
+                flatten_syn_use_tree(
+                    &item_use.tree,
+                    item_use.leading_colon.is_some(),
+                    &[],
+                    &mut bindings,
+                );
+            }
+            syn::Item::ExternCrate(ext) => {
+                let crate_name = unraw_ident(&ext.ident);
+                if let Some((_, alias_ident)) = &ext.rename {
+                    let alias = unraw_ident(alias_ident);
+                    if alias != "_" {
+                        bindings.push(SynUseBinding {
+                            leading_colon: true,
+                            path: vec![crate_name],
+                            local_name: Some(alias),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    bindings
+}
+
+#[derive(Debug, Clone)]
+struct VerinScope {
+    crates: BTreeSet<String>,
+    preludes: BTreeSet<String>,
+    attrs: BTreeSet<String>,
+}
+
+impl VerinScope {
+    fn root() -> Self {
+        Self {
+            crates: BTreeSet::from(["verin".to_owned()]),
+            preludes: BTreeSet::new(),
+            attrs: BTreeSet::new(),
+        }
+    }
+
+    fn apply_bindings(&mut self, bindings: &[SynUseBinding], parent: Option<&Self>) {
+        loop {
+            let prev = (self.crates.len(), self.preludes.len(), self.attrs.len());
+            for binding in bindings {
+                self.apply_single_binding(binding, parent);
+            }
+            if (self.crates.len(), self.preludes.len(), self.attrs.len()) == prev {
+                break;
+            }
+        }
+    }
+
+    fn apply_single_binding(&mut self, binding: &SynUseBinding, parent: Option<&Self>) {
+        let segs: Vec<&str> = binding.path.iter().map(String::as_str).collect();
+        if !binding.leading_colon
+            && let Some(parent_scope) = parent
+            && let ["super", rest @ ..] = segs.as_slice()
+        {
+            self.apply_super_binding(rest, binding.local_name.as_deref(), parent_scope);
+            return;
+        }
+        self.apply_direct_binding(binding.leading_colon, &segs, binding.local_name.as_deref());
+    }
+
+    fn apply_super_binding(&mut self, rest: &[&str], local_name: Option<&str>, parent: &Self) {
+        match rest {
+            [] if local_name.is_none() => {
+                self.crates.extend(parent.crates.iter().cloned());
+                self.preludes.extend(parent.preludes.iter().cloned());
+                self.attrs.extend(parent.attrs.iter().cloned());
+            }
+            [name] => {
+                if parent.crates.contains(*name) {
+                    if let Some(alias) = local_name {
+                        self.crates.insert(alias.to_owned());
+                    } else {
+                        self.preludes.insert("prelude".to_owned());
+                        self.insert_all_verin_macros();
+                    }
+                }
+                if parent.preludes.contains(*name) {
+                    if let Some(alias) = local_name {
+                        self.preludes.insert(alias.to_owned());
+                    } else {
+                        self.insert_all_verin_macros();
+                    }
+                }
+                if parent.attrs.contains(*name)
+                    && let Some(alias) = local_name
+                {
+                    self.attrs.insert(alias.to_owned());
+                }
+            }
+            [root, "prelude"] if parent.crates.contains(*root) => {
+                if let Some(alias) = local_name {
+                    self.preludes.insert(alias.to_owned());
+                } else {
+                    self.insert_all_verin_macros();
+                }
+            }
+            [root, item] if parent.crates.contains(*root) && VERIN_ATTR_MACROS.contains(item) => {
+                if let Some(alias) = local_name {
+                    self.attrs.insert(alias.to_owned());
+                }
+            }
+            [root, "prelude", item]
+                if parent.crates.contains(*root) && VERIN_ATTR_MACROS.contains(item) =>
+            {
+                if let Some(alias) = local_name {
+                    self.attrs.insert(alias.to_owned());
+                }
+            }
+            [pre, item] if parent.preludes.contains(*pre) && VERIN_ATTR_MACROS.contains(item) => {
+                if let Some(alias) = local_name {
+                    self.attrs.insert(alias.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_direct_binding(
+        &mut self,
+        leading_colon: bool,
+        segs: &[&str],
+        local_name: Option<&str>,
+    ) {
+        let is_verin_root = |root: &str| {
+            if leading_colon { root == "verin" } else { self.crates.contains(root) }
+        };
+        match segs {
+            [root] if is_verin_root(root) => {
+                if let Some(alias) = local_name {
+                    self.crates.insert(alias.to_owned());
+                } else {
+                    self.preludes.insert("prelude".to_owned());
+                    self.insert_all_verin_macros();
+                }
+            }
+            [root, "prelude"] if is_verin_root(root) => {
+                if let Some(alias) = local_name {
+                    self.preludes.insert(alias.to_owned());
+                } else {
+                    self.insert_all_verin_macros();
+                }
+            }
+            [root, item] if is_verin_root(root) && VERIN_ATTR_MACROS.contains(item) => {
+                if let Some(alias) = local_name {
+                    self.attrs.insert(alias.to_owned());
+                }
+            }
+            [root, "prelude", item] if is_verin_root(root) && VERIN_ATTR_MACROS.contains(item) => {
+                if let Some(alias) = local_name {
+                    self.attrs.insert(alias.to_owned());
+                }
+            }
+            [pre] if !leading_colon && self.preludes.contains(*pre) => {
+                if let Some(alias) = local_name {
+                    self.preludes.insert(alias.to_owned());
+                } else {
+                    self.insert_all_verin_macros();
+                }
+            }
+            [pre, item]
+                if !leading_colon
+                    && self.preludes.contains(*pre)
+                    && VERIN_ATTR_MACROS.contains(item) =>
+            {
+                if let Some(alias) = local_name {
+                    self.attrs.insert(alias.to_owned());
+                }
+            }
+            [item] if !leading_colon && self.attrs.contains(*item) => {
+                if let Some(alias) = local_name {
+                    self.attrs.insert(alias.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn insert_all_verin_macros(&mut self) {
+        for &macro_name in VERIN_ATTR_MACROS {
+            self.attrs.insert(macro_name.to_owned());
+        }
+    }
+}
+
+fn meta_uses_verin(meta: &syn::Meta, scope: &VerinScope) -> bool {
+    let path = meta.path();
+    let has_leading = path.leading_colon.is_some();
+    let segs: Vec<String> = path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
+    let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    let is_verin_root = |root: &str| {
+        if has_leading { root == "verin" } else { scope.crates.contains(root) }
+    };
+
+    let direct = match seg_refs.as_slice() {
+        [root, item] if VERIN_ATTR_MACROS.contains(item) => {
+            is_verin_root(root) || (!has_leading && scope.preludes.contains(*root))
+        }
+        [root, "prelude", item] if VERIN_ATTR_MACROS.contains(item) => is_verin_root(root),
+        [item] if !has_leading => scope.attrs.contains(*item),
+        _ => false,
+    };
+    if direct {
+        return true;
+    }
+
+    let is_cfg_attr = matches!(seg_refs.as_slice(), ["cfg_attr"] | ["core" | "std", "cfg_attr"]);
+    if is_cfg_attr && let syn::Meta::List(list) = meta {
+        let mut iter = list.tokens.clone().into_iter();
+        for tt in &mut iter {
+            if matches!(tt, TokenTree::Punct(ref p) if p.as_char() == ',') {
+                break;
+            }
+        }
+        let rest: TokenStream = iter.collect();
+        let parser = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
+        if let Ok(nested) = syn::parse::Parser::parse2(parser, rest) {
+            return nested.iter().any(|item| meta_uses_verin(item, scope));
+        }
+    }
+    false
+}
+
+fn attrs_use_verin(attrs: &[syn::Attribute], scope: &VerinScope) -> bool {
+    attrs.iter().any(|attr| meta_uses_verin(&attr.meta, scope))
+}
+
+fn items_use_verin(items: &[syn::Item], scope: &VerinScope) -> bool {
+    for item in items {
+        if item_uses_verin(item, scope) {
+            return true;
+        }
+    }
+    false
+}
+
+fn block_uses_verin(block: &syn::Block, enclosing: &VerinScope) -> bool {
+    let mut scope = enclosing.clone();
+    let local_items: Vec<&syn::Item> = block
+        .stmts
+        .iter()
+        .filter_map(|stmt| match stmt {
+            syn::Stmt::Item(item) => Some(item),
+            _ => None,
+        })
+        .collect();
+    if !local_items.is_empty() {
+        let bindings = collect_item_use_bindings(local_items.iter().copied());
+        scope.apply_bindings(&bindings, None);
+    }
+    for stmt in &block.stmts {
+        if let syn::Stmt::Item(item) = stmt
+            && item_uses_verin(item, &scope)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn item_uses_verin(item: &syn::Item, scope: &VerinScope) -> bool {
+    match item {
+        syn::Item::Struct(s) => attrs_use_verin(&s.attrs, scope),
+        syn::Item::Enum(e) => attrs_use_verin(&e.attrs, scope),
+        syn::Item::Union(u) => attrs_use_verin(&u.attrs, scope),
+        syn::Item::Type(t) => attrs_use_verin(&t.attrs, scope),
+        syn::Item::Const(c) => attrs_use_verin(&c.attrs, scope),
+        syn::Item::Static(s) => attrs_use_verin(&s.attrs, scope),
+        syn::Item::Fn(f) => attrs_use_verin(&f.attrs, scope) || block_uses_verin(&f.block, scope),
+        syn::Item::Mod(m) => {
+            if attrs_use_verin(&m.attrs, scope) {
+                return true;
+            }
+            if let Some((_, mod_items)) = &m.content {
+                let mut child_scope = VerinScope::root();
+                let bindings = collect_item_use_bindings(mod_items.iter());
+                child_scope.apply_bindings(&bindings, Some(scope));
+                return items_use_verin(mod_items, &child_scope);
+            }
+            false
+        }
+        syn::Item::Impl(imp) => {
+            attrs_use_verin(&imp.attrs, scope)
+                || imp.items.iter().any(|impl_item| match impl_item {
+                    syn::ImplItem::Fn(f) => {
+                        attrs_use_verin(&f.attrs, scope) || block_uses_verin(&f.block, scope)
+                    }
+                    syn::ImplItem::Const(c) => attrs_use_verin(&c.attrs, scope),
+                    syn::ImplItem::Type(t) => attrs_use_verin(&t.attrs, scope),
+                    _ => false,
+                })
+        }
+        syn::Item::Trait(tr) => {
+            attrs_use_verin(&tr.attrs, scope)
+                || tr.items.iter().any(|trait_item| match trait_item {
+                    syn::TraitItem::Fn(f) => {
+                        attrs_use_verin(&f.attrs, scope)
+                            || f.default.as_ref().is_some_and(|b| block_uses_verin(b, scope))
+                    }
+                    syn::TraitItem::Const(c) => attrs_use_verin(&c.attrs, scope),
+                    syn::TraitItem::Type(t) => attrs_use_verin(&t.attrs, scope),
+                    _ => false,
+                })
+        }
+        _ => false,
+    }
+}
+
+fn source_uses_verin_macros(source: &str) -> Result<bool, String> {
+    let parsed = syn::parse_file(source).map_err(|err| err.to_string())?;
+    let mut root_scope = VerinScope::root();
+    let bindings = collect_item_use_bindings(parsed.items.iter());
+    root_scope.apply_bindings(&bindings, None);
+    Ok(attrs_use_verin(&parsed.attrs, &root_scope) || items_use_verin(&parsed.items, &root_scope))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct UseBinding {
@@ -1434,43 +1828,6 @@ fn collect_use_bindings(tokens: &[RustToken]) -> Vec<UseBinding> {
     bindings
 }
 
-fn collect_verin_aliases(bindings: &[UseBinding]) -> (BTreeSet<String>, BTreeSet<String>) {
-    let mut crate_aliases: BTreeSet<String> = BTreeSet::from(["verin".to_owned()]);
-    let mut attr_aliases: BTreeSet<String> = BTreeSet::new();
-
-    loop {
-        let prev = (crate_aliases.len(), attr_aliases.len());
-        for binding in bindings {
-            match binding.path.as_slice() {
-                [root] if crate_aliases.contains(root) => match &binding.local_name {
-                    Some(alias) => {
-                        crate_aliases.insert(alias.clone());
-                    }
-                    None => {
-                        for &macro_name in VERIN_ATTR_MACROS {
-                            attr_aliases.insert(macro_name.to_owned());
-                        }
-                    }
-                },
-                [root, item]
-                    if crate_aliases.contains(root)
-                        && VERIN_ATTR_MACROS.contains(&item.as_str()) =>
-                {
-                    if let Some(alias) = &binding.local_name {
-                        attr_aliases.insert(alias.clone());
-                    }
-                }
-                _ => {}
-            }
-        }
-        if (crate_aliases.len(), attr_aliases.len()) == prev {
-            break;
-        }
-    }
-
-    (crate_aliases, attr_aliases)
-}
-
 fn find_matching_delimiter(
     tokens: &[RustToken],
     open_idx: usize,
@@ -1493,111 +1850,6 @@ fn find_matching_delimiter(
         idx += 1;
     }
     None
-}
-
-fn split_top_level_commas(tokens: &[RustToken]) -> Vec<&[RustToken]> {
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    let mut paren = 0usize;
-    let mut bracket = 0usize;
-    let mut brace = 0usize;
-    for (idx, token) in tokens.iter().enumerate() {
-        match token.kind {
-            RustTokenKind::Punct(b'(') => paren += 1,
-            RustTokenKind::Punct(b')') => paren = paren.saturating_sub(1),
-            RustTokenKind::Punct(b'[') => bracket += 1,
-            RustTokenKind::Punct(b']') => bracket = bracket.saturating_sub(1),
-            RustTokenKind::Punct(b'{') => brace += 1,
-            RustTokenKind::Punct(b'}') => brace = brace.saturating_sub(1),
-            RustTokenKind::Punct(b',') if paren == 0 && bracket == 0 && brace == 0 => {
-                parts.push(&tokens[start..idx]);
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    if start < tokens.len() {
-        parts.push(&tokens[start..]);
-    }
-    parts
-}
-
-fn attr_tokens_use_verin(
-    tokens: &[RustToken],
-    crate_aliases: &BTreeSet<String>,
-    attr_aliases: &BTreeSet<String>,
-) -> bool {
-    let mut cursor = 0usize;
-    let has_leading_colons = is_double_colon(tokens, cursor);
-    if has_leading_colons {
-        cursor += 2;
-    }
-
-    let mut segments = Vec::new();
-    while let Some(RustToken { kind: RustTokenKind::Ident(seg), .. }) = tokens.get(cursor) {
-        segments.push(seg.as_str());
-        cursor += 1;
-        if is_double_colon(tokens, cursor) {
-            cursor += 2;
-        } else {
-            break;
-        }
-    }
-
-    let direct_match = match segments.as_slice() {
-        [root, item] if VERIN_ATTR_MACROS.contains(item) => {
-            if has_leading_colons {
-                *root == "verin"
-            } else {
-                crate_aliases.contains(*root)
-            }
-        }
-        [item] if !has_leading_colons => attr_aliases.contains(*item),
-        _ => false,
-    };
-    if direct_match {
-        return true;
-    }
-
-    let is_cfg_attr = matches!(segments.as_slice(), ["cfg_attr"] | ["core" | "std", "cfg_attr"]);
-    if is_cfg_attr
-        && matches!(tokens.get(cursor).map(|t| &t.kind), Some(RustTokenKind::Punct(b'(')))
-        && let Some(close_paren) = find_matching_delimiter(tokens, cursor, b'(', b')')
-    {
-        let args = split_top_level_commas(&tokens[(cursor + 1)..close_paren]);
-        return args
-            .iter()
-            .skip(1)
-            .any(|arg| attr_tokens_use_verin(arg, crate_aliases, attr_aliases));
-    }
-
-    false
-}
-
-fn source_uses_verin_macros(source: &str) -> bool {
-    let tokens = tokenize_rust_tokens(source);
-    let bindings = collect_use_bindings(&tokens);
-    let (crate_aliases, attr_aliases) = collect_verin_aliases(&bindings);
-
-    let mut idx = 0usize;
-    while idx < tokens.len() {
-        if matches!(tokens[idx].kind, RustTokenKind::Punct(b'#'))
-            && matches!(tokens.get(idx + 1).map(|t| &t.kind), Some(RustTokenKind::Punct(b'[')))
-            && let Some(close_bracket) = find_matching_delimiter(&tokens, idx + 1, b'[', b']')
-        {
-            if attr_tokens_use_verin(
-                &tokens[(idx + 2)..close_bracket],
-                &crate_aliases,
-                &attr_aliases,
-            ) {
-                return true;
-            }
-            idx = close_bracket + 1;
-            continue;
-        }
-        idx += 1;
-    }
-    false
 }
 
 /// Enforce that every manual generic `impl<...> ... JsonSchema for ...` in
@@ -2706,11 +2958,20 @@ Ignore `[fake](missing.md)`.
                 "extern crate verin as v;\n#[v::closed_set]\npub enum E { A }\n",
             ),
             ("cfg_attr", "#[cfg_attr(all(), verin::domain(1..=7))]\npub struct Count(u8);\n"),
+            ("prelude_glob", "use verin::prelude::*;\n#[domain(1..=7)]\npub struct Count(u8);\n"),
+            ("prelude_qualified", "#[verin::prelude::domain(1..=7)]\npub struct Count(u8);\n"),
+            ("prelude_model", "use verin::prelude as vp;\n#[vp::model]\npub struct M { x: u8 }\n"),
+            ("raw_ident_attr", "#[verin::r#domain(1..=7)]\npub struct Count(u8);\n"),
+            (
+                "nested_mod_super_use",
+                "use verin::domain as bounded;\nmod inner { use super::bounded; #[bounded(1..=7)] pub struct Count(u8); }\n",
+            ),
         ];
 
         for (label, src) in detected_cases {
-            assert!(
+            assert_eq!(
                 super::source_uses_verin_macros(src),
+                Ok(true),
                 "expected `{label}` to be detected as using verin macros"
             );
             let dir = TempDir::new(&format!("verin-ctrl-{label}"))?;
@@ -2722,7 +2983,8 @@ Ignore `[fake](missing.md)`.
             );
         }
 
-        // 5-7 (+ raw strings, line comments, unrelated imports): Inert mentions MUST pass.
+        // 5-7 (+ raw strings, line comments, unrelated imports, module-scoped aliases):
+        // Inert mentions MUST pass.
         let inert_cases = [
             ("block_comment", "/* #[verin::domain(1..=7)] */\npub struct Plain;\n"),
             (
@@ -2744,11 +3006,16 @@ Ignore `[fake](missing.md)`.
                 "use other::verin::domain;\n#[domain(1..=7)]\npub struct Plain;\n",
             ),
             ("unimported_bare_attr", "#[domain(1..=7)]\npub struct Plain;\n"),
+            (
+                "submodule_reexport_does_not_leak_to_root",
+                "pub mod exports { pub use verin::domain as test; }\n#[test]\nfn plain_test() {}\n",
+            ),
         ];
 
         for (label, src) in inert_cases {
-            assert!(
-                !super::source_uses_verin_macros(src),
+            assert_eq!(
+                super::source_uses_verin_macros(src),
+                Ok(false),
                 "expected `{label}` to NOT false-positive as using verin macros"
             );
             let dir = TempDir::new(&format!("verin-inert-{label}"))?;
