@@ -605,8 +605,17 @@ fn is_python_extension(path: &Path) -> bool {
     })
 }
 
+fn strip_matching_quotes(token: &str) -> &str {
+    token
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| token.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(token)
+}
+
 fn is_python_program(token: &str) -> bool {
-    let base = token.rsplit(['/', '\\']).next().unwrap_or(token).to_ascii_lowercase();
+    let unquoted = strip_matching_quotes(token);
+    let base = unquoted.rsplit(['/', '\\']).next().unwrap_or(unquoted).to_ascii_lowercase();
     if let Some(suffix) = base.strip_prefix("python") {
         return suffix.is_empty() || suffix.bytes().all(|b| b.is_ascii_digit() || b == b'.');
     }
@@ -624,9 +633,10 @@ fn has_python_shebang(prefix: &[u8]) -> bool {
         prefix.iter().position(|&b| b == b'\n' || b == b'\r').unwrap_or(prefix.len());
     let first_line = String::from_utf8_lossy(&prefix[2..first_line_end]);
     let mut parts = first_line.split_whitespace();
-    let Some(first) = parts.next() else {
+    let Some(raw_first) = parts.next() else {
         return false;
     };
+    let first = strip_matching_quotes(raw_first);
     if is_python_program(first) {
         return true;
     }
@@ -635,13 +645,23 @@ fn has_python_shebang(prefix: &[u8]) -> bool {
         return false;
     }
     let mut skip_next = false;
-    for token in parts {
+    for raw_token in parts {
+        let token = strip_matching_quotes(raw_token);
         if skip_next {
             skip_next = false;
             continue;
         }
         if matches!(token, "-u" | "--unset" | "-C" | "--chdir") {
             skip_next = true;
+            continue;
+        }
+        if let Some(after_s) = token.strip_prefix("-S")
+            && !after_s.is_empty()
+        {
+            let prog = strip_matching_quotes(after_s);
+            if !prog.starts_with('-') && !prog.contains('=') {
+                return is_python_program(prog);
+            }
             continue;
         }
         if token.starts_with('-') || token.contains('=') {
@@ -2273,6 +2293,11 @@ TOTAL                                         600                70    88.33%   
             b"#!/usr/bin/env python\nprint(1)\n".as_slice(),
             b"#!/usr/bin/env python3\n".as_slice(),
             b"#!/usr/bin/env -S python3.12 -u\n".as_slice(),
+            b"#!/usr/bin/env -S \"python3\" -u\n".as_slice(),
+            b"#!/usr/bin/env -S 'python3.12' -u\n".as_slice(),
+            b"#!/usr/bin/env -S \"/usr/bin/python3\" -u\n".as_slice(),
+            b"#!/usr/bin/env -S \"FOO=1\" \"python3\"\n".as_slice(),
+            b"#!/usr/bin/env -Spython3\n".as_slice(),
             b"#!/usr/bin/env -u PYTHONPATH FOO=1 python3\n".as_slice(),
             b"#!/usr/bin/python\n".as_slice(),
             b"#!/usr/bin/python3\n".as_slice(),
@@ -2288,6 +2313,7 @@ TOTAL                                         600                70    88.33%   
 
         for ok in [
             b"#!/usr/bin/env bash\necho hi\n".as_slice(),
+            b"#!/usr/bin/env -S \"bash\" -u\n".as_slice(),
             b"#!/bin/sh\necho python3\n".as_slice(),
             b"#![forbid(unsafe_code)]\n".as_slice(),
             b"#!/usr/bin/env pythonic-tool\n".as_slice(),
