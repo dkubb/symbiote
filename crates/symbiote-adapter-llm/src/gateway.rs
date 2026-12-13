@@ -247,9 +247,9 @@ fn decode_optional_string_field<E: serde::de::Error>(
     field: &'static str,
 ) -> Result<Option<String>, E> {
     match map.remove(field) {
-        None | Some(Value::Null) => Ok(None),
+        None => Ok(None),
         Some(Value::String(text)) => Ok(Some(text)),
-        Some(_) => Err(E::custom(format!("expected string or null for `{field}`"))),
+        Some(_) => Err(E::custom(format!("expected string for `{field}`"))),
     }
 }
 
@@ -345,7 +345,7 @@ impl<'de> serde::Deserialize<'de> for OutputItemDto {
                 let role = decode_optional_string_field(&mut obj, "role")?;
                 let status = decode_optional_string_field(&mut obj, "status")?;
                 let content = match obj.remove("content") {
-                    None | Some(Value::Null) => Vec::new(),
+                    None => Vec::new(),
                     Some(raw_content) => serde_json::from_value::<Vec<ContentPartDto>>(raw_content)
                         .map_err(serde::de::Error::custom)?,
                 };
@@ -875,6 +875,42 @@ mod tests {
                     "expected error decoding {bad_json}"
                 );
             }
+
+            // Explicit JSON null for role, status, or content must fail closed even alongside a valid message.
+            let valid_msg = r#"{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok"}]}"#;
+            for null_msg in [
+                r#"{"type":"message","role":null,"content":[{"type":"output_text","text":"bad"}]}"#,
+                r#"{"type":"message","status":null,"content":[{"type":"output_text","text":"bad"}]}"#,
+                r#"{"type":"message","role":"assistant","status":"completed","content":null}"#,
+            ] {
+                let standalone =
+                    format!(r#"{{"id":"r","status":"completed","output":[{null_msg}]}}"#);
+                assert!(
+                    serde_json::from_str::<ResponsesResponseDto>(&standalone).is_err(),
+                    "expected error decoding standalone explicit-null message: {standalone}"
+                );
+                let paired = format!(
+                    r#"{{"id":"r","status":"completed","output":[{null_msg},{valid_msg}]}}"#
+                );
+                assert!(
+                    serde_json::from_str::<ResponsesResponseDto>(&paired).is_err(),
+                    "expected error decoding explicit-null message alongside valid message: {paired}"
+                );
+            }
+
+            // Minimal proxy fixtures omitting role, status, and content still decode cleanly.
+            let minimal_msg = r#"{"id":"r","status":"completed","output":[{"type":"message"}]}"#;
+            let decoded_minimal = serde_json::from_str::<ResponsesResponseDto>(minimal_msg);
+            assert_eq!(
+                decoded_minimal.as_ref().ok().map(|resp| resp.output.as_slice()),
+                Some(
+                    &[OutputItemDto::Message { role: None, status: None, content: Vec::new() }][..]
+                )
+            );
+            assert_eq!(
+                decoded_minimal.ok().map(|resp| extract_output_text(&resp)),
+                Some(Err(GatewayError::MissingOutputText))
+            );
 
             // Explicit assistant/completed metadata round-trips and unknown primitives pass StrictJsonValue.
             let wire = r#"{"id":"r","status":"completed","meta":{"b":true,"i":-2,"u":5,"f":1.25,"s":"v","n":null,"a":[1]},"output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok"}]}],"error":{"code":"c","message":"m","extra":1}}"#;
