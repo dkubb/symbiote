@@ -2304,6 +2304,33 @@ fn impl_has_unconditional_schema_id(item_impl: &syn::ItemImpl) -> bool {
     })
 }
 
+struct JsonSchemaExprVisitor<'a> {
+    scope: &'a JsonSchemaScope,
+    found_line: Option<usize>,
+}
+
+impl<'ast> syn::visit::Visit<'ast> for JsonSchemaExprVisitor<'_> {
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        if self.found_line.is_some() {
+            return;
+        }
+        self.found_line = find_missing_schema_id_in_block(block, self.scope);
+    }
+
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        if self.found_line.is_some() {
+            return;
+        }
+        self.found_line = find_missing_schema_id_in_items(std::slice::from_ref(item), self.scope);
+    }
+}
+
+fn find_missing_schema_id_in_expr(expr: &syn::Expr, scope: &JsonSchemaScope) -> Option<usize> {
+    let mut visitor = JsonSchemaExprVisitor { scope, found_line: None };
+    syn::visit::visit_expr(&mut visitor, expr);
+    visitor.found_line
+}
+
 fn find_missing_schema_id_in_items(items: &[syn::Item], scope: &JsonSchemaScope) -> Option<usize> {
     for item in items {
         match item {
@@ -2319,10 +2346,41 @@ fn find_missing_schema_id_in_items(items: &[syn::Item], scope: &JsonSchemaScope)
                     return Some(item_impl.impl_token.span.start().line);
                 }
                 for impl_item in &item_impl.items {
-                    if let syn::ImplItem::Fn(method) = impl_item
-                        && let Some(line) = find_missing_schema_id_in_block(&method.block, scope)
-                    {
-                        return Some(line);
+                    match impl_item {
+                        syn::ImplItem::Fn(method) => {
+                            if let Some(line) =
+                                find_missing_schema_id_in_block(&method.block, scope)
+                            {
+                                return Some(line);
+                            }
+                        }
+                        syn::ImplItem::Const(c) => {
+                            if let Some(line) = find_missing_schema_id_in_expr(&c.expr, scope) {
+                                return Some(line);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            syn::Item::Trait(item_trait) => {
+                for trait_item in &item_trait.items {
+                    match trait_item {
+                        syn::TraitItem::Fn(method) => {
+                            if let Some(body) = &method.default
+                                && let Some(line) = find_missing_schema_id_in_block(body, scope)
+                            {
+                                return Some(line);
+                            }
+                        }
+                        syn::TraitItem::Const(c) => {
+                            if let Some((_, expr)) = &c.default
+                                && let Some(line) = find_missing_schema_id_in_expr(expr, scope)
+                            {
+                                return Some(line);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -2336,6 +2394,16 @@ fn find_missing_schema_id_in_items(items: &[syn::Item], scope: &JsonSchemaScope)
             }
             syn::Item::Fn(item_fn) => {
                 if let Some(line) = find_missing_schema_id_in_block(&item_fn.block, scope) {
+                    return Some(line);
+                }
+            }
+            syn::Item::Const(item_const) => {
+                if let Some(line) = find_missing_schema_id_in_expr(&item_const.expr, scope) {
+                    return Some(line);
+                }
+            }
+            syn::Item::Static(item_static) => {
+                if let Some(line) = find_missing_schema_id_in_expr(&item_static.expr, scope) {
                     return Some(line);
                 }
             }
@@ -2357,17 +2425,47 @@ fn find_missing_schema_id_in_block(
             _ => None,
         })
         .collect();
-    if local_items.is_empty() {
-        return None;
-    }
     let mut scope = enclosing.clone();
-    let bindings = collect_item_use_bindings(local_items.iter().copied());
-    scope.apply_bindings(&bindings, None);
+    if !local_items.is_empty() {
+        let bindings = collect_item_use_bindings(local_items.iter().copied());
+        scope.apply_bindings(&bindings, None);
+        for item in &local_items {
+            if let syn::Item::Mod(m) = item
+                && let Some((_, mod_items)) = &m.content
+            {
+                let (_, child_exports) = build_json_schema_scope(mod_items, Some(&scope));
+                scope.modules.insert(unraw_ident(&m.ident), child_exports);
+            }
+        }
+        scope.apply_bindings(&bindings, None);
+    }
     for stmt in &block.stmts {
-        if let syn::Stmt::Item(item) = stmt
-            && let Some(line) = find_missing_schema_id_in_items(std::slice::from_ref(item), &scope)
-        {
-            return Some(line);
+        match stmt {
+            syn::Stmt::Item(item) => {
+                if let Some(line) =
+                    find_missing_schema_id_in_items(std::slice::from_ref(item), &scope)
+                {
+                    return Some(line);
+                }
+            }
+            syn::Stmt::Local(local) => {
+                if let Some(init) = &local.init {
+                    if let Some(line) = find_missing_schema_id_in_expr(&init.expr, &scope) {
+                        return Some(line);
+                    }
+                    if let Some((_, diverge)) = &init.diverge
+                        && let Some(line) = find_missing_schema_id_in_expr(diverge, &scope)
+                    {
+                        return Some(line);
+                    }
+                }
+            }
+            syn::Stmt::Expr(expr, _) => {
+                if let Some(line) = find_missing_schema_id_in_expr(expr, &scope) {
+                    return Some(line);
+                }
+            }
+            syn::Stmt::Macro(_) => {}
         }
     }
     None
@@ -3778,6 +3876,51 @@ Ignore `[fake](missing.md)`.
             super::find_generic_json_schema_impl_missing_schema_id(glob_reexport),
             Ok(Some(4))
         );
+    }
+
+    #[test]
+    fn generic_json_schema_id_ratchet_walks_const_and_static_initializers() {
+        let const_anon_bad = "
+            const _: () = {
+                impl<T> schemars::JsonSchema for Hidden<T> {
+                    fn schema_name() -> Cow<'static, str> { Cow::Borrowed(\"Hidden\") }
+                }
+            };
+        ";
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(const_anon_bad),
+            Ok(Some(3))
+        );
+
+        let static_bad = "
+            static INIT: () = {
+                use schemars::JsonSchema as JS;
+                impl<const N: usize> JS for StaticBuf<N> {}
+            };
+        ";
+        assert_eq!(super::find_generic_json_schema_impl_missing_schema_id(static_bad), Ok(Some(4)));
+
+        let impl_const_bad = "
+            struct Host;
+            impl Host {
+                const _: () = {
+                    impl<T> schemars::JsonSchema for Nested<T> {}
+                };
+            }
+        ";
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(impl_const_bad),
+            Ok(Some(5))
+        );
+
+        let const_anon_ok = "
+            const _: () = {
+                impl<T> schemars::JsonSchema for Hidden<T> {
+                    fn schema_id() -> Cow<'static, str> { Cow::Borrowed(\"Hidden\") }
+                }
+            };
+        ";
+        assert_eq!(super::find_generic_json_schema_impl_missing_schema_id(const_anon_ok), Ok(None));
     }
 
     #[test]
