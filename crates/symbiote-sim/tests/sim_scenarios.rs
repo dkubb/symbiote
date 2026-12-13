@@ -744,6 +744,7 @@ fn sim_16_parametric_generated_worlds_preserve_differential_policy_and_confluenc
 fn sim_17_plan_to_petri_chaos_compiles_and_converges_across_filters_and_capacities() {
     let mut saw_fork = false;
     let mut saw_join = false;
+    let mut total_control_ports = 0usize;
     let mut total_yaml_faults = 0usize;
     let mut total_graph_faults = 0usize;
     let mut total_crashes = 0usize;
@@ -757,6 +758,7 @@ fn sim_17_plan_to_petri_chaos_compiles_and_converges_across_filters_and_capaciti
             assert!(r.confluence_trials_passed >= 14);
             saw_fork |= r.has_plan_fork;
             saw_join |= r.has_plan_join;
+            total_control_ports += r.control_ports;
             total_yaml_faults += r.yaml_faults_rejected;
             total_graph_faults += r.graph_faults_rejected;
             total_crashes += r.crashes_recovered;
@@ -765,6 +767,7 @@ fn sim_17_plan_to_petri_chaos_compiles_and_converges_across_filters_and_capaciti
 
     assert!(saw_fork);
     assert!(saw_join);
+    assert!(total_control_ports > 0);
     assert!(total_yaml_faults >= 384);
     assert_eq!(total_graph_faults, 96);
     assert!(total_crashes > 0);

@@ -5,18 +5,20 @@
 
 use core::fmt::Write as _;
 use core::str::FromStr;
+use std::collections::{BTreeMap, BTreeSet};
 
 use symbiote_atlas::InMemoryPatternCatalog;
-use symbiote_context::{Context, ContextStore};
-use symbiote_kernel::{CapabilityId, Fact, SessionId};
-use symbiote_petri::GuardTag;
+use symbiote_context::{Context, ContextId, ContextStore};
+use symbiote_kernel::{CapabilityId, Fact, JobId, SessionId};
+use symbiote_petri::{GuardTag, InputPort, PortKind, TransitionId};
 use symbiote_plan::{
     CompileError, CompiledPlan, PlanFilter, PlanStepKind, PlanTask, PlanYaml, TaskAssignee,
     TaskBranch, TaskDescription, TaskGraph, TaskId, TaskStatus, TaskTitle, TaskWorktreePath,
-    parse_plan_yaml,
+    classify_dependency_ports, parse_plan_yaml,
 };
 use symbiote_runtime::{
-    Coordinator, DeterministicEnv, EventLogStore, RuntimeError, TickKind, TickOutcome,
+    Coordinator, DeterministicEnv, EventLogSnapshot, EventLogStore, RuntimeError, TickKind,
+    TickOutcome,
 };
 use symbiote_scheduler::{
     CapabilityPriorityRanker, Capacity, CausalFifoRanker, Ranker, SchedulerPolicy,
@@ -52,6 +54,8 @@ pub struct PlanChaosReport {
     pub has_plan_fork: bool,
     /// Whether the compiled `WorkflowNet` inserted synthetic `PlanJoin`.
     pub has_plan_join: bool,
+    /// Count of transitively redundant dependency edges lowered to `PortKind::Control`.
+    pub control_ports: usize,
     /// Total `Coordinator::tick` calls executed during the bimodal chaos run.
     pub ticks: usize,
     /// Mid-flight `Coordinator::recover` crashes survived.
@@ -468,6 +472,18 @@ fn fuzz_hostile_yaml_and_graphs(seed: u64, valid_yaml: &str) -> (usize, usize) {
     (yaml_rejected, graph_rejected)
 }
 
+fn count_control_ports(compiled: &CompiledPlan) -> usize {
+    compiled
+        .task_order()
+        .iter()
+        .filter_map(|task_id| compiled.binding_for_task(task_id))
+        .filter_map(|binding| compiled.workflow().net().transition(binding.transition_id()))
+        .map(|transition| {
+            transition.inputs().iter().filter(|port| port.kind() == PortKind::Control).count()
+        })
+        .sum()
+}
+
 fn verify_compiled_plan_metadata(graph: &TaskGraph, compiled: &CompiledPlan) -> bool {
     let filtered = graph.filter(compiled.filter());
     if filtered.len() != compiled.task_order().len() {
@@ -476,23 +492,189 @@ fn verify_compiled_plan_metadata(graph: &TaskGraph, compiled: &CompiledPlan) -> 
     if filtered.compiled_budget().is_none() {
         return false;
     }
+    let filtered_deps: BTreeMap<&TaskId, Vec<TaskId>> =
+        filtered.tasks().iter().map(|task| (task.id(), task.depends_on().to_vec())).collect();
+    let index_by_id: BTreeMap<&TaskId, usize> =
+        compiled.task_order().iter().enumerate().map(|(idx, id)| (id, idx)).collect();
+    let mut edges = Vec::new();
+    for (dst_idx, task_id) in compiled.task_order().iter().enumerate() {
+        let Some(binding) = compiled.binding_for_task(task_id) else {
+            return false;
+        };
+        if compiled.binding(binding.capability_id()) != Some(binding)
+            || compiled.binding_for_transition(binding.transition_id()) != Some(binding)
+            || binding.kind() != PlanStepKind::Task
+            || filtered_deps.get(task_id).map(Vec::as_slice) != Some(binding.depends_on())
+        {
+            return false;
+        }
+        for dep_id in binding.depends_on() {
+            let Some(&src_idx) = index_by_id.get(dep_id) else {
+                return false;
+            };
+            edges.push((src_idx, dst_idx));
+        }
+    }
+    let Some(expected_kinds) = classify_dependency_ports(compiled.task_order().len(), &edges)
+    else {
+        return false;
+    };
+    let mut edge_cursor = 0usize;
     for task_id in compiled.task_order() {
         let Some(binding) = compiled.binding_for_task(task_id) else {
             return false;
         };
-        if compiled.binding(binding.capability_id()) != Some(binding) {
+        let Some(transition) = compiled.workflow().net().transition(binding.transition_id()) else {
             return false;
-        }
-        if compiled.binding_for_transition(binding.transition_id()) != Some(binding) {
-            return false;
-        }
-        if binding.kind() != PlanStepKind::Task {
-            return false;
+        };
+        let actual_kinds: Vec<PortKind> = transition.inputs().iter().map(InputPort::kind).collect();
+        let deps_len = binding.depends_on().len();
+        if deps_len == 0 {
+            if actual_kinds != [PortKind::Dependency] {
+                return false;
+            }
+        } else {
+            let next_cursor = edge_cursor + deps_len;
+            if next_cursor > expected_kinds.len()
+                || actual_kinds != expected_kinds[edge_cursor..next_cursor]
+                || !actual_kinds.contains(&PortKind::Dependency)
+            {
+                return false;
+            }
+            edge_cursor = next_cursor;
         }
     }
-    true
+    edge_cursor == expected_kinds.len()
 }
 
+fn task_output_labels(task_id: &TaskId, task_outputs: usize) -> Vec<String> {
+    if task_outputs == 1 {
+        vec![format!("task:{}", task_id.as_str())]
+    } else {
+        (0..task_outputs).map(|idx| format!("task:{}:{idx}", task_id.as_str())).collect()
+    }
+}
+
+fn verify_final_context_retention(
+    compiled: &CompiledPlan,
+    final_context_items: &[String],
+    task_outputs: usize,
+) -> Result<(), OracleError> {
+    let synthetic_count = compiled.bindings().len().saturating_sub(compiled.task_order().len());
+    let expected_final_len = 1 + compiled.task_order().len() * task_outputs + synthetic_count;
+    let final_unique: BTreeSet<&str> = final_context_items.iter().map(String::as_str).collect();
+    if final_context_items.len() != expected_final_len
+        || final_unique.len() != final_context_items.len()
+        || !final_unique.contains("plan-root")
+    {
+        return Err(OracleError::StateMismatch { field: "plan_final_context_exact_retention" });
+    }
+    for binding in compiled.bindings().values() {
+        if let Some(task_id) = binding.task_id() {
+            for label in task_output_labels(task_id, task_outputs) {
+                if !final_unique.contains(label.as_str()) {
+                    return Err(OracleError::StateMismatch {
+                        field: "plan_final_context_missing_task",
+                    });
+                }
+            }
+        } else {
+            let synth_label = format!("synth:{}", binding.kind().as_str());
+            if !final_unique.contains(synth_label.as_str()) {
+                return Err(OracleError::StateMismatch {
+                    field: "plan_final_context_missing_synth",
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_causal_and_context_retention(
+    compiled: &CompiledPlan,
+    snapshot: &EventLogSnapshot,
+    contexts: &ContextStore<String>,
+    final_context_items: &[String],
+    task_outputs: usize,
+) -> Result<(), OracleError> {
+    let mut created: BTreeMap<JobId, (usize, TransitionId)> = BTreeMap::new();
+    let mut succeeded_tasks: BTreeMap<&TaskId, (usize, usize, ContextId)> = BTreeMap::new();
+
+    for (pos, event) in snapshot.accepted.iter().enumerate() {
+        match event.payload() {
+            Fact::JobCreated { job, transition, .. } => {
+                created.insert(*job, (pos, *transition));
+            }
+            Fact::JobRetried { superseded, replacement, .. } => {
+                let Some(&entry) = created.get(superseded) else {
+                    return Err(OracleError::StateMismatch {
+                        field: "plan_retried_superseded_missing",
+                    });
+                };
+                created.insert(*replacement, entry);
+            }
+            Fact::JobSucceeded { job, output_context_id, .. } => {
+                let Some(&(created_pos, transition)) = created.get(job) else {
+                    return Err(OracleError::StateMismatch { field: "plan_job_created_missing" });
+                };
+                if let Some(binding) = compiled.binding_for_transition(transition)
+                    && let Some(task_id) = binding.task_id()
+                    && succeeded_tasks
+                        .insert(task_id, (created_pos, pos, *output_context_id))
+                        .is_some()
+                {
+                    return Err(OracleError::StateMismatch { field: "plan_task_succeeded_twice" });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if succeeded_tasks.len() != compiled.task_order().len() {
+        return Err(OracleError::StateMismatch { field: "plan_task_completion_count" });
+    }
+
+    for task_id in compiled.task_order() {
+        let Some(&(task_created_pos, _, out_ctx_id)) = succeeded_tasks.get(task_id) else {
+            return Err(OracleError::StateMismatch { field: "plan_task_missing_success" });
+        };
+        let Some(out_ctx) = contexts.get(out_ctx_id) else {
+            return Err(OracleError::StateMismatch { field: "plan_task_output_context_missing" });
+        };
+        let items = out_ctx.items();
+        let own_labels = task_output_labels(task_id, task_outputs);
+        if items.len() < own_labels.len() || items[items.len() - own_labels.len()..] != own_labels {
+            return Err(OracleError::StateMismatch { field: "plan_task_output_suffix" });
+        }
+        let input_items = &items[..items.len() - own_labels.len()];
+        let input_unique: BTreeSet<&str> = input_items.iter().map(String::as_str).collect();
+        if input_unique.len() != input_items.len() {
+            return Err(OracleError::StateMismatch { field: "plan_task_input_duplicate_items" });
+        }
+        let Some(binding) = compiled.binding_for_task(task_id) else {
+            return Err(OracleError::StateMismatch { field: "plan_task_binding_missing" });
+        };
+        for dep_id in binding.depends_on() {
+            let Some(&(_, dep_succ_pos, _)) = succeeded_tasks.get(dep_id) else {
+                return Err(OracleError::StateMismatch { field: "plan_dep_missing_success" });
+            };
+            if dep_succ_pos >= task_created_pos {
+                return Err(OracleError::StateMismatch { field: "plan_dep_causal_order" });
+            }
+            for label in task_output_labels(dep_id, task_outputs) {
+                if !input_unique.contains(label.as_str()) {
+                    return Err(OracleError::StateMismatch {
+                        field: "plan_dep_context_not_retained",
+                    });
+                }
+            }
+        }
+    }
+
+    verify_final_context_retention(compiled, final_context_items, task_outputs)
+}
+
+#[derive(Debug)]
 struct PlanRunMetrics {
     ticks: usize,
     crashes_recovered: usize,
@@ -508,17 +690,21 @@ fn build_plan_worker(
     profile: FaultProfile,
     hostile_pct: Percent,
     clean: bool,
+    task_outputs: usize,
 ) -> SimWorker {
     let mut worker = SimWorker::new(SimSeed(seed), profile);
     if !clean {
         worker = worker.with_variable_latency(true).with_hostile_report_pct(hostile_pct);
     }
     for (&cap, binding) in compiled.bindings() {
-        let label = match binding.task_id() {
-            Some(tid) => format!("task:{}", tid.as_str()),
-            None => format!("synth:{}", binding.kind().as_str()),
+        let behavior = match binding.task_id() {
+            Some(tid) => CapabilityBehavior {
+                context_delta: task_output_labels(tid, task_outputs),
+                ..CapabilityBehavior::ok(String::new())
+            },
+            None => CapabilityBehavior::ok(format!("synth:{}", binding.kind().as_str())),
         };
-        let _ = worker.register_capability(cap, CapabilityBehavior::ok(label));
+        let _ = worker.register_capability(cap, behavior);
     }
     worker
 }
@@ -533,10 +719,12 @@ type PlanCoordinator<R> = Coordinator<
 >;
 
 fn finalize_plan_run<R: Ranker>(
+    compiled: &CompiledPlan,
     coord: &PlanCoordinator<R>,
     exit_tokens: &[symbiote_kernel::KernelToken],
     seed: u64,
     clean: bool,
+    task_outputs: usize,
     metrics: &PlanRunMetrics,
 ) -> Result<PlanRunMetrics, SimError> {
     let snapshot =
@@ -553,6 +741,14 @@ fn finalize_plan_run<R: Ranker>(
         .first()
         .and_then(|tok| coord.contexts().get(*tok.data()))
         .map_or_default(|c| c.items().to_vec());
+    verify_causal_and_context_retention(
+        compiled,
+        &snapshot,
+        coord.contexts(),
+        &final_context_items,
+        task_outputs,
+    )
+    .map_err(SimError::Oracle)?;
     Ok(PlanRunMetrics {
         ticks: metrics.ticks,
         crashes_recovered: metrics.crashes_recovered,
@@ -587,25 +783,60 @@ fn recover_plan_coord<R: Ranker + Clone>(
     Ok(recovered)
 }
 
-fn execute_compiled_plan<R: Ranker + Clone>(
-    compiled: &CompiledPlan,
+struct PlanRunOptions {
     seed: u64,
     capacity: Capacity,
-    ranker: &R,
     profile: FaultProfile,
     hostile_pct: Percent,
     clean: bool,
+    task_outputs: usize,
+}
+
+fn handle_retry_evidence<R: Ranker>(
+    coord: &mut PlanCoordinator<R>,
+    job: JobId,
+    evidence_event: symbiote_event_log::EventId,
+    capacity: Capacity,
+    store_faults_recovered: &mut usize,
+) -> Result<(), SimError> {
+    let retried = retry_store_write(
+        coord,
+        |c| c.retry_job(job, evidence_event),
+        |c| {
+            check_step_invariants_with_contexts(&c.view(), c.contexts(), capacity)?;
+            check_store_parity(&c.view(), c.store())
+        },
+        store_faults_recovered,
+    )?;
+    if let Fact::JobRetried { superseded, .. } = retried.payload() {
+        coord.worker_mut().notify_job_retried(*superseded);
+    }
+    check_step_invariants_with_contexts(&coord.view(), coord.contexts(), capacity)
+        .map_err(SimError::Oracle)?;
+    check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)
+}
+
+fn execute_compiled_plan<R: Ranker + Clone>(
+    compiled: &CompiledPlan,
+    ranker: &R,
+    opts: &PlanRunOptions,
 ) -> Result<PlanRunMetrics, SimError> {
-    let fault_pct = if clean { Percent::ZERO } else { profile.store_fault_pct };
-    let store = FaultyEventLogStore::new(SimSeed(seed ^ 0xa54f_f53a_5f1d_36f1), fault_pct);
-    let worker =
-        build_plan_worker(compiled, seed ^ 0x94d0_49bb_1331_11eb, profile, hostile_pct, clean);
+    let fault_pct = if opts.clean { Percent::ZERO } else { opts.profile.store_fault_pct };
+    let store = FaultyEventLogStore::new(SimSeed(opts.seed ^ 0xa54f_f53a_5f1d_36f1), fault_pct);
+    let worker = build_plan_worker(
+        compiled,
+        opts.seed ^ 0x94d0_49bb_1331_11eb,
+        opts.profile,
+        opts.hostile_pct,
+        opts.clean,
+        opts.task_outputs,
+    );
     let mut coord = Coordinator::new(
         store,
         InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
         worker,
         DeterministicEnv::new(),
-        SchedulerPolicy::new(capacity, ranker.clone()),
+        SchedulerPolicy::new(opts.capacity, ranker.clone()),
         ContextStore::new(),
     );
     let init = Context::try_new(vec!["plan-root".to_owned()]).unwrap_or_default();
@@ -623,15 +854,15 @@ fn execute_compiled_plan<R: Ranker + Clone>(
         compiled.workflow().clone(),
         init,
         GuardTag::const_new::<1>(),
-        capacity,
+        opts.capacity,
         &mut metrics.store_faults_recovered,
     )?;
 
-    let mut rng = SimRng::from_u64(seed ^ 0x369d_ea0f_31a5_3f85);
+    let mut rng = SimRng::from_u64(opts.seed ^ 0x369d_ea0f_31a5_3f85);
     while metrics.ticks < MAX_PLAN_TICKS {
         let Some(outcome) = step_tick_with_store_parity(
             &mut coord,
-            capacity,
+            opts.capacity,
             &mut metrics.ticks,
             &mut metrics.store_faults_recovered,
         )?
@@ -641,25 +872,25 @@ fn execute_compiled_plan<R: Ranker + Clone>(
 
         match outcome {
             TickOutcome::Completed(exit_tokens) => {
-                return finalize_plan_run(&coord, &exit_tokens, seed, clean, &metrics);
+                return finalize_plan_run(
+                    compiled,
+                    &coord,
+                    &exit_tokens,
+                    opts.seed,
+                    opts.clean,
+                    opts.task_outputs,
+                    &metrics,
+                );
             }
             TickOutcome::Progressed(accepted) => {
                 if let Fact::RetryEvidenceRecorded { job, .. } = accepted.payload().clone() {
-                    let retried = retry_store_write(
+                    handle_retry_evidence(
                         &mut coord,
-                        |c| c.retry_job(job, accepted.id()),
-                        |c| {
-                            check_step_invariants_with_contexts(&c.view(), c.contexts(), capacity)?;
-                            check_store_parity(&c.view(), c.store())
-                        },
+                        job,
+                        accepted.id(),
+                        opts.capacity,
                         &mut metrics.store_faults_recovered,
                     )?;
-                    if let Fact::JobRetried { superseded, .. } = retried.payload() {
-                        coord.worker_mut().notify_job_retried(*superseded);
-                    }
-                    check_step_invariants_with_contexts(&coord.view(), coord.contexts(), capacity)
-                        .map_err(SimError::Oracle)?;
-                    check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
                 }
             }
             TickOutcome::ReportRefused { .. } => {
@@ -673,16 +904,43 @@ fn execute_compiled_plan<R: Ranker + Clone>(
             }
         }
 
-        if !clean
+        if !opts.clean
             && metrics.crashes_recovered < MAX_PLAN_CRASHES
-            && rng.chance_percent(profile.crash_recover_pct.as_u8())
+            && rng.chance_percent(opts.profile.crash_recover_pct.as_u8())
         {
-            coord = recover_plan_coord(coord, capacity, ranker)?;
+            coord = recover_plan_coord(coord, opts.capacity, ranker)?;
             metrics.crashes_recovered += 1;
         }
     }
 
     Err(SimError::TickBudgetExceeded { limit: MAX_PLAN_TICKS })
+}
+
+fn compile_random_plan_subgraph(
+    parsed: &TaskGraph,
+    rng: &mut SimRng,
+) -> Result<(PlanFilter, CompiledPlan), SimError> {
+    let preferred_filter = match rng.next_usize_below(3) {
+        0 => PlanFilter::All,
+        1 => PlanFilter::Runnable,
+        _ => PlanFilter::PendingOnly,
+    };
+    let (filter, compiled) = match parsed.compile(preferred_filter) {
+        Ok(plan) => (preferred_filter, plan),
+        Err(CompileError::EmptySubgraph { .. }) => (
+            PlanFilter::All,
+            parsed.compile(PlanFilter::All).map_err(|_| {
+                SimError::Oracle(OracleError::StateMismatch { field: "plan_compile_all" })
+            })?,
+        ),
+        Err(_) => {
+            return Err(SimError::Oracle(OracleError::StateMismatch { field: "plan_compile" }));
+        }
+    };
+    if !verify_compiled_plan_metadata(parsed, &compiled) {
+        return Err(SimError::Oracle(OracleError::StateMismatch { field: "plan_metadata" }));
+    }
+    Ok((filter, compiled))
 }
 
 /// Generate a random acyclic `TaskGraph`, round-trip it through `dag-chart` YAML
@@ -719,26 +977,7 @@ pub fn run_plan_to_petri_chaos(seed: u64) -> Result<PlanChaosReport, SimError> {
         fuzz_hostile_yaml_and_graphs(seed, &yaml_text);
 
     let mut rng = SimRng::from_u64(seed ^ 0x6a09_e667_f3bc_c908);
-    let preferred_filter = match rng.next_usize_below(3) {
-        0 => PlanFilter::All,
-        1 => PlanFilter::Runnable,
-        _ => PlanFilter::PendingOnly,
-    };
-    let (filter, compiled) = match parsed.compile(preferred_filter) {
-        Ok(plan) => (preferred_filter, plan),
-        Err(CompileError::EmptySubgraph { .. }) => (
-            PlanFilter::All,
-            parsed.compile(PlanFilter::All).map_err(|_| {
-                SimError::Oracle(OracleError::StateMismatch { field: "plan_compile_all" })
-            })?,
-        ),
-        Err(_) => {
-            return Err(SimError::Oracle(OracleError::StateMismatch { field: "plan_compile" }));
-        }
-    };
-    if !verify_compiled_plan_metadata(&parsed, &compiled) {
-        return Err(SimError::Oracle(OracleError::StateMismatch { field: "plan_metadata" }));
-    }
+    let (filter, compiled) = compile_random_plan_subgraph(&parsed, &mut rng)?;
 
     let profile = FaultProfile::sample_bimodal(&mut rng);
     let hostile_pct = Percent::sample_bimodal(&mut rng);
@@ -755,21 +994,27 @@ pub fn run_plan_to_petri_chaos(seed: u64) -> Result<PlanChaosReport, SimError> {
 
     let chaos_run = execute_compiled_plan(
         &compiled,
-        seed,
-        chaos_cap,
         &CausalFifoRanker,
-        profile,
-        hostile_pct,
-        false,
+        &PlanRunOptions {
+            seed,
+            capacity: chaos_cap,
+            profile,
+            hostile_pct,
+            clean: false,
+            task_outputs: 1,
+        },
     )?;
     let ref_run = execute_compiled_plan(
         &compiled,
-        seed,
-        ref_cap,
         &CapabilityPriorityRanker,
-        FaultProfile::clean(),
-        Percent::ZERO,
-        true,
+        &PlanRunOptions {
+            seed,
+            capacity: ref_cap,
+            profile: FaultProfile::clean(),
+            hostile_pct: Percent::ZERO,
+            clean: true,
+            task_outputs: 1,
+        },
     )?;
 
     if chaos_run.final_context_items != ref_run.final_context_items {
@@ -785,6 +1030,7 @@ pub fn run_plan_to_petri_chaos(seed: u64) -> Result<PlanChaosReport, SimError> {
         compiled_tasks: compiled.task_order().len(),
         has_plan_fork: compiled.has_plan_fork(),
         has_plan_join: compiled.has_plan_join(),
+        control_ports: count_control_ports(&compiled),
         ticks: chaos_run.ticks,
         crashes_recovered: chaos_run.crashes_recovered,
         store_faults_recovered: chaos_run.store_faults_recovered,
@@ -800,9 +1046,111 @@ pub fn run_plan_to_petri_chaos(seed: u64) -> Result<PlanChaosReport, SimError> {
 
 #[cfg(test)]
 mod tests {
-    use symbiote_plan::PlanFilter;
+    use core::str::FromStr as _;
+    use std::fs;
+    use std::path::PathBuf;
 
-    use super::run_plan_to_petri_chaos;
+    use symbiote_plan::{
+        PlanFilter, PlanTask, PlanYaml, TaskGraph, TaskId, TaskStatus, TaskTitle, parse_plan_yaml,
+    };
+    use symbiote_scheduler::{CapabilityPriorityRanker, Capacity, CausalFifoRanker};
+
+    use super::{
+        PlanRunOptions, count_control_ports, execute_compiled_plan, run_plan_to_petri_chaos,
+        verify_compiled_plan_metadata,
+    };
+    use crate::fault::{FaultProfile, Percent};
+
+    fn make_task(id_num: usize, dep_nums: &[usize]) -> Option<PlanTask> {
+        let id = TaskId::from_str(&format!("T-{id_num:02}")).ok()?;
+        let title = TaskTitle::from_str(&format!("Scale task {id_num}")).ok()?;
+        let mut deps = Vec::with_capacity(dep_nums.len());
+        for &dep in dep_nums {
+            deps.push(TaskId::from_str(&format!("T-{dep:02}")).ok()?);
+        }
+        Some(PlanTask::new(id, title, TaskStatus::Pending).with_depends_on(deps))
+    }
+
+    fn build_sixty_four_task_transitive_multi_diamond() -> Option<TaskGraph> {
+        let mut tasks = Vec::with_capacity(64);
+        tasks.push(make_task(0, &[])?);
+        for stage in 0..21 {
+            let hub = stage * 3;
+            let left = hub + 1;
+            let right = hub + 2;
+            let join = hub + 3;
+            tasks.push(make_task(left, &[hub])?);
+            tasks.push(make_task(right, &[hub])?);
+            tasks.push(make_task(join, &[left, right, hub])?);
+        }
+        TaskGraph::try_new(tasks).ok()
+    }
+
+    fn build_sixty_four_task_overlapping_diamond_ladder() -> Option<TaskGraph> {
+        let mut tasks = Vec::with_capacity(64);
+        tasks.push(make_task(0, &[])?);
+        tasks.push(make_task(1, &[0])?);
+        tasks.push(make_task(2, &[0])?);
+        for step in 1..31 {
+            let prev_left = step * 2 - 1;
+            let prev_right = step * 2;
+            tasks.push(make_task(step * 2 + 1, &[prev_left, prev_right])?);
+            tasks.push(make_task(step * 2 + 2, &[prev_right])?);
+        }
+        tasks.push(make_task(63, &[61, 62])?);
+        TaskGraph::try_new(tasks).ok()
+    }
+
+    fn assert_plan_scales_across_capacities(
+        graph: &TaskGraph,
+        task_outputs: usize,
+        seed: u64,
+    ) -> usize {
+        let compiled_res = graph.compile(PlanFilter::All);
+        assert!(compiled_res.is_ok(), "compile failed: {compiled_res:?}");
+        if let Ok(compiled) = compiled_res {
+            assert!(verify_compiled_plan_metadata(graph, &compiled));
+            let cap1 = execute_compiled_plan(
+                &compiled,
+                &CausalFifoRanker,
+                &PlanRunOptions {
+                    seed,
+                    capacity: Capacity::const_new::<1>(),
+                    profile: FaultProfile::clean(),
+                    hostile_pct: Percent::ZERO,
+                    clean: true,
+                    task_outputs,
+                },
+            );
+            assert!(cap1.is_ok(), "capacity-1 run failed: {cap1:?}");
+            let cap4 = execute_compiled_plan(
+                &compiled,
+                &CapabilityPriorityRanker,
+                &PlanRunOptions {
+                    seed,
+                    capacity: Capacity::const_new::<4>(),
+                    profile: FaultProfile::clean(),
+                    hostile_pct: Percent::ZERO,
+                    clean: true,
+                    task_outputs,
+                },
+            );
+            assert!(cap4.is_ok(), "capacity-4 run failed: {cap4:?}");
+            if let (Ok(run1), Ok(run4)) = (cap1, cap4) {
+                assert_eq!(run1.final_context_items, run4.final_context_items);
+                let synth = compiled.bindings().len() - compiled.task_order().len();
+                assert_eq!(
+                    run1.final_context_items.len(),
+                    1 + compiled.task_order().len() * task_outputs + synth
+                );
+                assert!(run1.confluence_trials_passed >= 4);
+                assert!(run4.confluence_trials_passed >= 4);
+            }
+            count_control_ports(&compiled)
+        } else {
+            0
+        }
+    }
 
     mod run_plan_to_petri_chaos {
         use super::*;
@@ -814,6 +1162,7 @@ mod tests {
             let mut saw_pending = false;
             let mut saw_fork = false;
             let mut saw_join = false;
+            let mut total_control_ports = 0usize;
             let mut total_crashes = 0usize;
             let mut total_store_faults = 0usize;
             let mut total_refused = 0usize;
@@ -838,6 +1187,7 @@ mod tests {
                     if rep.has_plan_join {
                         saw_join = true;
                     }
+                    total_control_ports += rep.control_ports;
                     total_crashes += rep.crashes_recovered;
                     total_store_faults += rep.store_faults_recovered;
                     total_refused += rep.reports_refused;
@@ -849,9 +1199,58 @@ mod tests {
             assert!(saw_pending);
             assert!(saw_fork);
             assert!(saw_join);
+            assert!(total_control_ports > 0);
             assert!(total_crashes > 0);
             assert!(total_store_faults > 0);
             assert!(total_refused > 0);
+        }
+
+        #[test]
+        fn sixty_four_task_transitive_multi_diamond_scales_without_context_explosion() {
+            let graph = build_sixty_four_task_transitive_multi_diamond();
+            assert!(graph.is_some());
+            if let Some(dag) = graph {
+                assert_eq!(dag.len(), 64);
+                let control_w1 = assert_plan_scales_across_capacities(&dag, 1, 101);
+                let control_w2 = assert_plan_scales_across_capacities(&dag, 2, 102);
+                assert_eq!(control_w1, 21);
+                assert_eq!(control_w2, 21);
+            }
+        }
+
+        #[test]
+        fn sixty_four_task_overlapping_nontransitive_diamond_scales_without_explosion() {
+            let graph = build_sixty_four_task_overlapping_diamond_ladder();
+            assert!(graph.is_some());
+            if let Some(dag) = graph {
+                assert_eq!(dag.len(), 64);
+                let control_w1 = assert_plan_scales_across_capacities(&dag, 1, 201);
+                let control_w2 = assert_plan_scales_across_capacities(&dag, 2, 202);
+                assert_eq!(control_w1, 0);
+                assert_eq!(control_w2, 0);
+            }
+        }
+
+        #[test]
+        fn live_repository_plan_yaml_executes_without_context_explosion_across_capacities() {
+            let plan_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plan.yaml");
+            let raw_yaml = fs::read_to_string(&plan_path);
+            assert!(raw_yaml.is_ok(), "failed to read live plan.yaml: {raw_yaml:?}");
+            if let Ok(raw) = raw_yaml {
+                let plan_yaml = PlanYaml::try_new(raw);
+                assert!(plan_yaml.is_ok());
+                if let Ok(yaml) = plan_yaml {
+                    let graph = parse_plan_yaml(&yaml);
+                    assert!(graph.is_ok(), "failed to parse live plan.yaml: {graph:?}");
+                    if let Ok(dag) = graph {
+                        assert!(dag.len() >= 40);
+                        let control_w1 = assert_plan_scales_across_capacities(&dag, 1, 301);
+                        let control_w2 = assert_plan_scales_across_capacities(&dag, 2, 302);
+                        assert!(control_w1 > 0);
+                        assert_eq!(control_w1, control_w2);
+                    }
+                }
+            }
         }
 
         #[test]
