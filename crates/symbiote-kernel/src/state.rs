@@ -432,6 +432,9 @@ impl ExecutionState {
         let witnessed = match validated {
             Ok(witnessed) => witnessed,
             Err(err) => {
+                if self.log.rejected().len() >= self.log.max_rejected() {
+                    return Ok(Err(Refusal::CapacityExceeded));
+                }
                 let refusal = Refusal::DomainRejected(err);
                 persist(Err((event_id, &refusal)))?;
                 let _ = self.log.record_rejected(event_id);
@@ -3052,6 +3055,44 @@ mod tests {
                     assert_eq!(state, before_dup_rej);
                     assert_eq!(persist.rejected.len(), 1);
                 });
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn refuses_capacity_exceeded_before_persisting_domain_rejection_at_rejected_cap() {
+                let checked = (|| -> Option<()> {
+                    let mut state = ExecutionState::with_max_events(1);
+                    let mut persist = StubPersist::default();
+                    let e1 = EventId::try_new(1, 1).ok()?;
+                    let e2 = EventId::try_new(1, 2).ok()?;
+                    // First domain rejection fills max_rejected (= 1).
+                    assert_eq!(
+                        persist.apply_cmd(
+                            &mut state,
+                            e1,
+                            Command::SubmitJob { job: JobId::const_new::<99>() },
+                        ),
+                        Ok(Err(Refusal::DomainRejected(KernelError::SessionNotStarted)))
+                    );
+                    assert_eq!(persist.rejected.len(), 1);
+                    assert_eq!(state.event_log().rejected().len(), 1);
+
+                    // Second domain rejection at cap fails closed with CapacityExceeded
+                    // without invoking persist or diverging from EventLog.
+                    persist.reject_err = Some("must not invoke persist at rejected cap");
+                    let before = state.clone();
+                    assert_eq!(
+                        persist.apply_cmd(
+                            &mut state,
+                            e2,
+                            Command::SubmitJob { job: JobId::const_new::<99>() },
+                        ),
+                        Ok(Err(Refusal::CapacityExceeded))
+                    );
+                    assert_eq!(state, before);
+                    assert_eq!(persist.rejected.len(), 1);
+                    Some(())
+                })();
                 assert_eq!(checked, Some(()));
             }
 
