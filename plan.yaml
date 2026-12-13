@@ -721,14 +721,15 @@ tasks:
 - id: T-BUG-COORD-RECOVERY-CODEX
   title: Harden Coordinator recovery report-ordering, worker binding virginity, and SimWorker cancel
   description: 'Codex Trailing Review Pass 15 follow-up on T-BUG-COORD-CMD-ORDER-AND-CANCEL: (1) check/re-seed worker.poll_durable_report() on Coordinator::recover and ensure_direct_command_ready so direct commands before the first recovered tick cannot overtake an unacknowledged durable worker report; (2) reconcile already-persisted CancelAcknowledged / terminal reports on recovery by acknowledging them on the worker instead of resubmitting against CancelObserved; (3) ensure worker_mut() replacement cannot bypass outstanding CancelRequested redelivery (redeliver idempotently before polling launches queued work); (4) reject bind_session on any unbound worker that already holds foreign dispatched/in-flight/buffered work across CLI, LLM, and Sim workers, and avoid dropping/destroying a foreign worker on mismatch (or expose non-consuming pre-check/return-on-mismatch); (5) fix SimWorker::send_cancel to honor cancellation on Submitted/Dispatched entries too (not only Running); (6) add per-run unique binding option or explicit SessionOriginDigest disambiguation for identical deterministic restarts and mirror RTI unit/proptest module paths + Serde proptests for SessionBinding/WorkerSessionSlot.'
-  status: active
+  status: completed
   assignee: antigravity:worker-coord-recovery-codex
   depends_on:
   - T-BUG-COORD-CMD-ORDER-AND-CANCEL
   git_branch: dkubb/fix/coord-recovery-codex
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-coord-recovery-codex
   git_base_revision: 78173444a6896238b79c7c7af636f711f8807607
-  git_head_revision: 78173444a6896238b79c7c7af636f711f8807607
+  git_head_revision: 7076f612b14c53194235d6c104d0742564024798
+  evidence: 'HEAD 7076f612b14c53194235d6c104d0742564024798: 8 atomic Verus-verified commits (symbiote-runtime 111 verified, 0 errors) adding non-destructive Coordinator recovery checks, SessionRunSalt, dirty unbound worker rejection across CLI/LLM/Sim, persisted report ack reconciliation, recovery pending-report ordering, worker_mut cancel redelivery, and SimWorker Dispatched cancel handling. cargo xtask ci, verus, deny, primitive-audit PASS with 3 sibling catches resolved.'
 - id: T-BUG-KERNEL-CANCEL-RETRY-AND-SPLICE
   title: Preserve pending cancel across job retry, isolate sibling splices, and bound rejected IDs
   description: 'Opus Audit High #2, Medium #12 + Low kernel/runtime invariants: (1) refuse RetryJob (or preserve cancel_requested cleanly with a Verus proof lemma in symbiote-kernel/src/proofs.rs) whenever a job has cancel_requested == true so plan_runner auto-retry cannot silently erase an operator cancel; (2) enforce revision-isolated splice semantics when two concurrent jobs on the same transition both propose splices (state.rs:1221); (3) check WorkerPort::job_ownership on retry_job and record_retry_evidence (matching mark_in_doubt); (4) bound rejected-ID set growth in symbiote-event-log after log capacity is reached.'
