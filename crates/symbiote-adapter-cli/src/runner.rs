@@ -893,27 +893,27 @@ where
 #[cfg(unix)]
 fn kill_process_group(pgid: u32) -> io::Result<()> {
     let target = format!("-{pgid}");
-    let status = Command::new("/bin/kill")
+    let output = Command::new("/bin/kill")
         .env_clear()
         .args(["-s", "KILL", "--", &target])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::new(io::ErrorKind::InvalidInput, "process group kill exited unsuccessfully"))
+        .stderr(Stdio::piped())
+        .output()?;
+    if output.status.success() {
+        return Ok(());
     }
-}
-
-fn terminate_process_group_best_effort(pgid: Option<u32>) {
-    #[cfg(unix)]
-    if let Some(id) = pgid {
-        drop(kill_process_group(id));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("No such process") {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "process group already exited"));
     }
-    #[cfg(not(unix))]
-    let _ = pgid;
+    if stderr.contains("Operation not permitted") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "process group kill not permitted",
+        ));
+    }
+    Err(io::Error::other("process group kill exited unsuccessfully"))
 }
 
 fn status_to_process_exit(status: ExitStatus) -> ProcessExit {
@@ -1115,10 +1115,6 @@ trait ManagedChild {
     fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>>;
     fn send_kill(&mut self) -> io::Result<()>;
     fn wait_reap(&mut self) -> io::Result<()>;
-
-    fn process_group_id(&self) -> Option<u32> {
-        None
-    }
 }
 
 impl ManagedChild for Child {
@@ -1128,31 +1124,38 @@ impl ManagedChild for Child {
 
     fn send_kill(&mut self) -> io::Result<()> {
         #[cfg(unix)]
-        if kill_process_group(self.id()).is_ok() {
-            return Ok(());
+        {
+            match kill_process_group(self.id()) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::InvalidInput => Err(err),
+                Err(err)
+                    if cfg!(target_os = "macos")
+                        && err.kind() == io::ErrorKind::PermissionDenied =>
+                {
+                    // On macOS/XNU, kill(-pgid, SIGKILL) returns EPERM when the
+                    // unreaped leader is already a zombie and zero living
+                    // descendants remain in the group. If the leader is still
+                    // alive, propagate EPERM instead of falling back to
+                    // leader-only kill.
+                    if self.try_wait()?.is_some() { Ok(()) } else { Err(err) }
+                }
+                Err(err) => Err(err),
+            }
         }
-        self.kill()
+        #[cfg(not(unix))]
+        {
+            self.kill()
+        }
     }
 
     fn wait_reap(&mut self) -> io::Result<()> {
         self.wait().map(|_| ())
     }
-
-    fn process_group_id(&self) -> Option<u32> {
-        #[cfg(unix)]
-        {
-            Some(self.id())
-        }
-        #[cfg(not(unix))]
-        {
-            None
-        }
-    }
 }
 
 enum ActiveChild<C> {
     Running(C),
-    Exited { exit: ProcessExit, pgid: Option<u32>, exited_at: Instant },
+    Exited { exit: ProcessExit, exited_at: Instant },
 }
 
 struct ManagedProcess<C> {
@@ -1185,8 +1188,7 @@ impl<C: ManagedChild> ManagedProcess<C> {
                             self.streams.clear();
                         }
                     }
-                    ActiveChild::Exited { pgid, .. } => {
-                        terminate_process_group_best_effort(*pgid);
+                    ActiveChild::Exited { .. } => {
                         self.lifecycle = None;
                         self.streams.clear();
                     }
@@ -1195,37 +1197,32 @@ impl<C: ManagedChild> ManagedProcess<C> {
             }
         };
 
-        let (exit, pgid, exited_at) = match active {
+        let (exit, exited_at) = match active {
             ActiveChild::Running(child) => {
                 let Some(exit) =
                     child.try_wait_exit().map_err(|err| ProcessError::IoFailed(err.to_string()))?
                 else {
                     return Ok(None);
                 };
-                let pgid = child.process_group_id();
                 let exited_at = Instant::now();
-                *active = ActiveChild::Exited { exit, pgid, exited_at };
+                *active = ActiveChild::Exited { exit, exited_at };
                 if !streams_ready {
                     streams_ready = match self.streams.poll_all() {
                         Ok(ready) => ready,
                         Err(err) => {
-                            terminate_process_group_best_effort(pgid);
                             self.lifecycle = None;
                             self.streams.clear();
                             return Err(err);
                         }
                     };
                 }
-                (exit, pgid, exited_at)
+                (exit, exited_at)
             }
-            ActiveChild::Exited { exit, pgid, exited_at } => (*exit, *pgid, *exited_at),
+            ActiveChild::Exited { exit, exited_at } => (*exit, *exited_at),
         };
 
-        if !streams_ready {
-            if exited_at.elapsed() < self.post_exit_grace {
-                return Ok(None);
-            }
-            terminate_process_group_best_effort(pgid);
+        if !streams_ready && exited_at.elapsed() < self.post_exit_grace {
+            return Ok(None);
         }
 
         self.lifecycle = None;
@@ -1241,7 +1238,11 @@ impl<C: ManagedChild> ManagedProcess<C> {
     fn kill(&mut self) -> Result<(), ProcessError> {
         match self.lifecycle.as_mut() {
             Some(ActiveChild::Running(child)) => try_kill_and_reap(child)?,
-            Some(ActiveChild::Exited { pgid, .. }) => terminate_process_group_best_effort(*pgid),
+            Some(ActiveChild::Exited { .. }) => {
+                return Err(ProcessError::IoFailed(
+                    "cannot terminate process group after leader exit".to_owned(),
+                ));
+            }
             None => {}
         }
         self.lifecycle = None;
@@ -2337,17 +2338,30 @@ mod tests {
                         );
                     }
 
-                    // Calling kill() while an exited parent's grandchild still holds stdout
-                    // detaches immediately without blocking.
+                    // Calling kill() after try_wait() already reaped the exited leader while a
+                    // grandchild still holds stdout fails closed rather than signaling a
+                    // reaped PGID or falsely confirming group termination.
                     let cancel_handle = spawner.spawn(&grandchild_spec);
                     assert!(cancel_handle.is_ok());
                     if let Ok(mut handle) = cancel_handle {
                         thread::sleep(Duration::from_millis(50));
                         assert_eq!(handle.try_wait(), Ok(None));
                         let kill_started = Instant::now();
-                        assert_eq!(handle.kill(), Ok(()));
+                        assert!(matches!(
+                            handle.kill(),
+                            Err(ProcessError::IoFailed(ref detail))
+                                if detail.contains("after leader exit")
+                        ));
                         assert!(kill_started.elapsed() < Duration::from_millis(120));
-                        assert!(handle.try_wait().is_err());
+                        let drained = poll_until_done(&mut handle, Duration::from_secs(5));
+                        assert_eq!(
+                            drained,
+                            Ok(ProcessOutput {
+                                exit: ProcessExit::SUCCESS,
+                                stdout: "done".to_owned(),
+                                stderr: String::new(),
+                            })
+                        );
                     }
                 });
                 assert_eq!(checked, Some(()));
@@ -2402,10 +2416,41 @@ mod tests {
                 });
                 assert_eq!(checked, Some(()));
 
+                // Killing a zombie leader BEFORE try_wait() reaps it still kills living
+                // descendants in the pinned process group cleanly.
+                let zombie_ready = dir.join("zombie-ready");
+                let zombie_sentinel = dir.join("zombie-sentinel");
+                let zombie_script = format!(
+                    "(printf ready > '{}'; sleep 0.35; printf leaked > '{}') & exit 0",
+                    zombie_ready.display(),
+                    zombie_sentinel.display()
+                );
+                if let Some(zombie_spec) = sample_spec("/bin/sh", &["-c", &zombie_script], "")
+                    && let Ok(mut zombie_handle) = runner.spawn(&zombie_spec)
+                {
+                    let ready_deadline = Instant::now() + Duration::from_secs(5);
+                    while !zombie_ready.exists() {
+                        assert!(
+                            Instant::now() < ready_deadline,
+                            "timed out waiting for zombie-leader descendant to start"
+                        );
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    // Give the direct shell leader time to become an unreaped zombie.
+                    thread::sleep(Duration::from_millis(50));
+                    assert_eq!(zombie_handle.kill(), Ok(()));
+                    thread::sleep(Duration::from_millis(450));
+                    assert!(
+                        !zombie_sentinel.exists(),
+                        "descendant survived process-group kill on unreaped zombie leader"
+                    );
+                }
+
                 // Also verify kill_process_group reports an error for a nonexistent group ID.
                 assert!(super::super::super::kill_process_group(999_999_999).is_err());
 
-                // Killing a child that already exited before try_wait falls back cleanly to Child::kill.
+                // Killing a child that already exited before try_wait succeeds cleanly once
+                // the unreaped zombie leader is reaped with zero living descendants.
                 if let Some(done_spec) = sample_spec("/bin/sh", &["-c", "exit 0"], "")
                     && let Ok(mut done_handle) = runner.spawn(&done_spec)
                 {
@@ -2413,6 +2458,8 @@ mod tests {
                     assert_eq!(done_handle.kill(), Ok(()));
                 }
 
+                drop(fs::remove_file(&zombie_ready));
+                drop(fs::remove_file(&zombie_sentinel));
                 drop(fs::remove_file(&ready_file));
                 drop(fs::remove_file(&sentinel_file));
                 drop(fs::remove_dir(&dir));
