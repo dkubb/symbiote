@@ -200,6 +200,10 @@ pub const WORKER_PRODUCER: ProducerId = ProducerId::const_new::<2>();
 /// Maximum permitted byte length of diagnostic detail persisted for a late worker notification.
 pub const MAX_LATE_NOTIFICATION_DETAIL_BYTES: usize = 4096;
 
+/// Maximum capped terminal-job [`WorkerReport::LateNotification`] reports acknowledged
+/// and dropped in a single [`Coordinator::tick`] before yielding to non-report progress.
+pub const MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK: usize = 1024;
+
 /// Typed runtime error returned by [`Coordinator`] operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeError {
@@ -952,8 +956,11 @@ where
     /// Follows strict step priority (emitting at most one accepted `Fact` per tick):
     /// 0. Flush any pending dispatch failure recorded after a rejected [`WorkerPort::dispatch`]
     ///    via [`Command::ReportFailure`] with [`FailureKind::CapabilityError`].
-    /// 1. Poll one [`WorkerReport`] via [`WorkerPort::poll_durable_report`], admit or refuse
-    ///    cleanly, and acknowledge via [`WorkerPort::acknowledge_report`] only after persistence.
+    /// 1. Poll one [`WorkerReport`] via [`WorkerPort::poll_durable_report`], acknowledging
+    ///    and dropping up to [`MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK`] excess
+    ///    capped terminal-job late notifications without touching the `EventLog`, then
+    ///    admitting or refusing the next report cleanly and acknowledging via
+    ///    [`WorkerPort::acknowledge_report`] only after persistence.
     /// 2. Reconcile any recovered `Submitted`, `Running`, or `CancelObserved` `Job` whose
     ///    [`WorkerPort::job_ownership`] reports [`crate::WorkerJobOwnership::Unknown`] via
     ///    [`Command::MarkInDoubt`] (`Submitted` or `Running`) or
@@ -993,10 +1000,25 @@ where
             return Ok(TickOutcome::Progressed(accepted));
         }
 
-        if self.pending_report.is_none() {
-            self.pending_report = self.worker.poll_durable_report().map(normalize_worker_report);
-        }
-        if let Some(report) = self.pending_report.as_ref() {
+        let mut dropped_capped = 0_usize;
+        loop {
+            if self.pending_report.is_none() {
+                self.pending_report =
+                    self.worker.poll_durable_report().map(normalize_worker_report);
+            }
+            let Some(report) = self.pending_report.as_ref() else {
+                break;
+            };
+            if is_capped_late_notification(self.persisted.view(), report) {
+                let report_job = report.job_id();
+                self.pending_report = None;
+                self.worker.acknowledge_report(report_job);
+                dropped_capped += 1;
+                if dropped_capped >= MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK {
+                    break;
+                }
+                continue;
+            }
             self.ensure_event_log_capacity()?;
             let report_job = report.job_id();
             let command = translate_worker_report(
@@ -1398,13 +1420,28 @@ fn is_unacknowledged_report_already_persisted<Item: Clone + Eq, S>(
     }
 }
 
+fn is_capped_late_notification<Item>(view: ExecutionView<'_>, report: &WorkerReport<Item>) -> bool {
+    let WorkerReport::LateNotification { job, .. } = report else {
+        return false;
+    };
+    let Some(record) = view.job(*job) else {
+        return false;
+    };
+    let Some(count) = view.late_notification_count(*job) else {
+        return false;
+    };
+    matches!(record.phase, JobPhase::Retried | JobPhase::Failed | JobPhase::Cancelled)
+        && !count.can_record()
+}
+
 fn reconcile_persisted_unacknowledged_report<Item: Clone + Eq, S, W: WorkerPort<Item>>(
     persisted: &PersistedState<S>,
     contexts: &ContextStore<Item>,
     worker: &mut W,
 ) {
     if let Some(report) = worker.unacknowledged_report()
-        && is_unacknowledged_report_already_persisted(persisted, contexts, &report)
+        && (is_unacknowledged_report_already_persisted(persisted, contexts, &report)
+            || is_capped_late_notification(persisted.view(), &report))
     {
         worker.acknowledge_report(report.job_id());
     }
@@ -6711,6 +6748,174 @@ mod tests {
                 }
                 assert!(saw_invalid_rejection);
                 assert_eq!(coord.tick(), Ok(TickOutcome::Idle));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        struct FloodDurableWorker {
+            session: WorkerSessionSlot,
+            reports: VecDeque<WorkerReport<String>>,
+            unacked: Option<WorkerReport<String>>,
+            acked: usize,
+        }
+
+        impl FloodDurableWorker {
+            fn new() -> Self {
+                Self {
+                    session: WorkerSessionSlot::new(),
+                    reports: VecDeque::new(),
+                    unacked: None,
+                    acked: 0,
+                }
+            }
+        }
+
+        impl WorkerPort<String> for FloodDurableWorker {
+            fn dispatch(&mut self, _job: DispatchedJob<String>) -> Result<(), WorkerError> {
+                Ok(())
+            }
+
+            fn send_cancel(&mut self, _job: JobId) {}
+
+            fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+                self.unacked.take().or_else(|| self.reports.pop_front())
+            }
+
+            fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+                if let Some(report) = self.unacked.as_ref() {
+                    return Some(report.clone());
+                }
+                let next = self.reports.pop_front()?;
+                self.unacked = Some(next.clone());
+                Some(next)
+            }
+
+            fn acknowledge_report(&mut self, job: JobId) {
+                if self.unacked.as_ref().is_some_and(|r| r.job_id() == job) {
+                    self.unacked = None;
+                    self.acked += 1;
+                }
+            }
+
+            fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+                self.unacked.clone()
+            }
+
+            fn session_binding(&self) -> Option<SessionBinding> {
+                self.session.binding()
+            }
+
+            fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
+                self.session.bind_or_verify(binding).map_err(WorkerSessionError::AlreadyBound)
+            }
+        }
+
+        #[test]
+        fn capped_late_notifications_drop_in_bounded_batches_while_premature_still_refuses() {
+            use symbiote_kernel::{LateNotificationCount, MAX_LATE_NOTIFICATIONS_PER_JOB};
+
+            use crate::MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK;
+
+            let checked = (|| -> Option<()> {
+                let tag = GuardTag::const_new::<1>();
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let mut coord = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::new(),
+                    FloodDurableWorker::new(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                drop(
+                    coord
+                        .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                let j1 = JobId::const_new::<1>();
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                // Premature late notification on a Running job still refuses cleanly.
+                coord.worker_mut().reports.push_back(WorkerReport::LateNotification {
+                    job: j1,
+                    detail: "too early".to_owned(),
+                });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                // Unknown job late notification still refuses cleanly.
+                coord.worker_mut().reports.push_back(WorkerReport::LateNotification {
+                    job: JobId::const_new::<99>(),
+                    detail: "unknown".to_owned(),
+                });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                let rejected_before_flood = coord.view().event_log().rejected().len();
+                assert_eq!(rejected_before_flood, 2);
+
+                // Transition j1 to Failed.
+                coord.worker_mut().reports.push_back(WorkerReport::Failed {
+                    job: j1,
+                    reason: FailureKind::CapabilityError,
+                });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                // Push cap + MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK + 5 notifications.
+                let excess = MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK + 5;
+                let cap = MAX_LATE_NOTIFICATIONS_PER_JOB;
+                for idx in 0..(cap + excess) {
+                    coord.worker_mut().reports.push_back(WorkerReport::LateNotification {
+                        job: j1,
+                        detail: format!("late-{idx}"),
+                    });
+                }
+
+                for _ in 0..cap {
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+                assert_eq!(
+                    coord.view().late_notification_count(j1),
+                    Some(LateNotificationCount::MAX)
+                );
+                let accepted_at_cap = coord.view().event_log().accepted().len();
+
+                // One tick drops exactly MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK and yields Idle.
+                let acked_before_drop = coord.worker().acked;
+                assert_eq!(coord.tick(), Ok(TickOutcome::Idle));
+                assert_eq!(
+                    coord.worker().acked - acked_before_drop,
+                    MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK
+                );
+                assert_eq!(coord.worker().reports.len(), 5);
+                assert_eq!(coord.view().event_log().accepted().len(), accepted_at_cap);
+                assert_eq!(coord.view().event_log().rejected().len(), rejected_before_flood);
+
+                // Next tick drains the remaining 5 capped notifications cleanly.
+                assert_eq!(coord.tick(), Ok(TickOutcome::Idle));
+                assert_eq!(coord.worker().reports.len(), 0);
+                assert_eq!(coord.worker().unacked, None);
+
+                // Recovery with a lingering unacknowledged capped LateNotification acknowledges it.
+                let mut rec_worker = FloodDurableWorker::new();
+                rec_worker.session = coord.worker().session;
+                rec_worker.unacked = Some(WorkerReport::LateNotification {
+                    job: j1,
+                    detail: "recovered-excess".to_owned(),
+                });
+                let mut recovered = Coordinator::recover(
+                    coord.store().clone(),
+                    InMemoryPatternCatalog::new(),
+                    rec_worker,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    coord.contexts().clone(),
+                )
+                .ok()?;
+                assert_eq!(recovered.tick(), Ok(TickOutcome::Idle));
+                assert_eq!(recovered.worker().unacked, None);
+                assert_eq!(recovered.view().event_log().accepted().len(), accepted_at_cap);
+                assert_eq!(recovered.view().event_log().rejected().len(), rejected_before_flood);
                 Some(())
             })();
             assert_eq!(checked, Some(()));

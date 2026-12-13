@@ -243,3 +243,14 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       When persist_rejected records rejected EventIds up to MAX_REJECTED_EVENTS or MAX_REJECTED_REASON_TOTAL_BYTES
       Then both stores accept rejections up to the exact cap and treat repeated rejected EventIds idempotently without double-counting
       And the first fresh EventId past either cap fails closed with StoreError::Backend without mutating stored rejections
+
+  Rule: Coordinator acknowledges and drops capped terminal-job LateNotifications without exhausting the EventLog
+
+    @RT-24
+    Scenario: LateNotification flood from a terminal side-branch Job does not wedge a live Session or exhaust EventLog capacity
+      Given a fan-out Session with a failed side-branch Job and a healthy main-branch Job
+      When a hostile worker floods 70000 WorkerReport::LateNotification messages for the failed Job alongside healthy progress on the main branch
+      Then Coordinator persists at most MAX_LATE_NOTIFICATIONS_PER_JOB Fact::LateNotificationRecorded events for the failed Job
+      And Coordinator acknowledges and drops excess capped terminal-job LateNotifications in bounded per-tick batches without consuming EventIds or rejected slots
+      And premature LateNotifications for non-terminal, Succeeded, or unknown Jobs still refuse cleanly via TickOutcome::ReportRefused
+      And the healthy main branch completes the Session with replay parity

@@ -27,8 +27,8 @@ pub use crate::artifact_store::{
 };
 pub use crate::clock::{ClockPort, ManualClock, MonotonicInstant, SystemClock};
 pub use crate::coordinator::{
-    COORDINATOR_PRODUCER, Coordinator, MAX_LATE_NOTIFICATION_DETAIL_BYTES, RuntimeError,
-    TickOutcome, WORKER_PRODUCER,
+    COORDINATOR_PRODUCER, Coordinator, MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK,
+    MAX_LATE_NOTIFICATION_DETAIL_BYTES, RuntimeError, TickOutcome, WORKER_PRODUCER,
 };
 pub use crate::domain::{
     ArtifactDigest, ArtifactDigestError, ArtifactStatus, LogTailHealth, SessionBinding,

@@ -2877,6 +2877,150 @@ fn rt_22_run_salt_disambiguates_identical_restarts_and_try_recover_preserves_for
     assert_eq!(checked, Some(()));
 }
 
+fn fan_out_terminal_branch_workflow(
+    cap_split: CapabilityId,
+    cap_main: CapabilityId,
+    cap_side: CapabilityId,
+) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+    let p_entry = PlaceId::const_new::<1>();
+    let p_main = PlaceId::const_new::<2>();
+    let p_side = PlaceId::const_new::<3>();
+    let p_exit = PlaceId::const_new::<4>();
+    let p_dead = PlaceId::const_new::<5>();
+    let t_split = Transition::try_atomic(
+        TransitionId::const_new::<1>(),
+        vec![InputPort::dependency(p_entry, None)],
+        vec![p_main, p_side],
+        cap_split,
+    )
+    .ok()?;
+    let t_main = Transition::try_atomic(
+        TransitionId::const_new::<2>(),
+        vec![InputPort::dependency(p_main, None)],
+        vec![p_exit],
+        cap_main,
+    )
+    .ok()?;
+    let t_side = Transition::try_atomic(
+        TransitionId::const_new::<3>(),
+        vec![InputPort::dependency(p_side, None)],
+        vec![p_dead],
+        cap_side,
+    )
+    .ok()?;
+    let net = PetriNet::try_new(
+        vec![p_entry, p_main, p_side, p_exit, p_dead],
+        vec![t_split, t_main, t_side],
+    )
+    .ok()?;
+    WorkflowNet::try_new(net, p_entry, p_exit, vec![p_dead]).ok()
+}
+
+/// Bound to `spec/features/runtime.feature` (`@RT-24`).
+#[test]
+fn rt_24_late_notification_flood_drops_excess_after_cap_and_completes_healthy_branch() {
+    use symbiote_kernel::{LateNotificationCount, MAX_LATE_NOTIFICATIONS_PER_JOB};
+
+    let checked = (|| -> Option<()> {
+        let tag = GuardTag::const_new::<1>();
+        let cap_split = CapabilityId::const_new::<1>();
+        let cap_main = CapabilityId::const_new::<2>();
+        let cap_side = CapabilityId::const_new::<3>();
+        let wf = fan_out_terminal_branch_workflow(cap_split, cap_main, cap_side)?;
+
+        let mut coord = new_coordinator(InMemoryPatternCatalog::new(), 4);
+        drop(
+            coord
+                .start_session(
+                    SessionId::const_new::<1>(),
+                    wf,
+                    Context::try_new(vec!["seed".to_owned()]).ok()?,
+                    tag,
+                )
+                .ok()?,
+        );
+
+        let mut flood_injected = false;
+        let mut side_job: Option<JobId> = None;
+        let mut main_job: Option<JobId> = None;
+        let mut completed_tokens = None;
+
+        for _ in 0..512 {
+            while let Some(job) = coord.worker_mut().dispatched.pop() {
+                let cap = *job.input.capability();
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: job.job_id });
+                if cap == cap_side {
+                    side_job = Some(job.job_id);
+                    coord.worker_mut().reports.push_back(WorkerReport::Failed {
+                        job: job.job_id,
+                        reason: FailureKind::CapabilityError,
+                    });
+                } else if cap == cap_main {
+                    main_job = Some(job.job_id);
+                } else {
+                    coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                        job: job.job_id,
+                        outcome: tag,
+                        context_delta: vec!["split-ok".to_owned()],
+                        expansion: None,
+                    });
+                }
+            }
+
+            if !flood_injected
+                && let (Some(sj), Some(mj)) = (side_job, main_job)
+                && coord.view().job(sj).is_some_and(|r| r.phase == JobPhase::Failed)
+                && coord.view().job(mj).is_some_and(|r| r.phase == JobPhase::Running)
+            {
+                flood_injected = true;
+                for idx in 0..70_000_usize {
+                    coord.worker_mut().reports.push_back(WorkerReport::LateNotification {
+                        job: sj,
+                        detail: format!("flood-{idx}"),
+                    });
+                }
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: mj,
+                    outcome: tag,
+                    context_delta: vec!["main-ok".to_owned()],
+                    expansion: None,
+                });
+            }
+
+            match coord.tick().ok()? {
+                TickOutcome::Completed(tokens) => {
+                    completed_tokens = Some(tokens);
+                    break;
+                }
+                TickOutcome::Progressed(_) | TickOutcome::Blocked(_) => {}
+                _ => return None,
+            }
+        }
+
+        assert!(flood_injected);
+        let sj = side_job?;
+        let tokens = completed_tokens?;
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(
+            coord.contexts().get(*tokens[0].data())?.items(),
+            &["seed".to_owned(), "split-ok".to_owned(), "main-ok".to_owned()]
+        );
+        assert_eq!(coord.view().late_notification_count(sj), Some(LateNotificationCount::MAX));
+        assert_eq!(coord.view().late_notifications(sj).len(), MAX_LATE_NOTIFICATIONS_PER_JOB);
+        assert!(coord.view().event_log().accepted().len() <= 100);
+        assert_eq!(coord.view().event_log().rejected().len(), 0);
+        assert!(coord.worker().reports.is_empty());
+
+        let snapshot = coord.store().load_snapshot().ok()?;
+        let replayed =
+            ExecutionState::replay_with_contexts(&snapshot.accepted, coord.contexts()).ok()?;
+        assert_eq!(replayed.view().late_notification_count(sj), Some(LateNotificationCount::MAX));
+        assert_eq!(replayed.view().root_exit_tokens(), tokens);
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
 #[cfg(feature = "serde")]
 mod durable_persistence_scenarios {
     use std::fs;
