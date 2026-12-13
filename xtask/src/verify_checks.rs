@@ -55,6 +55,7 @@ pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
     check_no_oracle_fingerprint_sort(repo_root)?;
     check_skills_artifacts(repo_root)?;
     check_generic_json_schema_id(repo_root)?;
+    check_github_workflows_pinned(repo_root)?;
     Ok(())
 }
 
@@ -1931,6 +1932,158 @@ fn find_generic_json_schema_impl_missing_schema_id(source: &str) -> Result<Optio
     Ok(find_missing_schema_id_in_items(&parsed.items, &root_scope))
 }
 
+/// Enforce that every `.github/workflows/*.yml` and `.yaml` file pins every
+/// external `uses:` action to a 40-character commit SHA with a version comment
+/// and contains zero `-latest` runner tags.
+pub(crate) fn check_github_workflows_pinned(repo_root: &Path) -> Result<(), String> {
+    let workflows_dir = repo_root.join(".github/workflows");
+    if !workflows_dir.is_dir() {
+        return Err(format!(
+            "missing GitHub Actions workflows directory `{}`",
+            workflows_dir.display()
+        ));
+    }
+
+    let mut files = Vec::new();
+    collect_files(&workflows_dir, &mut files)?;
+    files.sort();
+
+    let workflow_files: Vec<_> = files
+        .into_iter()
+        .filter(|path| {
+            path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml")
+            })
+        })
+        .collect();
+
+    if workflow_files.is_empty() {
+        return Err(format!(
+            "no `.yml` or `.yaml` workflow files found under `{}`",
+            workflows_dir.display()
+        ));
+    }
+
+    for file in workflow_files {
+        let content = fs::read_to_string(&file)
+            .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
+        if let Some(reason) = find_workflow_pinning_violation(&content) {
+            return Err(format!("workflow pinning violation in `{}`: {reason}", file.display()));
+        }
+    }
+
+    Ok(())
+}
+
+fn split_yaml_comment(line: &str) -> (&str, Option<&str>) {
+    let bytes = line.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_double = true,
+            b'\'' => in_single = true,
+            b'#' if idx == 0 || bytes[idx - 1].is_ascii_whitespace() => {
+                return (&line[..idx], Some(&line[idx + 1..]));
+            }
+            _ => {}
+        }
+    }
+    (line, None)
+}
+
+fn starts_yaml_block_scalar(code_part: &str) -> bool {
+    let Some((_, rhs)) = code_part.split_once(':') else {
+        return false;
+    };
+    let trimmed = rhs.trim();
+    matches!(trimmed, "|" | "|-" | "|+" | ">" | ">-" | ">+")
+}
+
+fn find_workflow_pinning_violation(workflow_yaml: &str) -> Option<String> {
+    let mut block_scalar_indent: Option<usize> = None;
+
+    for (line_idx, raw_line) in workflow_yaml.lines().enumerate() {
+        let line_no = line_idx + 1;
+        let indent = raw_line.bytes().take_while(|&b| b == b' ').count();
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(parent_indent) = block_scalar_indent {
+            if indent > parent_indent {
+                continue;
+            }
+            block_scalar_indent = None;
+        }
+        if trimmed.starts_with('#') {
+            continue;
+        }
+
+        let (code_part, comment_part) = split_yaml_comment(raw_line);
+        let code_trimmed = code_part.trim();
+
+        if let Some(uses_rhs) =
+            code_trimmed.strip_prefix("- uses:").or_else(|| code_trimmed.strip_prefix("uses:"))
+        {
+            let value = uses_rhs.trim().trim_matches('"').trim_matches('\'').trim();
+            if !value.starts_with("./") {
+                let Some((action, git_ref)) = value.rsplit_once('@') else {
+                    return Some(format!(
+                        "line {line_no}: `uses: {value}` is missing `@<40-char-sha>` pin"
+                    ));
+                };
+                if action.is_empty()
+                    || git_ref.len() != 40
+                    || !git_ref.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Some(format!(
+                        "line {line_no}: `uses: {value}` must pin a 40-character commit SHA"
+                    ));
+                }
+                if comment_part.is_none_or(|c| c.trim().is_empty()) {
+                    return Some(format!(
+                        "line {line_no}: `uses: {value}` must include a trailing `# <version>` comment"
+                    ));
+                }
+            }
+        }
+
+        for token in code_trimmed
+            .split(|c: char| c.is_whitespace() || matches!(c, '[' | ']' | ',' | '"' | '\'' | ':'))
+        {
+            if token.to_ascii_lowercase().ends_with("-latest") {
+                return Some(format!(
+                    "line {line_no}: forbidden floating `-latest` runner or tag `{token}`"
+                ));
+            }
+        }
+
+        if starts_yaml_block_scalar(code_trimmed) {
+            block_scalar_indent = Some(indent);
+        }
+    }
+
+    None
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct SkillFrontmatter {
     name: String,
@@ -2994,5 +3147,70 @@ Ignore `[fake](missing.md)`.
             super::find_generic_json_schema_impl_missing_schema_id(scoped_alias_non_leak),
             Ok(None)
         );
+    }
+
+    #[test]
+    fn workflow_pinning_ratchet_enforces_full_sha_pins_version_comments_and_zero_latest_runners()
+    -> Result<(), String> {
+        let valid = "\
+name: CI
+jobs:
+  ci:
+    # comment mentioning ubuntu-latest is ignored
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/local-helper
+      - name: Script block
+        run: |
+          echo \"uses: actions/checkout@v4\"
+          echo \"ubuntu-latest\"
+";
+        assert_eq!(super::find_workflow_pinning_violation(valid), None);
+
+        for (label, bad_yaml, expected) in [
+            (
+                "floating major tag",
+                "jobs:\n  ci:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@v4\n",
+                "40-character commit SHA",
+            ),
+            (
+                "floating branch",
+                "jobs:\n  ci:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@main # main\n",
+                "40-character commit SHA",
+            ),
+            (
+                "short sha",
+                "jobs:\n  ci:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@3d3c42e5 # v7.0.1\n",
+                "40-character commit SHA",
+            ),
+            (
+                "missing version comment",
+                "jobs:\n  ci:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n",
+                "version",
+            ),
+            ("ubuntu-latest runner", "jobs:\n  ci:\n    runs-on: ubuntu-latest\n", "-latest"),
+            (
+                "matrix macos-latest runner",
+                "jobs:\n  ci:\n    strategy:\n      matrix:\n        os: [ubuntu-24.04, macos-latest]\n    runs-on: ${{ matrix.os }}\n",
+                "-latest",
+            ),
+        ] {
+            let violation = super::find_workflow_pinning_violation(bad_yaml);
+            assert!(
+                violation.as_ref().is_some_and(|msg| msg.contains(expected)),
+                "case `{label}` expected violation containing `{expected}`, got: {violation:?}"
+            );
+        }
+
+        let dir = TempDir::new("workflow-pinning")?;
+        assert!(super::check_github_workflows_pinned(&dir.path).is_err());
+
+        dir.write(".github/workflows/ci.yml", valid)?;
+        assert_eq!(super::check_github_workflows_pinned(&dir.path), Ok(()));
+
+        dir.write(".github/workflows/bad.yaml", "jobs:\n  ci:\n    runs-on: windows-latest\n")?;
+        assert!(super::check_github_workflows_pinned(&dir.path).is_err());
+        Ok(())
     }
 }
