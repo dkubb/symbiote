@@ -332,6 +332,27 @@ fn assert_bom_handling() -> TestResult {
         )?),
         Err(PlanParseError::YamlSyntax { line: 5, .. })
     ));
+
+    // Multi-line inline depends_on sequences parse cleanly while unclosed sequences fail closed.
+    let multiline_graph = parse_plan_yaml(&PlanYaml::try_new(
+        "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n- id: T-B\n  title: Beta\n  status: pending\n  depends_on: [T-A\n    ]\n- id: T-C\n  title: Gamma\n  status: pending\n  depends_on: [\n    T-A, # first\n    T-B,\n    ]\n"
+            .to_owned(),
+    )?)?;
+    assert_eq!(
+        multiline_graph.get(&TaskId::from_str("T-B")?).map(symbiote_plan::PlanTask::depends_on),
+        Some(&[TaskId::from_str("T-A")?][..])
+    );
+    assert_eq!(
+        multiline_graph.get(&TaskId::from_str("T-C")?).map(symbiote_plan::PlanTask::depends_on),
+        Some(&[TaskId::from_str("T-A")?, TaskId::from_str("T-B")?][..])
+    );
+    assert!(matches!(
+        parse_plan_yaml(&PlanYaml::try_new(
+            "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n  depends_on: [T-A\n  assignee: bob\n"
+                .to_owned()
+        )?),
+        Err(PlanParseError::YamlSyntax { line: 5, .. })
+    ));
     Ok(())
 }
 

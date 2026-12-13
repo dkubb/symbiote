@@ -718,9 +718,17 @@ fn parse_depends_on_field(
     field_indent: usize,
     builder: &mut RawTaskBuilder,
 ) -> Result<(), PlanParseError> {
+    let start_trimmed = trim_yaml_ws_start(raw_val);
+    if start_trimmed.starts_with('[') {
+        let inner = collect_flow_sequence_inner(cursor, line_no, start_trimmed, field_indent)?;
+        return parse_inline_depends_inner(&inner, line_no, &mut builder.depends_on);
+    }
     let inline = strip_inline_comment(raw_val);
     if !inline.is_empty() {
-        return parse_inline_depends_on(inline, line_no, &mut builder.depends_on);
+        return Err(PlanParseError::YamlSyntax {
+            line: line_no,
+            detail: "expected inline `[...]` sequence or block sequence".to_owned(),
+        });
     }
 
     let mut seq_indent: Option<usize> = None;
@@ -1422,17 +1430,120 @@ fn parse_inline_depends_item(
     push_depends_on_item(parsed, line_no, out)
 }
 
-fn parse_inline_depends_on(
-    inline: &str,
+fn next_flow_sequence_continuation<'a>(
+    cursor: &mut LineCursor<'a>,
+    field_indent: usize,
+    start_line: usize,
+) -> Result<(usize, &'a str), PlanParseError> {
+    cursor.skip_ignorable();
+    let Some((next_line, line_text)) = cursor.peek() else {
+        return Err(PlanParseError::YamlSyntax {
+            line: start_line,
+            detail: "unterminated inline sequence".to_owned(),
+        });
+    };
+    if is_doc_marker(line_text, "...") || is_doc_marker(line_text, "---") {
+        return Err(PlanParseError::YamlSyntax {
+            line: start_line,
+            detail: "unterminated inline sequence".to_owned(),
+        });
+    }
+    let indent = leading_spaces(line_text, next_line)?;
+    if indent <= field_indent {
+        return Err(PlanParseError::YamlSyntax {
+            line: start_line,
+            detail: "unterminated inline sequence".to_owned(),
+        });
+    }
+    cursor.advance();
+    Ok((next_line, &line_text[indent..]))
+}
+
+fn collect_flow_sequence_inner(
+    cursor: &mut LineCursor<'_>,
+    start_line: usize,
+    start_trimmed: &str,
+    field_indent: usize,
+) -> Result<String, PlanParseError> {
+    let mut current = &start_trimmed[1..];
+    let mut current_line = start_line;
+    let mut inner = String::new();
+
+    loop {
+        let bytes = current.as_bytes();
+        let mut i = 0usize;
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut closed_at = None;
+
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\'' if !in_double => {
+                    if in_single && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    in_single = !in_single;
+                }
+                b'\\' if in_double => {
+                    if i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                }
+                b'"' if !in_single => {
+                    in_double = !in_double;
+                }
+                b'#' if !in_single && !in_double && (i == 0 || is_yaml_ws_byte(bytes[i - 1])) => {
+                    break;
+                }
+                b'[' if !in_single && !in_double => {
+                    return Err(PlanParseError::YamlSyntax {
+                        line: current_line,
+                        detail: "unexpected flow indicator inside inline sequence element"
+                            .to_owned(),
+                    });
+                }
+                b']' if !in_single && !in_double => {
+                    closed_at = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+
+        if in_single || in_double {
+            return Err(PlanParseError::YamlSyntax {
+                line: current_line,
+                detail: "unterminated quote inside inline sequence".to_owned(),
+            });
+        }
+
+        if let Some(end_idx) = closed_at {
+            inner.push_str(&current[..end_idx]);
+            validate_quoted_trailing(
+                &current[end_idx + 1..],
+                current_line,
+                "unexpected trailing characters after inline sequence",
+            )?;
+            return Ok(inner);
+        }
+
+        inner.push_str(&current[..i]);
+        inner.push(' ');
+        let (next_line, next_slice) =
+            next_flow_sequence_continuation(cursor, field_indent, start_line)?;
+        current = next_slice;
+        current_line = next_line;
+    }
+}
+
+fn parse_inline_depends_inner(
+    inner: &str,
     line_no: usize,
     out: &mut Vec<TaskId>,
 ) -> Result<(), PlanParseError> {
-    let Some(inner) = inline.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
-        return Err(PlanParseError::YamlSyntax {
-            line: line_no,
-            detail: "expected inline `[...]` sequence or block sequence".to_owned(),
-        });
-    };
     let trimmed = trim_yaml_ws(inner);
     if trimmed.is_empty() {
         return Ok(());
@@ -1469,12 +1580,6 @@ fn parse_inline_depends_on(
         i += 1;
     }
 
-    if in_single || in_double {
-        return Err(PlanParseError::YamlSyntax {
-            line: line_no,
-            detail: "unterminated quote inside inline sequence".to_owned(),
-        });
-    }
     let tail = trim_yaml_ws(&trimmed[start..]);
     if !tail.is_empty() {
         parse_inline_depends_item(tail, line_no, out)?;
