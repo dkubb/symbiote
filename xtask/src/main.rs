@@ -972,14 +972,6 @@ fn is_allowed_admit_position(before: &[TokenTree], verus_namespaces: &BTreeSet<S
     path_segs.last().is_some_and(|seg| seg.as_bytes().first().is_some_and(u8::is_ascii_uppercase))
 }
 
-fn is_coverage_mode_group(group: &proc_macro2::Group) -> bool {
-    if group.delimiter() != Delimiter::Parenthesis {
-        return false;
-    }
-    let inner: Vec<TokenTree> = group.stream().into_iter().collect();
-    matches!(inner.as_slice(), [TokenTree::Ident(arg)] if matches!(unraw_ident(arg).as_str(), "off" | "on"))
-}
-
 fn check_verifier_directive(
     id: &proc_macro2::Ident,
     after: &[TokenTree],
@@ -1130,25 +1122,19 @@ fn check_forbidden_ident_token(
     let name = unraw_ident(id);
     let line = id.span().start().line;
     match name.as_str() {
-        "coverage" => {
-            let is_forbidden_coverage = match after.first() {
-                Some(TokenTree::Group(group)) if scope == TokenScope::Attribute => {
-                    group.delimiter() == Delimiter::Parenthesis
-                }
-                Some(TokenTree::Group(group)) => {
-                    !matches!(before.last(), Some(TokenTree::Punct(p)) if p.as_char() == '.')
-                        && !matches!(before.last(), Some(TokenTree::Ident(prev)) if prev == "fn")
-                        && is_coverage_mode_group(group)
-                }
-                _ => false,
-            };
-            if is_forbidden_coverage {
+        "coverage" if scope == TokenScope::Attribute => {
+            if matches!(
+                after.first(),
+                Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Parenthesis
+            ) {
                 violations.push(format!("line {line}: forbidden `coverage(...)` attribute"));
                 return 1;
             }
             0
         }
-        "verifier" => check_verifier_directive(id, after, violations),
+        "verifier" if scope == TokenScope::Attribute => {
+            check_verifier_directive(id, after, violations)
+        }
         "admit" if !is_allowed_admit_position(before, verus_namespaces) => {
             violations.push(format!("line {line}: forbidden Verus soundness escape `admit`"));
             0
@@ -2120,38 +2106,45 @@ TOTAL                                         600                70    88.33%   
             ("cfg_attr(coverage, derive(Debug))", "#[cfg_attr(coverage, derive(Debug))] struct S;"),
             ("macro cfg(coverage)", "mark!(cfg(coverage));"),
             ("macro call coverage(x)", "fn f(x: u8) { assert_eq!(coverage(x), 1); }"),
+            ("ordinary call coverage(on)", "fn f(on: bool) { coverage(on); }"),
+            ("ordinary call coverage(off)", "fn f(off: bool) { coverage(off); }"),
+            (
+                "ordinary fn verifier(external: bool)",
+                "fn verifier(external: bool) { let _ = external; }",
+            ),
+            ("ordinary path verifier::external()", "fn f() { verifier::external(); }"),
         ] {
             assert_eq!(
                 find_rust_hygiene_violations(allowed_snippet)?,
                 Vec::<String>::new(),
-                "case `{label}` must allow cfg(coverage) predicate"
+                "case `{label}` must not trigger forbidden-attribute diagnostics"
             );
         }
 
-        for (label, forwarded_snippet, expected_needle) in [
-            ("macro-forwarded coverage(off)", "mark!(coverage(off));", "`coverage(...)`"),
+        for (label, macro_attr_snippet, expected_needle) in [
+            ("macro-nested coverage(off)", "mark!(#[coverage(off)] fn f() {});", "`coverage(...)`"),
             (
-                "macro-forwarded core::coverage(off)",
-                "mark!(core::coverage(off));",
+                "macro-nested core::coverage(off)",
+                "mark!(#[core::coverage(off)] fn f() {});",
                 "`coverage(...)`",
             ),
             (
-                "macro-forwarded cfg_attr coverage(off)",
-                "mark!(cfg_attr(coverage, coverage(off)));",
+                "macro-nested cfg_attr coverage(off)",
+                "mark!(#[cfg_attr(coverage, coverage(off))] fn f() {});",
                 "`coverage(...)`",
             ),
             (
-                "macro-forwarded verifier::external_body",
-                "mark!(verifier::external_body);",
+                "macro-nested verifier::external_body",
+                "mark!(#[verifier::external_body] fn f() {});",
                 "`verifier::external_body`",
             ),
             (
-                "macro-forwarded verifier(external_body)",
-                "mark!(verifier(external_body));",
+                "macro-nested verifier(external_body)",
+                "mark!(#[verifier(external_body)] fn f() {});",
                 "`verifier::external_body`",
             ),
         ] {
-            let violations = find_rust_hygiene_violations(forwarded_snippet)?;
+            let violations = find_rust_hygiene_violations(macro_attr_snippet)?;
             assert!(
                 violations.iter().any(|v| v.contains(expected_needle)),
                 "case `{label}` expected violation containing {expected_needle}, got: {violations:?}"
