@@ -2584,6 +2584,64 @@ fn rt_21_recover_redelivers_outstanding_cancel_and_preserves_buffered_success() 
     assert_eq!(checked, Some(()));
 }
 
+/// Bound to `spec/features/runtime.feature` (`@RT-21`).
+#[test]
+fn rt_21_recover_acknowledges_already_persisted_cancel_ack_without_refusal() {
+    let checked = (|| -> Option<()> {
+        let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+        let tag = GuardTag::const_new::<1>();
+        let j1 = JobId::const_new::<1>();
+
+        // Crash between persisting CancelAcknowledged and calling worker.acknowledge_report:
+        // recovery acknowledges the already-persisted CancelAcknowledged cleanly instead of
+        // resubmitting it as a refusal against CancelObserved.
+        let mut crash_window = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            DurableAckWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        crash_window
+            .start_session(SessionId::const_new::<370>(), wf, Context::empty(), tag)
+            .ok()?;
+        assert_eq!(crash_window.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(crash_window.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        crash_window.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+        assert_eq!(crash_window.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        crash_window.request_cancel(j1).ok()?;
+        crash_window.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged { job: j1 });
+        crash_window
+            .worker_mut()
+            .reports
+            .push_back(WorkerReport::Failed { job: j1, reason: FailureKind::Cancelled });
+        let mut pre_ack_worker = crash_window.worker().clone();
+        assert_eq!(
+            pre_ack_worker.poll_durable_report(),
+            Some(WorkerReport::CancelAcknowledged { job: j1 })
+        );
+        assert_eq!(crash_window.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(crash_window.view().job(j1).map(|r| r.phase), Some(JobPhase::CancelObserved));
+
+        let mut recovered = Coordinator::recover(
+            crash_window.store().clone(),
+            InMemoryPatternCatalog::new(),
+            pre_ack_worker,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            crash_window.contexts().clone(),
+        )
+        .ok()?;
+        assert_eq!(recovered.worker().unacknowledged_report(), None);
+        assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(recovered.view().job(j1).map(|r| r.phase), Some(JobPhase::Cancelled));
+        assert_eq!(recovered.store().rejected_reasons(), &[]);
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
 type DurableAckCoordinator = Coordinator<
     String,
     InMemoryEventLogStore,

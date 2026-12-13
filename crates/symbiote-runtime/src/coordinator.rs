@@ -548,6 +548,7 @@ where
         env.advance_past_state(&persisted.view());
         let recovered_jobs = collect_recovered_active_jobs(persisted.view());
         redeliver_outstanding_cancels(persisted.view(), &mut worker);
+        reconcile_persisted_unacknowledged_report(&persisted, &contexts, &mut worker);
         let pending_report = worker.unacknowledged_report().map(normalize_worker_report);
         Ok(Self {
             persisted,
@@ -818,6 +819,11 @@ where
         verify_or_bind_worker(&mut self.worker, self.session_binding)?;
         if self.needs_cancel_redelivery {
             redeliver_outstanding_cancels(self.persisted.view(), &mut self.worker);
+            reconcile_persisted_unacknowledged_report(
+                &self.persisted,
+                &self.contexts,
+                &mut self.worker,
+            );
             self.needs_cancel_redelivery = false;
         }
 
@@ -1091,6 +1097,93 @@ fn redeliver_outstanding_cancels<Item, W: WorkerPort<Item>>(
 ) {
     for job in collect_outstanding_cancel_jobs(view) {
         worker.send_cancel(job);
+    }
+}
+
+fn is_unacknowledged_report_already_persisted<Item: Clone + Eq, S>(
+    persisted: &PersistedState<S>,
+    contexts: &ContextStore<Item>,
+    report: &WorkerReport<Item>,
+) -> bool {
+    let view = persisted.view();
+    match report {
+        WorkerReport::CancelAcknowledged { job } => {
+            view.event_log().accepted().iter().any(|accepted| {
+                matches!(accepted.payload(), Fact::CancelAcknowledged { job: j, .. } if j == job)
+            })
+        }
+        WorkerReport::Succeeded { job, outcome, context_delta, expansion } => {
+            view.event_log().accepted().iter().any(|accepted| match accepted.payload() {
+                Fact::JobSucceeded {
+                    job: persisted_job,
+                    outcome: persisted_outcome,
+                    output_context_id,
+                    proposed_expansion,
+                    ..
+                } => {
+                    if persisted_job != job || persisted_outcome != outcome {
+                        return false;
+                    }
+                    let expansion_matches = match (expansion, proposed_expansion) {
+                        (
+                            Some(crate::worker::ExpansionProposal::Inline(wf)),
+                            Some(persisted_wf),
+                        ) => wf == persisted_wf,
+                        (None, None)
+                        | (Some(crate::worker::ExpansionProposal::PatternRef { .. }), Some(_)) => {
+                            true
+                        }
+                        _ => false,
+                    };
+                    if !expansion_matches {
+                        return false;
+                    }
+                    let Ok(input) = persisted.derive_effective_input(*job, contexts) else {
+                        return false;
+                    };
+                    let Ok(expected_ctx) = input.context().extend(context_delta) else {
+                        return false;
+                    };
+                    contexts.get(*output_context_id) == Some(&expected_ctx)
+                }
+                Fact::JobFailed {
+                    job: persisted_job,
+                    reason: FailureKind::ValidationRejected,
+                    ..
+                } => persisted_job == job,
+                _ => false,
+            })
+        }
+        WorkerReport::Failed { job, reason: FailureKind::Cancelled } => {
+            view.event_log().accepted().iter().any(|accepted| {
+                matches!(accepted.payload(), Fact::JobCancelled { job: j, .. } if j == job)
+            })
+        }
+        WorkerReport::Failed { job, reason } => {
+            view.event_log().accepted().iter().any(|accepted| {
+                matches!(
+                    accepted.payload(),
+                    Fact::JobFailed { job: j, reason: r, .. } if j == job && r == reason
+                )
+            })
+        }
+        WorkerReport::Started { .. }
+        | WorkerReport::InDoubt { .. }
+        | WorkerReport::Reconciled { .. }
+        | WorkerReport::RetryEvidence { .. }
+        | WorkerReport::LateNotification { .. } => false,
+    }
+}
+
+fn reconcile_persisted_unacknowledged_report<Item: Clone + Eq, S, W: WorkerPort<Item>>(
+    persisted: &PersistedState<S>,
+    contexts: &ContextStore<Item>,
+    worker: &mut W,
+) {
+    if let Some(report) = worker.unacknowledged_report()
+        && is_unacknowledged_report_already_persisted(persisted, contexts, &report)
+    {
+        worker.acknowledge_report(report.job_id());
     }
 }
 
@@ -5215,6 +5308,164 @@ mod tests {
                     );
                     assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
                     assert!(recovered.request_cancel(j1).is_ok());
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn reconciles_already_persisted_cancel_ack_and_terminal_reports_on_recovery() {
+                let checked = (|| -> Option<()> {
+                    let j1 = JobId::const_new::<1>();
+                    let tag = GuardTag::const_new::<1>();
+
+                    // 1. Crash window between persisting CancelAcknowledged and calling
+                    //    acknowledge_report: recovery acknowledges CancelAcknowledged cleanly
+                    //    so next tick processes queued Failed(Cancelled) with zero refusals.
+                    let mut c1 = make_running_durable_session(SessionId::const_new::<63>(), "g1")?;
+                    drop(c1.request_cancel(j1).ok()?);
+                    c1.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged { job: j1 });
+                    c1.worker_mut().reports.push_back(WorkerReport::Failed {
+                        job: j1,
+                        reason: FailureKind::Cancelled,
+                    });
+                    let mut worker_before_ack = c1.worker().clone();
+                    assert_eq!(
+                        worker_before_ack.poll_durable_report(),
+                        Some(WorkerReport::CancelAcknowledged { job: j1 })
+                    );
+                    assert_eq!(c1.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(c1.view().job(j1).map(|r| r.phase), Some(JobPhase::CancelObserved));
+
+                    let mut rec1 = Coordinator::recover(
+                        c1.store().clone(),
+                        InMemoryPatternCatalog::new(),
+                        worker_before_ack,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        c1.contexts().clone(),
+                    )
+                    .ok()?;
+                    assert_eq!(rec1.worker().unacknowledged_report(), None);
+                    assert_eq!(rec1.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(rec1.view().job(j1).map(|r| r.phase), Some(JobPhase::Cancelled));
+                    assert_eq!(rec1.store().rejected_reasons(), &[]);
+
+                    // 2. Crash window between persisting JobSucceeded and acknowledge_report.
+                    let mut c2 = make_running_durable_session(SessionId::const_new::<64>(), "g2")?;
+                    let succ = WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: tag,
+                        context_delta: vec!["done".to_owned()],
+                        expansion: None,
+                    };
+                    c2.worker_mut().reports.push_back(succ.clone());
+                    let mut w2_before_ack = c2.worker().clone();
+                    assert_eq!(w2_before_ack.poll_durable_report(), Some(succ));
+                    assert_eq!(c2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                    let mut rec2 = Coordinator::recover(
+                        c2.store().clone(),
+                        InMemoryPatternCatalog::new(),
+                        w2_before_ack,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        c2.contexts().clone(),
+                    )
+                    .ok()?;
+                    assert_eq!(rec2.worker().unacknowledged_report(), None);
+                    assert_eq!(rec2.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+                    assert_eq!(rec2.store().rejected_reasons(), &[]);
+
+                    // 3. Crash window between persisting JobFailed(TimedOut) and acknowledge_report.
+                    let mut c3 = make_running_durable_session(SessionId::const_new::<65>(), "g3")?;
+                    let failed = WorkerReport::Failed { job: j1, reason: FailureKind::TimedOut };
+                    c3.worker_mut().reports.push_back(failed.clone());
+                    let mut w3_before_ack = c3.worker().clone();
+                    assert_eq!(w3_before_ack.poll_durable_report(), Some(failed));
+                    assert_eq!(c3.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                    let mut rec3 = Coordinator::recover(
+                        c3.store().clone(),
+                        InMemoryPatternCatalog::new(),
+                        w3_before_ack,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        c3.contexts().clone(),
+                    )
+                    .ok()?;
+                    assert_eq!(rec3.worker().unacknowledged_report(), None);
+                    assert_eq!(rec3.tick().map(|o| o.kind()), Ok(TickKind::Idle));
+                    assert_eq!(rec3.store().rejected_reasons(), &[]);
+
+                    // 4. Stale mismatched report (CancelAcknowledged after JobSucceeded) is NOT
+                    //    auto-acknowledged and still surfaces as ReportRefused.
+                    let mut w2_stale = c2.worker().clone();
+                    w2_stale.reports.push_back(WorkerReport::CancelAcknowledged { job: j1 });
+                    assert_eq!(
+                        w2_stale.poll_durable_report(),
+                        Some(WorkerReport::CancelAcknowledged { job: j1 })
+                    );
+                    let mut rec_stale = Coordinator::recover(
+                        c2.store().clone(),
+                        InMemoryPatternCatalog::new(),
+                        w2_stale,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        c2.contexts().clone(),
+                    )
+                    .ok()?;
+                    assert!(rec_stale.worker().unacknowledged_report().is_some());
+                    assert_eq!(rec_stale.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn reconciles_validation_rejected_success_and_worker_mut_hot_swap() {
+                let checked = (|| -> Option<()> {
+                    let j1 = JobId::const_new::<1>();
+                    let tag = GuardTag::const_new::<1>();
+
+                    // Crash window after Succeeded translated to JobFailed(ValidationRejected)
+                    // (missing PatternRef) before acknowledge_report.
+                    let mut c5 = make_running_durable_session(SessionId::const_new::<66>(), "g5")?;
+                    let missing_ref = ExpansionProposal::PatternRef {
+                        id: PatternId::try_new("missing/ref".to_owned()).ok()?,
+                        version: None,
+                    };
+                    let invalid_succ = WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: tag,
+                        context_delta: vec!["bad".to_owned()],
+                        expansion: Some(missing_ref),
+                    };
+                    c5.worker_mut().reports.push_back(invalid_succ.clone());
+                    let mut w5_before_ack = c5.worker().clone();
+                    assert_eq!(w5_before_ack.poll_durable_report(), Some(invalid_succ));
+                    assert_eq!(c5.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(c5.view().job(j1).map(|r| r.phase), Some(JobPhase::Failed));
+
+                    let mut rec5 = Coordinator::recover(
+                        c5.store().clone(),
+                        InMemoryPatternCatalog::new(),
+                        w5_before_ack.clone(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        c5.contexts().clone(),
+                    )
+                    .ok()?;
+                    assert_eq!(rec5.worker().unacknowledged_report(), None);
+                    assert_eq!(rec5.tick().map(|o| o.kind()), Ok(TickKind::Idle));
+                    assert_eq!(rec5.store().rejected_reasons(), &[]);
+
+                    // Hot-swapping a crash-before-ack worker via worker_mut also reconciles
+                    // before polling so no spurious refusal is emitted.
+                    *c5.worker_mut() = w5_before_ack;
+                    assert_eq!(c5.tick().map(|o| o.kind()), Ok(TickKind::Idle));
+                    assert_eq!(c5.worker().unacknowledged_report(), None);
+                    assert_eq!(c5.store().rejected_reasons(), &[]);
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));
