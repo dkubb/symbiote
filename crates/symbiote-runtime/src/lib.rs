@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 mod artifact_store;
+mod clock;
 mod coordinator;
 mod domain;
 mod env;
@@ -24,6 +25,7 @@ pub use crate::artifact_store::{
     ArtifactLookup, ArtifactStore, ArtifactStoreError, DEFAULT_MAX_ARTIFACT_BYTES,
     InMemoryArtifactStore,
 };
+pub use crate::clock::{ClockPort, ManualClock, MonotonicInstant, SystemClock};
 pub use crate::coordinator::{
     COORDINATOR_PRODUCER, Coordinator, MAX_LATE_NOTIFICATION_DETAIL_BYTES, RuntimeError,
     TickOutcome, WORKER_PRODUCER,
