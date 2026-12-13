@@ -2618,6 +2618,7 @@ pub(crate) fn check_generic_json_schema_id(repo_root: &Path) -> Result<(), Strin
                     exports: JsonSchemaNs::default(),
                     inline_children: BTreeMap::new(),
                 }],
+                macro_forwards: BTreeMap::new(),
             };
             let (path_dir, submod_dir) = module_search_dirs(&entry_file, false);
             let mut loaded = Vec::new();
@@ -2702,6 +2703,7 @@ struct JsonSchemaModuleNode {
 #[derive(Debug, Clone)]
 struct JsonSchemaScopeGraph {
     nodes: Vec<JsonSchemaModuleNode>,
+    macro_forwards: BTreeMap<String, bool>,
 }
 
 impl JsonSchemaScopeGraph {
@@ -2715,6 +2717,7 @@ impl JsonSchemaScopeGraph {
                 exports: JsonSchemaNs::default(),
                 inline_children: BTreeMap::new(),
             }],
+            macro_forwards: BTreeMap::new(),
         };
         let item_refs: Vec<&syn::Item> = items.iter().collect();
         graph.register_module_items(0, &item_refs);
@@ -2722,10 +2725,69 @@ impl JsonSchemaScopeGraph {
         graph
     }
 
+    fn record_macro_rules(&mut self, name: &str, body: TokenStream) {
+        let forwards = macro_rules_forwards_json_schema_impl(body);
+        self.macro_forwards
+            .entry(name.to_owned())
+            .and_modify(|existing| *existing |= forwards)
+            .or_insert(forwards);
+    }
+
+    fn record_macro_rules_in_tokens(&mut self, stream: TokenStream) {
+        let tokens: Vec<TokenTree> = stream.into_iter().collect();
+        let mut idx = 0;
+        while idx < tokens.len() {
+            match &tokens[idx..] {
+                [
+                    TokenTree::Ident(kw),
+                    TokenTree::Punct(bang),
+                    TokenTree::Ident(name),
+                    TokenTree::Group(rules_group),
+                    ..,
+                ] if unraw_ident(kw) == "macro_rules" && bang.as_char() == '!' => {
+                    self.record_macro_rules(&unraw_ident(name), rules_group.stream());
+                    idx += 4;
+                    continue;
+                }
+                [TokenTree::Group(group), ..] => {
+                    self.record_macro_rules_in_tokens(group.stream());
+                }
+                _ => {}
+            }
+            idx += 1;
+        }
+    }
+
+    fn record_item_macro_rules(&mut self, item: &syn::Item) {
+        if let syn::Item::Macro(m) = item {
+            if is_macro_rules_path(&m.mac.path)
+                && let Some(ident) = &m.ident
+            {
+                self.record_macro_rules(&unraw_ident(ident), m.mac.tokens.clone());
+            } else if !is_inert_macro_path(&m.mac.path) {
+                self.record_macro_rules_in_tokens(m.mac.tokens.clone());
+            }
+        }
+    }
+
+    fn is_non_forwarding_macro_path(&self, path: &syn::Path) -> bool {
+        path.leading_colon.is_none()
+            && path.segments.len() == 1
+            && self
+                .macro_forwards
+                .get(&unraw_ident(&path.segments[0].ident))
+                .is_some_and(|&forwards| !forwards)
+    }
+
+    fn is_non_forwarding_macro_name(&self, name: &str) -> bool {
+        self.macro_forwards.get(name).is_some_and(|&forwards| !forwards)
+    }
+
     fn register_module_items(&mut self, mod_id: usize, items: &[&syn::Item]) {
         let bindings = collect_item_use_bindings(items.iter().copied());
         self.nodes[mod_id].bindings.extend(bindings);
         for &item in items {
+            self.record_item_macro_rules(item);
             if let syn::Item::Mod(m) = item
                 && let Some((_, mod_items)) = &m.content
             {
@@ -3314,6 +3376,76 @@ fn check_token_impl_missing_schema_id(
     None
 }
 
+fn body_forwards_json_schema_impl(
+    stream: TokenStream,
+    bindings: &BTreeMap<String, BTreeSet<String>>,
+) -> bool {
+    let mut has_impl_kw = false;
+    let mut uses_any_bound_var = false;
+    let mut forwards_arbitrary = false;
+    scan_json_schema_macro_body(
+        stream,
+        bindings,
+        &mut has_impl_kw,
+        &mut uses_any_bound_var,
+        &mut forwards_arbitrary,
+    );
+    forwards_arbitrary || (has_impl_kw && uses_any_bound_var)
+}
+
+fn scan_json_schema_macro_body(
+    stream: TokenStream,
+    bindings: &BTreeMap<String, BTreeSet<String>>,
+    has_impl_kw: &mut bool,
+    uses_any_bound_var: &mut bool,
+    forwards_arbitrary: &mut bool,
+) {
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        match &tokens[i..] {
+            [TokenTree::Punct(dollar), TokenTree::Ident(var), ..] if dollar.as_char() == '$' => {
+                let var_name = unraw_ident(var);
+                if let Some(kinds) = bindings.get(&var_name) {
+                    *uses_any_bound_var = true;
+                    if kinds.iter().any(|k| {
+                        matches!(
+                            k.as_str(),
+                            "tt" | "item" | "stmt" | "block" | "expr" | "expr_2021"
+                        )
+                    }) {
+                        *forwards_arbitrary = true;
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            [TokenTree::Ident(id), ..] if id == "impl" => {
+                *has_impl_kw = true;
+            }
+            [TokenTree::Group(group), ..] => {
+                scan_json_schema_macro_body(
+                    group.stream(),
+                    bindings,
+                    has_impl_kw,
+                    uses_any_bound_var,
+                    forwards_arbitrary,
+                );
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+fn macro_rules_forwards_json_schema_impl(stream: TokenStream) -> bool {
+    extract_macro_rules_arms(stream).into_iter().any(|(matcher, body)| {
+        let mut bindings = BTreeMap::new();
+        collect_matcher_metavars(matcher, &mut bindings);
+        body_forwards_json_schema_impl(body, &bindings)
+    })
+}
+
 fn find_missing_schema_id_in_tokens(
     stream: TokenStream,
     enclosing: JsonSchemaEnv<'_>,
@@ -3358,7 +3490,14 @@ fn find_missing_schema_id_in_tokens(
             }
             [TokenTree::Ident(id), TokenTree::Punct(bang), TokenTree::Group(_), ..]
                 if bang.as_char() == '!'
-                    && matches!(unraw_ident(id).as_str(), "stringify" | "concat") =>
+                    && (matches!(unraw_ident(id).as_str(), "stringify" | "concat")
+                        || ((idx < 2
+                            || !matches!(
+                                &tokens[idx - 2..idx],
+                                [TokenTree::Punct(p1), TokenTree::Punct(p2)]
+                                    if p1.as_char() == ':' && p2.as_char() == ':'
+                            ))
+                            && env.graph.is_non_forwarding_macro_name(&unraw_ident(id)))) =>
             {
                 idx += 3;
                 continue;
@@ -3393,6 +3532,9 @@ fn find_missing_schema_id_in_macro(
         return extract_macro_rules_expansion_bodies(mac.tokens.clone())
             .into_iter()
             .find_map(|body| find_missing_schema_id_in_tokens(body, enclosing));
+    }
+    if enclosing.graph.is_non_forwarding_macro_path(&mac.path) {
+        return None;
     }
     find_missing_schema_id_in_tokens(mac.tokens.clone(), enclosing)
 }
@@ -3598,6 +3740,7 @@ fn load_json_schema_module_files(
     let bindings = collect_item_use_bindings(items.iter());
     graph.nodes[mod_id].bindings.extend(bindings);
     for item in items {
+        graph.record_item_macro_rules(item);
         let syn::Item::Mod(m) = item else {
             continue;
         };
@@ -6031,17 +6174,30 @@ Ignore `[fake](missing.md)`.
                     \"matched\"
                 };
             }
+            describe_impl!(impl<T> schemars::JsonSchema for Wrap<T> {});
             cfg_if! {
                 if #[cfg(all())] {
                     macro_rules! nested_describe {
                         (impl<T> schemars::JsonSchema for $ty:ident<T> {}) => { \"ok\" };
                     }
+                    nested_describe!(impl<T> schemars::JsonSchema for Wrap<T> {});
                 }
             }
         ";
         assert_eq!(
             super::find_generic_json_schema_impl_missing_schema_id(matcher_only_schema),
             Ok(None)
+        );
+
+        let forwarding_schema = "
+            macro_rules! passthrough {
+                ($($tt:tt)*) => { $($tt)* };
+            }
+            passthrough!(impl<T> schemars::JsonSchema for Wrap<T> {});
+        ";
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(forwarding_schema),
+            Ok(Some(5))
         );
 
         let second_arm_body_still_caught = "
