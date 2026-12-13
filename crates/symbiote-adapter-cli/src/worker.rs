@@ -1006,9 +1006,9 @@ impl<H: SpawnedProcess> LiveProcess<H> {
     ) -> Option<CompletedCliJob> {
         match &self.state {
             LiveProcessState::Running => self.poll_running(job_id, provider, now),
-            LiveProcessState::Stopping { .. } => self.poll_stopping(job_id, provider),
+            LiveProcessState::Stopping { .. } => self.poll_stopping(job_id, provider, now),
             LiveProcessState::UnconfirmedStop { .. } => {
-                self.poll_unconfirmed_stop(job_id, provider)
+                self.poll_unconfirmed_stop(job_id, provider, now)
             }
         }
     }
@@ -1019,25 +1019,23 @@ impl<H: SpawnedProcess> LiveProcess<H> {
         provider: CliProviderKind,
         now: MonotonicInstant,
     ) -> Option<CompletedCliJob> {
+        if now.has_reached(self.deadline) {
+            if self.handle.kill().is_ok() {
+                return Some(StopReason::TimedOut.into_confirmed_completion(job_id));
+            }
+            self.state = LiveProcessState::Stopping {
+                reason: StopReason::TimedOut,
+                attempts_remaining: MAX_STOPPING_KILL_ATTEMPTS,
+            };
+            return None;
+        }
+
         match self.handle.try_wait() {
             Ok(Some(output)) => {
                 let (report, diagnostic) = translate_cli_output(provider, job_id, &output);
                 Some(CompletedCliJob { job_id, report, follow_up: None, diagnostic })
             }
-            Ok(None) => {
-                if !now.has_reached(self.deadline) {
-                    return None;
-                }
-                if self.handle.kill().is_ok() {
-                    Some(StopReason::TimedOut.into_confirmed_completion(job_id))
-                } else {
-                    self.state = LiveProcessState::Stopping {
-                        reason: StopReason::TimedOut,
-                        attempts_remaining: MAX_STOPPING_KILL_ATTEMPTS,
-                    };
-                    None
-                }
-            }
+            Ok(None) => None,
             Err(err) => {
                 let is_timeout = matches!(err, ProcessError::TimedOut { .. });
                 let diag = diagnostic_from_process_error(&err);
@@ -1069,6 +1067,7 @@ impl<H: SpawnedProcess> LiveProcess<H> {
         &mut self,
         job_id: JobId,
         provider: CliProviderKind,
+        now: MonotonicInstant,
     ) -> Option<CompletedCliJob> {
         let LiveProcessState::Stopping { reason, attempts_remaining } = &mut self.state else {
             return None;
@@ -1079,7 +1078,14 @@ impl<H: SpawnedProcess> LiveProcess<H> {
         }
 
         if let Ok(Some(output)) = self.handle.try_wait() {
-            return Some(Self::complete_after_confirmed_exit(job_id, provider, reason, &output));
+            return Some(Self::complete_after_confirmed_exit(
+                job_id,
+                provider,
+                reason,
+                &output,
+                now,
+                self.deadline,
+            ));
         }
 
         *attempts_remaining = attempts_remaining.saturating_sub(1);
@@ -1094,13 +1100,21 @@ impl<H: SpawnedProcess> LiveProcess<H> {
         &mut self,
         job_id: JobId,
         provider: CliProviderKind,
+        now: MonotonicInstant,
     ) -> Option<CompletedCliJob> {
         let LiveProcessState::UnconfirmedStop { reason } = &self.state else {
             return None;
         };
 
         if let Ok(Some(output)) = self.handle.try_wait() {
-            return Some(Self::complete_after_confirmed_exit(job_id, provider, reason, &output));
+            return Some(Self::complete_after_confirmed_exit(
+                job_id,
+                provider,
+                reason,
+                &output,
+                now,
+                self.deadline,
+            ));
         }
         None
     }
@@ -1110,11 +1124,17 @@ impl<H: SpawnedProcess> LiveProcess<H> {
         provider: CliProviderKind,
         reason: &StopReason,
         output: &ProcessOutput,
+        now: MonotonicInstant,
+        deadline: MonotonicInstant,
     ) -> CompletedCliJob {
         match reason {
             StopReason::Cancelled => {
-                let (report, diagnostic) = translate_cli_output(provider, job_id, output);
-                CompletedCliJob { job_id, report, follow_up: None, diagnostic }
+                if now.has_reached(deadline) {
+                    StopReason::TimedOut.into_confirmed_completion(job_id)
+                } else {
+                    let (report, diagnostic) = translate_cli_output(provider, job_id, output);
+                    CompletedCliJob { job_id, report, follow_up: None, diagnostic }
+                }
             }
             StopReason::TimedOut | StopReason::PollFailure(_) => {
                 reason.clone().into_confirmed_completion(job_id)
@@ -4322,6 +4342,54 @@ mod tests {
             );
             assert_eq!(port.in_flight_count(), 1);
             assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
+        }
+
+        #[test]
+        fn late_poll_after_deadline_rejects_succeeding_cli_output() {
+            let timeout = CliTimeoutSecs::const_new::<2>();
+            let clock = Arc::new(ManualClock::new());
+            let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let ready_output = ProcessOutput {
+                exit: ProcessExit::SUCCESS,
+                stdout: serde_json::json!({
+                    "status": "SUCCESS",
+                    "conversation_id": "conv-late",
+                    "structured_output": { "outcome": 1, "context_delta": ["late"] }
+                })
+                .to_string(),
+                stderr: String::new(),
+            };
+            let mut spawner = ScriptedSpawner::default();
+            spawner
+                .next
+                .push_back(Ok(ScriptedHandle::new(Some(Ok(ready_output)), Arc::clone(&killed))));
+            let mut port = ConcurrentCliWorkerPort::new(
+                CliProviderConfig::agy().with_timeout_secs(timeout),
+                spawner,
+                Vec::new(),
+            )
+            .with_clock(Arc::clone(&clock));
+
+            let job = JobId::const_new::<1>();
+            assert_eq!(
+                port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+
+            // Advance past deadline before polling: even though try_wait would return
+            // a valid exit-0 receipt, hard deadline wins and kills the handle.
+            assert_eq!(clock.advance_millis(2_500), MonotonicInstant::from_millis(2_500));
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job, reason: FailureKind::TimedOut })
+            );
+            assert!(killed.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(
+                port.failure_diagnostic(job).map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::TimedOut)
+            );
+            assert_eq!(port.in_flight_count(), 0);
         }
     }
 }
