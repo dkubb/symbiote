@@ -412,7 +412,7 @@ impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R, FileContextLog<Item>>
         durable_contexts: DurableContextStore<Item>,
     ) -> Result<Self, RuntimeError>
     where
-        Item: Clone + Eq + Hash,
+        Item: Clone + Eq + Hash + serde::Serialize + serde::de::DeserializeOwned,
         S: EventLogStore,
         W: WorkerPort<Item>,
         E: RuntimeEnv,
@@ -641,17 +641,23 @@ where
         mut env: E,
         policy: SchedulerPolicy<R>,
         contexts: ContextStore<Item>,
-        context_sink: C,
+        mut context_sink: C,
         run_salt: Option<SessionRunSalt>,
     ) -> Result<Self, (W, RuntimeError)>
     where
         Item: Hash,
         W: WorkerPort<Item>,
+        C: ContextStoreSink<Item>,
     {
         let persisted = match PersistedState::recover(store, &contexts) {
             Ok(persisted) => persisted,
             Err(err) => return Err((worker, err)),
         };
+        if let Err(err) =
+            verify_recovered_contexts_against_sink(persisted.view(), &contexts, &mut context_sink)
+        {
+            return Err((worker, err));
+        }
         let session_binding = derive_session_binding(persisted.view(), &contexts, run_salt);
         if let Err(err) = verify_or_bind_worker(&mut worker, session_binding) {
             return Err((worker, err));
@@ -701,6 +707,7 @@ where
     where
         Item: Hash,
         W: WorkerPort<Item>,
+        C: ContextStoreSink<Item>,
     {
         Self::try_recover_with_context_sink(
             store,
@@ -1613,6 +1620,24 @@ fn verify_recovered_contexts<Item>(
         if contexts.get(ctx_id).is_none() {
             return Err(RuntimeError::IncompleteContextRecovery(ctx_id));
         }
+    }
+    Ok(())
+}
+
+fn verify_recovered_contexts_against_sink<Item, C: ContextStoreSink<Item>>(
+    view: ExecutionView<'_>,
+    contexts: &ContextStore<Item>,
+    context_sink: &mut C,
+) -> Result<(), RuntimeError> {
+    let mut referenced = Vec::new();
+    for accepted in view.event_log().accepted() {
+        collect_fact_context_ids(accepted.payload(), &mut referenced);
+    }
+    for ctx_id in referenced {
+        let Some(context) = contexts.get(ctx_id) else {
+            return Err(RuntimeError::IncompleteContextRecovery(ctx_id));
+        };
+        context_sink.ensure_persisted(ctx_id, context).map_err(RuntimeError::Store)?;
     }
     Ok(())
 }

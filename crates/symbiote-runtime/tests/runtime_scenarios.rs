@@ -3802,4 +3802,49 @@ mod durable_persistence_scenarios {
         })();
         assert_eq!(checked, Some(()));
     }
+
+    #[test]
+    fn recover_with_context_sink_verifies_referenced_contexts_against_sink() {
+        let checked = (|| -> Option<()> {
+            let dir_a = TempSessionDir::new("recover-sink-source").ok()?;
+            let bundle_a = SessionPersistence::open(dir_a.path()).ok()?;
+            let event_store_a = bundle_a.open_event_log().ok()?;
+            let (context_log_a, contexts_a) = bundle_a.open_context_log::<String>().ok()?;
+            let mut coord = Coordinator::with_context_sink(
+                event_store_a,
+                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                ScriptedWorker::default(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                contexts_a,
+                context_log_a,
+            );
+            let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+            let tag = GuardTag::const_new::<1>();
+            let init = Context::try_new(vec!["goal".to_owned()]).ok()?;
+            drop(coord.start_session(SessionId::const_new::<1>(), wf, init, tag).ok()?);
+            let in_memory_contexts = coord.contexts().clone();
+            drop(coord);
+
+            // Pair dir_a's event_log + in_memory_contexts with an EMPTY FileContextLog from dir_b.
+            let dir_b = TempSessionDir::new("recover-sink-empty").ok()?;
+            let bundle_b = SessionPersistence::open(dir_b.path()).ok()?;
+            let (empty_sink, _) = bundle_b.open_context_log::<String>().ok()?;
+
+            let worker = ScriptedWorker::default();
+            let err = Coordinator::try_recover_with_context_sink(
+                bundle_a.open_event_log().ok()?,
+                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                worker,
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                in_memory_contexts,
+                empty_sink,
+                None,
+            );
+            assert!(matches!(err, Err((_, RuntimeError::Store(_)))));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
 }
