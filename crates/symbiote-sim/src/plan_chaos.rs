@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use symbiote_atlas::InMemoryPatternCatalog;
 use symbiote_context::{Context, ContextId, ContextStore};
 use symbiote_kernel::{CapabilityId, Fact, JobId, SessionId};
-use symbiote_petri::{GuardTag, PortKind, TransitionId};
+use symbiote_petri::{GuardTag, PlaceId, PortKind, TransitionId, WorkflowNet};
 use symbiote_plan::{
     CompileError, CompiledPlan, PlanFilter, PlanStepKind, PlanTask, PlanYaml, TaskAssignee,
     TaskBranch, TaskDescription, TaskGraph, TaskId, TaskStatus, TaskTitle, TaskWorktreePath,
@@ -492,6 +492,67 @@ fn count_transitive_edges(compiled: &CompiledPlan) -> usize {
         .count()
 }
 
+fn verify_compiled_plan_wiring(
+    workflow: &WorkflowNet<CapabilityId, GuardTag>,
+    compiled: &CompiledPlan,
+) -> bool {
+    let mut place_producer: BTreeMap<PlaceId, TransitionId> = BTreeMap::new();
+    for tr in workflow.net().transitions() {
+        for &out_place in tr.outputs() {
+            if place_producer.insert(out_place, tr.id()).is_some() {
+                return false;
+            }
+        }
+    }
+    let fork_tr = compiled
+        .bindings()
+        .values()
+        .find(|b| b.kind() == PlanStepKind::PlanFork)
+        .map(symbiote_plan::TaskBinding::transition_id);
+    if compiled.has_plan_fork() != fork_tr.is_some() {
+        return false;
+    }
+
+    for task_id in compiled.task_order() {
+        let Some(binding) = compiled.binding_for_task(task_id) else {
+            return false;
+        };
+        let Some(transition) = workflow.net().transition(binding.transition_id()) else {
+            return false;
+        };
+        if binding.depends_on().is_empty() {
+            let [port] = transition.inputs() else {
+                return false;
+            };
+            if port.kind() != PortKind::Dependency {
+                return false;
+            }
+            let expected_ok = match fork_tr {
+                Some(fork_id) => place_producer.get(&port.place()) == Some(&fork_id),
+                None => port.place() == workflow.entry(),
+            };
+            if !expected_ok {
+                return false;
+            }
+        } else {
+            if transition.inputs().len() != binding.depends_on().len() {
+                return false;
+            }
+            for (port, dep_id) in transition.inputs().iter().zip(binding.depends_on().iter()) {
+                let Some(dep_binding) = compiled.binding_for_task(dep_id) else {
+                    return false;
+                };
+                if port.kind() != PortKind::Dependency
+                    || place_producer.get(&port.place()) != Some(&dep_binding.transition_id())
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 fn verify_compiled_plan_metadata(graph: &TaskGraph, compiled: &CompiledPlan) -> bool {
     let filtered = graph.filter(compiled.filter());
     if filtered.len() != compiled.task_order().len() {
@@ -513,17 +574,8 @@ fn verify_compiled_plan_metadata(graph: &TaskGraph, compiled: &CompiledPlan) -> 
         {
             return false;
         }
-        let Some(transition) = compiled.workflow().net().transition(binding.transition_id()) else {
-            return false;
-        };
-        let expected_inputs = binding.depends_on().len().max(1);
-        if transition.inputs().len() != expected_inputs
-            || !transition.inputs().iter().all(|port| port.kind() == PortKind::Dependency)
-        {
-            return false;
-        }
     }
-    true
+    verify_compiled_plan_wiring(compiled.workflow(), compiled)
 }
 
 fn task_output_labels(task_id: &TaskId, task_outputs: usize) -> Vec<String> {
@@ -613,6 +665,23 @@ fn verify_causal_and_context_retention(
         return Err(OracleError::StateMismatch { field: "plan_task_completion_count" });
     }
 
+    let mut ancestors_by_task: BTreeMap<&TaskId, BTreeSet<&TaskId>> = BTreeMap::new();
+    for task_id in compiled.task_order() {
+        let Some(binding) = compiled.binding_for_task(task_id) else {
+            return Err(OracleError::StateMismatch { field: "plan_task_binding_missing" });
+        };
+        let mut ancs = BTreeSet::new();
+        for dep_id in binding.depends_on() {
+            let _ = ancs.insert(dep_id);
+            if let Some(dep_ancs) = ancestors_by_task.get(dep_id) {
+                for &anc in dep_ancs {
+                    let _ = ancs.insert(anc);
+                }
+            }
+        }
+        drop(ancestors_by_task.insert(task_id, ancs));
+    }
+
     for task_id in compiled.task_order() {
         let Some(&(task_created_pos, _, out_ctx_id)) = succeeded_tasks.get(task_id) else {
             return Err(OracleError::StateMismatch { field: "plan_task_missing_success" });
@@ -640,13 +709,23 @@ fn verify_causal_and_context_retention(
             if dep_succ_pos >= task_created_pos {
                 return Err(OracleError::StateMismatch { field: "plan_dep_causal_order" });
             }
-            for label in task_output_labels(dep_id, task_outputs) {
-                if !input_unique.contains(label.as_str()) {
-                    return Err(OracleError::StateMismatch {
-                        field: "plan_dep_context_not_retained",
-                    });
+        }
+        let mut expected_ancestors = BTreeSet::new();
+        let _ = expected_ancestors.insert("plan-root".to_owned());
+        if compiled.has_plan_fork() {
+            let _ = expected_ancestors.insert("synth:plan_fork".to_owned());
+        }
+        if let Some(ancs) = ancestors_by_task.get(task_id) {
+            for &anc in ancs {
+                for label in task_output_labels(anc, task_outputs) {
+                    let _ = expected_ancestors.insert(label);
                 }
             }
+        }
+        if input_unique.len() != expected_ancestors.len()
+            || !expected_ancestors.iter().all(|label| input_unique.contains(label.as_str()))
+        {
+            return Err(OracleError::StateMismatch { field: "plan_task_input_exact_ancestors" });
         }
     }
 
@@ -1038,7 +1117,8 @@ mod tests {
 
     use super::{
         PlanRunOptions, count_transitive_edges, execute_compiled_plan, run_plan_to_petri_chaos,
-        verify_compiled_plan_metadata,
+        verify_causal_and_context_retention, verify_compiled_plan_metadata,
+        verify_compiled_plan_wiring,
     };
     use crate::fault::{FaultProfile, Percent};
 
@@ -1184,6 +1264,133 @@ mod tests {
             assert!(total_crashes > 0);
             assert!(total_store_faults > 0);
             assert!(total_refused > 0);
+        }
+
+        fn miswire_task_input_producer(
+            compiled: &symbiote_plan::CompiledPlan,
+            old_producer: &str,
+            new_producer: &str,
+            consumer: &str,
+        ) -> Option<
+            symbiote_petri::WorkflowNet<symbiote_kernel::CapabilityId, symbiote_petri::GuardTag>,
+        > {
+            use symbiote_petri::{PetriNet, PlaceId, Transition, WorkflowNet};
+
+            let tr_old =
+                compiled.binding_for_task(&TaskId::from_str(old_producer).ok()?)?.transition_id();
+            let tr_new =
+                compiled.binding_for_task(&TaskId::from_str(new_producer).ok()?)?.transition_id();
+            let tr_dst =
+                compiled.binding_for_task(&TaskId::from_str(consumer).ok()?)?.transition_id();
+            let orig_wf = compiled.workflow();
+            let dst_in = orig_wf.net().transition(tr_dst)?.inputs()[0].place();
+            let mut mutated_trs = Vec::new();
+            for tr in orig_wf.net().transitions() {
+                if tr.id() == tr_old {
+                    let outs: Vec<PlaceId> =
+                        tr.outputs().iter().copied().filter(|&p| p != dst_in).collect();
+                    let cap = compiled.binding_for_transition(tr.id())?.capability_id();
+                    mutated_trs.push(
+                        Transition::try_atomic(tr.id(), tr.inputs().to_vec(), outs, cap).ok()?,
+                    );
+                } else if tr.id() == tr_new {
+                    let mut outs = tr.outputs().to_vec();
+                    outs.push(dst_in);
+                    let cap = compiled.binding_for_transition(tr.id())?.capability_id();
+                    mutated_trs.push(
+                        Transition::try_atomic(tr.id(), tr.inputs().to_vec(), outs, cap).ok()?,
+                    );
+                } else {
+                    mutated_trs.push(tr.clone());
+                }
+            }
+            let net = PetriNet::try_new(orig_wf.net().places().to_vec(), mutated_trs).ok()?;
+            WorkflowNet::try_new(net, orig_wf.entry(), orig_wf.exit(), Vec::new()).ok()
+        }
+
+        #[test]
+        fn miswired_dependency_from_sibling_fails_both_wiring_and_ancestor_oracles() {
+            use symbiote_atlas::InMemoryPatternCatalog;
+            use symbiote_context::{Context, ContextStore};
+            use symbiote_kernel::SessionId;
+            use symbiote_petri::GuardTag;
+            use symbiote_runtime::{
+                Coordinator, DeterministicEnv, EventLogStore, InMemoryEventLogStore, TickOutcome,
+            };
+            use symbiote_scheduler::SchedulerPolicy;
+
+            let checked = (|| -> Option<()> {
+                let graph = TaskGraph::try_new(vec![
+                    make_task(0, &[])?,
+                    make_task(1, &[0])?,
+                    make_task(2, &[1])?,
+                    make_task(3, &[0])?,
+                ])
+                .ok()?;
+                let compiled = graph.compile(PlanFilter::All).ok()?;
+                assert!(verify_compiled_plan_metadata(&graph, &compiled));
+
+                let mutated_wf = miswire_task_input_producer(&compiled, "T-00", "T-01", "T-03")?;
+                assert!(!verify_compiled_plan_wiring(&mutated_wf, &compiled));
+
+                let worker = super::super::build_plan_worker(
+                    &compiled,
+                    11,
+                    FaultProfile::clean(),
+                    Percent::ZERO,
+                    true,
+                    1,
+                );
+                let mut coord = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::new(),
+                    worker,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::new(),
+                );
+                drop(
+                    coord
+                        .start_session(
+                            SessionId::const_new::<88>(),
+                            mutated_wf,
+                            Context::try_new(vec!["plan-root".to_owned()]).ok()?,
+                            GuardTag::const_new::<1>(),
+                        )
+                        .ok()?,
+                );
+                let mut exit_tokens = Vec::new();
+                for _ in 0..128 {
+                    match coord.tick().ok()? {
+                        TickOutcome::Completed(tokens) => {
+                            exit_tokens = tokens;
+                            break;
+                        }
+                        TickOutcome::Blocked(_) => {
+                            let _ = coord.worker_mut().step_delivery();
+                        }
+                        TickOutcome::Progressed(_) | TickOutcome::ReportRefused { .. } => {}
+                        TickOutcome::Stuck(_) | TickOutcome::Idle => break,
+                    }
+                }
+                assert_eq!(exit_tokens.len(), 1);
+                let final_items = coord.contexts().get(*exit_tokens[0].data())?.items().to_vec();
+                let snap = coord.store().load_snapshot().ok()?;
+                assert_eq!(
+                    verify_causal_and_context_retention(
+                        &compiled,
+                        &snap,
+                        coord.contexts(),
+                        &final_items,
+                        1,
+                    ),
+                    Err(crate::oracle::OracleError::StateMismatch {
+                        field: "plan_task_input_exact_ancestors",
+                    })
+                );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
         }
 
         #[test]
