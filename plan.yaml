@@ -926,14 +926,14 @@ tasks:
 - id: T-VERIFY-SYN-CODEX
   title: Fix xtask temp-dir ownership, AST walker coverage, dotted TOML, and workflow YAML pinning
   description: 'Codex Trailing Review Pass 22 follow-up on T-VERIFY-SYN-ESCAPES-AND-BRANCH-COV: (1) fix the two new test fixtures in xtask/src/main.rs:1771-1777 and 1983-1989 to use exclusive fs::create_dir ownership instead of create_dir_all; (2) fix Verus escape scanner in xtask/src/main.rs so legitimate EventLog::admit(...) and #[cfg(coverage)] are allowed while macro-forwarded coverage(off)/verifier::external_body are rejected; (3) walk const _: () = { ... }, macro bodies, GenericParam::Const, re-exported aliases, and #[cfg_attr(..., cfg(...))] on fn schema_id() in xtask/src/verify_checks.rs; (4) catch dotted TOML dependency keys (ctx.package = "symbiote-context", ctx.path = ...) in Tier 0 check and quoted env -S "python3" in No-Python check; (5) parse YAML structure/alternate forms (-   uses:, inline flow { uses: ... }, folded runs-on, container: *:latest, strict semver comment) in check_github_workflows_pinned; (6) add unit tests for xtask/src/coverage.rs runner args (--branch, toolchain env, non-Unicode fail-closed) and exclusive report-file ownership, and wire a coverage check job into .github/workflows/ci.yml.'
-  status: active
+  status: completed
   assignee: antigravity:worker-verify-syn-codex
   depends_on:
   - T-VERIFY-SYN-ESCAPES-AND-BRANCH-COV
   git_branch: dkubb/fix/verify-syn-codex
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-verify-syn-codex
   git_base_revision: a8e3aea66782c55c666632e49cbd6ad55af6ccb6
-  git_head_revision: a8e3aea66782c55c666632e49cbd6ad55af6ccb6
+  git_head_revision: ffb33ffe85a1026e44a2b61c9ee2d618afb75328
 - id: T-DEPS-VERIN-PORTABLE-PIN
   title: Unify portable workspace verin dependency and upgrade pin to latest vs-next release
   description: 'Opus Audit Medium #8 + DST Ledger BUG-019 + latest vs-next verin upgrade (cdf12ef+): (1) replace all 14 hardcoded ../../../symbiote-2026-dec/.tools/verin-pin crate paths with verin = { workspace = true } in root Cargo.toml so renamed checkouts and worktrees resolve from a single root manifest without depending on the parent folder name; (2) upgrade the pinned verin revision from e65f92d to latest vs-next main (cdf12ef+), record the exact pinned commit in one machine-checked location, add a cargo xtask verify ratchet keeping docs/verification.md and docs/verin-feature-requests.md in sync with the recorded pin, and verify full cargo xtask ci + cargo xtask verus under both verus and verus,serde.'
