@@ -42,10 +42,11 @@ fn default_config() -> Option<OpenResponsesConfig> {
         .zip(ModelName::from_str("gpt-5.4").ok())
         .zip(BearerToken::from_str("sk-scenario-secret").ok())
         .zip(SystemInstructions::from_str("Return strict Symbiote JSON.").ok())
-        .map(|(((url, model), token), instructions)| {
+        .and_then(|(((url, model), token), instructions)| {
             OpenResponsesConfig::new(url, model)
                 .with_bearer_token(token)
-                .with_instructions(instructions)
+                .ok()
+                .map(|cfg| cfg.with_instructions(instructions))
         })
 }
 
@@ -498,8 +499,8 @@ fn allm_07_credentials_redacted_in_debug_and_isolated_from_curl_argv() {
         assert!(cfg_debug.contains("BearerToken(<redacted>)"));
         assert!(!cfg_debug.contains("sk-scenario-secret"));
 
-        let url = cfg.base_url.responses_url().ok()?;
-        let token = cfg.bearer_token.clone()?;
+        let url = cfg.base_url().responses_url().ok()?;
+        let token = cfg.bearer_token()?.clone();
         let headers = HttpHeaders::try_new(vec![
             HttpHeader::content_type_json(),
             HttpHeader::authorization_bearer(token),

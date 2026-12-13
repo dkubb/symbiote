@@ -575,7 +575,9 @@ pub fn run_llm_adapter_chaos(
                 PatternId::try_new(ADAPTER_SPLICE_PATTERN.to_owned()).into_iter().collect();
             let mut cfg = OpenResponsesConfig::new(base_url, model);
             if !seed.is_multiple_of(3) {
-                cfg = cfg.with_bearer_token(bearer);
+                cfg = cfg
+                    .with_bearer_token(bearer)
+                    .map_err(|_| SimError::SessionDidNotComplete(TickKind::Idle))?;
             }
             if seed.is_multiple_of(2)
                 && let Ok(instructions) =

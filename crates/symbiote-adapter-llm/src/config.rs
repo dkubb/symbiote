@@ -270,6 +270,25 @@ impl EndpointUrl {
         };
         Self::try_new(combined)
     }
+    /// Return `true` if this URL uses `https://` or targets an explicit loopback
+    /// host (`localhost`, `127.0.0.1`, or `[::1]`) where sending a [`BearerToken`]
+    /// is permitted.
+    #[must_use]
+    pub fn allows_bearer_token(&self) -> bool {
+        let Some(rest) = self.as_str().strip_prefix("http://") else {
+            return true;
+        };
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        let host = authority
+            .strip_prefix('[')
+            .and_then(|after_open| after_open.split_once(']').map(|(ipv6, _)| ipv6))
+            .unwrap_or_else(|| authority.split_once(':').map_or(authority, |(h, _)| h));
+        let normalized = host.strip_suffix('.').unwrap_or(host);
+        normalized.eq_ignore_ascii_case("localhost")
+            || normalized == "127.0.0.1"
+            || normalized.parse::<Ipv6Addr>().is_ok_and(|addr| addr.is_loopback())
+    }
 }
 
 /// Shared validated model identifier re-exported from `symbiote-adapter-cli`.
@@ -284,27 +303,73 @@ const fn default_timeout_secs() -> TimeoutSecs {
     TimeoutSecs::const_new::<DEFAULT_TIMEOUT_SECS>()
 }
 
+/// Typed error returned when constructing an [`OpenResponsesConfig`] violates a
+/// cross-field security invariant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OpenResponsesConfigError {
+    /// A [`BearerToken`] cannot be sent over plain `http://` to a non-loopback host.
+    InsecureBearerEndpoint,
+}
+
+impl fmt::Display for OpenResponsesConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InsecureBearerEndpoint => f.write_str(
+                "bearer_token requires an https:// endpoint or explicit loopback http:// host (localhost, 127.0.0.1, or [::1])",
+            ),
+        }
+    }
+}
+
+impl core::error::Error for OpenResponsesConfigError {}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOpenResponsesConfig {
+    base_url: EndpointUrl,
+    model: ModelName,
+    #[serde(default)]
+    bearer_token: Option<BearerToken>,
+    #[serde(default = "default_timeout_secs")]
+    timeout_secs: TimeoutSecs,
+    #[serde(default)]
+    instructions: Option<SystemInstructions>,
+}
+
 /// Configuration for calling an `OpenResponses` `/responses` endpoint.
 ///
 /// The [`fmt::Debug`] implementation always redacts `bearer_token` via
-/// [`BearerToken`] and [`serde::Serialize`] omits `bearer_token` so secret
-/// credentials never leak into logs or serialized configuration dumps.
+/// [`BearerToken`], [`serde::Serialize`] omits `bearer_token` so secret
+/// credentials never leak into logs or serialized configuration dumps, and
+/// attaching or deserializing a [`BearerToken`] requires `https://` or an
+/// explicit loopback `http://` host (`localhost`, `127.0.0.1`, or `[::1]`).
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawOpenResponsesConfig")]
 pub struct OpenResponsesConfig {
     /// Validated base URL of the `OpenResponses` API server.
-    pub base_url: EndpointUrl,
+    base_url: EndpointUrl,
     /// Validated target model name.
     pub model: ModelName,
     /// Optional sealed bearer token sent in the `Authorization` HTTP header.
-    #[serde(default, skip_serializing)]
-    pub bearer_token: Option<BearerToken>,
+    #[serde(skip_serializing)]
+    bearer_token: Option<BearerToken>,
     /// Per-request HTTP timeout bound in seconds.
-    #[serde(default = "default_timeout_secs")]
     pub timeout_secs: TimeoutSecs,
     /// Optional validated top-level system instructions forwarded in `ResponsesRequestDto`.
-    #[serde(default)]
     pub instructions: Option<SystemInstructions>,
+}
+
+impl TryFrom<RawOpenResponsesConfig> for OpenResponsesConfig {
+    type Error = OpenResponsesConfigError;
+
+    fn try_from(raw: RawOpenResponsesConfig) -> Result<Self, Self::Error> {
+        let mut cfg = Self::new(raw.base_url, raw.model).with_timeout_secs(raw.timeout_secs);
+        cfg.instructions = raw.instructions;
+        if let Some(token) = raw.bearer_token {
+            cfg = cfg.with_bearer_token(token)?;
+        }
+        Ok(cfg)
+    }
 }
 
 impl OpenResponsesConfig {
@@ -320,11 +385,35 @@ impl OpenResponsesConfig {
         }
     }
 
-    /// Attach a sealed [`BearerToken`] credential.
+    /// Borrow the validated base [`EndpointUrl`].
+    #[inline]
     #[must_use]
-    pub fn with_bearer_token(mut self, token: BearerToken) -> Self {
+    pub const fn base_url(&self) -> &EndpointUrl {
+        &self.base_url
+    }
+
+    /// Borrow the optional sealed [`BearerToken`].
+    #[inline]
+    #[must_use]
+    pub const fn bearer_token(&self) -> Option<&BearerToken> {
+        self.bearer_token.as_ref()
+    }
+
+    /// Attach a sealed [`BearerToken`] credential after verifying transport security.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OpenResponsesConfigError::InsecureBearerEndpoint`] if
+    /// `self.base_url()` uses plain `http://` to a non-loopback host.
+    pub fn with_bearer_token(
+        mut self,
+        token: BearerToken,
+    ) -> Result<Self, OpenResponsesConfigError> {
+        if !self.base_url.allows_bearer_token() {
+            return Err(OpenResponsesConfigError::InsecureBearerEndpoint);
+        }
         self.bearer_token = Some(token);
-        self
+        Ok(self)
     }
 
     /// Override the per-request HTTP timeout bound.
@@ -794,35 +883,45 @@ mod tests {
 
                     let configured = base
                         .with_bearer_token(token)
-                        .with_timeout_secs(TimeoutSecs::const_new::<30>())
-                        .with_instructions(instructions);
-                    assert_eq!(configured.timeout_secs.into_inner(), 30);
-                    assert_eq!(
-                        configured.bearer_token.as_ref().map(BearerToken::expose_secret),
-                        Some("sk-super-secret-token-999")
-                    );
-                    assert_eq!(
-                        configured.instructions.as_ref().map(SystemInstructions::as_str),
-                        Some("Return strict JSON.")
-                    );
+                        .ok()
+                        .map(|c| {
+                            c.with_timeout_secs(TimeoutSecs::const_new::<30>())
+                                .with_instructions(instructions)
+                        });
+                    assert!(configured.is_some());
+                    if let Some(configured) = configured {
+                        assert_eq!(configured.timeout_secs.into_inner(), 30);
+                        assert_eq!(
+                            configured.base_url().as_str(),
+                            "https://api.example.com/v1"
+                        );
+                        assert_eq!(
+                            configured.bearer_token().map(BearerToken::expose_secret),
+                            Some("sk-super-secret-token-999")
+                        );
+                        assert_eq!(
+                            configured.instructions.as_ref().map(SystemInstructions::as_str),
+                            Some("Return strict JSON.")
+                        );
 
-                    let debug_text = format!("{configured:?}");
-                    assert!(!debug_text.contains("sk-super-secret-token-999"));
-                    assert!(debug_text.contains("BearerToken(<redacted>)"));
+                        let debug_text = format!("{configured:?}");
+                        assert!(!debug_text.contains("sk-super-secret-token-999"));
+                        assert!(debug_text.contains("BearerToken(<redacted>)"));
 
-                    // Serializing OpenResponsesConfig MUST omit bearer_token so secrets never leak.
-                    let encoded = serde_json::to_string(&configured).ok();
-                    assert!(encoded.as_deref().is_some_and(|s| {
-                        !s.contains("sk-super-secret-token-999") && !s.contains("bearer_token")
-                    }));
-                    let mut expected_without_secret = configured;
-                    expected_without_secret.bearer_token = None;
-                    assert_eq!(
-                        encoded
-                            .as_deref()
-                            .and_then(|s| serde_json::from_str::<OpenResponsesConfig>(s).ok()),
-                        Some(expected_without_secret)
-                    );
+                        // Serializing OpenResponsesConfig MUST omit bearer_token so secrets never leak.
+                        let encoded = serde_json::to_string(&configured).ok();
+                        assert!(encoded.as_deref().is_some_and(|s| {
+                            !s.contains("sk-super-secret-token-999") && !s.contains("bearer_token")
+                        }));
+                        let mut expected_without_secret = configured;
+                        expected_without_secret.bearer_token = None;
+                        assert_eq!(
+                            encoded
+                                .as_deref()
+                                .and_then(|s| serde_json::from_str::<OpenResponsesConfig>(s).ok()),
+                            Some(expected_without_secret)
+                        );
+                    }
 
                     // Deserializing JSON containing a bearer_token still validates it into BearerToken.
                     let deserialized_with_token = serde_json::from_str::<OpenResponsesConfig>(
@@ -832,7 +931,7 @@ mod tests {
                         deserialized_with_token
                             .as_ref()
                             .ok()
-                            .and_then(|c| c.bearer_token.as_ref())
+                            .and_then(OpenResponsesConfig::bearer_token)
                             .map(BearerToken::expose_secret),
                         Some("sk-from-json")
                     );
@@ -863,6 +962,91 @@ mod tests {
                     assert!(serde_json::from_str::<EndpointUrl>("123").is_err());
                 });
             assert_eq!(built, Some(()));
+        }
+
+        #[test]
+        fn rejects_bearer_token_over_non_loopback_http_and_allows_https_or_loopback() {
+            use super::super::OpenResponsesConfigError;
+
+            let err = OpenResponsesConfigError::InsecureBearerEndpoint;
+            let dyn_err: &dyn core::error::Error = &err;
+            assert_eq!(dyn_err.to_string(), err.to_string());
+            assert!(err.to_string().contains("https://"));
+
+            let checked = ModelName::from_str("gpt-5.4")
+                .ok()
+                .zip(BearerToken::from_str("sk-loopback-or-tls").ok())
+                .map(|(model, token)| {
+                    for allowed_url in [
+                        "https://api.example.com/v1",
+                        "https://10.0.0.1:8443/v1",
+                        "http://localhost/v1",
+                        "http://LOCALHOST:8080/v1",
+                        "http://localhost.:8080/v1",
+                        "http://127.0.0.1/v1",
+                        "http://127.0.0.1:8080/v1",
+                        "http://[::1]/v1",
+                        "http://[::1]:8080/v1",
+                        "http://[0:0:0:0:0:0:0:1]:8080/v1",
+                    ] {
+                        let url = EndpointUrl::from_str(allowed_url);
+                        assert!(url.as_ref().is_ok_and(EndpointUrl::allows_bearer_token));
+                        if let Ok(parsed_url) = url {
+                            assert!(
+                                OpenResponsesConfig::new(parsed_url, model.clone())
+                                    .with_bearer_token(token.clone())
+                                    .is_ok(),
+                                "expected bearer token allowed for `{allowed_url}`"
+                            );
+                        }
+                        let raw_json = serde_json::json!({
+                            "base_url": allowed_url,
+                            "model": "gpt-5.4",
+                            "bearer_token": "sk-loopback-or-tls",
+                        })
+                        .to_string();
+                        assert!(
+                            serde_json::from_str::<OpenResponsesConfig>(&raw_json).is_ok(),
+                            "expected serde allowed for `{allowed_url}`"
+                        );
+                    }
+
+                    for rejected_url in [
+                        "http://api.example.com/v1",
+                        "http://api.example.com:8080/v1",
+                        "http://10.0.0.1:8080/v1",
+                        "http://127.0.0.2:8080/v1",
+                        "http://localhost.evil.com/v1",
+                        "http://[2001:db8::1]:8080/v1",
+                    ] {
+                        let url = EndpointUrl::from_str(rejected_url);
+                        assert!(url.as_ref().is_ok_and(|u| !u.allows_bearer_token()));
+                        if let Ok(parsed_url) = url {
+                            // Plain http without bearer token remains valid.
+                            let without_token =
+                                OpenResponsesConfig::new(parsed_url.clone(), model.clone());
+                            assert_eq!(without_token.bearer_token(), None);
+                            // Attaching a bearer token MUST fail closed.
+                            assert_eq!(
+                                OpenResponsesConfig::new(parsed_url, model.clone())
+                                    .with_bearer_token(token.clone()),
+                                Err(OpenResponsesConfigError::InsecureBearerEndpoint),
+                                "expected bearer token rejected for `{rejected_url}`"
+                            );
+                        }
+                        let raw_json = serde_json::json!({
+                            "base_url": rejected_url,
+                            "model": "gpt-5.4",
+                            "bearer_token": "sk-loopback-or-tls",
+                        })
+                        .to_string();
+                        assert!(
+                            serde_json::from_str::<OpenResponsesConfig>(&raw_json).is_err(),
+                            "expected serde rejected for `{rejected_url}`"
+                        );
+                    }
+                });
+            assert_eq!(checked, Some(()));
         }
     }
 }
@@ -1043,11 +1227,14 @@ mod proptests {
                     BearerToken::try_new(secret.clone()),
                 ) {
                     let cfg = OpenResponsesConfig::new(url, model).with_bearer_token(token);
-                    let rendered = format!("{cfg:?}");
-                    prop_assert!(!rendered.contains(&secret));
-                    prop_assert!(rendered.contains("BearerToken(<redacted>)"));
-                    if let Ok(encoded) = serde_json::to_string(&cfg) {
-                        prop_assert!(!encoded.contains(&secret));
+                    prop_assert!(cfg.is_ok());
+                    if let Ok(cfg) = cfg {
+                        let rendered = format!("{cfg:?}");
+                        prop_assert!(!rendered.contains(&secret));
+                        prop_assert!(rendered.contains("BearerToken(<redacted>)"));
+                        if let Ok(encoded) = serde_json::to_string(&cfg) {
+                            prop_assert!(!encoded.contains(&secret));
+                        }
                     }
                 }
             }

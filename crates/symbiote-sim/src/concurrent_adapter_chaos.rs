@@ -647,7 +647,9 @@ fn verify_threaded_llm_spawner() -> bool {
     };
     let mut transport = FakeHttpTransport::new();
     transport.push_json_ok(format_llm_ok_body("threaded-llm"));
-    let cfg = OpenResponsesConfig::new(url, model).with_bearer_token(token);
+    let Ok(cfg) = OpenResponsesConfig::new(url, model).with_bearer_token(token) else {
+        return false;
+    };
     let port = ConcurrentOpenResponsesWorkerPort::new(
         cfg,
         ThreadedHttpTransportSpawner::new(transport),
@@ -924,10 +926,10 @@ fn verify_curl_spawner_port(
     let polled_pending = matches!(spawned_req.try_poll(), Ok(None));
     let cancel_ok = spawned_req.cancel().is_ok();
 
-    let cfg = OpenResponsesConfig::new(url, model)
-        .with_bearer_token(token)
-        .with_instructions(sys)
-        .with_timeout_secs(TimeoutSecs::const_new::<20>());
+    let Ok(cfg) = OpenResponsesConfig::new(url, model).with_bearer_token(token) else {
+        return false;
+    };
+    let cfg = cfg.with_instructions(sys).with_timeout_secs(TimeoutSecs::const_new::<20>());
     let mut spawner2 = ChaosProcessSpawner::default();
     spawner2.push_handle(ScriptedProcessHandle {
         polls_remaining: 1,
@@ -1269,7 +1271,9 @@ pub fn run_concurrent_llm_adapter_chaos(
     };
     let catalog_ids: Vec<PatternId> =
         PatternId::try_new("adapter/post-plan".to_owned()).into_iter().collect();
-    let cfg = OpenResponsesConfig::new(url, model).with_bearer_token(token);
+    let Ok(cfg) = OpenResponsesConfig::new(url, model).with_bearer_token(token) else {
+        return Err(SimError::SessionDidNotComplete(TickKind::Idle));
+    };
     let port =
         ConcurrentOpenResponsesWorkerPort::new(cfg, ChaosHttpSpawner::default(), catalog_ids);
     let shared = SharedPort::new(port);

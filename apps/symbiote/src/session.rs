@@ -444,7 +444,10 @@ where
                 field: "bearer_token",
                 detail: err.to_string(),
             })?;
-            Ok(config.with_bearer_token(sealed))
+            config.with_bearer_token(sealed).map_err(|err| AppError::InvalidConfig {
+                field: "bearer_token",
+                detail: err.to_string(),
+            })
         }
         None => Ok(config),
     }
@@ -882,10 +885,10 @@ mod tests {
                     let cfg = resolve_openresponses_config(&opts, |k| env_map.get(k).cloned());
                     assert!(cfg.is_ok());
                     if let Ok(resolved) = cfg {
-                        assert_eq!(resolved.base_url.as_str(), "https://openai.example.com/v1");
+                        assert_eq!(resolved.base_url().as_str(), "https://openai.example.com/v1");
                         assert_eq!(resolved.model.as_str(), "gpt-5.4");
                         assert_eq!(
-                            resolved.bearer_token.as_ref().map(BearerToken::expose_secret),
+                            resolved.bearer_token().map(BearerToken::expose_secret),
                             Some("sk-env-secret")
                         );
                         assert!(!format!("{resolved:?}").contains("sk-env-secret"));
@@ -904,9 +907,12 @@ mod tests {
                         resolve_openresponses_config(&opts, |k| preferred_env.get(k).cloned());
                     assert!(preferred.is_ok());
                     if let Ok(resolved) = preferred {
-                        assert_eq!(resolved.base_url.as_str(), "https://preferred.example.com/v1");
                         assert_eq!(
-                            resolved.bearer_token.as_ref().map(BearerToken::expose_secret),
+                            resolved.base_url().as_str(),
+                            "https://preferred.example.com/v1"
+                        );
+                        assert_eq!(
+                            resolved.bearer_token().map(BearerToken::expose_secret),
                             Some("sk-preferred")
                         );
                     }
@@ -922,9 +928,9 @@ mod tests {
                 let resolved = resolve_openresponses_config(&opts, |_| None);
                 assert!(resolved.is_ok());
                 if let Ok(cfg) = resolved {
-                    assert_eq!(cfg.base_url.as_str(), "http://127.0.0.1:8080");
+                    assert_eq!(cfg.base_url().as_str(), "http://127.0.0.1:8080");
                     assert_eq!(cfg.model.as_str(), "local-model");
-                    assert_eq!(cfg.bearer_token, None);
+                    assert_eq!(cfg.bearer_token(), None);
                 }
             });
             assert_eq!(no_key_checked, Some(()));
@@ -968,6 +974,16 @@ mod tests {
                                 Some("https://api.example.com/v1".to_owned()),
                             "OPENRESPONSES_MODEL" => Some("gpt-5.4".to_owned()),
                             "OPENRESPONSES_API_KEY" => Some("sk-bad\r\nX-Inject: 1".to_owned()),
+                            _ => None,
+                        }),
+                        Err(AppError::InvalidConfig { field: "bearer_token", .. })
+                    ));
+                    assert!(matches!(
+                        resolve_openresponses_config(&opts, |k| match k {
+                            "OPENRESPONSES_BASE_URL" =>
+                                Some("http://api.example.com/v1".to_owned()),
+                            "OPENRESPONSES_MODEL" => Some("gpt-5.4".to_owned()),
+                            "OPENRESPONSES_API_KEY" => Some("sk-plain-http-secret".to_owned()),
                             _ => None,
                         }),
                         Err(AppError::InvalidConfig { field: "bearer_token", .. })
@@ -1679,11 +1695,10 @@ mod proptests {
                     });
                     prop_assert!(resolved.is_ok());
                     if let Ok(cfg) = resolved {
-                        prop_assert_eq!(cfg.base_url.as_str(), flag_url.as_str());
+                        prop_assert_eq!(cfg.base_url().as_str(), flag_url.as_str());
                         prop_assert_eq!(cfg.model.as_str(), model.as_str());
                         prop_assert_eq!(
-                            cfg.bearer_token
-                                .as_ref()
+                            cfg.bearer_token()
                                 .map(symbiote_adapter_llm::BearerToken::expose_secret),
                             Some(secret.as_str())
                         );

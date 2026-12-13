@@ -27,7 +27,7 @@ fn build_open_responses_http_request(
     let Ok(prompt) = PromptText::try_new(render_job_prompt(job, catalog_ids)) else {
         return Err(FailureKind::ValidationRejected);
     };
-    let Ok(url) = config.base_url.responses_url() else {
+    let Ok(url) = config.base_url().responses_url() else {
         return Err(FailureKind::CapabilityError);
     };
     let request_dto = build_responses_request(config, &prompt);
@@ -35,7 +35,7 @@ fn build_open_responses_http_request(
         return Err(FailureKind::ValidationRejected);
     };
     let mut raw_headers = vec![HttpHeader::content_type_json()];
-    if let Some(token) = &config.bearer_token {
+    if let Some(token) = config.bearer_token() {
         raw_headers.push(HttpHeader::authorization_bearer(token.clone()));
     }
     let headers = HttpHeaders::try_new(raw_headers).unwrap_or_default();
@@ -625,7 +625,7 @@ mod tests {
                 if with_token {
                     BearerToken::from_str("sk-test-token")
                         .ok()
-                        .map(|tok| cfg.with_bearer_token(tok))
+                        .and_then(|tok| cfg.with_bearer_token(tok).ok())
                 } else {
                     Some(cfg)
                 }
