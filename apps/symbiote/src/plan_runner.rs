@@ -20,8 +20,8 @@ use symbiote_adapter_cli::{
 use symbiote_context::{Context, ContextStore};
 use symbiote_event_log::{Accepted, DEFAULT_MAX_EVENTS, EventId};
 use symbiote_kernel::{
-    CapabilityId, Fact, FailureKind, JobId, JobPhase, ROOT_SCOPE_ID, RetrySafetyEvidence,
-    RetryWitnessId, ScopeInstanceId, SessionId,
+    CapabilityId, ExecutionState, Fact, FailureKind, JobId, JobPhase, ROOT_SCOPE_ID,
+    RetrySafetyEvidence, RetryWitnessId, ScopeInstanceId, SessionId,
 };
 use symbiote_petri::{GuardTag, TransitionId};
 use symbiote_plan::{
@@ -30,8 +30,8 @@ use symbiote_plan::{
     TaskStatus, TaskTitle, parse_plan_yaml,
 };
 use symbiote_runtime::{
-    ContextStoreSink, Coordinator, DeterministicEnv, EventLogStore, InMemoryEventLogStore,
-    NoopContextSink, RuntimeError, SessionPersistence, TickOutcome,
+    ContextStoreSink, Coordinator, DeterministicEnv, EventLogStore, FileContextLog,
+    InMemoryEventLogStore, NoopContextSink, RuntimeError, SessionPersistence, TickOutcome,
 };
 use symbiote_scheduler::{
     Capacity, CausalFifoRanker, SchedulerPolicy, SessionDisposition, plan_submissions,
@@ -1473,6 +1473,130 @@ fn verify_resumed_plan(
     Ok(())
 }
 
+/// Proof witness produced only by read-only pre-validation of a durable state
+/// directory before any writable log, context log, or lock file is opened.
+struct ValidatedResumeState {
+    _private: (),
+}
+
+fn verify_snapshot_contexts_present(
+    accepted: &[Accepted<Fact>],
+    contexts: &ContextStore<String>,
+) -> Result<(), AppError> {
+    let mut referenced = Vec::new();
+    for event in accepted {
+        match event.payload() {
+            Fact::SessionStarted { initial_context_id, .. } => {
+                referenced.push(*initial_context_id);
+            }
+            Fact::JobCreated { input_tokens, .. } => {
+                referenced.extend(input_tokens.iter().map(|(_, token)| *token.data()));
+            }
+            Fact::CompositeEntered { consumed_tokens, entry_context_id, .. } => {
+                referenced.extend(consumed_tokens.iter().map(|token| *token.data()));
+                referenced.push(*entry_context_id);
+            }
+            Fact::CompositeEntryRejected { consumed_tokens, .. } => {
+                referenced.extend(consumed_tokens.iter().map(|token| *token.data()));
+            }
+            Fact::CompositeExited { exit_token, .. } => referenced.push(*exit_token.data()),
+            Fact::JobSucceeded { output_context_id, .. } => referenced.push(*output_context_id),
+            Fact::JobSubmitted { .. }
+            | Fact::JobRunning { .. }
+            | Fact::JobInDoubt { .. }
+            | Fact::RetryEvidenceRecorded { .. }
+            | Fact::JobRetried { .. }
+            | Fact::CancelRequested { .. }
+            | Fact::CancelAcknowledged { .. }
+            | Fact::JobFailed { .. }
+            | Fact::JobCancelled { .. }
+            | Fact::LateNotificationRecorded { .. }
+            | Fact::SpliceAdmitted { .. }
+            | Fact::SpliceRejected { .. } => {}
+        }
+    }
+    for ctx_id in referenced {
+        if contexts.get(ctx_id).is_none() {
+            return Err(AppError::Runtime(RuntimeError::IncompleteContextRecovery(ctx_id)));
+        }
+    }
+    Ok(())
+}
+
+fn validate_fresh_state_readonly(state_dir: &StateDirPath) -> Result<(), AppError> {
+    let dir = Path::new(state_dir.as_str());
+    if !dir.exists() {
+        return Ok(());
+    }
+    if !dir.is_dir() {
+        return Err(AppError::InvalidConfig {
+            field: "state_dir",
+            detail: format!("state directory `{}` is not a directory", state_dir.as_str()),
+        });
+    }
+    let readonly = SessionPersistence::open_readonly(dir).map_err(RuntimeError::Store)?;
+    let snapshot = readonly.load_readonly_event_log_snapshot().map_err(RuntimeError::Store)?;
+    if !snapshot.is_empty() {
+        return Err(AppError::InvalidConfig {
+            field: "state_dir",
+            detail: format!(
+                "state directory `{}` already contains an event log; pass --resume to recover",
+                state_dir.as_str()
+            ),
+        });
+    }
+    drop(FileContextLog::<String>::load_readonly(dir).map_err(RuntimeError::Store)?);
+    Ok(())
+}
+
+fn validate_resume_state_readonly(
+    state_dir: &StateDirPath,
+    compiled: &CompiledPlan,
+    expected_bindings: &PersistedPlanBindings,
+) -> Result<ValidatedResumeState, AppError> {
+    let dir = Path::new(state_dir.as_str());
+    if !dir.is_dir() {
+        return Err(AppError::InvalidConfig {
+            field: "state_dir",
+            detail: format!("cannot resume missing state directory `{}`", state_dir.as_str()),
+        });
+    }
+    let readonly = SessionPersistence::open_readonly(dir).map_err(RuntimeError::Store)?;
+    if !readonly.event_log_path().is_file() {
+        return Err(AppError::InvalidConfig {
+            field: "state_dir",
+            detail: format!(
+                "cannot resume empty state directory `{}` with zero persisted events",
+                state_dir.as_str()
+            ),
+        });
+    }
+    let snapshot = readonly.load_readonly_event_log_snapshot().map_err(RuntimeError::Store)?;
+    if snapshot.is_empty() {
+        return Err(AppError::InvalidConfig {
+            field: "state_dir",
+            detail: format!(
+                "cannot resume empty state directory `{}` with zero persisted events",
+                state_dir.as_str()
+            ),
+        });
+    }
+    let mut state = ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel)?;
+    for &rejected_id in &snapshot.rejected {
+        if state.restore_rejected(rejected_id).is_err() {
+            return Err(AppError::Runtime(RuntimeError::SnapshotConflict(rejected_id)));
+        }
+    }
+    verify_resumed_plan(dir, state.view(), compiled, expected_bindings)?;
+    let contexts = FileContextLog::<String>::load_readonly(dir).map_err(RuntimeError::Store)?;
+    verify_snapshot_contexts_present(&snapshot.accepted, &contexts)?;
+    drop(
+        ExecutionState::replay_with_contexts(&snapshot.accepted, &contexts)
+            .map_err(RuntimeError::Kernel)?,
+    );
+    Ok(ValidatedResumeState { _private: () })
+}
+
 fn execute_fresh_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str)>(
     state_dir: &StateDirPath,
     bindings: &PersistedPlanBindings,
@@ -1481,6 +1605,8 @@ fn execute_fresh_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str
     sleep: &mut P,
     progress: &mut O,
 ) -> Result<PlanRunSummary, AppError> {
+    let initial_context = initial_plan_context(params.options)?;
+    validate_fresh_state_readonly(state_dir)?;
     let persistence = SessionPersistence::open(state_dir.as_str()).map_err(RuntimeError::Store)?;
     let store = persistence.open_event_log().map_err(RuntimeError::Store)?;
     if !store.is_empty() {
@@ -1492,10 +1618,9 @@ fn execute_fresh_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str
             ),
         });
     }
-    save_plan_bindings(Path::new(state_dir.as_str()), bindings)?;
     let (context_log, contexts) =
         persistence.open_context_log::<String>().map_err(RuntimeError::Store)?;
-    let initial_context = initial_plan_context(params.options)?;
+    save_plan_bindings(Path::new(state_dir.as_str()), bindings)?;
     let mut coord = Coordinator::with_context_sink(
         store,
         symbiote_atlas::InMemoryPatternCatalog::new(),
@@ -1523,12 +1648,7 @@ fn execute_resumed_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&s
     sleep: &mut P,
     progress: &mut O,
 ) -> Result<PlanRunSummary, AppError> {
-    if !Path::new(state_dir.as_str()).is_dir() {
-        return Err(AppError::InvalidConfig {
-            field: "state_dir",
-            detail: format!("cannot resume missing state directory `{}`", state_dir.as_str()),
-        });
-    }
+    let _validated = validate_resume_state_readonly(state_dir, params.compiled, expected_bindings)?;
     let persistence = SessionPersistence::open(state_dir.as_str()).map_err(RuntimeError::Store)?;
     let store = persistence.open_event_log().map_err(RuntimeError::Store)?;
     if store.is_empty() {
@@ -3207,6 +3327,97 @@ tasks:
                 drop(owned_err);
                 assert!(!err_path.exists());
                 assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        fn snapshot_dir_contents(
+            dir: &Path,
+        ) -> Option<std::collections::BTreeMap<String, Vec<u8>>> {
+            let mut map = std::collections::BTreeMap::new();
+            for entry in fs::read_dir(dir).ok()? {
+                let entry = entry.ok()?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let bytes = fs::read(entry.path()).ok()?;
+                map.insert(name, bytes);
+            }
+            Some(map)
+        }
+
+        #[test]
+        fn refused_resume_and_fresh_run_leave_state_dir_byte_for_byte_unchanged() {
+            use symbiote_runtime::EventLogStore as _;
+
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("refused-non-mutating").ok()?;
+                let plan_path = tmp.write_plan("diamond.yaml", DIAMOND_PLAN_YAML)?;
+
+                // 1. Refused --resume on an empty directory must create zero files.
+                let empty_state = tmp.path.join("empty-state");
+                fs::create_dir_all(&empty_state).ok()?;
+                let before_empty = snapshot_dir_contents(&empty_state)?;
+                let empty_opts = RunPlanOptions {
+                    state_dir: Some(StateDirPath::try_new(empty_state.to_str()?.to_owned()).ok()?),
+                    resume: ResumeMode::Resume,
+                    ..base_options(plan_path.clone())
+                };
+                assert!(matches!(
+                    execute_plan_with_spawner(
+                        &empty_opts,
+                        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                        |_| {},
+                        |_| {},
+                    ),
+                    Err(AppError::InvalidConfig { field: "state_dir", .. })
+                ));
+                assert_eq!(snapshot_dir_contents(&empty_state)?, before_empty);
+
+                // 2. Refused --resume on a rejected-only event_log.jsonl (BUG-033 / PROOF-CANDIDATE-010)
+                //    must NOT create contexts.jsonl or lock files.
+                let staging = tmp.path.join("rejected-staging");
+                let mut staging_log = symbiote_runtime::FileEventLogStore::open(&staging).ok()?;
+                staging_log
+                    .persist_rejected(symbiote_event_log::EventId::try_new(1, 1).ok()?, "prior")
+                    .ok()?;
+                drop(staging_log);
+                let rej_state = tmp.path.join("rejected-only-state");
+                fs::create_dir_all(&rej_state).ok()?;
+                fs::copy(staging.join("event_log.jsonl"), rej_state.join("event_log.jsonl"))
+                    .ok()?;
+                let before_rej = snapshot_dir_contents(&rej_state)?;
+                let rej_opts = RunPlanOptions {
+                    state_dir: Some(StateDirPath::try_new(rej_state.to_str()?.to_owned()).ok()?),
+                    resume: ResumeMode::Resume,
+                    ..base_options(plan_path.clone())
+                };
+                assert!(matches!(
+                    execute_plan_with_spawner(
+                        &rej_opts,
+                        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                        |_| {},
+                        |_| {},
+                    ),
+                    Err(AppError::InvalidConfig { field: "state_dir", .. })
+                ));
+                assert_eq!(snapshot_dir_contents(&rej_state)?, before_rej);
+
+                // 3. Refused fresh run-plan on a populated state dir must NOT mutate or create files.
+                let fresh_opts = RunPlanOptions {
+                    state_dir: Some(StateDirPath::try_new(rej_state.to_str()?.to_owned()).ok()?),
+                    resume: ResumeMode::Fresh,
+                    ..base_options(plan_path)
+                };
+                assert!(matches!(
+                    execute_plan_with_spawner(
+                        &fresh_opts,
+                        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                        |_| {},
+                        |_| {},
+                    ),
+                    Err(AppError::InvalidConfig { field: "state_dir", .. })
+                ));
+                assert_eq!(snapshot_dir_contents(&rej_state)?, before_rej);
                 Some(())
             })();
             assert_eq!(checked, Some(()));
