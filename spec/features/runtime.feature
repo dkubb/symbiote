@@ -234,3 +234,12 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       And an unbound retaining WorkerPort that already holds dispatched, queued, in-flight, or buffered work fails closed with DirtyUnboundWorker before mutating EventLogStore
       And identical independent runs configured with distinct SessionRunSalt values derive distinct SessionBindings while verify_worker_binding and try_recover_with_context_sink reject mismatches without dropping the foreign WorkerPort
       And recovering Session A with its own retained WorkerPort still consumes and completes Session A with replay parity
+
+  Rule: InMemoryEventLogStore enforces identical rejected-event count and reason-byte caps as FileEventLogStore
+
+    @RT-23
+    Scenario: InMemoryEventLogStore refuses rejected events past MAX_REJECTED_EVENTS and MAX_REJECTED_REASON_TOTAL_BYTES
+      Given an InMemoryEventLogStore and a FileEventLogStore configured with matching rejection bounds
+      When persist_rejected records rejected EventIds up to MAX_REJECTED_EVENTS or MAX_REJECTED_REASON_TOTAL_BYTES
+      Then both stores accept rejections up to the exact cap and treat repeated rejected EventIds idempotently without double-counting
+      And the first fresh EventId past either cap fails closed with StoreError::Backend without mutating stored rejections

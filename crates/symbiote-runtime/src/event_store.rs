@@ -4,8 +4,35 @@ use core::fmt;
 use std::collections::BTreeSet;
 
 use symbiote_context::{Context, ContextId};
-use symbiote_event_log::{Accepted, EventId};
+use symbiote_event_log::{Accepted, DEFAULT_MAX_REJECTED, EventId};
 use symbiote_kernel::Fact;
+
+/// Maximum number of permanently rejected [`EventId`] entries permitted in one event log store.
+pub const MAX_REJECTED_EVENTS: usize = DEFAULT_MAX_REJECTED;
+
+/// Maximum cumulative byte length of all rejected refusal reasons permitted in one event log store.
+pub const MAX_REJECTED_REASON_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
+pub(crate) fn check_rejected_bounds(
+    current_count: usize,
+    current_bytes: usize,
+    reason_len: usize,
+    max_events: usize,
+    max_bytes: usize,
+) -> Result<usize, StoreError> {
+    if current_count >= max_events {
+        return Err(StoreError::Backend(format!(
+            "rejected event count exceeds maximum {max_events}"
+        )));
+    }
+    let next_bytes = current_bytes.saturating_add(reason_len);
+    if next_bytes > max_bytes {
+        return Err(StoreError::Backend(format!(
+            "rejected reason byte total exceeds maximum {max_bytes}"
+        )));
+    }
+    Ok(next_bytes)
+}
 
 /// Durable snapshot of accepted [`Fact`]s and permanently rejected [`EventId`]s.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -147,24 +174,51 @@ impl<Item> ContextStoreSink<Item> for NoopContextSink {
 }
 
 /// Pure, deterministic in-memory [`EventLogStore`] for tests and simulation.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// Enforces the exact same [`MAX_REJECTED_EVENTS`] and
+/// [`MAX_REJECTED_REASON_TOTAL_BYTES`] rejection bounds as durable file storage.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InMemoryEventLogStore {
     accepted: Vec<Accepted<Fact>>,
     accepted_ids: BTreeSet<EventId>,
     rejected: Vec<(EventId, String)>,
     rejected_ids: BTreeSet<EventId>,
+    rejected_reason_bytes: usize,
+    max_rejected_events: usize,
+    max_rejected_reason_bytes: usize,
+}
+
+impl Default for InMemoryEventLogStore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl InMemoryEventLogStore {
-    /// Create an empty [`InMemoryEventLogStore`].
+    /// Create an empty [`InMemoryEventLogStore`] using default [`MAX_REJECTED_EVENTS`]
+    /// and [`MAX_REJECTED_REASON_TOTAL_BYTES`] rejection bounds.
     #[inline]
     #[must_use]
     pub const fn new() -> Self {
+        Self::with_rejected_limits(MAX_REJECTED_EVENTS, MAX_REJECTED_REASON_TOTAL_BYTES)
+    }
+
+    /// Create an empty [`InMemoryEventLogStore`] with explicit rejected-event count
+    /// and cumulative reason-byte limits.
+    #[inline]
+    #[must_use]
+    pub const fn with_rejected_limits(
+        max_rejected_events: usize,
+        max_rejected_reason_bytes: usize,
+    ) -> Self {
         Self {
             accepted: Vec::new(),
             accepted_ids: BTreeSet::new(),
             rejected: Vec::new(),
             rejected_ids: BTreeSet::new(),
+            rejected_reason_bytes: 0,
+            max_rejected_events,
+            max_rejected_reason_bytes,
         }
     }
 
@@ -212,9 +266,19 @@ impl EventLogStore for InMemoryEventLogStore {
         if self.accepted_ids.contains(&id) {
             return Err(StoreError::DuplicateEvent(id));
         }
-        if self.rejected_ids.insert(id) {
-            self.rejected.push((id, reason.to_owned()));
+        if self.rejected_ids.contains(&id) {
+            return Ok(());
         }
+        let next_reason_bytes = check_rejected_bounds(
+            self.rejected.len(),
+            self.rejected_reason_bytes,
+            reason.len(),
+            self.max_rejected_events,
+            self.max_rejected_reason_bytes,
+        )?;
+        let _ = self.rejected_ids.insert(id);
+        self.rejected.push((id, reason.to_owned()));
+        self.rejected_reason_bytes = next_reason_bytes;
         Ok(())
     }
 }
@@ -349,6 +413,41 @@ mod tests {
                 });
             assert_eq!(checked, Some(()));
         }
+
+        #[test]
+        fn enforces_rejected_event_count_and_reason_byte_caps() {
+            let mut count_capped = InMemoryEventLogStore::with_rejected_limits(2, 1024);
+            let checked = EventId::try_new(3, 1)
+                .ok()
+                .zip(EventId::try_new(3, 2).ok())
+                .zip(EventId::try_new(3, 3).ok())
+                .map(|((e1, e2), e3)| {
+                    assert_eq!(count_capped.persist_rejected(e1, "one"), Ok(()));
+                    assert_eq!(count_capped.persist_rejected(e2, "two"), Ok(()));
+                    // Duplicate rejected ID stays idempotent even at the count limit.
+                    assert_eq!(count_capped.persist_rejected(e1, "ignored"), Ok(()));
+                    assert_eq!(
+                        count_capped.persist_rejected(e3, "three"),
+                        Err(StoreError::Backend(
+                            "rejected event count exceeds maximum 2".to_owned()
+                        ))
+                    );
+                    assert_eq!(count_capped.rejected_reasons().len(), 2);
+
+                    let mut byte_capped = InMemoryEventLogStore::with_rejected_limits(10, 6);
+                    assert_eq!(byte_capped.persist_rejected(e1, "abcd"), Ok(()));
+                    assert_eq!(byte_capped.persist_rejected(e1, "ignored-big"), Ok(()));
+                    assert_eq!(
+                        byte_capped.persist_rejected(e2, "efg"),
+                        Err(StoreError::Backend(
+                            "rejected reason byte total exceeds maximum 6".to_owned()
+                        ))
+                    );
+                    assert_eq!(byte_capped.persist_rejected(e2, "ef"), Ok(()));
+                    assert_eq!(byte_capped.rejected_reasons().len(), 2);
+                });
+            assert_eq!(checked, Some(()));
+        }
     }
 }
 
@@ -382,6 +481,25 @@ mod proptests {
                 if let Ok(snapshot) = snap {
                     prop_assert_eq!(snapshot.rejected, expected);
                     prop_assert!(snapshot.accepted.is_empty());
+                }
+            }
+
+            #[test]
+            fn never_exceeds_configured_rejected_count_or_reason_byte_limits(
+                max_events in 0usize..=8,
+                max_bytes in 0usize..=32,
+                ops in prop::collection::vec((1u64..=20, 0usize..=10), 0..=30),
+            ) {
+                let mut store = InMemoryEventLogStore::with_rejected_limits(max_events, max_bytes);
+                for (seq, reason_len) in ops {
+                    if let Ok(id) = EventId::try_new(4, seq) {
+                        let reason = "x".repeat(reason_len);
+                        drop(store.persist_rejected(id, &reason));
+                        let total_bytes: usize =
+                            store.rejected_reasons().iter().map(|(_, r)| r.len()).sum();
+                        prop_assert!(store.rejected_reasons().len() <= max_events);
+                        prop_assert!(total_bytes <= max_bytes);
+                    }
                 }
             }
         }

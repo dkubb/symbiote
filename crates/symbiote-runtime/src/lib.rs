@@ -37,15 +37,14 @@ pub use crate::domain::{
 };
 pub use crate::env::{DeterministicEnv, EnvError, RuntimeEnv};
 pub use crate::event_store::{
-    ContextStoreSink, EventLogSnapshot, EventLogStore, InMemoryEventLogStore, NoopContextSink,
-    StoreError,
+    ContextStoreSink, EventLogSnapshot, EventLogStore, InMemoryEventLogStore, MAX_REJECTED_EVENTS,
+    MAX_REJECTED_REASON_TOTAL_BYTES, NoopContextSink, StoreError,
 };
 #[cfg(feature = "serde")]
 pub use crate::file_store::{
     CONTEXT_LOG_FILE_NAME, CONTEXTS_FILE_NAME, DurableContextStore, EVENT_LOG_FILE_NAME,
     FileContextLog, FileEventLogStore, MAX_CONTEXT_LOG_ENTRIES, MAX_CONTEXT_LOG_LINE_BYTES,
     MAX_CONTEXT_LOG_LINES, MAX_CONTEXTS_FILE_BYTES, MAX_EVENT_LOG_LINE_BYTES,
-    MAX_JSON_NESTING_DEPTH, MAX_REJECTED_EVENTS, MAX_REJECTED_REASON_TOTAL_BYTES,
-    SessionPersistence, load_context_store, save_context_store,
+    MAX_JSON_NESTING_DEPTH, SessionPersistence, load_context_store, save_context_store,
 };
 pub use crate::worker::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};

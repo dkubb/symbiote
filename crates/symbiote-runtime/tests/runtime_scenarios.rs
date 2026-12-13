@@ -3847,4 +3847,64 @@ mod durable_persistence_scenarios {
         })();
         assert_eq!(checked, Some(()));
     }
+
+    /// Bound to `spec/features/runtime.feature` (`@RT-23`).
+    #[test]
+    fn rt_23_in_memory_and_file_stores_enforce_identical_rejected_caps() {
+        use symbiote_event_log::EventId;
+        use symbiote_runtime::{
+            FileEventLogStore, InMemoryEventLogStore, MAX_REJECTED_EVENTS,
+            MAX_REJECTED_REASON_TOTAL_BYTES,
+        };
+
+        let checked = (|| -> Option<()> {
+            let dir = TempSessionDir::new("rt23-rejected-caps").ok()?;
+            let mut file_store = FileEventLogStore::open(dir.path()).ok()?;
+            let mut mem_store = InMemoryEventLogStore::new();
+
+            // 1. Reason-byte cap (16 MiB): 16 × 1 MiB succeeds in both; 17th fails identically.
+            let reason = "r".repeat(1024 * 1024);
+            let max_chunk_entries = MAX_REJECTED_REASON_TOTAL_BYTES / reason.len();
+            assert!(max_chunk_entries <= MAX_REJECTED_EVENTS);
+            for seq in 1..=u64::try_from(max_chunk_entries).ok()? {
+                let id = EventId::try_new(7, seq).ok()?;
+                assert_eq!(mem_store.persist_rejected(id, &reason), Ok(()));
+                assert_eq!(file_store.persist_rejected(id, &reason), Ok(()));
+            }
+            // Repeated rejected ID stays idempotent at the exact cap.
+            let first_id = EventId::try_new(7, 1).ok()?;
+            assert_eq!(mem_store.persist_rejected(first_id, &reason), Ok(()));
+            assert_eq!(file_store.persist_rejected(first_id, &reason), Ok(()));
+
+            let overflow_id =
+                EventId::try_new(7, u64::try_from(max_chunk_entries + 1).ok()?).ok()?;
+            let expected_byte_err = StoreError::Backend(format!(
+                "rejected reason byte total exceeds maximum {MAX_REJECTED_REASON_TOTAL_BYTES}"
+            ));
+            assert_eq!(
+                mem_store.persist_rejected(overflow_id, "x"),
+                Err(expected_byte_err.clone())
+            );
+            assert_eq!(file_store.persist_rejected(overflow_id, "x"), Err(expected_byte_err));
+            assert_eq!(mem_store.rejected_reasons().len(), max_chunk_entries);
+
+            // 2. Event-count cap (65,536): 65,536 empty-reason rejections succeed; 65,537th fails.
+            let mut count_store = InMemoryEventLogStore::new();
+            for seq in 1..=u64::try_from(MAX_REJECTED_EVENTS).ok()? {
+                let id = EventId::try_new(8, seq).ok()?;
+                assert_eq!(count_store.persist_rejected(id, ""), Ok(()));
+            }
+            let count_overflow =
+                EventId::try_new(8, u64::try_from(MAX_REJECTED_EVENTS + 1).ok()?).ok()?;
+            assert_eq!(
+                count_store.persist_rejected(count_overflow, ""),
+                Err(StoreError::Backend(format!(
+                    "rejected event count exceeds maximum {MAX_REJECTED_EVENTS}"
+                )))
+            );
+            assert_eq!(count_store.rejected_reasons().len(), MAX_REJECTED_EVENTS);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
 }

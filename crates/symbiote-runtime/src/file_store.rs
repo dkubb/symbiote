@@ -11,7 +11,10 @@ use symbiote_event_log::{Accepted, CausalDepth, DEFAULT_MAX_EVENTS, EventId, Eve
 use symbiote_kernel::Fact;
 
 use crate::domain::LogTailHealth;
-use crate::event_store::{ContextStoreSink, EventLogSnapshot, EventLogStore, StoreError};
+use crate::event_store::{
+    ContextStoreSink, EventLogSnapshot, EventLogStore, MAX_REJECTED_EVENTS,
+    MAX_REJECTED_REASON_TOTAL_BYTES, StoreError, check_rejected_bounds,
+};
 
 /// File name of the append-only JSONL `EventLog` inside a `Session` directory.
 pub const EVENT_LOG_FILE_NAME: &str = "event_log.jsonl";
@@ -36,12 +39,6 @@ pub const MAX_CONTEXT_LOG_LINES: usize = MAX_CONTEXT_LOG_ENTRIES * 2;
 
 /// Maximum permitted serialized file size (in bytes) for `contexts.json`.
 pub const MAX_CONTEXTS_FILE_BYTES: usize = 64 * 1024 * 1024;
-
-/// Maximum number of permanently rejected [`EventId`] entries permitted in one durable event log.
-pub const MAX_REJECTED_EVENTS: usize = DEFAULT_MAX_EVENTS;
-
-/// Maximum cumulative byte length of all rejected refusal reasons permitted in one durable event log.
-pub const MAX_REJECTED_REASON_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum permitted JSON container nesting depth for persisted records (safely below `serde_json`'s 128 limit).
 pub const MAX_JSON_NESTING_DEPTH: usize = 100;
@@ -552,27 +549,6 @@ struct EventLogReplayLimits {
     line_bytes: usize,
     rejected_events: usize,
     rejected_reason_bytes: usize,
-}
-
-fn check_rejected_bounds(
-    current_count: usize,
-    current_bytes: usize,
-    reason_len: usize,
-    max_events: usize,
-    max_bytes: usize,
-) -> Result<usize, StoreError> {
-    if current_count >= max_events {
-        return Err(StoreError::Backend(format!(
-            "rejected event count exceeds maximum {max_events}"
-        )));
-    }
-    let next_bytes = current_bytes.saturating_add(reason_len);
-    if next_bytes > max_bytes {
-        return Err(StoreError::Backend(format!(
-            "rejected reason byte total exceeds maximum {max_bytes}"
-        )));
-    }
-    Ok(next_bytes)
 }
 
 #[cfg(test)]
