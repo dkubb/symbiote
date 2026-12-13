@@ -205,6 +205,8 @@ pub use crate::session::{
     build_cli_provider_config, build_starter_catalog, build_starter_workflow,
     execute_session_with_worker, resolve_openresponses_config, starter_catalog_ids,
 };
+pub use symbiote_runtime::LogTailHealth;
+
 pub use crate::status::{
     CancelRequestState, ContextRecoveryStatus, JobStatusList, JobStatusSummary, MAX_STATUS_JOBS,
     SessionStatusSummary, StatusDiagnostic, StatusDisposition, inspect_session_status,

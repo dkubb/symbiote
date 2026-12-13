@@ -9,7 +9,7 @@ use symbiote_kernel::{
     CapabilityId, ExecutionState, ExecutionView, Fact, JobId, JobPhase, ScopeInstanceId, SessionId,
 };
 use symbiote_petri::TransitionId;
-use symbiote_runtime::{RuntimeError, SessionPersistence};
+use symbiote_runtime::{LogTailHealth, RuntimeError, SessionPersistence};
 use symbiote_scheduler::{
     Capacity, CausalFifoRanker, SchedulerPolicy, SessionDisposition, plan_submissions,
 };
@@ -23,16 +23,19 @@ use crate::session::{
 /// Maximum number of [`JobStatusSummary`] entries retained in a [`JobStatusList`].
 pub const MAX_STATUS_JOBS: usize = DEFAULT_MAX_EVENTS;
 
-/// Closed five-state classification of a replayed `Session`'s status.
+/// Closed six-state classification of a replayed `Session`'s status.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum StatusDisposition {
     /// Durable event log contains zero accepted `SessionStarted` facts.
     #[verin(wire = "not_started")]
     NotStarted,
-    /// `Session` has admitted `Job`s, queued `Created` `Job`s, ready transitions, or pending `Splice`s.
+    /// `Session` has admitted live `Job`s, queued `Created` `Job`s, ready transitions, or pending `Splice`s.
     #[verin(wire = "active")]
     Active,
+    /// `Session` is stranded on `InDoubt` `Job`s with zero live admitted `Job`s or ready work and requires `symbiote reconcile`.
+    #[verin(wire = "in_doubt")]
+    InDoubt,
     /// Root `WorkflowNet` returned exit output with all scopes drained and zero pending work or unmatched guarded `Token`s.
     #[verin(wire = "completed")]
     Completed,
@@ -149,12 +152,16 @@ pub struct SessionStatusSummary {
     pub state_dir: StateDirPath,
     /// Replayed `SessionId`, or `None` if no `SessionStarted` `Fact` exists yet.
     pub session_id: Option<SessionId>,
-    /// Derived [`StatusDisposition`] (`NotStarted`, `Active`, `Completed`, `Stuck`, or `Idle`).
+    /// Derived [`StatusDisposition`] (`NotStarted`, `Active`, `InDoubt`, `Completed`, `Stuck`, or `Idle`).
     pub disposition: StatusDisposition,
     /// Whether `ContextStore` verification succeeded or fell back to `ExecutionState::replay`.
     pub context_status: ContextRecoveryStatus,
     /// Optional diagnostic note when `context_status` is [`ContextRecoveryStatus::Unavailable`].
     pub context_warning: Option<StatusDiagnostic>,
+    /// Tail health of `event_log.jsonl` (`Clean` or `TornTrailingLine`).
+    pub event_log_tail_health: LogTailHealth,
+    /// Tail health of `contexts.jsonl` (`Clean` or `TornTrailingLine`).
+    pub context_log_tail_health: LogTailHealth,
     /// Total `Accepted` `Fact`s persisted in `event_log.jsonl`.
     pub accepted_events: EventCount,
     /// Total permanently consumed rejected `EventId`s persisted in `event_log.jsonl`.
@@ -183,7 +190,10 @@ fn bound_diagnostic(raw: &str) -> Option<StatusDiagnostic> {
     StatusDiagnostic::try_new(slice.to_owned()).ok()
 }
 
-fn classify_status_disposition(view: ExecutionView<'_>) -> StatusDisposition {
+fn classify_status_disposition(
+    view: ExecutionView<'_>,
+    jobs: &[JobStatusSummary],
+) -> StatusDisposition {
     if view.session_id().is_none() {
         return StatusDisposition::NotStarted;
     }
@@ -196,8 +206,20 @@ fn classify_status_disposition(view: ExecutionView<'_>) -> StatusDisposition {
     }
     let policy = SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker);
     match plan_submissions(&view, &policy) {
-        SessionDisposition::Selected(_) | SessionDisposition::Blocked(_) => {
-            StatusDisposition::Active
+        SessionDisposition::Selected(_) => StatusDisposition::Active,
+        SessionDisposition::Blocked(_) => {
+            let has_in_doubt = jobs.iter().any(|job| job.phase == JobPhase::InDoubt);
+            let has_live_admitted = jobs.iter().any(|job| {
+                matches!(
+                    job.phase,
+                    JobPhase::Submitted | JobPhase::Running | JobPhase::CancelObserved
+                )
+            });
+            if has_in_doubt && !has_live_admitted {
+                StatusDisposition::InDoubt
+            } else {
+                StatusDisposition::Active
+            }
         }
         SessionDisposition::Stuck(_) => StatusDisposition::Stuck,
         SessionDisposition::Waiting => {
@@ -257,41 +279,49 @@ fn collect_job_summaries(
 pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusSummary, AppError> {
     let persistence =
         SessionPersistence::open_readonly(state_dir.as_str()).map_err(RuntimeError::Store)?;
-    let snapshot = persistence.load_readonly_event_log_snapshot().map_err(RuntimeError::Store)?;
+    let (snapshot, event_log_tail_health) =
+        persistence.load_readonly_event_log_snapshot_with_health().map_err(RuntimeError::Store)?;
 
-    let (mut state, contexts, context_status, context_warning) = match persistence
-        .load_readonly_contexts::<String>()
-    {
-        Ok(loaded_contexts) => {
-            match ExecutionState::replay_with_contexts(&snapshot.accepted, &loaded_contexts) {
-                Ok(replayed) => (replayed, loaded_contexts, ContextRecoveryStatus::Verified, None),
-                Err(
-                    err @ (symbiote_kernel::KernelError::MissingContext(_)
-                    | symbiote_kernel::KernelError::Context(_)),
-                ) => {
-                    let replayed =
-                        ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel)?;
-                    (
+    let (mut state, contexts, context_status, context_warning, context_log_tail_health) =
+        match persistence.load_readonly_contexts_with_health::<String>() {
+            Ok((loaded_contexts, ctx_tail_health)) => {
+                match ExecutionState::replay_with_contexts(&snapshot.accepted, &loaded_contexts) {
+                    Ok(replayed) => (
                         replayed,
-                        ContextStore::new(),
-                        ContextRecoveryStatus::Unavailable,
-                        bound_diagnostic(&format!("context replay mismatch: {err}")),
-                    )
+                        loaded_contexts,
+                        ContextRecoveryStatus::Verified,
+                        None,
+                        ctx_tail_health,
+                    ),
+                    Err(
+                        err @ (symbiote_kernel::KernelError::MissingContext(_)
+                        | symbiote_kernel::KernelError::Context(_)),
+                    ) => {
+                        let replayed = ExecutionState::replay(&snapshot.accepted)
+                            .map_err(RuntimeError::Kernel)?;
+                        (
+                            replayed,
+                            ContextStore::new(),
+                            ContextRecoveryStatus::Unavailable,
+                            bound_diagnostic(&format!("context replay mismatch: {err}")),
+                            ctx_tail_health,
+                        )
+                    }
+                    Err(err) => return Err(AppError::Runtime(RuntimeError::Kernel(err))),
                 }
-                Err(err) => return Err(AppError::Runtime(RuntimeError::Kernel(err))),
             }
-        }
-        Err(store_err) => {
-            let replayed =
-                ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel)?;
-            (
-                replayed,
-                ContextStore::new(),
-                ContextRecoveryStatus::Unavailable,
-                bound_diagnostic(&format!("failed to load contexts: {store_err}")),
-            )
-        }
-    };
+            Err(store_err) => {
+                let replayed =
+                    ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel)?;
+                (
+                    replayed,
+                    ContextStore::new(),
+                    ContextRecoveryStatus::Unavailable,
+                    bound_diagnostic(&format!("failed to load contexts: {store_err}")),
+                    LogTailHealth::Clean,
+                )
+            }
+        };
 
     for &rejected_id in &snapshot.rejected {
         if state.restore_rejected(rejected_id).is_err() {
@@ -300,11 +330,11 @@ pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusS
     }
 
     let view = state.view();
-    let disposition = classify_status_disposition(view);
+    let jobs = collect_job_summaries(&snapshot.accepted, view)?;
+    let disposition = classify_status_disposition(view, jobs.as_slice());
     let scope_rollup = ScopeRollupList::try_new(view.scope_rollup()).map_err(|err| {
         AppError::InvalidConfig { field: "scope_rollup", detail: err.to_string() }
     })?;
-    let jobs = collect_job_summaries(&snapshot.accepted, view)?;
     let final_context = if disposition == StatusDisposition::Completed
         && context_status == ContextRecoveryStatus::Verified
     {
@@ -319,6 +349,8 @@ pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusS
         disposition,
         context_status,
         context_warning,
+        event_log_tail_health,
+        context_log_tail_health,
         accepted_events: checked_event_count("accepted_events", snapshot.accepted.len())?,
         rejected_events: checked_event_count("rejected_events", snapshot.rejected.len())?,
         admission_count: checked_event_count("admission_count", view.admission_count())?,
@@ -781,6 +813,69 @@ mod tests {
             })();
             assert_eq!(checked, Some(()));
         }
+
+        #[test]
+        fn reports_in_doubt_disposition_and_torn_trailing_line_health() {
+            use std::io::Write as _;
+
+            let checked = (|| -> Option<()> {
+                let tmp = TempStatusDir::new("in-doubt-and-torn").ok()?;
+                let state_dir = tmp.state_dir()?;
+                let persistence = SessionPersistence::open(state_dir.as_str()).ok()?;
+                let store = persistence.open_event_log().ok()?;
+                let (context_log, contexts) = persistence.open_context_log::<String>().ok()?;
+                let wf = one_step_workflow(None)?;
+                let tag = GuardTag::const_new::<1>();
+                let mut coord = Coordinator::with_context_sink(
+                    store,
+                    InMemoryPatternCatalog::new(),
+                    ScriptedStatusWorker::new(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    contexts,
+                    context_log,
+                );
+                let init = Context::try_new(vec!["goal".to_owned()]).ok()?;
+                drop(coord.start_session(SessionId::const_new::<1>(), wf, init, tag).ok()?);
+                // Materialize + submit job 1, then drop without completing and mark InDoubt.
+                drop(coord.tick().ok()?);
+                drop(coord.tick().ok()?);
+                drop(coord.mark_in_doubt(JobId::const_new::<1>()).ok()?);
+                drop(coord);
+
+                // Status must classify the stranded InDoubt session as StatusDisposition::InDoubt (BUG-015).
+                let in_doubt = inspect_session_status(&state_dir).ok()?;
+                assert_eq!(in_doubt.disposition, StatusDisposition::InDoubt);
+                assert_eq!(in_doubt.event_log_tail_health, super::super::LogTailHealth::Clean);
+                assert_eq!(in_doubt.context_log_tail_health, super::super::LogTailHealth::Clean);
+
+                // Appending an incomplete trailing line to event_log.jsonl and contexts.jsonl surfaces TornTrailingLine.
+                let mut ev_file = fs::OpenOptions::new()
+                    .append(true)
+                    .open(tmp.path.join("event_log.jsonl"))
+                    .ok()?;
+                ev_file.write_all(b"{\"kind\":\"accepted\",\"torn").ok()?;
+                let mut ctx_file = fs::OpenOptions::new()
+                    .append(true)
+                    .open(tmp.path.join("contexts.jsonl"))
+                    .ok()?;
+                ctx_file.write_all(b"{\"id\":99,\"torn").ok()?;
+                drop((ev_file, ctx_file));
+
+                let torn = inspect_session_status(&state_dir).ok()?;
+                assert_eq!(torn.disposition, StatusDisposition::InDoubt);
+                assert_eq!(
+                    torn.event_log_tail_health,
+                    super::super::LogTailHealth::TornTrailingLine
+                );
+                assert_eq!(
+                    torn.context_log_tail_health,
+                    super::super::LogTailHealth::TornTrailingLine
+                );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
     }
 }
 
@@ -796,7 +891,7 @@ mod proptests {
         proptest! {
             #[test]
             fn disposition_and_recovery_closed_sets_round_trip(
-                disp_idx in 0usize..5,
+                disp_idx in 0usize..6,
                 cancel_idx in 0usize..2,
                 ctx_idx in 0usize..2,
             ) {

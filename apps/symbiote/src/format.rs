@@ -366,6 +366,8 @@ pub fn format_session_status(status: &SessionStatusSummary, format: OutputFormat
             "disposition": status.disposition.as_str(),
             "context_status": status.context_status.as_str(),
             "context_warning": status.context_warning.as_ref().map(crate::status::StatusDiagnostic::as_str),
+            "event_log_tail_health": status.event_log_tail_health.as_str(),
+            "context_log_tail_health": status.context_log_tail_health.as_str(),
             "accepted_events": status.accepted_events.into_inner(),
             "rejected_events": status.rejected_events.into_inner(),
             "admission_count": status.admission_count.into_inner(),
@@ -387,6 +389,8 @@ pub fn format_session_status(status: &SessionStatusSummary, format: OutputFormat
     if let Some(warning) = &status.context_warning {
         let _ = writeln!(out, "context_warning: {}", warning.as_str());
     }
+    let _ = writeln!(out, "event_log_tail_health: {}", status.event_log_tail_health.as_str());
+    let _ = writeln!(out, "context_log_tail_health: {}", status.context_log_tail_health.as_str());
     let _ = writeln!(out, "accepted_events: {}", status.accepted_events.into_inner());
     let _ = writeln!(out, "rejected_events: {}", status.rejected_events.into_inner());
     let _ = writeln!(out, "admission_count: {}", status.admission_count.into_inner());
@@ -761,6 +765,8 @@ mod tests {
                     disposition: StatusDisposition::Completed,
                     context_status: ContextRecoveryStatus::Verified,
                     context_warning: None,
+                    event_log_tail_health: symbiote_runtime::LogTailHealth::Clean,
+                    context_log_tail_health: symbiote_runtime::LogTailHealth::Clean,
                     accepted_events: EventCount::const_new::<5>(),
                     rejected_events: EventCount::const_new::<0>(),
                     admission_count: EventCount::const_new::<0>(),
@@ -770,6 +776,8 @@ mod tests {
                 };
                 let text = super::super::format_session_status(&completed, OutputFormat::Text);
                 assert!(text.contains("disposition: completed"));
+                assert!(text.contains("event_log_tail_health: clean"));
+                assert!(text.contains("context_log_tail_health: clean"));
                 assert!(
                     text.contains("job=1 scope=1 transition=1 capability=1001 phase=succeeded")
                 );
@@ -778,15 +786,19 @@ mod tests {
                 let json_str = super::super::format_session_status(&completed, OutputFormat::Json);
                 let val = serde_json::from_str::<Value>(&json_str).ok()?;
                 assert_eq!(val["disposition"], "completed");
+                assert_eq!(val["event_log_tail_health"], "clean");
+                assert_eq!(val["context_log_tail_health"], "clean");
                 assert_eq!(val["jobs"][0]["cancel_requested"], false);
                 assert_eq!(val["final_context"], serde_json::json!(["done"]));
 
                 let degraded = SessionStatusSummary {
                     state_dir,
                     session_id: None,
-                    disposition: StatusDisposition::NotStarted,
+                    disposition: StatusDisposition::InDoubt,
                     context_status: ContextRecoveryStatus::Unavailable,
                     context_warning: StatusDiagnostic::from_str("missing context 1").ok(),
+                    event_log_tail_health: symbiote_runtime::LogTailHealth::TornTrailingLine,
+                    context_log_tail_health: symbiote_runtime::LogTailHealth::Clean,
                     accepted_events: EventCount::const_new::<0>(),
                     rejected_events: EventCount::const_new::<0>(),
                     admission_count: EventCount::const_new::<0>(),
@@ -796,6 +808,8 @@ mod tests {
                 };
                 let deg_text = super::super::format_session_status(&degraded, OutputFormat::Text);
                 assert!(deg_text.contains("session_id: none"));
+                assert!(deg_text.contains("disposition: in_doubt"));
+                assert!(deg_text.contains("event_log_tail_health: torn_trailing_line"));
                 assert!(deg_text.contains("context_warning: missing context 1"));
                 assert!(deg_text.contains("final_context: <unavailable>"));
                 Some(())
