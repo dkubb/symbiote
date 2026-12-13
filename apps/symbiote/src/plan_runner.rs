@@ -3491,7 +3491,7 @@ tasks:
                             let exit = if class == CliFailureClass::ProcessExit {
                                 Some(
                                     exit_raw
-                                        .and_then(|c| ExitCode::try_new(c).ok())
+                                        .map(ExitCode::new)
                                         .filter(|c| c.as_u8() != 0)
                                         .map_or(ProcessExit::Signaled, ProcessExit::Exited),
                                 )

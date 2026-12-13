@@ -405,41 +405,168 @@ impl From<&crate::provider::PromptText> for CommandStdin {
     }
 }
 
-/// Bounded child-process exit status code (`0..=255`).
-#[verin::domain(0..=255)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Child-process exit status code (`0..=255`).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(transparent)]
+#[schemars(transparent)]
 pub struct ExitCode(u8);
 
 impl ExitCode {
     /// Normal zero exit code (`0`).
-    pub const SUCCESS: Self = Self::const_new::<0>();
+    pub const SUCCESS: Self = Self(0);
+
+    /// Construct an [`ExitCode`] from any `u8` (`0..=255`).
+    #[inline]
+    #[must_use]
+    pub const fn new(raw: u8) -> Self {
+        Self(raw)
+    }
+
+    /// Construct an [`ExitCode`] at compile time (`0..=255`).
+    #[inline]
+    #[must_use]
+    pub const fn const_new<const N: u8>() -> Self {
+        Self(N)
+    }
 
     /// Return the underlying `u8` exit code value.
     #[inline]
     #[must_use]
     pub const fn as_u8(self) -> u8 {
-        *self.as_inner()
+        self.0
     }
 }
 
+impl From<u8> for ExitCode {
+    #[inline]
+    fn from(raw: u8) -> Self {
+        Self(raw)
+    }
+}
+
+impl fmt::Display for ExitCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Typed error returned when constructing a [`NonZeroExitCode`] from `0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ZeroExitCodeError;
+
+impl fmt::Display for ZeroExitCodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("non-zero exit code must be in 1..=255")
+    }
+}
+
+impl core::error::Error for ZeroExitCodeError {}
+
 /// Non-zero child-process exit status code (`1..=255`).
-#[verin::domain(1..=255)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NonZeroExitCode(u8);
+///
+/// Backed by [`core::num::NonZeroU8`] so `0` is unrepresentable in layout and
+/// `Option<NonZeroExitCode>` has niche-optimized 1-byte size.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(transparent)]
+#[schemars(transparent)]
+pub struct NonZeroExitCode(core::num::NonZeroU8);
+
+const _: () =
+    assert!(core::mem::size_of::<Option<NonZeroExitCode>>() == core::mem::size_of::<u8>());
 
 impl NonZeroExitCode {
+    /// Construct a [`NonZeroExitCode`] infallibly from a [`core::num::NonZeroU8`].
+    #[inline]
+    #[must_use]
+    pub const fn new(raw: core::num::NonZeroU8) -> Self {
+        Self(raw)
+    }
+
+    /// Construct a [`NonZeroExitCode`] at compile time (`1..=255`).
+    #[inline]
+    #[must_use]
+    pub const fn const_new<const N: u8>() -> Self {
+        const {
+            #[allow(
+                clippy::panic,
+                reason = "const-evaluated compile-time guard enforcing NonZeroExitCode in 1..=255"
+            )]
+            match core::num::NonZeroU8::new(N) {
+                Some(nz) => Self(nz),
+                None => core::panic!("NonZeroExitCode constant must be in 1..=255"),
+            }
+        }
+    }
+
+    /// Validate `raw` (`1..=255`) and construct a [`NonZeroExitCode`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ZeroExitCodeError`] when `raw == 0`.
+    #[inline]
+    pub const fn try_new(raw: u8) -> Result<Self, ZeroExitCodeError> {
+        match core::num::NonZeroU8::new(raw) {
+            Some(nz) => Ok(Self(nz)),
+            None => Err(ZeroExitCodeError),
+        }
+    }
+
     /// Return the underlying non-zero `u8` exit code value (`1..=255`).
     #[inline]
     #[must_use]
     pub const fn as_u8(self) -> u8 {
-        *self.as_inner()
+        self.0.get()
+    }
+
+    /// Return the underlying [`core::num::NonZeroU8`] value.
+    #[inline]
+    #[must_use]
+    pub const fn as_non_zero(self) -> core::num::NonZeroU8 {
+        self.0
+    }
+}
+
+impl From<core::num::NonZeroU8> for NonZeroExitCode {
+    #[inline]
+    fn from(raw: core::num::NonZeroU8) -> Self {
+        Self(raw)
     }
 }
 
 impl From<NonZeroExitCode> for ExitCode {
     #[inline]
     fn from(code: NonZeroExitCode) -> Self {
-        Self::try_new(code.as_u8()).unwrap_or(Self::const_new::<1>())
+        Self(code.as_u8())
+    }
+}
+
+impl fmt::Display for NonZeroExitCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
     }
 }
 
@@ -516,9 +643,8 @@ impl ProcessExit {
     #[must_use]
     pub fn into_failed(self) -> Option<FailedProcessExit> {
         match self {
-            Self::Exited(code) => {
-                NonZeroExitCode::try_new(code.as_u8()).ok().map(FailedProcessExit::Exited)
-            }
+            Self::Exited(code) => core::num::NonZeroU8::new(code.as_u8())
+                .map(|nz| FailedProcessExit::Exited(NonZeroExitCode::new(nz))),
             Self::Signaled => Some(FailedProcessExit::Signaled),
         }
     }
@@ -788,8 +914,7 @@ fn status_to_process_exit(status: ExitStatus) -> ProcessExit {
     status
         .code()
         .and_then(|raw| u8::try_from(raw).ok())
-        .and_then(|byte| ExitCode::try_new(byte).ok())
-        .map_or(ProcessExit::Signaled, ProcessExit::Exited)
+        .map_or(ProcessExit::Signaled, |byte| ProcessExit::Exited(ExitCode::new(byte)))
 }
 
 /// Bounded grace period waited after the direct child exits when a background
@@ -1684,9 +1809,20 @@ mod tests {
             assert_eq!(ProcessExit::SUCCESS.to_string(), "exit code 0");
 
             assert!(NonZeroExitCode::try_new(0).is_err());
+            if let Err(err) = NonZeroExitCode::try_new(0) {
+                let dyn_err: &dyn core::error::Error = &err;
+                assert_eq!(dyn_err.to_string(), err.to_string());
+                assert_ne!(err.to_string(), "");
+            }
             let nz7 = NonZeroExitCode::const_new::<7>();
             assert_eq!(nz7.as_u8(), 7);
+            assert_eq!(nz7.as_non_zero().get(), 7);
+            assert_eq!(nz7.to_string(), "7");
+            assert_eq!(NonZeroExitCode::try_new(7), Ok(nz7));
+            assert_eq!(NonZeroExitCode::from(nz7.as_non_zero()), nz7);
             assert_eq!(ExitCode::from(nz7), ExitCode::const_new::<7>());
+            assert_eq!(ExitCode::from(7u8), ExitCode::const_new::<7>());
+            assert_eq!(ExitCode::const_new::<7>().to_string(), "7");
 
             let failed = ProcessExit::Exited(ExitCode::const_new::<7>());
             assert!(!failed.is_success());
@@ -3116,11 +3252,10 @@ mod proptests {
         proptest! {
             #[test]
             fn is_success_iff_exit_code_is_zero(raw in any::<u8>()) {
-                if let Ok(code) = ExitCode::try_new(raw) {
-                    let exit = ProcessExit::Exited(code);
-                    prop_assert_eq!(exit.is_success(), raw == 0);
-                    prop_assert_eq!(exit.exit_code(), Some(code));
-                }
+                let code = ExitCode::new(raw);
+                let exit = ProcessExit::Exited(code);
+                prop_assert_eq!(exit.is_success(), raw == 0);
+                prop_assert_eq!(exit.exit_code(), Some(code));
             }
         }
     }

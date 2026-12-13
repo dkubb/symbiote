@@ -3491,7 +3491,7 @@ mod proptests {
                 raw_detail in prop::option::of("[a-zA-Z0-9 _.:/-]{1,64}"),
             ) {
                 let class = CliFailureClass::members()[idx];
-                let exit = raw_code.and_then(|c| ExitCode::try_new(c).ok()).map(ProcessExit::Exited);
+                let exit = raw_code.map(ExitCode::new).map(ProcessExit::Exited);
                 let detail = raw_detail.and_then(|s| CliFailureSummary::try_new(s).ok());
                 let res = CliFailureDiagnostic::try_new(class, exit, detail.clone());
                 let expected_ok = match class {
@@ -3572,42 +3572,44 @@ mod proptests {
 
             #[test]
             fn nonzero_exit_always_maps_to_capability_error(raw_code in 1u8..=255) {
-                if let Ok(code) = ExitCode::try_new(raw_code) {
-                    let mut runner = FakeProcessRunner::new();
-                    runner.push_output(ProcessOutput {
-                        exit: ProcessExit::Exited(code),
-                        stdout: r#"{"outcome":1,"context_delta":[]}"#.to_owned(),
-                        stderr: "nonzero".to_owned(),
-                    });
-                    let mut port = CliWorkerPort::new(CliProviderConfig::agy(), runner, Vec::new());
-                    let job_id = JobId::const_new::<2>();
-                    let job = DispatchedJob {
-                        job_id,
-                        scope: ROOT_SCOPE_ID,
-                        transition: TransitionId::const_new::<1>(),
-                        input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
-                    };
-                    prop_assert_eq!(port.dispatch(job), Ok(()));
-                    prop_assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
-                    prop_assert_eq!(
-                        port.poll_report(),
-                        Some(WorkerReport::Failed {
-                            job: job_id,
-                            reason: FailureKind::CapabilityError,
-                        })
-                    );
-                    let diag = port.failure_diagnostic(job_id);
-                    prop_assert_eq!(
-                        diag.map(CliFailureDiagnostic::class),
-                        Some(CliFailureClass::ProcessExit)
-                    );
-                    prop_assert_eq!(
-                        diag.and_then(CliFailureDiagnostic::exit),
-                        Some(ProcessExit::Exited(code))
-                    );
-                    let expected_summary = format!("exit code {raw_code}");
-                    prop_assert_eq!(diag.map(CliFailureDiagnostic::summary), Some(expected_summary.as_str()));
-                }
+                let code = ExitCode::new(raw_code);
+                let mut runner = FakeProcessRunner::new();
+                runner.push_output(ProcessOutput {
+                    exit: ProcessExit::Exited(code),
+                    stdout: r#"{"outcome":1,"context_delta":[]}"#.to_owned(),
+                    stderr: "nonzero".to_owned(),
+                });
+                let mut port = CliWorkerPort::new(CliProviderConfig::agy(), runner, Vec::new());
+                let job_id = JobId::const_new::<2>();
+                let job = DispatchedJob {
+                    job_id,
+                    scope: ROOT_SCOPE_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+                };
+                prop_assert_eq!(port.dispatch(job), Ok(()));
+                prop_assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+                prop_assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Failed {
+                        job: job_id,
+                        reason: FailureKind::CapabilityError,
+                    })
+                );
+                let diag = port.failure_diagnostic(job_id);
+                prop_assert_eq!(
+                    diag.map(CliFailureDiagnostic::class),
+                    Some(CliFailureClass::ProcessExit)
+                );
+                prop_assert_eq!(
+                    diag.and_then(CliFailureDiagnostic::exit),
+                    Some(ProcessExit::Exited(code))
+                );
+                let expected_summary = format!("exit code {raw_code}");
+                prop_assert_eq!(
+                    diag.map(CliFailureDiagnostic::summary),
+                    Some(expected_summary.as_str())
+                );
             }
 
             #[test]

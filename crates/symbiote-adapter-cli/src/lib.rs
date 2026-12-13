@@ -31,6 +31,7 @@ pub use crate::runner::{
     MAX_PROCESS_OUTPUT_BYTES, NonZeroExitCode, ProcessError, ProcessExit, ProcessOutput,
     ProcessRunner, ProcessSpawner, ProgramName, ProgramNameError, SpawnedProcess, StdProcessRunner,
     StdSpawnedProcess, ThreadedProcessHandle, ThreadedProcessSpawner, WorkingDir,
+    ZeroExitCodeError,
 };
 pub use crate::worker::{
     CliFailureClass, CliFailureDiagnostic, CliFailureDiagnosticError, CliFailureSummary,
