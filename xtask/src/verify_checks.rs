@@ -2843,16 +2843,19 @@ fn strip_yaml_quotes(raw: &str) -> &str {
         .unwrap_or(trimmed)
 }
 
-fn strip_yaml_seq_dash(raw: &str) -> &str {
-    let mut cur = raw.trim_start();
+fn strip_yaml_seq_dash_with_indent(raw: &str) -> (usize, &str) {
+    let mut col = raw.bytes().take_while(|&b| b == b' ').count();
+    let mut cur = &raw[col..];
     while let Some(rest) = cur.strip_prefix('-') {
         if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-            cur = rest.trim_start();
+            let spaces = rest.bytes().take_while(|&b| b == b' ').count();
+            col += 1 + spaces;
+            cur = &rest[spaces..];
         } else {
             break;
         }
     }
-    cur
+    (col, cur.trim_end())
 }
 
 fn split_yaml_key_value(entry: &str) -> Option<(&str, &str)> {
@@ -3098,7 +3101,7 @@ fn find_workflow_pinning_violation(workflow_yaml: &str) -> Option<String> {
 
         let (code_part, comment_part) = split_yaml_comment(raw_line);
         let code_trimmed = code_part.trim();
-        let item_trimmed = strip_yaml_seq_dash(code_trimmed);
+        let (item_indent, item_trimmed) = strip_yaml_seq_dash_with_indent(code_part);
 
         if item_trimmed.starts_with('{') || item_trimmed.starts_with('[') {
             if let Some(err) = check_flow_value_uses(line_no, item_trimmed, comment_part) {
@@ -3109,7 +3112,7 @@ fn find_workflow_pinning_violation(workflow_yaml: &str) -> Option<String> {
                 let uses_capture =
                     (key == "uses").then(|| (line_no, comment_part.map(str::to_owned), Vec::new()));
                 block_scalar = Some(YamlBlockScalar {
-                    parent_indent: indent,
+                    parent_indent: item_indent,
                     skip_body: key == "run",
                     uses_capture,
                 });
@@ -4644,5 +4647,49 @@ jobs:
                 "case `{label}` expected SHA pin failure, got: {violation:?}"
             );
         }
+    }
+
+    #[test]
+    fn workflow_pinning_ratchet_exits_folded_scalar_before_sibling_uses() {
+        let folded_name_before_bad_uses = "\
+jobs:
+  ci:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: >-
+          Checkout workspace
+        uses: actions/checkout@v4
+";
+        let violation = super::find_workflow_pinning_violation(folded_name_before_bad_uses);
+        assert!(
+            violation.as_ref().is_some_and(|msg| msg.contains("40-character commit SHA")),
+            "expected sibling uses after `- name: >-` to be checked, got: {violation:?}"
+        );
+
+        let multi_space_dash_folded = "\
+jobs:
+  ci:
+    runs-on: ubuntu-24.04
+    steps:
+      -   name: >-
+            Checkout workspace
+          uses: actions/checkout@v4
+";
+        let violation = super::find_workflow_pinning_violation(multi_space_dash_folded);
+        assert!(
+            violation.as_ref().is_some_and(|msg| msg.contains("40-character commit SHA")),
+            "expected sibling uses after `-   name: >-` to be checked, got: {violation:?}"
+        );
+
+        let folded_name_before_valid_uses = "\
+jobs:
+  ci:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: >-
+          Checkout workspace
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+";
+        assert_eq!(super::find_workflow_pinning_violation(folded_name_before_valid_uses), None);
     }
 }
