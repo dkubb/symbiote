@@ -362,8 +362,21 @@ fn app_07_invalid_flags_domain_violations_and_secret_cli_flags_fail_closed() {
     ));
     assert_eq!(
         parse_cli_args(["run", "--provider", "openresponses", "--goal", "g", "--api-key", "sk-x"]),
-        Err(CliParseError::SecretFlagForbidden("--api-key".to_owned()))
+        Err(CliParseError::SecretFlagForbidden("--api-key"))
     );
+    let inline_secret = parse_cli_args([
+        "run",
+        "--provider",
+        "openresponses",
+        "--goal",
+        "g",
+        "--api-key=sk-inline-marker-999",
+    ]);
+    assert_eq!(inline_secret, Err(CliParseError::SecretFlagForbidden("--api-key")));
+    if let Err(err) = inline_secret {
+        assert!(!err.to_string().contains("sk-inline-marker-999"));
+        assert!(!format!("{err:?}").contains("sk-inline-marker-999"));
+    }
     assert_eq!(
         parse_cli_args([
             "run",
@@ -431,6 +444,16 @@ fn app_08_live_symbiote_binary_executes_demo_dst_schema_and_rejects_invalid_flag
         assert!(!out.status.success());
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("unknown flag `--not-a-flag`"));
+    }
+
+    let secret_inline =
+        Command::new(bin).args(["schema", "--api-key=sk-binary-secret-marker-42"]).output();
+    assert!(secret_inline.is_ok());
+    if let Ok(out) = secret_inline {
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("secret flag `--api-key` is forbidden"));
+        assert!(!stderr.contains("sk-binary-secret-marker-42"));
     }
 }
 

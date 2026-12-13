@@ -354,7 +354,10 @@ pub enum CliParseError {
     /// A subcommand received an unrecognized flag.
     UnknownFlag(String),
     /// Caller attempted to pass a secret credential through a CLI flag.
-    SecretFlagForbidden(String),
+    ///
+    /// Carries only the canonical static flag name so inline `=<secret>` values
+    /// are unrepresentable in `Debug`, `Display`, and `stderr` diagnostics.
+    SecretFlagForbidden(&'static str),
     /// A value-taking flag lacked its following value argument.
     MissingFlagValue(&'static str),
     /// A flag value failed parsing or domain validation.
@@ -450,6 +453,11 @@ where
     S: AsRef<str>,
 {
     let tokens: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    for token in &tokens {
+        if let Some(flag) = matched_secret_flag(token) {
+            return Err(CliParseError::SecretFlagForbidden(flag));
+        }
+    }
     let Some((first, rest)) = tokens.split_first() else {
         return Err(CliParseError::MissingSubcommand);
     };
@@ -467,17 +475,15 @@ where
     }
 }
 
-fn is_secret_flag(arg: &str) -> bool {
+fn matched_secret_flag(arg: &str) -> Option<&'static str> {
     const SECRET_FLAGS: [&str; 4] = ["--api-key", "--bearer-token", "--token", "--secret"];
-    SECRET_FLAGS.iter().any(|&prefix| {
+    SECRET_FLAGS.into_iter().find(|&prefix| {
         arg == prefix || arg.strip_prefix(prefix).is_some_and(|tail| tail.starts_with('='))
     })
 }
 
 fn reject_unrecognized(arg: &str) -> CliParseError {
-    if is_secret_flag(arg) {
-        CliParseError::SecretFlagForbidden(arg.to_owned())
-    } else if arg.starts_with('-') {
+    if arg.starts_with('-') {
         CliParseError::UnknownFlag(arg.to_owned())
     } else {
         CliParseError::UnexpectedArgument(arg.to_owned())
@@ -1013,7 +1019,7 @@ mod tests {
                 CliParseError::MissingPositionalArgument("<plan.yaml>"),
                 CliParseError::UnexpectedArgument("extra".to_owned()),
                 CliParseError::UnknownFlag("--bogus".to_owned()),
-                CliParseError::SecretFlagForbidden("--api-key".to_owned()),
+                CliParseError::SecretFlagForbidden("--api-key"),
                 CliParseError::MissingFlagValue("--seed"),
                 CliParseError::InvalidFlagValue {
                     flag: "--seed",
@@ -1393,21 +1399,42 @@ mod tests {
                     provider: ProviderChoice::Codex,
                 })
             );
-            for secret_flag in
-                ["--api-key", "--api-key=sk-123", "--bearer-token", "--token=xyz", "--secret"]
-            {
-                assert_eq!(
-                    parse_cli_args([
-                        "run",
-                        "--provider",
-                        "openresponses",
-                        "--goal",
-                        "x",
-                        secret_flag
-                    ]),
-                    Err(CliParseError::SecretFlagForbidden(secret_flag.to_owned()))
-                );
+            for (secret_flag, canonical) in [
+                ("--api-key", "--api-key"),
+                ("--api-key=sk-123", "--api-key"),
+                ("--bearer-token", "--bearer-token"),
+                ("--bearer-token=bt-999", "--bearer-token"),
+                ("--token=xyz", "--token"),
+                ("--secret", "--secret"),
+                ("--secret=top-secret", "--secret"),
+            ] {
+                let err = parse_cli_args([
+                    "run",
+                    "--provider",
+                    "openresponses",
+                    "--goal",
+                    "x",
+                    secret_flag,
+                ]);
+                assert_eq!(err, Err(CliParseError::SecretFlagForbidden(canonical)));
+                if let Err(ref parse_err) = err
+                    && let Some((_, val)) = secret_flag.split_once('=')
+                {
+                    assert!(!parse_err.to_string().contains(val));
+                    assert!(!format!("{parse_err:?}").contains(val));
+                }
+
+                // Secret flags in position 0 (subcommand slot) and value slot also fail closed without echoing.
+                let first_pos = parse_cli_args([secret_flag]);
+                assert_eq!(first_pos, Err(CliParseError::SecretFlagForbidden(canonical)));
+                let value_pos = parse_cli_args(["run", "--provider", "agy", "--goal", secret_flag]);
+                assert_eq!(value_pos, Err(CliParseError::SecretFlagForbidden(canonical)));
             }
+            // Prose containing a reserved flag name remains a valid goal.
+            assert!(
+                parse_cli_args(["run", "--provider", "agy", "--goal", "never pass --api-key here"])
+                    .is_ok()
+            );
         }
 
         #[test]
@@ -1599,7 +1626,7 @@ mod tests {
             );
             assert_eq!(
                 parse_cli_args(["run-plan", "plan.yaml", "--api-key", "sk-123"]),
-                Err(CliParseError::SecretFlagForbidden("--api-key".to_owned()))
+                Err(CliParseError::SecretFlagForbidden("--api-key"))
             );
             assert_eq!(
                 parse_cli_args(["run-plan", "plan.yaml", "--unknown"]),
@@ -1686,7 +1713,7 @@ mod tests {
             );
             assert_eq!(
                 parse_cli_args(["status", "dir1", "--api-key", "sk"]),
-                Err(CliParseError::SecretFlagForbidden("--api-key".to_owned()))
+                Err(CliParseError::SecretFlagForbidden("--api-key"))
             );
         }
     }
@@ -1753,11 +1780,16 @@ mod proptests {
 
             #[test]
             fn rejects_any_secret_flag_value_combination(
-                prefix in prop_oneof!["--api-key", "--bearer-token", "--token", "--secret"],
-                val in "[a-zA-Z0-9_-]{1,24}",
+                prefix in prop_oneof![
+                    Just("--api-key"),
+                    Just("--bearer-token"),
+                    Just("--token"),
+                    Just("--secret"),
+                ],
+                val in "[a-zA-Z0-9_-]{4,24}",
                 inline_eq in any::<bool>(),
             ) {
-                let flag = if inline_eq { format!("{prefix}={val}") } else { prefix.clone() };
+                let flag = if inline_eq { format!("{prefix}={val}") } else { prefix.to_owned() };
                 let res = parse_cli_args([
                     "run",
                     "--provider",
@@ -1766,7 +1798,13 @@ mod proptests {
                     "ship",
                     flag.as_str(),
                 ]);
-                prop_assert_eq!(res, Err(CliParseError::SecretFlagForbidden(flag)));
+                prop_assert_eq!(res.clone(), Err(CliParseError::SecretFlagForbidden(prefix)));
+                if inline_eq && let Err(err) = res {
+                    let display = err.to_string();
+                    let debug = format!("{err:?}");
+                    prop_assert!(!display.contains(&val));
+                    prop_assert!(!debug.contains(&val));
+                }
             }
 
             #[test]
