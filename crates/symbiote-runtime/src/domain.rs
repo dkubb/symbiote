@@ -885,105 +885,212 @@ mod tests {
     mod session_origin_digest {
         use super::*;
 
-        #[test]
-        fn constructs_from_parts_u128_and_bytes_with_display_and_serde() {
-            let from_u128 =
-                SessionOriginDigest::from_u128(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
-            assert_eq!(from_u128.high(), 0x0123_4567_89ab_cdef);
-            assert_eq!(from_u128.low(), 0xfedc_ba98_7654_3210);
-            assert_eq!(from_u128.as_u128(), 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
-            assert_eq!(
-                from_u128,
-                SessionOriginDigest::from_parts(from_u128.high(), from_u128.low())
-            );
-            assert_eq!(from_u128.to_string(), "0123456789abcdeffedcba9876543210");
+        mod from_parts {
+            use super::*;
 
-            let empty = SessionOriginDigest::from_bytes(b"");
-            assert_eq!(empty.to_string(), "6c62272e07bb014262b821756295c58d");
-            let foobar = SessionOriginDigest::from_bytes(b"foobar");
-            assert_eq!(foobar.to_string(), "343e1662793c64bf6f0d3597ba446f18");
-            assert_ne!(empty, foobar);
+            #[test]
+            fn constructs_digest_from_high_and_low_halves() {
+                let d =
+                    SessionOriginDigest::from_parts(0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210);
+                assert_eq!(d.high(), 0x0123_4567_89ab_cdef);
+                assert_eq!(d.low(), 0xfedc_ba98_7654_3210);
+                assert_eq!(d.to_string(), "0123456789abcdeffedcba9876543210");
+            }
+        }
 
-            #[cfg(feature = "serde")]
-            {
-                let encoded = serde_json::to_string(&from_u128);
-                assert!(encoded.is_ok());
-                if let Ok(json) = encoded {
-                    assert_eq!(
-                        serde_json::from_str::<SessionOriginDigest>(&json).ok(),
-                        Some(from_u128)
-                    );
-                }
-                assert!(
-                    serde_json::from_str::<SessionOriginDigest>(
-                        r#"{"high":1,"low":2,"extra":true}"#
-                    )
-                    .is_err()
+        mod from_u128 {
+            use super::*;
+
+            #[test]
+            fn splits_128_bit_value_into_big_endian_halves() {
+                let d = SessionOriginDigest::from_u128(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
+                assert_eq!(
+                    d,
+                    SessionOriginDigest::from_parts(0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210)
                 );
             }
+        }
+
+        mod high {
+            use super::*;
+
+            #[test]
+            fn returns_upper_64_bits() {
+                let d =
+                    SessionOriginDigest::from_parts(0x1111_2222_3333_4444, 0x5555_6666_7777_8888);
+                assert_eq!(d.high(), 0x1111_2222_3333_4444);
+            }
+        }
+
+        mod low {
+            use super::*;
+
+            #[test]
+            fn returns_lower_64_bits() {
+                let d =
+                    SessionOriginDigest::from_parts(0x1111_2222_3333_4444, 0x5555_6666_7777_8888);
+                assert_eq!(d.low(), 0x5555_6666_7777_8888);
+            }
+        }
+
+        mod as_u128 {
+            use super::*;
+
+            #[test]
+            fn reconstructs_big_endian_128_bit_value() {
+                let raw = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
+                assert_eq!(SessionOriginDigest::from_u128(raw).as_u128(), raw);
+            }
+        }
+
+        mod from_bytes {
+            use super::*;
+
+            #[test]
+            fn hashes_bytes_deterministically_with_fnv1a_128() {
+                let empty = SessionOriginDigest::from_bytes(b"");
+                assert_eq!(empty.to_string(), "6c62272e07bb014262b821756295c58d");
+                let foobar = SessionOriginDigest::from_bytes(b"foobar");
+                assert_eq!(foobar.to_string(), "343e1662793c64bf6f0d3597ba446f18");
+                assert_ne!(empty, foobar);
+            }
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn round_trips_json_and_denies_unknown_fields() {
+            let d = SessionOriginDigest::from_u128(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
+            let encoded = serde_json::to_string(&d);
+            assert!(encoded.is_ok());
+            if let Ok(json) = encoded {
+                assert_eq!(serde_json::from_str::<SessionOriginDigest>(&json).ok(), Some(d));
+            }
+            assert!(
+                serde_json::from_str::<SessionOriginDigest>(r#"{"high":1,"low":2,"extra":true}"#)
+                    .is_err()
+            );
         }
     }
 
     mod session_binding {
         use super::*;
 
-        #[test]
-        fn pairs_session_id_and_origin_digest_with_display_and_serde() {
-            let sid = SessionId::const_new::<42>();
-            let digest = SessionOriginDigest::from_bytes(b"origin-a");
-            let binding = SessionBinding::new(sid, digest);
-            assert_eq!(binding.session_id(), sid);
-            assert_eq!(binding.origin_digest(), digest);
-            assert_eq!(binding.to_string(), format!("session {sid} ({digest})"));
+        mod new {
+            use super::*;
 
-            #[cfg(feature = "serde")]
-            {
-                let encoded = serde_json::to_string(&binding);
-                assert!(encoded.is_ok());
-                if let Ok(json) = encoded {
-                    assert_eq!(serde_json::from_str::<SessionBinding>(&json).ok(), Some(binding));
-                }
-                assert!(
-                    serde_json::from_str::<SessionBinding>(
-                        r#"{"session_id":42,"origin_digest":{"high":1,"low":2},"extra":1}"#
-                    )
-                    .is_err()
-                );
+            #[test]
+            fn pairs_session_id_and_origin_digest() {
+                let sid = SessionId::const_new::<42>();
+                let digest = SessionOriginDigest::from_bytes(b"origin-a");
+                let binding = SessionBinding::new(sid, digest);
+                assert_eq!(binding.session_id(), sid);
+                assert_eq!(binding.origin_digest(), digest);
+                assert_eq!(binding.to_string(), format!("session {sid} ({digest})"));
             }
+        }
+
+        mod session_id {
+            use super::*;
+
+            #[test]
+            fn returns_bound_session_id() {
+                let sid = SessionId::const_new::<7>();
+                let binding = SessionBinding::new(sid, SessionOriginDigest::from_parts(1, 2));
+                assert_eq!(binding.session_id(), sid);
+            }
+        }
+
+        mod origin_digest {
+            use super::*;
+
+            #[test]
+            fn returns_bound_origin_digest() {
+                let digest = SessionOriginDigest::from_parts(9, 10);
+                let binding = SessionBinding::new(SessionId::const_new::<7>(), digest);
+                assert_eq!(binding.origin_digest(), digest);
+            }
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn round_trips_json_and_denies_unknown_fields() {
+            let binding = SessionBinding::new(
+                SessionId::const_new::<42>(),
+                SessionOriginDigest::from_bytes(b"origin-a"),
+            );
+            let encoded = serde_json::to_string(&binding);
+            assert!(encoded.is_ok());
+            if let Ok(json) = encoded {
+                assert_eq!(serde_json::from_str::<SessionBinding>(&json).ok(), Some(binding));
+            }
+            assert!(
+                serde_json::from_str::<SessionBinding>(
+                    r#"{"session_id":42,"origin_digest":{"high":1,"low":2},"extra":1}"#
+                )
+                .is_err()
+            );
         }
     }
 
     mod worker_session_slot {
         use super::*;
 
-        #[test]
-        fn binds_once_succeeds_idempotently_and_rejects_mismatches_without_overwrite() {
-            let b_a = SessionBinding::new(
-                SessionId::const_new::<41>(),
-                SessionOriginDigest::from_bytes(b"goal-A"),
-            );
-            let b_b_same_id = SessionBinding::new(
-                SessionId::const_new::<41>(),
-                SessionOriginDigest::from_bytes(b"goal-B"),
-            );
-            let b_c_diff_id = SessionBinding::new(
-                SessionId::const_new::<42>(),
-                SessionOriginDigest::from_bytes(b"goal-A"),
-            );
+        mod new {
+            use super::*;
 
-            let mut slot = WorkerSessionSlot::new();
-            assert_eq!(slot, WorkerSessionSlot::default());
-            assert_eq!(slot.binding(), None);
+            #[test]
+            fn constructs_unbound_slot_matching_default() {
+                let slot = WorkerSessionSlot::new();
+                assert_eq!(slot, WorkerSessionSlot::default());
+                assert_eq!(slot.binding(), None);
+            }
+        }
 
-            assert_eq!(slot.bind_or_verify(b_a), Ok(()));
-            assert_eq!(slot.binding(), Some(b_a));
-            assert_eq!(slot.bind_or_verify(b_a), Ok(()));
-            assert_eq!(slot.binding(), Some(b_a));
+        mod binding {
+            use super::*;
 
-            assert_eq!(slot.bind_or_verify(b_b_same_id), Err(b_a));
-            assert_eq!(slot.binding(), Some(b_a));
-            assert_eq!(slot.bind_or_verify(b_c_diff_id), Err(b_a));
-            assert_eq!(slot.binding(), Some(b_a));
+            #[test]
+            fn returns_none_until_bound_then_returns_bound_session() {
+                let mut slot = WorkerSessionSlot::new();
+                assert_eq!(slot.binding(), None);
+                let b = SessionBinding::new(
+                    SessionId::const_new::<1>(),
+                    SessionOriginDigest::from_bytes(b"slot"),
+                );
+                assert_eq!(slot.bind_or_verify(b), Ok(()));
+                assert_eq!(slot.binding(), Some(b));
+            }
+        }
+
+        mod bind_or_verify {
+            use super::*;
+
+            #[test]
+            fn binds_once_succeeds_idempotently_and_rejects_mismatches_without_overwrite() {
+                let b_a = SessionBinding::new(
+                    SessionId::const_new::<41>(),
+                    SessionOriginDigest::from_bytes(b"goal-A"),
+                );
+                let b_b_same_id = SessionBinding::new(
+                    SessionId::const_new::<41>(),
+                    SessionOriginDigest::from_bytes(b"goal-B"),
+                );
+                let b_c_diff_id = SessionBinding::new(
+                    SessionId::const_new::<42>(),
+                    SessionOriginDigest::from_bytes(b"goal-A"),
+                );
+
+                let mut slot = WorkerSessionSlot::new();
+                assert_eq!(slot.bind_or_verify(b_a), Ok(()));
+                assert_eq!(slot.binding(), Some(b_a));
+                assert_eq!(slot.bind_or_verify(b_a), Ok(()));
+                assert_eq!(slot.binding(), Some(b_a));
+
+                assert_eq!(slot.bind_or_verify(b_b_same_id), Err(b_a));
+                assert_eq!(slot.binding(), Some(b_a));
+                assert_eq!(slot.bind_or_verify(b_c_diff_id), Err(b_a));
+                assert_eq!(slot.binding(), Some(b_a));
+            }
         }
 
         mod bind_or_verify_with_state {
@@ -1300,19 +1407,91 @@ mod proptests {
     mod session_origin_digest {
         use super::*;
 
+        mod from_parts {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn preserves_high_and_low_halves(high in any::<u64>(), low in any::<u64>()) {
+                    let d = SessionOriginDigest::from_parts(high, low);
+                    prop_assert_eq!(d.high(), high);
+                    prop_assert_eq!(d.low(), low);
+                    prop_assert_eq!(d.to_string().len(), 32);
+                }
+            }
+        }
+
+        mod from_u128 {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn splits_and_round_trips_any_u128(value in any::<u128>()) {
+                    let d = SessionOriginDigest::from_u128(value);
+                    prop_assert_eq!(d.as_u128(), value);
+                    prop_assert_eq!(SessionOriginDigest::from_parts(d.high(), d.low()), d);
+                }
+            }
+        }
+
+        mod high {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn extracts_upper_64_bits(high in any::<u64>(), low in any::<u64>()) {
+                    prop_assert_eq!(SessionOriginDigest::from_parts(high, low).high(), high);
+                }
+            }
+        }
+
+        mod low {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn extracts_lower_64_bits(high in any::<u64>(), low in any::<u64>()) {
+                    prop_assert_eq!(SessionOriginDigest::from_parts(high, low).low(), low);
+                }
+            }
+        }
+
+        mod as_u128 {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn reconstructs_value_from_parts(high in any::<u64>(), low in any::<u64>()) {
+                    let expected = (u128::from(high) << 64) | u128::from(low);
+                    prop_assert_eq!(SessionOriginDigest::from_parts(high, low).as_u128(), expected);
+                }
+            }
+        }
+
+        mod from_bytes {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_fnv1a_128_hex_for_any_slice(
+                    bytes in prop::collection::vec(any::<u8>(), 0..=128)
+                ) {
+                    let from_bytes = SessionOriginDigest::from_bytes(&bytes);
+                    prop_assert_eq!(from_bytes.to_string(), fnv1a_128_hex(&bytes));
+                }
+            }
+        }
+
+        #[cfg(feature = "serde")]
         proptest! {
             #[test]
-            fn round_trips_u128_parts_and_matches_fnv1a_hex(
-                value in any::<u128>(),
-                bytes in prop::collection::vec(any::<u8>(), 0..=128),
-            ) {
-                let d = SessionOriginDigest::from_u128(value);
-                prop_assert_eq!(d.as_u128(), value);
-                prop_assert_eq!(SessionOriginDigest::from_parts(d.high(), d.low()), d);
-                prop_assert_eq!(d.to_string().len(), 32);
-
-                let from_bytes = SessionOriginDigest::from_bytes(&bytes);
-                prop_assert_eq!(from_bytes.to_string(), fnv1a_128_hex(&bytes));
+            fn round_trips_json_for_any_digest(high in any::<u64>(), low in any::<u64>()) {
+                let d = SessionOriginDigest::from_parts(high, low);
+                let json = serde_json::to_string(&d);
+                prop_assert!(json.is_ok());
+                if let Ok(encoded) = json {
+                    prop_assert_eq!(serde_json::from_str::<SessionOriginDigest>(&encoded).ok(), Some(d));
+                }
             }
         }
     }
@@ -1320,18 +1499,70 @@ mod proptests {
     mod session_binding {
         use super::*;
 
+        mod new {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn pairs_any_session_id_and_digest(
+                    raw_sid in 1u64..=10_000,
+                    high in any::<u64>(),
+                    low in any::<u64>(),
+                ) {
+                    if let Ok(sid) = SessionId::try_new(raw_sid) {
+                        let digest = SessionOriginDigest::from_parts(high, low);
+                        let binding = SessionBinding::new(sid, digest);
+                        prop_assert_eq!(binding.session_id(), sid);
+                        prop_assert_eq!(binding.origin_digest(), digest);
+                    }
+                }
+            }
+        }
+
+        mod session_id {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn returns_bound_session_id(raw_sid in 1u64..=10_000, digest in any::<u128>()) {
+                    if let Ok(sid) = SessionId::try_new(raw_sid) {
+                        let binding = SessionBinding::new(sid, SessionOriginDigest::from_u128(digest));
+                        prop_assert_eq!(binding.session_id(), sid);
+                    }
+                }
+            }
+        }
+
+        mod origin_digest {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn returns_bound_origin_digest(raw_sid in 1u64..=10_000, digest in any::<u128>()) {
+                    if let Ok(sid) = SessionId::try_new(raw_sid) {
+                        let expected = SessionOriginDigest::from_u128(digest);
+                        let binding = SessionBinding::new(sid, expected);
+                        prop_assert_eq!(binding.origin_digest(), expected);
+                    }
+                }
+            }
+        }
+
+        #[cfg(feature = "serde")]
         proptest! {
             #[test]
-            fn preserves_session_id_and_origin_digest(
+            fn round_trips_json_for_any_binding(
                 raw_sid in 1u64..=10_000,
                 high in any::<u64>(),
                 low in any::<u64>(),
             ) {
                 if let Ok(sid) = SessionId::try_new(raw_sid) {
-                    let digest = SessionOriginDigest::from_parts(high, low);
-                    let binding = SessionBinding::new(sid, digest);
-                    prop_assert_eq!(binding.session_id(), sid);
-                    prop_assert_eq!(binding.origin_digest(), digest);
+                    let binding = SessionBinding::new(sid, SessionOriginDigest::from_parts(high, low));
+                    let json = serde_json::to_string(&binding);
+                    prop_assert!(json.is_ok());
+                    if let Ok(encoded) = json {
+                        prop_assert_eq!(serde_json::from_str::<SessionBinding>(&encoded).ok(), Some(binding));
+                    }
                 }
             }
         }
@@ -1340,30 +1571,67 @@ mod proptests {
     mod worker_session_slot {
         use super::*;
 
-        proptest! {
-            #[test]
-            fn enforces_write_once_idempotence_and_mismatch_immutability(
-                raw_sid_a in 1u64..=10_000,
-                raw_sid_b in 1u64..=10_000,
-                digest_a in any::<u128>(),
-                digest_b in any::<u128>(),
-            ) {
-                if let (Ok(sid_a), Ok(sid_b)) =
-                    (SessionId::try_new(raw_sid_a), SessionId::try_new(raw_sid_b))
-                {
-                    let b_a = SessionBinding::new(sid_a, SessionOriginDigest::from_u128(digest_a));
-                    let b_b = SessionBinding::new(sid_b, SessionOriginDigest::from_u128(digest_b));
-                    let mut slot = WorkerSessionSlot::new();
-                    prop_assert_eq!(slot.binding(), None);
-                    prop_assert_eq!(slot.bind_or_verify(b_a), Ok(()));
-                    prop_assert_eq!(slot.binding(), Some(b_a));
-                    prop_assert_eq!(slot.bind_or_verify(b_a), Ok(()));
-                    if b_a == b_b {
-                        prop_assert_eq!(slot.bind_or_verify(b_b), Ok(()));
-                    } else {
-                        prop_assert_eq!(slot.bind_or_verify(b_b), Err(b_a));
+        mod new {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn always_starts_unbound(_unit in any::<u8>()) {
+                    prop_assert_eq!(WorkerSessionSlot::new().binding(), None);
+                }
+            }
+        }
+
+        mod binding {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn reflects_none_before_bind_and_some_after(
+                    raw_sid in 1u64..=10_000,
+                    digest in any::<u128>(),
+                ) {
+                    if let Ok(sid) = SessionId::try_new(raw_sid) {
+                        let b = SessionBinding::new(sid, SessionOriginDigest::from_u128(digest));
+                        let mut slot = WorkerSessionSlot::new();
+                        prop_assert_eq!(slot.binding(), None);
+                        prop_assert_eq!(slot.bind_or_verify(b), Ok(()));
+                        prop_assert_eq!(slot.binding(), Some(b));
                     }
-                    prop_assert_eq!(slot.binding(), Some(b_a));
+                }
+            }
+        }
+
+        mod bind_or_verify {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn enforces_write_once_idempotence_and_mismatch_immutability(
+                    raw_sid_a in 1u64..=10_000,
+                    raw_sid_b in 1u64..=10_000,
+                    digest_a in any::<u128>(),
+                    digest_b in any::<u128>(),
+                ) {
+                    if let (Ok(sid_a), Ok(sid_b)) =
+                        (SessionId::try_new(raw_sid_a), SessionId::try_new(raw_sid_b))
+                    {
+                        let b_a =
+                            SessionBinding::new(sid_a, SessionOriginDigest::from_u128(digest_a));
+                        let b_b =
+                            SessionBinding::new(sid_b, SessionOriginDigest::from_u128(digest_b));
+                        let mut slot = WorkerSessionSlot::new();
+                        prop_assert_eq!(slot.binding(), None);
+                        prop_assert_eq!(slot.bind_or_verify(b_a), Ok(()));
+                        prop_assert_eq!(slot.binding(), Some(b_a));
+                        prop_assert_eq!(slot.bind_or_verify(b_a), Ok(()));
+                        if b_a == b_b {
+                            prop_assert_eq!(slot.bind_or_verify(b_b), Ok(()));
+                        } else {
+                            prop_assert_eq!(slot.bind_or_verify(b_b), Err(b_a));
+                        }
+                        prop_assert_eq!(slot.binding(), Some(b_a));
+                    }
                 }
             }
         }
