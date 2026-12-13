@@ -253,6 +253,7 @@ fn reject_extra_top_level_key(line: usize, key: &str) -> PlanParseError {
 }
 
 fn parse_plan_yaml_str(raw: &str) -> Result<TaskGraph, PlanParseError> {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let lines = split_yaml_lines(raw)?;
     let mut cursor = LineCursor { lines, pos: 0 };
 

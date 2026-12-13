@@ -302,7 +302,20 @@ tasks:
         )?),
         Err(PlanParseError::YamlSyntax { line: 9, .. })
     ));
+    assert_bom_handling()?;
     assert_unicode_separators_and_null_tokens()?;
+    Ok(())
+}
+
+fn assert_bom_handling() -> TestResult {
+    let bom_graph = parse_plan_yaml(&PlanYaml::try_new(
+        "\u{feff}---\ntasks:\n- id: T-BOM\n  title: BOM task\n  status: pending\n".to_owned(),
+    )?)?;
+    assert_eq!(bom_graph.len(), 1);
+    assert_eq!(bom_graph.tasks()[0].id().as_str(), "T-BOM");
+    assert!(
+        parse_plan_yaml(&PlanYaml::try_new("\u{feff}\u{feff}tasks: []\n".to_owned())?).is_err()
+    );
     Ok(())
 }
 
