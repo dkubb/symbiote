@@ -2950,6 +2950,15 @@ fn is_yaml_block_scalar_indicator(rhs: &str) -> bool {
     rest.bytes().all(|b| matches!(b, b'+' | b'-') || b.is_ascii_digit())
 }
 
+fn is_valid_semver_dotted_ids(part: &str) -> bool {
+    !part.is_empty()
+        && part.split('.').all(|seg| {
+            !seg.is_empty()
+                && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && seg.bytes().any(|b| b.is_ascii_alphanumeric())
+        })
+}
+
 fn is_version_comment(comment: &str) -> bool {
     let Some(first) = comment.split_whitespace().next() else {
         return false;
@@ -2957,17 +2966,22 @@ fn is_version_comment(comment: &str) -> bool {
     let Some(after_v) = first.strip_prefix('v') else {
         return false;
     };
-    let (core, suffix) = match after_v.find(['-', '+']) {
-        Some(idx) => (&after_v[..idx], Some(&after_v[idx + 1..])),
+    let (without_build, build) = match after_v.split_once('+') {
+        Some((head, tail)) => (head, Some(tail)),
         None => (after_v, None),
     };
-    let core_valid = !core.is_empty()
-        && core.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
-    let suffix_valid = suffix.is_none_or(|s| {
-        !s.is_empty()
-            && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
-    });
-    core_valid && suffix_valid
+    let (core, prerelease) = match without_build.split_once('-') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (without_build, None),
+    };
+    let core_parts: Vec<&str> = core.split('.').collect();
+    let core_valid = (1..=3).contains(&core_parts.len())
+        && core_parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    let prerelease_valid = prerelease.is_none_or(is_valid_semver_dotted_ids);
+    let build_valid = build.is_none_or(is_valid_semver_dotted_ids);
+    core_valid && prerelease_valid && build_valid
 }
 
 fn validate_uses_pin(
@@ -4482,6 +4496,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0-rc.1+build.4
       - { name: Flow pin, uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 } # v7.0.1
       - uses: ./.github/actions/local-helper
       - name: Script block
@@ -4575,5 +4591,21 @@ jobs:
         dir.write(".github/workflows/bad.yaml", "jobs:\n  ci:\n    runs-on: windows-latest\n")?;
         assert!(super::check_github_workflows_pinned(&dir.path).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn workflow_pinning_ratchet_tightens_version_comment_validation() {
+        for bad_comment in
+            ["v1.2.3.4", "v1.2.3-..", "v1.2.3-rc.", "v1.2.3+a+b", "v1.2.3---", "v1.2.3-"]
+        {
+            let yaml = format!(
+                "jobs:\n  ci:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # {bad_comment}\n"
+            );
+            let violation = super::find_workflow_pinning_violation(&yaml);
+            assert!(
+                violation.as_ref().is_some_and(|msg| msg.contains("version")),
+                "expected version comment rejection for `{bad_comment}`, got: {violation:?}"
+            );
+        }
     }
 }
