@@ -153,7 +153,7 @@ pub fn render_task_graph_yaml(task_graph: &TaskGraph, seed: u64) -> String {
     let _ = writeln!(out, "# generated dag-chart plan");
     let _ = writeln!(out, "tasks:");
     for (idx, task) in task_graph.tasks().iter().enumerate() {
-        let _ = writeln!(out, "  - id: {}", task.id().as_str());
+        let _ = writeln!(out, "  - id: {}", format_yaml_scalar(task.id().as_str()));
         render_task_title(&mut out, task.title().as_str(), idx, &mut rng);
         let _ = writeln!(out, "    status: {} # status comment", task.status().as_str());
         if let Some(desc) = task.description() {
@@ -161,17 +161,18 @@ pub fn render_task_graph_yaml(task_graph: &TaskGraph, seed: u64) -> String {
         }
         render_depends_on(&mut out, task.depends_on(), &mut rng);
         if let Some(branch) = task.git_branch() {
-            let _ = writeln!(out, "    git_branch: {}", branch.as_str());
+            let _ = writeln!(out, "    git_branch: {}", format_yaml_scalar(branch.as_str()));
         }
         if let Some(wt) = task.git_worktree_path() {
-            let _ = writeln!(out, "    git_worktree_path: {}", wt.as_str());
+            let _ = writeln!(out, "    git_worktree_path: {}", format_yaml_scalar(wt.as_str()));
         }
         if let Some(assignee) = task.assignee() {
+            let rendered = format_yaml_scalar(assignee.as_str());
             if rng.chance_percent(35) {
                 let _ = writeln!(out, "    assignee:");
-                let _ = writeln!(out, "      {}", assignee.as_str());
+                let _ = writeln!(out, "      {rendered}");
             } else {
-                let _ = writeln!(out, "    assignee: {}", assignee.as_str());
+                let _ = writeln!(out, "    assignee: {rendered}");
             }
         }
         render_audit_metadata(&mut out, task.depends_on(), task.status(), &mut rng);
@@ -180,6 +181,14 @@ pub fn render_task_graph_yaml(task_graph: &TaskGraph, seed: u64) -> String {
         let _ = writeln!(out, "...");
     }
     out
+}
+
+fn is_yaml_null_token(raw: &str) -> bool {
+    matches!(raw, "" | "~" | "null" | "Null" | "NULL")
+}
+
+fn contains_unicode_line_separator(raw: &str) -> bool {
+    raw.chars().any(|ch| matches!(ch, '\u{0085}' | '\u{2028}' | '\u{2029}'))
 }
 
 fn escape_single_quoted(raw: &str) -> String {
@@ -195,6 +204,9 @@ fn escape_double_quoted(raw: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\u{0085}' => out.push_str("\\u0085"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
             other => out.push(other),
         }
     }
@@ -202,21 +214,34 @@ fn escape_double_quoted(raw: &str) -> String {
 }
 
 fn is_safe_plain_scalar(raw: &str) -> bool {
-    !raw.is_empty()
+    !is_yaml_null_token(raw)
+        && raw != "..."
         && !raw.starts_with([
-            '\'', '"', '|', '>', '[', '{', '&', '*', '!', '?', '-', ':', '#', '%', '@', '`',
+            '\'', '"', '|', '>', '[', ']', '{', '}', ',', '&', '*', '!', '?', '-', ':', '#', '%',
+            '@', '`',
         ])
         && !raw.contains(": ")
+        && !raw.contains(":\t")
         && !raw.contains(" #")
+        && !raw.contains("\t#")
         && !raw.ends_with(':')
-        && !raw.contains('\n')
+        && !raw.contains(['\n', '\r'])
+        && !contains_unicode_line_separator(raw)
+}
+
+fn format_yaml_scalar(raw: &str) -> String {
+    if is_safe_plain_scalar(raw) {
+        raw.to_owned()
+    } else {
+        format!("\"{}\"", escape_double_quoted(raw))
+    }
 }
 
 fn render_task_title(out: &mut String, title: &str, idx: usize, rng: &mut SimRng) {
     let choice = (idx + rng.next_usize_below(4)) % 4;
     if choice == 0 && is_safe_plain_scalar(title) {
         let _ = writeln!(out, "    title: {title}");
-    } else if choice == 1 && !title.contains('\n') {
+    } else if choice == 1 {
         let _ = writeln!(out, "    title: '{}' # single quoted", escape_single_quoted(title));
     } else if choice == 2 {
         let _ = writeln!(out, "    title: \"{}\" # double quoted", escape_double_quoted(title));
@@ -227,6 +252,13 @@ fn render_task_title(out: &mut String, title: &str, idx: usize, rng: &mut SimRng
 }
 
 fn render_task_description(out: &mut String, desc: &str, idx: usize, rng: &mut SimRng) {
+    // Double-quote descriptions containing carriage returns or Unicode line
+    // separators (`U+0085`, `U+2028`, `U+2029`) so raw separators are escaped
+    // cleanly and round-trip equality (`parsed == original`) holds exactly.
+    if desc.contains('\r') || contains_unicode_line_separator(desc) {
+        let _ = writeln!(out, "    description: \"{}\"", escape_double_quoted(desc));
+        return;
+    }
     // Use lossless literal block scalars (`|` / `|-` / `|+` / `|2`) so full
     // `TaskGraph` round-trip equality (`parsed == original`) holds exactly.
     let has_leading_space = desc.lines().next().is_some_and(|l| l.starts_with(' '));
@@ -295,7 +327,7 @@ fn render_audit_metadata(out: &mut String, deps: &[TaskId], status: TaskStatus, 
     {
         let _ = writeln!(out, "    git_prerequisites:");
         if rng.chance_percent(50) {
-            let _ = writeln!(out, "      - id: {}", first_dep.as_str());
+            let _ = writeln!(out, "      - id: {}", format_yaml_scalar(first_dep.as_str()));
             let _ = writeln!(out, "        revision: 0123456789abcdef0123456789abcdef01234567");
             let _ = writeln!(
                 out,
@@ -303,7 +335,7 @@ fn render_audit_metadata(out: &mut String, deps: &[TaskId], status: TaskStatus, 
             );
         } else {
             let _ = writeln!(out, "      -");
-            let _ = writeln!(out, "        id: '{}'", first_dep.as_str());
+            let _ = writeln!(out, "        id: '{}'", escape_single_quoted(first_dep.as_str()));
             let _ = writeln!(out, "        revision: \"0123456789abcdef0123456789abcdef01234567\"");
             let _ =
                 writeln!(out, "        first_consumer: 0123456789abcdef0123456789abcdef01234567");
@@ -326,16 +358,16 @@ fn render_depends_on(out: &mut String, deps: &[TaskId], rng: &mut SimRng) {
             .iter()
             .enumerate()
             .map(|(i, dep)| match i % 3 {
-                0 => dep.as_str().to_owned(),
-                1 => format!("'{}'", dep.as_str()),
-                _ => format!("\"{}\"", dep.as_str()),
+                0 if is_safe_plain_scalar(dep.as_str()) => dep.as_str().to_owned(),
+                1 => format!("'{}'", escape_single_quoted(dep.as_str())),
+                _ => format!("\"{}\"", escape_double_quoted(dep.as_str())),
             })
             .collect();
         let _ = writeln!(out, "    depends_on: [{}]", joined.join(", "));
     } else {
         let _ = writeln!(out, "    depends_on:");
         for dep in deps {
-            let _ = writeln!(out, "      - {}", dep.as_str());
+            let _ = writeln!(out, "      - {}", format_yaml_scalar(dep.as_str()));
         }
     }
 }
@@ -835,6 +867,67 @@ mod tests {
                 assert_ne!(mutated, yaml);
                 let mutated_parsed: Result<symbiote_plan::TaskGraph, _> = mutated.parse();
                 assert!(mutated_parsed.as_ref().is_ok_and(|g| g != &original));
+            }
+        }
+
+        #[test]
+        fn round_trips_null_tokens_and_unicode_line_separators_across_all_fields() {
+            use core::str::FromStr as _;
+            use symbiote_plan::{
+                PlanTask, TaskAssignee, TaskBranch, TaskDescription, TaskGraph, TaskId, TaskStatus,
+                TaskTitle, TaskWorktreePath,
+            };
+
+            let built = (|| -> Option<TaskGraph> {
+                let id_null = TaskId::from_str("null").ok()?;
+                let id_title_null = TaskId::from_str("Null").ok()?;
+                let id_upper_null = TaskId::from_str("NULL").ok()?;
+
+                let t1 = PlanTask::new(
+                    id_null.clone(),
+                    TaskTitle::from_str("null").ok()?,
+                    TaskStatus::Pending,
+                )
+                .with_description(
+                    TaskDescription::from_str("a\u{0085}b\u{2028}c\u{2029}d\r\ne\tf\\\"q").ok()?,
+                )
+                .with_git_branch(TaskBranch::from_str("null").ok()?)
+                .with_git_worktree_path(TaskWorktreePath::from_str("~").ok()?)
+                .with_assignee(TaskAssignee::from_str("NULL").ok()?);
+
+                let t2 = PlanTask::new(
+                    id_title_null.clone(),
+                    TaskTitle::from_str("feat: build # ok").ok()?,
+                    TaskStatus::Active,
+                )
+                .with_description(TaskDescription::from_str("null").ok()?)
+                .with_depends_on(vec![id_null.clone()])
+                .with_git_branch(TaskBranch::from_str("Null").ok()?)
+                .with_git_worktree_path(TaskWorktreePath::from_str("NULL").ok()?)
+                .with_assignee(TaskAssignee::from_str("~").ok()?);
+
+                let t3 =
+                    PlanTask::new(id_upper_null, TaskTitle::from_str("~").ok()?, TaskStatus::Error)
+                        .with_description(TaskDescription::from_str("line1\rline2").ok()?)
+                        .with_depends_on(vec![id_null, id_title_null])
+                        .with_git_branch(TaskBranch::from_str("feat: a # b").ok()?)
+                        .with_git_worktree_path(TaskWorktreePath::from_str("wt/a: b").ok()?)
+                        .with_assignee(TaskAssignee::from_str("user: 1").ok()?);
+
+                TaskGraph::try_new(vec![t1, t2, t3]).ok()
+            })();
+
+            assert!(built.is_some());
+            if let Some(original) = built {
+                for seed in 0u64..32 {
+                    let yaml = super::super::render_task_graph_yaml(&original, seed);
+                    let parsed: Result<TaskGraph, _> = yaml.parse();
+                    assert_eq!(
+                        parsed.as_ref().ok(),
+                        Some(&original),
+                        "round-trip failed for seed {seed}: {parsed:?}\n{yaml}"
+                    );
+                }
             }
         }
     }
