@@ -77,6 +77,10 @@ struct PersistedPlanBindings {
     #[serde(default)]
     worker_mode: CliExecutionMode,
     #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
     base_dir: Option<String>,
     bindings: Vec<PersistedPlanBinding>,
 }
@@ -1327,8 +1331,7 @@ fn execute_fresh_in_memory<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str)
 fn build_persisted_plan_bindings(
     compiled: &CompiledPlan,
     steps: &CompiledStepList,
-    filter: PlanFilterMode,
-    worker_mode: CliExecutionMode,
+    options: &RunPlanOptions,
     base_dir: &WorkingDir,
 ) -> PersistedPlanBindings {
     let bindings = steps
@@ -1353,8 +1356,10 @@ fn build_persisted_plan_bindings(
         })
         .collect();
     PersistedPlanBindings {
-        filter: filter.as_str().to_owned(),
-        worker_mode,
+        filter: options.filter.as_str().to_owned(),
+        worker_mode: options.worker_mode,
+        provider: Some(options.provider.as_str().to_owned()),
+        model: options.model.as_ref().map(|m| m.as_str().to_owned()),
         base_dir: Some(base_dir.as_str().to_owned()),
         bindings,
     }
@@ -1464,7 +1469,47 @@ fn verify_resumed_plan(
             ),
         });
     }
-    if persisted_bindings != *expected_bindings {
+    if let Some(persisted_provider) = persisted_bindings.provider.as_deref()
+        && expected_bindings.provider.as_deref() != Some(persisted_provider)
+    {
+        return Err(AppError::InvalidConfig {
+            field: "provider",
+            detail: format!(
+                "resumed provider `{}` does not match persisted provider `{persisted_provider}` in plan_bindings.json",
+                expected_bindings.provider.as_deref().unwrap_or("<none>"),
+            ),
+        });
+    }
+    if (persisted_bindings.provider.is_some() || persisted_bindings.model.is_some())
+        && persisted_bindings.model != expected_bindings.model
+    {
+        return Err(AppError::InvalidConfig {
+            field: "model",
+            detail: format!(
+                "resumed model `{}` does not match persisted model `{}` in plan_bindings.json",
+                expected_bindings.model.as_deref().unwrap_or("<default>"),
+                persisted_bindings.model.as_deref().unwrap_or("<default>"),
+            ),
+        });
+    }
+    let base_dir_matches = match persisted_bindings.base_dir.as_deref() {
+        Some(persisted_base) => expected_bindings.base_dir.as_deref() == Some(persisted_base),
+        None => {
+            // Backward-compatible legacy `plan_bindings.json` without `base_dir`:
+            // permit resume only when every bound task carries an explicit absolute path.
+            persisted_bindings.bindings.iter().all(|binding| {
+                if binding.kind == PlanStepKind::Task {
+                    binding.working_dir.as_deref().is_some_and(|dir| Path::new(dir).is_absolute())
+                } else {
+                    binding.working_dir.as_deref().is_none_or(|dir| Path::new(dir).is_absolute())
+                }
+            })
+        }
+    };
+    if !base_dir_matches
+        || persisted_bindings.filter != expected_bindings.filter
+        || persisted_bindings.bindings != expected_bindings.bindings
+    {
         return Err(AppError::InvalidConfig {
             field: "plan_path",
             detail: "compiled plan bindings do not match persisted plan_bindings.json; cannot resume drifted plan".to_owned(),
@@ -1729,13 +1774,7 @@ where
         return Ok(PlanExecutionOutput::DryRun(dry_run));
     }
 
-    let persisted_bindings = build_persisted_plan_bindings(
-        &compiled,
-        &steps,
-        options.filter,
-        options.worker_mode,
-        &base_dir,
-    );
+    let persisted_bindings = build_persisted_plan_bindings(&compiled, &steps, options, &base_dir);
     let mut provider_config = build_cli_provider_config(
         options.provider.to_cli_provider_kind(),
         options.model.clone(),
@@ -3418,6 +3457,106 @@ tasks:
                     Err(AppError::InvalidConfig { field: "state_dir", .. })
                 ));
                 assert_eq!(snapshot_dir_contents(&rej_state)?, before_rej);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn resume_enforces_provider_and_model_parity_and_preserves_legacy_absolute_bindings() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("resume-provider-model").ok()?;
+                let plan_path = tmp.write_plan(
+                    "two.yaml",
+                    "tasks:\n- id: T-A\n  title: First\n  status: pending\n- id: T-B\n  title: Second\n  status: pending\n  depends_on:\n  - T-A\n",
+                )?;
+                let state_dir = tmp.state_dir("state")?;
+                let mut fake = FakeProcessRunner::new();
+                fake.push_stdout(agy_ok("a-done"));
+                let mut part1 = base_options(plan_path);
+                part1.state_dir = Some(state_dir);
+                part1.model =
+                    Some(symbiote_adapter_cli::ModelName::try_new("model-a".to_owned()).ok()?);
+                part1.max_ticks = MaxTicks::const_new::<4>();
+                assert_eq!(
+                    execute_plan_with_spawner(
+                        &part1,
+                        ThreadedProcessSpawner::new(fake),
+                        std::thread::sleep,
+                        |_| {},
+                    ),
+                    Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<4>() })
+                );
+
+                // 1. Resuming with a different provider fails closed.
+                let mut bad_provider = part1.clone();
+                bad_provider.resume = ResumeMode::Resume;
+                bad_provider.provider = CliProviderChoice::Codex;
+                bad_provider.max_ticks = MaxTicks::const_new::<32>();
+                assert!(matches!(
+                    execute_plan_with_spawner(
+                        &bad_provider,
+                        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                        |_| {},
+                        |_| {},
+                    ),
+                    Err(AppError::InvalidConfig { field: "provider", .. })
+                ));
+
+                // 2. Resuming with missing or different model fails closed.
+                let mut bad_model_none = part1.clone();
+                bad_model_none.resume = ResumeMode::Resume;
+                bad_model_none.model = None;
+                bad_model_none.max_ticks = MaxTicks::const_new::<32>();
+                assert!(matches!(
+                    execute_plan_with_spawner(
+                        &bad_model_none,
+                        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                        |_| {},
+                        |_| {},
+                    ),
+                    Err(AppError::InvalidConfig { field: "model", .. })
+                ));
+
+                let mut bad_model_other = part1.clone();
+                bad_model_other.resume = ResumeMode::Resume;
+                bad_model_other.model =
+                    Some(symbiote_adapter_cli::ModelName::try_new("model-b".to_owned()).ok()?);
+                bad_model_other.max_ticks = MaxTicks::const_new::<32>();
+                assert!(matches!(
+                    execute_plan_with_spawner(
+                        &bad_model_other,
+                        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                        |_| {},
+                        |_| {},
+                    ),
+                    Err(AppError::InvalidConfig { field: "model", .. })
+                ));
+
+                // 3. Stripping base_dir/provider/model (legacy absolute-path bindings) still resumes cleanly.
+                let bindings_path = tmp.path.join("state/plan_bindings.json");
+                let mut raw_val =
+                    serde_json::from_str::<Value>(&fs::read_to_string(&bindings_path).ok()?)
+                        .ok()?;
+                if let Some(obj) = raw_val.as_object_mut() {
+                    drop(obj.remove("base_dir"));
+                    drop(obj.remove("provider"));
+                    drop(obj.remove("model"));
+                }
+                fs::write(&bindings_path, serde_json::to_vec(&raw_val).ok()?).ok()?;
+
+                let mut legacy_ok = part1;
+                legacy_ok.resume = ResumeMode::Resume;
+                legacy_ok.max_ticks = MaxTicks::const_new::<32>();
+                let mut fake2 = FakeProcessRunner::new();
+                fake2.push_stdout(agy_ok("b-done"));
+                let resumed = execute_plan_with_spawner(
+                    &legacy_ok,
+                    ThreadedProcessSpawner::new(fake2),
+                    std::thread::sleep,
+                    |_| {},
+                );
+                assert!(matches!(resumed, Ok(PlanExecutionOutput::Executed(_))));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
