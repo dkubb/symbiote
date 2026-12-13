@@ -346,9 +346,15 @@ verin::verus! {
             return None;
         }
 
-        #[allow(clippy::bool_to_int_with_if)]
+        #[expect(
+            clippy::bool_to_int_with_if,
+            reason = "Verus exec proof keeps explicit branch instead of usize::from(bool)"
+        )]
         let fork_transitions: usize = if roots > 1 { 1 } else { 0 };
-        #[allow(clippy::bool_to_int_with_if)]
+        #[expect(
+            clippy::bool_to_int_with_if,
+            reason = "Verus exec proof keeps explicit branch instead of usize::from(bool)"
+        )]
         let join_transitions: usize = if leaves > 1 { 1 } else { 0 };
         let fork_places: usize = if roots > 1 { roots } else { 0 };
         let join_places: usize = if leaves > 1 { leaves } else { 0 };
@@ -389,7 +395,10 @@ verin::verus! {
         if task_index >= PETRI_MAX_TRANSITIONS {
             return None;
         }
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "task_index < PETRI_MAX_TRANSITIONS guarantees PLAN_FIRST_TASK_CAP + task_index fits in u16"
+        )]
         Some((PLAN_FIRST_TASK_CAP as usize + task_index) as u16)
     }
 

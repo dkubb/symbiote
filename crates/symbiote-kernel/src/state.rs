@@ -4883,7 +4883,10 @@ mod tests {
                     .map(|accepted| accepted.id())
             }
 
-            #[allow(clippy::too_many_arguments)]
+            #[expect(
+                clippy::too_many_arguments,
+                reason = "test helper forwards all child job creation fields explicitly"
+            )]
             fn run_child_job(
                 state: &mut ExecutionState,
                 contexts: &symbiote_context::ContextStore<u64>,

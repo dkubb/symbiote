@@ -14,7 +14,10 @@ use core::error::Error;
 use vstd::prelude::{Seq, View, nat};
 
 #[cfg(all(feature = "verus", verus_keep_ghost))]
-#[allow(missing_docs)]
+#[allow(
+    missing_docs,
+    reason = "private Verus proof module is compiled only under verus_keep_ghost"
+)]
 mod verus_proofs;
 
 #[cfg(not(all(feature = "verus", verus_keep_ghost)))]

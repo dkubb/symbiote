@@ -84,7 +84,10 @@ pub enum ExpansionAction {
 }
 
 #[cfg(all(feature = "verus", verus_keep_ghost))]
-#[allow(missing_docs)]
+#[allow(
+    missing_docs,
+    reason = "private Verus mirror module duplicates documented enums under verus_keep_ghost"
+)]
 mod verus_types {
     use crate::domain::{FailureKind, JobPhase};
 
