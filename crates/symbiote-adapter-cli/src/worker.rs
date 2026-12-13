@@ -214,15 +214,32 @@ fn diagnostic_from_poll_error(err: &ProcessError) -> CliFailureDiagnostic {
     diagnostic_from_process_error(class, err)
 }
 
-fn record_failure_diagnostic(
-    diagnostics: &mut BTreeMap<JobId, CliFailureDiagnostic>,
-    job: JobId,
-    diagnostic: CliFailureDiagnostic,
-) {
-    if !diagnostics.contains_key(&job) && diagnostics.len() >= MAX_RETAINED_FAILURE_DIAGNOSTICS {
-        drop(diagnostics.pop_first());
+#[derive(Debug, Default)]
+struct FailureDiagnosticCache {
+    entries: BTreeMap<JobId, CliFailureDiagnostic>,
+    order: VecDeque<JobId>,
+}
+
+impl FailureDiagnosticCache {
+    const fn new() -> Self {
+        Self { entries: BTreeMap::new(), order: VecDeque::new() }
     }
-    drop(diagnostics.insert(job, diagnostic));
+
+    fn get(&self, job: JobId) -> Option<&CliFailureDiagnostic> {
+        self.entries.get(&job)
+    }
+
+    fn record(&mut self, job: JobId, diagnostic: CliFailureDiagnostic) {
+        if self.entries.contains_key(&job) {
+            self.order.retain(|existing| *existing != job);
+        } else if self.entries.len() >= MAX_RETAINED_FAILURE_DIAGNOSTICS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            drop(self.entries.remove(&oldest));
+        }
+        self.order.push_back(job);
+        drop(self.entries.insert(job, diagnostic));
+    }
 }
 
 enum PreparedCliJob {
@@ -353,7 +370,7 @@ pub struct CliWorkerPort<R> {
     reports: VecDeque<WorkerReport<String>>,
     unacked_report: Option<WorkerReport<String>>,
     cancelled: BTreeSet<JobId>,
-    failure_diagnostics: BTreeMap<JobId, CliFailureDiagnostic>,
+    failure_diagnostics: FailureDiagnosticCache,
 }
 
 impl<R> CliWorkerPort<R> {
@@ -370,7 +387,7 @@ impl<R> CliWorkerPort<R> {
             reports: VecDeque::new(),
             unacked_report: None,
             cancelled: BTreeSet::new(),
-            failure_diagnostics: BTreeMap::new(),
+            failure_diagnostics: FailureDiagnosticCache::new(),
         }
     }
 
@@ -439,7 +456,7 @@ impl<R> CliWorkerPort<R> {
     #[inline]
     #[must_use]
     pub fn failure_diagnostic(&self, job: JobId) -> Option<&CliFailureDiagnostic> {
-        self.failure_diagnostics.get(&job)
+        self.failure_diagnostics.get(job)
     }
 }
 
@@ -452,7 +469,7 @@ impl<R: ProcessRunner> CliWorkerPort<R> {
             Ok(PreparedCliJob::Command(spec)) => spec,
             Err(diag) => {
                 let reason = diag.reason();
-                record_failure_diagnostic(&mut self.failure_diagnostics, job.job_id, diag);
+                self.failure_diagnostics.record(job.job_id, diag);
                 return WorkerReport::Failed { job: job.job_id, reason };
             }
         };
@@ -462,14 +479,14 @@ impl<R: ProcessRunner> CliWorkerPort<R> {
             Err(err) => {
                 let diag = diagnostic_from_process_error(CliFailureClass::SpawnFailed, &err);
                 let reason = diag.reason();
-                record_failure_diagnostic(&mut self.failure_diagnostics, job.job_id, diag);
+                self.failure_diagnostics.record(job.job_id, diag);
                 return WorkerReport::Failed { job: job.job_id, reason };
             }
         };
 
         let (report, diagnostic) = translate_cli_output(self.config.provider, job.job_id, &output);
         if let Some(diag) = diagnostic {
-            record_failure_diagnostic(&mut self.failure_diagnostics, job.job_id, diag);
+            self.failure_diagnostics.record(job.job_id, diag);
         }
         report
     }
@@ -496,8 +513,7 @@ impl<R: ProcessRunner> WorkerPort<String> for CliWorkerPort<R> {
 
         let job = self.pending.pop_front()?;
         if self.cancelled.remove(&job.job_id) {
-            record_failure_diagnostic(
-                &mut self.failure_diagnostics,
+            self.failure_diagnostics.record(
                 job.job_id,
                 CliFailureDiagnostic::new(CliFailureClass::Cancelled, None, None),
             );
@@ -592,7 +608,7 @@ pub struct ConcurrentCliWorkerPort<S: ProcessSpawner> {
     in_flight: BTreeMap<JobId, InFlightCliJob<S::Handle>>,
     reports: VecDeque<WorkerReport<String>>,
     unacked_report: Option<WorkerReport<String>>,
-    failure_diagnostics: BTreeMap<JobId, CliFailureDiagnostic>,
+    failure_diagnostics: FailureDiagnosticCache,
 }
 
 impl<S: ProcessSpawner> ConcurrentCliWorkerPort<S> {
@@ -608,7 +624,7 @@ impl<S: ProcessSpawner> ConcurrentCliWorkerPort<S> {
             in_flight: BTreeMap::new(),
             reports: VecDeque::new(),
             unacked_report: None,
-            failure_diagnostics: BTreeMap::new(),
+            failure_diagnostics: FailureDiagnosticCache::new(),
         }
     }
 
@@ -677,7 +693,7 @@ impl<S: ProcessSpawner> ConcurrentCliWorkerPort<S> {
     #[inline]
     #[must_use]
     pub fn failure_diagnostic(&self, job: JobId) -> Option<&CliFailureDiagnostic> {
-        self.failure_diagnostics.get(&job)
+        self.failure_diagnostics.get(job)
     }
 }
 
@@ -734,11 +750,8 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
             return;
         }
         drop(self.in_flight.remove(&job));
-        record_failure_diagnostic(
-            &mut self.failure_diagnostics,
-            job,
-            CliFailureDiagnostic::new(CliFailureClass::Cancelled, None, None),
-        );
+        self.failure_diagnostics
+            .record(job, CliFailureDiagnostic::new(CliFailureClass::Cancelled, None, None));
         self.reports.push_back(WorkerReport::CancelAcknowledged { job });
         self.reports.push_back(WorkerReport::Failed { job, reason: FailureKind::Cancelled });
     }
@@ -822,7 +835,7 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
         if let Some(done) = completed {
             drop(self.in_flight.remove(&done.job_id));
             if let Some(diag) = done.diagnostic {
-                record_failure_diagnostic(&mut self.failure_diagnostics, done.job_id, diag);
+                self.failure_diagnostics.record(done.job_id, diag);
             }
             if let Some(next_report) = done.follow_up {
                 self.reports.push_back(next_report);
@@ -1401,6 +1414,102 @@ mod tests {
                         .failure_diagnostic(JobId::const_new::<41>())
                         .map(CliFailureDiagnostic::class),
                     Some(CliFailureClass::UnroutedJob)
+                );
+            }
+
+            #[test]
+            fn evicts_failure_diagnostics_in_fifo_order_not_lowest_job_id() {
+                let huge = "x".repeat(crate::provider::MAX_PROMPT_BYTES + 16);
+                let mut sync_port =
+                    CliWorkerPort::new(CliProviderConfig::agy(), FakeProcessRunner::new(), vec![]);
+                let mut conc_port = ConcurrentCliWorkerPort::from_runner(
+                    CliProviderConfig::agy(),
+                    FakeProcessRunner::new(),
+                    vec![],
+                );
+
+                // Record 2..=256 (255 entries), then 1 (256th), then 257 (257th -> evicts 2).
+                let sequence: Vec<u64> = (2u64..=256).chain([1u64, 257u64]).collect();
+                for raw in sequence {
+                    if let Ok(job_id) = JobId::try_new(raw) {
+                        let job =
+                            make_job(job_id, CapabilityId::const_new::<1>(), vec![huge.as_str()]);
+                        assert_eq!(sync_port.dispatch(job.clone()), Ok(()));
+                        drop(sync_port.poll_report());
+                        drop(sync_port.poll_report());
+
+                        assert_eq!(conc_port.dispatch(job), Ok(()));
+                        drop(conc_port.poll_report());
+                        drop(conc_port.poll_report());
+                    }
+                }
+
+                // Oldest recorded JobId (2) must be evicted while later-recorded JobId (1) survives.
+                assert_eq!(sync_port.failure_diagnostic(JobId::const_new::<2>()), None);
+                assert_eq!(
+                    sync_port
+                        .failure_diagnostic(JobId::const_new::<1>())
+                        .map(CliFailureDiagnostic::class),
+                    Some(CliFailureClass::PromptTooLarge)
+                );
+                assert_eq!(
+                    sync_port
+                        .failure_diagnostic(JobId::const_new::<3>())
+                        .map(CliFailureDiagnostic::class),
+                    Some(CliFailureClass::PromptTooLarge)
+                );
+                assert_eq!(
+                    sync_port
+                        .failure_diagnostic(JobId::const_new::<257>())
+                        .map(CliFailureDiagnostic::class),
+                    Some(CliFailureClass::PromptTooLarge)
+                );
+
+                assert_eq!(conc_port.failure_diagnostic(JobId::const_new::<2>()), None);
+                assert_eq!(
+                    conc_port
+                        .failure_diagnostic(JobId::const_new::<1>())
+                        .map(CliFailureDiagnostic::class),
+                    Some(CliFailureClass::PromptTooLarge)
+                );
+                assert_eq!(
+                    conc_port
+                        .failure_diagnostic(JobId::const_new::<3>())
+                        .map(CliFailureDiagnostic::class),
+                    Some(CliFailureClass::PromptTooLarge)
+                );
+                assert_eq!(
+                    conc_port
+                        .failure_diagnostic(JobId::const_new::<257>())
+                        .map(CliFailureDiagnostic::class),
+                    Some(CliFailureClass::PromptTooLarge)
+                );
+
+                // Re-recording JobId 3 refreshes its recency so 4 becomes oldest next.
+                let refresh_job = make_job(
+                    JobId::const_new::<3>(),
+                    CapabilityId::const_new::<1>(),
+                    vec![huge.as_str()],
+                );
+                assert_eq!(sync_port.dispatch(refresh_job), Ok(()));
+                drop(sync_port.poll_report());
+                drop(sync_port.poll_report());
+
+                let next_job = make_job(
+                    JobId::const_new::<258>(),
+                    CapabilityId::const_new::<1>(),
+                    vec![huge.as_str()],
+                );
+                assert_eq!(sync_port.dispatch(next_job), Ok(()));
+                drop(sync_port.poll_report());
+                drop(sync_port.poll_report());
+
+                assert_eq!(sync_port.failure_diagnostic(JobId::const_new::<4>()), None);
+                assert_eq!(
+                    sync_port
+                        .failure_diagnostic(JobId::const_new::<3>())
+                        .map(CliFailureDiagnostic::class),
+                    Some(CliFailureClass::PromptTooLarge)
                 );
             }
 
