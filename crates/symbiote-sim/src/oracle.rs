@@ -785,13 +785,13 @@ mod tests {
                     },
                 ),
                 (1, 2, create_cmd(ROOT_SCOPE_ID, j1, TransitionId::const_new::<1>(), vec![0])),
-                (1, 3, Command::SubmitJob { job: j1 }),
+                (1, 3, Command::SubmitJob { job: j1, deadline_epoch_ms: None }),
                 (2, 1, Command::MarkRunning { job: j1 }),
                 (2, 2, succeed_cmd(j1, ctx, tag, None)),
                 (1, 4, create_cmd(ROOT_SCOPE_ID, j2, TransitionId::const_new::<2>(), vec![0])),
                 (1, 5, create_cmd(ROOT_SCOPE_ID, j3, TransitionId::const_new::<3>(), vec![0])),
-                (1, 6, Command::SubmitJob { job: j2 }),
-                (1, 7, Command::SubmitJob { job: j3 }),
+                (1, 6, Command::SubmitJob { job: j2, deadline_epoch_ms: None }),
+                (1, 7, Command::SubmitJob { job: j3, deadline_epoch_ms: None }),
                 (1, 8, Command::RequestCancel { job: j3 }),
                 (2, 3, Command::MarkRunning { job: j2 }),
                 (2, 4, Command::MarkRunning { job: j3 }),
@@ -799,7 +799,7 @@ mod tests {
                 (2, 5, succeed_cmd(j2, ctx, tag, None)),
                 (2, 6, succeed_cmd(j3, ctx, tag, None)),
                 (1, 10, create_cmd(ROOT_SCOPE_ID, j4, TransitionId::const_new::<4>(), vec![0, 0])),
-                (1, 11, Command::SubmitJob { job: j4 }),
+                (1, 11, Command::SubmitJob { job: j4, deadline_epoch_ms: None }),
                 (2, 7, Command::MarkRunning { job: j4 }),
                 (2, 8, succeed_cmd(j4, ctx, tag, None)),
             ])
@@ -863,7 +863,7 @@ mod tests {
                 },
             ),
             (1, 3, create_cmd(c_scope, j1, TransitionId::const_new::<1>(), vec![0])),
-            (1, 4, Command::SubmitJob { job: j1 }),
+            (1, 4, Command::SubmitJob { job: j1, deadline_epoch_ms: None }),
             (2, 1, Command::MarkInDoubt { job: j1 }),
             (
                 2,
@@ -874,12 +874,12 @@ mod tests {
                 ),
             ),
             (1, 5, Command::RetryJob { superseded: j1, replacement: j2, evidence_event: evid_id }),
-            (1, 6, Command::SubmitJob { job: j2 }),
+            (1, 6, Command::SubmitJob { job: j2, deadline_epoch_ms: None }),
             (2, 3, Command::MarkRunning { job: j2 }),
             (2, 4, succeed_cmd(j2, ctx, tag, Some(e1))),
             (1, 7, splice_cmd(c_scope, succ_j2, RevisionId::const_new::<2>())),
             (1, 8, create_cmd(c_scope, j3, TransitionId::const_new::<2>(), vec![0])),
-            (1, 9, Command::SubmitJob { job: j3 }),
+            (1, 9, Command::SubmitJob { job: j3, deadline_epoch_ms: None }),
             (2, 5, Command::MarkInDoubt { job: j3 }),
             (
                 2,
@@ -893,7 +893,7 @@ mod tests {
             (2, 8, succeed_cmd(j3, ctx, tag, Some(e2))),
             (1, 10, splice_cmd(c_scope, succ_j3, RevisionId::const_new::<3>())),
             (1, 11, create_cmd(c_scope, j4, TransitionId::const_new::<3>(), vec![0])),
-            (1, 12, Command::SubmitJob { job: j4 }),
+            (1, 12, Command::SubmitJob { job: j4, deadline_epoch_ms: None }),
             (2, 9, Command::MarkInDoubt { job: j4 }),
             (
                 2,
@@ -981,7 +981,10 @@ mod tests {
                 state
                     .apply(Proposal::new(
                         EventId::try_new(1, 3).ok()?,
-                        Command::SubmitJob { job: JobId::const_new::<1>() },
+                        Command::SubmitJob {
+                            job: JobId::const_new::<1>(),
+                            deadline_epoch_ms: None,
+                        },
                     ))
                     .ok()?,
             );
@@ -1092,7 +1095,10 @@ mod tests {
                         state
                             .apply(Proposal::new(
                                 eid,
-                                Command::SubmitJob { job: JobId::const_new::<2>() },
+                                Command::SubmitJob {
+                                    job: JobId::const_new::<2>(),
+                                    deadline_epoch_ms: None
+                                },
                             ))
                             .is_ok()
                     );
@@ -1299,6 +1305,7 @@ mod tests {
                         cancel_requested: false,
                         input_tokens: Vec::new(),
                         causal_depth: CausalDepth::ZERO,
+                        deadline_epoch_ms: None,
                     };
 
                     assert_field_mismatch(&base, "session_id", |fp| fp.session_id = None);
@@ -1400,7 +1407,7 @@ mod tests {
                             selected_indices: vec![0],
                         },
                     ),
-                    (1, 3, Command::SubmitJob { job: j1 }),
+                    (1, 3, Command::SubmitJob { job: j1, deadline_epoch_ms: None }),
                     (2, 1, Command::MarkRunning { job: j1 }),
                     (
                         2,
@@ -1432,8 +1439,8 @@ mod tests {
                             selected_indices: vec![0],
                         },
                     ),
-                    (1, 6, Command::SubmitJob { job: j2 }),
-                    (1, 7, Command::SubmitJob { job: j3 }),
+                    (1, 6, Command::SubmitJob { job: j2, deadline_epoch_ms: None }),
+                    (1, 7, Command::SubmitJob { job: j3, deadline_epoch_ms: None }),
                 ])
             });
             let checked = state.map(|st| {
@@ -1641,11 +1648,11 @@ mod tests {
                             },
                         ),
                         (1, 3, create_cmd(c_scope, j1, TransitionId::const_new::<1>(), vec![0])),
-                        (1, 4, Command::SubmitJob { job: j1 }),
+                        (1, 4, Command::SubmitJob { job: j1, deadline_epoch_ms: None }),
                         (2, 1, Command::MarkRunning { job: j1 }),
                         (2, 2, succeed_cmd(j1, ctx, tag, None)),
                         (1, 5, create_cmd(c_scope, j2, TransitionId::const_new::<2>(), vec![0])),
-                        (1, 6, Command::SubmitJob { job: j2 }),
+                        (1, 6, Command::SubmitJob { job: j2, deadline_epoch_ms: None }),
                         (2, 3, Command::MarkRunning { job: j2 }),
                         (2, 4, succeed_cmd(j2, ctx, tag, None)),
                         (1, 7, create_cmd(c_scope, j3, TransitionId::const_new::<3>(), vec![0])),
@@ -1706,11 +1713,11 @@ mod tests {
                             },
                         ),
                         (1, 3, create_cmd(c_scope, j1, TransitionId::const_new::<1>(), vec![0])),
-                        (1, 4, Command::SubmitJob { job: j1 }),
+                        (1, 4, Command::SubmitJob { job: j1, deadline_epoch_ms: None }),
                         (2, 1, Command::MarkRunning { job: j1 }),
                         (2, 2, succeed_cmd(j1, ctx, tag, None)),
                         (1, 5, create_cmd(c_scope, j2, TransitionId::const_new::<2>(), vec![0])),
-                        (1, 6, Command::SubmitJob { job: j2 }),
+                        (1, 6, Command::SubmitJob { job: j2, deadline_epoch_ms: None }),
                         (2, 3, Command::MarkRunning { job: j2 }),
                         (2, 4, succeed_cmd(j2, ctx, tag, None)),
                         (
@@ -1783,16 +1790,16 @@ mod tests {
                             },
                         ),
                         (1, 3, create_cmd(c_scope, j1, TransitionId::const_new::<1>(), vec![0])),
-                        (1, 4, Command::SubmitJob { job: j1 }),
+                        (1, 4, Command::SubmitJob { job: j1, deadline_epoch_ms: None }),
                         (2, 1, Command::MarkRunning { job: j1 }),
                         (2, 2, succeed_cmd(j1, ctx, tag, None)),
                         (1, 5, create_cmd(c_scope, j2, TransitionId::const_new::<2>(), vec![0])),
                         (1, 6, create_cmd(c_scope, j3, TransitionId::const_new::<3>(), vec![0])),
-                        (1, 7, Command::SubmitJob { job: j3 }),
+                        (1, 7, Command::SubmitJob { job: j3, deadline_epoch_ms: None }),
                         (2, 3, Command::MarkRunning { job: j3 }),
                         (2, 4, succeed_cmd(j3, ctx, tag, Some(exp))),
                         (1, 8, splice_cmd(c_scope, succ_j3, RevisionId::const_new::<2>())),
-                        (1, 9, Command::SubmitJob { job: j2 }),
+                        (1, 9, Command::SubmitJob { job: j2, deadline_epoch_ms: None }),
                         (2, 5, Command::MarkRunning { job: j2 }),
                         (2, 6, succeed_cmd(j2, ctx, tag, None)),
                         (
@@ -1849,7 +1856,7 @@ mod tests {
                             2,
                             create_cmd(ROOT_SCOPE_ID, j1, TransitionId::const_new::<1>(), vec![0]),
                         ),
-                        (1, 3, Command::SubmitJob { job: j1 }),
+                        (1, 3, Command::SubmitJob { job: j1, deadline_epoch_ms: None }),
                         (2, 1, Command::MarkRunning { job: j1 }),
                         (2, 2, succeed_cmd(j1, ctx, tag, None)),
                         (
@@ -1857,7 +1864,7 @@ mod tests {
                             1,
                             create_cmd(ROOT_SCOPE_ID, j2, TransitionId::const_new::<2>(), vec![0]),
                         ),
-                        (1, 4, Command::SubmitJob { job: j2 }),
+                        (1, 4, Command::SubmitJob { job: j2, deadline_epoch_ms: None }),
                         (2, 3, Command::MarkRunning { job: j2 }),
                         (2, 4, succeed_cmd(j2, ctx, tag, Some(exp))),
                         (
@@ -1954,7 +1961,7 @@ mod tests {
                             2,
                             create_cmd(ROOT_SCOPE_ID, j1, TransitionId::const_new::<1>(), vec![0]),
                         ),
-                        (1, 3, Command::SubmitJob { job: j1 }),
+                        (1, 3, Command::SubmitJob { job: j1, deadline_epoch_ms: None }),
                         (2, 1, Command::MarkRunning { job: j1 }),
                         (2, 2, succeed_cmd(j1, ctx, tag, None)),
                         (
@@ -1962,7 +1969,7 @@ mod tests {
                             1,
                             create_cmd(ROOT_SCOPE_ID, j2, TransitionId::const_new::<2>(), vec![0]),
                         ),
-                        (1, 4, Command::SubmitJob { job: j2 }),
+                        (1, 4, Command::SubmitJob { job: j2, deadline_epoch_ms: None }),
                         (2, 3, Command::MarkRunning { job: j2 }),
                         (2, 4, succeed_cmd(j2, ctx, tag, Some(exp))),
                         (
@@ -2054,7 +2061,7 @@ mod tests {
                             2,
                             create_cmd(ROOT_SCOPE_ID, j1, TransitionId::const_new::<1>(), vec![0]),
                         ),
-                        (1, 3, Command::SubmitJob { job: j1 }),
+                        (1, 3, Command::SubmitJob { job: j1, deadline_epoch_ms: None }),
                         (2, 1, Command::ReportFailure { job: j1, reason: FailureKind::TimedOut }),
                         (
                             2,
@@ -2145,7 +2152,7 @@ mod tests {
                             2,
                             create_cmd(ROOT_SCOPE_ID, j1, TransitionId::const_new::<1>(), vec![0]),
                         ),
-                        (1, 3, Command::SubmitJob { job: j1 }),
+                        (1, 3, Command::SubmitJob { job: j1, deadline_epoch_ms: None }),
                         (2, 1, Command::MarkRunning { job: j1 }),
                         (2, 2, succeed_cmd(j1, ctx, tag, None)),
                         (
@@ -2158,8 +2165,8 @@ mod tests {
                             5,
                             create_cmd(ROOT_SCOPE_ID, j3, TransitionId::const_new::<3>(), vec![0]),
                         ),
-                        (1, 6, Command::SubmitJob { job: j2 }),
-                        (1, 7, Command::SubmitJob { job: j3 }),
+                        (1, 6, Command::SubmitJob { job: j2, deadline_epoch_ms: None }),
+                        (1, 7, Command::SubmitJob { job: j3, deadline_epoch_ms: None }),
                         (2, 3, Command::MarkRunning { job: j2 }),
                         (2, 4, succeed_cmd(j2, ctx, tag, Some(exp_a))),
                         (2, 5, Command::MarkRunning { job: j3 }),
@@ -2227,7 +2234,7 @@ mod tests {
                             2,
                             create_cmd(ROOT_SCOPE_ID, j1, TransitionId::const_new::<1>(), vec![0]),
                         ),
-                        (1, 3, Command::SubmitJob { job: j1 }),
+                        (1, 3, Command::SubmitJob { job: j1, deadline_epoch_ms: None }),
                         (2, 1, Command::MarkRunning { job: j1 }),
                         (2, 2, succeed_cmd(j1, ctx, tag, None)),
                         (
@@ -2245,9 +2252,9 @@ mod tests {
                             6,
                             create_cmd(ROOT_SCOPE_ID, j4, TransitionId::const_new::<4>(), vec![0]),
                         ),
-                        (1, 7, Command::SubmitJob { job: j2 }),
-                        (1, 8, Command::SubmitJob { job: j3 }),
-                        (1, 9, Command::SubmitJob { job: j4 }),
+                        (1, 7, Command::SubmitJob { job: j2, deadline_epoch_ms: None }),
+                        (1, 8, Command::SubmitJob { job: j3, deadline_epoch_ms: None }),
+                        (1, 9, Command::SubmitJob { job: j4, deadline_epoch_ms: None }),
                         (2, 3, Command::MarkRunning { job: j2 }),
                         (2, 4, succeed_cmd(j2, ctx, tag, Some(ov1))),
                         (2, 5, Command::MarkRunning { job: j3 }),
@@ -2398,7 +2405,7 @@ mod tests {
                             2,
                             create_cmd(ROOT_SCOPE_ID, j1, TransitionId::const_new::<1>(), vec![0]),
                         ),
-                        (1, 3, Command::SubmitJob { job: j1 }),
+                        (1, 3, Command::SubmitJob { job: j1, deadline_epoch_ms: None }),
                         (2, 1, Command::MarkRunning { job: j1 }),
                         (2, 2, succeed_cmd(j1, ctx1, tag1, None)),
                         (
@@ -2411,8 +2418,8 @@ mod tests {
                             5,
                             create_cmd(ROOT_SCOPE_ID, j3, TransitionId::const_new::<3>(), vec![0]),
                         ),
-                        (1, 6, Command::SubmitJob { job: j2 }),
-                        (1, 7, Command::SubmitJob { job: j3 }),
+                        (1, 6, Command::SubmitJob { job: j2, deadline_epoch_ms: None }),
+                        (1, 7, Command::SubmitJob { job: j3, deadline_epoch_ms: None }),
                         (2, 3, Command::MarkRunning { job: j2 }),
                         (3, 1, Command::MarkRunning { job: j3 }),
                         (2, 4, succeed_cmd(j2, ctx1, tag1, None)),
@@ -2479,7 +2486,7 @@ mod tests {
                             2,
                             create_cmd(ROOT_SCOPE_ID, j1, TransitionId::const_new::<1>(), vec![0]),
                         ),
-                        (1, 3, Command::SubmitJob { job: j1 }),
+                        (1, 3, Command::SubmitJob { job: j1, deadline_epoch_ms: None }),
                         (2, 1, Command::MarkRunning { job: j1 }),
                         (2, 2, succeed_cmd(j1, ctx1, tag1, None)),
                         (
@@ -2492,8 +2499,8 @@ mod tests {
                             5,
                             create_cmd(ROOT_SCOPE_ID, j3, TransitionId::const_new::<3>(), vec![0]),
                         ),
-                        (1, 6, Command::SubmitJob { job: j2 }),
-                        (1, 7, Command::SubmitJob { job: j3 }),
+                        (1, 6, Command::SubmitJob { job: j2, deadline_epoch_ms: None }),
+                        (1, 7, Command::SubmitJob { job: j3, deadline_epoch_ms: None }),
                         (2, 3, Command::MarkRunning { job: j2 }),
                         (3, 1, Command::MarkRunning { job: j3 }),
                         (2, 4, succeed_cmd(j2, ctx1, tag1, None)),
@@ -2569,13 +2576,13 @@ mod tests {
                             },
                         ),
                         (1, 3, create_cmd(c_scope, j1, TransitionId::const_new::<1>(), vec![0])),
-                        (1, 4, Command::SubmitJob { job: j1 }),
+                        (1, 4, Command::SubmitJob { job: j1, deadline_epoch_ms: None }),
                         (2, 1, Command::MarkRunning { job: j1 }),
                         (2, 2, succeed_cmd(j1, ctx1, tag1, None)),
                         (1, 5, create_cmd(c_scope, j2, TransitionId::const_new::<2>(), vec![0])),
                         (1, 6, create_cmd(c_scope, j3, TransitionId::const_new::<3>(), vec![0])),
-                        (1, 7, Command::SubmitJob { job: j2 }),
-                        (1, 8, Command::SubmitJob { job: j3 }),
+                        (1, 7, Command::SubmitJob { job: j2, deadline_epoch_ms: None }),
+                        (1, 8, Command::SubmitJob { job: j3, deadline_epoch_ms: None }),
                         (2, 3, Command::MarkRunning { job: j2 }),
                         (3, 1, Command::MarkRunning { job: j3 }),
                         (2, 4, succeed_cmd(j2, ctx1, tag1, None)),
@@ -2642,7 +2649,7 @@ mod tests {
                             2,
                             create_cmd(ROOT_SCOPE_ID, j1, TransitionId::const_new::<1>(), vec![0]),
                         ),
-                        (1, 3, Command::SubmitJob { job: j1 }),
+                        (1, 3, Command::SubmitJob { job: j1, deadline_epoch_ms: None }),
                         (2, 1, Command::MarkRunning { job: j1 }),
                         (2, 2, succeed_cmd(j1, ctx1, entry_tag, None)),
                         (
@@ -2655,8 +2662,8 @@ mod tests {
                             5,
                             create_cmd(ROOT_SCOPE_ID, j3, TransitionId::const_new::<3>(), vec![0]),
                         ),
-                        (1, 6, Command::SubmitJob { job: j2 }),
-                        (1, 7, Command::SubmitJob { job: j3 }),
+                        (1, 6, Command::SubmitJob { job: j2, deadline_epoch_ms: None }),
+                        (1, 7, Command::SubmitJob { job: j3, deadline_epoch_ms: None }),
                         (2, 3, Command::MarkRunning { job: j2 }),
                         (3, 1, Command::MarkRunning { job: j3 }),
                         (2, 4, succeed_cmd(j2, ctx1, unmatched_a, None)),
@@ -2802,16 +2809,16 @@ mod tests {
                     (1, 1, start),
                     (1, 2, enter),
                     (1, 3, create_cmd(c_scope, j1, TransitionId::const_new::<1>(), vec![0])),
-                    (1, 4, Command::SubmitJob { job: j1 }),
+                    (1, 4, Command::SubmitJob { job: j1, deadline_epoch_ms: None }),
                     (2, 1, Command::MarkRunning { job: j1 }),
                     (2, 2, succeed_cmd(j1, ctx, tag, None)),
                     // Two genuinely divergent branches: 129 + 128 = 257 > MAX_CONTEXT_ITEMS.
                     (1, 5, create_cmd(c_scope, j5, TransitionId::const_new::<6>(), vec![0])),
-                    (1, 6, Command::SubmitJob { job: j5 }),
+                    (1, 6, Command::SubmitJob { job: j5, deadline_epoch_ms: None }),
                     (2, 3, Command::MarkRunning { job: j5 }),
                     (2, 4, succeed_cmd(j5, ctx_left, tag, None)),
                     (1, 7, create_cmd(c_scope, j4, TransitionId::const_new::<5>(), vec![0])),
-                    (1, 8, Command::SubmitJob { job: j4 }),
+                    (1, 8, Command::SubmitJob { job: j4, deadline_epoch_ms: None }),
                     (2, 5, Command::MarkRunning { job: j4 }),
                     (2, 6, succeed_cmd(j4, ctx_right, tag, None)),
                     // Interleave CompositeExited, CompositeEntryRejected, JobCreated, and SpliceAdmitted
@@ -2820,7 +2827,7 @@ mod tests {
                     (1, 10, reject),
                     (1, 11, create_cmd(c_scope, j3, TransitionId::const_new::<4>(), vec![0])),
                     (1, 12, create_cmd(c_scope, j2, TransitionId::const_new::<2>(), vec![0])),
-                    (1, 13, Command::SubmitJob { job: j2 }),
+                    (1, 13, Command::SubmitJob { job: j2, deadline_epoch_ms: None }),
                     (2, 7, Command::MarkRunning { job: j2 }),
                     (2, 8, succeed_cmd(j2, ctx, tag, Some(splice_wf))),
                     (1, 14, splice_cmd(c_scope, splice_source, RevisionId::const_new::<2>())),
@@ -2895,7 +2902,7 @@ mod tests {
                             selected_indices: vec![0],
                         },
                     ),
-                    (1, 3, Command::SubmitJob { job }),
+                    (1, 3, Command::SubmitJob { job, deadline_epoch_ms: None }),
                     (2, 1, Command::MarkInDoubt { job }),
                     (2, evidence_seq, Command::RecordRetryEvidence { job, evidence }),
                 ] {
@@ -3067,7 +3074,7 @@ mod proptests {
                             transition: TransitionId::const_new::<1>(),
                             selected_indices: vec![0],
                         }),
-                        (1, 3, Command::SubmitJob { job: JobId::const_new::<1>() }),
+                        (1, 3, Command::SubmitJob { job: JobId::const_new::<1>() , deadline_epoch_ms: None }),
                         (2, 1, Command::MarkRunning { job: JobId::const_new::<1>() }),
                         (2, 2, Command::ReportSuccess {
                             job: JobId::const_new::<1>(),
@@ -3222,7 +3229,7 @@ mod proptests {
                         )));
                         drop(state.apply(Proposal::new(
                             e3,
-                            Command::SubmitJob { job: JobId::const_new::<1>() },
+                            Command::SubmitJob { job: JobId::const_new::<1>() , deadline_epoch_ms: None },
                         )));
                         drop(state.apply(Proposal::new(
                             e4,

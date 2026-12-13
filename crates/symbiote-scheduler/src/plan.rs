@@ -579,7 +579,7 @@ mod test_support {
                     transition: TransitionId::const_new::<1>(),
                     selected_indices: vec![0],
                 },
-                Command::SubmitJob { job: JobId::const_new::<1>() },
+                Command::SubmitJob { job: JobId::const_new::<1>(), deadline_epoch_ms: None },
                 Command::MarkRunning { job: JobId::const_new::<1>() },
                 Command::ReportSuccess {
                     job: JobId::const_new::<1>(),
@@ -603,7 +603,7 @@ mod test_support {
             }
             for idx in 0..submit_count.min(branches) {
                 let job = JobId::try_new((idx as u64) + 2).unwrap_or(JobId::const_new::<2>());
-                cmds.push(Command::SubmitJob { job });
+                cmds.push(Command::SubmitJob { job, deadline_epoch_ms: None });
             }
             apply_all(cmds)
         })
@@ -724,7 +724,7 @@ mod test_support {
                         transition: TransitionId::const_new::<1>(),
                         selected_indices: vec![0],
                     },
-                    Command::SubmitJob { job: JobId::const_new::<1>() },
+                    Command::SubmitJob { job: JobId::const_new::<1>(), deadline_epoch_ms: None },
                     Command::MarkRunning { job: JobId::const_new::<1>() },
                     Command::ReportSuccess {
                         job: JobId::const_new::<1>(),
@@ -750,7 +750,10 @@ mod test_support {
                             transition: TransitionId::const_new::<1>(),
                             selected_indices: vec![0],
                         },
-                        Command::SubmitJob { job: JobId::const_new::<1>() },
+                        Command::SubmitJob {
+                            job: JobId::const_new::<1>(),
+                            deadline_epoch_ms: None,
+                        },
                         Command::MarkRunning { job: JobId::const_new::<1>() },
                         Command::ReportSuccess {
                             job: JobId::const_new::<1>(),
@@ -828,7 +831,7 @@ mod test_support {
                 transition: TransitionId::const_new::<1>(),
                 selected_indices: vec![0],
             },
-            Command::SubmitJob { job: start_job },
+            Command::SubmitJob { job: start_job, deadline_epoch_ms: None },
             Command::MarkRunning { job: start_job },
             Command::ReportSuccess {
                 job: start_job,
@@ -852,7 +855,7 @@ mod test_support {
                     transition: TransitionId::const_new::<2>(),
                     selected_indices: vec![0],
                 },
-                Command::SubmitJob { job: gen_job },
+                Command::SubmitJob { job: gen_job, deadline_epoch_ms: None },
                 Command::MarkRunning { job: gen_job },
                 Command::ReportSuccess {
                     job: gen_job,
@@ -880,7 +883,7 @@ mod test_support {
                 created_work += 1;
             }
         }
-        apply_cmd(Command::SubmitJob { job: first_work_job? })?;
+        apply_cmd(Command::SubmitJob { job: first_work_job?, deadline_epoch_ms: None })?;
         Some(state)
     }
 }
@@ -1268,7 +1271,7 @@ mod tests {
                         transition: TransitionId::const_new::<1>(),
                         selected_indices: vec![0],
                     },
-                    Command::SubmitJob { job: JobId::const_new::<1>() },
+                    Command::SubmitJob { job: JobId::const_new::<1>(), deadline_epoch_ms: None },
                     Command::MarkRunning { job: JobId::const_new::<1>() },
                     Command::ReportSuccess {
                         job: JobId::const_new::<1>(),
@@ -1290,7 +1293,10 @@ mod tests {
                             transition: TransitionId::const_new::<3>(),
                             selected_indices: vec![0],
                         },
-                        Command::SubmitJob { job: JobId::const_new::<2>() },
+                        Command::SubmitJob {
+                            job: JobId::const_new::<2>(),
+                            deadline_epoch_ms: None,
+                        },
                         Command::MarkRunning { job: JobId::const_new::<2>() },
                         Command::ReportSuccess {
                             job: JobId::const_new::<2>(),
@@ -1342,7 +1348,7 @@ mod tests {
                         transition: TransitionId::const_new::<1>(),
                         selected_indices: vec![0],
                     },
-                    Command::SubmitJob { job: JobId::const_new::<1>() },
+                    Command::SubmitJob { job: JobId::const_new::<1>(), deadline_epoch_ms: None },
                     Command::MarkRunning { job: JobId::const_new::<1>() },
                     Command::ReportSuccess {
                         job: JobId::const_new::<1>(),
@@ -1370,7 +1376,10 @@ mod tests {
                             transition: TransitionId::const_new::<1>(),
                             selected_indices: vec![0],
                         },
-                        Command::SubmitJob { job: JobId::const_new::<2>() },
+                        Command::SubmitJob {
+                            job: JobId::const_new::<2>(),
+                            deadline_epoch_ms: None,
+                        },
                         Command::MarkRunning { job: JobId::const_new::<2>() },
                         Command::ReportSuccess {
                             job: JobId::const_new::<2>(),

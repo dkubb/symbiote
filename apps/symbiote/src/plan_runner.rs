@@ -3020,99 +3020,101 @@ tasks:
             e1: symbiote_event_log::EventId,
             e2: symbiote_event_log::EventId,
         ) -> Vec<symbiote_kernel::Fact> {
-            let tok = symbiote_kernel::KernelToken::new(
-                e1,
-                symbiote_context::ContextId::const_new::<1>(),
-                symbiote_petri::GuardTag::const_new::<1>(),
-            );
+            use symbiote_kernel::Fact;
+
+            let ctx1 = symbiote_context::ContextId::const_new::<1>();
+            let g1 = symbiote_petri::GuardTag::const_new::<1>();
+            let tok = symbiote_kernel::KernelToken::new(e1, ctx1, g1);
             let t1 = symbiote_petri::TransitionId::const_new::<1>();
             let j1 = symbiote_kernel::JobId::const_new::<1>();
             let j2 = symbiote_kernel::JobId::const_new::<2>();
+            let root = symbiote_kernel::ROOT_SCOPE_ID;
+            let rev1 = symbiote_kernel::INITIAL_REVISION_ID;
             let child = symbiote_kernel::ScopeInstanceId::const_new::<2>();
             vec![
-                symbiote_kernel::Fact::SessionStarted {
+                Fact::SessionStarted {
                     session: symbiote_kernel::SessionId::const_new::<1>(),
                     workflow: wf.clone(),
-                    initial_context_id: symbiote_context::ContextId::const_new::<1>(),
-                    entry_outcome: symbiote_petri::GuardTag::const_new::<1>(),
+                    initial_context_id: ctx1,
+                    entry_outcome: g1,
                     causes: vec![],
                 },
-                symbiote_kernel::Fact::JobCreated {
-                    scope: symbiote_kernel::ROOT_SCOPE_ID,
-                    revision: symbiote_kernel::INITIAL_REVISION_ID,
+                Fact::JobCreated {
+                    scope: root,
+                    revision: rev1,
                     job: j1,
                     transition: t1,
                     input_tokens: vec![(symbiote_petri::PortKind::Dependency, tok)],
                     causes: vec![e1],
                 },
-                symbiote_kernel::Fact::JobSubmitted { job: j1, causes: vec![e1] },
-                symbiote_kernel::Fact::JobRunning { job: j1, causes: vec![e1] },
-                symbiote_kernel::Fact::JobInDoubt { job: j1, causes: vec![e1] },
-                symbiote_kernel::Fact::JobSucceeded {
+                Fact::JobSubmitted { job: j1, deadline_epoch_ms: None, causes: vec![e1] },
+                Fact::JobRunning { job: j1, causes: vec![e1] },
+                Fact::JobInDoubt { job: j1, causes: vec![e1] },
+                Fact::JobSucceeded {
                     job: j1,
-                    outcome: symbiote_petri::GuardTag::const_new::<1>(),
-                    output_context_id: symbiote_context::ContextId::const_new::<1>(),
+                    outcome: g1,
+                    output_context_id: ctx1,
                     proposed_expansion: None,
                     causes: vec![e1],
                 },
-                symbiote_kernel::Fact::JobFailed {
+                Fact::JobFailed {
                     job: j1,
                     reason: symbiote_kernel::FailureKind::TimedOut,
                     causes: vec![e1],
                 },
-                symbiote_kernel::Fact::JobCancelled { job: j1, causes: vec![e1] },
-                symbiote_kernel::Fact::JobRetried {
+                Fact::JobCancelled { job: j1, causes: vec![e1] },
+                Fact::JobRetried {
                     superseded: j1,
                     replacement: j2,
                     evidence_event: e2,
                     causes: vec![e1],
                 },
-                symbiote_kernel::Fact::CancelRequested { job: j1, causes: vec![e1] },
-                symbiote_kernel::Fact::CancelAcknowledged { job: j1, causes: vec![e1] },
-                symbiote_kernel::Fact::RetryEvidenceRecorded {
+                Fact::CancelRequested { job: j1, causes: vec![e1] },
+                Fact::CancelAcknowledged { job: j1, causes: vec![e1] },
+                Fact::RetryEvidenceRecorded {
                     job: j1,
                     evidence: symbiote_kernel::RetrySafetyEvidence::typed_semantics(
                         symbiote_kernel::RetryWitnessId::const_new::<1>(),
                     ),
                     causes: vec![e1],
                 },
-                symbiote_kernel::Fact::LateNotificationRecorded {
+                Fact::LateNotificationRecorded {
                     job: j1,
                     detail: "late".to_owned(),
                     causes: vec![e1],
                 },
-                symbiote_kernel::Fact::SpliceAdmitted {
-                    scope: symbiote_kernel::ROOT_SCOPE_ID,
+                Fact::SpliceAdmitted {
+                    scope: root,
                     source_result_event: e2,
                     new_revision: symbiote_kernel::RevisionId::const_new::<2>(),
                     causes: vec![e1],
                 },
-                symbiote_kernel::Fact::SpliceRejected {
-                    scope: symbiote_kernel::ROOT_SCOPE_ID,
+                Fact::SpliceRejected {
+                    scope: root,
                     source_result_event: e2,
                     reason: symbiote_kernel::SpliceRejectionReason::PlaceLimitExceeded,
                     causes: vec![e1],
                 },
-                symbiote_kernel::Fact::CompositeEntered {
-                    parent_scope: symbiote_kernel::ROOT_SCOPE_ID,
+                Fact::CompositeEntered {
+                    parent_scope: root,
                     child_scope: child,
-                    parent_revision: symbiote_kernel::INITIAL_REVISION_ID,
+                    parent_revision: rev1,
                     transition: t1,
                     consumed_tokens: vec![tok],
-                    entry_context_id: symbiote_context::ContextId::const_new::<1>(),
-                    entry_outcome: symbiote_petri::GuardTag::const_new::<1>(),
+                    entry_context_id: ctx1,
+                    entry_outcome: g1,
                     causes: vec![e1],
                 },
-                symbiote_kernel::Fact::CompositeEntryRejected {
-                    parent_scope: symbiote_kernel::ROOT_SCOPE_ID,
-                    parent_revision: symbiote_kernel::INITIAL_REVISION_ID,
+                Fact::CompositeEntryRejected {
+                    parent_scope: root,
+                    parent_revision: rev1,
                     transition: t1,
                     consumed_tokens: vec![tok],
                     reason: symbiote_kernel::CompositeEntryRejectionReason::ContextLimitExceeded,
                     causes: vec![e1],
                 },
-                symbiote_kernel::Fact::CompositeExited {
-                    parent_scope: symbiote_kernel::ROOT_SCOPE_ID,
+                Fact::CompositeExited {
+                    parent_scope: root,
                     child_scope: child,
                     exit_token: tok,
                     causes: vec![e1],

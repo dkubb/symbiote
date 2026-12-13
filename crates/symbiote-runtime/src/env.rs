@@ -327,7 +327,7 @@ mod tests {
                     selected_indices: vec![0],
                 },
             ),
-            (1, 4, Command::SubmitJob { job: job1 }),
+            (1, 4, Command::SubmitJob { job: job1, deadline_epoch_ms: None }),
             (2, 5, Command::MarkInDoubt { job: job1 }),
             (
                 2,
@@ -342,7 +342,7 @@ mod tests {
                 7,
                 Command::RetryJob { superseded: job1, replacement: job2, evidence_event: evid_id },
             ),
-            (1, 8, Command::SubmitJob { job: job2 }),
+            (1, 8, Command::SubmitJob { job: job2, deadline_epoch_ms: None }),
             (2, 9, Command::MarkRunning { job: job2 }),
             (
                 2,

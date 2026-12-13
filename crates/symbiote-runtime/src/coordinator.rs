@@ -1295,7 +1295,10 @@ where
             Err(err) => return Err(RuntimeError::Kernel(err)),
         };
 
-        let accepted = self.apply_coordinator_command(Command::SubmitJob { job: job_id })?;
+        let accepted = self.apply_coordinator_command(Command::SubmitJob {
+            job: job_id,
+            deadline_epoch_ms: None,
+        })?;
         match self.worker.dispatch(DispatchedJob { job_id, scope, transition, input }) {
             Ok(()) => Ok(TickOutcome::Progressed(accepted)),
             Err(worker_err) => {
@@ -4473,7 +4476,10 @@ mod tests {
                     selected_indices: vec![0],
                 },
             )?);
-            drop(step(&mut state, symbiote_kernel::Command::SubmitJob { job: j1 })?);
+            drop(step(
+                &mut state,
+                symbiote_kernel::Command::SubmitJob { job: j1, deadline_epoch_ms: None },
+            )?);
             drop(step(&mut state, symbiote_kernel::Command::MarkRunning { job: j1 })?);
             let succ1 = step(
                 &mut state,
@@ -4504,7 +4510,10 @@ mod tests {
                     selected_indices: vec![0],
                 },
             )?);
-            drop(step(&mut state, symbiote_kernel::Command::SubmitJob { job: j2 })?);
+            drop(step(
+                &mut state,
+                symbiote_kernel::Command::SubmitJob { job: j2, deadline_epoch_ms: None },
+            )?);
             drop(step(&mut state, symbiote_kernel::Command::MarkRunning { job: j2 })?);
             drop(step(
                 &mut state,

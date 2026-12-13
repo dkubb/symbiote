@@ -12,10 +12,11 @@ use symbiote_petri::{
 };
 
 use crate::domain::{
-    CapabilityId, CompositeEntryRejectionReason, ExpansionState, FailureKind, INITIAL_REVISION_ID,
-    JobId, JobPhase, KernelToken, LateNotificationCount, MAX_LATE_NOTIFICATIONS_PER_JOB,
-    ROOT_SCOPE_ID, RetrySafetyEvidence, RevisionId, ScopeDrainState, ScopeInstanceId,
-    ScopeOutputState, SessionId, SpliceAdmissibility, SpliceRejectionReason,
+    CapabilityId, CompositeEntryRejectionReason, EpochMillis, ExpansionState, FailureKind,
+    INITIAL_REVISION_ID, JobId, JobPhase, KernelToken, LateNotificationCount,
+    MAX_LATE_NOTIFICATIONS_PER_JOB, ROOT_SCOPE_ID, RetrySafetyEvidence, RevisionId,
+    ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId, SpliceAdmissibility,
+    SpliceRejectionReason,
 };
 use crate::proofs::{
     DEFAULT_COMPOSITE_ENTRY_OUTCOME, ExpansionAction, LifecycleAction, ScopeAction, ScopeRole,
@@ -180,6 +181,7 @@ enum TransitionEffect {
     UpdatePhase {
         job: JobId,
         next_phase: JobPhase,
+        deadline_epoch_ms: Option<EpochMillis>,
         mark_in_doubt: bool,
         mark_cancel_acknowledged: bool,
     },
@@ -632,8 +634,8 @@ impl ExecutionState {
             Command::ExitComposite { child_scope, exit_token_index } => {
                 self.validate_exit_composite(event_id, child_scope, exit_token_index)
             }
-            Command::SubmitJob { job } => {
-                self.validate_simple_phase(event_id, job, LifecycleAction::Submit)
+            Command::SubmitJob { job, deadline_epoch_ms } => {
+                self.validate_submit_job(event_id, job, deadline_epoch_ms)
             }
             Command::MarkRunning { job } => {
                 self.validate_simple_phase(event_id, job, LifecycleAction::MarkRunning)
@@ -932,6 +934,37 @@ impl ExecutionState {
         })
     }
 
+    fn validate_submit_job(
+        &self,
+        event_id: EventId,
+        job: JobId,
+        deadline_epoch_ms: Option<EpochMillis>,
+    ) -> Result<WitnessedTransition, KernelError> {
+        let Some(job_state) = self.jobs.get(&job) else {
+            return Err(KernelError::UnknownJob(job));
+        };
+        let Some(outcome) = check_phase_transition(
+            job_state.record.phase,
+            job_state.record.cancel_requested,
+            false,
+            LifecycleAction::Submit,
+        ) else {
+            return Err(KernelError::InvalidPhaseTransition { job, phase: job_state.record.phase });
+        };
+        let causes = vec![job_state.latest_event];
+        Ok(WitnessedTransition {
+            event_id,
+            fact: Fact::JobSubmitted { job, deadline_epoch_ms, causes },
+            effect: TransitionEffect::UpdatePhase {
+                job,
+                next_phase: outcome.next_phase,
+                deadline_epoch_ms,
+                mark_in_doubt: false,
+                mark_cancel_acknowledged: false,
+            },
+        })
+    }
+
     fn validate_simple_phase(
         &self,
         event_id: EventId,
@@ -951,7 +984,6 @@ impl ExecutionState {
         };
         let causes = vec![job_state.latest_event];
         let fact = match action {
-            LifecycleAction::Submit => Fact::JobSubmitted { job, causes },
             LifecycleAction::MarkInDoubt => Fact::JobInDoubt { job, causes },
             _ => Fact::JobRunning { job, causes },
         };
@@ -961,6 +993,7 @@ impl ExecutionState {
             effect: TransitionEffect::UpdatePhase {
                 job,
                 next_phase: outcome.next_phase,
+                deadline_epoch_ms: None,
                 mark_in_doubt: matches!(action, LifecycleAction::MarkInDoubt),
                 mark_cancel_acknowledged: false,
             },
@@ -1039,6 +1072,7 @@ impl ExecutionState {
             cancel_requested: false,
             input_tokens: job_state.record.input_tokens.clone(),
             causal_depth: CausalDepth::ZERO,
+            deadline_epoch_ms: None,
         };
         Ok(WitnessedTransition {
             event_id,
@@ -1098,6 +1132,7 @@ impl ExecutionState {
             effect: TransitionEffect::UpdatePhase {
                 job,
                 next_phase: outcome.next_phase,
+                deadline_epoch_ms: None,
                 mark_in_doubt: false,
                 mark_cancel_acknowledged: true,
             },
@@ -1197,6 +1232,7 @@ impl ExecutionState {
             effect: TransitionEffect::UpdatePhase {
                 job,
                 next_phase: outcome.next_phase,
+                deadline_epoch_ms: None,
                 mark_in_doubt: false,
                 mark_cancel_acknowledged: false,
             },
@@ -1444,7 +1480,9 @@ impl ExecutionState {
                     self.find_replay_exit_index(event_id, *child_scope, *exit_token)?;
                 Ok(Command::ExitComposite { child_scope: *child_scope, exit_token_index })
             }
-            Fact::JobSubmitted { job, .. } => Ok(Command::SubmitJob { job: *job }),
+            Fact::JobSubmitted { job, deadline_epoch_ms, .. } => {
+                Ok(Command::SubmitJob { job: *job, deadline_epoch_ms: *deadline_epoch_ms })
+            }
             Fact::JobRunning { job, .. } => self.job_running_command(*job),
             Fact::JobInDoubt { job, .. } => Ok(Command::MarkInDoubt { job: *job }),
             Fact::RetryEvidenceRecorded { job, evidence, .. } => {
@@ -1587,11 +1625,15 @@ impl ExecutionState {
             TransitionEffect::UpdatePhase {
                 job,
                 next_phase,
+                deadline_epoch_ms,
                 mark_in_doubt,
                 mark_cancel_acknowledged,
             } => {
                 let _ = self.jobs.entry(job).and_modify(|job_state| {
                     job_state.record.phase = next_phase;
+                    if next_phase == JobPhase::Submitted {
+                        job_state.record.deadline_epoch_ms = deadline_epoch_ms;
+                    }
                     job_state.latest_event = event_id;
                     if mark_in_doubt {
                         job_state.in_doubt_event = Some(event_id);
@@ -1692,6 +1734,7 @@ impl ExecutionState {
                 cancel_requested: false,
                 input_tokens: eff.input_tokens,
                 causal_depth,
+                deadline_epoch_ms: None,
             },
         );
     }
@@ -2735,7 +2778,11 @@ mod tests {
                     ))
                     .is_ok()
             );
-            assert!(state.apply(Proposal::new(e3, Command::SubmitJob { job })).is_ok());
+            assert!(
+                state
+                    .apply(Proposal::new(e3, Command::SubmitJob { job, deadline_epoch_ms: None }))
+                    .is_ok()
+            );
             assert!(state.apply(Proposal::new(e4, Command::MarkRunning { job })).is_ok());
             assert!(
                 state
@@ -2904,6 +2951,70 @@ mod tests {
                 .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok())
             }
 
+            #[test]
+            fn submit_job_records_and_replays_durable_deadline_epoch_ms() {
+                let checked = single_atomic_workflow().map(|net| {
+                    let mut state = ExecutionState::new();
+                    let session = SessionId::const_new::<1>();
+                    let job = JobId::const_new::<1>();
+                    let deadline = crate::EpochMillis::from_millis(1_700_000_010_000);
+                    let e1 = EventId::try_new(1, 1).ok()?;
+                    let e2 = EventId::try_new(1, 2).ok()?;
+                    let e3 = EventId::try_new(1, 3).ok()?;
+
+                    drop(
+                        state
+                            .apply(Proposal::new(
+                                e1,
+                                Command::StartSession {
+                                    session,
+                                    workflow: net,
+                                    initial_context_id: ContextId::const_new::<1>(),
+                                    entry_outcome: GuardTag::const_new::<1>(),
+                                },
+                            ))
+                            .ok()?,
+                    );
+                    drop(
+                        state
+                            .apply(Proposal::new(
+                                e2,
+                                Command::CreateJob {
+                                    scope: ROOT_SCOPE_ID,
+                                    job,
+                                    transition: TransitionId::const_new::<1>(),
+                                    selected_indices: vec![0],
+                                },
+                            ))
+                            .ok()?,
+                    );
+                    assert_eq!(state.view().job(job).and_then(|rec| rec.deadline_epoch_ms), None);
+
+                    let submitted = state
+                        .apply(Proposal::new(
+                            e3,
+                            Command::SubmitJob { job, deadline_epoch_ms: Some(deadline) },
+                        ))
+                        .ok()?;
+                    assert!(matches!(
+                        submitted.payload(),
+                        Fact::JobSubmitted { deadline_epoch_ms: Some(d), .. } if *d == deadline
+                    ));
+                    assert_eq!(
+                        state.view().job(job).and_then(|rec| rec.deadline_epoch_ms),
+                        Some(deadline)
+                    );
+
+                    let replayed = ExecutionState::replay(state.event_log().accepted()).ok()?;
+                    assert_eq!(
+                        replayed.view().job(job).and_then(|rec| rec.deadline_epoch_ms),
+                        Some(deadline)
+                    );
+                    Some(())
+                });
+                assert_eq!(checked.flatten(), Some(()));
+            }
+
             #[derive(Default)]
             struct StubPersist {
                 accept_err: Option<&'static str>,
@@ -3001,7 +3112,10 @@ mod tests {
                         persist.apply_cmd(
                             &mut state,
                             e1,
-                            Command::SubmitJob { job: JobId::const_new::<1>() },
+                            Command::SubmitJob {
+                                job: JobId::const_new::<1>(),
+                                deadline_epoch_ms: None
+                            },
                         ),
                         Err("reject down")
                     );
@@ -3028,7 +3142,10 @@ mod tests {
                         persist.apply_cmd(
                             &mut state,
                             e1,
-                            Command::SubmitJob { job: JobId::const_new::<1>() },
+                            Command::SubmitJob {
+                                job: JobId::const_new::<1>(),
+                                deadline_epoch_ms: None
+                            },
                         ),
                         Ok(Err(Refusal::RepeatedAcceptedId(e1)))
                     );
@@ -3041,7 +3158,10 @@ mod tests {
                         persist.apply_cmd(
                             &mut state,
                             e2,
-                            Command::SubmitJob { job: JobId::const_new::<99>() },
+                            Command::SubmitJob {
+                                job: JobId::const_new::<99>(),
+                                deadline_epoch_ms: None
+                            },
                         ),
                         Ok(Err(Refusal::DomainRejected(KernelError::UnknownJob(
                             JobId::const_new::<99>()
@@ -3054,7 +3174,10 @@ mod tests {
                         persist.apply_cmd(
                             &mut state,
                             e2,
-                            Command::SubmitJob { job: JobId::const_new::<99>() },
+                            Command::SubmitJob {
+                                job: JobId::const_new::<99>(),
+                                deadline_epoch_ms: None
+                            },
                         ),
                         Ok(Err(Refusal::RepeatedRejectedId(e2)))
                     );
@@ -3076,7 +3199,10 @@ mod tests {
                         persist.apply_cmd(
                             &mut state,
                             e1,
-                            Command::SubmitJob { job: JobId::const_new::<99>() },
+                            Command::SubmitJob {
+                                job: JobId::const_new::<99>(),
+                                deadline_epoch_ms: None,
+                            },
                         ),
                         Ok(Err(Refusal::DomainRejected(KernelError::SessionNotStarted)))
                     );
@@ -3091,7 +3217,10 @@ mod tests {
                         persist.apply_cmd(
                             &mut state,
                             e2,
-                            Command::SubmitJob { job: JobId::const_new::<99>() },
+                            Command::SubmitJob {
+                                job: JobId::const_new::<99>(),
+                                deadline_epoch_ms: None,
+                            },
                         ),
                         Ok(Err(Refusal::CapacityExceeded))
                     );
@@ -3245,7 +3374,7 @@ mod tests {
                         transition,
                         selected_indices: vec![0],
                     },
-                    Command::SubmitJob { job },
+                    Command::SubmitJob { job, deadline_epoch_ms: None },
                     Command::MarkRunning { job },
                     Command::ReportSuccess {
                         job,
@@ -3431,7 +3560,7 @@ mod tests {
                                 selected_indices: vec![0],
                             },
                         ),
-                        (3, Command::SubmitJob { job }),
+                        (3, Command::SubmitJob { job, deadline_epoch_ms: None }),
                         (4, Command::MarkRunning { job }),
                     ] {
                         drop(
@@ -3667,7 +3796,7 @@ mod tests {
                                 transition: TransitionId::const_new::<1>(),
                                 selected_indices: vec![0],
                             },
-                            Command::SubmitJob { job },
+                            Command::SubmitJob { job, deadline_epoch_ms: None },
                             Command::MarkRunning { job },
                         ] {
                             let eid = EventId::try_new(1, seq).ok()?;
@@ -3778,7 +3907,7 @@ mod tests {
                                 transition: TransitionId::const_new::<4>(),
                                 selected_indices: vec![0, 0],
                             },
-                            Command::SubmitJob { job: join_job },
+                            Command::SubmitJob { job: join_job, deadline_epoch_ms: None },
                             Command::MarkRunning { job: join_job },
                         ] {
                             seq += 1;
@@ -4086,7 +4215,7 @@ mod tests {
                                     transition: tid,
                                     selected_indices: vec![0],
                                 },
-                                Command::SubmitJob { job },
+                                Command::SubmitJob { job, deadline_epoch_ms: None },
                                 Command::MarkRunning { job },
                                 Command::ReportSuccess {
                                     job,
@@ -4172,7 +4301,7 @@ mod tests {
                                 selected_indices: vec![0],
                             },
                         ),
-                        (3, Command::SubmitJob { job }),
+                        (3, Command::SubmitJob { job, deadline_epoch_ms: None }),
                         (4, Command::MarkRunning { job }),
                         (
                             5,
@@ -4322,7 +4451,10 @@ mod tests {
                     assert_eq!(
                         state.apply(Proposal::new(
                             rejected_id,
-                            Command::SubmitJob { job: JobId::const_new::<1>() },
+                            Command::SubmitJob {
+                                job: JobId::const_new::<1>(),
+                                deadline_epoch_ms: None
+                            },
                         )),
                         Err(Refusal::RepeatedRejectedId(rejected_id))
                     );
@@ -4409,7 +4541,7 @@ mod tests {
                         transition: TransitionId::const_new::<1>(),
                         selected_indices: vec![0],
                     },
-                    Command::SubmitJob { job },
+                    Command::SubmitJob { job, deadline_epoch_ms: None },
                     Command::MarkRunning { job },
                     Command::ReportSuccess {
                         job,
@@ -4698,7 +4830,14 @@ mod tests {
                             .is_ok()
                     );
                     assert!(!state.view().is_all_scopes_drained());
-                    assert!(state.apply(Proposal::new(e3, Command::SubmitJob { job })).is_ok());
+                    assert!(
+                        state
+                            .apply(Proposal::new(
+                                e3,
+                                Command::SubmitJob { job, deadline_epoch_ms: None }
+                            ))
+                            .is_ok()
+                    );
                     assert!(state.apply(Proposal::new(e4, Command::MarkRunning { job })).is_ok());
                     assert!(
                         state
@@ -4774,7 +4913,14 @@ mod tests {
                             ))
                             .is_ok()
                     );
-                    assert!(state.apply(Proposal::new(e3, Command::SubmitJob { job })).is_ok());
+                    assert!(
+                        state
+                            .apply(Proposal::new(
+                                e3,
+                                Command::SubmitJob { job, deadline_epoch_ms: None }
+                            ))
+                            .is_ok()
+                    );
                     assert!(state.apply(Proposal::new(e4, Command::MarkInDoubt { job })).is_ok());
                     assert_eq!(state.view().retry_evidence(job, e5), None);
                     assert!(
@@ -4933,7 +5079,14 @@ mod tests {
                         ))
                         .ok()?,
                 );
-                drop(state.apply(Proposal::new(e3, Command::SubmitJob { job: j1 })).ok()?);
+                drop(
+                    state
+                        .apply(Proposal::new(
+                            e3,
+                            Command::SubmitJob { job: j1, deadline_epoch_ms: None },
+                        ))
+                        .ok()?,
+                );
                 drop(state.apply(Proposal::new(e4, Command::MarkRunning { job: j1 })).ok()?);
                 Some((state, e1, e5))
             }
@@ -5086,7 +5239,14 @@ mod tests {
                                 ))
                                 .is_ok()
                         );
-                        assert!(state.apply(Proposal::new(e3, Command::SubmitJob { job })).is_ok());
+                        assert!(
+                            state
+                                .apply(Proposal::new(
+                                    e3,
+                                    Command::SubmitJob { job, deadline_epoch_ms: None }
+                                ))
+                                .is_ok()
+                        );
                         assert!(
                             state
                                 .apply(Proposal::new(
@@ -5096,39 +5256,21 @@ mod tests {
                                 .is_ok()
                         );
                         // Apply concurrent late notifications in descending EventId order.
-                        assert!(
-                            state
-                                .apply(Proposal::new(
-                                    l_hi,
-                                    Command::RecordLateNotification {
-                                        job,
-                                        detail: "late-hi".to_owned(),
-                                    },
-                                ))
-                                .is_ok()
-                        );
-                        assert!(
-                            state
-                                .apply(Proposal::new(
-                                    l_mid,
-                                    Command::RecordLateNotification {
-                                        job,
-                                        detail: "late-mid".to_owned(),
-                                    },
-                                ))
-                                .is_ok()
-                        );
-                        assert!(
-                            state
-                                .apply(Proposal::new(
-                                    l_lo,
-                                    Command::RecordLateNotification {
-                                        job,
-                                        detail: "late-lo".to_owned(),
-                                    },
-                                ))
-                                .is_ok()
-                        );
+                        for (id, detail) in
+                            [(l_hi, "late-hi"), (l_mid, "late-mid"), (l_lo, "late-lo")]
+                        {
+                            assert!(
+                                state
+                                    .apply(Proposal::new(
+                                        id,
+                                        Command::RecordLateNotification {
+                                            job,
+                                            detail: detail.to_owned(),
+                                        },
+                                    ))
+                                    .is_ok()
+                            );
+                        }
 
                         let canonical = [l_lo, l_mid, l_hi];
                         assert_eq!(state.view().late_notifications(job), &canonical);
@@ -5300,7 +5442,13 @@ mod tests {
                         selected_indices: vec![0],
                     },
                 )?;
-                let _ = apply_ev(state, contexts, seq, 1, Command::SubmitJob { job })?;
+                let _ = apply_ev(
+                    state,
+                    contexts,
+                    seq,
+                    1,
+                    Command::SubmitJob { job, deadline_epoch_ms: None },
+                )?;
                 let _ = apply_ev(state, contexts, seq, 2, Command::MarkRunning { job })?;
                 apply_ev(
                     state,
@@ -5614,7 +5762,14 @@ mod proptests {
                         ))
                         .is_ok()
                 );
-                assert!(state.apply(Proposal::new(e3, Command::SubmitJob { job })).is_ok());
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            e3,
+                            Command::SubmitJob { job, deadline_epoch_ms: None }
+                        ))
+                        .is_ok()
+                );
                 assert_eq!(state.view().admission_count(), 1);
                 assert!(state.apply(Proposal::new(e4, Command::MarkRunning { job })).is_ok());
                 assert_eq!(state.view().admission_count(), 1);
@@ -5692,7 +5847,7 @@ mod proptests {
                                 entry_outcome: GuardTag::const_new::<1>(),
                             }
                         } else {
-                            Command::SubmitJob { job: JobId::const_new::<1>() }
+                            Command::SubmitJob { job: JobId::const_new::<1>() , deadline_epoch_ms: None }
                         };
                         let res = state.apply_with_persist(
                             Proposal::new(eid, command),
@@ -5705,7 +5860,7 @@ mod proptests {
                             prop_assert!(matches!(res, Ok(Ok(_))));
                             prop_assert_eq!(state.view().session_id(), Some(session));
                             let repeat = state.apply_with_persist(
-                                Proposal::new(eid, Command::SubmitJob { job: JobId::const_new::<1>() }),
+                                Proposal::new(eid, Command::SubmitJob { job: JobId::const_new::<1>() , deadline_epoch_ms: None }),
                                 |_| Err(()),
                             );
                             prop_assert_eq!(repeat, Ok(Err(Refusal::RepeatedAcceptedId(eid))));
@@ -5716,7 +5871,7 @@ mod proptests {
                             );
                             prop_assert!(state.event_log().contains_rejected(eid));
                             let repeat = state.apply_with_persist(
-                                Proposal::new(eid, Command::SubmitJob { job: JobId::const_new::<1>() }),
+                                Proposal::new(eid, Command::SubmitJob { job: JobId::const_new::<1>() , deadline_epoch_ms: None }),
                                 |_| Err(()),
                             );
                             prop_assert_eq!(repeat, Ok(Err(Refusal::RepeatedRejectedId(eid))));
@@ -5839,7 +5994,7 @@ mod proptests {
                                             transition: tid,
                                             selected_indices: vec![0],
                                         },
-                                        Command::SubmitJob { job },
+                                        Command::SubmitJob { job, deadline_epoch_ms: None },
                                         Command::MarkRunning { job },
                                         Command::ReportSuccess {
                                             job,
@@ -5948,7 +6103,7 @@ mod proptests {
                         } else if present_context {
                             prop_assert!(matches!(res, Ok(Ok(_))));
                             let repeat = state.apply_with_contexts_and_persist(
-                                Proposal::new(eid, Command::SubmitJob { job: JobId::const_new::<1>() }),
+                                Proposal::new(eid, Command::SubmitJob { job: JobId::const_new::<1>() , deadline_epoch_ms: None }),
                                 &store,
                                 |_| Err(()),
                             );
@@ -5959,7 +6114,7 @@ mod proptests {
                                 Ok(Err(Refusal::DomainRejected(KernelError::MissingContext(target_ctx))))
                             );
                             let repeat = state.apply_with_contexts_and_persist(
-                                Proposal::new(eid, Command::SubmitJob { job: JobId::const_new::<1>() }),
+                                Proposal::new(eid, Command::SubmitJob { job: JobId::const_new::<1>() , deadline_epoch_ms: None }),
                                 &store,
                                 |_| Err(()),
                             );
@@ -6089,7 +6244,7 @@ mod proptests {
                                 transition: TransitionId::const_new::<1>(),
                                 selected_indices: vec![0],
                             },
-                            Command::SubmitJob { job },
+                            Command::SubmitJob { job, deadline_epoch_ms: None },
                             Command::MarkRunning { job },
                         ];
                         for (idx, cmd) in setup.into_iter().enumerate() {
@@ -6269,7 +6424,7 @@ mod proptests {
                             prop_assert_eq!(
                                 state.apply(Proposal::new(
                                     cand_id,
-                                    Command::SubmitJob { job: JobId::const_new::<1>() },
+                                    Command::SubmitJob { job: JobId::const_new::<1>() , deadline_epoch_ms: None },
                                 )),
                                 Err(Refusal::RepeatedRejectedId(cand_id))
                             );
@@ -6396,7 +6551,7 @@ mod proptests {
                                 selected_indices: vec![0],
                             },
                         ));
-                        let submitted = state.apply(Proposal::new(e3, Command::SubmitJob { job }));
+                        let submitted = state.apply(Proposal::new(e3, Command::SubmitJob { job, deadline_epoch_ms: None }));
                         let running = state.apply(Proposal::new(e4, Command::MarkRunning { job }));
                         let succeeded = state.apply(Proposal::new(
                             e5,
@@ -6482,7 +6637,7 @@ mod proptests {
                                 selected_indices: vec![0],
                             },
                         ));
-                        let submitted = state.apply(Proposal::new(e3, Command::SubmitJob { job }));
+                        let submitted = state.apply(Proposal::new(e3, Command::SubmitJob { job, deadline_epoch_ms: None }));
                         let failed = state.apply(Proposal::new(
                             e4,
                             Command::ReportFailure { job, reason: FailureKind::TimedOut },
@@ -6659,7 +6814,7 @@ mod proptests {
                             selected_indices: vec![0],
                         },
                     ));
-                    let s3 = state.apply(Proposal::new(e3, Command::SubmitJob { job }));
+                    let s3 = state.apply(Proposal::new(e3, Command::SubmitJob { job, deadline_epoch_ms: None }));
                     prop_assert!(s1.is_ok() && s2.is_ok() && s3.is_ok());
 
                     let valid = state.event_log().accepted();
@@ -6758,7 +6913,7 @@ mod proptests {
                             selected_indices: vec![0],
                         },
                     ));
-                    let s3 = state.apply(Proposal::new(e3, Command::SubmitJob { job }));
+                    let s3 = state.apply(Proposal::new(e3, Command::SubmitJob { job, deadline_epoch_ms: None }));
                     prop_assert!(s1.is_ok() && s2.is_ok() && s3.is_ok());
 
                     let events = state.event_log().accepted();

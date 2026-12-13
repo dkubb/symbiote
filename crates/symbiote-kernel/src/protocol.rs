@@ -9,9 +9,9 @@ use symbiote_petri::{
 };
 
 use crate::domain::{
-    CapabilityId, CompositeEntryRejectionReason, FailureKind, JobId, JobPhase, KernelToken,
-    RetrySafetyEvidence, RevisionId, ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId,
-    SpliceRejectionReason,
+    CapabilityId, CompositeEntryRejectionReason, EpochMillis, FailureKind, JobId, JobPhase,
+    KernelToken, RetrySafetyEvidence, RevisionId, ScopeDrainState, ScopeInstanceId,
+    ScopeOutputState, SessionId, SpliceRejectionReason,
 };
 
 /// Untrusted runtime or executor `Command` submitted to the kernel for validation.
@@ -76,6 +76,9 @@ pub enum Command {
     SubmitJob {
         /// Target `JobId`.
         job: JobId,
+        /// Optional durable wall-clock deadline recorded for crash recovery.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+        deadline_epoch_ms: Option<EpochMillis>,
     },
     /// Move a `Submitted` `Job` to `Running`.
     MarkRunning {
@@ -243,6 +246,9 @@ pub enum Fact {
     JobSubmitted {
         /// Submitted `JobId`.
         job: JobId,
+        /// Optional durable wall-clock deadline recorded for crash recovery.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+        deadline_epoch_ms: Option<EpochMillis>,
         /// Causal ancestor `EventId`s.
         causes: Vec<EventId>,
     },
@@ -800,6 +806,8 @@ pub struct JobRecord {
     pub input_tokens: Vec<(PortKind, KernelToken)>,
     /// View-independent `CausalDepth` of the event that created this `Job`.
     pub causal_depth: CausalDepth,
+    /// Optional durable wall-clock deadline recorded on `JobSubmitted`.
+    pub deadline_epoch_ms: Option<EpochMillis>,
 }
 
 #[cfg(test)]
@@ -872,7 +880,7 @@ mod tests {
                 exit_token: tok,
                 causes: vec![e1, e2],
             },
-            Fact::JobSubmitted { job, causes: vec![e1] },
+            Fact::JobSubmitted { job, deadline_epoch_ms: None, causes: vec![e1] },
             Fact::JobRunning { job, causes: vec![e1] },
             Fact::JobInDoubt { job, causes: vec![e1] },
             Fact::RetryEvidenceRecorded {
@@ -1079,6 +1087,25 @@ mod tests {
             )
             .is_err()
         );
+
+        // Durable job deadline metadata round-trips when present and omits / defaults to None
+        // for backwards compatibility with legacy logs.
+        let deadline_job = JobId::const_new::<1>();
+        let deadline = crate::domain::EpochMillis::from_millis(1_700_000_005_000);
+        let submitted_with_deadline = Fact::JobSubmitted {
+            job: deadline_job,
+            deadline_epoch_ms: Some(deadline),
+            causes: vec![e1],
+        };
+        let submitted_json = serde_json::to_string(&submitted_with_deadline)?;
+        assert!(submitted_json.contains("deadline_epoch_ms"));
+        assert_eq!(serde_json::from_str::<Fact>(&submitted_json)?, submitted_with_deadline);
+
+        let submitted_legacy =
+            Fact::JobSubmitted { job: deadline_job, deadline_epoch_ms: None, causes: vec![e1] };
+        let legacy_json = serde_json::to_string(&submitted_legacy)?;
+        assert!(!legacy_json.contains("deadline_epoch_ms"));
+        assert_eq!(serde_json::from_str::<Fact>(&legacy_json)?, submitted_legacy);
         Ok(())
     }
 }
@@ -1095,10 +1122,10 @@ mod proptests {
         #[test]
         fn fact_causes_returns_exact_declared_slice(seq in 1u64..=10_000, job_raw in 1u64..=10_000) {
             if let (Ok(eid), Ok(job)) = (EventId::try_new(1, seq), JobId::try_new(job_raw)) {
-                let fact = Fact::JobSubmitted { job, causes: vec![eid] };
+                let fact = Fact::JobSubmitted { job, deadline_epoch_ms: None, causes: vec![eid] };
                 prop_assert_eq!(fact.causes(), &[eid]);
-                let cmd = Command::SubmitJob { job };
-                prop_assert_eq!(cmd, Command::SubmitJob { job });
+                let cmd = Command::SubmitJob { job, deadline_epoch_ms: None };
+                prop_assert_eq!(cmd, Command::SubmitJob { job, deadline_epoch_ms: None });
             }
         }
     }
