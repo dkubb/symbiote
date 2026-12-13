@@ -672,13 +672,49 @@ pub trait ProcessSpawner {
     fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError>;
 }
 
+const ALLOWED_CHILD_ENV_EXACT: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "LANG",
+    "TMPDIR",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+];
+
+const ALLOWED_CHILD_ENV_PREFIXES: &[&str] = &["LC_", "XDG_"];
+
+fn is_allowed_child_env_key(key: &std::ffi::OsStr) -> bool {
+    let Some(name) = key.to_str() else {
+        return false;
+    };
+    ALLOWED_CHILD_ENV_EXACT.contains(&name)
+        || ALLOWED_CHILD_ENV_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
 fn build_std_command(spec: &CommandSpec) -> Command {
+    build_std_command_with_env(spec, std::env::vars_os())
+}
+
+fn build_std_command_with_env<I>(spec: &CommandSpec, parent_env: I) -> Command
+where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
     let mut command = Command::new(spec.program.as_str());
     let _ = command
+        .env_clear()
         .args(spec.args.as_slice())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (key, value) in parent_env {
+        if is_allowed_child_env_key(&key) {
+            let _ = command.env(key, value);
+        }
+    }
     if let Some(dir) = &spec.working_dir {
         let _ = command.current_dir(dir.as_str());
     }
@@ -1692,6 +1728,106 @@ mod tests {
                                 .and_then(|mut h| poll_until_done(&mut h, Duration::from_secs(10)));
                             assert!(matches!(conc_broken, Err(ProcessError::IoFailed(_))));
                         });
+                    assert_eq!(checked, Some(()));
+                }
+
+                #[test]
+                fn clears_parent_secrets_and_forwards_safe_allowlist_in_child_process() {
+                    use std::ffi::{OsStr, OsString};
+                    use std::process::Command;
+
+                    if std::env::var_os("SYMBIOTE_TEST_ENV_CHILD").is_some() {
+                        assert!(std::env::var_os("OPENAI_API_KEY").is_some());
+                        assert!(std::env::var_os("OPENRESPONSES_API_KEY").is_some());
+
+                        let mut runner = StdProcessRunner::new();
+                        let checked = sample_spec("sh", &["-c", "printenv"], "").map(|spec| {
+                            let out = runner.run(&spec);
+                            assert!(out.as_ref().is_ok_and(|o| {
+                                o.exit.is_success()
+                                    && o.stdout.contains("PATH=")
+                                    && o.stdout.contains("HOME=")
+                                    && !o.stdout.contains("OPENAI_API_KEY")
+                                    && !o.stdout.contains("OPENRESPONSES_API_KEY")
+                                    && !o.stdout.contains("ANTHROPIC_API_KEY")
+                                    && !o.stdout.contains("GEMINI_API_KEY")
+                                    && !o.stdout.contains("GITHUB_TOKEN")
+                                    && !o.stdout.contains("AWS_SECRET_ACCESS_KEY")
+                                    && !o.stdout.contains("sk-parent-secret")
+                                    && !o.stdout.contains("sk-openresponses-secret")
+                                    && !o.stdout.contains("SYMBIOTE_TEST_ENV_CHILD")
+                            }));
+                        });
+                        assert_eq!(checked, Some(()));
+                        return;
+                    }
+
+                    // Re-exec this test in a child process whose OS environment carries
+                    // provider secrets, proving StdProcessRunner clears them end-to-end.
+                    let exe = std::env::current_exe();
+                    assert!(exe.is_ok());
+                    if let Ok(exe_path) = exe {
+                        let status = Command::new(exe_path)
+                            .args([
+                                "--exact",
+                                "runner::tests::std_process_runner::process_runner::run::clears_parent_secrets_and_forwards_safe_allowlist_in_child_process",
+                            ])
+                            .env("SYMBIOTE_TEST_ENV_CHILD", "1")
+                            .env("OPENAI_API_KEY", "sk-parent-secret")
+                            .env("OPENRESPONSES_API_KEY", "sk-openresponses-secret")
+                            .env("ANTHROPIC_API_KEY", "sk-anthropic-secret")
+                            .env("GEMINI_API_KEY", "sk-gemini-secret")
+                            .env("GITHUB_TOKEN", "ghp-secret")
+                            .env("AWS_SECRET_ACCESS_KEY", "aws-secret")
+                            .status();
+                        assert!(status.is_ok_and(|s| s.success()));
+                    }
+
+                    // Also exercise build_std_command_with_env across every allowlist prefix
+                    // and a non-UTF-8 Unix key.
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::ffi::OsStrExt as _;
+                        assert!(!super::super::super::super::is_allowed_child_env_key(
+                            OsStr::from_bytes(b"\xff")
+                        ));
+                    }
+
+                    let real_path =
+                        std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
+                    let synthetic_env: Vec<(OsString, OsString)> = vec![
+                        (OsString::from("PATH"), real_path),
+                        (OsString::from("HOME"), OsString::from("/tmp/symbiote-test-home")),
+                        (OsString::from("LC_ALL"), OsString::from("C")),
+                        (OsString::from("XDG_CONFIG_HOME"), OsString::from("/tmp/symbiote-xdg")),
+                        (OsString::from("CARGO_HOME"), OsString::from("/tmp/symbiote-cargo")),
+                        (OsString::from("RUSTUP_HOME"), OsString::from("/tmp/symbiote-rustup")),
+                        (OsString::from("OPENAI_API_KEY"), OsString::from("sk-must-not-leak")),
+                        (
+                            OsString::from("OPENRESPONSES_API_KEY"),
+                            OsString::from("sk-or-must-not-leak"),
+                        ),
+                    ];
+                    let checked = sample_spec("/bin/sh", &["-c", "printenv"], "").map(|spec| {
+                        let mut cmd = super::super::super::super::build_std_command_with_env(
+                            &spec,
+                            synthetic_env,
+                        );
+                        let out = cmd.output();
+                        assert!(out.as_ref().is_ok_and(|o| {
+                            let text = String::from_utf8_lossy(&o.stdout);
+                            o.status.success()
+                                && text.contains("PATH=")
+                                && text.contains("HOME=/tmp/symbiote-test-home")
+                                && text.contains("LC_ALL=C")
+                                && text.contains("XDG_CONFIG_HOME=/tmp/symbiote-xdg")
+                                && text.contains("CARGO_HOME=/tmp/symbiote-cargo")
+                                && text.contains("RUSTUP_HOME=/tmp/symbiote-rustup")
+                                && !text.contains("OPENAI_API_KEY")
+                                && !text.contains("OPENRESPONSES_API_KEY")
+                                && !text.contains("sk-must-not-leak")
+                        }));
+                    });
                     assert_eq!(checked, Some(()));
                 }
             }
