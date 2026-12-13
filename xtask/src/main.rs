@@ -1879,7 +1879,7 @@ fn scan_code_tokens(
     }
 }
 
-fn parse_workspace_dependencies(root_cargo_toml: &str) -> Result<toml::Table, String> {
+pub(crate) fn parse_workspace_dependencies(root_cargo_toml: &str) -> Result<toml::Table, String> {
     let parsed: toml::Table = toml::from_str(root_cargo_toml)
         .map_err(|err| format!("failed to parse workspace Cargo.toml: {err}"))?;
     let deps = parsed
