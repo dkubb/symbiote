@@ -340,7 +340,9 @@ impl fmt::Display for ParseError {
             Self::ContextDeltaTooLarge { actual, max } => {
                 write!(f, "context_delta length {actual} exceeds maximum {max}")
             }
-            Self::InvalidPatternId(raw) => write!(f, "invalid pattern identifier `{raw}`"),
+            Self::InvalidPatternId(_) => {
+                write!(f, "provider response contains an invalid pattern identifier")
+            }
             Self::InvalidPatternVersion(raw) => {
                 write!(f, "pattern version {raw} is outside valid bounds (1..=65535)")
             }
@@ -351,6 +353,44 @@ impl fmt::Display for ParseError {
     }
 }
 
+fn is_safe_json_error_summary(detail: &str) -> bool {
+    let Some(after_prefix) = detail.strip_prefix("json ") else {
+        return false;
+    };
+    let rest = ["io", "syntax", "data", "eof"]
+        .iter()
+        .find_map(|label| after_prefix.strip_prefix(label))
+        .and_then(|after_label| after_label.strip_prefix(" error"));
+    let Some(tail) = rest else {
+        return false;
+    };
+    if tail.is_empty() {
+        return true;
+    }
+    let Some(after_line) = tail.strip_prefix(" at line ") else {
+        return false;
+    };
+    let Some((line_str, col_str)) = after_line.split_once(" column ") else {
+        return false;
+    };
+    !line_str.is_empty()
+        && line_str.bytes().all(|b| b.is_ascii_digit())
+        && !col_str.is_empty()
+        && col_str.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_safe_inline_workflow_detail(detail: &str) -> bool {
+    is_safe_json_error_summary(detail)
+        || matches!(
+            detail,
+            "expected JSON object for WorkflowNet"
+                | "expected JSON object for PetriNet"
+                | "expected JSON object for Transition"
+                | "expected JSON object for InputPort"
+                | "expected JSON object for TransitionBody"
+        )
+}
+
 impl ParseError {
     /// Return a structured diagnostic summary without echoing raw untrusted payload text.
     #[must_use]
@@ -358,13 +398,25 @@ impl ParseError {
         match self {
             Self::EmptyResponse
             | Self::MalformedCodeFence
-            | Self::InvalidJson(_)
             | Self::InvalidOutcome(_)
             | Self::ContextDeltaTooLarge { .. }
-            | Self::InvalidPatternVersion(_)
-            | Self::InvalidInlineWorkflow(_) => self.to_string(),
+            | Self::InvalidPatternVersion(_) => self.to_string(),
+            Self::InvalidJson(detail) => {
+                if is_safe_json_error_summary(detail) {
+                    format!("invalid provider response json: {detail}")
+                } else {
+                    "invalid provider response json".to_owned()
+                }
+            }
             Self::InvalidPatternId(_) => {
                 "provider response contains an invalid pattern identifier".to_owned()
+            }
+            Self::InvalidInlineWorkflow(detail) => {
+                if is_safe_inline_workflow_detail(detail) {
+                    format!("invalid inline workflow net: {detail}")
+                } else {
+                    "invalid inline workflow net".to_owned()
+                }
             }
         }
     }
@@ -797,8 +849,56 @@ mod tests {
             }
             assert!(
                 !ParseError::InvalidPatternId("TOKEN=secret".to_owned())
+                    .to_string()
+                    .contains("TOKEN=secret")
+            );
+            assert!(
+                !ParseError::InvalidPatternId("TOKEN=secret".to_owned())
                     .redacted_summary()
                     .contains("TOKEN=secret")
+            );
+            assert_eq!(
+                ParseError::InvalidJson("TOKEN=secret".to_owned()).redacted_summary(),
+                "invalid provider response json"
+            );
+            assert_eq!(
+                ParseError::InvalidJson("json syntax error at line 1 column 4".to_owned())
+                    .redacted_summary(),
+                "invalid provider response json: json syntax error at line 1 column 4"
+            );
+            assert_eq!(
+                ParseError::InvalidJson("json data error".to_owned()).redacted_summary(),
+                "invalid provider response json: json data error"
+            );
+            assert_eq!(
+                ParseError::InvalidJson("json syntax error extra TOKEN=secret".to_owned())
+                    .redacted_summary(),
+                "invalid provider response json"
+            );
+            assert_eq!(
+                ParseError::InvalidJson("json syntax error at line x column 1".to_owned())
+                    .redacted_summary(),
+                "invalid provider response json"
+            );
+            assert_eq!(
+                ParseError::InvalidJson("json syntax error at line 1".to_owned())
+                    .redacted_summary(),
+                "invalid provider response json"
+            );
+            assert_eq!(
+                ParseError::InvalidJson("json bogus error".to_owned()).redacted_summary(),
+                "invalid provider response json"
+            );
+            assert_eq!(
+                ParseError::InvalidInlineWorkflow("TOKEN=secret".to_owned()).redacted_summary(),
+                "invalid inline workflow net"
+            );
+            assert_eq!(
+                ParseError::InvalidInlineWorkflow(
+                    "expected JSON object for WorkflowNet".to_owned()
+                )
+                .redacted_summary(),
+                "invalid inline workflow net: expected JSON object for WorkflowNet"
             );
         }
 

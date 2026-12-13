@@ -31,7 +31,6 @@ use crate::runner::{
 pub const MAX_FAILURE_SUMMARY_BYTES: usize = 1024;
 
 const MAX_RETAINED_FAILURE_DIAGNOSTICS: usize = 256;
-const MAX_OUTPUT_EXCERPT_BYTES: usize = 240;
 
 /// Closed diagnostic classification for a CLI `Job` failure reported by
 /// [`CliWorkerPort`] or [`ConcurrentCliWorkerPort`].
@@ -540,26 +539,15 @@ fn translate_cli_output(
     output: &ProcessOutput,
 ) -> (WorkerReport<String>, Option<CliFailureDiagnostic>) {
     if let Some(failed_exit) = output.exit.into_failed() {
-        let excerpt = sanitize_single_line(
-            if output.stderr.trim().is_empty() { &output.stdout } else { &output.stderr },
-            MAX_OUTPUT_EXCERPT_BYTES,
-        );
-        let detail = if excerpt.is_empty() {
-            make_summary_detail(&failed_exit.to_string())
-        } else {
-            make_summary_detail(&format!("{failed_exit}: {excerpt}"))
-        };
+        let detail = make_summary_detail(&failed_exit.to_string());
         let diag = CliFailureDiagnostic::process_exit(failed_exit, detail);
         return (WorkerReport::Failed { job: job_id, reason: diag.reason() }, Some(diag));
     }
 
     let assistant_text = match extract_cli_assistant_text(provider, &output.stdout) {
         Ok(text) => text,
-        Err(CliGatewayError::ProviderReportedError(detail)) => {
-            let diag = CliFailureDiagnostic::from_kind(
-                CliFailureKind::ProviderError,
-                make_summary_detail(&detail),
-            );
+        Err(CliGatewayError::ProviderReportedError(_)) => {
+            let diag = CliFailureDiagnostic::from_kind(CliFailureKind::ProviderError, None);
             return (WorkerReport::Failed { job: job_id, reason: diag.reason() }, Some(diag));
         }
         Err(CliGatewayError::EmptyOutput) => {
@@ -1627,19 +1615,18 @@ mod tests {
                         .and_then(CliFailureDiagnostic::exit),
                     Some(ProcessExit::Exited(ExitCode::const_new::<1>()))
                 );
-                assert!(
-                    port.failure_diagnostic(JobId::const_new::<2>())
-                        .is_some_and(|d| d.summary().contains("failed"))
-                );
+                assert!(port.failure_diagnostic(JobId::const_new::<2>()).is_some_and(|d| {
+                    d.summary() == "exit code 1" && !d.summary().contains("failed")
+                }));
                 assert_eq!(
                     port.failure_diagnostic(JobId::const_new::<3>())
                         .map(CliFailureDiagnostic::class),
                     Some(CliFailureClass::ProviderError)
                 );
-                assert!(
-                    port.failure_diagnostic(JobId::const_new::<3>())
-                        .is_some_and(|d| d.summary().contains("quota exceeded"))
-                );
+                assert!(port.failure_diagnostic(JobId::const_new::<3>()).is_some_and(|d| {
+                    d.summary() == CliFailureClass::ProviderError.default_summary()
+                        && !d.summary().contains("quota exceeded")
+                }));
                 assert_eq!(
                     port.failure_diagnostic(JobId::const_new::<4>())
                         .map(CliFailureDiagnostic::class),
@@ -1703,10 +1690,10 @@ mod tests {
                         && !d.summary().contains(secret_marker)
                         && !d.summary().contains("TOKEN=")
                 }));
-                assert!(
-                    port.failure_diagnostic(JobId::const_new::<1>())
-                        .is_some_and(|d| d.summary().contains("killed by signal"))
-                );
+                assert!(port.failure_diagnostic(JobId::const_new::<1>()).is_some_and(|d| {
+                    d.summary() == "terminated by signal"
+                        && !d.summary().contains("killed by signal")
+                }));
                 assert!(
                     port.failure_diagnostic(JobId::const_new::<2>())
                         .is_some_and(|d| d.summary() == "exit code 42")
@@ -3373,7 +3360,8 @@ mod proptests {
                         diag.and_then(CliFailureDiagnostic::exit),
                         Some(ProcessExit::Exited(code))
                     );
-                    prop_assert!(diag.is_some_and(|d| d.summary().contains("nonzero")));
+                    let expected_summary = format!("exit code {raw_code}");
+                    prop_assert_eq!(diag.map(CliFailureDiagnostic::summary), Some(expected_summary.as_str()));
                 }
             }
 

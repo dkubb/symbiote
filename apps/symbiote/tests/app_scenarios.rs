@@ -1631,6 +1631,21 @@ fn scenario_temp_dir_preserves_preexisting_marker_on_collision_and_early_error()
     assert_eq!(checked, Some(()));
 }
 
+fn run_failed_plan_job_ndjson(opts: &RunPlanOptions, runner: FakeProcessRunner) -> Option<Value> {
+    let mut lines = Vec::new();
+    let res = execute_plan_with_spawner(
+        opts,
+        ThreadedProcessSpawner::new(runner),
+        std::thread::sleep,
+        |line| lines.push(line.to_owned()),
+    );
+    assert_eq!(res, Err(AppError::SessionHalted(HaltKind::Idle)));
+    lines
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|val| val["event"] == "job_failed")
+}
+
 /// Bound to `spec/features/app.feature` (`@APP-15`).
 #[test]
 fn app_15_run_plan_progress_ndjson_surfaces_job_failed_diagnostics() {
@@ -1661,33 +1676,22 @@ fn app_15_run_plan_progress_ndjson_surfaces_job_failed_diagnostics() {
             format: OutputFormat::Json,
         };
 
-        // 1. Non-zero exit code surfaces failure_class=process_exit, exit_code=2, and stderr summary.
+        // 1. Non-zero exit code surfaces failure_class=process_exit and exit_code=2 without echoing raw stderr.
         let mut exit_runner = FakeProcessRunner::new();
         exit_runner.push_output(ProcessOutput {
             exit: ProcessExit::Exited(symbiote_adapter_cli::ExitCode::const_new::<2>()),
             stdout: String::new(),
-            stderr: "unknown flag --bad\ntry --help".to_owned(),
+            stderr: "unknown flag --bad\nTOKEN=stderr-secret".to_owned(),
         });
-        let mut exit_lines = Vec::new();
-        let exit_res = execute_plan_with_spawner(
-            &opts,
-            ThreadedProcessSpawner::new(exit_runner),
-            std::thread::sleep,
-            |line| exit_lines.push(line.to_owned()),
-        );
-        assert_eq!(exit_res, Err(AppError::SessionHalted(HaltKind::Idle)));
-        let exit_failed = exit_lines
-            .iter()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .find(|val| val["event"] == "job_failed")?;
+        let exit_failed = run_failed_plan_job_ndjson(&opts, exit_runner)?;
         assert_eq!(exit_failed["reason"], "capability_error");
         assert_eq!(exit_failed["failure_class"], "process_exit");
         assert_eq!(exit_failed["exit_code"], 2);
-        assert!(
-            exit_failed["diagnostic"]
-                .as_str()
-                .is_some_and(|s| s.contains("exit code 2") && s.contains("unknown flag --bad"))
-        );
+        assert!(exit_failed["diagnostic"].as_str().is_some_and(|s| {
+            s == "exit code 2"
+                && !s.contains("unknown flag --bad")
+                && !s.contains("TOKEN=stderr-secret")
+        }));
 
         // 2. Prose response violating ProviderResponseDto surfaces structured parse error without leaking raw payload.
         let mut val_runner = FakeProcessRunner::new();
@@ -1698,18 +1702,7 @@ fn app_15_run_plan_progress_ndjson_surfaces_job_failed_diagnostics() {
             })
             .to_string(),
         );
-        let mut val_lines = Vec::new();
-        let val_res = execute_plan_with_spawner(
-            &opts,
-            ThreadedProcessSpawner::new(val_runner),
-            std::thread::sleep,
-            |line| val_lines.push(line.to_owned()),
-        );
-        assert_eq!(val_res, Err(AppError::SessionHalted(HaltKind::Idle)));
-        let val_failed = val_lines
-            .iter()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .find(|val| val["event"] == "job_failed")?;
+        let val_failed = run_failed_plan_job_ndjson(&opts, val_runner)?;
         assert_eq!(val_failed["reason"], "validation_rejected");
         assert_eq!(val_failed["failure_class"], "validation_rejected");
         assert_eq!(val_failed["exit_code"], Value::Null);
@@ -1718,6 +1711,25 @@ fn app_15_run_plan_progress_ndjson_surfaces_job_failed_diagnostics() {
                 && s.contains("json syntax error at line 1 column 1")
                 && !s.contains("TOKEN=super-secret-value")
                 && !s.contains("All tasks completed successfully")
+        }));
+
+        // 3. Provider-reported error omits raw untrusted error message in stderr NDJSON.
+        let mut provider_runner = FakeProcessRunner::new();
+        provider_runner.push_stdout(
+            json!({
+                "status": "ERROR",
+                "error": "upstream rejected Bearer sk-provider-secret"
+            })
+            .to_string(),
+        );
+        let provider_failed = run_failed_plan_job_ndjson(&opts, provider_runner)?;
+        assert_eq!(provider_failed["reason"], "capability_error");
+        assert_eq!(provider_failed["failure_class"], "provider_error");
+        assert_eq!(provider_failed["exit_code"], Value::Null);
+        assert!(provider_failed["diagnostic"].as_str().is_some_and(|s| {
+            s == "local CLI provider reported an error"
+                && !s.contains("sk-provider-secret")
+                && !s.contains("upstream rejected")
         }));
         Some(())
     })();

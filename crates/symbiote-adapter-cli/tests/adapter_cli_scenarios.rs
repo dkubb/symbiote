@@ -1390,7 +1390,14 @@ fn acli_13_cli_workers_record_structured_failure_diagnostics() {
         j1.and_then(CliFailureDiagnostic::exit),
         Some(ProcessExit::Exited(ExitCode::const_new::<2>()))
     );
-    assert!(j1.is_some_and(|d| d.summary().contains("bad flag see --help")));
+    assert!(
+        j1.is_some_and(|d| { d.summary() == "exit code 2" && !d.summary().contains("bad flag") })
+    );
+    let j3 = sync_port.failure_diagnostic(JobId::const_new::<3>());
+    assert!(j3.is_some_and(|d| {
+        d.summary() == CliFailureClass::ProviderError.default_summary()
+            && !d.summary().contains("quota exceeded")
+    }));
     assert!(sync_port.failure_diagnostic(JobId::const_new::<7>()).is_some_and(|d| {
         d.summary().contains("invalid provider response json")
             && d.summary().contains("json syntax error at line 1 column 1")
