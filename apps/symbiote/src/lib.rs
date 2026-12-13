@@ -21,6 +21,7 @@ use symbiote_adapter_cli::{
     ProcessRunner, ProcessSpawner, SpawnedProcess, StdProcessRunner,
 };
 use symbiote_adapter_llm::{CurlHttpTransport, OpenResponsesWorkerPort};
+use symbiote_runtime::{ClockPort, SystemClock};
 use symbiote_sim::{FaultProfile, run_hierarchical_splice_demo, run_seed_sweep};
 
 struct DynProcessRunner<'a>(&'a mut dyn ProcessRunner);
@@ -257,13 +258,14 @@ where
     O: FnMut(&str),
 {
     let command = parse_cli_args(args)?;
+    let clock = SystemClock::new();
     let mut runner = StdProcessRunner::new();
     execute_command_dyn(
         &command,
         &mut runner,
         StdProcessRunner::new(),
         &|key| std::env::var(key).ok(),
-        std::thread::sleep,
+        |duration| clock.sleep(duration),
         progress,
     )
 }
