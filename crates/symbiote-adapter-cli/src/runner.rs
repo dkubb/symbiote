@@ -1082,6 +1082,48 @@ fn process_group_has_only_zombies(leader_pid: u32) -> io::Result<bool> {
     Ok(parse_ps_group_has_only_zombies(&stdout, leader_pid).unwrap_or(false))
 }
 
+#[cfg(any(unix, test))]
+fn parse_ps_leader_is_zombie(stdout: &str) -> Option<bool> {
+    let mut lines = stdout.lines().map(str::trim).filter(|line| !line.is_empty());
+    let stat = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    Some(stat.starts_with('Z'))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_stat_is_zombie(stat: &str) -> Option<bool> {
+    let after_comm = stat.rsplit_once(')')?.1;
+    let state = after_comm.split_whitespace().next()?;
+    Some(state == "Z" || state == "X")
+}
+
+#[cfg(unix)]
+fn probe_leader_is_zombie(pid: u32) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            && let Some(is_zombie) = parse_proc_stat_is_zombie(&stat)
+        {
+            return Ok(is_zombie);
+        }
+    }
+    let pid_arg = pid.to_string();
+    let output = Command::new("/bin/ps")
+        .env_clear()
+        .args(["-o", "stat=", "-p", &pid_arg])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other("failed to inspect child process state"));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_ps_leader_is_zombie(&stdout).unwrap_or(false))
+}
+
 fn status_to_process_exit(status: ExitStatus) -> ProcessExit {
     status
         .code()
@@ -1092,6 +1134,10 @@ fn status_to_process_exit(status: ExitStatus) -> ProcessExit {
 /// Bounded grace period waited after the direct child exits when a background
 /// descendant still holds `stdout` or `stderr` pipes open (`750 ms`).
 const POST_EXIT_STREAM_DRAIN_GRACE_MS: u64 = 750;
+
+/// Minimum interval between non-reaping leader zombie probes while output
+/// streams remain open (`25 ms`).
+const LEADER_STATE_PROBE_INTERVAL_MS: u64 = 25;
 
 enum StreamChunk {
     Data(Vec<u8>),
@@ -1304,12 +1350,39 @@ impl StreamSlots {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeaderPoll {
+    Running,
+    ExitedUnreaped,
+    #[cfg(not(unix))]
+    Reaped(ProcessExit),
+}
+
 trait ManagedChild {
+    fn poll_leader_state(&mut self) -> io::Result<LeaderPoll>;
     fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>>;
     fn send_kill(&mut self) -> io::Result<()>;
 }
 
 impl ManagedChild for Child {
+    fn poll_leader_state(&mut self) -> io::Result<LeaderPoll> {
+        #[cfg(unix)]
+        {
+            if probe_leader_is_zombie(self.id())? {
+                Ok(LeaderPoll::ExitedUnreaped)
+            } else {
+                Ok(LeaderPoll::Running)
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match self.try_wait_exit()? {
+                Some(exit) => Ok(LeaderPoll::Reaped(exit)),
+                None => Ok(LeaderPoll::Running),
+            }
+        }
+    }
+
     fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>> {
         self.try_wait().map(|status| status.map(status_to_process_exit))
     }
@@ -1357,7 +1430,7 @@ impl ManagedChild for Child {
 
 enum ActiveChild<C> {
     Running(C),
-    Exited { exit: ProcessExit, exited_at: MonotonicInstant },
+    Draining { child: C, exited_at: MonotonicInstant, reaped_exit: Option<ProcessExit> },
 }
 
 struct ManagedProcess<C, Clk = SystemClock> {
@@ -1367,6 +1440,8 @@ struct ManagedProcess<C, Clk = SystemClock> {
     deadline: MonotonicInstant,
     timeout: CliTimeoutSecs,
     post_exit_grace_ms: u64,
+    leader_probe_interval_ms: u64,
+    last_leader_probe: Option<MonotonicInstant>,
 }
 
 impl<C, Clk> ManagedProcess<C, Clk> {
@@ -1376,79 +1451,124 @@ impl<C, Clk> ManagedProcess<C, Clk> {
 }
 
 impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
-    fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
-        let Some(active) = self.lifecycle.as_mut() else {
-            return Err(ProcessError::IoFailed("process handle already completed".to_owned()));
+    fn try_abort_active(&mut self) -> bool {
+        let terminated = match self.lifecycle.as_mut() {
+            Some(
+                ActiveChild::Running(child)
+                | ActiveChild::Draining { child, reaped_exit: None, .. },
+            ) => try_kill_and_reap(child, &self.clock).is_ok(),
+            Some(ActiveChild::Draining { reaped_exit: Some(_), .. }) | None => true,
         };
+        if terminated {
+            self.lifecycle = None;
+            self.streams.clear();
+        }
+        terminated
+    }
+
+    fn advance_running_leader(
+        &mut self,
+        stream_status: &mut StreamPollStatus,
+    ) -> Result<bool, ProcessError> {
+        let now = self.clock.now();
+        let should_probe = stream_status.all_ready()
+            || self.last_leader_probe.is_none_or(|last| {
+                now.saturating_duration_since(last) >= self.leader_probe_interval_ms
+            });
+        let leader_state = if should_probe {
+            self.last_leader_probe = Some(now);
+            match self.lifecycle.as_mut() {
+                Some(ActiveChild::Running(child)) => child
+                    .poll_leader_state()
+                    .map_err(|err| ProcessError::IoFailed(err.to_string()))?,
+                _ => LeaderPoll::Running,
+            }
+        } else {
+            LeaderPoll::Running
+        };
+
+        match leader_state {
+            LeaderPoll::Running => {
+                if self.clock.now().has_reached(self.deadline) {
+                    let _ = self.try_abort_active();
+                    return Err(ProcessError::TimedOut { timeout: self.timeout });
+                }
+                return Ok(false);
+            }
+            LeaderPoll::ExitedUnreaped => {
+                let exited_at = self.clock.now();
+                if let Some(ActiveChild::Running(child)) = self.lifecycle.take() {
+                    self.lifecycle =
+                        Some(ActiveChild::Draining { child, exited_at, reaped_exit: None });
+                }
+            }
+            #[cfg(not(unix))]
+            LeaderPoll::Reaped(exit) => {
+                let exited_at = self.clock.now();
+                if let Some(ActiveChild::Running(child)) = self.lifecycle.take() {
+                    self.lifecycle =
+                        Some(ActiveChild::Draining { child, exited_at, reaped_exit: Some(exit) });
+                }
+            }
+        }
+
+        if !stream_status.all_ready() {
+            *stream_status = match self.streams.poll_all() {
+                Ok(status) => status,
+                Err(err) => {
+                    let _ = self.try_abort_active();
+                    return Err(err);
+                }
+            };
+        }
+        Ok(true)
+    }
+
+    fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+        if self.lifecycle.is_none() {
+            return Err(ProcessError::IoFailed("process handle already completed".to_owned()));
+        }
 
         let mut stream_status = match self.streams.poll_all() {
             Ok(status) => status,
             Err(err) => {
-                match active {
-                    ActiveChild::Running(child) => {
-                        let terminated = try_kill_and_reap(child, &self.clock).is_ok()
-                            || matches!(child.try_wait_exit(), Ok(Some(_)));
-                        if terminated {
-                            self.lifecycle = None;
-                            self.streams.clear();
-                        }
-                    }
-                    ActiveChild::Exited { .. } => {
-                        self.lifecycle = None;
-                        self.streams.clear();
-                    }
-                }
+                let _ = self.try_abort_active();
                 return Err(err);
             }
         };
 
-        let (exit, exited_at) = match active {
-            ActiveChild::Running(child) => {
-                let Some(exit) =
-                    child.try_wait_exit().map_err(|err| ProcessError::IoFailed(err.to_string()))?
-                else {
-                    if self.clock.now().has_reached(self.deadline) {
-                        let terminated = try_kill_and_reap(child, &self.clock).is_ok()
-                            || matches!(child.try_wait_exit(), Ok(Some(_)));
-                        if terminated {
-                            self.lifecycle = None;
-                            self.streams.clear();
-                        }
-                        return Err(ProcessError::TimedOut { timeout: self.timeout });
-                    }
-                    return Ok(None);
-                };
-                let exited_at = self.clock.now();
-                *active = ActiveChild::Exited { exit, exited_at };
-                if !stream_status.all_ready() {
-                    stream_status = match self.streams.poll_all() {
-                        Ok(status) => status,
-                        Err(err) => {
-                            self.lifecycle = None;
-                            self.streams.clear();
-                            return Err(err);
-                        }
-                    };
-                }
-                (exit, exited_at)
-            }
-            ActiveChild::Exited { exit, exited_at } => (*exit, *exited_at),
-        };
-
-        if !stream_status.all_ready() {
-            if self.clock.now().saturating_duration_since(exited_at) < self.post_exit_grace_ms {
-                return Ok(None);
-            }
-            if matches!(stream_status.stdin, StdinPoll::Pending) {
-                self.lifecycle = None;
-                self.streams.clear();
-                return Err(ProcessError::IoFailed(
-                    "stdin write did not complete before post-exit drain deadline".to_owned(),
-                ));
-            }
+        if matches!(self.lifecycle, Some(ActiveChild::Running(_)))
+            && !self.advance_running_leader(&mut stream_status)?
+        {
+            return Ok(None);
         }
 
+        let Some(ActiveChild::Draining { child, exited_at, reaped_exit }) = self.lifecycle.as_mut()
+        else {
+            return Ok(None);
+        };
+
+        if !stream_status.all_ready()
+            && self.clock.now().saturating_duration_since(*exited_at) < self.post_exit_grace_ms
+        {
+            return Ok(None);
+        }
+
+        // Terminate any lingering descendants while the zombie leader still pins its PGID,
+        // then reap the leader so neither descendants nor blocked reader threads survive.
+        let exit = if let Some(already_reaped) = *reaped_exit {
+            already_reaped
+        } else {
+            reap_after_group_kill(child, &self.clock)?
+        };
+
         self.lifecycle = None;
+        if !stream_status.all_ready() && matches!(stream_status.stdin, StdinPoll::Pending) {
+            self.streams.clear();
+            return Err(ProcessError::IoFailed(
+                "stdin write did not complete before post-exit drain deadline".to_owned(),
+            ));
+        }
         let (stdout_bytes, stderr_bytes) = self.streams.take_ready_outputs();
 
         Ok(Some(ProcessOutput {
@@ -1460,13 +1580,11 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
 
     fn kill(&mut self) -> Result<(), ProcessError> {
         match self.lifecycle.as_mut() {
-            Some(ActiveChild::Running(child)) => try_kill_and_reap(child, &self.clock)?,
-            Some(ActiveChild::Exited { .. }) => {
-                return Err(ProcessError::IoFailed(
-                    "cannot terminate process group after leader exit".to_owned(),
-                ));
-            }
-            None => {}
+            Some(
+                ActiveChild::Running(child)
+                | ActiveChild::Draining { child, reaped_exit: None, .. },
+            ) => try_kill_and_reap(child, &self.clock)?,
+            Some(ActiveChild::Draining { reaped_exit: Some(_), .. }) | None => {}
         }
         self.lifecycle = None;
         self.streams.clear();
@@ -1478,14 +1596,14 @@ const BOUNDED_REAP_ATTEMPTS: usize = 50;
 const BOUNDED_REAP_YIELD_ATTEMPTS: usize = 4;
 const BOUNDED_REAP_SLEEP_MS: u64 = 5;
 
-fn try_kill_and_reap<C: ManagedChild, Clk: ClockPort>(
+fn reap_after_group_kill<C: ManagedChild, Clk: ClockPort>(
     child: &mut C,
     clock: &Clk,
-) -> Result<(), ProcessError> {
+) -> Result<ProcessExit, ProcessError> {
     child.send_kill().map_err(|err| ProcessError::IoFailed(err.to_string()))?;
     for attempt in 0..BOUNDED_REAP_ATTEMPTS {
         match child.try_wait_exit() {
-            Ok(Some(_)) => return Ok(()),
+            Ok(Some(exit)) => return Ok(exit),
             Ok(None) => {
                 if attempt < BOUNDED_REAP_YIELD_ATTEMPTS {
                     thread::yield_now();
@@ -1499,6 +1617,13 @@ fn try_kill_and_reap<C: ManagedChild, Clk: ClockPort>(
     Err(ProcessError::IoFailed(
         "child process did not exit within bounded reap window after termination signal".to_owned(),
     ))
+}
+
+fn try_kill_and_reap<C: ManagedChild, Clk: ClockPort>(
+    child: &mut C,
+    clock: &Clk,
+) -> Result<(), ProcessError> {
+    reap_after_group_kill(child, clock).map(|_| ())
 }
 
 fn kill_and_reap<C: ManagedChild, Clk: ClockPort>(child: &mut C, clock: &Clk) {
@@ -1697,6 +1822,8 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessSpawner for StdProcessRunner<
                 deadline,
                 timeout: effective,
                 post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                leader_probe_interval_ms: LEADER_STATE_PROBE_INTERVAL_MS,
+                last_leader_probe: None,
             },
         })
     }
@@ -2783,30 +2910,17 @@ mod tests {
                         );
                     }
 
-                    // Calling kill() after try_wait() already reaped the exited leader while a
-                    // grandchild still holds stdout fails closed rather than signaling a
-                    // reaped PGID or falsely confirming group termination.
+                    // Calling kill() while try_wait() is draining streams after leader exit
+                    // succeeds cleanly because the unreaped zombie leader still pins its PGID.
                     let cancel_handle = spawner.spawn(&grandchild_spec);
                     assert!(cancel_handle.is_ok());
                     if let Ok(mut handle) = cancel_handle {
                         thread::sleep(Duration::from_millis(50));
                         assert_eq!(handle.try_wait(), Ok(None));
                         let kill_started = Instant::now();
-                        assert!(matches!(
-                            handle.kill(),
-                            Err(ProcessError::IoFailed(ref detail))
-                                if detail.contains("after leader exit")
-                        ));
-                        assert!(kill_started.elapsed() < Duration::from_millis(120));
-                        let drained = poll_until_done(&mut handle, Duration::from_secs(5));
-                        assert_eq!(
-                            drained,
-                            Ok(ProcessOutput {
-                                exit: ProcessExit::SUCCESS,
-                                stdout: "done".to_owned(),
-                                stderr: String::new(),
-                            })
-                        );
+                        assert_eq!(handle.kill(), Ok(()));
+                        assert!(kill_started.elapsed() < Duration::from_millis(250));
+                        assert!(handle.try_wait().is_err());
                     }
                 });
                 assert_eq!(checked, Some(()));
@@ -3027,12 +3141,38 @@ mod tests {
             }
 
             struct FakeManagedChild {
+                leader_polls:
+                    std::collections::VecDeque<std::io::Result<super::super::super::LeaderPoll>>,
                 try_wait_outcomes: std::collections::VecDeque<std::io::Result<Option<ProcessExit>>>,
                 kill_outcomes: std::collections::VecDeque<std::io::Result<()>>,
                 reap_calls: Arc<std::sync::atomic::AtomicUsize>,
             }
 
+            impl FakeManagedChild {
+                fn new(
+                    leader_polls: Vec<std::io::Result<super::super::super::LeaderPoll>>,
+                    try_wait_outcomes: Vec<std::io::Result<Option<ProcessExit>>>,
+                    kill_outcomes: Vec<std::io::Result<()>>,
+                    reap_calls: Arc<std::sync::atomic::AtomicUsize>,
+                ) -> Self {
+                    Self {
+                        leader_polls: std::collections::VecDeque::from(leader_polls),
+                        try_wait_outcomes: std::collections::VecDeque::from(try_wait_outcomes),
+                        kill_outcomes: std::collections::VecDeque::from(kill_outcomes),
+                        reap_calls,
+                    }
+                }
+            }
+
             impl super::super::super::ManagedChild for FakeManagedChild {
+                fn poll_leader_state(
+                    &mut self,
+                ) -> std::io::Result<super::super::super::LeaderPoll> {
+                    self.leader_polls
+                        .pop_front()
+                        .unwrap_or(Ok(super::super::super::LeaderPoll::Running))
+                }
+
                 fn try_wait_exit(&mut self) -> std::io::Result<Option<ProcessExit>> {
                     let out = self.try_wait_outcomes.pop_front().unwrap_or(Ok(None));
                     if matches!(out, Ok(Some(_))) {
@@ -3048,24 +3188,21 @@ mod tests {
 
             #[test]
             fn failed_kill_preserves_running_state_streams_and_skips_wait_until_retry() {
-                use std::collections::VecDeque;
                 use std::io;
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
                 use super::super::super::{
-                    ActiveChild, ManagedProcess, OutputStreamSlot, POST_EXIT_STREAM_DRAIN_GRACE_MS,
-                    StreamSlots,
+                    ActiveChild, LeaderPoll, ManagedProcess, OutputStreamSlot,
+                    POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlots,
                 };
 
                 let reap_calls = Arc::new(AtomicUsize::new(0));
-                let child = FakeManagedChild {
-                    try_wait_outcomes: VecDeque::from([Ok(None), Ok(Some(ProcessExit::Signaled))]),
-                    kill_outcomes: VecDeque::from([
-                        Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")),
-                        Ok(()),
-                    ]),
-                    reap_calls: Arc::clone(&reap_calls),
-                };
+                let child = FakeManagedChild::new(
+                    vec![Ok(LeaderPoll::Running)],
+                    vec![Ok(Some(ProcessExit::Signaled))],
+                    vec![Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")), Ok(())],
+                    Arc::clone(&reap_calls),
+                );
                 let mut managed = ManagedProcess {
                     lifecycle: Some(ActiveChild::Running(child)),
                     streams: StreamSlots {
@@ -3077,6 +3214,8 @@ mod tests {
                     deadline: MonotonicInstant::from_millis(60_000),
                     timeout: CliTimeoutSecs::DEFAULT,
                     post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    leader_probe_interval_ms: 0,
+                    last_leader_probe: None,
                 };
 
                 assert!(matches!(
@@ -3099,24 +3238,21 @@ mod tests {
 
             #[test]
             fn failed_kill_allows_recovering_natural_exit_and_streams() {
-                use std::collections::VecDeque;
                 use std::io;
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
                 use super::super::super::{
-                    ActiveChild, ManagedProcess, OutputStreamSlot, POST_EXIT_STREAM_DRAIN_GRACE_MS,
-                    StreamSlots,
+                    ActiveChild, LeaderPoll, ManagedProcess, OutputStreamSlot,
+                    POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlots,
                 };
 
                 let reap_calls = Arc::new(AtomicUsize::new(0));
-                let child = FakeManagedChild {
-                    try_wait_outcomes: VecDeque::from([Ok(None), Ok(Some(ProcessExit::SUCCESS))]),
-                    kill_outcomes: VecDeque::from([Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "EPERM",
-                    ))]),
-                    reap_calls: Arc::clone(&reap_calls),
-                };
+                let child = FakeManagedChild::new(
+                    vec![Ok(LeaderPoll::Running), Ok(LeaderPoll::ExitedUnreaped)],
+                    vec![Ok(Some(ProcessExit::SUCCESS))],
+                    vec![Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")), Ok(())],
+                    Arc::clone(&reap_calls),
+                );
                 let mut managed = ManagedProcess {
                     lifecycle: Some(ActiveChild::Running(child)),
                     streams: StreamSlots {
@@ -3128,6 +3264,8 @@ mod tests {
                     deadline: MonotonicInstant::from_millis(60_000),
                     timeout: CliTimeoutSecs::DEFAULT,
                     post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    leader_probe_interval_ms: 0,
+                    last_leader_probe: None,
                 };
 
                 assert!(matches!(
@@ -3149,7 +3287,6 @@ mod tests {
 
             #[test]
             fn kill_fails_closed_on_invalid_input_and_bounded_reap_without_blocking() {
-                use std::collections::VecDeque;
                 use std::io;
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3160,14 +3297,12 @@ mod tests {
 
                 // InvalidInput from send_kill MUST NOT bypass error handling or enter blocking wait.
                 let reap_calls = Arc::new(AtomicUsize::new(0));
-                let child = FakeManagedChild {
-                    try_wait_outcomes: VecDeque::new(),
-                    kill_outcomes: VecDeque::from([Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "missing process group",
-                    ))]),
-                    reap_calls: Arc::clone(&reap_calls),
-                };
+                let child = FakeManagedChild::new(
+                    vec![],
+                    vec![],
+                    vec![Err(io::Error::new(io::ErrorKind::InvalidInput, "missing process group"))],
+                    Arc::clone(&reap_calls),
+                );
                 let mut managed = ManagedProcess {
                     lifecycle: Some(ActiveChild::Running(child)),
                     streams: StreamSlots { stdin: None, stdout: None, stderr: None },
@@ -3175,6 +3310,8 @@ mod tests {
                     deadline: MonotonicInstant::from_millis(60_000),
                     timeout: CliTimeoutSecs::DEFAULT,
                     post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    leader_probe_interval_ms: 0,
+                    last_leader_probe: None,
                 };
 
                 assert!(matches!(
@@ -3188,11 +3325,8 @@ mod tests {
                 // never exits after send_kill succeeds.
                 let stuck_clock = Arc::new(ManualClock::new());
                 let stuck_reaps = Arc::new(AtomicUsize::new(0));
-                let stuck_child = FakeManagedChild {
-                    try_wait_outcomes: VecDeque::new(),
-                    kill_outcomes: VecDeque::from([Ok(())]),
-                    reap_calls: Arc::clone(&stuck_reaps),
-                };
+                let stuck_child =
+                    FakeManagedChild::new(vec![], vec![], vec![Ok(())], Arc::clone(&stuck_reaps));
                 let mut stuck_managed = ManagedProcess {
                     lifecycle: Some(ActiveChild::Running(stuck_child)),
                     streams: StreamSlots { stdin: None, stdout: None, stderr: None },
@@ -3200,6 +3334,8 @@ mod tests {
                     deadline: MonotonicInstant::from_millis(60_000),
                     timeout: CliTimeoutSecs::DEFAULT,
                     post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    leader_probe_interval_ms: 0,
+                    last_leader_probe: None,
                 };
                 assert!(matches!(
                     stuck_managed.kill(),
@@ -3209,21 +3345,22 @@ mod tests {
                 assert_eq!(stuck_reaps.load(Ordering::Acquire), 0);
 
                 let unkillable_reaps = Arc::new(AtomicUsize::new(0));
-                let mut unkillable = FakeManagedChild {
-                    try_wait_outcomes: VecDeque::new(),
-                    kill_outcomes: VecDeque::from([Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "EPERM",
-                    ))]),
-                    reap_calls: Arc::clone(&unkillable_reaps),
-                };
+                let mut unkillable = FakeManagedChild::new(
+                    vec![],
+                    vec![],
+                    vec![Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM"))],
+                    Arc::clone(&unkillable_reaps),
+                );
                 kill_and_reap(&mut unkillable, &ManualClock::new());
                 assert_eq!(unkillable_reaps.load(Ordering::Acquire), 0);
             }
 
             #[test]
             fn macos_eperm_group_parser_requires_zombie_leader_and_zero_living_members() {
-                use super::super::super::parse_ps_group_has_only_zombies;
+                use super::super::super::{
+                    parse_proc_stat_is_zombie, parse_ps_group_has_only_zombies,
+                    parse_ps_leader_is_zombie,
+                };
 
                 assert_eq!(parse_ps_group_has_only_zombies("42 42 Z\n", 42), Some(true));
                 assert_eq!(parse_ps_group_has_only_zombies("42 42 Z+\n43 42 Z\n", 42), Some(true));
@@ -3237,11 +3374,63 @@ mod tests {
                 // Mismatched PGID or malformed rows return None (fail closed).
                 assert_eq!(parse_ps_group_has_only_zombies("42 99 Z\n", 42), None);
                 assert_eq!(parse_ps_group_has_only_zombies("bad row\n", 42), None);
+
+                assert_eq!(parse_ps_leader_is_zombie("Z+\n"), Some(true));
+                assert_eq!(parse_ps_leader_is_zombie("S\n"), Some(false));
+                assert_eq!(parse_ps_leader_is_zombie(""), None);
+                assert_eq!(parse_proc_stat_is_zombie("42 (my (cmd)) Z 1 42"), Some(true));
+                assert_eq!(parse_proc_stat_is_zombie("42 (sh) S 1 42"), Some(false));
+                assert_eq!(parse_proc_stat_is_zombie("malformed"), None);
+            }
+
+            #[test]
+            fn cancel_during_post_exit_drain_kills_group_before_reaping_leader() {
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                use std::sync::mpsc;
+
+                use super::super::super::{
+                    ActiveChild, LeaderPoll, ManagedProcess, OutputStreamSlot,
+                    POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamChunk, StreamSlots,
+                };
+
+                let (_tx, rx) = mpsc::channel::<StreamChunk>();
+                let reap_calls = Arc::new(AtomicUsize::new(0));
+                let child = FakeManagedChild::new(
+                    vec![Ok(LeaderPoll::ExitedUnreaped)],
+                    vec![Ok(Some(ProcessExit::SUCCESS))],
+                    vec![Ok(())],
+                    Arc::clone(&reap_calls),
+                );
+                let mut managed = ManagedProcess {
+                    lifecycle: Some(ActiveChild::Running(child)),
+                    streams: StreamSlots {
+                        stdin: None,
+                        stdout: Some(OutputStreamSlot::pending(rx)),
+                        stderr: None,
+                    },
+                    clock: ManualClock::new(),
+                    deadline: MonotonicInstant::from_millis(60_000),
+                    timeout: CliTimeoutSecs::DEFAULT,
+                    post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    leader_probe_interval_ms: 0,
+                    last_leader_probe: None,
+                };
+
+                // Leader exits as unreaped zombie while descendant holds stdout open:
+                // enters Draining without reaping leader.
+                assert_eq!(managed.try_wait(), Ok(None));
+                assert!(managed.is_active());
+                assert_eq!(reap_calls.load(Ordering::Acquire), 0);
+
+                // Cancellation during Draining kills the process group while PGID is
+                // still pinned and reaps the leader cleanly.
+                assert_eq!(managed.kill(), Ok(()));
+                assert_eq!(reap_calls.load(Ordering::Acquire), 1);
+                assert!(!managed.is_active());
             }
 
             #[test]
             fn stream_error_retains_running_child_when_cleanup_kill_fails() {
-                use std::collections::VecDeque;
                 use std::io;
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3251,14 +3440,12 @@ mod tests {
                 };
 
                 let reap_calls = Arc::new(AtomicUsize::new(0));
-                let child = FakeManagedChild {
-                    try_wait_outcomes: VecDeque::from([Ok(None), Ok(Some(ProcessExit::Signaled))]),
-                    kill_outcomes: VecDeque::from([
-                        Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")),
-                        Ok(()),
-                    ]),
-                    reap_calls: Arc::clone(&reap_calls),
-                };
+                let child = FakeManagedChild::new(
+                    vec![],
+                    vec![Ok(Some(ProcessExit::Signaled))],
+                    vec![Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")), Ok(())],
+                    Arc::clone(&reap_calls),
+                );
                 let mut managed = ManagedProcess {
                     lifecycle: Some(ActiveChild::Running(child)),
                     streams: StreamSlots {
@@ -3272,6 +3459,8 @@ mod tests {
                     deadline: MonotonicInstant::from_millis(60_000),
                     timeout: CliTimeoutSecs::DEFAULT,
                     post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    leader_probe_interval_ms: 0,
+                    last_leader_probe: None,
                 };
 
                 // Stream overflow triggers cleanup kill, which fails -> handle MUST stay active.
@@ -3290,22 +3479,22 @@ mod tests {
 
             #[test]
             fn stdin_non_broken_pipe_error_fails_and_pending_stdin_fails_at_drain_deadline() {
-                use std::collections::VecDeque;
                 use std::io;
                 use std::sync::atomic::AtomicUsize;
                 use std::sync::mpsc;
 
                 use super::super::super::{
-                    ActiveChild, ManagedProcess, OutputStreamSlot, POST_EXIT_STREAM_DRAIN_GRACE_MS,
-                    StreamSlot, StreamSlots,
+                    ActiveChild, LeaderPoll, ManagedProcess, OutputStreamSlot,
+                    POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlot, StreamSlots,
                 };
 
                 // Genuine non-BrokenPipe stdin error fails closed immediately.
-                let child_err = FakeManagedChild {
-                    try_wait_outcomes: VecDeque::from([Ok(Some(ProcessExit::SUCCESS))]),
-                    kill_outcomes: VecDeque::from([Ok(())]),
-                    reap_calls: Arc::new(AtomicUsize::new(0)),
-                };
+                let child_err = FakeManagedChild::new(
+                    vec![],
+                    vec![Ok(Some(ProcessExit::SUCCESS))],
+                    vec![Ok(())],
+                    Arc::new(AtomicUsize::new(0)),
+                );
                 let mut managed_err = ManagedProcess {
                     lifecycle: Some(ActiveChild::Running(child_err)),
                     streams: StreamSlots {
@@ -3320,6 +3509,8 @@ mod tests {
                     deadline: MonotonicInstant::from_millis(60_000),
                     timeout: CliTimeoutSecs::DEFAULT,
                     post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    leader_probe_interval_ms: 0,
+                    last_leader_probe: None,
                 };
                 assert!(matches!(
                     managed_err.try_wait(),
@@ -3330,11 +3521,12 @@ mod tests {
                 // Pending stdin held open past post-exit drain deadline fails closed instead of
                 // discarding the incomplete write and returning success.
                 let (_tx, rx) = mpsc::sync_channel::<io::Result<()>>(1);
-                let child_pending = FakeManagedChild {
-                    try_wait_outcomes: VecDeque::from([Ok(Some(ProcessExit::SUCCESS))]),
-                    kill_outcomes: VecDeque::from([Ok(())]),
-                    reap_calls: Arc::new(AtomicUsize::new(0)),
-                };
+                let child_pending = FakeManagedChild::new(
+                    vec![Ok(LeaderPoll::ExitedUnreaped)],
+                    vec![Ok(Some(ProcessExit::SUCCESS))],
+                    vec![Ok(())],
+                    Arc::new(AtomicUsize::new(0)),
+                );
                 let mut managed_pending = ManagedProcess {
                     lifecycle: Some(ActiveChild::Running(child_pending)),
                     streams: StreamSlots {
@@ -3346,6 +3538,8 @@ mod tests {
                     deadline: MonotonicInstant::from_millis(60_000),
                     timeout: CliTimeoutSecs::DEFAULT,
                     post_exit_grace_ms: 0,
+                    leader_probe_interval_ms: 0,
+                    last_leader_probe: None,
                 };
                 assert!(matches!(
                     managed_pending.try_wait(),
@@ -3356,8 +3550,7 @@ mod tests {
             }
 
             #[test]
-            fn stream_error_unwedges_when_unkillable_child_exits_naturally() {
-                use std::collections::VecDeque;
+            fn stream_error_unwedges_once_group_termination_is_confirmed() {
                 use std::io;
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3367,14 +3560,12 @@ mod tests {
                 };
 
                 let reap_calls = Arc::new(AtomicUsize::new(0));
-                let child = FakeManagedChild {
-                    try_wait_outcomes: VecDeque::from([Ok(None), Ok(Some(ProcessExit::SUCCESS))]),
-                    kill_outcomes: VecDeque::from([
-                        Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")),
-                        Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")),
-                    ]),
-                    reap_calls: Arc::clone(&reap_calls),
-                };
+                let child = FakeManagedChild::new(
+                    vec![],
+                    vec![Ok(Some(ProcessExit::SUCCESS))],
+                    vec![Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")), Ok(())],
+                    Arc::clone(&reap_calls),
+                );
                 let mut managed = ManagedProcess {
                     lifecycle: Some(ActiveChild::Running(child)),
                     streams: StreamSlots {
@@ -3388,14 +3579,16 @@ mod tests {
                     deadline: MonotonicInstant::from_millis(60_000),
                     timeout: CliTimeoutSecs::DEFAULT,
                     post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    leader_probe_interval_ms: 0,
+                    last_leader_probe: None,
                 };
 
-                // First try_wait fails stream + EPERM kill while child is still alive -> stays active.
+                // First try_wait fails stream + EPERM kill -> handle stays active without reaping.
                 assert!(managed.try_wait().is_err());
                 assert!(managed.is_active());
+                assert_eq!(reap_calls.load(Ordering::Acquire), 0);
 
-                // Child has now exited naturally: next try_wait observes and reaps the exit,
-                // clearing active state so subsequent kill() confirms termination cleanly.
+                // Once group termination is confirmed, next try_wait reaps and clears active state.
                 assert!(managed.try_wait().is_err());
                 assert!(!managed.is_active());
                 assert_eq!(managed.kill(), Ok(()));
@@ -3407,14 +3600,17 @@ mod tests {
                 use std::io;
 
                 use super::super::super::{
-                    ActiveChild, ManagedChild, ManagedProcess, POST_EXIT_STREAM_DRAIN_GRACE_MS,
-                    StreamSlots,
+                    ActiveChild, LeaderPoll, ManagedChild, ManagedProcess,
+                    POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlots,
                 };
 
                 struct ReapFailsOnce {
                     reap_failed: bool,
                 }
                 impl ManagedChild for ReapFailsOnce {
+                    fn poll_leader_state(&mut self) -> io::Result<LeaderPoll> {
+                        Ok(LeaderPoll::Running)
+                    }
                     fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>> {
                         if !self.reap_failed {
                             self.reap_failed = true;
@@ -3434,6 +3630,8 @@ mod tests {
                     deadline: MonotonicInstant::from_millis(60_000),
                     timeout: CliTimeoutSecs::DEFAULT,
                     post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    leader_probe_interval_ms: 0,
+                    last_leader_probe: None,
                 };
                 assert!(matches!(
                     managed.kill(),
@@ -3446,26 +3644,23 @@ mod tests {
 
             #[test]
             fn manual_clock_enforces_exact_wall_clock_deadline_without_sleeping() {
-                use std::collections::VecDeque;
                 use std::io;
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
                 use super::super::super::{
-                    ActiveChild, ManagedProcess, POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlots,
+                    ActiveChild, LeaderPoll, ManagedProcess, POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    StreamSlots,
                 };
 
                 let clock = Arc::new(ManualClock::new());
                 let reap_calls = Arc::new(AtomicUsize::new(0));
                 let timeout = CliTimeoutSecs::const_new::<2>();
-                let child = FakeManagedChild {
-                    try_wait_outcomes: VecDeque::from([
-                        Ok(None),
-                        Ok(None),
-                        Ok(Some(ProcessExit::Signaled)),
-                    ]),
-                    kill_outcomes: VecDeque::from([Ok(())]),
-                    reap_calls: Arc::clone(&reap_calls),
-                };
+                let child = FakeManagedChild::new(
+                    vec![Ok(LeaderPoll::Running), Ok(LeaderPoll::Running)],
+                    vec![Ok(Some(ProcessExit::Signaled))],
+                    vec![Ok(())],
+                    Arc::clone(&reap_calls),
+                );
                 let mut managed = ManagedProcess {
                     lifecycle: Some(ActiveChild::Running(child)),
                     streams: StreamSlots { stdin: None, stdout: None, stderr: None },
@@ -3473,6 +3668,8 @@ mod tests {
                     deadline: clock.now().saturating_add_millis(timeout.as_millis()),
                     timeout,
                     post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    leader_probe_interval_ms: 0,
+                    last_leader_probe: None,
                 };
 
                 assert_eq!(clock.advance_millis(1_999), MonotonicInstant::from_millis(1_999));
@@ -3488,18 +3685,12 @@ mod tests {
                 // When timeout cleanup kill fails, handle remains active so caller can retry kill.
                 let clock2 = Arc::new(ManualClock::new());
                 let reap_calls2 = Arc::new(AtomicUsize::new(0));
-                let child2 = FakeManagedChild {
-                    try_wait_outcomes: VecDeque::from([
-                        Ok(None),
-                        Ok(None),
-                        Ok(Some(ProcessExit::Signaled)),
-                    ]),
-                    kill_outcomes: VecDeque::from([
-                        Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")),
-                        Ok(()),
-                    ]),
-                    reap_calls: Arc::clone(&reap_calls2),
-                };
+                let child2 = FakeManagedChild::new(
+                    vec![Ok(LeaderPoll::Running)],
+                    vec![Ok(Some(ProcessExit::Signaled))],
+                    vec![Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")), Ok(())],
+                    Arc::clone(&reap_calls2),
+                );
                 let mut managed2 = ManagedProcess {
                     lifecycle: Some(ActiveChild::Running(child2)),
                     streams: StreamSlots { stdin: None, stdout: None, stderr: None },
@@ -3507,6 +3698,8 @@ mod tests {
                     deadline: clock2.now().saturating_add_millis(timeout.as_millis()),
                     timeout,
                     post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                    leader_probe_interval_ms: 0,
+                    last_leader_probe: None,
                 };
                 assert_eq!(
                     clock2.advance_millis(timeout.as_millis()),
@@ -3580,43 +3773,77 @@ mod tests {
 
             #[test]
             fn does_not_hang_when_background_descendant_holds_stdout_and_stderr_open() {
-                let mut runner = StdProcessRunner::new();
-                let checked =
-                    sample_spec("/bin/sh", &["-c", "echo ok; (sleep 30) &"], "").map(|spec| {
-                        let run_started = Instant::now();
-                        let run_out = runner.run(&spec);
+                use std::fs;
+                use std::process::Command;
+
+                let assert_pid_dead = |marker: &std::path::Path| {
+                    if let Ok(pid_text) = fs::read_to_string(marker)
+                        && let Ok(descendant_pid) = pid_text.trim().parse::<u32>()
+                    {
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        let mut alive = true;
+                        while Instant::now() < deadline {
+                            let status = Command::new("/bin/kill")
+                                .env_clear()
+                                .args(["-0", &descendant_pid.to_string()])
+                                .status();
+                            if status.is_ok_and(|s| !s.success()) {
+                                alive = false;
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(20));
+                        }
                         assert!(
-                            run_started.elapsed() < Duration::from_secs(5),
-                            "StdProcessRunner::run hung waiting for background pipe holder"
+                            !alive,
+                            "descendant PID {descendant_pid} survived completion group cleanup"
+                        );
+                    }
+                };
+
+                let mut runner = StdProcessRunner::new();
+                let marker_file = std::env::temp_dir()
+                    .join(format!("symbiote-drain-descendant-pid-{}", std::process::id()));
+                drop(fs::remove_file(&marker_file));
+                let script = format!("echo ok; sleep 30 & echo $! > '{}'", marker_file.display());
+                let checked = sample_spec("/bin/sh", &["-c", &script], "").map(|spec| {
+                    let run_started = Instant::now();
+                    let run_out = runner.run(&spec);
+                    assert!(
+                        run_started.elapsed() < Duration::from_secs(5),
+                        "StdProcessRunner::run hung waiting for background pipe holder"
+                    );
+                    assert_eq!(
+                        run_out,
+                        Ok(ProcessOutput {
+                            exit: ProcessExit::SUCCESS,
+                            stdout: "ok\n".to_owned(),
+                            stderr: String::new(),
+                        })
+                    );
+                    assert_pid_dead(&marker_file);
+
+                    drop(fs::remove_file(&marker_file));
+                    let spawn_started = Instant::now();
+                    let spawned = runner.spawn(&spec);
+                    assert!(spawned.is_ok());
+                    if let Ok(mut handle) = spawned {
+                        let wait_out = poll_until_done(&mut handle, Duration::from_secs(5));
+                        assert!(
+                            spawn_started.elapsed() < Duration::from_secs(5),
+                            "StdSpawnedProcess::try_wait hung waiting for background pipe holder"
                         );
                         assert_eq!(
-                            run_out,
+                            wait_out,
                             Ok(ProcessOutput {
                                 exit: ProcessExit::SUCCESS,
                                 stdout: "ok\n".to_owned(),
                                 stderr: String::new(),
                             })
                         );
-
-                        let spawn_started = Instant::now();
-                        let spawned = runner.spawn(&spec);
-                        assert!(spawned.is_ok());
-                        if let Ok(mut handle) = spawned {
-                            let wait_out = poll_until_done(&mut handle, Duration::from_secs(5));
-                            assert!(
-                                spawn_started.elapsed() < Duration::from_secs(5),
-                                "StdSpawnedProcess::try_wait hung waiting for background pipe holder"
-                            );
-                            assert_eq!(
-                                wait_out,
-                                Ok(ProcessOutput {
-                                    exit: ProcessExit::SUCCESS,
-                                    stdout: "ok\n".to_owned(),
-                                    stderr: String::new(),
-                                })
-                            );
-                        }
-                    });
+                        assert_pid_dead(&marker_file);
+                    }
+                });
+                drop(fs::remove_file(&marker_file));
                 assert_eq!(checked, Some(()));
             }
 
