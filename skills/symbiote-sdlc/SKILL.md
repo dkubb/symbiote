@@ -129,8 +129,8 @@ Load these local references when needed:
   cross-surface disagreement handling.
 - [`references/recursive-ratchet.md`](references/recursive-ratchet.md) —
   product-vs-policy separation, parent Q&A folding, provenance hygiene,
-  cross-branch visibility, recorded preferences, Clippy/`dylint` ratcheting,
-  and the SDLC improvement loop.
+  plan-funneled multi-angle coordination, concurrent `plan.yaml` locking,
+  recorded preferences, Clippy/`dylint` ratcheting, and the SDLC loop.
 
 ## Process
 
@@ -147,6 +147,15 @@ Load these local references when needed:
   `publishable`).
 - Publish active interfaces and assumptions in the plan so parallel or
   sequential tasks expose overlap early.
+- Funnel multi-angle work through `plan.yaml`: independent specialists (DST
+  hunters, code workers, trailing reviewers, and docs/skills contexts) route
+  new findings, ratchets, and backfills through `dag-chart` CLI commands so the
+  main coordinator retains visibility and nothing appears on `main` out of thin
+  air (barring emergencies, plus the authorized docs/skills worktree exception
+  in [`references/recursive-ratchet.md`](references/recursive-ratchet.md)).
+  Tolerate concurrent `plan.yaml` writes via `dag-chart` locking, and commit
+  external `plan.yaml` additions in dedicated atomic commits without
+  piggybacking them onto unrelated commits.
 - Dispatch one bounded task per fresh subagent with no hidden parent chat
   history.
 
@@ -251,7 +260,9 @@ Load [`references/recursive-ratchet.md`](references/recursive-ratchet.md):
   `Task:` trailer validation, and match reconciled `plan.yaml` entries.
 - Every claim matches executed verification evidence and exact commit OIDs.
 - Every verified bug, weakness, or spec mismatch discovered during work or
-  review was added to `plan.yaml` rather than left in volatile chat context.
+  review was added to `plan.yaml` via `dag-chart` rather than left in volatile
+  chat context, and external `plan.yaml` additions were committed in dedicated
+  atomic commits rather than piggybacked onto unrelated commits.
 - Parent Q&A gaps were folded back into durable specs or task docs.
 - Every new or changed artifact class (code, specs, skills, docs, configs)
   asked *"How do we verify this deterministically?"* and placed each invariant

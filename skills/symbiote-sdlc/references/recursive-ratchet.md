@@ -59,18 +59,52 @@ Rules for provenance and mechanical commit validation:
 - Prefer current-state specs for daily work. Use Git history and provenance
   links for directed archaeology.
 
-## 4. Cross-branch visibility (lightweight message board)
+## 4. Cross-branch visibility and plan-funneled coordination
 
 Before the harness automates a message board, the `dag-chart` plan and task
-handoffs serve as the shared visibility surface:
+handoffs serve as the shared visibility surface across all parallel efforts.
+
+### Active task interfaces and overlap
 
 - Each active task publishes its owned interfaces, new glossary terms, and key
-  assumptions in its task metadata/handoff.
-- At integration or review, the planner checks active/recent tasks for duplicate
-  helpers, conflicting assumptions, or shared-concept drift.
+  assumptions in its task metadata and handoff.
+- At integration or review, the planner checks active and recent tasks for
+  duplicate helpers, conflicting assumptions, or shared-concept drift.
 - When overlap appears, make an explicit **converge or diverge** decision and
   record the reason rather than letting near-duplicate abstractions silently
   fork.
+
+### Plan-funneled multi-angle coordination
+
+Multiple independent contexts may examine and improve Symbiote in parallel from
+different angles (for example, skills and docs, continuous DST hunters, product
+code workers, and trailing code reviewers):
+
+- **Funnel work through `plan.yaml` by default**: barring genuine emergencies,
+  every specialist angle records new bugs, backfills, ratchets, and follow-up
+  tasks in `plan.yaml` instead of landing unannounced product or ratchet
+  changes directly on `main`. This keeps the main Symbiote coordinator aware of
+  all pending work rather than letting changes appear out of thin air.
+- **Explicit docs/skills worktree exception**: the dedicated skills and SDLC
+  documentation context is authorized to maintain `skills/` and SDLC docs in
+  its own Git worktree and fast-forward merge into `main` when ready. Keep that
+  work scoped to skills and SDLC docs, and keep product or `xtask` work
+  funneled through `plan.yaml` (until Symbiote itself routes docs and skills
+  plan tasks to that context).
+
+### Concurrent `plan.yaml` writes and dedicated plan commits
+
+- **Tolerate concurrent writes via `dag-chart` locking**: all workers must
+  tolerate external additions to `plan.yaml` from other angles. Perform every
+  `plan.yaml` mutation through the `dag-chart` CLI, which serializes concurrent
+  writes using its sidecar lock (`<canonical-plan>.lock`) and atomic
+  replacement. Never hand-edit `plan.yaml` while other workers are active, and
+  re-observe live `plan.yaml` state before acting.
+- **Dedicated atomic commits for external plan additions**: the worker managing
+  commits on `main` must notice `plan.yaml` additions written by other workers
+  and record them in dedicated atomic commits (for example,
+  `Add T-... to plan.yaml`). Never piggyback an unrelated `plan.yaml` addition
+  into a commit created for another purpose.
 
 ## 5. Trailing background code reviews (`codex` CLI)
 
