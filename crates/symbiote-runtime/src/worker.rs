@@ -4,7 +4,9 @@ use core::fmt;
 
 use symbiote_atlas::{PatternCatalog, PatternId, PatternVersion};
 use symbiote_context::EffectiveInput;
-use symbiote_kernel::{CapabilityId, FailureKind, JobId, RetrySafetyEvidence, ScopeInstanceId};
+use symbiote_kernel::{
+    CapabilityId, EpochMillis, FailureKind, JobId, RetrySafetyEvidence, ScopeInstanceId,
+};
 use symbiote_petri::{GuardTag, TransitionId, WorkflowNet};
 
 use crate::domain::{SessionBinding, WorkerJobOwnership, WorkerRetentionState, WorkerSessionError};
@@ -210,6 +212,21 @@ pub trait WorkerPort<Item> {
     #[must_use]
     fn job_ownership(&self, _job: JobId) -> WorkerJobOwnership {
         WorkerJobOwnership::Unknown
+    }
+
+    /// Return the durable wall-clock deadline that will apply to a newly
+    /// submitted `Job`, or `None` when this worker enforces no bounded deadline.
+    #[must_use]
+    fn next_job_deadline(&self) -> Option<EpochMillis> {
+        None
+    }
+
+    /// Return this worker's current wall-clock timestamp for evaluating
+    /// recorded durable `Job` deadlines during crash recovery, or `None` when
+    /// this worker has no wall-clock source.
+    #[must_use]
+    fn current_epoch_millis(&self) -> Option<EpochMillis> {
+        None
     }
 
     /// Return the durable [`SessionBinding`] currently bound to this worker port, if any.

@@ -8,9 +8,9 @@ use symbiote_atlas::PatternCatalog;
 use symbiote_context::{Context, ContextError, ContextId, ContextStore};
 use symbiote_event_log::{Accepted, EventId, ProducerId, Proposal, Refusal};
 use symbiote_kernel::{
-    CapabilityId, Command, CompositeEntryRejectionReason, ExecutionView, Fact, FailureKind, JobId,
-    JobPhase, KernelError, KernelToken, ReadyTransition, RetrySafetyEvidence, SessionId,
-    UnmatchedDataToken,
+    CapabilityId, Command, CompositeEntryRejectionReason, EpochMillis, ExecutionView, Fact,
+    FailureKind, JobId, JobPhase, KernelError, KernelToken, ReadyTransition, RetrySafetyEvidence,
+    SessionId, UnmatchedDataToken,
 };
 use symbiote_petri::{GuardTag, PortKind, TransitionBody, WorkflowNet};
 use symbiote_scheduler::{
@@ -1099,12 +1099,14 @@ where
 
     fn next_unowned_recovered_job(&mut self) -> Option<(JobId, Command)> {
         let view = self.persisted.view();
-        self.recovered_jobs.retain(|job| recovered_reconcile_command(view, *job).is_some());
+        let now_epoch = self.worker.current_epoch_millis();
+        self.recovered_jobs
+            .retain(|job| recovered_reconcile_command(view, *job, now_epoch).is_some());
         self.recovered_jobs.iter().copied().find_map(|job| {
             if self.worker.job_ownership(job).is_owned() {
                 None
             } else {
-                recovered_reconcile_command(view, job).map(|cmd| (job, cmd))
+                recovered_reconcile_command(view, job, now_epoch).map(|cmd| (job, cmd))
             }
         })
     }
@@ -1295,10 +1297,9 @@ where
             Err(err) => return Err(RuntimeError::Kernel(err)),
         };
 
-        let accepted = self.apply_coordinator_command(Command::SubmitJob {
-            job: job_id,
-            deadline_epoch_ms: None,
-        })?;
+        let deadline_epoch_ms = self.worker.next_job_deadline();
+        let accepted =
+            self.apply_coordinator_command(Command::SubmitJob { job: job_id, deadline_epoch_ms })?;
         match self.worker.dispatch(DispatchedJob { job_id, scope, transition, input }) {
             Ok(()) => Ok(TickOutcome::Progressed(accepted)),
             Err(worker_err) => {
@@ -1309,10 +1310,23 @@ where
     }
 }
 
-fn recovered_reconcile_command(view: ExecutionView<'_>, job: JobId) -> Option<Command> {
-    match view.job(job).map(|rec| rec.phase) {
-        Some(JobPhase::Submitted | JobPhase::Running) => Some(Command::MarkInDoubt { job }),
-        Some(JobPhase::CancelObserved) => {
+fn recovered_reconcile_command(
+    view: ExecutionView<'_>,
+    job: JobId,
+    now_epoch: Option<EpochMillis>,
+) -> Option<Command> {
+    let rec = view.job(job)?;
+    match rec.phase {
+        JobPhase::Submitted | JobPhase::Running => {
+            if let (Some(deadline), Some(now)) = (rec.deadline_epoch_ms, now_epoch)
+                && now.has_reached(deadline)
+            {
+                Some(Command::ReportFailure { job, reason: FailureKind::TimedOut })
+            } else {
+                Some(Command::MarkInDoubt { job })
+            }
+        }
+        JobPhase::CancelObserved => {
             Some(Command::ReportFailure { job, reason: FailureKind::Cancelled })
         }
         _ => None,
@@ -1323,7 +1337,7 @@ fn collect_recovered_active_jobs(view: ExecutionView<'_>) -> BTreeSet<JobId> {
     let mut active = BTreeSet::new();
     for accepted in view.event_log().accepted() {
         if let Fact::JobSubmitted { job, .. } = accepted.payload()
-            && recovered_reconcile_command(view, *job).is_some()
+            && recovered_reconcile_command(view, *job, None).is_some()
         {
             let _ = active.insert(*job);
         }
