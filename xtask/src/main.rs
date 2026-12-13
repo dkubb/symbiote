@@ -562,8 +562,23 @@ fn run_dst_coverage(repo_root: &Path, extra_args: &[String]) -> Result<(), Strin
     Ok(())
 }
 
+const DENY_INVOCATIONS: &[&[&str]] = &[
+    &["deny", "check"],
+    &["deny", "--manifest-path", "xtask/Cargo.toml", "--config", ".cargo/deny.toml", "check"],
+];
+
 fn run_deny(repo_root: &Path) -> Result<(), String> {
-    run_status(repo_root, "cargo", &["deny", "check"], &[])
+    run_deny_with(repo_root, run_status)
+}
+
+fn run_deny_with<F>(repo_root: &Path, mut runner: F) -> Result<(), String>
+where
+    F: FnMut(&Path, &str, &[&str], &[(&str, String)]) -> Result<(), String>,
+{
+    for args in DENY_INVOCATIONS {
+        runner(repo_root, "cargo", args, &[])?;
+    }
+    Ok(())
 }
 
 fn run_verify(repo_root: &Path) -> Result<(), String> {
@@ -3327,6 +3342,52 @@ ctx = { package = "symbiote-context", path = "crates/symbiote-context" }
             err.as_ref().is_err_and(|m| m.contains("symbiote-context") && m.contains("workspace")),
             "expected workspace-inherited Tier 0 violation, got: {err:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn run_deny_audits_workspace_and_xtask_manifests() -> Result<(), String> {
+        let root = Path::new("/tmp/symbiote-deny-test");
+        let mut seen: Vec<(String, Vec<String>)> = Vec::new();
+        super::run_deny_with(root, |dir, prog, args, envs| {
+            assert_eq!(dir, root);
+            assert_eq!(envs, []);
+            seen.push((prog.to_owned(), args.iter().map(|s| (*s).to_owned()).collect()));
+            Ok(())
+        })?;
+        assert_eq!(
+            seen,
+            vec![
+                ("cargo".to_owned(), vec!["deny".to_owned(), "check".to_owned()]),
+                (
+                    "cargo".to_owned(),
+                    vec![
+                        "deny".to_owned(),
+                        "--manifest-path".to_owned(),
+                        "xtask/Cargo.toml".to_owned(),
+                        "--config".to_owned(),
+                        ".cargo/deny.toml".to_owned(),
+                        "check".to_owned(),
+                    ],
+                ),
+            ]
+        );
+
+        let mut fail_root_calls = 0usize;
+        let root_err = super::run_deny_with(root, |_dir, _prog, _args, _envs| {
+            fail_root_calls += 1;
+            Err("root deny failed".to_owned())
+        });
+        assert_eq!(root_err, Err("root deny failed".to_owned()));
+        assert_eq!(fail_root_calls, 1);
+
+        let mut fail_xtask_calls = 0usize;
+        let xtask_err = super::run_deny_with(root, |_dir, _prog, _args, _envs| {
+            fail_xtask_calls += 1;
+            if fail_xtask_calls == 2 { Err("xtask deny failed".to_owned()) } else { Ok(()) }
+        });
+        assert_eq!(xtask_err, Err("xtask deny failed".to_owned()));
+        assert_eq!(fail_xtask_calls, 2);
         Ok(())
     }
 }

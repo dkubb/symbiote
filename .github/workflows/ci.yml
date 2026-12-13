@@ -96,7 +96,7 @@ jobs:
         uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-deny@0.22.3
-      - name: Run cargo xtask deny
+      - name: Run cargo xtask deny (workspace and xtask)
         run: cargo xtask deny
 
   coverage:
