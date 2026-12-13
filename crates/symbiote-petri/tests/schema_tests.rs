@@ -7,10 +7,13 @@ use schemars::JsonSchema;
 use serde_json::{Map, Value, json};
 use symbiote_petri::{
     ColoredToken, GuardTag, InputPort, MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, MAX_PLACES,
-    MAX_TRANSITIONS, PetriNet, Transition, WorkflowNet,
+    MAX_TRANSITIONS, PetriNet, Transition, TransitionBody, WorkflowNet,
 };
 
 fn resolve_def<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
+    if reference == "#" {
+        return Some(root);
+    }
     let name = reference.strip_prefix("#/$defs/")?;
     root.get("$defs")?.get(name)
 }
@@ -357,6 +360,119 @@ fn mixed_workflow_net_pairs_generate_distinct_defs_and_validate_both_orders() {
         assert!(serde_json::from_value::<GuardMix>(json!([tag_wf, bool_wf])).is_ok());
         assert!(serde_json::from_value::<GuardMix>(json!([tag_wf, tag_wf])).is_err());
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, schemars::JsonSchema)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[allow(dead_code)]
+struct Men(String);
+
+#[derive(Debug, Clone, PartialEq, Eq, schemars::JsonSchema)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[allow(dead_code)]
+struct Menu(u16);
+
+#[test]
+fn delimiter_free_concatenation_pairs_have_distinct_petri_defs_and_validate() {
+    assert_ne!(
+        <TransitionBody<Men, u16> as JsonSchema>::schema_id(),
+        <TransitionBody<Menu, i16> as JsonSchema>::schema_id()
+    );
+    assert_ne!(
+        <Transition<Men, u16> as JsonSchema>::schema_id(),
+        <Transition<Menu, i16> as JsonSchema>::schema_id()
+    );
+    assert_ne!(
+        <PetriNet<Men, u16> as JsonSchema>::schema_id(),
+        <PetriNet<Menu, i16> as JsonSchema>::schema_id()
+    );
+    assert_ne!(
+        <WorkflowNet<Men, u16> as JsonSchema>::schema_id(),
+        <WorkflowNet<Menu, i16> as JsonSchema>::schema_id()
+    );
+    assert_ne!(
+        <ColoredToken<Men, u16, bool> as JsonSchema>::schema_id(),
+        <ColoredToken<Menu, i16, bool> as JsonSchema>::schema_id()
+    );
+
+    let wf_pair = schemars::schema_for!((WorkflowNet<Men, u16>, WorkflowNet<Menu, i16>));
+    let prefix = wf_pair.as_value().get("prefixItems").and_then(Value::as_array);
+    assert_eq!(prefix.map(Vec::len), Some(2));
+    assert_ne!(
+        prefix.and_then(|p| p.first()).and_then(|s| s.get("$ref")),
+        prefix.and_then(|p| p.get(1)).and_then(|s| s.get("$ref")),
+    );
+
+    let first_wf = sample_workflow_json(&json!("alpha"), &json!(42));
+    let second_wf = sample_workflow_json(&json!(7), &json!(-3));
+    assert!(validate_schema(&wf_pair, &json!([first_wf, second_wf])));
+    assert!(!validate_schema(&wf_pair, &json!([first_wf, first_wf])));
+    assert!(!validate_schema(&wf_pair, &json!([second_wf, second_wf])));
+
+    let body_pair = schemars::schema_for!((TransitionBody<Men, u16>, TransitionBody<Menu, i16>));
+    let body_prefix = body_pair.as_value().get("prefixItems").and_then(Value::as_array);
+    assert_eq!(body_prefix.map(Vec::len), Some(2));
+    assert_ne!(
+        body_prefix.and_then(|p| p.first()).and_then(|s| s.get("$ref")),
+        body_prefix.and_then(|p| p.get(1)).and_then(|s| s.get("$ref")),
+    );
+    assert!(validate_schema(&body_pair, &json!([{"Atomic": "alpha"}, {"Atomic": 7}])));
+    assert!(!validate_schema(&body_pair, &json!([{"Atomic": "alpha"}, {"Atomic": "beta"}])));
+
+    let token_pair =
+        schemars::schema_for!((ColoredToken<Men, u16, bool>, ColoredToken<Menu, i16, bool>));
+    assert!(validate_schema(
+        &token_pair,
+        &json!([
+            {"origin": "alpha", "data": 5, "tag": true},
+            {"origin": 9, "data": -2, "tag": false}
+        ])
+    ));
+    assert!(!validate_schema(
+        &token_pair,
+        &json!([
+            {"origin": "alpha", "data": 5, "tag": true},
+            {"origin": "beta", "data": 5, "tag": false}
+        ])
+    ));
+}
+
+#[test]
+fn recursive_root_ref_validates_one_level_composite_workflow_schema() {
+    let wf_schema = schemars::schema_for!(WorkflowNet<String, GuardTag>);
+    let child_wf = sample_workflow_json(&json!("leaf"), &json!(1));
+    let parent_wf = json!({
+        "net": {
+            "places": [1, 2],
+            "transitions": [{
+                "id": 1,
+                "inputs": [{"place": 1, "kind": "dependency", "guard": 1}],
+                "outputs": [2],
+                "body": {"Composite": child_wf}
+            }]
+        },
+        "entry": 1,
+        "exit": 2,
+        "terminals": []
+    });
+    assert!(validate_schema(&wf_schema, &parent_wf));
+
+    let bad_child_wf = sample_workflow_json(&json!(999), &json!(1));
+    let bad_parent_wf = json!({
+        "net": {
+            "places": [1, 2],
+            "transitions": [{
+                "id": 1,
+                "inputs": [{"place": 1, "kind": "dependency", "guard": 1}],
+                "outputs": [2],
+                "body": {"Composite": bad_child_wf}
+            }]
+        },
+        "entry": 1,
+        "exit": 2,
+        "terminals": []
+    });
+    assert!(!validate_schema(&wf_schema, &bad_parent_wf));
 }
 
 #[test]

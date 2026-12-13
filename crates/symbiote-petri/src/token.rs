@@ -12,8 +12,6 @@ pub trait GuardedToken<G> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "schemars", schemars(deny_unknown_fields))]
 pub struct ColoredToken<R, D, G = GuardTag> {
     origin: R,
     data: D,
@@ -58,6 +56,42 @@ impl<R, D, G: PartialEq> GuardedToken<G> for ColoredToken<R, D, G> {
     }
 }
 
+#[cfg(feature = "schemars")]
+#[derive(schemars::JsonSchema)]
+#[schemars(deny_unknown_fields)]
+#[expect(dead_code, reason = "fields exist to derive JsonSchema for ColoredToken")]
+struct RawColoredToken<R, D, G = GuardTag> {
+    origin: R,
+    data: D,
+    tag: G,
+}
+
+#[cfg(feature = "schemars")]
+impl<R, D, G> schemars::JsonSchema for ColoredToken<R, D, G>
+where
+    R: schemars::JsonSchema,
+    D: schemars::JsonSchema,
+    G: schemars::JsonSchema,
+{
+    fn schema_name() -> alloc::borrow::Cow<'static, str> {
+        alloc::borrow::Cow::Borrowed("ColoredToken")
+    }
+
+    fn schema_id() -> alloc::borrow::Cow<'static, str> {
+        alloc::borrow::Cow::Owned(alloc::format!(
+            "{}::ColoredToken<{}, {}, {}>",
+            module_path!(),
+            R::schema_id(),
+            D::schema_id(),
+            G::schema_id()
+        ))
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        RawColoredToken::<R, D, G>::json_schema(generator)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ColoredToken, GuardedToken};
@@ -75,5 +109,139 @@ mod tests {
         assert!(token.matches_guard(&g1));
         assert!(!token.matches_guard(&g2));
         assert_eq!(token.into_parts(), (10, 20, g1));
+    }
+
+    #[cfg(feature = "schemars")]
+    mod colored_token {
+        mod json_schema {
+            mod schema_id {
+                use alloc::borrow::Cow;
+                use alloc::string::String;
+                use schemars::JsonSchema;
+
+                use crate::id::GuardTag;
+                use crate::token::ColoredToken;
+
+                struct PartA;
+                impl JsonSchema for PartA {
+                    fn schema_name() -> Cow<'static, str> {
+                        Cow::Borrowed("PartA")
+                    }
+                    fn schema_id() -> Cow<'static, str> {
+                        Cow::Borrowed("A")
+                    }
+                    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                        String::json_schema(generator)
+                    }
+                }
+
+                struct PartBc;
+                impl JsonSchema for PartBc {
+                    fn schema_name() -> Cow<'static, str> {
+                        Cow::Borrowed("PartBc")
+                    }
+                    fn schema_id() -> Cow<'static, str> {
+                        Cow::Borrowed("BC")
+                    }
+                    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                        u16::json_schema(generator)
+                    }
+                }
+
+                struct PartAb;
+                impl JsonSchema for PartAb {
+                    fn schema_name() -> Cow<'static, str> {
+                        Cow::Borrowed("PartAb")
+                    }
+                    fn schema_id() -> Cow<'static, str> {
+                        Cow::Borrowed("AB")
+                    }
+                    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                        u16::json_schema(generator)
+                    }
+                }
+
+                struct PartC;
+                impl JsonSchema for PartC {
+                    fn schema_name() -> Cow<'static, str> {
+                        Cow::Borrowed("PartC")
+                    }
+                    fn schema_id() -> Cow<'static, str> {
+                        Cow::Borrowed("C")
+                    }
+                    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                        String::json_schema(generator)
+                    }
+                }
+
+                #[test]
+                fn delimits_origin_data_and_guard_parameters_unambiguously() {
+                    let id = <ColoredToken<u64, String, GuardTag> as JsonSchema>::schema_id();
+                    assert_eq!(
+                        id.as_ref(),
+                        alloc::format!(
+                            "symbiote_petri::token::ColoredToken<{}, {}, {}>",
+                            u64::schema_id(),
+                            String::schema_id(),
+                            GuardTag::schema_id()
+                        )
+                    );
+                    assert_ne!(
+                        <ColoredToken<PartA, PartBc, bool> as JsonSchema>::schema_id(),
+                        <ColoredToken<PartAb, PartC, bool> as JsonSchema>::schema_id()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "schemars"))]
+mod proptests {
+    use alloc::borrow::Cow;
+    use alloc::string::String;
+    use proptest::prelude::*;
+    use schemars::JsonSchema;
+
+    use super::ColoredToken;
+    use crate::id::GuardTag;
+
+    fn pick_token_id(origin: u8, data: u8, guard: u8) -> Cow<'static, str> {
+        match (origin % 2, data % 2, guard % 2) {
+            (0, 0, 0) => <ColoredToken<u64, String, GuardTag> as JsonSchema>::schema_id(),
+            (0, 0, _) => <ColoredToken<u64, String, bool> as JsonSchema>::schema_id(),
+            (0, _, 0) => <ColoredToken<u64, u16, GuardTag> as JsonSchema>::schema_id(),
+            (0, _, _) => <ColoredToken<u64, u16, bool> as JsonSchema>::schema_id(),
+            (_, 0, 0) => <ColoredToken<u16, String, GuardTag> as JsonSchema>::schema_id(),
+            (_, 0, _) => <ColoredToken<u16, String, bool> as JsonSchema>::schema_id(),
+            (_, _, 0) => <ColoredToken<u16, u16, GuardTag> as JsonSchema>::schema_id(),
+            (_, _, _) => <ColoredToken<u16, u16, bool> as JsonSchema>::schema_id(),
+        }
+    }
+
+    mod colored_token {
+        mod json_schema {
+            mod schema_id {
+                use super::super::super::*;
+
+                proptest! {
+                    #[test]
+                    fn injective_across_parameter_triples(
+                        r1 in 0u8..2,
+                        d1 in 0u8..2,
+                        g1 in 0u8..2,
+                        r2 in 0u8..2,
+                        d2 in 0u8..2,
+                        g2 in 0u8..2,
+                    ) {
+                        let id1 = pick_token_id(r1, d1, g1);
+                        let id2 = pick_token_id(r2, d2, g2);
+                        prop_assert_eq!(id1 == id2, (r1, d1, g1) == (r2, d2, g2));
+                        prop_assert!(id1.starts_with("symbiote_petri::token::ColoredToken<"));
+                        prop_assert!(id1.ends_with('>'));
+                    }
+                }
+            }
+        }
     }
 }
