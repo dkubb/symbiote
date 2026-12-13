@@ -457,6 +457,45 @@ fn app_08_live_symbiote_binary_executes_demo_dst_schema_and_rejects_invalid_flag
     }
 }
 
+/// Regression test: closing the read end of stdout (`symbiote schema`) or stderr
+/// (`symbiote unknown`) exits cleanly according to the broken-pipe policy without
+/// panicking with Rust exit code 101.
+#[test]
+fn symbiote_binary_handles_broken_stdout_and_stderr_pipes_without_panicking() {
+    use std::io;
+    use std::process::Stdio;
+
+    let bin = env!("CARGO_BIN_EXE_symbiote");
+
+    let checked = (|| -> Option<()> {
+        // 1. Broken stdout pipe on `symbiote schema` exits 0 with empty stderr (no panic).
+        let (stdout_read, stdout_write) = io::pipe().ok()?;
+        drop(stdout_read);
+        let schema_broken = Command::new(bin)
+            .arg("schema")
+            .stdout(Stdio::from(stdout_write))
+            .stderr(Stdio::piped())
+            .output()
+            .ok()?;
+        assert_eq!(schema_broken.status.code(), Some(0));
+        assert_eq!(schema_broken.stderr, [] as [u8; 0]);
+
+        // 2. Broken stderr pipe on unknown subcommand exits 1 (not 101) with empty stdout.
+        let (stderr_read, stderr_write) = io::pipe().ok()?;
+        drop(stderr_read);
+        let unknown_broken = Command::new(bin)
+            .arg("unknown")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(stderr_write))
+            .output()
+            .ok()?;
+        assert_eq!(unknown_broken.status.code(), Some(1));
+        assert_eq!(unknown_broken.stdout, [] as [u8; 0]);
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
 enum AsyncWorkerMode {
     CompleteAfterEmptyPolls(usize),
     StayBlocked,
