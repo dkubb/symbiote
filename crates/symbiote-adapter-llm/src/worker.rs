@@ -45,6 +45,7 @@ fn build_open_responses_http_request(
 const fn map_transport_error(error: &TransportError) -> FailureKind {
     match error {
         TransportError::TimedOut(_) => FailureKind::TimedOut,
+        TransportError::InsecureAuthorizationEndpoint => FailureKind::ValidationRejected,
         TransportError::IoFailed(_)
         | TransportError::InvalidResponse(_)
         | TransportError::NoScriptedResponse => FailureKind::CapabilityError,

@@ -508,6 +508,8 @@ pub enum TransportError {
     IoFailed(String),
     /// Transport returned unreadable response framing or status code.
     InvalidResponse(String),
+    /// Request attempted to transmit authorization credentials over non-loopback `http://`.
+    InsecureAuthorizationEndpoint,
     /// Scripted [`FakeHttpTransport`] had no queued response remaining.
     NoScriptedResponse,
 }
@@ -518,6 +520,9 @@ impl fmt::Display for TransportError {
             Self::TimedOut(detail) => write!(f, "HTTP request timed out: {detail}"),
             Self::IoFailed(detail) => write!(f, "HTTP transport I/O failed: {detail}"),
             Self::InvalidResponse(detail) => write!(f, "invalid HTTP transport response: {detail}"),
+            Self::InsecureAuthorizationEndpoint => f.write_str(
+                "refusing to send authorization credentials over plaintext http:// to a non-loopback host",
+            ),
             Self::NoScriptedResponse => write!(f, "no scripted HTTP response remaining"),
         }
     }
@@ -773,7 +778,25 @@ impl<R> CurlHttpTransport<R> {
     }
 }
 
-fn build_curl_command_spec(program: &ProgramName, request: &HttpRequest) -> CommandSpec {
+fn request_carries_auth_credential(request: &HttpRequest) -> bool {
+    request.headers.iter().any(|header| {
+        matches!(header.value, HttpHeaderValue::Bearer(_))
+            || is_sensitive_header_name(header.name.as_str())
+    })
+}
+
+fn validate_transport_security(request: &HttpRequest) -> Result<(), TransportError> {
+    if request_carries_auth_credential(request) && !request.url.allows_bearer_token() {
+        return Err(TransportError::InsecureAuthorizationEndpoint);
+    }
+    Ok(())
+}
+
+fn build_curl_command_spec(
+    program: &ProgramName,
+    request: &HttpRequest,
+) -> Result<CommandSpec, TransportError> {
+    validate_transport_security(request)?;
     let stdin_raw = build_curl_stdin_config(request);
     let stdin = CommandStdin::try_new(stdin_raw).unwrap_or_default();
     let args = CommandArgs::try_new(vec![
@@ -789,7 +812,7 @@ fn build_curl_command_spec(program: &ProgramName, request: &HttpRequest) -> Comm
         "-".to_owned(),
     ])
     .unwrap_or_default();
-    CommandSpec { program: program.clone(), args, stdin, working_dir: None }
+    Ok(CommandSpec { program: program.clone(), args, stdin, working_dir: None })
 }
 
 fn interpret_curl_output(output: &ProcessOutput) -> Result<HttpResponse, TransportError> {
@@ -806,7 +829,7 @@ fn interpret_curl_output(output: &ProcessOutput) -> Result<HttpResponse, Transpo
 
 impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
     fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
-        let spec = build_curl_command_spec(&self.program, request);
+        let spec = build_curl_command_spec(&self.program, request)?;
         let output =
             self.runner.run(&spec).map_err(|err| TransportError::IoFailed(err.to_string()))?;
         interpret_curl_output(&output)
@@ -821,7 +844,9 @@ impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
     }
 
     fn prepare_threaded_with(&mut self, request: &HttpRequest, fallback: Self) -> Self {
-        let spec = build_curl_command_spec(&self.program, request);
+        let Ok(spec) = build_curl_command_spec(&self.program, request) else {
+            return fallback;
+        };
         let runner = self.runner.prepare_threaded_with(&spec, fallback.runner);
         Self { program: fallback.program, runner }
     }
@@ -834,7 +859,7 @@ impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
         if cancelled.load(AtomicOrdering::Acquire) {
             return Ok(None);
         }
-        let spec = build_curl_command_spec(&self.program, request);
+        let spec = build_curl_command_spec(&self.program, request)?;
         let Some(output) = self
             .runner
             .run_cancellable(&spec, cancelled)
@@ -871,7 +896,7 @@ impl<S: ProcessSpawner> HttpTransportSpawner for CurlHttpTransport<S> {
     type Handle = CurlSpawnedRequest<S::Handle>;
 
     fn spawn_post_json(&mut self, request: &HttpRequest) -> Result<Self::Handle, TransportError> {
-        let spec = build_curl_command_spec(&self.program, request);
+        let spec = build_curl_command_spec(&self.program, request)?;
         let handle =
             self.runner.spawn(&spec).map_err(|err| TransportError::IoFailed(err.to_string()))?;
         Ok(CurlSpawnedRequest { handle })
@@ -1264,6 +1289,7 @@ mod tests {
                 TransportError::TimedOut("deadline".to_owned()),
                 TransportError::IoFailed("refused".to_owned()),
                 TransportError::InvalidResponse("bad status".to_owned()),
+                TransportError::InsecureAuthorizationEndpoint,
                 TransportError::NoScriptedResponse,
             ];
             for err in variants {
@@ -1602,6 +1628,113 @@ mod tests {
                             Err(TransportError::InvalidResponse(_))
                         ));
                     });
+                    assert_eq!(checked, Some(()));
+                }
+
+                #[test]
+                fn rejects_plaintext_non_loopback_auth_headers_at_transport_layer() {
+                    let mut runner = FakeProcessRunner::new();
+                    runner.push_stdout("{}\n200");
+                    runner.push_stdout("{}\n200");
+                    let mut transport = CurlHttpTransport::new(runner);
+
+                    let checked =
+                        EndpointUrl::from_str("http://api.example.com/v1/responses")
+                            .ok()
+                            .zip(EndpointUrl::from_str("http://127.0.0.1:8080/v1/responses").ok())
+                            .zip(BearerToken::from_str("sk-plaintext-guard").ok())
+                            .zip(HttpHeaderName::from_str("X-Api-Key").ok())
+                            .zip(HttpHeaderPlainValue::from_str("sk-plain-key").ok())
+                            .zip(HttpBody::from_str("{}").ok())
+                            .and_then(
+                                |(
+                                    ((((remote_http, loopback_http), token), api_key), plain_val),
+                                    body,
+                                )| {
+                                    let bearer_headers = HttpHeaders::try_new(vec![
+                                        HttpHeader::authorization_bearer(token.clone()),
+                                    ])
+                                    .ok()?;
+                                    let plain_auth_headers =
+                                        HttpHeaders::try_new(vec![HttpHeader::plain(
+                                            api_key, plain_val,
+                                        )])
+                                        .ok()?;
+                                    let loopback_headers = HttpHeaders::try_new(vec![
+                                        HttpHeader::authorization_bearer(token),
+                                    ])
+                                    .ok()?;
+                                    let unauth_headers =
+                                        HttpHeaders::try_new(vec![HttpHeader::content_type_json()])
+                                            .ok()?;
+                                    Some((
+                                        remote_http,
+                                        loopback_http,
+                                        body,
+                                        bearer_headers,
+                                        plain_auth_headers,
+                                        loopback_headers,
+                                        unauth_headers,
+                                    ))
+                                },
+                            )
+                            .map(
+                                |(
+                                    remote_http,
+                                    loopback_http,
+                                    body,
+                                    bearer_headers,
+                                    plain_auth_headers,
+                                    loopback_headers,
+                                    unauth_headers,
+                                )| {
+                                    let bearer_req = HttpRequest {
+                                        url: remote_http.clone(),
+                                        headers: bearer_headers,
+                                        body: body.clone(),
+                                        timeout_secs: TimeoutSecs::const_new::<30>(),
+                                    };
+                                    assert_eq!(
+                                        transport.post_json(&bearer_req),
+                                        Err(TransportError::InsecureAuthorizationEndpoint)
+                                    );
+                                    let flag = AtomicBool::new(false);
+                                    assert_eq!(
+                                        transport.post_json_cancellable(&bearer_req, &flag),
+                                        Err(TransportError::InsecureAuthorizationEndpoint)
+                                    );
+                                    let plain_auth_req = HttpRequest {
+                                        url: remote_http.clone(),
+                                        headers: plain_auth_headers,
+                                        body: body.clone(),
+                                        timeout_secs: TimeoutSecs::const_new::<30>(),
+                                    };
+                                    assert_eq!(
+                                        transport.post_json(&plain_auth_req),
+                                        Err(TransportError::InsecureAuthorizationEndpoint)
+                                    );
+                                    assert_eq!(transport.runner().recorded().len(), 0);
+
+                                    // Loopback http:// with bearer token is permitted.
+                                    let loopback_req = HttpRequest {
+                                        url: loopback_http,
+                                        headers: loopback_headers,
+                                        body: body.clone(),
+                                        timeout_secs: TimeoutSecs::const_new::<30>(),
+                                    };
+                                    assert!(transport.post_json(&loopback_req).is_ok());
+
+                                    // Non-loopback http:// WITHOUT auth headers is permitted.
+                                    let unauth_req = HttpRequest {
+                                        url: remote_http,
+                                        headers: unauth_headers,
+                                        body,
+                                        timeout_secs: TimeoutSecs::const_new::<30>(),
+                                    };
+                                    assert!(transport.post_json(&unauth_req).is_ok());
+                                    assert_eq!(transport.runner().recorded().len(), 2);
+                                },
+                            );
                     assert_eq!(checked, Some(()));
                 }
             }
