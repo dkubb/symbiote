@@ -316,6 +316,22 @@ fn assert_bom_handling() -> TestResult {
     assert!(
         parse_plan_yaml(&PlanYaml::try_new("\u{feff}\u{feff}tasks: []\n".to_owned())?).is_err()
     );
+
+    // Trailing comma in inline depends_on sequence is valid YAML 1.2; empty leading/middle elements fail.
+    let trailing_graph = parse_plan_yaml(&PlanYaml::try_new(
+        "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n- id: T-B\n  title: Beta\n  status: pending\n  depends_on: [T-A,]\n"
+            .to_owned(),
+    )?)?;
+    assert_eq!(
+        trailing_graph.get(&TaskId::from_str("T-B")?).map(symbiote_plan::PlanTask::depends_on),
+        Some(&[TaskId::from_str("T-A")?][..])
+    );
+    assert!(matches!(
+        parse_plan_yaml(&PlanYaml::try_new(
+            "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n  depends_on: [,]\n".to_owned()
+        )?),
+        Err(PlanParseError::YamlSyntax { line: 5, .. })
+    ));
     Ok(())
 }
 

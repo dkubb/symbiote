@@ -1475,7 +1475,11 @@ fn parse_inline_depends_on(
             detail: "unterminated quote inside inline sequence".to_owned(),
         });
     }
-    parse_inline_depends_item(&trimmed[start..], line_no, out)
+    let tail = trim_yaml_ws(&trimmed[start..]);
+    if !tail.is_empty() {
+        parse_inline_depends_item(tail, line_no, out)?;
+    }
+    Ok(())
 }
 
 fn validate_git_object_id(
@@ -2655,12 +2659,15 @@ tasks:
                 ),
                 Err(PlanParseError::YamlSyntax { line: 5, .. })
             ));
-            assert!(matches!(
-                TaskGraph::from_str(
-                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  depends_on: [T-0, ]\n"
-                ),
-                Err(PlanParseError::YamlSyntax { line: 5, .. })
-            ));
+            for bad in ["[,]", "[T-0,, T-1]"] {
+                let doc = format!(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  depends_on: {bad}\n"
+                );
+                assert!(matches!(
+                    TaskGraph::from_str(&doc),
+                    Err(PlanParseError::YamlSyntax { line: 5, .. })
+                ));
+            }
             assert!(matches!(
                 TaskGraph::from_str(
                     "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  depends_on: ['T-0]\n"
