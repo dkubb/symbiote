@@ -1325,7 +1325,7 @@ impl ProcessRunner for ChildScopeSpliceRunner {
                                 "places": [1, 2],
                                 "transitions": [{
                                     "id": 1,
-                                    "inputs": [{ "place": 1, "kind": "dependency", "guard": null }],
+                                    "inputs": [{ "place": 1, "kind": "dependency" }],
                                     "outputs": [2],
                                     "body": {
                                         "Composite": {
@@ -1333,7 +1333,7 @@ impl ProcessRunner for ChildScopeSpliceRunner {
                                                 "places": [1, 2],
                                                 "transitions": [{
                                                     "id": self.child_transition_id,
-                                                    "inputs": [{ "place": 1, "kind": "dependency", "guard": null }],
+                                                    "inputs": [{ "place": 1, "kind": "dependency" }],
                                                     "outputs": [2],
                                                     "body": { "Atomic": 9001 }
                                                 }]

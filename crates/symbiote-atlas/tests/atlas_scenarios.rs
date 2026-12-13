@@ -131,7 +131,7 @@ fn atlas_05_pattern_json_rejects_unknown_fields_and_invalid_workflows() {
                 "places": [1, 2],
                 "transitions": [{
                     "id": 1,
-                    "inputs": [{"place": 1, "kind": "dependency", "guard": null}],
+                    "inputs": [{"place": 1, "kind": "dependency"}],
                     "outputs": [2],
                     "body": {"Atomic": "analyze"}
                 }]
@@ -155,13 +155,13 @@ fn atlas_05_pattern_json_rejects_unknown_fields_and_invalid_workflows() {
                 "transitions": [
                     {
                         "id": 1,
-                        "inputs": [{"place": 1, "kind": "dependency", "guard": null}],
+                        "inputs": [{"place": 1, "kind": "dependency"}],
                         "outputs": [2],
                         "body": {"Atomic": "a"}
                     },
                     {
                         "id": 2,
-                        "inputs": [{"place": 1, "kind": "dependency", "guard": null}],
+                        "inputs": [{"place": 1, "kind": "dependency"}],
                         "outputs": [2],
                         "body": {"Atomic": "b"}
                     }

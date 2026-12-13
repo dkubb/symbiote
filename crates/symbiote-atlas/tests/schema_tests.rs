@@ -182,7 +182,11 @@ fn validate_schema(schema: &schemars::Schema, instance: &Value) -> bool {
     validate_against(root, root, instance)
 }
 
-fn sample_pattern_json(action: &Value, guard: &Value) -> Value {
+fn sample_pattern_json(action: &Value, guard: Option<&Value>) -> Value {
+    let input = match guard {
+        Some(g) => json!({"place": 1, "kind": "dependency", "guard": g}),
+        None => json!({"place": 1, "kind": "dependency"}),
+    };
     json!({
         "id": "core/step",
         "version": 1,
@@ -191,7 +195,7 @@ fn sample_pattern_json(action: &Value, guard: &Value) -> Value {
                 "places": [1, 2],
                 "transitions": [{
                     "id": 1,
-                    "inputs": [{"place": 1, "kind": "dependency", "guard": guard}],
+                    "inputs": [input],
                     "outputs": [2],
                     "body": {"Atomic": action}
                 }]
@@ -227,8 +231,8 @@ fn generic_pattern_has_distinct_schema_ids_across_action_and_guard_params() {
 
 #[test]
 fn mixed_pattern_pairs_generate_distinct_defs_and_validate_both_orders() {
-    let str_pat = sample_pattern_json(&json!("work"), &json!(null));
-    let num_pat = sample_pattern_json(&json!(7), &json!(null));
+    let str_pat = sample_pattern_json(&json!("work"), None);
+    let num_pat = sample_pattern_json(&json!(7), None);
 
     let str_first = schemars::schema_for!((Pattern<String>, Pattern<u16>));
     let prefix = str_first.as_value().get("prefixItems").and_then(Value::as_array);
@@ -253,8 +257,8 @@ fn mixed_pattern_pairs_generate_distinct_defs_and_validate_both_orders() {
     assert!(!validate_schema(&num_first, &json!([str_pat, str_pat])));
 
     let guard_pair = schemars::schema_for!((Pattern<u16, GuardTag>, Pattern<u16, bool>));
-    let tag_pat = sample_pattern_json(&json!(7), &json!(1));
-    let bool_pat = sample_pattern_json(&json!(7), &json!(true));
+    let tag_pat = sample_pattern_json(&json!(7), Some(&json!(1)));
+    let bool_pat = sample_pattern_json(&json!(7), Some(&json!(true)));
     assert!(validate_schema(&guard_pair, &json!([tag_pat, bool_pat])));
     assert!(!validate_schema(&guard_pair, &json!([tag_pat, tag_pat])));
     assert!(!validate_schema(&guard_pair, &json!([bool_pat, bool_pat])));
@@ -298,8 +302,8 @@ fn delimiter_free_concatenation_pattern_pair_has_distinct_defs_and_validates() {
         prefix.and_then(|p| p.get(1)).and_then(|s| s.get("$ref")),
     );
 
-    let first_pat = sample_pattern_json(&json!("alpha"), &json!(42));
-    let second_pat = sample_pattern_json(&json!(7), &json!(-3));
+    let first_pat = sample_pattern_json(&json!("alpha"), Some(&json!(42)));
+    let second_pat = sample_pattern_json(&json!(7), Some(&json!(-3)));
     assert!(validate_schema(&pair, &json!([first_pat, second_pat])));
     assert!(!validate_schema(&pair, &json!([first_pat, first_pat])));
     assert!(!validate_schema(&pair, &json!([second_pat, second_pat])));
@@ -322,7 +326,7 @@ fn pattern_and_nested_object_schemas_close_additional_properties_without_serde()
         );
     }
 
-    let valid = sample_pattern_json(&json!("work"), &json!(null));
+    let valid = sample_pattern_json(&json!("work"), None);
     assert!(validate_schema(&schema, &valid));
 
     let mut top_extra = valid.clone();

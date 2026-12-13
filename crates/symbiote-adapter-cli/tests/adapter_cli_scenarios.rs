@@ -267,7 +267,7 @@ fn acli_03_malformed_outputs_fail_closed_with_validation_rejected() {
     let dup_version_stream = format!(r#"{{"event":"result","result":{dup_version_receipt}}}"#);
     let positional_pattern_ref =
         r#"{"outcome":1,"context_delta":[],"expansion":{"PatternRef":["review",1]}}"#;
-    let dup_atomic_inline = r#"{"outcome":1,"context_delta":[],"expansion":{"InlineWorkflow":{"net":{"places":[1,2],"transitions":[{"id":1,"inputs":[{"place":1,"kind":"dependency","guard":null}],"outputs":[2],"body":{"Atomic":7,"Atomic":8}}]},"entry":1,"exit":2,"terminals":[]}}}"#;
+    let dup_atomic_inline = r#"{"outcome":1,"context_delta":[],"expansion":{"InlineWorkflow":{"net":{"places":[1,2],"transitions":[{"id":1,"inputs":[{"place":1,"kind":"dependency"}],"outputs":[2],"body":{"Atomic":7,"Atomic":8}}]},"entry":1,"exit":2,"terminals":[]}}}"#;
 
     let bad_outputs = [
         r#"{"status":"SUCCESS","response":"not-json-at-all"}"#.to_owned(),

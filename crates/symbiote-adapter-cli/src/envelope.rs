@@ -425,6 +425,30 @@ pub fn provider_response_json_schema() -> serde_json::Value {
     root.to_value()
 }
 
+fn schema_allows_null(node: &serde_json::Value) -> bool {
+    let Some(map) = node.as_object() else {
+        return false;
+    };
+    if let Some(ty) = map.get("type") {
+        if ty.as_str() == Some("null") {
+            return true;
+        }
+        if let Some(arr) = ty.as_array()
+            && arr.iter().any(|item| item.as_str() == Some("null"))
+        {
+            return true;
+        }
+    }
+    for key in ["anyOf", "oneOf"] {
+        if let Some(variants) = map.get(key).and_then(serde_json::Value::as_array)
+            && variants.iter().any(schema_allows_null)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn normalize_openai_strict_node(value: &mut serde_json::Value, is_root: bool) {
     const STRICT_FORBIDDEN_KEYWORDS: &[&str] = &[
         "$schema",
@@ -449,18 +473,52 @@ fn normalize_openai_strict_node(value: &mut serde_json::Value, is_root: bool) {
             if let Some(one_of) = map.remove("oneOf") {
                 drop(map.insert("anyOf".to_owned(), one_of));
             }
-            if let Some(props) = map.get("properties").and_then(serde_json::Value::as_object) {
+            let existing_required: std::collections::BTreeSet<String> = map
+                .get("required")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            let promoted_optional: Vec<String> = if let Some(props) =
+                map.get("properties").and_then(serde_json::Value::as_object)
+            {
                 let required: Vec<serde_json::Value> =
                     props.keys().cloned().map(serde_json::Value::String).collect();
+                let optional_keys: Vec<String> = props
+                    .keys()
+                    .filter(|k| !existing_required.contains(k.as_str()))
+                    .cloned()
+                    .collect();
                 drop(map.insert("additionalProperties".to_owned(), serde_json::Value::Bool(false)));
                 drop(map.insert("required".to_owned(), serde_json::Value::Array(required)));
-            }
+                optional_keys
+            } else {
+                Vec::new()
+            };
             for (key, child) in map.iter_mut() {
                 match key.as_str() {
-                    "$defs" | "properties" => {
+                    "$defs" => {
                         if let Some(child_map) = child.as_object_mut() {
                             for nested in child_map.values_mut() {
                                 normalize_openai_strict_node(nested, false);
+                            }
+                        }
+                    }
+                    "properties" => {
+                        if let Some(child_map) = child.as_object_mut() {
+                            for (prop_name, nested) in child_map.iter_mut() {
+                                normalize_openai_strict_node(nested, false);
+                                if promoted_optional.iter().any(|k| k == prop_name)
+                                    && !schema_allows_null(nested)
+                                {
+                                    let original =
+                                        core::mem::replace(nested, serde_json::Value::Null);
+                                    *nested = serde_json::json!({
+                                        "anyOf": [original, {"type": "null"}]
+                                    });
+                                }
                             }
                         }
                     }
@@ -538,8 +596,9 @@ pub fn parse_provider_response(raw_text: &str) -> Result<ParsedProviderOutput, P
             };
             Some(ExpansionProposal::PatternRef { id: pattern_id, version: pattern_version })
         }
-        Some(ExpansionDto::InlineWorkflow(raw_workflow)) => {
+        Some(ExpansionDto::InlineWorkflow(mut raw_workflow)) => {
             validate_workflow_net_object_shapes(&raw_workflow)?;
+            strip_null_inline_workflow_guards(&mut raw_workflow);
             let workflow: WorkflowNet<CapabilityId, GuardTag> =
                 serde_json::from_value(raw_workflow).map_err(|err| {
                     ParseError::InvalidInlineWorkflow(serde_json_error_summary(&err))
@@ -549,6 +608,41 @@ pub fn parse_provider_response(raw_text: &str) -> Result<ParsedProviderOutput, P
     };
 
     Ok(ParsedProviderOutput { outcome, context_delta, expansion })
+}
+
+fn strip_null_inline_workflow_guards(value: &mut serde_json::Value) {
+    let Some(wf_obj) = value.as_object_mut() else {
+        return;
+    };
+    let Some(transitions) = wf_obj
+        .get_mut("net")
+        .and_then(serde_json::Value::as_object_mut)
+        .and_then(|net| net.get_mut("transitions"))
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    for transition in transitions {
+        let Some(tr_obj) = transition.as_object_mut() else {
+            continue;
+        };
+        if let Some(inputs) = tr_obj.get_mut("inputs").and_then(serde_json::Value::as_array_mut) {
+            for input in inputs {
+                if let Some(port_obj) = input.as_object_mut()
+                    && matches!(port_obj.get("guard"), Some(serde_json::Value::Null))
+                {
+                    drop(port_obj.remove("guard"));
+                }
+            }
+        }
+        if let Some(composite) = tr_obj
+            .get_mut("body")
+            .and_then(serde_json::Value::as_object_mut)
+            .and_then(|body| body.get_mut("Composite"))
+        {
+            strip_null_inline_workflow_guards(composite);
+        }
+    }
 }
 
 fn validate_workflow_net_object_shapes(value: &serde_json::Value) -> Result<(), ParseError> {
@@ -1494,7 +1588,7 @@ mod tests {
                             "places": [1, 2],
                             "transitions": [{
                                 "id": 1,
-                                "inputs": [{"place": 1, "kind": "dependency", "guard": null}],
+                                "inputs": [{"place": 1, "kind": "dependency"}],
                                 "outputs": [2],
                                 "body": {"Atomic": 1}
                             }]
@@ -1571,8 +1665,8 @@ mod tests {
                 r#"{"net":[[1,2],[]],"entry":1,"exit":2,"terminals":[]}"#,
                 r#"{"net":{"places":[1,2],"transitions":[[1,[[1,"dependency",null]],[2],{"Atomic":1}]]},"entry":1,"exit":2,"terminals":[]}"#,
                 r#"{"net":{"places":[1,2],"transitions":[{"id":1,"inputs":[[1,"dependency",null]],"outputs":[2],"body":{"Atomic":1}}]},"entry":1,"exit":2,"terminals":[]}"#,
-                r#"{"net":{"places":[1,2],"transitions":[{"id":1,"inputs":[{"place":1,"kind":"dependency","guard":null}],"outputs":[2],"body":["Atomic",1]}]},"entry":1,"exit":2,"terminals":[]}"#,
-                r#"{"net":{"places":[1,2],"transitions":[{"id":1,"inputs":[{"place":1,"kind":"dependency","guard":null}],"outputs":[2],"body":{"Composite":false}}]},"entry":1,"exit":2,"terminals":[]}"#,
+                r#"{"net":{"places":[1,2],"transitions":[{"id":1,"inputs":[{"place":1,"kind":"dependency"}],"outputs":[2],"body":["Atomic",1]}]},"entry":1,"exit":2,"terminals":[]}"#,
+                r#"{"net":{"places":[1,2],"transitions":[{"id":1,"inputs":[{"place":1,"kind":"dependency"}],"outputs":[2],"body":{"Composite":false}}]},"entry":1,"exit":2,"terminals":[]}"#,
             ] {
                 let wire = format!(
                     r#"{{"outcome":1,"context_delta":[],"expansion":{{"InlineWorkflow":{bad_inline_json}}}}}"#
@@ -1812,7 +1906,7 @@ mod proptests {
                                         "places": [1, 2],
                                         "transitions": [{
                                             "id": 1,
-                                            "inputs": [{"place": 1, "kind": "dependency", "guard": null}],
+                                            "inputs": [{"place": 1, "kind": "dependency"}],
                                             "outputs": [2],
                                             "body": {"Atomic": 0}
                                         }]

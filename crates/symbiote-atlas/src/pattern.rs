@@ -500,7 +500,7 @@ mod tests {
                         "places": [1, 2],
                         "transitions": [{
                             "id": 1,
-                            "inputs": [{"place": 1, "kind": "dependency", "guard": null}],
+                            "inputs": [{"place": 1, "kind": "dependency"}],
                             "outputs": [2],
                             "body": {"Atomic": "review"}
                         }]
@@ -524,7 +524,7 @@ mod tests {
                         "places": [1, 2],
                         "transitions": [{
                             "id": 1,
-                            "inputs": [{"place": 1, "kind": "dependency", "guard": null}],
+                            "inputs": [{"place": 1, "kind": "dependency"}],
                             "outputs": [2],
                             "body": {"Atomic": "review"}
                         }]
@@ -548,7 +548,7 @@ mod tests {
                         "places": [1, 2],
                         "transitions": [{
                             "id": 1,
-                            "inputs": [{"place": 1, "kind": "dependency", "guard": null}],
+                            "inputs": [{"place": 1, "kind": "dependency"}],
                             "outputs": [2],
                             "body": {"Atomic": "review"}
                         }]
@@ -572,7 +572,7 @@ mod tests {
                         "places": [1, 2],
                         "transitions": [{
                             "id": 1,
-                            "inputs": [{"place": 1, "kind": "dependency", "guard": null}],
+                            "inputs": [{"place": 1, "kind": "dependency"}],
                             "outputs": [2],
                             "body": {"Atomic": "review"}
                         }]
@@ -608,6 +608,44 @@ mod tests {
                         .is_ok_and(|pj| Pattern::<String>::from_json(&pj).is_err()),
                     "expected error decoding {bad}"
                 );
+            }
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn json_round_trip_preserves_present_nullable_guard_distinct_from_unguarded() {
+            let p1 = PlaceId::const_new::<1>();
+            let p2 = PlaceId::const_new::<2>();
+            let t1 = TransitionId::const_new::<1>();
+            let mk = |guard: Option<Option<u8>>| {
+                let tr = Transition::try_atomic(
+                    t1,
+                    vec![InputPort::dependency(p1, guard)],
+                    vec![p2],
+                    (),
+                )
+                .ok()?;
+                let net = PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?;
+                let wf = WorkflowNet::try_new(net, p1, p2, vec![]).ok()?;
+                let id = PatternId::try_new("test/guard".to_owned()).ok()?;
+                Some(Pattern::new(id, PatternVersion::const_new::<1>(), wf))
+            };
+
+            let present_none = mk(Some(None));
+            let absent = mk(None);
+            assert!(present_none.is_some());
+            assert!(absent.is_some());
+            if let (Some(present_none), Some(absent)) = (present_none, absent) {
+                assert_ne!(present_none, absent);
+                let present_wire = present_none.to_json();
+                let absent_wire = absent.to_json();
+                assert!(present_wire.is_ok());
+                assert!(absent_wire.is_ok());
+                if let (Ok(pw), Ok(aw)) = (present_wire, absent_wire) {
+                    assert_ne!(pw, aw);
+                    assert_eq!(Pattern::<(), Option<u8>>::from_json(&pw).ok(), Some(present_none));
+                    assert_eq!(Pattern::<(), Option<u8>>::from_json(&aw).ok(), Some(absent));
+                }
             }
         }
 

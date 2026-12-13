@@ -184,23 +184,30 @@ fn validate_schema(schema: &schemars::Schema, instance: &Value) -> bool {
     validate_against(root, root, instance)
 }
 
-fn sample_transition_json(action: &Value, guard: &Value) -> Value {
+fn sample_input_port_json(guard: Option<&Value>) -> Value {
+    match guard {
+        Some(g) => json!({"place": 1, "kind": "dependency", "guard": g}),
+        None => json!({"place": 1, "kind": "dependency"}),
+    }
+}
+
+fn sample_transition_json(action: &Value, guard: Option<&Value>) -> Value {
     json!({
         "id": 1,
-        "inputs": [{"place": 1, "kind": "dependency", "guard": guard}],
+        "inputs": [sample_input_port_json(guard)],
         "outputs": [2],
         "body": {"Atomic": action}
     })
 }
 
-fn sample_petri_net_json(action: &Value, guard: &Value) -> Value {
+fn sample_petri_net_json(action: &Value, guard: Option<&Value>) -> Value {
     json!({
         "places": [1, 2],
         "transitions": [sample_transition_json(action, guard)]
     })
 }
 
-fn sample_workflow_json(action: &Value, guard: &Value) -> Value {
+fn sample_workflow_json(action: &Value, guard: Option<&Value>) -> Value {
     json!({
         "net": sample_petri_net_json(action, guard),
         "entry": 1,
@@ -241,8 +248,8 @@ fn generic_petri_types_have_distinct_schema_ids_across_action_and_guard_params()
 
 #[test]
 fn mixed_transition_pairs_generate_distinct_defs_and_validate_both_orders() {
-    let str_tr = sample_transition_json(&json!("work"), &json!(null));
-    let num_tr = sample_transition_json(&json!(7), &json!(null));
+    let str_tr = sample_transition_json(&json!("work"), None);
+    let num_tr = sample_transition_json(&json!(7), None);
 
     let str_first = schemars::schema_for!((Transition<String>, Transition<u16>));
     let prefix = str_first.as_value().get("prefixItems").and_then(Value::as_array);
@@ -261,8 +268,8 @@ fn mixed_transition_pairs_generate_distinct_defs_and_validate_both_orders() {
     assert!(!validate_schema(&num_first, &json!([str_tr, str_tr])));
 
     let guard_pair = schemars::schema_for!((Transition<u16, GuardTag>, Transition<u16, bool>));
-    let tag_tr = sample_transition_json(&json!(7), &json!(1));
-    let bool_tr = sample_transition_json(&json!(7), &json!(true));
+    let tag_tr = sample_transition_json(&json!(7), Some(&json!(1)));
+    let bool_tr = sample_transition_json(&json!(7), Some(&json!(true)));
     assert!(validate_schema(&guard_pair, &json!([tag_tr, bool_tr])));
     assert!(!validate_schema(&guard_pair, &json!([tag_tr, tag_tr])));
     assert!(!validate_schema(&guard_pair, &json!([bool_tr, bool_tr])));
@@ -282,8 +289,8 @@ fn mixed_transition_pairs_generate_distinct_defs_and_validate_both_orders() {
 
 #[test]
 fn mixed_petri_net_pairs_generate_distinct_defs_and_validate_both_orders() {
-    let str_net = sample_petri_net_json(&json!("work"), &json!(null));
-    let num_net = sample_petri_net_json(&json!(7), &json!(null));
+    let str_net = sample_petri_net_json(&json!("work"), None);
+    let num_net = sample_petri_net_json(&json!(7), None);
 
     let str_first = schemars::schema_for!((PetriNet<String>, PetriNet<u16>));
     let prefix = str_first.as_value().get("prefixItems").and_then(Value::as_array);
@@ -302,8 +309,8 @@ fn mixed_petri_net_pairs_generate_distinct_defs_and_validate_both_orders() {
     assert!(!validate_schema(&num_first, &json!([str_net, str_net])));
 
     let guard_pair = schemars::schema_for!((PetriNet<u16, GuardTag>, PetriNet<u16, bool>));
-    let tag_net = sample_petri_net_json(&json!(7), &json!(1));
-    let bool_net = sample_petri_net_json(&json!(7), &json!(true));
+    let tag_net = sample_petri_net_json(&json!(7), Some(&json!(1)));
+    let bool_net = sample_petri_net_json(&json!(7), Some(&json!(true)));
     assert!(validate_schema(&guard_pair, &json!([tag_net, bool_net])));
     assert!(!validate_schema(&guard_pair, &json!([tag_net, tag_net])));
     assert!(!validate_schema(&guard_pair, &json!([bool_net, bool_net])));
@@ -323,8 +330,8 @@ fn mixed_petri_net_pairs_generate_distinct_defs_and_validate_both_orders() {
 
 #[test]
 fn mixed_workflow_net_pairs_generate_distinct_defs_and_validate_both_orders() {
-    let str_wf = sample_workflow_json(&json!("work"), &json!(null));
-    let num_wf = sample_workflow_json(&json!(7), &json!(null));
+    let str_wf = sample_workflow_json(&json!("work"), None);
+    let num_wf = sample_workflow_json(&json!(7), None);
 
     let str_first = schemars::schema_for!((WorkflowNet<String>, WorkflowNet<u16>));
     let prefix = str_first.as_value().get("prefixItems").and_then(Value::as_array);
@@ -343,8 +350,8 @@ fn mixed_workflow_net_pairs_generate_distinct_defs_and_validate_both_orders() {
     assert!(!validate_schema(&num_first, &json!([str_wf, str_wf])));
 
     let guard_pair = schemars::schema_for!((WorkflowNet<u16, GuardTag>, WorkflowNet<u16, bool>));
-    let tag_wf = sample_workflow_json(&json!(7), &json!(1));
-    let bool_wf = sample_workflow_json(&json!(7), &json!(true));
+    let tag_wf = sample_workflow_json(&json!(7), Some(&json!(1)));
+    let bool_wf = sample_workflow_json(&json!(7), Some(&json!(true)));
     assert!(validate_schema(&guard_pair, &json!([tag_wf, bool_wf])));
     assert!(!validate_schema(&guard_pair, &json!([tag_wf, tag_wf])));
     assert!(!validate_schema(&guard_pair, &json!([bool_wf, bool_wf])));
@@ -364,12 +371,12 @@ fn mixed_workflow_net_pairs_generate_distinct_defs_and_validate_both_orders() {
 
 #[derive(Debug, Clone, PartialEq, Eq, schemars::JsonSchema)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[allow(dead_code)]
+#[allow(dead_code, reason = "tuple fields exist for JsonSchema schema_id collision tests")]
 struct Men(String);
 
 #[derive(Debug, Clone, PartialEq, Eq, schemars::JsonSchema)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[allow(dead_code)]
+#[allow(dead_code, reason = "tuple fields exist for JsonSchema schema_id collision tests")]
 struct Menu(u16);
 
 #[test]
@@ -403,8 +410,8 @@ fn delimiter_free_concatenation_pairs_have_distinct_petri_defs_and_validate() {
         prefix.and_then(|p| p.get(1)).and_then(|s| s.get("$ref")),
     );
 
-    let first_wf = sample_workflow_json(&json!("alpha"), &json!(42));
-    let second_wf = sample_workflow_json(&json!(7), &json!(-3));
+    let first_wf = sample_workflow_json(&json!("alpha"), Some(&json!(42)));
+    let second_wf = sample_workflow_json(&json!(7), Some(&json!(-3)));
     assert!(validate_schema(&wf_pair, &json!([first_wf, second_wf])));
     assert!(!validate_schema(&wf_pair, &json!([first_wf, first_wf])));
     assert!(!validate_schema(&wf_pair, &json!([second_wf, second_wf])));
@@ -440,7 +447,7 @@ fn delimiter_free_concatenation_pairs_have_distinct_petri_defs_and_validate() {
 #[test]
 fn recursive_root_ref_validates_one_level_composite_workflow_schema() {
     let wf_schema = schemars::schema_for!(WorkflowNet<String, GuardTag>);
-    let child_wf = sample_workflow_json(&json!("leaf"), &json!(1));
+    let child_wf = sample_workflow_json(&json!("leaf"), Some(&json!(1)));
     let parent_wf = json!({
         "net": {
             "places": [1, 2],
@@ -457,7 +464,7 @@ fn recursive_root_ref_validates_one_level_composite_workflow_schema() {
     });
     assert!(validate_schema(&wf_schema, &parent_wf));
 
-    let bad_child_wf = sample_workflow_json(&json!(999), &json!(1));
+    let bad_child_wf = sample_workflow_json(&json!(999), Some(&json!(1)));
     let bad_parent_wf = json!({
         "net": {
             "places": [1, 2],
@@ -482,13 +489,26 @@ fn all_petri_object_schemas_close_additional_properties_without_serde() {
         port_schema.as_value().get("additionalProperties").and_then(Value::as_bool),
         Some(false)
     );
-    assert!(validate_schema(
+    assert!(validate_schema(&port_schema, &json!({"place": 1, "kind": "dependency"})));
+    assert!(validate_schema(&port_schema, &json!({"place": 1, "kind": "dependency", "guard": 1})));
+    assert!(!validate_schema(
         &port_schema,
         &json!({"place": 1, "kind": "dependency", "guard": null})
     ));
     assert!(!validate_schema(
         &port_schema,
-        &json!({"place": 1, "kind": "dependency", "guard": null, "extra": true})
+        &json!({"place": 1, "kind": "dependency", "extra": true})
+    ));
+
+    let nullable_port_schema = schemars::schema_for!(InputPort<Option<u8>>);
+    assert!(validate_schema(&nullable_port_schema, &json!({"place": 1, "kind": "dependency"})));
+    assert!(validate_schema(
+        &nullable_port_schema,
+        &json!({"place": 1, "kind": "dependency", "guard": null})
+    ));
+    assert!(validate_schema(
+        &nullable_port_schema,
+        &json!({"place": 1, "kind": "dependency", "guard": 7})
     ));
 
     let token_schema = schemars::schema_for!(ColoredToken<u64, String, GuardTag>);
@@ -507,7 +527,7 @@ fn all_petri_object_schemas_close_additional_properties_without_serde() {
         tr_schema.as_value().get("additionalProperties").and_then(Value::as_bool),
         Some(false)
     );
-    let mut tr_extra = sample_transition_json(&json!("work"), &json!(null));
+    let mut tr_extra = sample_transition_json(&json!("work"), None);
     if let Some(obj) = tr_extra.as_object_mut() {
         drop(obj.insert("extra".to_owned(), json!(1)));
     }
@@ -518,7 +538,7 @@ fn all_petri_object_schemas_close_additional_properties_without_serde() {
         net_schema.as_value().get("additionalProperties").and_then(Value::as_bool),
         Some(false)
     );
-    let mut net_extra = sample_petri_net_json(&json!("work"), &json!(null));
+    let mut net_extra = sample_petri_net_json(&json!("work"), None);
     if let Some(obj) = net_extra.as_object_mut() {
         drop(obj.insert("extra".to_owned(), json!(1)));
     }
@@ -529,7 +549,7 @@ fn all_petri_object_schemas_close_additional_properties_without_serde() {
         wf_schema.as_value().get("additionalProperties").and_then(Value::as_bool),
         Some(false)
     );
-    let mut wf_extra = sample_workflow_json(&json!("work"), &json!(null));
+    let mut wf_extra = sample_workflow_json(&json!("work"), None);
     if let Some(obj) = wf_extra.as_object_mut() {
         drop(obj.insert("extra".to_owned(), json!(1)));
     }
@@ -574,7 +594,7 @@ fn transition_and_petri_net_schemas_enforce_constructor_array_bounds() {
 
     let empty_outputs = json!({
         "id": 1,
-        "inputs": [{"place": 1, "kind": "dependency", "guard": null}],
+        "inputs": [{"place": 1, "kind": "dependency"}],
         "outputs": [],
         "body": {"Atomic": "sink"}
     });
@@ -584,7 +604,7 @@ fn transition_and_petri_net_schemas_enforce_constructor_array_bounds() {
 
     let too_many_inputs = json!({
         "id": 1,
-        "inputs": vec![json!({"place": 1, "kind": "dependency", "guard": null}); MAX_INPUT_PORTS + 1],
+        "inputs": vec![json!({"place": 1, "kind": "dependency"}); MAX_INPUT_PORTS + 1],
         "outputs": [2],
         "body": {"Atomic": "work"}
     });
@@ -594,7 +614,7 @@ fn transition_and_petri_net_schemas_enforce_constructor_array_bounds() {
 
     let too_many_outputs = json!({
         "id": 1,
-        "inputs": [{"place": 1, "kind": "dependency", "guard": null}],
+        "inputs": [{"place": 1, "kind": "dependency"}],
         "outputs": vec![2u16; MAX_OUTPUT_PLACES + 1],
         "body": {"Atomic": "work"}
     });
