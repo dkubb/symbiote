@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-use proc_macro2::{TokenStream, TokenTree};
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use syn::ext::IdentExt as _;
 
 use crate::collect_files;
@@ -1730,6 +1730,147 @@ fn items_use_verin(items: &[syn::Item], scope: &VerinScope) -> bool {
     false
 }
 
+fn is_inert_macro_path(path: &syn::Path) -> bool {
+    path.segments
+        .last()
+        .is_some_and(|seg| matches!(unraw_ident(&seg.ident).as_str(), "stringify" | "concat"))
+}
+
+fn collect_token_use_bindings(tokens: &[TokenTree]) -> Vec<SynUseBinding> {
+    let mut bindings = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        match &tokens[i] {
+            TokenTree::Ident(id) if id == "use" => {
+                if let Some(semi_rel) = tokens[i + 1..]
+                    .iter()
+                    .position(|tt| matches!(tt, TokenTree::Punct(p) if p.as_char() == ';'))
+                {
+                    let end = i + 1 + semi_rel;
+                    let stmt_stream: TokenStream = tokens[i..=end].iter().cloned().collect();
+                    if let Ok(item_use) = syn::parse2::<syn::ItemUse>(stmt_stream) {
+                        let is_exported = !matches!(item_use.vis, syn::Visibility::Inherited);
+                        flatten_syn_use_tree(
+                            &item_use.tree,
+                            item_use.leading_colon.is_some(),
+                            is_exported,
+                            &[],
+                            &mut bindings,
+                        );
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+            TokenTree::Ident(id) if id == "extern" => {
+                if let Some(TokenTree::Ident(next)) = tokens.get(i + 1)
+                    && next == "crate"
+                    && let Some(semi_rel) = tokens[i + 2..]
+                        .iter()
+                        .position(|tt| matches!(tt, TokenTree::Punct(p) if p.as_char() == ';'))
+                {
+                    let end = i + 2 + semi_rel;
+                    let stmt_stream: TokenStream = tokens[i..=end].iter().cloned().collect();
+                    if let Ok(ext) = syn::parse2::<syn::ItemExternCrate>(stmt_stream)
+                        && let Some((_, alias_ident)) = &ext.rename
+                    {
+                        let alias = unraw_ident(alias_ident);
+                        if alias != "_" {
+                            bindings.push(SynUseBinding {
+                                leading_colon: true,
+                                path: vec![unraw_ident(&ext.ident)],
+                                local_name: Some(alias),
+                                is_exported: !matches!(ext.vis, syn::Visibility::Inherited),
+                            });
+                        }
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    bindings
+}
+
+fn extend_verin_scope_from_items(scope: &mut VerinScope, items: &[syn::Item]) {
+    let bindings = collect_item_use_bindings(items.iter());
+    scope.apply_bindings(&bindings, None);
+    for item in items {
+        if let syn::Item::Mod(m) = item
+            && let Some((_, mod_items)) = &m.content
+        {
+            let (_, child_exports) = build_verin_scope(mod_items, Some(scope));
+            scope.modules.insert(unraw_ident(&m.ident), child_exports);
+        }
+    }
+    scope.apply_bindings(&bindings, None);
+}
+
+fn tokens_use_verin(stream: TokenStream, enclosing: &VerinScope) -> bool {
+    if let Ok(parsed) = syn::parse2::<syn::File>(stream.clone()) {
+        let mut scope = enclosing.clone();
+        extend_verin_scope_from_items(&mut scope, &parsed.items);
+        return attrs_use_verin(&parsed.attrs, &scope) || items_use_verin(&parsed.items, &scope);
+    }
+
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    let mut scope = enclosing.clone();
+    let local_bindings = collect_token_use_bindings(&tokens);
+    if !local_bindings.is_empty() {
+        scope.apply_bindings(&local_bindings, None);
+    }
+
+    let mut idx = 0;
+    while idx < tokens.len() {
+        match &tokens[idx..] {
+            [TokenTree::Ident(id), TokenTree::Punct(bang), TokenTree::Group(_), ..]
+                if bang.as_char() == '!'
+                    && matches!(unraw_ident(id).as_str(), "stringify" | "concat") =>
+            {
+                idx += 3;
+                continue;
+            }
+            [TokenTree::Punct(p), TokenTree::Group(group), ..]
+                if p.as_char() == '#' && group.delimiter() == Delimiter::Bracket =>
+            {
+                if let Ok(meta) = syn::parse2::<syn::Meta>(group.stream())
+                    && meta_uses_verin(&meta, &scope)
+                {
+                    return true;
+                }
+                idx += 2;
+                continue;
+            }
+            [TokenTree::Punct(p), TokenTree::Punct(bang), TokenTree::Group(group), ..]
+                if p.as_char() == '#'
+                    && bang.as_char() == '!'
+                    && group.delimiter() == Delimiter::Bracket =>
+            {
+                if let Ok(meta) = syn::parse2::<syn::Meta>(group.stream())
+                    && meta_uses_verin(&meta, &scope)
+                {
+                    return true;
+                }
+                idx += 3;
+                continue;
+            }
+            [TokenTree::Group(group), ..] if tokens_use_verin(group.stream(), &scope) => {
+                return true;
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    false
+}
+
+fn macro_uses_verin(mac: &syn::Macro, enclosing: &VerinScope) -> bool {
+    !is_inert_macro_path(&mac.path) && tokens_use_verin(mac.tokens.clone(), enclosing)
+}
+
 struct VerinExprVisitor<'a> {
     scope: &'a VerinScope,
     found: bool,
@@ -1750,6 +1891,15 @@ impl<'ast> syn::visit::Visit<'ast> for VerinExprVisitor<'_> {
             return;
         }
         if item_uses_verin(item, self.scope) {
+            self.found = true;
+        }
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if self.found {
+            return;
+        }
+        if macro_uses_verin(mac, self.scope) {
             self.found = true;
         }
     }
@@ -1801,6 +1951,12 @@ fn block_uses_verin(block: &syn::Block, enclosing: &VerinScope) -> bool {
                 }
             }
             syn::Stmt::Expr(expr, _) if expr_uses_verin(expr, &scope) => return true,
+            syn::Stmt::Macro(stmt_mac)
+                if attrs_use_verin(&stmt_mac.attrs, &scope)
+                    || macro_uses_verin(&stmt_mac.mac, &scope) =>
+            {
+                return true;
+            }
             _ => {}
         }
     }
@@ -1816,6 +1972,7 @@ fn item_uses_verin(item: &syn::Item, scope: &VerinScope) -> bool {
         syn::Item::Const(c) => attrs_use_verin(&c.attrs, scope) || expr_uses_verin(&c.expr, scope),
         syn::Item::Static(s) => attrs_use_verin(&s.attrs, scope) || expr_uses_verin(&s.expr, scope),
         syn::Item::Fn(f) => attrs_use_verin(&f.attrs, scope) || block_uses_verin(&f.block, scope),
+        syn::Item::Macro(m) => attrs_use_verin(&m.attrs, scope) || macro_uses_verin(&m.mac, scope),
         syn::Item::Mod(m) => {
             if attrs_use_verin(&m.attrs, scope) {
                 return true;
@@ -1836,6 +1993,9 @@ fn item_uses_verin(item: &syn::Item, scope: &VerinScope) -> bool {
                         attrs_use_verin(&c.attrs, scope) || expr_uses_verin(&c.expr, scope)
                     }
                     syn::ImplItem::Type(t) => attrs_use_verin(&t.attrs, scope),
+                    syn::ImplItem::Macro(m) => {
+                        attrs_use_verin(&m.attrs, scope) || macro_uses_verin(&m.mac, scope)
+                    }
                     _ => false,
                 })
         }
@@ -1851,6 +2011,9 @@ fn item_uses_verin(item: &syn::Item, scope: &VerinScope) -> bool {
                             || c.default.as_ref().is_some_and(|(_, e)| expr_uses_verin(e, scope))
                     }
                     syn::TraitItem::Type(t) => attrs_use_verin(&t.attrs, scope),
+                    syn::TraitItem::Macro(m) => {
+                        attrs_use_verin(&m.attrs, scope) || macro_uses_verin(&m.mac, scope)
+                    }
                     _ => false,
                 })
         }
@@ -3152,6 +3315,49 @@ Ignore `[fake](missing.md)`.
             ),
             Ok(false)
         );
+    }
+
+    #[test]
+    fn verin_verus_ratchet_inspects_macro_rules_and_macro_invocation_bodies() {
+        for (label, src) in [
+            (
+                "macro_rules_domain",
+                "macro_rules! mk { ($n:ident) => { #[verin::domain(1..=7)] pub struct $n(u8); }; }\n",
+            ),
+            (
+                "macro_rules_outer_alias",
+                "use verin::domain as bounded;\nmacro_rules! mk { ($n:ident) => { #[bounded(1..=7)] pub struct $n(u8); }; }\n",
+            ),
+            (
+                "macro_rules_inner_alias",
+                "macro_rules! mk { ($n:ident) => { use verin::model as m; #[m] pub struct $n { x: u8 } }; }\n",
+            ),
+            (
+                "macro_invocation_items",
+                "cfg_if! { if #[cfg(all())] { #[verin::closed_set] pub enum E { A } } }\n",
+            ),
+            (
+                "stmt_macro_invocation",
+                "fn f() { define_type! { #[verin::domain(1..=7)] struct Local(u8); } }\n",
+            ),
+        ] {
+            assert_eq!(
+                super::source_uses_verin_macros(src),
+                Ok(true),
+                "expected `{label}` macro body to be detected"
+            );
+        }
+
+        for (label, inert) in [
+            ("stringify_macro", "const S: &str = stringify!(#[verin::domain(1..=7)]);\n"),
+            ("println_literal", "fn f() { println!(\"#[verin::domain(1..=7)]\"); }\n"),
+        ] {
+            assert_eq!(
+                super::source_uses_verin_macros(inert),
+                Ok(false),
+                "expected `{label}` to remain inert"
+            );
+        }
     }
 
     #[test]
