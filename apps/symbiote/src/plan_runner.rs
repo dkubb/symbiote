@@ -3238,7 +3238,7 @@ tasks:
             #[test]
             fn emits_structured_failure_fields_for_all_reasons_and_diagnostics(
                 reason_idx in 0usize..4,
-                class_idx in prop::option::of(0usize..10),
+                class_idx in prop::option::of(0usize..CliFailureClass::members().len()),
                 exit_raw in prop::option::of(1u8..=255),
                 detail_raw in prop::option::of("[a-zA-Z0-9 _.:/-]{1,40}"),
             ) {

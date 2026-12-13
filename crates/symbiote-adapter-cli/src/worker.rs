@@ -14,7 +14,9 @@ use crate::provider::{
     CliGatewayError, CliProviderConfig, CliProviderKind, PromptText, build_command_spec,
     extract_cli_assistant_text,
 };
-use crate::routing::{CapabilityTaskRouter, SyntheticOutcome, TaskRoute, render_routed_job_prompt};
+use crate::routing::{
+    CapabilityTaskRouter, SyntheticOutcome, TaskRoute, UnroutedJobPolicy, render_routed_job_prompt,
+};
 use crate::runner::{
     CommandSpec, ProcessError, ProcessExit, ProcessOutput, ProcessRunner, ProcessSpawner,
     SpawnedProcess, ThreadedProcessSpawner,
@@ -31,6 +33,9 @@ const MAX_OUTPUT_EXCERPT_BYTES: usize = 240;
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CliFailureClass {
+    /// Dispatched `Job` lacked an explicit [`TaskRoute`] under [`UnroutedJobPolicy::FailClosed`].
+    #[verin(wire = "unrouted_job")]
+    UnroutedJob,
     /// Rendered instruction payload exceeded [`PromptText`] byte bounds.
     #[verin(wire = "prompt_too_large")]
     PromptTooLarge,
@@ -72,7 +77,8 @@ impl CliFailureClass {
             Self::SpawnFailed | Self::PollFailed | Self::ProcessExit | Self::ProviderError => {
                 FailureKind::CapabilityError
             }
-            Self::PromptTooLarge
+            Self::UnroutedJob
+            | Self::PromptTooLarge
             | Self::EmptyOutput
             | Self::MalformedOutput
             | Self::MissingAssistantText
@@ -86,6 +92,7 @@ impl CliFailureClass {
     #[must_use]
     pub const fn default_summary(self) -> &'static str {
         match self {
+            Self::UnroutedJob => "dispatched job lacks an explicit task route",
             Self::PromptTooLarge => "rendered instruction payload exceeded prompt byte limit",
             Self::SpawnFailed => "failed to spawn local CLI subprocess",
             Self::PollFailed => "failed to poll local CLI subprocess",
@@ -234,7 +241,12 @@ fn prepare_cli_job(
             return Ok(PreparedCliJob::Synthetic(outcome.clone()));
         }
         Some(TaskRoute::Cli(route)) => (route.instructions(), route.working_dir()),
-        None => (None, None),
+        None => {
+            if task_router.unrouted_policy() == UnroutedJobPolicy::FailClosed {
+                return Err(CliFailureDiagnostic::new(CliFailureClass::UnroutedJob, None, None));
+            }
+            (None, None)
+        }
     };
 
     let Ok(prompt) = PromptText::try_new(render_routed_job_prompt(job, catalog_ids, instructions))
@@ -878,6 +890,7 @@ mod tests {
     use crate::provider::{CliProviderConfig, CliProviderKind, PromptText};
     use crate::routing::{
         CapabilityTaskRouter, CliTaskRoute, SyntheticOutcome, TaskRoute, TaskRouteKey,
+        UnroutedJobPolicy,
     };
     use crate::runner::{
         CommandSpec, ExitCode, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput,
@@ -891,7 +904,7 @@ mod tests {
 
         #[test]
         fn round_trips_closed_set_failure_kind_and_default_summaries() {
-            assert_eq!(CliFailureClass::members().len(), 10);
+            assert_eq!(CliFailureClass::members().len(), 11);
             for (idx, &class) in CliFailureClass::members().iter().enumerate() {
                 assert_eq!(class.index(), idx);
                 assert_eq!(*class.refined_index().as_inner(), idx);
@@ -910,6 +923,10 @@ mod tests {
             assert_eq!(CliFailureClass::PollFailed.failure_kind(), FailureKind::CapabilityError);
             assert_eq!(CliFailureClass::ProcessExit.failure_kind(), FailureKind::CapabilityError);
             assert_eq!(CliFailureClass::ProviderError.failure_kind(), FailureKind::CapabilityError);
+            assert_eq!(
+                CliFailureClass::UnroutedJob.failure_kind(),
+                FailureKind::ValidationRejected
+            );
             assert_eq!(
                 CliFailureClass::PromptTooLarge.failure_kind(),
                 FailureKind::ValidationRejected
@@ -931,7 +948,7 @@ mod tests {
                 FailureKind::ValidationRejected
             );
             assert_eq!(CliFailureClass::Cancelled.failure_kind(), FailureKind::Cancelled);
-            assert_eq!(CliFailureClass::verus_from_index(10), None);
+            assert_eq!(CliFailureClass::verus_from_index(11), None);
             assert!(CliFailureClass::parse("unknown").is_err());
         }
     }
@@ -1326,6 +1343,65 @@ mod tests {
                             && !d.summary().contains("TOKEN=")
                     }));
                 }
+            }
+
+            #[test]
+            fn fail_closed_unrouted_policy_rejects_unmatched_jobs_without_spawning() {
+                let router =
+                    CapabilityTaskRouter::new().with_unrouted_policy(UnroutedJobPolicy::FailClosed);
+
+                let mut sync_port = CliWorkerPort::new(
+                    CliProviderConfig::agy(),
+                    FakeProcessRunner::new(),
+                    Vec::new(),
+                )
+                .with_task_router(router.clone());
+                let job =
+                    make_job(JobId::const_new::<41>(), CapabilityId::const_new::<7>(), vec![]);
+                assert_eq!(sync_port.dispatch(job.clone()), Ok(()));
+                assert_eq!(
+                    sync_port.poll_report(),
+                    Some(WorkerReport::Started { job: JobId::const_new::<41>() })
+                );
+                assert_eq!(
+                    sync_port.poll_report(),
+                    Some(WorkerReport::Failed {
+                        job: JobId::const_new::<41>(),
+                        reason: FailureKind::ValidationRejected,
+                    })
+                );
+                assert_eq!(sync_port.runner().recorded(), []);
+                assert_eq!(
+                    sync_port
+                        .failure_diagnostic(JobId::const_new::<41>())
+                        .map(CliFailureDiagnostic::class),
+                    Some(CliFailureClass::UnroutedJob)
+                );
+
+                let mut conc_port = ConcurrentCliWorkerPort::from_runner(
+                    CliProviderConfig::agy(),
+                    FakeProcessRunner::new(),
+                    Vec::new(),
+                )
+                .with_task_router(router);
+                assert_eq!(conc_port.dispatch(job), Ok(()));
+                assert_eq!(
+                    conc_port.poll_report(),
+                    Some(WorkerReport::Started { job: JobId::const_new::<41>() })
+                );
+                assert_eq!(
+                    conc_port.poll_report(),
+                    Some(WorkerReport::Failed {
+                        job: JobId::const_new::<41>(),
+                        reason: FailureKind::ValidationRejected,
+                    })
+                );
+                assert_eq!(
+                    conc_port
+                        .failure_diagnostic(JobId::const_new::<41>())
+                        .map(CliFailureDiagnostic::class),
+                    Some(CliFailureClass::UnroutedJob)
+                );
             }
 
             #[test]
@@ -2210,7 +2286,9 @@ mod proptests {
 
         proptest! {
             #[test]
-            fn round_trips_every_member_and_maps_to_non_empty_default_summary(idx in 0usize..10) {
+            fn round_trips_every_member_and_maps_to_non_empty_default_summary(
+                idx in 0usize..CliFailureClass::members().len(),
+            ) {
                 let class = CliFailureClass::members()[idx];
                 prop_assert_eq!(CliFailureClass::parse(class.as_str()), Ok(class));
                 prop_assert_eq!(CliFailureClass::verus_from_index(idx), Some(class));
@@ -2230,7 +2308,7 @@ mod proptests {
         proptest! {
             #[test]
             fn preserves_optional_detail_and_exit_for_any_class(
-                idx in 0usize..10,
+                idx in 0usize..CliFailureClass::members().len(),
                 raw_code in prop::option::of(1u8..=255),
                 raw_detail in prop::option::of("[a-zA-Z0-9 _.:/-]{1,64}"),
             ) {

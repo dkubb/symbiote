@@ -203,18 +203,39 @@ pub enum TaskRoute {
     Synthetic(SyntheticOutcome),
 }
 
+/// Closed policy controlling how CLI workers handle dispatched `Job`s lacking
+/// an explicit [`TaskRoute`] in [`CapabilityTaskRouter`].
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum UnroutedJobPolicy {
+    /// Fall back to [`crate::CliProviderConfig`] defaults when no route matches.
+    #[verin(wire = "allow-fallback")]
+    AllowFallback,
+    /// Reject any unrouted `Job` fail-closed without spawning a subprocess.
+    #[verin(wire = "fail-closed")]
+    FailClosed,
+}
+
+impl Default for UnroutedJobPolicy {
+    #[inline]
+    fn default() -> Self {
+        Self::AllowFallback
+    }
+}
+
 /// Bounded deterministic map from [`TaskRouteKey`] to [`TaskRoute`] (`0..=1024`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CapabilityTaskRouter {
     routes: BTreeMap<TaskRouteKey, TaskRoute>,
+    unrouted_policy: UnroutedJobPolicy,
 }
 
 impl CapabilityTaskRouter {
-    /// Construct an empty [`CapabilityTaskRouter`].
+    /// Construct an empty [`CapabilityTaskRouter`] with [`UnroutedJobPolicy::AllowFallback`].
     #[inline]
     #[must_use]
     pub const fn new() -> Self {
-        Self { routes: BTreeMap::new() }
+        Self { routes: BTreeMap::new(), unrouted_policy: UnroutedJobPolicy::AllowFallback }
     }
 
     /// Validate `routes.len() <= MAX_TASK_ROUTES` and construct a [`CapabilityTaskRouter`].
@@ -226,7 +247,22 @@ impl CapabilityTaskRouter {
         if routes.len() > MAX_TASK_ROUTES {
             return Err(TaskRouteError { actual: routes.len(), max: MAX_TASK_ROUTES });
         }
-        Ok(Self { routes })
+        Ok(Self { routes, unrouted_policy: UnroutedJobPolicy::AllowFallback })
+    }
+
+    /// Override the [`UnroutedJobPolicy`] applied when a dispatched `Job` matches no route.
+    #[inline]
+    #[must_use]
+    pub const fn with_unrouted_policy(mut self, unrouted_policy: UnroutedJobPolicy) -> Self {
+        self.unrouted_policy = unrouted_policy;
+        self
+    }
+
+    /// Return the configured [`UnroutedJobPolicy`].
+    #[inline]
+    #[must_use]
+    pub const fn unrouted_policy(&self) -> UnroutedJobPolicy {
+        self.unrouted_policy
     }
 
     /// Insert or replace the [`TaskRoute`] for `key`.
@@ -307,10 +343,11 @@ mod tests {
     use symbiote_kernel::{CapabilityId, JobId, ROOT_SCOPE_ID, ScopeInstanceId};
     use symbiote_petri::{GuardTag, TransitionId};
     use symbiote_runtime::DispatchedJob;
+    use verin::ClosedSet;
 
     use super::{
         CapabilityTaskRouter, CliTaskRoute, MAX_TASK_ROUTES, SyntheticOutcome, TaskRoute,
-        TaskRouteError, TaskRouteKey, render_routed_job_prompt,
+        TaskRouteError, TaskRouteKey, UnroutedJobPolicy, render_routed_job_prompt,
     };
     use crate::envelope::render_job_prompt;
     use crate::provider::PromptText;
@@ -496,6 +533,29 @@ mod tests {
                     .as_ref()
                     .is_ok_and(|r| { r.len() == 1 && r.get(key_seven) == Some(&syn_two) })
             );
+            assert_eq!(router.unrouted_policy(), UnroutedJobPolicy::AllowFallback);
+            assert_eq!(UnroutedJobPolicy::default(), UnroutedJobPolicy::AllowFallback);
+            let strict =
+                CapabilityTaskRouter::new().with_unrouted_policy(UnroutedJobPolicy::FailClosed);
+            assert_eq!(strict.unrouted_policy(), UnroutedJobPolicy::FailClosed);
+            assert_eq!(
+                UnroutedJobPolicy::members(),
+                &[UnroutedJobPolicy::AllowFallback, UnroutedJobPolicy::FailClosed]
+            );
+            for (idx, &policy) in UnroutedJobPolicy::members().iter().enumerate() {
+                assert_eq!(policy.index(), idx);
+                assert_eq!(*policy.refined_index().as_inner(), idx);
+                assert_eq!(UnroutedJobPolicy::verus_from_index(idx), Some(policy));
+                assert_eq!(
+                    UnroutedJobPolicy::verus_parse_bytes(policy.as_str().as_bytes()),
+                    Some(policy)
+                );
+                assert_eq!(UnroutedJobPolicy::parse(policy.as_str()), Ok(policy));
+                assert_eq!(UnroutedJobPolicy::from_str(policy.as_str()), Ok(policy));
+                assert_eq!(policy.to_string(), policy.as_str());
+            }
+            assert_eq!(UnroutedJobPolicy::verus_from_index(2), None);
+            assert!(UnroutedJobPolicy::parse("unknown").is_err());
         }
     }
 
