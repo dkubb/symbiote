@@ -1397,6 +1397,7 @@ struct LoopCancelProbes {
     invalid_cancels_refused: usize,
     probed: BTreeSet<CancelProbeKind>,
     cancel_victim_requested: BTreeSet<JobId>,
+    direct_evidence_probed: bool,
 }
 
 impl LoopCancelProbes {
@@ -1425,7 +1426,28 @@ impl LoopCancelProbes {
                     &mut self.invalid_cancels_refused,
                     store_faults_recovered,
                 )?;
-                // Also exercise Coordinator::record_retry_evidence directly under store faults.
+                // Owned InDoubt jobs must refuse direct retry evidence with WorkerStillOwnsJob.
+                if coord.worker().job_ownership(*job).is_owned() {
+                    let probe = coord.record_retry_evidence(
+                        *job,
+                        RetrySafetyEvidence::explicit_policy(RetryWitnessId::const_new::<7001>()),
+                    );
+                    if probe != Err(RuntimeError::WorkerStillOwnsJob(*job)) {
+                        return Err(SimError::Oracle(OracleError::StateMismatch {
+                            field: "owned_in_doubt_forbids_retry_evidence",
+                        }));
+                    }
+                }
+                check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
+                check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
+            }
+            Fact::RetryEvidenceRecorded { job, .. }
+                if !self.direct_evidence_probed
+                    && !coord.worker().job_ownership(*job).is_owned()
+                    && coord.view().job(*job).is_some_and(|rec| rec.phase == JobPhase::InDoubt) =>
+            {
+                self.direct_evidence_probed = true;
+                // Exercise Coordinator::record_retry_evidence directly under store faults once unowned.
                 drop(retry_store_write(
                     coord,
                     |c| {

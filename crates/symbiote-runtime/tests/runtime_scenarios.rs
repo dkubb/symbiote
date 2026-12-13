@@ -1963,6 +1963,98 @@ fn rt_19_mark_in_doubt_guards_pending_report_and_worker_owned_jobs() {
     assert_eq!(checked, Some(()));
 }
 
+/// Bound to `spec/features/runtime.feature` (`@RT-19`).
+#[test]
+fn rt_19_owned_in_doubt_job_rejects_retry_evidence_and_retry_job() {
+    struct OwnershipTrackingWorker {
+        dispatched: Vec<JobId>,
+        reports: VecDeque<WorkerReport<String>>,
+        owned: Option<JobId>,
+    }
+
+    impl WorkerPort<String> for OwnershipTrackingWorker {
+        fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+            self.dispatched.push(job.job_id);
+            self.owned = Some(job.job_id);
+            Ok(())
+        }
+
+        fn send_cancel(&mut self, _job: JobId) {}
+
+        fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+            self.reports.pop_front()
+        }
+
+        fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+            if self.owned == Some(job) {
+                WorkerJobOwnership::Owned
+            } else {
+                WorkerJobOwnership::Unknown
+            }
+        }
+    }
+
+    let checked = (|| -> Option<()> {
+        let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+        let tag = GuardTag::const_new::<1>();
+        let j1 = JobId::const_new::<1>();
+        let evidence = RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<88>());
+
+        let mut coord = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            OwnershipTrackingWorker {
+                dispatched: Vec::new(),
+                reports: VecDeque::new(),
+                owned: None,
+            },
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        coord.start_session(SessionId::const_new::<32>(), wf, Context::empty(), tag).ok()?;
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        coord.worker_mut().reports.push_back(WorkerReport::InDoubt { job: j1 });
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+
+        // While worker still owns j1, direct record_retry_evidence fails closed.
+        assert_eq!(
+            coord.record_retry_evidence(j1, evidence),
+            Err(RuntimeError::WorkerStillOwnsJob(j1))
+        );
+
+        // Even with persisted RetryEvidence, retry_job fails closed and never dispatches a duplicate.
+        coord.worker_mut().reports.push_back(WorkerReport::RetryEvidence { job: j1, evidence });
+        let TickOutcome::Progressed(ev_acc) = coord.tick().ok()? else {
+            return None;
+        };
+        assert_eq!(coord.retry_job(j1, ev_acc.id()), Err(RuntimeError::WorkerStillOwnsJob(j1)));
+        assert_eq!(coord.worker().dispatched, vec![j1]);
+
+        // Reconciling the still-owned job completes without duplicate execution.
+        coord.worker_mut().reports.push_back(WorkerReport::Reconciled { job: j1 });
+        coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job: j1,
+            outcome: tag,
+            context_delta: vec!["single-exec".to_owned()],
+            expansion: None,
+        });
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+        assert_eq!(coord.worker().dispatched, vec![j1]);
+
+        let snapshot = coord.store().load_snapshot().ok()?;
+        let replayed =
+            ExecutionState::replay_with_contexts(&snapshot.accepted, coord.contexts()).ok()?;
+        assert_eq!(replayed.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
 struct FailOnceOnJobRunningStore {
     inner: InMemoryEventLogStore,
     fail_once: bool,

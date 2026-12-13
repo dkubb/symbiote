@@ -281,7 +281,7 @@ impl fmt::Display for RuntimeError {
                 job.as_u64()
             ),
             Self::WorkerStillOwnsJob(job) => {
-                write!(f, "worker still owns job {} and cannot be marked in doubt", job.as_u64())
+                write!(f, "worker still owns job {} and cannot mark in doubt or retry", job.as_u64())
             }
             Self::WorkerSessionMismatch { expected: Some(expected), actual } => {
                 write!(f, "worker port is bound to {actual}, expected {expected}")
@@ -840,7 +840,9 @@ where
     ///
     /// Returns [`RuntimeError`] if a pending dispatch failure awaits cleanup, `EventLog`
     /// capacity is exhausted, a buffered [`WorkerReport`] awaits persistence, `worker` is
-    /// bound to another `Session`, or ID allocation, kernel admission, or persistence fails.
+    /// bound to another `Session`, [`WorkerPort::job_ownership`] still reports
+    /// [`crate::WorkerJobOwnership::Owned`] for `job`, or ID allocation, kernel admission,
+    /// or persistence fails.
     pub fn record_retry_evidence(
         &mut self,
         job: JobId,
@@ -851,6 +853,9 @@ where
     {
         verify_or_bind_worker(&mut self.worker, self.session_binding)?;
         self.ensure_direct_command_ready()?;
+        if self.worker.job_ownership(job).is_owned() {
+            return Err(RuntimeError::WorkerStillOwnsJob(job));
+        }
         self.apply_coordinator_command(Command::RecordRetryEvidence { job, evidence })
     }
 
@@ -861,7 +866,9 @@ where
     ///
     /// Returns [`RuntimeError`] if a pending dispatch failure awaits cleanup, `EventLog`
     /// capacity is exhausted, a buffered [`WorkerReport`] awaits persistence, `worker` is
-    /// bound to another `Session`, or ID allocation, kernel admission, or persistence fails.
+    /// bound to another `Session`, [`WorkerPort::job_ownership`] still reports
+    /// [`crate::WorkerJobOwnership::Owned`] for `superseded`, or ID allocation, kernel
+    /// admission, or persistence fails.
     pub fn retry_job(
         &mut self,
         superseded: JobId,
@@ -872,6 +879,9 @@ where
     {
         verify_or_bind_worker(&mut self.worker, self.session_binding)?;
         self.ensure_direct_command_ready()?;
+        if self.worker.job_ownership(superseded).is_owned() {
+            return Err(RuntimeError::WorkerStillOwnsJob(superseded));
+        }
         self.env.next_job_id().map_err(RuntimeError::Env).and_then(|replacement| {
             self.apply_coordinator_command(Command::RetryJob {
                 superseded,
@@ -5349,6 +5359,104 @@ mod tests {
                         pending_coord.view().job(j1).map(|r| r.phase),
                         Some(JobPhase::Running)
                     );
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn rejects_record_retry_evidence_and_retry_job_while_worker_still_owns_job() {
+                struct OwnedInDoubtWorker {
+                    reports: VecDeque<WorkerReport<String>>,
+                    owned_job: Option<JobId>,
+                }
+
+                impl WorkerPort<String> for OwnedInDoubtWorker {
+                    fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+                        self.owned_job = Some(job.job_id);
+                        Ok(())
+                    }
+
+                    fn send_cancel(&mut self, _job: JobId) {}
+
+                    fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+                        self.reports.pop_front()
+                    }
+
+                    fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+                        if self.owned_job == Some(job) {
+                            WorkerJobOwnership::Owned
+                        } else {
+                            WorkerJobOwnership::Unknown
+                        }
+                    }
+                }
+
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let tag = GuardTag::const_new::<1>();
+                    let j1 = JobId::const_new::<1>();
+                    let j2 = JobId::const_new::<2>();
+                    let evidence =
+                        RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<42>());
+
+                    let mut coord = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::new(),
+                        OwnedInDoubtWorker { reports: VecDeque::new(), owned_job: None },
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                        ContextStore::new(),
+                    );
+                    drop(
+                        coord
+                            .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                            .ok()?,
+                    );
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                    // Worker reports InDoubt + RetryEvidence while still retaining ownership of j1.
+                    coord.worker_mut().reports.push_back(WorkerReport::InDoubt { job: j1 });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+
+                    // Direct record_retry_evidence must fail closed without consuming an EventId.
+                    let events_before = coord.view().event_log().accepted().len();
+                    let rejected_before = coord.view().event_log().rejected().len();
+                    assert_eq!(
+                        coord.record_retry_evidence(j1, evidence),
+                        Err(RuntimeError::WorkerStillOwnsJob(j1))
+                    );
+                    assert_eq!(coord.view().event_log().accepted().len(), events_before);
+                    assert_eq!(coord.view().event_log().rejected().len(), rejected_before);
+
+                    // Even after WorkerReport::RetryEvidence persists evidence, retry_job must
+                    // fail closed while worker still owns j1 without leaking JobId 2.
+                    coord
+                        .worker_mut()
+                        .reports
+                        .push_back(WorkerReport::RetryEvidence { job: j1, evidence });
+                    let TickOutcome::Progressed(ev_acc) = coord.tick().ok()? else {
+                        return None;
+                    };
+                    assert_eq!(
+                        coord.retry_job(j1, ev_acc.id()),
+                        Err(RuntimeError::WorkerStillOwnsJob(j1))
+                    );
+                    assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+                    assert_eq!(coord.view().job(j2), None);
+
+                    // Once worker releases ownership, retry_job succeeds with replacement JobId 2.
+                    coord.worker_mut().owned_job = None;
+                    let retried = coord.retry_job(j1, ev_acc.id()).ok()?;
+                    assert!(matches!(
+                        retried.payload(),
+                        Fact::JobRetried { superseded, replacement, .. }
+                            if *superseded == j1 && *replacement == j2
+                    ));
+                    assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Retried));
+                    assert_eq!(coord.view().job(j2).map(|r| r.phase), Some(JobPhase::Created));
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));

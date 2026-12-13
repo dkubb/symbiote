@@ -196,6 +196,7 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       Then Coordinator fails closed with PendingWorkerReport or WorkerStillOwnsJob without mutating the JobPhase
       And the subsequent Coordinator::tick persists the buffered WorkerReport::Succeeded and completes the Session with replay parity
       And when an InDoubt Job has a buffered pending_report such as WorkerReport::Reconciled after a StoreError, Coordinator::record_retry_evidence and Coordinator::retry_job fail closed with PendingWorkerReport so the buffered reconciliation completes without superseding the Job
+      And when WorkerPort::job_ownership still reports WorkerJobOwnership::Owned for an InDoubt Job, Coordinator::record_retry_evidence and Coordinator::retry_job fail closed with WorkerStillOwnsJob without consuming a replacement JobId or creating concurrent duplicate execution
       And when a Running Job has a buffered premature WorkerReport::CancelAcknowledged whose refusal write failed with StoreError, Coordinator::request_cancel fails closed with PendingWorkerReport without notifying WorkerPort so flushing first preserves the refusal and permits racing success to complete the Session
       And when Coordinator recovers with a retained durable WorkerPort holding an unacknowledged report, direct commands before the first recovered tick fail closed with PendingWorkerReport until tick flushes that report
 
