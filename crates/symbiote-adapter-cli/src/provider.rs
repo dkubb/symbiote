@@ -50,7 +50,18 @@ impl fmt::Display for ExtraCliArgsError {
 
 impl core::error::Error for ExtraCliArgsError {}
 
+fn is_reserved_schema_flag(arg: &str) -> bool {
+    arg == "--json-schema"
+        || arg.starts_with("--json-schema=")
+        || arg == "--output-schema"
+        || arg.starts_with("--output-schema=")
+}
+
 /// Bounded sequence of validated extra CLI arguments (`0..=64` entries).
+///
+/// Reserves `--json-schema`, `--json-schema=*`, `--output-schema`, and
+/// `--output-schema=*` so caller-supplied arguments cannot override Symbiote's
+/// enforced structured output schema.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct ExtraCliArgs {
     items: Vec<CliArg>,
@@ -64,15 +75,27 @@ impl ExtraCliArgs {
         Self { items: Vec::new() }
     }
 
-    /// Validate `args` against [`MAX_EXTRA_CLI_ARGS`] and construct [`ExtraCliArgs`].
+    /// Validate `args` against [`MAX_EXTRA_CLI_ARGS`] and reserved schema flags
+    /// and construct [`ExtraCliArgs`].
     ///
     /// # Errors
     ///
-    /// Returns [`ExtraCliArgsError`] if `args.len() > MAX_EXTRA_CLI_ARGS`.
+    /// Returns [`ExtraCliArgsError`] if `args.len() > MAX_EXTRA_CLI_ARGS` or if
+    /// any entry uses `--json-schema`, `--json-schema=*`, `--output-schema`, or
+    /// `--output-schema=*`.
     pub fn try_new(args: Vec<CliArg>) -> Result<Self, ExtraCliArgsError> {
-        ValidExtraCliArgs::try_new(args)
-            .map(|validated| Self { items: validated.into_inner() })
-            .map_err(|err| ExtraCliArgsError(err.to_string()))
+        let items = ValidExtraCliArgs::try_new(args)
+            .map_err(|err| ExtraCliArgsError(err.to_string()))?
+            .into_inner();
+        for arg in &items {
+            if is_reserved_schema_flag(arg.as_str()) {
+                return Err(ExtraCliArgsError(format!(
+                    "extra CLI argument `{}` is reserved for Symbiote schema enforcement",
+                    arg.as_str()
+                )));
+            }
+        }
+        Ok(Self { items })
     }
 
     /// Borrow the underlying slice of validated [`CliArg`] entries.
@@ -106,8 +129,8 @@ impl<'de> serde::Deserialize<'de> for ExtraCliArgs {
     where
         D: serde::Deserializer<'de>,
     {
-        ValidExtraCliArgs::deserialize(deserializer)
-            .map(|validated| Self { items: validated.into_inner() })
+        let validated = ValidExtraCliArgs::deserialize(deserializer)?;
+        Self::try_new(validated.into_inner()).map_err(serde::de::Error::custom)
     }
 }
 
@@ -564,6 +587,48 @@ mod tests {
             assert!(CliArg::try_new(String::new()).is_err());
             assert!(CliArg::try_new("bad\narg".to_owned()).is_err());
             assert!(schemars::schema_for!(ExtraCliArgs).as_object().is_some());
+        }
+
+        #[test]
+        fn rejects_reserved_schema_flags_in_constructor_and_serde() {
+            for reserved in [
+                "--json-schema",
+                "--json-schema={}",
+                "--json-schema=",
+                "--output-schema",
+                "--output-schema=/tmp/custom.json",
+                "--output-schema=",
+            ] {
+                if let Ok(arg) = CliArg::from_str(reserved) {
+                    let err = ExtraCliArgs::try_new(vec![arg]);
+                    assert!(
+                        err.as_ref().is_err_and(|e| e.to_string().contains("reserved")),
+                        "expected reserved flag error for `{reserved}`"
+                    );
+                }
+                let json_arr = serde_json::json!([reserved]).to_string();
+                assert!(
+                    serde_json::from_str::<ExtraCliArgs>(&json_arr).is_err(),
+                    "serde must reject reserved flag `{reserved}`"
+                );
+                let cfg_json = serde_json::json!({
+                    "provider": "codex",
+                    "program": "codex",
+                    "extra_args": [reserved],
+                })
+                .to_string();
+                assert!(
+                    serde_json::from_str::<CliProviderConfig>(&cfg_json).is_err(),
+                    "CliProviderConfig serde must reject reserved flag `{reserved}`"
+                );
+            }
+
+            // Unrelated flags sharing a prefix remain permitted.
+            for allowed in ["--json-schema-note", "--output-schema-dir"] {
+                if let Ok(arg) = CliArg::from_str(allowed) {
+                    assert!(ExtraCliArgs::try_new(vec![arg]).is_ok());
+                }
+            }
         }
     }
 
