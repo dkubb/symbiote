@@ -394,6 +394,12 @@ pub fn extract_cli_assistant_text(
     }
 }
 
+fn is_direct_provider_response_object(map: &serde_json::Map<String, Value>) -> bool {
+    map.contains_key("outcome")
+        && map.contains_key("context_delta")
+        && map.keys().all(|key| matches!(key.as_str(), "outcome" | "context_delta" | "expansion"))
+}
+
 fn extract_agy_stdout(trimmed: &str) -> Result<String, CliGatewayError> {
     if !trimmed.starts_with('{') {
         return Ok(trimmed.to_owned());
@@ -409,7 +415,12 @@ fn extract_agy_stdout(trimmed: &str) -> Result<String, CliGatewayError> {
         {
             return extract_agy_receipt(&map);
         }
-        return Ok(trimmed.to_owned());
+        if is_direct_provider_response_object(&map) {
+            return Ok(trimmed.to_owned());
+        }
+        return Err(CliGatewayError::MalformedProviderOutput(
+            "unrecognized JSON receipt object from agy".to_owned(),
+        ));
     }
 
     if trimmed.contains('\n') {
@@ -420,9 +431,17 @@ fn extract_agy_stdout(trimmed: &str) -> Result<String, CliGatewayError> {
 }
 
 fn extract_agy_receipt(map: &serde_json::Map<String, Value>) -> Result<String, CliGatewayError> {
-    if let Some(status) = map.get("status").and_then(Value::as_str)
-        && status != "SUCCESS"
-    {
+    let Some(status_val) = map.get("status") else {
+        return Err(CliGatewayError::MalformedProviderOutput(
+            "agy receipt missing string `status` field".to_owned(),
+        ));
+    };
+    let Some(status) = status_val.as_str() else {
+        return Err(CliGatewayError::MalformedProviderOutput(
+            "agy receipt `status` field must be a string".to_owned(),
+        ));
+    };
+    if status != "SUCCESS" {
         let detail = map.get("error").and_then(Value::as_str).unwrap_or(status);
         return Err(CliGatewayError::ProviderReportedError(detail.to_owned()));
     }
@@ -1107,6 +1126,57 @@ mod tests {
                 extract_cli_assistant_text(CliProviderKind::Agy, &dup_stream),
                 Err(CliGatewayError::MalformedProviderOutput(_))
             ));
+        }
+
+        #[test]
+        fn rejects_non_string_status_missing_status_and_unknown_agy_receipt_objects() {
+            for non_string_status in [
+                r#"{"status":500,"response":"ok"}"#,
+                r#"{"status":false,"structured_output":{"outcome":1,"context_delta":[]}}"#,
+                r#"{"status":null,"response":"ok"}"#,
+                r#"{"status":{},"response":"ok"}"#,
+                r#"{"event":"result","result":{"status":500,"response":"ok"}}"#,
+            ] {
+                assert!(
+                    matches!(
+                        extract_cli_assistant_text(CliProviderKind::Agy, non_string_status),
+                        Err(CliGatewayError::MalformedProviderOutput(ref msg))
+                            if msg.contains("status")
+                    ),
+                    "expected MalformedProviderOutput for `{non_string_status}`"
+                );
+            }
+
+            for missing_status in [
+                r#"{"response":"ok"}"#,
+                r#"{"structured_output":{"outcome":1,"context_delta":[]}}"#,
+            ] {
+                assert!(
+                    matches!(
+                        extract_cli_assistant_text(CliProviderKind::Agy, missing_status),
+                        Err(CliGatewayError::MalformedProviderOutput(ref msg))
+                            if msg.contains("missing string `status`")
+                    ),
+                    "expected missing-status MalformedProviderOutput for `{missing_status}`"
+                );
+            }
+
+            for unknown_obj in [
+                "{}",
+                r#"{"foo":"bar"}"#,
+                r#"{"error":"rate limited"}"#,
+                r#"{"conversation_id":"c-1"}"#,
+                r#"{"outcome":1,"context_delta":[],"unexpected":true}"#,
+            ] {
+                assert!(
+                    matches!(
+                        extract_cli_assistant_text(CliProviderKind::Agy, unknown_obj),
+                        Err(CliGatewayError::MalformedProviderOutput(ref msg))
+                            if msg.contains("unrecognized JSON receipt")
+                    ),
+                    "expected unrecognized receipt error for `{unknown_obj}`"
+                );
+            }
         }
 
         #[test]
