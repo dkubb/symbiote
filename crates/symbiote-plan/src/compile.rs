@@ -9,7 +9,7 @@ use core::ops::Deref;
 use symbiote_kernel::CapabilityId;
 use symbiote_petri::{
     GuardTag, InputPort, MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS, PetriNet,
-    PetriNetError, PlaceId, Transition, TransitionError, TransitionId, WorkflowNet,
+    PetriNetError, PlaceId, PortKind, Transition, TransitionError, TransitionId, WorkflowNet,
     WorkflowNetError,
 };
 
@@ -19,7 +19,7 @@ use crate::domain::{
     TaskTitle, TaskWorktreePath,
 };
 use crate::graph::TaskGraph;
-use crate::proofs::task_capability_raw;
+use crate::proofs::{classify_dependency_ports, task_capability_raw};
 
 /// Rejection returned when compiling a filtered `TaskGraph` into a `WorkflowNet` fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -965,6 +965,20 @@ fn build_transitions_and_bindings(
         let _prev = bindings.insert(CAP_PLAN_FORK, TaskBinding::plan_fork(tr_id));
     }
 
+    let mut all_edges = Vec::new();
+    for (v_idx, task) in tasks.iter().enumerate() {
+        for u_idx in task.depends_on().iter().filter_map(|dep| sub.index_of(dep)) {
+            all_edges.push((u_idx, v_idx));
+        }
+    }
+    let edge_port_kinds: BTreeMap<(usize, usize), PortKind> =
+        classify_dependency_ports(tasks.len(), &all_edges)
+            .into_iter()
+            .flatten()
+            .zip(all_edges.iter().copied())
+            .map(|(kind, edge)| (edge, kind))
+            .collect();
+
     let mut task_order = Vec::with_capacity(tasks.len());
     for (idx, task) in tasks.iter().enumerate() {
         let tr_id = transition_id(next_tr);
@@ -983,9 +997,15 @@ fn build_transitions_and_bindings(
             task.depends_on()
                 .iter()
                 .filter_map(|dep| {
-                    sub.index_of(dep)
-                        .and_then(|u_idx| alloc_places.edge_places.get(&(u_idx, idx)).copied())
-                        .map(|p| InputPort::dependency(p, None))
+                    sub.index_of(dep).and_then(|u_idx| {
+                        alloc_places.edge_places.get(&(u_idx, idx)).copied().map(|p| {
+                            let kind = edge_port_kinds
+                                .get(&(u_idx, idx))
+                                .copied()
+                                .unwrap_or(PortKind::Dependency);
+                            InputPort::new(p, kind, None)
+                        })
+                    })
                 })
                 .collect()
         };
@@ -1040,10 +1060,14 @@ impl TaskGraph {
     ///
     /// Every internal dependency edge `(u, v)` owns one dedicated `Place` with
     /// in-degree 1 and out-degree 1, guaranteeing `ConflictsResolved` by
-    /// construction. Each task's `PortKind::Dependency` input ports follow its
-    /// declared `depends_on` order. Synthetic `PlanFork` (`CAP_PLAN_FORK`) and
-    /// `PlanJoin` (`CAP_PLAN_JOIN`) transitions are inserted only when the
-    /// filtered subgraph has more than one root or more than one leaf.
+    /// construction. Input ports follow each task's declared `depends_on` order:
+    /// non-transitive dependencies lower to `PortKind::Dependency`, while
+    /// transitively redundant dependencies (`u ->+ w -> v`) lower to
+    /// `PortKind::Control` so causal ordering stays exact without duplicating
+    /// ancestor `Context` across redundant arcs. Synthetic `PlanFork`
+    /// (`CAP_PLAN_FORK`) and `PlanJoin` (`CAP_PLAN_JOIN`) transitions are
+    /// inserted only when the filtered subgraph has more than one root or more
+    /// than one leaf.
     ///
     /// # Errors
     ///
@@ -1412,6 +1436,34 @@ mod tests {
             assert_eq!(fire_compiled_end_to_end(&compiled)?, 1);
             Ok(())
         }
+
+        #[test]
+        fn lowers_transitively_redundant_edges_to_control_ports_preserving_depends_on() -> TestResult
+        {
+            // T-A -> T-B -> T-D, T-A -> T-C -> T-D, plus transitive shortcut T-A -> T-D.
+            let graph = TaskGraph::try_new(vec![
+                make_task("T-A", TaskStatus::Pending, &[])?,
+                make_task("T-B", TaskStatus::Pending, &["T-A"])?,
+                make_task("T-C", TaskStatus::Pending, &["T-A"])?,
+                make_task("T-D", TaskStatus::Pending, &["T-A", "T-C", "T-B"])?,
+            ])?;
+            let compiled = graph.compile(PlanFilter::All)?;
+
+            let td_binding = compiled.binding_for_task(&id("T-D")?).ok_or("missing T-D")?;
+            // Full declared depends_on order stays intact on TaskBinding metadata.
+            assert_eq!(td_binding.depends_on(), &[id("T-A")?, id("T-C")?, id("T-B")?]);
+
+            let td_tr = compiled
+                .workflow()
+                .net()
+                .transition(td_binding.transition_id())
+                .ok_or("missing T-D transition")?;
+            let kinds: Vec<PortKind> =
+                td_tr.inputs().iter().map(symbiote_petri::InputPort::kind).collect();
+            assert_eq!(kinds, vec![PortKind::Control, PortKind::Dependency, PortKind::Dependency]);
+            assert_eq!(fire_compiled_end_to_end(&compiled)?, 1);
+            Ok(())
+        }
     }
 
     mod task_binding {
@@ -1619,10 +1671,11 @@ mod proptests {
     use core::str::FromStr;
 
     use proptest::prelude::*;
-    use symbiote_petri::{ColoredToken, GuardTag, TransitionBody};
+    use symbiote_petri::{ColoredToken, GuardTag, PortKind, TransitionBody};
 
     use crate::domain::{PlanFilter, PlanTask, TaskId, TaskStatus, TaskTitle};
     use crate::graph::TaskGraph;
+    use crate::proofs::classify_dependency_ports;
 
     proptest! {
         #[test]
@@ -1673,6 +1726,49 @@ mod proptests {
                     for tr in wf.net().transitions() {
                         if let TransitionBody::Atomic(cap) = tr.body() {
                             prop_assert!(compiled.binding(*cap).is_some());
+                        }
+                    }
+
+                    // Every task transition must match Verus-verified transitive-reduction port kinds
+                    // and retain at least one Dependency input port.
+                    let mut all_edges = Vec::new();
+                    for (v_idx, task) in graph.tasks().iter().enumerate() {
+                        for dep in task.depends_on() {
+                            if let Some(u_idx) = graph.index_of(dep) {
+                                all_edges.push((u_idx, v_idx));
+                            }
+                        }
+                    }
+                    let expected_kinds = classify_dependency_ports(graph.len(), &all_edges);
+                    prop_assert!(expected_kinds.is_some());
+                    if let Some(expected_kinds) = expected_kinds {
+                        let mut edge_cursor = 0usize;
+                        for task in graph.tasks() {
+                            let binding = compiled.binding_for_task(task.id());
+                            prop_assert!(binding.is_some());
+                            if let Some(binding) = binding {
+                                prop_assert_eq!(binding.depends_on(), task.depends_on());
+                                let tr = wf.net().transition(binding.transition_id());
+                                prop_assert!(tr.is_some());
+                                if let Some(tr) = tr {
+                                    prop_assert!(
+                                        tr.inputs().iter().any(|p| p.kind() == PortKind::Dependency)
+                                    );
+                                    if !task.depends_on().is_empty() {
+                                        let actual_kinds: Vec<PortKind> = tr
+                                            .inputs()
+                                            .iter()
+                                            .map(symbiote_petri::InputPort::kind)
+                                            .collect();
+                                        let dep_count = task.depends_on().len();
+                                        prop_assert_eq!(
+                                            actual_kinds.as_slice(),
+                                            &expected_kinds[edge_cursor..(edge_cursor + dep_count)]
+                                        );
+                                        edge_cursor += dep_count;
+                                    }
+                                }
+                            }
                         }
                     }
 

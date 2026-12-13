@@ -586,3 +586,55 @@ fn plan_09_compiled_budget_requires_at_least_one_task_transition() -> TestResult
 
     Ok(())
 }
+
+/// Scenario `@PLAN-10`: Transitive dependency edges lower to `PortKind::Control` while preserving metadata.
+#[test]
+fn plan_10_transitive_dependency_edges_lower_to_control_ports_preserving_metadata() -> TestResult {
+    let yaml = PlanYaml::try_new(
+        "\
+tasks:
+- id: T-A
+  title: Root A
+  status: pending
+- id: T-B
+  title: Middle B
+  status: pending
+  depends_on: [T-A]
+- id: T-C
+  title: Middle C
+  status: pending
+  depends_on: [T-A]
+- id: T-D
+  title: Join D with transitive root shortcut
+  status: pending
+  depends_on: [T-A, T-B, T-C]
+"
+        .to_owned(),
+    )?;
+    let graph = parse_plan_yaml(&yaml)?;
+    let compiled = graph.compile(PlanFilter::All)?;
+
+    let td = compiled.binding_for_task(&TaskId::from_str("T-D")?).ok_or("missing T-D")?;
+    assert_eq!(
+        td.depends_on(),
+        &[TaskId::from_str("T-A")?, TaskId::from_str("T-B")?, TaskId::from_str("T-C")?]
+    );
+
+    let td_tr = compiled.workflow().net().transition(td.transition_id()).ok_or("missing T-D tr")?;
+    let td_kinds: Vec<PortKind> =
+        td_tr.inputs().iter().map(symbiote_petri::InputPort::kind).collect();
+    assert_eq!(td_kinds, vec![PortKind::Control, PortKind::Dependency, PortKind::Dependency]);
+
+    for task in graph.tasks() {
+        let binding = compiled.binding_for_task(task.id()).ok_or("missing task binding")?;
+        let tr = compiled
+            .workflow()
+            .net()
+            .transition(binding.transition_id())
+            .ok_or("missing task transition")?;
+        assert!(tr.inputs().iter().any(|p| p.kind() == PortKind::Dependency));
+    }
+
+    fire_topologically(&compiled)?;
+    Ok(())
+}
