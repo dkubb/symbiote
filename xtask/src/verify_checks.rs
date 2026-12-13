@@ -1303,15 +1303,301 @@ fn check_verin_crates_enable_verus_with_allowlist(
     Ok(())
 }
 
-fn source_uses_verin_macros(source: &str) -> bool {
-    const VERIN_ATTRS: &[&str] = &["#[verin::domain", "#[verin::model", "#[verin::closed_set"];
-    source.lines().any(|line| {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("//") {
-            return false;
+const VERIN_ATTR_MACROS: &[&str] = &["domain", "model", "closed_set"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UseBinding {
+    path: Vec<String>,
+    local_name: Option<String>,
+}
+
+fn is_double_colon(tokens: &[RustToken], idx: usize) -> bool {
+    matches!(
+        (tokens.get(idx), tokens.get(idx + 1)),
+        (
+            Some(RustToken { kind: RustTokenKind::Punct(b':'), .. }),
+            Some(RustToken { kind: RustTokenKind::Punct(b':'), .. }),
+        )
+    )
+}
+
+fn parse_use_tree(
+    tokens: &[RustToken],
+    idx: &mut usize,
+    prefix: &[String],
+    out: &mut Vec<UseBinding>,
+) {
+    if prefix.is_empty() && is_double_colon(tokens, *idx) {
+        *idx += 2;
+    }
+
+    let mut path = prefix.to_vec();
+    loop {
+        match tokens.get(*idx).map(|t| &t.kind) {
+            Some(RustTokenKind::Punct(b'*')) => {
+                *idx += 1;
+                out.push(UseBinding { path, local_name: None });
+                return;
+            }
+            Some(RustTokenKind::Punct(b'{')) => {
+                *idx += 1;
+                while *idx < tokens.len()
+                    && !matches!(tokens[*idx].kind, RustTokenKind::Punct(b'}'))
+                {
+                    let before = *idx;
+                    parse_use_tree(tokens, idx, &path, out);
+                    if matches!(tokens.get(*idx).map(|t| &t.kind), Some(RustTokenKind::Punct(b',')))
+                        || *idx == before
+                    {
+                        *idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if matches!(tokens.get(*idx).map(|t| &t.kind), Some(RustTokenKind::Punct(b'}'))) {
+                    *idx += 1;
+                }
+                return;
+            }
+            Some(RustTokenKind::Ident(seg)) => {
+                let seg = seg.clone();
+                *idx += 1;
+                if seg != "self" {
+                    path.push(seg);
+                }
+                if is_double_colon(tokens, *idx) {
+                    *idx += 2;
+                    continue;
+                }
+                if matches!(
+                    tokens.get(*idx).map(|t| &t.kind),
+                    Some(RustTokenKind::Ident(kw)) if kw == "as"
+                ) {
+                    *idx += 1;
+                    if let Some(RustToken { kind: RustTokenKind::Ident(alias), .. }) =
+                        tokens.get(*idx)
+                    {
+                        let alias = alias.clone();
+                        *idx += 1;
+                        if alias != "_" && !path.is_empty() {
+                            out.push(UseBinding { path, local_name: Some(alias) });
+                        }
+                    }
+                    return;
+                }
+                if let Some(last) = path.last().cloned() {
+                    out.push(UseBinding { path, local_name: Some(last) });
+                }
+                return;
+            }
+            _ => return,
         }
-        VERIN_ATTRS.iter().any(|attr| trimmed.contains(attr))
-    })
+    }
+}
+
+fn collect_use_bindings(tokens: &[RustToken]) -> Vec<UseBinding> {
+    let mut bindings = Vec::new();
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        if matches!(&tokens[idx].kind, RustTokenKind::Ident(kw) if kw == "use") {
+            let next_is_capture =
+                matches!(tokens.get(idx + 1).map(|t| &t.kind), Some(RustTokenKind::Punct(b'<')));
+            idx += 1;
+            if !next_is_capture {
+                parse_use_tree(tokens, &mut idx, &[], &mut bindings);
+            }
+            continue;
+        }
+        if matches!(&tokens[idx].kind, RustTokenKind::Ident(kw) if kw == "extern")
+            && matches!(tokens.get(idx + 1).map(|t| &t.kind), Some(RustTokenKind::Ident(kw)) if kw == "crate")
+            && let Some(RustToken { kind: RustTokenKind::Ident(crate_name), .. }) =
+                tokens.get(idx + 2)
+        {
+            if matches!(tokens.get(idx + 3).map(|t| &t.kind), Some(RustTokenKind::Ident(kw)) if kw == "as")
+                && let Some(RustToken { kind: RustTokenKind::Ident(alias), .. }) =
+                    tokens.get(idx + 4)
+            {
+                if alias != "_" {
+                    bindings.push(UseBinding {
+                        path: vec![crate_name.clone()],
+                        local_name: Some(alias.clone()),
+                    });
+                }
+                idx += 5;
+                continue;
+            }
+            idx += 3;
+            continue;
+        }
+        idx += 1;
+    }
+    bindings
+}
+
+fn collect_verin_aliases(bindings: &[UseBinding]) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut crate_aliases: BTreeSet<String> = BTreeSet::from(["verin".to_owned()]);
+    let mut attr_aliases: BTreeSet<String> = BTreeSet::new();
+
+    loop {
+        let prev = (crate_aliases.len(), attr_aliases.len());
+        for binding in bindings {
+            match binding.path.as_slice() {
+                [root] if crate_aliases.contains(root) => match &binding.local_name {
+                    Some(alias) => {
+                        crate_aliases.insert(alias.clone());
+                    }
+                    None => {
+                        for &macro_name in VERIN_ATTR_MACROS {
+                            attr_aliases.insert(macro_name.to_owned());
+                        }
+                    }
+                },
+                [root, item]
+                    if crate_aliases.contains(root)
+                        && VERIN_ATTR_MACROS.contains(&item.as_str()) =>
+                {
+                    if let Some(alias) = &binding.local_name {
+                        attr_aliases.insert(alias.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if (crate_aliases.len(), attr_aliases.len()) == prev {
+            break;
+        }
+    }
+
+    (crate_aliases, attr_aliases)
+}
+
+fn find_matching_delimiter(
+    tokens: &[RustToken],
+    open_idx: usize,
+    open: u8,
+    close: u8,
+) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut idx = open_idx;
+    while idx < tokens.len() {
+        match tokens[idx].kind {
+            RustTokenKind::Punct(b) if b == open => depth += 1,
+            RustTokenKind::Punct(b) if b == close => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn split_top_level_commas(tokens: &[RustToken]) -> Vec<&[RustToken]> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    for (idx, token) in tokens.iter().enumerate() {
+        match token.kind {
+            RustTokenKind::Punct(b'(') => paren += 1,
+            RustTokenKind::Punct(b')') => paren = paren.saturating_sub(1),
+            RustTokenKind::Punct(b'[') => bracket += 1,
+            RustTokenKind::Punct(b']') => bracket = bracket.saturating_sub(1),
+            RustTokenKind::Punct(b'{') => brace += 1,
+            RustTokenKind::Punct(b'}') => brace = brace.saturating_sub(1),
+            RustTokenKind::Punct(b',') if paren == 0 && bracket == 0 && brace == 0 => {
+                parts.push(&tokens[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < tokens.len() {
+        parts.push(&tokens[start..]);
+    }
+    parts
+}
+
+fn attr_tokens_use_verin(
+    tokens: &[RustToken],
+    crate_aliases: &BTreeSet<String>,
+    attr_aliases: &BTreeSet<String>,
+) -> bool {
+    let mut cursor = 0usize;
+    let has_leading_colons = is_double_colon(tokens, cursor);
+    if has_leading_colons {
+        cursor += 2;
+    }
+
+    let mut segments = Vec::new();
+    while let Some(RustToken { kind: RustTokenKind::Ident(seg), .. }) = tokens.get(cursor) {
+        segments.push(seg.as_str());
+        cursor += 1;
+        if is_double_colon(tokens, cursor) {
+            cursor += 2;
+        } else {
+            break;
+        }
+    }
+
+    let direct_match = match segments.as_slice() {
+        [root, item] if VERIN_ATTR_MACROS.contains(item) => {
+            if has_leading_colons {
+                *root == "verin"
+            } else {
+                crate_aliases.contains(*root)
+            }
+        }
+        [item] if !has_leading_colons => attr_aliases.contains(*item),
+        _ => false,
+    };
+    if direct_match {
+        return true;
+    }
+
+    let is_cfg_attr = matches!(segments.as_slice(), ["cfg_attr"] | ["core" | "std", "cfg_attr"]);
+    if is_cfg_attr
+        && matches!(tokens.get(cursor).map(|t| &t.kind), Some(RustTokenKind::Punct(b'(')))
+        && let Some(close_paren) = find_matching_delimiter(tokens, cursor, b'(', b')')
+    {
+        let args = split_top_level_commas(&tokens[(cursor + 1)..close_paren]);
+        return args
+            .iter()
+            .skip(1)
+            .any(|arg| attr_tokens_use_verin(arg, crate_aliases, attr_aliases));
+    }
+
+    false
+}
+
+fn source_uses_verin_macros(source: &str) -> bool {
+    let tokens = tokenize_rust_tokens(source);
+    let bindings = collect_use_bindings(&tokens);
+    let (crate_aliases, attr_aliases) = collect_verin_aliases(&bindings);
+
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        if matches!(tokens[idx].kind, RustTokenKind::Punct(b'#'))
+            && matches!(tokens.get(idx + 1).map(|t| &t.kind), Some(RustTokenKind::Punct(b'[')))
+            && let Some(close_bracket) = find_matching_delimiter(&tokens, idx + 1, b'[', b']')
+        {
+            if attr_tokens_use_verin(
+                &tokens[(idx + 2)..close_bracket],
+                &crate_aliases,
+                &attr_aliases,
+            ) {
+                return true;
+            }
+            idx = close_bracket + 1;
+            continue;
+        }
+        idx += 1;
+    }
+    false
 }
 
 /// Enforce that every manual generic `impl<...> ... JsonSchema for ...` in
@@ -1352,7 +1638,7 @@ enum RustTokenKind {
     Punct(u8),
 }
 
-fn tokenize_schema_tokens(source: &str) -> Vec<RustToken> {
+fn tokenize_rust_tokens(source: &str) -> Vec<RustToken> {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -1485,7 +1771,7 @@ fn body_defines_schema_id(body: &[RustToken]) -> bool {
 }
 
 fn find_generic_json_schema_impl_missing_schema_id(source: &str) -> Option<usize> {
-    let tokens = tokenize_schema_tokens(source);
+    let tokens = tokenize_rust_tokens(source);
     let mut idx = 0usize;
     while idx < tokens.len() {
         if !matches!(&tokens[idx].kind, RustTokenKind::Ident(kw) if kw == "impl") {
@@ -2288,6 +2574,86 @@ Ignore `[fake](missing.md)`.
                 .is_err()
         );
         assert_eq!(check_verin_crates_enable_verus_with_allowlist(&dir.path, &[]), Ok(()));
+
+        Ok(())
+    }
+
+    #[test]
+    fn verin_verus_ratchet_handles_all_seven_ast_and_import_controls() -> Result<(), String> {
+        let manifest_without_verus =
+            "[package]\nname = \"symbiote-audit-example\"\nversion = \"0.0.0\"\n";
+
+        // 1-4: Real Verin declarations MUST fail when `[package.metadata.verus] verify = true` is absent.
+        let detected_cases = [
+            ("direct", "#[verin::domain(1..=7)]\npub struct Count(u8);\n"),
+            ("qualified", "#[::verin::domain(1..=7)]\npub struct Count(u8);\n"),
+            ("import", "use verin::domain;\n#[domain(1..=7)]\npub struct Count(u8);\n"),
+            ("alias", "use verin::domain as bounded;\n#[bounded(1..=7)]\npub struct Count(u8);\n"),
+            ("crate_alias", "use verin as v;\n#[v::domain(1..=7)]\npub struct Count(u8);\n"),
+            (
+                "grouped_import",
+                "use ::verin::{self as v, model as m};\n#[m]\npub struct M { x: u8 }\n",
+            ),
+            ("glob_import", "use verin::*;\n#[closed_set]\npub enum E { A }\n"),
+            (
+                "extern_crate_alias",
+                "extern crate verin as v;\n#[v::closed_set]\npub enum E { A }\n",
+            ),
+            ("cfg_attr", "#[cfg_attr(all(), verin::domain(1..=7))]\npub struct Count(u8);\n"),
+        ];
+
+        for (label, src) in detected_cases {
+            assert!(
+                super::source_uses_verin_macros(src),
+                "expected `{label}` to be detected as using verin macros"
+            );
+            let dir = TempDir::new(&format!("verin-ctrl-{label}"))?;
+            dir.write("crates/symbiote-audit-example/Cargo.toml", manifest_without_verus)?;
+            dir.write("crates/symbiote-audit-example/src/lib.rs", src)?;
+            assert!(
+                check_verin_crates_enable_verus_with_allowlist(&dir.path, &[]).is_err(),
+                "expected `{label}` without verus metadata to fail ratchet"
+            );
+        }
+
+        // 5-7 (+ raw strings, line comments, unrelated imports): Inert mentions MUST pass.
+        let inert_cases = [
+            ("block_comment", "/* #[verin::domain(1..=7)] */\npub struct Plain;\n"),
+            (
+                "nested_block_comment",
+                "/* outer /* #[verin::model] */ #[verin::closed_set] */\npub struct Plain;\n",
+            ),
+            (
+                "string",
+                "pub const EXAMPLE: &str = \"#[verin::domain(1..=7)]\";\npub struct Plain;\n",
+            ),
+            (
+                "raw_string",
+                "pub const RAW: &str = r#\"#[::verin::domain(1..=7)]\"#;\npub struct Plain;\n",
+            ),
+            ("line_comment", "// #[verin::domain(1..=7)]\npub struct Plain;\n"),
+            ("plain", "pub struct Plain;\n"),
+            (
+                "unrelated_import",
+                "use other::verin::domain;\n#[domain(1..=7)]\npub struct Plain;\n",
+            ),
+            ("unimported_bare_attr", "#[domain(1..=7)]\npub struct Plain;\n"),
+        ];
+
+        for (label, src) in inert_cases {
+            assert!(
+                !super::source_uses_verin_macros(src),
+                "expected `{label}` to NOT false-positive as using verin macros"
+            );
+            let dir = TempDir::new(&format!("verin-inert-{label}"))?;
+            dir.write("crates/symbiote-audit-example/Cargo.toml", manifest_without_verus)?;
+            dir.write("crates/symbiote-audit-example/src/lib.rs", src)?;
+            assert_eq!(
+                check_verin_crates_enable_verus_with_allowlist(&dir.path, &[]),
+                Ok(()),
+                "expected `{label}` without verus metadata to pass ratchet"
+            );
+        }
 
         Ok(())
     }
