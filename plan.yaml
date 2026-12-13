@@ -863,10 +863,11 @@ tasks:
 - id: T-BUG-ADAPTER-BOUNDS-AND-CLOCK
   title: Add injectable ClockPort, hard CLI task timeouts, stdin EPIPE/retention fixes, and transport security
   description: 'Opus DST Ledger APPROACH-041, BUG-008, BUG-013, BUG-028, BUG-032, PROOF-CANDIDATE-001/007/012 + Bounds Policy + T-BUG-PROCESS-GROUP-AND-ENV transport.rs siblings: (1) APPROACH-041: introduce an injectable monotonic ClockPort (and temp-name/ID port) in symbiote-runtime/adapters with real OS default and virtual DST clock, removing direct OS clock/sleep calls from product code; (2) BUG-028 + PROOF-CANDIDATE-012: enforce a bounded hard per-job wall-clock timeout for CLI provider children via ClockPort with recorded deadline facts so crash recovery preserves expiry and neither hung children nor stalled cancel acknowledgements wedge runs indefinitely; (3) BUG-008: ignore stdin BrokenPipe when a child process exits 0 with valid output; (4) BUG-013 + PROOF-CANDIDATE-001: fix worker port has_retained_work (exclude diagnostic cache), bound unknown/finished cancel-request tracking, and make finished-job-in-inflight-map unrepresentable by type; (5) BUG-032: prevent unbounded symbiote-codex-schema-* temp directory leaks across abnormal exits via session-scoped placement or bounded startup cleanup; (6) PROOF-CANDIDATE-007 + transport.rs siblings: fail closed instead of unwrap_or_default() on oversized HTTP CommandStdin, redact HttpHeader Authorization Plain in Debug, enforce allows_bearer_token() at transport layer, and redact raw curl stderr/stdout in TransportError.'
-  status: active
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-PROCESS-GROUP-AND-ENV
+  git_head_revision: ecac4726e37936d51a91ab51284c3a58e947790a
 - id: T-EFF-NATIVE-PROVIDERS
   title: Build native OpenAI OpenResponses and Gemini streaming tool-calling adapters
   description: 'Wave 3 Self-Hosting Efficiency: replace the CLI-delegation stopgap with native OpenAI (OpenResponses) and Gemini HTTP/streaming tool-calling adapters supporting prompt caching, structured JSON schema outputs, fine-grained token/cost accounting, and direct cancellation without spawning external CLI binaries per step.'
