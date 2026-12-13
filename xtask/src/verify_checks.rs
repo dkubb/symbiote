@@ -1471,12 +1471,12 @@ impl VerinScope {
         Some(current)
     }
 
-    fn apply_bindings(&mut self, bindings: &[SynUseBinding], parent: Option<&Self>) {
+    fn apply_bindings(&mut self, bindings: &[SynUseBinding], ancestors: &[&Self]) {
         for _ in 0..MAX_SCOPE_FIXPOINT_ITERS {
             let prev = self.clone();
             for binding in bindings {
                 let snapshot = self.clone();
-                self.apply_single_binding(binding, &snapshot, parent);
+                self.apply_single_binding(binding, &snapshot, ancestors);
             }
             if *self == prev {
                 break;
@@ -1488,22 +1488,33 @@ impl VerinScope {
         &mut self,
         binding: &SynUseBinding,
         lookup: &Self,
-        parent: Option<&Self>,
+        ancestors: &[&Self],
     ) {
         let segs: Vec<&str> = binding.path.iter().map(String::as_str).collect();
-        if !binding.leading_colon
-            && let Some(parent_scope) = parent
-            && let ["super", rest @ ..] = segs.as_slice()
-        {
-            self.apply_from_scope(parent_scope, rest, binding.local_name.as_deref());
-            return;
-        }
-        if !binding.leading_colon
-            && let [head, rest @ ..] = segs.as_slice()
-            && let Some(child_mod) = lookup.modules.get(*head)
-        {
-            self.apply_from_scope(child_mod, rest, binding.local_name.as_deref());
-            return;
+        if !binding.leading_colon {
+            if let ["crate", rest @ ..] = segs.as_slice() {
+                let root = ancestors.first().copied().unwrap_or(lookup);
+                self.apply_from_scope(root, rest, binding.local_name.as_deref());
+                return;
+            }
+            let super_count = segs.iter().take_while(|&&seg| seg == "super").count();
+            if super_count > 0 {
+                if super_count <= ancestors.len() {
+                    let target = ancestors[ancestors.len() - super_count];
+                    self.apply_from_scope(
+                        target,
+                        &segs[super_count..],
+                        binding.local_name.as_deref(),
+                    );
+                }
+                return;
+            }
+            if let [head, rest @ ..] = segs.as_slice()
+                && let Some(child_mod) = lookup.modules.get(*head)
+            {
+                self.apply_from_scope(child_mod, rest, binding.local_name.as_deref());
+                return;
+            }
         }
         self.apply_direct_binding(
             lookup,
@@ -1515,8 +1526,12 @@ impl VerinScope {
 
     fn apply_from_scope(&mut self, source: &Self, rest: &[&str], local_name: Option<&str>) {
         match rest {
-            [] if local_name.is_none() => {
-                self.merge_from(source, MAX_SCOPE_MODULE_DEPTH);
+            [] => {
+                if let Some(alias) = local_name {
+                    self.insert_module(alias, source);
+                } else {
+                    self.merge_from(source, MAX_SCOPE_MODULE_DEPTH);
+                }
             }
             [name] => {
                 if source.crates.contains(*name) {
@@ -1648,7 +1663,42 @@ impl VerinScope {
     }
 }
 
-fn build_verin_scope(items: &[syn::Item], parent: Option<&VerinScope>) -> (VerinScope, VerinScope) {
+#[derive(Clone, Copy)]
+struct VerinEnv<'a> {
+    scope: &'a VerinScope,
+    ancestors: &'a [&'a VerinScope],
+}
+
+impl<'a> VerinEnv<'a> {
+    fn crate_root(self) -> &'a VerinScope {
+        self.ancestors.first().copied().unwrap_or(self.scope)
+    }
+
+    fn resolve_relative_scope<'b>(
+        self,
+        segs: &'b [&'b str],
+    ) -> Option<(&'a VerinScope, &'b [&'b str])> {
+        if let ["crate", rest @ ..] = segs {
+            return Some((self.crate_root(), rest));
+        }
+        if let ["self", rest @ ..] = segs {
+            return Some((self.scope, rest));
+        }
+        let super_count = segs.iter().take_while(|&&seg| seg == "super").count();
+        if super_count > 0 {
+            if super_count <= self.ancestors.len() {
+                return Some((
+                    self.ancestors[self.ancestors.len() - super_count],
+                    &segs[super_count..],
+                ));
+            }
+            return None;
+        }
+        Some((self.scope, segs))
+    }
+}
+
+fn build_verin_scope(items: &[syn::Item], ancestors: &[&VerinScope]) -> (VerinScope, VerinScope) {
     let bindings = collect_item_use_bindings(items.iter());
     let mut scope = VerinScope::root();
     let mut exports = VerinScope::default();
@@ -1657,22 +1707,24 @@ fn build_verin_scope(items: &[syn::Item], parent: Option<&VerinScope>) -> (Verin
         let prev_scope = scope.clone();
         let prev_exports = exports.clone();
 
-        scope.apply_bindings(&bindings, parent);
+        scope.apply_bindings(&bindings, ancestors);
         for item in items {
             if let syn::Item::Mod(m) = item
                 && let Some((_, mod_items)) = &m.content
             {
                 let name = unraw_ident(&m.ident);
-                let (_, child_exports) = build_verin_scope(mod_items, Some(&scope));
+                let mut child_ancestors = ancestors.to_vec();
+                child_ancestors.push(&scope);
+                let (_, child_exports) = build_verin_scope(mod_items, &child_ancestors);
                 scope.insert_module(&name, &child_exports);
                 if !matches!(m.vis, syn::Visibility::Inherited) {
                     exports.insert_module(&name, &child_exports);
                 }
             }
         }
-        scope.apply_bindings(&bindings, parent);
+        scope.apply_bindings(&bindings, ancestors);
         for binding in bindings.iter().filter(|b| b.is_exported) {
-            exports.apply_single_binding(binding, &scope, parent);
+            exports.apply_single_binding(binding, &scope, ancestors);
         }
 
         if scope == prev_scope && exports == prev_exports {
@@ -1682,35 +1734,40 @@ fn build_verin_scope(items: &[syn::Item], parent: Option<&VerinScope>) -> (Verin
     (scope, exports)
 }
 
-fn meta_uses_verin(meta: &syn::Meta, scope: &VerinScope) -> bool {
-    let path = meta.path();
-    let has_leading = path.leading_colon.is_some();
-    let segs: Vec<String> = path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
-    let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+fn scope_matches_verin_path(scope: &VerinScope, has_leading: bool, seg_refs: &[&str]) -> bool {
     let is_verin_root = |root: &str| {
         if has_leading { root == "verin" } else { scope.crates.contains(root) }
     };
-
-    let direct = match seg_refs.as_slice() {
+    match seg_refs {
         [root, item] if VERIN_ATTR_MACROS.contains(item) => {
             is_verin_root(root) || (!has_leading && scope.preludes.contains(*root))
         }
         [root, "prelude", item] if VERIN_ATTR_MACROS.contains(item) => is_verin_root(root),
         [item] if !has_leading => scope.attrs.contains(*item),
         _ => false,
-    };
-    if direct {
+    }
+}
+
+fn meta_uses_verin(meta: &syn::Meta, env: VerinEnv<'_>) -> bool {
+    let path = meta.path();
+    let has_leading = path.leading_colon.is_some();
+    let segs: Vec<String> = path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
+    let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+
+    if scope_matches_verin_path(env.scope, has_leading, &seg_refs) {
         return true;
     }
 
-    if !has_leading && seg_refs.len() >= 2 {
-        let stripped = seg_refs.strip_prefix(&["self"]).unwrap_or(&seg_refs);
-        if let [mod_path @ .., leaf] = stripped
-            && !mod_path.is_empty()
-            && let Some(target_scope) = scope.resolve_module_path(mod_path)
-            && target_scope.attrs.contains(*leaf)
-        {
+    if !has_leading && let Some((base_scope, rel_segs)) = env.resolve_relative_scope(&seg_refs) {
+        if scope_matches_verin_path(base_scope, false, rel_segs) {
             return true;
+        }
+        for split in 1..rel_segs.len() {
+            if let Some(target_scope) = base_scope.resolve_module_path(&rel_segs[..split])
+                && scope_matches_verin_path(target_scope, false, &rel_segs[split..])
+            {
+                return true;
+            }
         }
     }
 
@@ -1725,19 +1782,19 @@ fn meta_uses_verin(meta: &syn::Meta, scope: &VerinScope) -> bool {
         let rest: TokenStream = iter.collect();
         let parser = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
         if let Ok(nested) = syn::parse::Parser::parse2(parser, rest) {
-            return nested.iter().any(|item| meta_uses_verin(item, scope));
+            return nested.iter().any(|item| meta_uses_verin(item, env));
         }
     }
     false
 }
 
-fn attrs_use_verin(attrs: &[syn::Attribute], scope: &VerinScope) -> bool {
-    attrs.iter().any(|attr| meta_uses_verin(&attr.meta, scope))
+fn attrs_use_verin(attrs: &[syn::Attribute], env: VerinEnv<'_>) -> bool {
+    attrs.iter().any(|attr| meta_uses_verin(&attr.meta, env))
 }
 
-fn items_use_verin(items: &[syn::Item], scope: &VerinScope) -> bool {
+fn items_use_verin(items: &[syn::Item], env: VerinEnv<'_>) -> bool {
     for item in items {
-        if item_uses_verin(item, scope) {
+        if item_uses_verin(item, env) {
             return true;
         }
     }
@@ -1809,44 +1866,56 @@ fn collect_token_use_bindings(tokens: &[TokenTree]) -> Vec<SynUseBinding> {
     bindings
 }
 
-fn extend_verin_scope_from_item_refs(scope: &mut VerinScope, items: &[&syn::Item]) {
+fn extend_verin_scope_from_item_refs(
+    scope: &mut VerinScope,
+    items: &[&syn::Item],
+    ancestors: &[&VerinScope],
+) {
     let bindings = collect_item_use_bindings(items.iter().copied());
     for _ in 0..MAX_SCOPE_FIXPOINT_ITERS {
         let prev = scope.clone();
-        scope.apply_bindings(&bindings, None);
+        scope.apply_bindings(&bindings, ancestors);
         for item in items {
             if let syn::Item::Mod(m) = item
                 && let Some((_, mod_items)) = &m.content
             {
-                let (_, child_exports) = build_verin_scope(mod_items, Some(scope));
+                let mut child_ancestors = ancestors.to_vec();
+                child_ancestors.push(scope);
+                let (_, child_exports) = build_verin_scope(mod_items, &child_ancestors);
                 scope.insert_module(&unraw_ident(&m.ident), &child_exports);
             }
         }
-        scope.apply_bindings(&bindings, None);
+        scope.apply_bindings(&bindings, ancestors);
         if *scope == prev {
             break;
         }
     }
 }
 
-fn extend_verin_scope_from_items(scope: &mut VerinScope, items: &[syn::Item]) {
+fn extend_verin_scope_from_items(
+    scope: &mut VerinScope,
+    items: &[syn::Item],
+    ancestors: &[&VerinScope],
+) {
     let item_refs: Vec<&syn::Item> = items.iter().collect();
-    extend_verin_scope_from_item_refs(scope, &item_refs);
+    extend_verin_scope_from_item_refs(scope, &item_refs, ancestors);
 }
 
-fn tokens_use_verin(stream: TokenStream, enclosing: &VerinScope) -> bool {
+fn tokens_use_verin(stream: TokenStream, enclosing: VerinEnv<'_>) -> bool {
     if let Ok(parsed) = syn::parse2::<syn::File>(stream.clone()) {
-        let mut scope = enclosing.clone();
-        extend_verin_scope_from_items(&mut scope, &parsed.items);
-        return attrs_use_verin(&parsed.attrs, &scope) || items_use_verin(&parsed.items, &scope);
+        let mut scope = enclosing.scope.clone();
+        extend_verin_scope_from_items(&mut scope, &parsed.items, enclosing.ancestors);
+        let env = VerinEnv { scope: &scope, ancestors: enclosing.ancestors };
+        return attrs_use_verin(&parsed.attrs, env) || items_use_verin(&parsed.items, env);
     }
 
     let tokens: Vec<TokenTree> = stream.into_iter().collect();
-    let mut scope = enclosing.clone();
+    let mut scope = enclosing.scope.clone();
     let local_bindings = collect_token_use_bindings(&tokens);
     if !local_bindings.is_empty() {
-        scope.apply_bindings(&local_bindings, None);
+        scope.apply_bindings(&local_bindings, enclosing.ancestors);
     }
+    let env = VerinEnv { scope: &scope, ancestors: enclosing.ancestors };
 
     let mut idx = 0;
     while idx < tokens.len() {
@@ -1862,7 +1931,7 @@ fn tokens_use_verin(stream: TokenStream, enclosing: &VerinScope) -> bool {
                 if p.as_char() == '#' && group.delimiter() == Delimiter::Bracket =>
             {
                 if let Ok(meta) = syn::parse2::<syn::Meta>(group.stream())
-                    && meta_uses_verin(&meta, &scope)
+                    && meta_uses_verin(&meta, env)
                 {
                     return true;
                 }
@@ -1875,14 +1944,14 @@ fn tokens_use_verin(stream: TokenStream, enclosing: &VerinScope) -> bool {
                     && group.delimiter() == Delimiter::Bracket =>
             {
                 if let Ok(meta) = syn::parse2::<syn::Meta>(group.stream())
-                    && meta_uses_verin(&meta, &scope)
+                    && meta_uses_verin(&meta, env)
                 {
                     return true;
                 }
                 idx += 3;
                 continue;
             }
-            [TokenTree::Group(group), ..] if tokens_use_verin(group.stream(), &scope) => {
+            [TokenTree::Group(group), ..] if tokens_use_verin(group.stream(), env) => {
                 return true;
             }
             _ => {}
@@ -1892,12 +1961,12 @@ fn tokens_use_verin(stream: TokenStream, enclosing: &VerinScope) -> bool {
     false
 }
 
-fn macro_uses_verin(mac: &syn::Macro, enclosing: &VerinScope) -> bool {
+fn macro_uses_verin(mac: &syn::Macro, enclosing: VerinEnv<'_>) -> bool {
     !is_inert_macro_path(&mac.path) && tokens_use_verin(mac.tokens.clone(), enclosing)
 }
 
 struct VerinExprVisitor<'a> {
-    scope: &'a VerinScope,
+    env: VerinEnv<'a>,
     found: bool,
 }
 
@@ -1906,7 +1975,7 @@ impl<'ast> syn::visit::Visit<'ast> for VerinExprVisitor<'_> {
         if self.found {
             return;
         }
-        if block_uses_verin(block, self.scope) {
+        if block_uses_verin(block, self.env) {
             self.found = true;
         }
     }
@@ -1915,7 +1984,7 @@ impl<'ast> syn::visit::Visit<'ast> for VerinExprVisitor<'_> {
         if self.found {
             return;
         }
-        if item_uses_verin(item, self.scope) {
+        if item_uses_verin(item, self.env) {
             self.found = true;
         }
     }
@@ -1924,20 +1993,20 @@ impl<'ast> syn::visit::Visit<'ast> for VerinExprVisitor<'_> {
         if self.found {
             return;
         }
-        if macro_uses_verin(mac, self.scope) {
+        if macro_uses_verin(mac, self.env) {
             self.found = true;
         }
     }
 }
 
-fn expr_uses_verin(expr: &syn::Expr, scope: &VerinScope) -> bool {
-    let mut visitor = VerinExprVisitor { scope, found: false };
+fn expr_uses_verin(expr: &syn::Expr, env: VerinEnv<'_>) -> bool {
+    let mut visitor = VerinExprVisitor { env, found: false };
     syn::visit::visit_expr(&mut visitor, expr);
     visitor.found
 }
 
-fn block_uses_verin(block: &syn::Block, enclosing: &VerinScope) -> bool {
-    let mut scope = enclosing.clone();
+fn block_uses_verin(block: &syn::Block, enclosing: VerinEnv<'_>) -> bool {
+    let mut scope = enclosing.scope.clone();
     let local_items: Vec<&syn::Item> = block
         .stmts
         .iter()
@@ -1947,28 +2016,29 @@ fn block_uses_verin(block: &syn::Block, enclosing: &VerinScope) -> bool {
         })
         .collect();
     if !local_items.is_empty() {
-        extend_verin_scope_from_item_refs(&mut scope, &local_items);
+        extend_verin_scope_from_item_refs(&mut scope, &local_items, enclosing.ancestors);
     }
+    let env = VerinEnv { scope: &scope, ancestors: enclosing.ancestors };
     for stmt in &block.stmts {
         match stmt {
-            syn::Stmt::Item(item) if item_uses_verin(item, &scope) => return true,
+            syn::Stmt::Item(item) if item_uses_verin(item, env) => return true,
             syn::Stmt::Local(local) => {
-                if attrs_use_verin(&local.attrs, &scope)
+                if attrs_use_verin(&local.attrs, env)
                     || local.init.as_ref().is_some_and(|init| {
-                        expr_uses_verin(&init.expr, &scope)
+                        expr_uses_verin(&init.expr, env)
                             || init
                                 .diverge
                                 .as_ref()
-                                .is_some_and(|(_, expr)| expr_uses_verin(expr, &scope))
+                                .is_some_and(|(_, expr)| expr_uses_verin(expr, env))
                     })
                 {
                     return true;
                 }
             }
-            syn::Stmt::Expr(expr, _) if expr_uses_verin(expr, &scope) => return true,
+            syn::Stmt::Expr(expr, _) if expr_uses_verin(expr, env) => return true,
             syn::Stmt::Macro(stmt_mac)
-                if attrs_use_verin(&stmt_mac.attrs, &scope)
-                    || macro_uses_verin(&stmt_mac.mac, &scope) =>
+                if attrs_use_verin(&stmt_mac.attrs, env)
+                    || macro_uses_verin(&stmt_mac.mac, env) =>
             {
                 return true;
             }
@@ -1978,56 +2048,59 @@ fn block_uses_verin(block: &syn::Block, enclosing: &VerinScope) -> bool {
     false
 }
 
-fn item_uses_verin(item: &syn::Item, scope: &VerinScope) -> bool {
+fn item_uses_verin(item: &syn::Item, env: VerinEnv<'_>) -> bool {
     match item {
-        syn::Item::Struct(s) => attrs_use_verin(&s.attrs, scope),
-        syn::Item::Enum(e) => attrs_use_verin(&e.attrs, scope),
-        syn::Item::Union(u) => attrs_use_verin(&u.attrs, scope),
-        syn::Item::Type(t) => attrs_use_verin(&t.attrs, scope),
-        syn::Item::Const(c) => attrs_use_verin(&c.attrs, scope) || expr_uses_verin(&c.expr, scope),
-        syn::Item::Static(s) => attrs_use_verin(&s.attrs, scope) || expr_uses_verin(&s.expr, scope),
-        syn::Item::Fn(f) => attrs_use_verin(&f.attrs, scope) || block_uses_verin(&f.block, scope),
-        syn::Item::Macro(m) => attrs_use_verin(&m.attrs, scope) || macro_uses_verin(&m.mac, scope),
+        syn::Item::Struct(s) => attrs_use_verin(&s.attrs, env),
+        syn::Item::Enum(e) => attrs_use_verin(&e.attrs, env),
+        syn::Item::Union(u) => attrs_use_verin(&u.attrs, env),
+        syn::Item::Type(t) => attrs_use_verin(&t.attrs, env),
+        syn::Item::Const(c) => attrs_use_verin(&c.attrs, env) || expr_uses_verin(&c.expr, env),
+        syn::Item::Static(s) => attrs_use_verin(&s.attrs, env) || expr_uses_verin(&s.expr, env),
+        syn::Item::Fn(f) => attrs_use_verin(&f.attrs, env) || block_uses_verin(&f.block, env),
+        syn::Item::Macro(m) => attrs_use_verin(&m.attrs, env) || macro_uses_verin(&m.mac, env),
         syn::Item::Mod(m) => {
-            if attrs_use_verin(&m.attrs, scope) {
+            if attrs_use_verin(&m.attrs, env) {
                 return true;
             }
             if let Some((_, mod_items)) = &m.content {
-                let (child_scope, _) = build_verin_scope(mod_items, Some(scope));
-                return items_use_verin(mod_items, &child_scope);
+                let mut child_ancestors = env.ancestors.to_vec();
+                child_ancestors.push(env.scope);
+                let (child_scope, _) = build_verin_scope(mod_items, &child_ancestors);
+                let child_env = VerinEnv { scope: &child_scope, ancestors: &child_ancestors };
+                return items_use_verin(mod_items, child_env);
             }
             false
         }
         syn::Item::Impl(imp) => {
-            attrs_use_verin(&imp.attrs, scope)
+            attrs_use_verin(&imp.attrs, env)
                 || imp.items.iter().any(|impl_item| match impl_item {
                     syn::ImplItem::Fn(f) => {
-                        attrs_use_verin(&f.attrs, scope) || block_uses_verin(&f.block, scope)
+                        attrs_use_verin(&f.attrs, env) || block_uses_verin(&f.block, env)
                     }
                     syn::ImplItem::Const(c) => {
-                        attrs_use_verin(&c.attrs, scope) || expr_uses_verin(&c.expr, scope)
+                        attrs_use_verin(&c.attrs, env) || expr_uses_verin(&c.expr, env)
                     }
-                    syn::ImplItem::Type(t) => attrs_use_verin(&t.attrs, scope),
+                    syn::ImplItem::Type(t) => attrs_use_verin(&t.attrs, env),
                     syn::ImplItem::Macro(m) => {
-                        attrs_use_verin(&m.attrs, scope) || macro_uses_verin(&m.mac, scope)
+                        attrs_use_verin(&m.attrs, env) || macro_uses_verin(&m.mac, env)
                     }
                     _ => false,
                 })
         }
         syn::Item::Trait(tr) => {
-            attrs_use_verin(&tr.attrs, scope)
+            attrs_use_verin(&tr.attrs, env)
                 || tr.items.iter().any(|trait_item| match trait_item {
                     syn::TraitItem::Fn(f) => {
-                        attrs_use_verin(&f.attrs, scope)
-                            || f.default.as_ref().is_some_and(|b| block_uses_verin(b, scope))
+                        attrs_use_verin(&f.attrs, env)
+                            || f.default.as_ref().is_some_and(|b| block_uses_verin(b, env))
                     }
                     syn::TraitItem::Const(c) => {
-                        attrs_use_verin(&c.attrs, scope)
-                            || c.default.as_ref().is_some_and(|(_, e)| expr_uses_verin(e, scope))
+                        attrs_use_verin(&c.attrs, env)
+                            || c.default.as_ref().is_some_and(|(_, e)| expr_uses_verin(e, env))
                     }
-                    syn::TraitItem::Type(t) => attrs_use_verin(&t.attrs, scope),
+                    syn::TraitItem::Type(t) => attrs_use_verin(&t.attrs, env),
                     syn::TraitItem::Macro(m) => {
-                        attrs_use_verin(&m.attrs, scope) || macro_uses_verin(&m.mac, scope)
+                        attrs_use_verin(&m.attrs, env) || macro_uses_verin(&m.mac, env)
                     }
                     _ => false,
                 })
@@ -2038,8 +2111,9 @@ fn item_uses_verin(item: &syn::Item, scope: &VerinScope) -> bool {
 
 fn source_uses_verin_macros(source: &str) -> Result<bool, String> {
     let parsed = syn::parse_file(source).map_err(|err| err.to_string())?;
-    let (root_scope, _) = build_verin_scope(&parsed.items, None);
-    Ok(attrs_use_verin(&parsed.attrs, &root_scope) || items_use_verin(&parsed.items, &root_scope))
+    let (root_scope, _) = build_verin_scope(&parsed.items, &[]);
+    let root_env = VerinEnv { scope: &root_scope, ancestors: &[] };
+    Ok(attrs_use_verin(&parsed.attrs, root_env) || items_use_verin(&parsed.items, root_env))
 }
 
 /// Enforce that every manual generic `impl<...> ... JsonSchema for ...` in
@@ -2109,12 +2183,12 @@ impl JsonSchemaScope {
         Some(current)
     }
 
-    fn apply_bindings(&mut self, bindings: &[SynUseBinding], parent: Option<&Self>) {
+    fn apply_bindings(&mut self, bindings: &[SynUseBinding], ancestors: &[&Self]) {
         for _ in 0..MAX_SCOPE_FIXPOINT_ITERS {
             let prev = self.clone();
             for binding in bindings {
                 let snapshot = self.clone();
-                self.apply_single_binding(binding, &snapshot, parent);
+                self.apply_single_binding(binding, &snapshot, ancestors);
             }
             if *self == prev {
                 break;
@@ -2126,22 +2200,33 @@ impl JsonSchemaScope {
         &mut self,
         binding: &SynUseBinding,
         lookup: &Self,
-        parent: Option<&Self>,
+        ancestors: &[&Self],
     ) {
         let segs: Vec<&str> = binding.path.iter().map(String::as_str).collect();
-        if !binding.leading_colon
-            && let Some(parent_scope) = parent
-            && let ["super", rest @ ..] = segs.as_slice()
-        {
-            self.apply_from_scope(parent_scope, rest, binding.local_name.as_deref());
-            return;
-        }
-        if !binding.leading_colon
-            && let [head, rest @ ..] = segs.as_slice()
-            && let Some(child_mod) = lookup.modules.get(*head)
-        {
-            self.apply_from_scope(child_mod, rest, binding.local_name.as_deref());
-            return;
+        if !binding.leading_colon {
+            if let ["crate", rest @ ..] = segs.as_slice() {
+                let root = ancestors.first().copied().unwrap_or(lookup);
+                self.apply_from_scope(root, rest, binding.local_name.as_deref());
+                return;
+            }
+            let super_count = segs.iter().take_while(|&&seg| seg == "super").count();
+            if super_count > 0 {
+                if super_count <= ancestors.len() {
+                    let target = ancestors[ancestors.len() - super_count];
+                    self.apply_from_scope(
+                        target,
+                        &segs[super_count..],
+                        binding.local_name.as_deref(),
+                    );
+                }
+                return;
+            }
+            if let [head, rest @ ..] = segs.as_slice()
+                && let Some(child_mod) = lookup.modules.get(*head)
+            {
+                self.apply_from_scope(child_mod, rest, binding.local_name.as_deref());
+                return;
+            }
         }
         let is_schemars_root = |root: &str| {
             if binding.leading_colon { root == "schemars" } else { lookup.crates.contains(root) }
@@ -2173,8 +2258,12 @@ impl JsonSchemaScope {
 
     fn apply_from_scope(&mut self, source: &Self, rest: &[&str], local_name: Option<&str>) {
         match rest {
-            [] if local_name.is_none() => {
-                self.merge_from(source, MAX_SCOPE_MODULE_DEPTH);
+            [] => {
+                if let Some(alias) = local_name {
+                    self.insert_module(alias, source);
+                } else {
+                    self.merge_from(source, MAX_SCOPE_MODULE_DEPTH);
+                }
             }
             [name] => {
                 if source.crates.contains(*name)
@@ -2210,9 +2299,44 @@ impl JsonSchemaScope {
     }
 }
 
+#[derive(Clone, Copy)]
+struct JsonSchemaEnv<'a> {
+    scope: &'a JsonSchemaScope,
+    ancestors: &'a [&'a JsonSchemaScope],
+}
+
+impl<'a> JsonSchemaEnv<'a> {
+    fn crate_root(self) -> &'a JsonSchemaScope {
+        self.ancestors.first().copied().unwrap_or(self.scope)
+    }
+
+    fn resolve_relative_scope<'b>(
+        self,
+        segs: &'b [&'b str],
+    ) -> Option<(&'a JsonSchemaScope, &'b [&'b str])> {
+        if let ["crate", rest @ ..] = segs {
+            return Some((self.crate_root(), rest));
+        }
+        if let ["self", rest @ ..] = segs {
+            return Some((self.scope, rest));
+        }
+        let super_count = segs.iter().take_while(|&&seg| seg == "super").count();
+        if super_count > 0 {
+            if super_count <= self.ancestors.len() {
+                return Some((
+                    self.ancestors[self.ancestors.len() - super_count],
+                    &segs[super_count..],
+                ));
+            }
+            return None;
+        }
+        Some((self.scope, segs))
+    }
+}
+
 fn build_json_schema_scope(
     items: &[syn::Item],
-    parent: Option<&JsonSchemaScope>,
+    ancestors: &[&JsonSchemaScope],
 ) -> (JsonSchemaScope, JsonSchemaScope) {
     let bindings = collect_item_use_bindings(items.iter());
     let mut scope = JsonSchemaScope::root();
@@ -2222,22 +2346,24 @@ fn build_json_schema_scope(
         let prev_scope = scope.clone();
         let prev_exports = exports.clone();
 
-        scope.apply_bindings(&bindings, parent);
+        scope.apply_bindings(&bindings, ancestors);
         for item in items {
             if let syn::Item::Mod(m) = item
                 && let Some((_, mod_items)) = &m.content
             {
                 let name = unraw_ident(&m.ident);
-                let (_, child_exports) = build_json_schema_scope(mod_items, Some(&scope));
+                let mut child_ancestors = ancestors.to_vec();
+                child_ancestors.push(&scope);
+                let (_, child_exports) = build_json_schema_scope(mod_items, &child_ancestors);
                 scope.insert_module(&name, &child_exports);
                 if !matches!(m.vis, syn::Visibility::Inherited) {
                     exports.insert_module(&name, &child_exports);
                 }
             }
         }
-        scope.apply_bindings(&bindings, parent);
+        scope.apply_bindings(&bindings, ancestors);
         for binding in bindings.iter().filter(|b| b.is_exported) {
-            exports.apply_single_binding(binding, &scope, parent);
+            exports.apply_single_binding(binding, &scope, ancestors);
         }
 
         if scope == prev_scope && exports == prev_exports {
@@ -2250,31 +2376,37 @@ fn build_json_schema_scope(
 fn path_segments_are_json_schema(
     leading_colon: bool,
     segs: &[&str],
-    scope: &JsonSchemaScope,
+    env: JsonSchemaEnv<'_>,
 ) -> bool {
     if segs.last().copied() == Some("JsonSchema") {
         return true;
     }
     if !leading_colon {
         if let [single] = segs {
-            return scope.traits.contains(*single);
+            return env.scope.traits.contains(*single);
         }
-        let stripped = segs.strip_prefix(&["self"]).unwrap_or(segs);
-        if let [mod_path @ .., leaf] = stripped
-            && !mod_path.is_empty()
-            && let Some(target_scope) = scope.resolve_module_path(mod_path)
-            && target_scope.traits.contains(*leaf)
-        {
-            return true;
+        if let Some((base_scope, rel_segs)) = env.resolve_relative_scope(segs) {
+            if let [single] = rel_segs
+                && base_scope.traits.contains(*single)
+            {
+                return true;
+            }
+            if let [mod_path @ .., leaf] = rel_segs
+                && !mod_path.is_empty()
+                && let Some(target_scope) = base_scope.resolve_module_path(mod_path)
+                && target_scope.traits.contains(*leaf)
+            {
+                return true;
+            }
         }
     }
     false
 }
 
-fn path_is_json_schema(path: &syn::Path, scope: &JsonSchemaScope) -> bool {
+fn path_is_json_schema(path: &syn::Path, env: JsonSchemaEnv<'_>) -> bool {
     let segs: Vec<String> = path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
     let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
-    path_segments_are_json_schema(path.leading_colon.is_some(), &seg_refs, scope)
+    path_segments_are_json_schema(path.leading_colon.is_some(), &seg_refs, env)
 }
 
 fn tokens_contain_cfg_ident(stream: TokenStream) -> bool {
@@ -2330,29 +2462,39 @@ fn impl_has_unconditional_schema_id(item_impl: &syn::ItemImpl) -> bool {
     })
 }
 
-fn extend_json_schema_scope_from_item_refs(scope: &mut JsonSchemaScope, items: &[&syn::Item]) {
+fn extend_json_schema_scope_from_item_refs(
+    scope: &mut JsonSchemaScope,
+    items: &[&syn::Item],
+    ancestors: &[&JsonSchemaScope],
+) {
     let bindings = collect_item_use_bindings(items.iter().copied());
     for _ in 0..MAX_SCOPE_FIXPOINT_ITERS {
         let prev = scope.clone();
-        scope.apply_bindings(&bindings, None);
+        scope.apply_bindings(&bindings, ancestors);
         for item in items {
             if let syn::Item::Mod(m) = item
                 && let Some((_, mod_items)) = &m.content
             {
-                let (_, child_exports) = build_json_schema_scope(mod_items, Some(scope));
+                let mut child_ancestors = ancestors.to_vec();
+                child_ancestors.push(scope);
+                let (_, child_exports) = build_json_schema_scope(mod_items, &child_ancestors);
                 scope.insert_module(&unraw_ident(&m.ident), &child_exports);
             }
         }
-        scope.apply_bindings(&bindings, None);
+        scope.apply_bindings(&bindings, ancestors);
         if *scope == prev {
             break;
         }
     }
 }
 
-fn extend_json_schema_scope_from_items(scope: &mut JsonSchemaScope, items: &[syn::Item]) {
+fn extend_json_schema_scope_from_items(
+    scope: &mut JsonSchemaScope,
+    items: &[syn::Item],
+    ancestors: &[&JsonSchemaScope],
+) {
     let item_refs: Vec<&syn::Item> = items.iter().collect();
-    extend_json_schema_scope_from_item_refs(scope, &item_refs);
+    extend_json_schema_scope_from_item_refs(scope, &item_refs, ancestors);
 }
 
 fn find_matching_angle_close(tokens: &[TokenTree], open_idx: usize) -> Option<usize> {
@@ -2461,7 +2603,7 @@ fn token_impl_body_has_unconditional_schema_id(body: TokenStream) -> bool {
 fn check_token_impl_missing_schema_id(
     impl_line: usize,
     after_impl: &[TokenTree],
-    scope: &JsonSchemaScope,
+    env: JsonSchemaEnv<'_>,
 ) -> Option<usize> {
     if !matches!(after_impl.first(), Some(TokenTree::Punct(p)) if p.as_char() == '<') {
         return None;
@@ -2512,7 +2654,7 @@ fn check_token_impl_missing_schema_id(
     }
 
     let seg_refs: Vec<&str> = trait_segs.iter().map(String::as_str).collect();
-    if seg_refs.is_empty() || !path_segments_are_json_schema(leading_colon, &seg_refs, scope) {
+    if seg_refs.is_empty() || !path_segments_are_json_schema(leading_colon, &seg_refs, env) {
         return None;
     }
 
@@ -2544,20 +2686,22 @@ fn check_token_impl_missing_schema_id(
 
 fn find_missing_schema_id_in_tokens(
     stream: TokenStream,
-    enclosing: &JsonSchemaScope,
+    enclosing: JsonSchemaEnv<'_>,
 ) -> Option<usize> {
     if let Ok(parsed) = syn::parse2::<syn::File>(stream.clone()) {
-        let mut scope = enclosing.clone();
-        extend_json_schema_scope_from_items(&mut scope, &parsed.items);
-        return find_missing_schema_id_in_items(&parsed.items, &scope);
+        let mut scope = enclosing.scope.clone();
+        extend_json_schema_scope_from_items(&mut scope, &parsed.items, enclosing.ancestors);
+        let env = JsonSchemaEnv { scope: &scope, ancestors: enclosing.ancestors };
+        return find_missing_schema_id_in_items(&parsed.items, env);
     }
 
     let tokens: Vec<TokenTree> = stream.into_iter().collect();
-    let mut scope = enclosing.clone();
+    let mut scope = enclosing.scope.clone();
     let local_bindings = collect_token_use_bindings(&tokens);
     if !local_bindings.is_empty() {
-        scope.apply_bindings(&local_bindings, None);
+        scope.apply_bindings(&local_bindings, enclosing.ancestors);
     }
+    let env = JsonSchemaEnv { scope: &scope, ancestors: enclosing.ancestors };
 
     let mut idx = 0;
     while idx < tokens.len() {
@@ -2571,13 +2715,13 @@ fn find_missing_schema_id_in_tokens(
             }
             [TokenTree::Ident(id), after @ ..] if id == "impl" => {
                 if let Some(line) =
-                    check_token_impl_missing_schema_id(id.span().start().line, after, &scope)
+                    check_token_impl_missing_schema_id(id.span().start().line, after, env)
                 {
                     return Some(line);
                 }
             }
             [TokenTree::Group(group), ..] => {
-                if let Some(line) = find_missing_schema_id_in_tokens(group.stream(), &scope) {
+                if let Some(line) = find_missing_schema_id_in_tokens(group.stream(), env) {
                     return Some(line);
                 }
             }
@@ -2588,7 +2732,10 @@ fn find_missing_schema_id_in_tokens(
     None
 }
 
-fn find_missing_schema_id_in_macro(mac: &syn::Macro, enclosing: &JsonSchemaScope) -> Option<usize> {
+fn find_missing_schema_id_in_macro(
+    mac: &syn::Macro,
+    enclosing: JsonSchemaEnv<'_>,
+) -> Option<usize> {
     if is_inert_macro_path(&mac.path) {
         return None;
     }
@@ -2596,7 +2743,7 @@ fn find_missing_schema_id_in_macro(mac: &syn::Macro, enclosing: &JsonSchemaScope
 }
 
 struct JsonSchemaExprVisitor<'a> {
-    scope: &'a JsonSchemaScope,
+    env: JsonSchemaEnv<'a>,
     found_line: Option<usize>,
 }
 
@@ -2605,31 +2752,31 @@ impl<'ast> syn::visit::Visit<'ast> for JsonSchemaExprVisitor<'_> {
         if self.found_line.is_some() {
             return;
         }
-        self.found_line = find_missing_schema_id_in_block(block, self.scope);
+        self.found_line = find_missing_schema_id_in_block(block, self.env);
     }
 
     fn visit_item(&mut self, item: &'ast syn::Item) {
         if self.found_line.is_some() {
             return;
         }
-        self.found_line = find_missing_schema_id_in_items(std::slice::from_ref(item), self.scope);
+        self.found_line = find_missing_schema_id_in_items(std::slice::from_ref(item), self.env);
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
         if self.found_line.is_some() {
             return;
         }
-        self.found_line = find_missing_schema_id_in_macro(mac, self.scope);
+        self.found_line = find_missing_schema_id_in_macro(mac, self.env);
     }
 }
 
-fn find_missing_schema_id_in_expr(expr: &syn::Expr, scope: &JsonSchemaScope) -> Option<usize> {
-    let mut visitor = JsonSchemaExprVisitor { scope, found_line: None };
+fn find_missing_schema_id_in_expr(expr: &syn::Expr, env: JsonSchemaEnv<'_>) -> Option<usize> {
+    let mut visitor = JsonSchemaExprVisitor { env, found_line: None };
     syn::visit::visit_expr(&mut visitor, expr);
     visitor.found_line
 }
 
-fn find_missing_schema_id_in_items(items: &[syn::Item], scope: &JsonSchemaScope) -> Option<usize> {
+fn find_missing_schema_id_in_items(items: &[syn::Item], env: JsonSchemaEnv<'_>) -> Option<usize> {
     for item in items {
         match item {
             syn::Item::Impl(item_impl) => {
@@ -2638,7 +2785,7 @@ fn find_missing_schema_id_in_items(items: &[syn::Item], scope: &JsonSchemaScope)
                 });
                 if has_type_or_const_param
                     && let Some((trait_path, _)) = &item_impl.trait_
-                    && path_is_json_schema(trait_path, scope)
+                    && path_is_json_schema(trait_path, env)
                     && !impl_has_unconditional_schema_id(item_impl)
                 {
                     return Some(item_impl.impl_token.span.start().line);
@@ -2646,19 +2793,18 @@ fn find_missing_schema_id_in_items(items: &[syn::Item], scope: &JsonSchemaScope)
                 for impl_item in &item_impl.items {
                     match impl_item {
                         syn::ImplItem::Fn(method) => {
-                            if let Some(line) =
-                                find_missing_schema_id_in_block(&method.block, scope)
+                            if let Some(line) = find_missing_schema_id_in_block(&method.block, env)
                             {
                                 return Some(line);
                             }
                         }
                         syn::ImplItem::Const(c) => {
-                            if let Some(line) = find_missing_schema_id_in_expr(&c.expr, scope) {
+                            if let Some(line) = find_missing_schema_id_in_expr(&c.expr, env) {
                                 return Some(line);
                             }
                         }
                         syn::ImplItem::Macro(m) => {
-                            if let Some(line) = find_missing_schema_id_in_macro(&m.mac, scope) {
+                            if let Some(line) = find_missing_schema_id_in_macro(&m.mac, env) {
                                 return Some(line);
                             }
                         }
@@ -2671,20 +2817,20 @@ fn find_missing_schema_id_in_items(items: &[syn::Item], scope: &JsonSchemaScope)
                     match trait_item {
                         syn::TraitItem::Fn(method) => {
                             if let Some(body) = &method.default
-                                && let Some(line) = find_missing_schema_id_in_block(body, scope)
+                                && let Some(line) = find_missing_schema_id_in_block(body, env)
                             {
                                 return Some(line);
                             }
                         }
                         syn::TraitItem::Const(c) => {
                             if let Some((_, expr)) = &c.default
-                                && let Some(line) = find_missing_schema_id_in_expr(expr, scope)
+                                && let Some(line) = find_missing_schema_id_in_expr(expr, env)
                             {
                                 return Some(line);
                             }
                         }
                         syn::TraitItem::Macro(m) => {
-                            if let Some(line) = find_missing_schema_id_in_macro(&m.mac, scope) {
+                            if let Some(line) = find_missing_schema_id_in_macro(&m.mac, env) {
                                 return Some(line);
                             }
                         }
@@ -2694,29 +2840,33 @@ fn find_missing_schema_id_in_items(items: &[syn::Item], scope: &JsonSchemaScope)
             }
             syn::Item::Mod(item_mod) => {
                 if let Some((_, mod_items)) = &item_mod.content {
-                    let (child_scope, _) = build_json_schema_scope(mod_items, Some(scope));
-                    if let Some(line) = find_missing_schema_id_in_items(mod_items, &child_scope) {
+                    let mut child_ancestors = env.ancestors.to_vec();
+                    child_ancestors.push(env.scope);
+                    let (child_scope, _) = build_json_schema_scope(mod_items, &child_ancestors);
+                    let child_env =
+                        JsonSchemaEnv { scope: &child_scope, ancestors: &child_ancestors };
+                    if let Some(line) = find_missing_schema_id_in_items(mod_items, child_env) {
                         return Some(line);
                     }
                 }
             }
             syn::Item::Fn(item_fn) => {
-                if let Some(line) = find_missing_schema_id_in_block(&item_fn.block, scope) {
+                if let Some(line) = find_missing_schema_id_in_block(&item_fn.block, env) {
                     return Some(line);
                 }
             }
             syn::Item::Const(item_const) => {
-                if let Some(line) = find_missing_schema_id_in_expr(&item_const.expr, scope) {
+                if let Some(line) = find_missing_schema_id_in_expr(&item_const.expr, env) {
                     return Some(line);
                 }
             }
             syn::Item::Static(item_static) => {
-                if let Some(line) = find_missing_schema_id_in_expr(&item_static.expr, scope) {
+                if let Some(line) = find_missing_schema_id_in_expr(&item_static.expr, env) {
                     return Some(line);
                 }
             }
             syn::Item::Macro(item_macro) => {
-                if let Some(line) = find_missing_schema_id_in_macro(&item_macro.mac, scope) {
+                if let Some(line) = find_missing_schema_id_in_macro(&item_macro.mac, env) {
                     return Some(line);
                 }
             }
@@ -2728,7 +2878,7 @@ fn find_missing_schema_id_in_items(items: &[syn::Item], scope: &JsonSchemaScope)
 
 fn find_missing_schema_id_in_block(
     block: &syn::Block,
-    enclosing: &JsonSchemaScope,
+    enclosing: JsonSchemaEnv<'_>,
 ) -> Option<usize> {
     let local_items: Vec<&syn::Item> = block
         .stmts
@@ -2738,38 +2888,38 @@ fn find_missing_schema_id_in_block(
             _ => None,
         })
         .collect();
-    let mut scope = enclosing.clone();
+    let mut scope = enclosing.scope.clone();
     if !local_items.is_empty() {
-        extend_json_schema_scope_from_item_refs(&mut scope, &local_items);
+        extend_json_schema_scope_from_item_refs(&mut scope, &local_items, enclosing.ancestors);
     }
+    let env = JsonSchemaEnv { scope: &scope, ancestors: enclosing.ancestors };
     for stmt in &block.stmts {
         match stmt {
             syn::Stmt::Item(item) => {
-                if let Some(line) =
-                    find_missing_schema_id_in_items(std::slice::from_ref(item), &scope)
+                if let Some(line) = find_missing_schema_id_in_items(std::slice::from_ref(item), env)
                 {
                     return Some(line);
                 }
             }
             syn::Stmt::Local(local) => {
                 if let Some(init) = &local.init {
-                    if let Some(line) = find_missing_schema_id_in_expr(&init.expr, &scope) {
+                    if let Some(line) = find_missing_schema_id_in_expr(&init.expr, env) {
                         return Some(line);
                     }
                     if let Some((_, diverge)) = &init.diverge
-                        && let Some(line) = find_missing_schema_id_in_expr(diverge, &scope)
+                        && let Some(line) = find_missing_schema_id_in_expr(diverge, env)
                     {
                         return Some(line);
                     }
                 }
             }
             syn::Stmt::Expr(expr, _) => {
-                if let Some(line) = find_missing_schema_id_in_expr(expr, &scope) {
+                if let Some(line) = find_missing_schema_id_in_expr(expr, env) {
                     return Some(line);
                 }
             }
             syn::Stmt::Macro(stmt_mac) => {
-                if let Some(line) = find_missing_schema_id_in_macro(&stmt_mac.mac, &scope) {
+                if let Some(line) = find_missing_schema_id_in_macro(&stmt_mac.mac, env) {
                     return Some(line);
                 }
             }
@@ -2780,8 +2930,9 @@ fn find_missing_schema_id_in_block(
 
 fn find_generic_json_schema_impl_missing_schema_id(source: &str) -> Result<Option<usize>, String> {
     let parsed = syn::parse_file(source).map_err(|err| err.to_string())?;
-    let (root_scope, _) = build_json_schema_scope(&parsed.items, None);
-    Ok(find_missing_schema_id_in_items(&parsed.items, &root_scope))
+    let (root_scope, _) = build_json_schema_scope(&parsed.items, &[]);
+    let root_env = JsonSchemaEnv { scope: &root_scope, ancestors: &[] };
+    Ok(find_missing_schema_id_in_items(&parsed.items, root_env))
 }
 
 /// Enforce that every `.github/workflows/*.yml` and `.yaml` file pins every
@@ -4532,6 +4683,77 @@ Ignore `[fake](missing.md)`.
         ";
         assert_eq!(super::source_uses_verin_macros(cyclic), Ok(false));
         assert_eq!(super::find_generic_json_schema_impl_missing_schema_id(cyclic), Ok(None));
+    }
+
+    #[test]
+    fn scope_resolution_supports_crate_paths_and_module_aliases() {
+        let crate_path_grouped = "
+            mod exports {
+                pub use verin::domain as bounded;
+                pub use schemars::JsonSchema as JS;
+            }
+            mod consumer {
+                use crate::exports::{bounded, JS};
+                #[bounded(1..=7)]
+                pub struct Count(u8);
+                impl<T> JS for Bad<T> {}
+            }
+        ";
+        assert_eq!(super::source_uses_verin_macros(crate_path_grouped), Ok(true));
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(crate_path_grouped),
+            Ok(Some(10))
+        );
+
+        let crate_path_direct = "
+            mod exports {
+                pub use verin::domain as bounded;
+                pub use schemars::JsonSchema as JS;
+            }
+            mod consumer {
+                #[crate::exports::bounded(1..=7)]
+                pub struct Count(u8);
+                impl<T> crate::exports::JS for Bad<T> {}
+            }
+        ";
+        assert_eq!(super::source_uses_verin_macros(crate_path_direct), Ok(true));
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(crate_path_direct),
+            Ok(Some(9))
+        );
+
+        let module_alias_qualified = "
+            mod exports {
+                pub use verin::domain as bounded;
+                pub use schemars::JsonSchema as JS;
+            }
+            use exports as e;
+            #[e::bounded(1..=7)]
+            pub struct Count(u8);
+            impl<T> e::JS for Bad<T> {}
+        ";
+        assert_eq!(super::source_uses_verin_macros(module_alias_qualified), Ok(true));
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(module_alias_qualified),
+            Ok(Some(9))
+        );
+
+        let module_alias_reimport = "
+            mod exports {
+                pub use verin::domain as bounded;
+                pub use schemars::JsonSchema as JS;
+            }
+            use exports as e;
+            use e::{bounded, JS};
+            #[bounded(1..=7)]
+            pub struct Count(u8);
+            impl<T> JS for Bad<T> {}
+        ";
+        assert_eq!(super::source_uses_verin_macros(module_alias_reimport), Ok(true));
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(module_alias_reimport),
+            Ok(Some(10))
+        );
     }
 
     #[test]
