@@ -3225,7 +3225,7 @@ name = "symbiote-petri"
 version = "0.0.0"
 
 [dependencies]
-verin = { path = "../../../symbiote-2026-dec/.tools/verin-pin", default-features = false }
+verin = { workspace = true }
 serde = { workspace = true, optional = true }
 # symbiote-kernel = { path = "../symbiote-kernel" }
 "#;
