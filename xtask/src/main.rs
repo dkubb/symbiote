@@ -735,8 +735,16 @@ enum ForbiddenVerifierDirective {
     ExecSpecUnverified,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IncludedSource {
+    Include(PathBuf),
+    ModPath { path: PathBuf, require_syn_file: bool },
+}
+
 fn check_rust_hygiene(repo_root: &Path) -> Result<(), String> {
     let mut violations = Vec::new();
+    let mut visited = BTreeSet::new();
+    let empty_namespaces = BTreeSet::new();
     for root in ["crates", "apps", "xtask"] {
         let mut files = Vec::new();
         collect_files(&repo_root.join(root), &mut files)?;
@@ -745,18 +753,7 @@ fn check_rust_hygiene(repo_root: &Path) -> Result<(), String> {
             if file.extension().and_then(|e| e.to_str()) != Some("rs") {
                 continue;
             }
-            let content = fs::read_to_string(&file)
-                .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
-            match find_rust_hygiene_violations(&content) {
-                Ok(file_violations) => {
-                    for msg in file_violations {
-                        violations.push(format!("{}: {msg}", file.display()));
-                    }
-                }
-                Err(err) => {
-                    violations.push(format!("{}: {err}", file.display()));
-                }
-            }
+            scan_rust_file_hygiene(&file, true, &empty_namespaces, &mut visited, &mut violations)?;
         }
     }
     if !violations.is_empty() {
@@ -765,15 +762,343 @@ fn check_rust_hygiene(repo_root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn scan_rust_file_hygiene(
+    file: &Path,
+    require_syn_file: bool,
+    inherited_namespaces: &BTreeSet<String>,
+    visited: &mut BTreeSet<PathBuf>,
+    violations: &mut Vec<String>,
+) -> Result<(), String> {
+    let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    if !visited.insert(canonical) {
+        return Ok(());
+    }
+    let content = fs::read_to_string(file)
+        .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
+    let stream = match TokenStream::from_str(&content) {
+        Ok(stream) => stream,
+        Err(err) => {
+            violations.push(format!("{}: failed to lex Rust source: {err}", file.display()));
+            return Ok(());
+        }
+    };
+    let (verus_namespaces, file_violations) =
+        match scan_stream_hygiene(&stream, require_syn_file, inherited_namespaces) {
+            Ok(result) => result,
+            Err(err) => {
+                violations.push(format!("{}: {err}", file.display()));
+                return Ok(());
+            }
+        };
+    for msg in file_violations {
+        violations.push(format!("{}: {msg}", file.display()));
+    }
+
+    let mut included = Vec::new();
+    let parent_dir = file.parent().unwrap_or_else(|| Path::new(""));
+    let (primary_mod_dir, fallback_mod_dir) = rust_module_dirs(file);
+    let ctx = IncludeScanContext {
+        file_dir: parent_dir,
+        primary_mod_dir: &primary_mod_dir,
+        fallback_mod_dir: fallback_mod_dir.as_deref(),
+        in_macro: false,
+    };
+    collect_included_sources(stream, ctx, &mut included);
+    for target in included {
+        match target {
+            IncludedSource::Include(path) => {
+                scan_rust_file_hygiene(&path, false, &verus_namespaces, visited, violations)?;
+            }
+            IncludedSource::ModPath { path, require_syn_file: mod_requires_syn } => {
+                let empty = BTreeSet::new();
+                scan_rust_file_hygiene(&path, mod_requires_syn, &empty, visited, violations)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rust_module_dirs(file: &Path) -> (PathBuf, Option<PathBuf>) {
+    let parent = file.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+    let file_name = file.file_name().and_then(|name| name.to_str()).unwrap_or("");
+    let parent_name = parent.file_name().and_then(|name| name.to_str()).unwrap_or("");
+    if matches!(file_name, "lib.rs" | "main.rs" | "mod.rs" | "build.rs")
+        || matches!(parent_name, "tests" | "benches" | "examples" | "bin")
+    {
+        return (parent, None);
+    }
+    if let Some(stem) = file.file_stem().and_then(|stem| stem.to_str())
+        && !stem.is_empty()
+    {
+        return (parent.join(stem), Some(parent));
+    }
+    (parent, None)
+}
+
+fn eval_static_string_expr(stream: TokenStream) -> Option<String> {
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    match tokens.as_slice() {
+        [TokenTree::Literal(_)] => {
+            syn::parse2::<syn::LitStr>(tokens.into_iter().collect()).ok().map(|lit| lit.value())
+        }
+        _ => eval_concat_macro_expr(&tokens),
+    }
+}
+
+fn eval_concat_macro_expr(tokens: &[TokenTree]) -> Option<String> {
+    let mut idx = 0;
+    if matches!(
+        tokens.get(idx..idx + 2),
+        Some([TokenTree::Punct(p1), TokenTree::Punct(p2)])
+            if p1.as_char() == ':' && p2.as_char() == ':'
+    ) {
+        idx += 2;
+    }
+    if matches!(
+        tokens.get(idx..idx + 3),
+        Some([TokenTree::Ident(ns), TokenTree::Punct(p1), TokenTree::Punct(p2)])
+            if matches!(unraw_ident(ns).as_str(), "core" | "std")
+                && p1.as_char() == ':'
+                && p2.as_char() == ':'
+    ) {
+        idx += 3;
+    }
+    let [TokenTree::Ident(name), TokenTree::Punct(bang), TokenTree::Group(group)] =
+        tokens.get(idx..)?
+    else {
+        return None;
+    };
+    if unraw_ident(name) != "concat" || bang.as_char() != '!' {
+        return None;
+    }
+    let mut out = String::new();
+    let mut part_tokens = Vec::new();
+    for tt in group.stream() {
+        if matches!(&tt, TokenTree::Punct(p) if p.as_char() == ',') {
+            if !part_tokens.is_empty() {
+                let part = eval_static_string_expr(part_tokens.drain(..).collect())?;
+                out.push_str(&part);
+            }
+        } else {
+            part_tokens.push(tt);
+        }
+    }
+    if !part_tokens.is_empty() {
+        let part = eval_static_string_expr(part_tokens.into_iter().collect())?;
+        out.push_str(&part);
+    }
+    Some(out)
+}
+
+fn extract_path_attrs_from_meta(meta: &syn::Meta, out: &mut Vec<String>) {
+    let segs: Vec<String> =
+        meta.path().segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
+    let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    if seg_refs.as_slice() == ["path"]
+        && let syn::Meta::NameValue(nv) = meta
+        && let syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(lit), .. }) = &nv.value
+    {
+        out.push(lit.value());
+        return;
+    }
+    if matches!(seg_refs.as_slice(), ["cfg_attr"] | ["core" | "std", "cfg_attr"])
+        && let syn::Meta::List(list) = meta
+    {
+        let mut iter = list.tokens.clone().into_iter();
+        for tt in &mut iter {
+            if matches!(tt, TokenTree::Punct(ref p) if p.as_char() == ',') {
+                break;
+            }
+        }
+        let rest: TokenStream = iter.collect();
+        let parser = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
+        if let Ok(nested) = syn::parse::Parser::parse2(parser, rest) {
+            for item in &nested {
+                extract_path_attrs_from_meta(item, out);
+            }
+        }
+    }
+}
+
+fn is_include_macro_invocation(before: &[TokenTree], name: &proc_macro2::Ident) -> bool {
+    if unraw_ident(name) != "include" {
+        return false;
+    }
+    if !ends_with_double_colon(before) {
+        return true;
+    }
+    let prefix = &before[..before.len() - 2];
+    match prefix {
+        [.., TokenTree::Ident(ns)] => matches!(unraw_ident(ns).as_str(), "core" | "std"),
+        _ => false,
+    }
+}
+
+fn resolve_mod_path_target(
+    primary_mod_dir: &Path,
+    fallback_mod_dir: Option<&Path>,
+    rel_path: &str,
+) -> PathBuf {
+    let primary = primary_mod_dir.join(rel_path);
+    if primary.exists() {
+        return primary;
+    }
+    if let Some(fallback) = fallback_mod_dir {
+        let alt = fallback.join(rel_path);
+        if alt.exists() {
+            return alt;
+        }
+    }
+    primary
+}
+
+#[derive(Clone, Copy)]
+struct IncludeScanContext<'a> {
+    file_dir: &'a Path,
+    primary_mod_dir: &'a Path,
+    fallback_mod_dir: Option<&'a Path>,
+    in_macro: bool,
+}
+
+fn collect_inline_mod_sources(
+    mod_name: &proc_macro2::Ident,
+    body: &proc_macro2::Group,
+    pending_mod_paths: &mut Vec<String>,
+    ctx: IncludeScanContext<'_>,
+    out: &mut Vec<IncludedSource>,
+) {
+    let mod_ident = unraw_ident(mod_name);
+    let inner_primary = pending_mod_paths.last().map_or_else(
+        || ctx.primary_mod_dir.join(&mod_ident),
+        |rel| resolve_mod_path_target(ctx.primary_mod_dir, ctx.fallback_mod_dir, rel),
+    );
+    let inner_fallback = ctx.fallback_mod_dir.map(|fb| match pending_mod_paths.last() {
+        Some(rel) => fb.join(rel),
+        None => fb.join(&mod_ident),
+    });
+    pending_mod_paths.clear();
+    let inner_ctx = IncludeScanContext {
+        file_dir: ctx.file_dir,
+        primary_mod_dir: &inner_primary,
+        fallback_mod_dir: inner_fallback.as_deref(),
+        in_macro: ctx.in_macro,
+    };
+    collect_included_sources(body.stream(), inner_ctx, out);
+}
+
+fn collect_included_sources(
+    stream: TokenStream,
+    ctx: IncludeScanContext<'_>,
+    out: &mut Vec<IncludedSource>,
+) {
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    let mut idx = 0;
+    let mut pending_mod_paths: Vec<String> = Vec::new();
+
+    while idx < tokens.len() {
+        match &tokens[idx..] {
+            [TokenTree::Punct(p), TokenTree::Group(group), ..]
+                if p.as_char() == '#' && group.delimiter() == Delimiter::Bracket =>
+            {
+                if let Ok(meta) = syn::parse2::<syn::Meta>(group.stream()) {
+                    extract_path_attrs_from_meta(&meta, &mut pending_mod_paths);
+                }
+                idx += 2;
+                continue;
+            }
+            [TokenTree::Punct(p), TokenTree::Punct(bang), TokenTree::Group(_), ..]
+                if p.as_char() == '#' && bang.as_char() == '!' =>
+            {
+                idx += 3;
+                continue;
+            }
+            [TokenTree::Ident(name), TokenTree::Punct(bang), TokenTree::Group(group), ..]
+                if bang.as_char() == '!' =>
+            {
+                pending_mod_paths.clear();
+                if !matches!(unraw_ident(name).as_str(), "stringify" | "concat") {
+                    if is_include_macro_invocation(&tokens[..idx], name) {
+                        if let Some(rel) = eval_static_string_expr(group.stream()) {
+                            out.push(IncludedSource::Include(ctx.file_dir.join(rel)));
+                        }
+                    } else {
+                        let macro_ctx = IncludeScanContext { in_macro: true, ..ctx };
+                        collect_included_sources(group.stream(), macro_ctx, out);
+                    }
+                }
+                idx += 3;
+                continue;
+            }
+            [TokenTree::Ident(kw), TokenTree::Ident(_), TokenTree::Punct(semi), ..]
+                if kw == "mod" && semi.as_char() == ';' =>
+            {
+                for rel in pending_mod_paths.drain(..) {
+                    out.push(IncludedSource::ModPath {
+                        path: resolve_mod_path_target(
+                            ctx.primary_mod_dir,
+                            ctx.fallback_mod_dir,
+                            &rel,
+                        ),
+                        require_syn_file: !ctx.in_macro,
+                    });
+                }
+                idx += 3;
+                continue;
+            }
+            [TokenTree::Ident(kw), TokenTree::Ident(mod_name), TokenTree::Group(body), ..]
+                if kw == "mod" && body.delimiter() == Delimiter::Brace =>
+            {
+                collect_inline_mod_sources(mod_name, body, &mut pending_mod_paths, ctx, out);
+                idx += 3;
+                continue;
+            }
+            [TokenTree::Ident(vis), ..]
+                if matches!(unraw_ident(vis).as_str(), "pub" | "unsafe") =>
+            {
+                if vis == "pub"
+                    && matches!(
+                        tokens.get(idx + 1),
+                        Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis
+                    )
+                {
+                    idx += 2;
+                    continue;
+                }
+            }
+            [TokenTree::Group(group), ..] => {
+                pending_mod_paths.clear();
+                collect_included_sources(group.stream(), ctx, out);
+            }
+            _ => {
+                pending_mod_paths.clear();
+            }
+        }
+        idx += 1;
+    }
+}
+
+fn scan_stream_hygiene(
+    stream: &TokenStream,
+    require_syn_file: bool,
+    inherited_namespaces: &BTreeSet<String>,
+) -> Result<(BTreeSet<String>, Vec<String>), String> {
+    if require_syn_file {
+        let _parsed = syn::parse2::<syn::File>(stream.clone())
+            .map_err(|err| format!("failed to parse Rust AST: {err}"))?;
+    }
+
+    let mut verus_namespaces = collect_verus_namespaces(stream.clone());
+    verus_namespaces.extend(inherited_namespaces.iter().cloned());
+    let mut violations = Vec::new();
+    scan_code_tokens(stream.clone(), TokenScope::TopLevel, &verus_namespaces, &mut violations);
+    Ok((verus_namespaces, violations))
+}
+
+#[cfg(test)]
 fn find_rust_hygiene_violations(source: &str) -> Result<Vec<String>, String> {
     let stream =
         TokenStream::from_str(source).map_err(|err| format!("failed to lex Rust source: {err}"))?;
-    let _parsed = syn::parse2::<syn::File>(stream.clone())
-        .map_err(|err| format!("failed to parse Rust AST: {err}"))?;
-
-    let verus_namespaces = collect_verus_namespaces(stream.clone());
-    let mut violations = Vec::new();
-    scan_code_tokens(stream, TokenScope::TopLevel, &verus_namespaces, &mut violations);
+    let (_, violations) = scan_stream_hygiene(&stream, true, &BTreeSet::new())?;
     Ok(violations)
 }
 
@@ -2161,6 +2486,68 @@ TOTAL                                         600                70    88.33%   
         dir.write("xtask/src/escape.rs", "#![coverage(off)]\nfn f() {}\n")?;
         let err = check_rust_hygiene(&dir.path);
         assert!(err.as_ref().is_err_and(|m| m.contains("coverage(...)")));
+        Ok(())
+    }
+
+    #[test]
+    fn hygiene_follows_included_and_path_non_rs_source_files() -> Result<(), String> {
+        // 1. Clean include! and #[path = "..."] non-.rs files pass (including cyclic includes and inert stringify!).
+        let clean = TestTempDir::new("hygiene-inc-clean")?;
+        clean.write(
+            "crates/demo/src/lib.rs",
+            concat!(
+                "const IGNORED: &str = \"include!(\\\"missing.inc\\\")\";\n",
+                "const INERT: &str = stringify!(include!(\"missing.inc\"));\n",
+                "include!(\"a.inc\");\n",
+                "#[path = \"helper.inc\"]\n",
+                "pub mod helper;\n",
+            ),
+        )?;
+        clean.write("crates/demo/src/a.inc", "pub fn from_a() {}\ninclude!(\"b.inc\");\n")?;
+        clean.write("crates/demo/src/b.inc", "include!(\"a.inc\");\n")?;
+        clean.write("crates/demo/src/helper.inc", "pub fn ok() {}\n")?;
+        assert_eq!(check_rust_hygiene(&clean.path), Ok(()));
+
+        // 2. include!("...") carrying #[coverage(off)] in a .inc file is caught.
+        let cov_inc = TestTempDir::new("hygiene-inc-cov")?;
+        cov_inc.write("crates/demo/src/lib.rs", "include!(\"hidden.inc\");\n")?;
+        cov_inc.write("crates/demo/src/hidden.inc", "#[coverage(off)]\nfn f() {}\n")?;
+        let err = check_rust_hygiene(&cov_inc.path);
+        assert!(
+            err.as_ref().is_err_and(|m| m.contains("hidden.inc") && m.contains("coverage(...)")),
+            "expected coverage violation in hidden.inc, got: {err:?}"
+        );
+
+        // 3. Expression/statement fragment via core::include!(concat!(...)) inherits Verus aliases.
+        let expr_inc = TestTempDir::new("hygiene-inc-expr")?;
+        expr_inc.write(
+            "crates/demo/src/lib.rs",
+            "use vstd::prelude as EventLog;\nfn f() { core::include!(concat!(\"sub/\", \"body.inc\")) }\n",
+        )?;
+        expr_inc.write("crates/demo/src/sub/body.inc", "EventLog::admit();\n")?;
+        let err = check_rust_hygiene(&expr_inc.path);
+        assert!(
+            err.as_ref().is_err_and(|m| m.contains("body.inc") && m.contains("`admit`")),
+            "expected admit violation in sub/body.inc, got: {err:?}"
+        );
+
+        // 4. #[path = "..."] and #[cfg_attr(..., path = "...")] non-.rs module files are caught.
+        let mod_inc = TestTempDir::new("hygiene-mod-path")?;
+        mod_inc.write(
+            "crates/demo/src/lib.rs",
+            "#[path = \"sub\"]\nmod outer {\n    #[cfg_attr(all(), path = \"escape.inc\")]\n    pub(crate) mod inner;\n}\n",
+        )?;
+        mod_inc.write(
+            "crates/demo/src/sub/escape.inc",
+            "verus! { #[verifier::external_body] fn bypass() {} }\n",
+        )?;
+        let err = check_rust_hygiene(&mod_inc.path);
+        assert!(
+            err.as_ref()
+                .is_err_and(|m| m.contains("escape.inc") && m.contains("verifier::external_body")),
+            "expected verifier::external_body violation in escape.inc, got: {err:?}"
+        );
+
         Ok(())
     }
 
