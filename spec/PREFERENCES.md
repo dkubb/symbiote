@@ -103,3 +103,9 @@ Verus gates over time.
     with `.unwrap_or_default()`, `.unwrap_or(dummy)`, or `.ok().unwrap_or(...)`
     in production code or tests to bypass `clippy::unwrap_used` or mask invalid
     state. Propagate errors with `?` or fail loudly.
+- **Typed errors with `thiserror` (no `anyhow`):** Model errors as explicit,
+    exhaustive enums using `thiserror` across library and application crates;
+    never introduce `anyhow` (enforce via `.cargo/deny.toml`).
+- **Use `clap` for CLI binaries:** Parse CLI arguments, subcommands, `--help`,
+    and flag validation in `apps/symbiote` with `clap` (`derive`) paired with
+    `verin` typed value parsers instead of hand-rolled argument loops.
