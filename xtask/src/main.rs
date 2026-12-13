@@ -6,6 +6,7 @@ mod coverage;
 mod primitive_audit;
 mod verify_checks;
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::io::Read as _;
@@ -688,13 +689,6 @@ enum TokenScope {
     TraitBody,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PrevToken {
-    Dot,
-    FnKw,
-    Other,
-}
-
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ForbiddenVerifierDirective {
@@ -756,13 +750,205 @@ fn find_rust_hygiene_violations(source: &str) -> Result<Vec<String>, String> {
     let _parsed = syn::parse2::<syn::File>(stream.clone())
         .map_err(|err| format!("failed to parse Rust AST: {err}"))?;
 
+    let verus_namespaces = collect_verus_namespaces(stream.clone());
     let mut violations = Vec::new();
-    scan_code_tokens(stream, TokenScope::TopLevel, &mut violations);
+    scan_code_tokens(stream, TokenScope::TopLevel, &verus_namespaces, &mut violations);
     Ok(violations)
 }
 
 fn unraw_ident(ident: &proc_macro2::Ident) -> String {
     ident.unraw().to_string()
+}
+
+fn flatten_use_tree_for_namespaces(
+    tree: &syn::UseTree,
+    prefix: &[String],
+    out: &mut Vec<(Vec<String>, Option<String>)>,
+) {
+    match tree {
+        syn::UseTree::Path(node) => {
+            let mut next = prefix.to_vec();
+            next.push(unraw_ident(&node.ident));
+            flatten_use_tree_for_namespaces(&node.tree, &next, out);
+        }
+        syn::UseTree::Name(node) => {
+            let name = unraw_ident(&node.ident);
+            let mut full = prefix.to_vec();
+            if name != "self" {
+                full.push(name.clone());
+            }
+            if !full.is_empty() {
+                let local = if name == "self" { full.last().cloned() } else { Some(name) };
+                out.push((full, local));
+            }
+        }
+        syn::UseTree::Rename(node) => {
+            let alias = unraw_ident(&node.rename);
+            if alias == "_" {
+                return;
+            }
+            let name = unraw_ident(&node.ident);
+            let mut full = prefix.to_vec();
+            if name != "self" {
+                full.push(name);
+            }
+            if !full.is_empty() {
+                out.push((full, Some(alias)));
+            }
+        }
+        syn::UseTree::Glob(_) => {}
+        syn::UseTree::Group(group) => {
+            for item in &group.items {
+                flatten_use_tree_for_namespaces(item, prefix, out);
+            }
+        }
+    }
+}
+
+fn collect_namespace_bindings(stream: TokenStream, out: &mut Vec<(Vec<String>, Option<String>)>) {
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        match &tokens[i] {
+            TokenTree::Ident(id) if id == "use" => {
+                if let Some(semi_rel) = tokens[i + 1..]
+                    .iter()
+                    .position(|tt| matches!(tt, TokenTree::Punct(p) if p.as_char() == ';'))
+                {
+                    let end = i + 1 + semi_rel;
+                    let stmt_stream: TokenStream = tokens[i..=end].iter().cloned().collect();
+                    if let Ok(item_use) = syn::parse2::<syn::ItemUse>(stmt_stream) {
+                        flatten_use_tree_for_namespaces(&item_use.tree, &[], out);
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+            TokenTree::Ident(id) if id == "extern" => {
+                if let Some(TokenTree::Ident(next)) = tokens.get(i + 1)
+                    && next == "crate"
+                    && let Some(semi_rel) = tokens[i + 2..]
+                        .iter()
+                        .position(|tt| matches!(tt, TokenTree::Punct(p) if p.as_char() == ';'))
+                {
+                    let end = i + 2 + semi_rel;
+                    let stmt_stream: TokenStream = tokens[i..=end].iter().cloned().collect();
+                    if let Ok(ext) = syn::parse2::<syn::ItemExternCrate>(stmt_stream)
+                        && let Some((_, alias_ident)) = &ext.rename
+                    {
+                        let alias = unraw_ident(alias_ident);
+                        if alias != "_" {
+                            out.push((vec![unraw_ident(&ext.ident)], Some(alias)));
+                        }
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+            TokenTree::Group(group) => {
+                collect_namespace_bindings(group.stream(), out);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+fn collect_verus_namespaces(stream: TokenStream) -> BTreeSet<String> {
+    let mut bindings = Vec::new();
+    collect_namespace_bindings(stream, &mut bindings);
+    let mut namespaces: BTreeSet<String> =
+        ["vstd", "verus_builtin", "builtin", "prelude", "pervasive"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+    loop {
+        let prev_len = namespaces.len();
+        for (path, local) in &bindings {
+            if path.iter().any(|seg| namespaces.contains(seg))
+                && let Some(alias) = local
+            {
+                namespaces.insert(alias.clone());
+            }
+        }
+        if namespaces.len() == prev_len {
+            break;
+        }
+    }
+    namespaces
+}
+
+fn ends_with_double_colon(tokens: &[TokenTree]) -> bool {
+    matches!(
+        tokens,
+        [.., TokenTree::Punct(p1), TokenTree::Punct(p2)]
+            if p1.as_char() == ':' && p2.as_char() == ':'
+    )
+}
+
+fn is_allowed_admit_position(before: &[TokenTree], verus_namespaces: &BTreeSet<String>) -> bool {
+    match before.last() {
+        Some(TokenTree::Punct(p)) if p.as_char() == '.' => return true,
+        Some(TokenTree::Ident(prev)) if prev == "fn" => return true,
+        _ => {}
+    }
+
+    if !ends_with_double_colon(before) {
+        return false;
+    }
+
+    let mut cursor = before.len() - 2;
+    let mut has_angle_qualifier = false;
+    if matches!(before[..cursor].last(), Some(TokenTree::Punct(p)) if p.as_char() == '>') {
+        let mut depth: usize = 0;
+        let mut found_open = false;
+        while cursor > 0 {
+            cursor -= 1;
+            if let TokenTree::Punct(p) = &before[cursor] {
+                if p.as_char() == '>' {
+                    depth += 1;
+                } else if p.as_char() == '<' {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        found_open = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !found_open {
+            return false;
+        }
+        has_angle_qualifier = true;
+        if ends_with_double_colon(&before[..cursor]) {
+            cursor -= 2;
+        }
+    }
+
+    let mut path_segs = Vec::new();
+    while cursor > 0 {
+        let Some(TokenTree::Ident(seg)) = before.get(cursor - 1) else {
+            break;
+        };
+        path_segs.push(unraw_ident(seg));
+        cursor -= 1;
+        if ends_with_double_colon(&before[..cursor]) {
+            cursor -= 2;
+        } else {
+            break;
+        }
+    }
+    path_segs.reverse();
+
+    if path_segs.iter().any(|seg| verus_namespaces.contains(seg)) {
+        return false;
+    }
+
+    if has_angle_qualifier {
+        return true;
+    }
+
+    path_segs.last().is_some_and(|seg| seg.as_bytes().first().is_some_and(u8::is_ascii_uppercase))
 }
 
 fn scan_attr_tokens(stream: TokenStream, violations: &mut Vec<String>) {
@@ -928,15 +1114,16 @@ fn has_bodiless_spec_fn(after_spec: &[TokenTree]) -> bool {
 
 fn check_forbidden_ident_token(
     id: &proc_macro2::Ident,
+    before: &[TokenTree],
     after: &[TokenTree],
-    prev: PrevToken,
     scope: TokenScope,
+    verus_namespaces: &BTreeSet<String>,
     violations: &mut Vec<String>,
 ) {
     let name = unraw_ident(id);
     let line = id.span().start().line;
     match name.as_str() {
-        "admit" if !matches!(prev, PrevToken::Dot | PrevToken::FnKw) => {
+        "admit" if !is_allowed_admit_position(before, verus_namespaces) => {
             violations.push(format!("line {line}: forbidden Verus soundness escape `admit`"));
         }
         "assume" | "uninterp" | "fndecl" | "inline_air_stmt" => {
@@ -972,64 +1159,85 @@ fn check_forbidden_ident_token(
     }
 }
 
-fn scan_code_tokens(stream: TokenStream, scope: TokenScope, violations: &mut Vec<String>) {
+fn scan_code_tokens(
+    stream: TokenStream,
+    scope: TokenScope,
+    verus_namespaces: &BTreeSet<String>,
+    violations: &mut Vec<String>,
+) {
     let tokens: Vec<TokenTree> = stream.into_iter().collect();
-    let mut rest = tokens.as_slice();
-    let mut prev = PrevToken::Other;
+    let mut idx = 0;
 
-    while let [first, after @ ..] = rest {
+    while idx < tokens.len() {
+        let rest = &tokens[idx..];
         match rest {
-            [TokenTree::Punct(p), TokenTree::Group(group), tail @ ..]
+            [TokenTree::Punct(p), TokenTree::Group(group), ..]
                 if p.as_char() == '#' && group.delimiter() == Delimiter::Bracket =>
             {
                 scan_attr_tokens(group.stream(), violations);
-                scan_code_tokens(group.stream(), TokenScope::TopLevel, violations);
-                rest = tail;
-                prev = PrevToken::Other;
+                scan_code_tokens(
+                    group.stream(),
+                    TokenScope::TopLevel,
+                    verus_namespaces,
+                    violations,
+                );
+                idx += 2;
                 continue;
             }
-            [TokenTree::Punct(p), TokenTree::Punct(bang), TokenTree::Group(group), tail @ ..]
+            [TokenTree::Punct(p), TokenTree::Punct(bang), TokenTree::Group(group), ..]
                 if p.as_char() == '#'
                     && bang.as_char() == '!'
                     && group.delimiter() == Delimiter::Bracket =>
             {
                 scan_attr_tokens(group.stream(), violations);
-                scan_code_tokens(group.stream(), TokenScope::TopLevel, violations);
-                rest = tail;
-                prev = PrevToken::Other;
+                scan_code_tokens(
+                    group.stream(),
+                    TokenScope::TopLevel,
+                    verus_namespaces,
+                    violations,
+                );
+                idx += 3;
                 continue;
             }
             _ => {}
         }
 
-        match first {
+        let before = &tokens[..idx];
+        let after = &tokens[idx + 1..];
+        match &tokens[idx] {
             TokenTree::Ident(id) => {
-                let raw_ident = id.to_string();
-                if raw_ident == "trait"
+                if id == "trait"
                     && let Some((header, body, tail)) = split_trait_header_and_body(after)
                 {
                     let header_stream: TokenStream = header.iter().cloned().collect();
-                    scan_code_tokens(header_stream, TokenScope::TopLevel, violations);
-                    scan_code_tokens(body.stream(), TokenScope::TraitBody, violations);
-                    rest = tail;
-                    prev = PrevToken::Other;
+                    scan_code_tokens(
+                        header_stream,
+                        TokenScope::TopLevel,
+                        verus_namespaces,
+                        violations,
+                    );
+                    scan_code_tokens(
+                        body.stream(),
+                        TokenScope::TraitBody,
+                        verus_namespaces,
+                        violations,
+                    );
+                    idx = tokens.len() - tail.len();
                     continue;
                 }
-                check_forbidden_ident_token(id, after, prev, scope, violations);
-                prev = if raw_ident == "fn" { PrevToken::FnKw } else { PrevToken::Other };
-            }
-            TokenTree::Punct(p) => {
-                prev = if p.as_char() == '.' { PrevToken::Dot } else { PrevToken::Other };
+                check_forbidden_ident_token(id, before, after, scope, verus_namespaces, violations);
             }
             TokenTree::Group(group) => {
-                scan_code_tokens(group.stream(), TokenScope::TopLevel, violations);
-                prev = PrevToken::Other;
+                scan_code_tokens(
+                    group.stream(),
+                    TokenScope::TopLevel,
+                    verus_namespaces,
+                    violations,
+                );
             }
-            TokenTree::Literal(_) => {
-                prev = PrevToken::Other;
-            }
+            TokenTree::Punct(_) | TokenTree::Literal(_) => {}
         }
-        rest = after;
+        idx += 1;
     }
 }
 
@@ -1706,9 +1914,7 @@ TOTAL                                         600                70    88.33%   
             impl EventLog {
                 pub fn admit(&mut self) {}
             }
-            pub fn call_method(log: &mut EventLog) {
-                log.admit();
-            }
+            pub fn call_method(log: &mut EventLog) { log.admit(); EventLog::admit(log); }
             verus! {
                 pub trait HasSpec {
                     spec fn ok_trait_decl(&self) -> int;
@@ -1802,6 +2008,37 @@ TOTAL                                         600                70    88.33%   
         }
 
         assert!(find_rust_hygiene_violations("fn broken(").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn hygiene_allows_qualified_type_admit_and_rejects_verus_aliases() -> Result<(), String> {
+        let allowed = "
+            pub fn call_qualified(log: &mut EventLog) {
+                EventLog::admit(log);
+                symbiote_event_log::EventLog::admit(log);
+                EventLog::<u8>::admit(log);
+                <EventLog as LogExt>::admit(log);
+            }
+        ";
+        assert_eq!(find_rust_hygiene_violations(allowed)?, Vec::<String>::new());
+
+        for (label, snippet) in [
+            (
+                "aliased verus prelude as type name",
+                "use vstd::prelude as EventLog; fn f() { EventLog::admit(); }",
+            ),
+            ("aliased vstd crate", "use vstd as v; fn f() { v::pervasive::admit(); }"),
+            ("extern crate vstd alias", "extern crate vstd as V; fn f() { V::prelude::admit(); }"),
+            ("lowercase module admit", "fn f() { other_mod::admit(); }"),
+            ("prelude bare qualifier", "fn f() { prelude::admit(); }"),
+        ] {
+            let violations = find_rust_hygiene_violations(snippet)?;
+            assert!(
+                violations.iter().any(|v| v.contains("`admit`")),
+                "case `{label}` expected admit violation, got: {violations:?}"
+            );
+        }
         Ok(())
     }
 
