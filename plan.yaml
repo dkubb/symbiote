@@ -995,6 +995,13 @@ tasks:
   depends_on:
   - T-VERIFY-GATE-HARDENING-R3
   git_head_revision: 7d6307b946d871316449d90a23a431decbf26ba6
+- id: T-VERIFY-VERIN-PIN-CODEX
+  title: Harden verin pin parity, cargo-deny xtask coverage, and feature-request docs
+  description: 'Follow-up from Codex Pass 34 on T-DEPS-VERIN-PORTABLE-PIN (0 P1, 6 P2, 3 P3): (1) add required-git-spec = "rev" to .cargo/deny.toml and run cargo-deny against xtask/Cargo.toml as well as root Cargo.toml in xtask deny and .github/workflows/ci.yml; (2) harden check_verin_pin_parity in xtask/src/verify_checks.rs to reject [patch] Verin overrides, verify resolved Verin revisions in both Cargo.lock and xtask/Cargo.lock, cover the verin-core/verin-macros package family and .git-less URLs, and validate docs/verin-feature-requests.md alongside docs/verification.md with specific failure assertions; (3) remove directory-basename inference in check_verus_feature_forwarding so explicit package or dependency key is authoritative, and share workspace-member discovery; (4) mark addressed upstream Verin 125026ed requests (NonZero carriers, verus item/loop support) as resolved in docs/verin-feature-requests.md.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-DEPS-VERIN-PORTABLE-PIN
 - id: T-VERUS-POSTCONDITIONS-AND-PROVENANCE
   title: Strengthen Verus postconditions, string provenance accessors, and CompiledBudget model check
   description: 'Astra Verus/Verin audit (/private/tmp/symbiote-verus-audit.3vita26O): (1) strengthen postconditions on all 7 Verus proof functions (compiled_net_budget exact iff, find_conflict_in_range/find_conflict_arc_pair i<j, collect_fresh_u16_in_range prefix & lo-bound, allocate_fresh_u16_ids/place_ids/transition_ids exact min(requested, free_slots) cardinality); (2) strengthen whole-string UTF-8 & alphabet provenance contracts on PatternId, TaskId, and ArtifactDigest; (3) add fork + join < transitions cross-field check to CompiledBudget verin::model.'
