@@ -1183,7 +1183,13 @@ fn scan_stream_hygiene(
     let mut verus_namespaces = collect_verus_namespaces(stream.clone());
     verus_namespaces.extend(inherited_namespaces.iter().cloned());
     let mut violations = Vec::new();
-    scan_code_tokens(stream.clone(), TokenScope::TopLevel, &verus_namespaces, &mut violations);
+    scan_code_tokens(
+        stream.clone(),
+        TokenScope::TopLevel,
+        false,
+        &verus_namespaces,
+        &mut violations,
+    );
     Ok((verus_namespaces, violations))
 }
 
@@ -1390,16 +1396,47 @@ fn is_allowed_admit_position(before: &[TokenTree], verus_namespaces: &BTreeSet<S
     path_segs.last().is_some_and(|seg| seg.as_bytes().first().is_some_and(u8::is_ascii_uppercase))
 }
 
+fn is_coverage_mode_group(group: &proc_macro2::Group) -> bool {
+    if group.delimiter() != Delimiter::Parenthesis {
+        return false;
+    }
+    let inner: Vec<TokenTree> = group.stream().into_iter().collect();
+    matches!(
+        inner.as_slice(),
+        [TokenTree::Ident(arg)] if matches!(unraw_ident(arg).as_str(), "off" | "on")
+    )
+}
+
+fn group_contains_colon(group: &proc_macro2::Group) -> bool {
+    group.stream().into_iter().any(|tt| matches!(tt, TokenTree::Punct(p) if p.as_char() == ':'))
+}
+
 fn check_verifier_directive(
     id: &proc_macro2::Ident,
+    before: &[TokenTree],
     after: &[TokenTree],
+    in_attribute: bool,
     violations: &mut Vec<String>,
 ) -> usize {
+    if !in_attribute
+        && (matches!(before.last(), Some(TokenTree::Punct(p)) if p.as_char() == '.')
+            || matches!(before.last(), Some(TokenTree::Ident(prev)) if prev == "fn"))
+    {
+        return 0;
+    }
     let line = id.span().start().line;
     match after {
-        [TokenTree::Punct(p1), TokenTree::Punct(p2), TokenTree::Ident(dir), ..]
+        [TokenTree::Punct(p1), TokenTree::Punct(p2), TokenTree::Ident(dir), rest @ ..]
             if p1.as_char() == ':' && p2.as_char() == ':' =>
         {
+            if !in_attribute
+                && matches!(
+                    rest.first(),
+                    Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Parenthesis
+                )
+            {
+                return 0;
+            }
             let dir_name = unraw_ident(dir);
             if ForbiddenVerifierDirective::parse(&dir_name).is_ok() {
                 violations
@@ -1408,6 +1445,9 @@ fn check_verifier_directive(
             3
         }
         [TokenTree::Group(group), ..] if group.delimiter() == Delimiter::Parenthesis => {
+            if !in_attribute && group_contains_colon(group) {
+                return 0;
+            }
             for inner in group.stream() {
                 if let TokenTree::Ident(dir) = inner {
                     let dir_name = unraw_ident(&dir);
@@ -1534,6 +1574,7 @@ fn check_forbidden_ident_token(
     before: &[TokenTree],
     after: &[TokenTree],
     scope: TokenScope,
+    in_macro_arg: bool,
     verus_namespaces: &BTreeSet<String>,
     violations: &mut Vec<String>,
 ) -> usize {
@@ -1550,8 +1591,18 @@ fn check_forbidden_ident_token(
             }
             0
         }
-        "verifier" if scope == TokenScope::Attribute => {
-            check_verifier_directive(id, after, violations)
+        "coverage" if in_macro_arg => {
+            if !matches!(before.last(), Some(TokenTree::Punct(p)) if p.as_char() == '.')
+                && !matches!(before.last(), Some(TokenTree::Ident(prev)) if prev == "fn")
+                && matches!(after.first(), Some(TokenTree::Group(group)) if is_coverage_mode_group(group))
+            {
+                violations.push(format!("line {line}: forbidden `coverage(...)` attribute"));
+                return 1;
+            }
+            0
+        }
+        "verifier" if scope == TokenScope::Attribute || in_macro_arg => {
+            check_verifier_directive(id, before, after, scope == TokenScope::Attribute, violations)
         }
         "admit" if !is_allowed_admit_position(before, verus_namespaces) => {
             violations.push(format!("line {line}: forbidden Verus soundness escape `admit`"));
@@ -1596,9 +1647,47 @@ fn check_forbidden_ident_token(
     }
 }
 
+fn try_scan_attribute_prefix(
+    rest: &[TokenTree],
+    in_macro_arg: bool,
+    verus_namespaces: &BTreeSet<String>,
+    violations: &mut Vec<String>,
+) -> Option<usize> {
+    match rest {
+        [TokenTree::Punct(p), TokenTree::Group(group), ..]
+            if p.as_char() == '#' && group.delimiter() == Delimiter::Bracket =>
+        {
+            scan_code_tokens(
+                group.stream(),
+                TokenScope::Attribute,
+                in_macro_arg,
+                verus_namespaces,
+                violations,
+            );
+            Some(2)
+        }
+        [TokenTree::Punct(p), TokenTree::Punct(bang), TokenTree::Group(group), ..]
+            if p.as_char() == '#'
+                && bang.as_char() == '!'
+                && group.delimiter() == Delimiter::Bracket =>
+        {
+            scan_code_tokens(
+                group.stream(),
+                TokenScope::Attribute,
+                in_macro_arg,
+                verus_namespaces,
+                violations,
+            );
+            Some(3)
+        }
+        _ => None,
+    }
+}
+
 fn scan_code_tokens(
     stream: TokenStream,
     scope: TokenScope,
+    in_macro_arg: bool,
     verus_namespaces: &BTreeSet<String>,
     violations: &mut Vec<String>,
 ) {
@@ -1607,34 +1696,11 @@ fn scan_code_tokens(
 
     while idx < tokens.len() {
         let rest = &tokens[idx..];
-        match rest {
-            [TokenTree::Punct(p), TokenTree::Group(group), ..]
-                if p.as_char() == '#' && group.delimiter() == Delimiter::Bracket =>
-            {
-                scan_code_tokens(
-                    group.stream(),
-                    TokenScope::Attribute,
-                    verus_namespaces,
-                    violations,
-                );
-                idx += 2;
-                continue;
-            }
-            [TokenTree::Punct(p), TokenTree::Punct(bang), TokenTree::Group(group), ..]
-                if p.as_char() == '#'
-                    && bang.as_char() == '!'
-                    && group.delimiter() == Delimiter::Bracket =>
-            {
-                scan_code_tokens(
-                    group.stream(),
-                    TokenScope::Attribute,
-                    verus_namespaces,
-                    violations,
-                );
-                idx += 3;
-                continue;
-            }
-            _ => {}
+        if let Some(advance) =
+            try_scan_attribute_prefix(rest, in_macro_arg, verus_namespaces, violations)
+        {
+            idx += advance;
+            continue;
         }
 
         let before = &tokens[..idx];
@@ -1644,6 +1710,26 @@ fn scan_code_tokens(
         } else {
             TokenScope::TopLevel
         };
+
+        if scope != TokenScope::Attribute
+            && let [TokenTree::Ident(mac_name), TokenTree::Punct(bang), TokenTree::Group(group), ..] =
+                rest
+            && bang.as_char() == '!'
+        {
+            let _ = check_forbidden_ident_token(
+                mac_name,
+                before,
+                after,
+                scope,
+                in_macro_arg,
+                verus_namespaces,
+                violations,
+            );
+            scan_code_tokens(group.stream(), nested_scope, true, verus_namespaces, violations);
+            idx += 3;
+            continue;
+        }
+
         match &tokens[idx] {
             TokenTree::Ident(id) => {
                 if scope != TokenScope::Attribute
@@ -1654,12 +1740,14 @@ fn scan_code_tokens(
                     scan_code_tokens(
                         header_stream,
                         TokenScope::TopLevel,
+                        in_macro_arg,
                         verus_namespaces,
                         violations,
                     );
                     scan_code_tokens(
                         body.stream(),
                         TokenScope::TraitBody,
+                        in_macro_arg,
                         verus_namespaces,
                         violations,
                     );
@@ -1671,13 +1759,20 @@ fn scan_code_tokens(
                     before,
                     after,
                     scope,
+                    in_macro_arg,
                     verus_namespaces,
                     violations,
                 );
                 idx += consumed;
             }
             TokenTree::Group(group) => {
-                scan_code_tokens(group.stream(), nested_scope, verus_namespaces, violations);
+                scan_code_tokens(
+                    group.stream(),
+                    nested_scope,
+                    in_macro_arg,
+                    verus_namespaces,
+                    violations,
+                );
             }
             TokenTree::Punct(_) | TokenTree::Literal(_) => {}
         }
@@ -2513,6 +2608,66 @@ TOTAL                                         600                70    88.33%   
         dir.write("xtask/src/escape.rs", "#![coverage(off)]\nfn f() {}\n")?;
         let err = check_rust_hygiene(&dir.path);
         assert!(err.as_ref().is_err_and(|m| m.contains("coverage(...)")));
+        Ok(())
+    }
+
+    #[test]
+    fn hygiene_catches_macro_forwarded_attributes_without_ordinary_false_positives()
+    -> Result<(), String> {
+        for (label, forwarded_snippet, expected_needle) in [
+            (
+                "macro-forwarded coverage(off)",
+                "macro_rules! mark { ($m:meta) => { #[$m] fn f() {} } } mark!(coverage(off));",
+                "`coverage(...)`",
+            ),
+            (
+                "macro-forwarded core::coverage(off)",
+                "mark!(core::coverage(off));",
+                "`coverage(...)`",
+            ),
+            (
+                "macro-forwarded cfg_attr coverage(off)",
+                "mark!(cfg_attr(coverage, coverage(off)));",
+                "`coverage(...)`",
+            ),
+            (
+                "macro-forwarded verifier::external_body",
+                "mark!(verifier::external_body);",
+                "`verifier::external_body`",
+            ),
+            (
+                "macro-forwarded verifier(external_body)",
+                "mark!(verifier(external_body));",
+                "`verifier::external_body`",
+            ),
+        ] {
+            let violations = find_rust_hygiene_violations(forwarded_snippet)?;
+            assert!(
+                violations.iter().any(|v| v.contains(expected_needle)),
+                "case `{label}` expected violation containing {expected_needle}, got: {violations:?}"
+            );
+        }
+
+        for (label, allowed_snippet) in [
+            ("ordinary call coverage(on)", "fn f(on: bool) { coverage(on); }"),
+            ("ordinary call coverage(off)", "fn f(off: bool) { coverage(off); }"),
+            (
+                "ordinary fn verifier(external: bool)",
+                "fn verifier(external: bool) { let _ = external; }",
+            ),
+            ("ordinary path verifier::external()", "fn f() { verifier::external(); }"),
+            ("macro call coverage(x)", "fn f(x: u8) { assert_eq!(coverage(x), 1); }"),
+            (
+                "macro-body fn verifier(external: bool) and call",
+                "verus! { fn verifier(external: bool) { let _ = external; } fn f() { verifier::external(); } }",
+            ),
+        ] {
+            assert_eq!(
+                find_rust_hygiene_violations(allowed_snippet)?,
+                Vec::<String>::new(),
+                "case `{label}` must not trigger forbidden-attribute diagnostics"
+            );
+        }
         Ok(())
     }
 
