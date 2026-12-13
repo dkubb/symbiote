@@ -850,6 +850,7 @@ fn check_rust_hygiene(repo_root: &Path) -> Result<(), String> {
                 repo_root,
                 &file,
                 true,
+                false,
                 &empty_namespaces,
                 &mut visited,
                 &mut violations,
@@ -885,6 +886,7 @@ fn scan_rust_file_hygiene(
     repo_root: &Path,
     file: &Path,
     require_syn_file: bool,
+    is_path_attr_mod: bool,
     inherited_namespaces: &BTreeSet<String>,
     visited: &mut BTreeSet<PathBuf>,
     violations: &mut Vec<String>,
@@ -917,12 +919,12 @@ fn scan_rust_file_hygiene(
     let mut included = Vec::new();
     let parent_dir = file.parent().unwrap_or_else(|| Path::new(""));
     let manifest_dir = find_crate_manifest_dir(file, repo_root);
-    let (primary_mod_dir, fallback_mod_dir) = rust_module_dirs(file);
+    let (path_attr_dir, submod_dir) = rust_module_dirs(file, is_path_attr_mod);
     let ctx = IncludeScanContext {
         file_dir: parent_dir,
         manifest_dir: manifest_dir.as_deref(),
-        primary_mod_dir: &primary_mod_dir,
-        fallback_mod_dir: fallback_mod_dir.as_deref(),
+        path_attr_dir: &path_attr_dir,
+        submod_dir: &submod_dir,
         in_macro: false,
     };
     collect_included_sources(stream, ctx, &mut included);
@@ -933,6 +935,7 @@ fn scan_rust_file_hygiene(
                     repo_root,
                     &path,
                     false,
+                    is_path_attr_mod,
                     &verus_namespaces,
                     visited,
                     violations,
@@ -944,6 +947,7 @@ fn scan_rust_file_hygiene(
                     repo_root,
                     &path,
                     mod_requires_syn,
+                    true,
                     &empty,
                     visited,
                     violations,
@@ -954,21 +958,22 @@ fn scan_rust_file_hygiene(
     Ok(())
 }
 
-fn rust_module_dirs(file: &Path) -> (PathBuf, Option<PathBuf>) {
+fn rust_module_dirs(file: &Path, is_path_attr_mod: bool) -> (PathBuf, PathBuf) {
     let parent = file.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
     let file_name = file.file_name().and_then(|name| name.to_str()).unwrap_or("");
     let parent_name = parent.file_name().and_then(|name| name.to_str()).unwrap_or("");
-    if matches!(file_name, "lib.rs" | "main.rs" | "mod.rs" | "build.rs")
+    if is_path_attr_mod
+        || matches!(file_name, "lib.rs" | "main.rs" | "mod.rs" | "build.rs")
         || matches!(parent_name, "tests" | "benches" | "examples" | "bin")
     {
-        return (parent, None);
+        return (parent.clone(), parent);
     }
     if let Some(stem) = file.file_stem().and_then(|stem| stem.to_str())
         && !stem.is_empty()
     {
-        return (parent.join(stem), Some(parent));
+        return (parent.clone(), parent.join(stem));
     }
-    (parent, None)
+    (parent.clone(), parent)
 }
 
 fn strip_std_macro_prefix(
@@ -1098,30 +1103,12 @@ fn is_include_macro_invocation(before: &[TokenTree], name: &proc_macro2::Ident) 
     }
 }
 
-fn resolve_mod_path_target(
-    primary_mod_dir: &Path,
-    fallback_mod_dir: Option<&Path>,
-    rel_path: &str,
-) -> PathBuf {
-    let primary = primary_mod_dir.join(rel_path);
-    if primary.exists() {
-        return primary;
-    }
-    if let Some(fallback) = fallback_mod_dir {
-        let alt = fallback.join(rel_path);
-        if alt.exists() {
-            return alt;
-        }
-    }
-    primary
-}
-
 #[derive(Clone, Copy)]
 struct IncludeScanContext<'a> {
     file_dir: &'a Path,
     manifest_dir: Option<&'a Path>,
-    primary_mod_dir: &'a Path,
-    fallback_mod_dir: Option<&'a Path>,
+    path_attr_dir: &'a Path,
+    submod_dir: &'a Path,
     in_macro: bool,
 }
 
@@ -1133,20 +1120,15 @@ fn collect_inline_mod_sources(
     out: &mut Vec<IncludedSource>,
 ) {
     let mod_ident = unraw_ident(mod_name);
-    let inner_primary = pending_mod_paths.last().map_or_else(
-        || ctx.primary_mod_dir.join(&mod_ident),
-        |rel| resolve_mod_path_target(ctx.primary_mod_dir, ctx.fallback_mod_dir, rel),
-    );
-    let inner_fallback = ctx.fallback_mod_dir.map(|fb| match pending_mod_paths.last() {
-        Some(rel) => fb.join(rel),
-        None => fb.join(&mod_ident),
-    });
+    let inner_dir = pending_mod_paths
+        .last()
+        .map_or_else(|| ctx.submod_dir.join(&mod_ident), |rel| ctx.path_attr_dir.join(rel));
     pending_mod_paths.clear();
     let inner_ctx = IncludeScanContext {
         file_dir: ctx.file_dir,
         manifest_dir: ctx.manifest_dir,
-        primary_mod_dir: &inner_primary,
-        fallback_mod_dir: inner_fallback.as_deref(),
+        path_attr_dir: &inner_dir,
+        submod_dir: &inner_dir,
         in_macro: ctx.in_macro,
     };
     collect_included_sources(body.stream(), inner_ctx, out);
@@ -1201,11 +1183,7 @@ fn collect_included_sources(
             {
                 for rel in pending_mod_paths.drain(..) {
                     out.push(IncludedSource::ModPath {
-                        path: resolve_mod_path_target(
-                            ctx.primary_mod_dir,
-                            ctx.fallback_mod_dir,
-                            &rel,
-                        ),
+                        path: ctx.path_attr_dir.join(&rel),
                         require_syn_file: !ctx.in_macro,
                     });
                 }
@@ -2825,6 +2803,36 @@ TOTAL                                         600                70    88.33%   
             err.as_ref()
                 .is_err_and(|m| m.contains("escape.inc") && m.contains("verifier::external_body")),
             "expected verifier::external_body violation in escape.inc, got: {err:?}"
+        );
+
+        // 5. Top-level #[path = "part.inc"] in src/a.rs resolves src/part.inc (not src/a/part.inc),
+        //    while un-attributed inline `mod inner` resolves src/a/inner/leaf.inc.
+        let sibling_precedence = TestTempDir::new("hygiene-mod-path-precedence")?;
+        sibling_precedence.write("crates/demo/src/lib.rs", "pub mod a;\n")?;
+        sibling_precedence
+            .write("crates/demo/src/a.rs", "#[path = \"part.inc\"] pub mod part;\n")?;
+        sibling_precedence.write("crates/demo/src/a/part.inc", "pub fn clean_decoy() {}\n")?;
+        sibling_precedence
+            .write("crates/demo/src/part.inc", "#[coverage(off)]\npub fn bad() {}\n")?;
+        let err = check_rust_hygiene(&sibling_precedence.path);
+        assert!(
+            err.as_ref().is_err_and(|m| m.contains("part.inc") && m.contains("coverage(...)")),
+            "expected src/part.inc violation over src/a/part.inc decoy, got: {err:?}"
+        );
+
+        let inline_submod = TestTempDir::new("hygiene-inline-submod-path")?;
+        inline_submod.write("crates/demo/src/lib.rs", "pub mod a;\n")?;
+        inline_submod.write(
+            "crates/demo/src/a.rs",
+            "pub mod inner { #[path = \"leaf.inc\"] pub mod leaf; }\n",
+        )?;
+        inline_submod.write("crates/demo/src/inner/leaf.inc", "pub fn clean_decoy() {}\n")?;
+        inline_submod
+            .write("crates/demo/src/a/inner/leaf.inc", "#[coverage(off)]\npub fn bad() {}\n")?;
+        let err = check_rust_hygiene(&inline_submod.path);
+        assert!(
+            err.as_ref().is_err_and(|m| m.contains("leaf.inc") && m.contains("coverage(...)")),
+            "expected src/a/inner/leaf.inc violation over src/inner/leaf.inc decoy, got: {err:?}"
         );
 
         Ok(())
