@@ -2159,13 +2159,47 @@ fn path_is_json_schema(path: &syn::Path, scope: &JsonSchemaScope) -> bool {
     false
 }
 
+fn tokens_contain_cfg_ident(stream: TokenStream) -> bool {
+    for tt in stream {
+        match tt {
+            TokenTree::Ident(id) if matches!(unraw_ident(&id).as_str(), "cfg" | "cfg_attr") => {
+                return true;
+            }
+            TokenTree::Group(group) if tokens_contain_cfg_ident(group.stream()) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn meta_has_cfg(meta: &syn::Meta) -> bool {
+    let segs: Vec<String> =
+        meta.path().segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
+    let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    if matches!(seg_refs.as_slice(), ["cfg"] | ["core" | "std", "cfg"]) {
+        return true;
+    }
+    if matches!(seg_refs.as_slice(), ["cfg_attr"] | ["core" | "std", "cfg_attr"])
+        && let syn::Meta::List(list) = meta
+    {
+        let mut iter = list.tokens.clone().into_iter();
+        for tt in &mut iter {
+            if matches!(tt, TokenTree::Punct(ref p) if p.as_char() == ',') {
+                break;
+            }
+        }
+        let rest: TokenStream = iter.collect();
+        let parser = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
+        return match syn::parse::Parser::parse2(parser, rest.clone()) {
+            Ok(nested) => nested.iter().any(meta_has_cfg),
+            Err(_) => tokens_contain_cfg_ident(rest),
+        };
+    }
+    false
+}
+
 fn attrs_have_cfg(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        let segs: Vec<String> =
-            attr.path().segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
-        let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
-        matches!(seg_refs.as_slice(), ["cfg"] | ["core" | "std", "cfg"])
-    })
+    attrs.iter().any(|attr| meta_has_cfg(&attr.meta))
 }
 
 fn impl_has_unconditional_schema_id(item_impl: &syn::ItemImpl) -> bool {
@@ -3586,6 +3620,42 @@ Ignore `[fake](missing.md)`.
         ";
         assert_eq!(
             super::find_generic_json_schema_impl_missing_schema_id(const_generic_ok),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn generic_json_schema_id_ratchet_rejects_cfg_attr_gated_schema_id() {
+        let cfg_attr_bad = "
+            impl<T> schemars::JsonSchema for Wrapper<T> {
+                #[cfg_attr(all(), cfg(any()))]
+                fn schema_id() -> Cow<'static, str> { Cow::Borrowed(\"Wrapper\") }
+            }
+        ";
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(cfg_attr_bad),
+            Ok(Some(2))
+        );
+
+        let nested_cfg_attr_bad = "
+            impl<T> schemars::JsonSchema for Wrapper<T> {
+                #[core::cfg_attr(all(), std::cfg_attr(all(), core::cfg(feature = \"x\")))]
+                fn schema_id() -> Cow<'static, str> { Cow::Borrowed(\"Wrapper\") }
+            }
+        ";
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(nested_cfg_attr_bad),
+            Ok(Some(2))
+        );
+
+        let harmless_cfg_attr_ok = "
+            impl<T> schemars::JsonSchema for Wrapper<T> {
+                #[cfg_attr(test, allow(dead_code))]
+                fn schema_id() -> Cow<'static, str> { Cow::Borrowed(\"Wrapper\") }
+            }
+        ";
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(harmless_cfg_attr_ok),
             Ok(None)
         );
     }
