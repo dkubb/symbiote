@@ -224,7 +224,7 @@ mod tests {
     use alloc::vec;
     use core::str::FromStr;
 
-    #[cfg(feature = "schemars")]
+    #[cfg(any(feature = "serde", feature = "schemars"))]
     use symbiote_petri::GuardTag;
     use symbiote_petri::{InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet};
 
