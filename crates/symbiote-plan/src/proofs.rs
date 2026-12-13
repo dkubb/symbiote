@@ -620,16 +620,31 @@ mod tests {
             #[cfg(feature = "serde")]
             #[test]
             fn serde_round_trips_valid_budgets_and_rejects_missing_task() {
-                let valid = CompiledBudget::try_new(6, 4, 1, 1);
-                assert!(valid.is_ok());
-                if let Ok(budget) = valid {
-                    let encoded = serde_json::to_string(&budget);
-                    assert!(encoded.is_ok());
-                    if let Ok(json) = encoded {
-                        assert_eq!(
-                            serde_json::from_str::<CompiledBudget>(&json).ok(),
-                            Some(budget)
-                        );
+                // Include asymmetric tight-boundary valid JSON fixtures where
+                // `transitions == fork + join + 1` and `fork != join`.
+                for (places, transitions, fork, join) in
+                    [(2, 1, 0, 0), (3, 2, 1, 0), (4, 2, 0, 1), (5, 3, 1, 1), (6, 4, 1, 1)]
+                {
+                    let raw = alloc::format!(
+                        r#"{{"places":{places},"transitions":{transitions},"fork_transitions":{fork},"join_transitions":{join}}}"#
+                    );
+                    let decoded = serde_json::from_str::<CompiledBudget>(&raw);
+                    let expected = CompiledBudget::try_new(places, transitions, fork, join);
+                    assert!(expected.is_ok());
+                    assert_eq!(decoded.ok(), expected.ok());
+                    if let Ok(budget) = expected {
+                        assert_eq!(*budget.places(), places);
+                        assert_eq!(*budget.transitions(), transitions);
+                        assert_eq!(*budget.fork_transitions(), fork);
+                        assert_eq!(*budget.join_transitions(), join);
+                        let encoded = serde_json::to_string(&budget);
+                        assert!(encoded.is_ok());
+                        if let Ok(json) = encoded {
+                            assert_eq!(
+                                serde_json::from_str::<CompiledBudget>(&json).ok(),
+                                Some(budget)
+                            );
+                        }
                     }
                 }
 
@@ -805,7 +820,7 @@ mod proptests {
                 #[test]
                 fn matches_bounds_and_requires_task_transition(
                     places in 0usize..=260,
-                    transitions in 0usize..=260,
+                    transitions in prop_oneof![0usize..=4, 5usize..=260],
                     fork in 0usize..=3,
                     join in 0usize..=3,
                 ) {
@@ -817,6 +832,30 @@ mod proptests {
                     let res = CompiledBudget::try_new(places, transitions, fork, join);
                     prop_assert_eq!(res.is_ok(), expected_ok);
                     if fields_ok && !expected_ok {
+                        prop_assert_eq!(res, Err(CompiledBudgetError::MissingTask));
+                    }
+                }
+
+                #[test]
+                fn enforces_missing_task_boundary_around_fork_plus_join(
+                    places in 2usize..=256,
+                    fork in 0usize..=1,
+                    join in 0usize..=1,
+                    delta in 0usize..=2,
+                ) {
+                    let transitions = (fork + join + delta).max(1);
+                    let res = CompiledBudget::try_new(places, transitions, fork, join);
+                    if transitions > fork + join {
+                        prop_assert!(res.is_ok());
+                        if let Ok(budget) = res {
+                            prop_assert_eq!(*budget.places(), places);
+                            prop_assert_eq!(*budget.transitions(), transitions);
+                            prop_assert_eq!(*budget.fork_transitions(), fork);
+                            prop_assert_eq!(*budget.join_transitions(), join);
+                            prop_assert_eq!(budget.has_fork(), fork == 1);
+                            prop_assert_eq!(budget.has_join(), join == 1);
+                        }
+                    } else {
                         prop_assert_eq!(res, Err(CompiledBudgetError::MissingTask));
                     }
                 }
