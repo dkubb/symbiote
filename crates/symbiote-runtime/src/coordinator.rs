@@ -968,9 +968,9 @@ where
                 self.persisted.apply_and_persist(proposal, &self.contexts).and_then(|outcome| {
                     match outcome {
                         PersistedOutcome::Accepted(accepted) => Ok(accepted),
-                        PersistedOutcome::Refused { refusal: Refusal::CapacityExceeded, .. } => {
-                            Err(RuntimeError::EventLogCapacityExceeded)
-                        }
+                        PersistedOutcome::Refused {
+                            refusal: Refusal::CapacityExceeded, ..
+                        } => Err(RuntimeError::EventLogCapacityExceeded),
                         PersistedOutcome::Refused { id, refusal } => {
                             Err(RuntimeError::Refused { id, refusal })
                         }
@@ -1034,15 +1034,11 @@ where
 
         loop {
             if self.pending_report.is_none()
-                && let Some(polled) =
-                    self.worker.poll_durable_report().map(normalize_worker_report)
+                && let Some(polled) = self.worker.poll_durable_report().map(normalize_worker_report)
             {
-                let durable = self
-                    .worker
-                    .unacknowledged_report()
-                    .map(normalize_worker_report)
-                    .as_ref()
-                    == Some(&polled);
+                let durable =
+                    self.worker.unacknowledged_report().map(normalize_worker_report).as_ref()
+                        == Some(&polled);
                 self.pending_report = Some(polled);
                 self.pending_report_durable = durable;
             }
@@ -1468,9 +1464,7 @@ fn next_phase_for_job_fact(fact: &Fact, target_job: JobId) -> Option<JobPhase> {
         Fact::JobSucceeded { job, .. } if *job == target_job => Some(JobPhase::Succeeded),
         Fact::JobFailed { job, .. } if *job == target_job => Some(JobPhase::Failed),
         Fact::JobCancelled { job, .. } if *job == target_job => Some(JobPhase::Cancelled),
-        Fact::JobRetried { superseded, .. } if *superseded == target_job => {
-            Some(JobPhase::Retried)
-        }
+        Fact::JobRetried { superseded, .. } if *superseded == target_job => Some(JobPhase::Retried),
         _ => None,
     }
 }
@@ -1539,9 +1533,9 @@ fn is_unacknowledged_report_already_persisted<
     let view = persisted.view();
     let accepted = view.event_log().accepted();
     match report {
-        WorkerReport::CancelAcknowledged { job } => accepted.iter().any(|ev| {
-            matches!(ev.payload(), Fact::CancelAcknowledged { job: j, .. } if j == job)
-        }),
+        WorkerReport::CancelAcknowledged { job } => accepted
+            .iter()
+            .any(|ev| matches!(ev.payload(), Fact::CancelAcknowledged { job: j, .. } if j == job)),
         WorkerReport::Succeeded { job, outcome, context_delta, expansion } => {
             accepted.iter().enumerate().any(|(idx, ev)| match ev.payload() {
                 Fact::JobSucceeded {
@@ -1592,9 +1586,9 @@ fn is_unacknowledged_report_already_persisted<
                 _ => false,
             })
         }
-        WorkerReport::Failed { job, reason: FailureKind::Cancelled } => accepted.iter().any(|ev| {
-            matches!(ev.payload(), Fact::JobCancelled { job: j, .. } if j == job)
-        }),
+        WorkerReport::Failed { job, reason: FailureKind::Cancelled } => accepted
+            .iter()
+            .any(|ev| matches!(ev.payload(), Fact::JobCancelled { job: j, .. } if j == job)),
         WorkerReport::Failed { job, reason } => accepted.iter().any(|ev| {
             matches!(
                 ev.payload(),
@@ -1765,7 +1759,12 @@ fn derive_session_binding<Item: Hash>(
 ) -> Option<SessionBinding> {
     for accepted in view.event_log().accepted() {
         if let Fact::SessionStarted {
-            session, workflow, initial_context_id, entry_outcome, run_salt, ..
+            session,
+            workflow,
+            initial_context_id,
+            entry_outcome,
+            run_salt,
+            ..
         } = accepted.payload()
         {
             let initial_context = contexts.get(*initial_context_id)?;
@@ -6155,7 +6154,10 @@ mod tests {
                     )
                     .ok()?;
                     assert!(rec_stale_valid.worker().unacknowledged_report().is_some());
-                    assert_eq!(rec_stale_valid.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                    assert_eq!(
+                        rec_stale_valid.tick().map(|o| o.kind()),
+                        Ok(TickKind::ReportRefused)
+                    );
                     assert_eq!(rec_stale_valid.store().rejected_reasons().len(), 1);
                     Some(())
                 })();
@@ -6172,8 +6174,20 @@ mod tests {
                     let pid_b = PatternId::try_new("pat/b".to_owned()).ok()?;
                     let child_a = sequence(vec![CapabilityId::const_new::<2>()]).ok()?;
                     let child_b = sequence(vec![CapabilityId::const_new::<3>()]).ok()?;
-                    catalog.register(Pattern::new(pid_a.clone(), PatternVersion::const_new::<1>(), child_a)).ok()?;
-                    catalog.register(Pattern::new(pid_b.clone(), PatternVersion::const_new::<1>(), child_b)).ok()?;
+                    catalog
+                        .register(Pattern::new(
+                            pid_a.clone(),
+                            PatternVersion::const_new::<1>(),
+                            child_a,
+                        ))
+                        .ok()?;
+                    catalog
+                        .register(Pattern::new(
+                            pid_b.clone(),
+                            PatternVersion::const_new::<1>(),
+                            child_b,
+                        ))
+                        .ok()?;
 
                     let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
                     let mut coord = Coordinator::new(
@@ -6198,10 +6212,7 @@ mod tests {
                         job: j1,
                         outcome: tag,
                         context_delta: vec!["ok".to_owned()],
-                        expansion: Some(ExpansionProposal::PatternRef {
-                            id: pid_a,
-                            version: None,
-                        }),
+                        expansion: Some(ExpansionProposal::PatternRef { id: pid_a, version: None }),
                     };
                     coord.worker_mut().reports.push_back(succ_a.clone());
                     let mut w_same = coord.worker().clone();
@@ -6226,10 +6237,7 @@ mod tests {
                         job: j1,
                         outcome: tag,
                         context_delta: vec!["ok".to_owned()],
-                        expansion: Some(ExpansionProposal::PatternRef {
-                            id: pid_b,
-                            version: None,
-                        }),
+                        expansion: Some(ExpansionProposal::PatternRef { id: pid_b, version: None }),
                     };
                     w_diff.reports.push_back(succ_b.clone());
                     assert_eq!(w_diff.poll_durable_report(), Some(succ_b));
@@ -6343,8 +6351,10 @@ mod tests {
                     let mut c2 = make_running_durable_session(SessionId::const_new::<70>(), "g")?;
                     c2.worker_mut().reports.push_back(WorkerReport::InDoubt { job: j1 });
                     assert_eq!(c2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                    let ev1 = RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>());
-                    let ev2 = RetrySafetyEvidence::explicit_policy(RetryWitnessId::const_new::<2>());
+                    let ev1 =
+                        RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>());
+                    let ev2 =
+                        RetrySafetyEvidence::explicit_policy(RetryWitnessId::const_new::<2>());
                     c2.worker_mut()
                         .reports
                         .push_back(WorkerReport::RetryEvidence { job: j1, evidence: ev1 });
@@ -6458,7 +6468,146 @@ mod tests {
             }
 
             #[test]
-            fn verify_worker_binding_checks_compatibility_without_consuming_worker() {
+            fn rejects_cross_session_worker_across_recover_worker_mut_and_unstarted_coord() {
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let tag = GuardTag::const_new::<1>();
+                    let j1 = JobId::const_new::<1>();
+
+                    // Exercise both distinct SessionIds (41 vs 42) and equal SessionIds (42 vs 42)
+                    // with different initial Contexts.
+                    for session_a in [SessionId::const_new::<41>(), SessionId::const_new::<42>()] {
+                        let mut a = make_running_durable_session(session_a, "goal-A")?;
+                        a.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                            job: j1,
+                            outcome: tag,
+                            context_delta: vec!["result-A".to_owned()],
+                            expansion: None,
+                        });
+                        assert!(matches!(
+                            a.worker_mut().poll_durable_report(),
+                            Some(WorkerReport::Succeeded { job, .. }) if job == j1
+                        ));
+                        let binding_a = a.session_binding()?;
+                        assert_eq!(a.worker().session_binding(), Some(binding_a));
+
+                        let mut b =
+                            make_running_durable_session(SessionId::const_new::<42>(), "goal-B")?;
+                        drop(b.request_cancel(j1).ok()?);
+                        let binding_b = b.session_binding()?;
+                        assert_ne!(binding_a, binding_b);
+
+                        let foreign_worker = a.worker().clone();
+                        let expected_mismatch = RuntimeError::WorkerSessionMismatch {
+                            expected: Some(binding_b),
+                            actual: binding_a,
+                        };
+                        let mismatch = Coordinator::recover(
+                            b.store().clone(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            foreign_worker.clone(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            b.contexts().clone(),
+                        );
+                        assert_eq!(mismatch.err(), Some(expected_mismatch.clone()));
+
+                        let mut b_rec = Coordinator::recover(
+                            b.store().clone(),
+                            InMemoryPatternCatalog::new(),
+                            DurableMockWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            b.contexts().clone(),
+                        )
+                        .ok()?;
+                        *b_rec.worker_mut() = foreign_worker.clone();
+                        assert_eq!(b_rec.tick(), Err(expected_mismatch.clone()));
+                        assert_eq!(b_rec.request_cancel(j1), Err(expected_mismatch.clone()));
+                        assert_eq!(b_rec.mark_in_doubt(j1), Err(expected_mismatch));
+                        assert!(b_rec.worker().unacked.is_some());
+                        assert_eq!(b_rec.worker().acked, vec![j1]);
+                        assert_eq!(b_rec.worker().cancelled, Vec::new());
+
+                        let mut unstarted = Coordinator::new(
+                            InMemoryEventLogStore::new(),
+                            InMemoryPatternCatalog::new(),
+                            foreign_worker.clone(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::new(),
+                        );
+                        let expected_unstarted = RuntimeError::WorkerSessionMismatch {
+                            expected: None,
+                            actual: binding_a,
+                        };
+                        assert_eq!(unstarted.tick(), Err(expected_unstarted.clone()));
+                        assert_eq!(
+                            unstarted.start_session(
+                                SessionId::const_new::<99>(),
+                                wf.clone(),
+                                Context::empty(),
+                                tag,
+                            ),
+                            Err(expected_unstarted)
+                        );
+
+                        let mut a_rec = Coordinator::recover(
+                            a.store().clone(),
+                            InMemoryPatternCatalog::new(),
+                            foreign_worker,
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            a.contexts().clone(),
+                        )
+                        .ok()?;
+                        assert_eq!(a_rec.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        assert_eq!(a_rec.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+                        assert_eq!(a_rec.worker().acked, vec![j1, j1]);
+                    }
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        type DurableCoord = Coordinator<
+            String,
+            InMemoryEventLogStore,
+            InMemoryPatternCatalog<CapabilityId, GuardTag>,
+            DurableMockWorker,
+            DeterministicEnv,
+        >;
+
+        fn make_running_durable_session(session: SessionId, goal: &str) -> Option<DurableCoord> {
+            let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+            let tag = GuardTag::const_new::<1>();
+            let j1 = JobId::const_new::<1>();
+            let mut coord = Coordinator::new(
+                InMemoryEventLogStore::new(),
+                InMemoryPatternCatalog::new(),
+                DurableMockWorker::default(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            drop(
+                coord
+                    .start_session(session, wf, Context::try_new(vec![goal.to_owned()]).ok()?, tag)
+                    .ok()?,
+            );
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            Some(coord)
+        }
+
+        mod verify_worker_binding {
+            use super::*;
+
+            #[test]
+            fn checks_compatibility_without_consuming_worker() {
                 let checked = (|| -> Option<()> {
                     let a = make_running_durable_session(SessionId::const_new::<80>(), "goal-A")?;
                     let b = make_running_durable_session(SessionId::const_new::<81>(), "goal-B")?;
@@ -6488,9 +6637,13 @@ mod tests {
                 })();
                 assert_eq!(checked, Some(()));
             }
+        }
+
+        mod try_recover_with_context_sink {
+            use super::*;
 
             #[test]
-            fn try_recover_with_context_sink_returns_foreign_worker_without_dropping() {
+            fn returns_foreign_worker_without_dropping() {
                 use std::sync::Arc;
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -6596,39 +6749,48 @@ mod tests {
                 })();
                 assert_eq!(checked, Some(()));
             }
+        }
+
+        mod with_run_salt {
+            use super::*;
+
+            fn start_salted_run(
+                salt: Option<crate::domain::SessionRunSalt>,
+            ) -> Option<DurableCoord> {
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let tag = GuardTag::const_new::<1>();
+                let sid = SessionId::const_new::<1>();
+                let base = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    DurableMockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::new(),
+                );
+                let mut coord = match salt {
+                    Some(s) => base.with_run_salt(s).ok()?,
+                    None => base,
+                };
+                assert_eq!(coord.run_salt(), salt);
+                drop(coord.start_session(sid, wf, Context::empty(), tag).ok()?);
+                Some(coord)
+            }
 
             #[test]
-            fn with_run_salt_disambiguates_identical_independent_runs() {
+            fn disambiguates_identical_independent_runs() {
                 let checked = (|| -> Option<()> {
-                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
-                    let tag = GuardTag::const_new::<1>();
-                    let sid = SessionId::const_new::<1>();
                     let salt_1 = crate::domain::SessionRunSalt::const_new::<1>();
                     let salt_2 = crate::domain::SessionRunSalt::const_new::<2>();
-                    let start_run = |salt: Option<crate::domain::SessionRunSalt>| -> Option<DurableCoord> {
-                        let base = Coordinator::new(
-                            InMemoryEventLogStore::new(),
-                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
-                            DurableMockWorker::default(),
-                            DeterministicEnv::new(),
-                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
-                            ContextStore::new(),
-                        );
-                        let mut coord = match salt {
-                            Some(s) => base.with_run_salt(s).ok()?,
-                            None => base,
-                        };
-                        assert_eq!(coord.run_salt(), salt);
-                        drop(coord.start_session(sid, wf.clone(), Context::empty(), tag).ok()?);
-                        Some(coord)
-                    };
+                    let run_1 = start_salted_run(Some(salt_1))?;
+                    let run_2 = start_salted_run(Some(salt_2))?;
+                    let unsalted = start_salted_run(None)?;
 
-                    let run_1 = start_run(Some(salt_1))?;
-                    let run_2 = start_run(Some(salt_2))?;
-                    let unsalted = start_run(None)?;
-
-                    let (b1, b2, b0) =
-                        (run_1.session_binding()?, run_2.session_binding()?, unsalted.session_binding()?);
+                    let (b1, b2, b0) = (
+                        run_1.session_binding()?,
+                        run_2.session_binding()?,
+                        unsalted.session_binding()?,
+                    );
                     assert_ne!(b1, b2);
                     assert_ne!(b1, b0);
                     assert_ne!(b2, b0);
@@ -6651,7 +6813,10 @@ mod tests {
                             run_1.contexts().clone(),
                         )
                         .err(),
-                        Some(RuntimeError::WorkerSessionMismatch { expected: Some(b1), actual: b0 })
+                        Some(RuntimeError::WorkerSessionMismatch {
+                            expected: Some(b1),
+                            actual: b0,
+                        })
                     );
                     assert_eq!(
                         Coordinator::recover(
@@ -6663,7 +6828,10 @@ mod tests {
                             unsalted.contexts().clone(),
                         )
                         .err(),
-                        Some(RuntimeError::WorkerSessionMismatch { expected: Some(b0), actual: b1 })
+                        Some(RuntimeError::WorkerSessionMismatch {
+                            expected: Some(b0),
+                            actual: b1,
+                        })
                     );
                     assert_eq!(
                         DurableCoord::verify_worker_binding(
@@ -6673,6 +6841,18 @@ mod tests {
                         ),
                         Ok(Some(b1))
                     );
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn rejects_reconfiguration_after_start_and_recovery() {
+                let checked = (|| -> Option<()> {
+                    let salt_1 = crate::domain::SessionRunSalt::const_new::<1>();
+                    let salt_2 = crate::domain::SessionRunSalt::const_new::<2>();
+                    let run_1 = start_salted_run(Some(salt_1))?;
+                    let b1 = run_1.session_binding()?;
                     let rec_1 = Coordinator::recover(
                         run_1.store().clone(),
                         InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
@@ -6696,145 +6876,44 @@ mod tests {
                 })();
                 assert_eq!(checked, Some(()));
             }
+        }
 
-            type DurableCoord = Coordinator<
-                String,
-                InMemoryEventLogStore,
-                InMemoryPatternCatalog<CapabilityId, GuardTag>,
-                DurableMockWorker,
-                DeterministicEnv,
-            >;
-
-            fn make_running_durable_session(
-                session: SessionId,
-                goal: &str,
-            ) -> Option<DurableCoord> {
-                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
-                let tag = GuardTag::const_new::<1>();
-                let j1 = JobId::const_new::<1>();
-                let mut coord = Coordinator::new(
-                    InMemoryEventLogStore::new(),
-                    InMemoryPatternCatalog::new(),
-                    DurableMockWorker::default(),
-                    DeterministicEnv::new(),
-                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
-                    ContextStore::new(),
-                );
-                drop(
-                    coord
-                        .start_session(
-                            session,
-                            wf,
-                            Context::try_new(vec![goal.to_owned()]).ok()?,
-                            tag,
-                        )
-                        .ok()?,
-                );
-                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
-                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                Some(coord)
-            }
+        mod run_salt {
+            use super::*;
 
             #[test]
-            fn rejects_cross_session_worker_across_recover_worker_mut_and_unstarted_coord() {
+            fn reflects_configured_and_recovered_persisted_salt() {
                 let checked = (|| -> Option<()> {
                     let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
                     let tag = GuardTag::const_new::<1>();
-                    let j1 = JobId::const_new::<1>();
+                    let sid = SessionId::const_new::<84>();
+                    let salt = crate::domain::SessionRunSalt::const_new::<99>();
 
-                    // Exercise both distinct SessionIds (41 vs 42) and equal SessionIds (42 vs 42)
-                    // with different initial Contexts.
-                    for session_a in [SessionId::const_new::<41>(), SessionId::const_new::<42>()] {
-                        let mut a = make_running_durable_session(session_a, "goal-A")?;
-                        a.worker_mut().reports.push_back(WorkerReport::Succeeded {
-                            job: j1,
-                            outcome: tag,
-                            context_delta: vec!["result-A".to_owned()],
-                            expansion: None,
-                        });
-                        assert!(matches!(
-                            a.worker_mut().poll_durable_report(),
-                            Some(WorkerReport::Succeeded { job, .. }) if job == j1
-                        ));
-                        let binding_a = a.session_binding()?;
-                        assert_eq!(a.worker().session_binding(), Some(binding_a));
+                    let unsalted = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        DurableMockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::<String>::new(),
+                    );
+                    assert_eq!(unsalted.run_salt(), None);
 
-                        let mut b =
-                            make_running_durable_session(SessionId::const_new::<42>(), "goal-B")?;
-                        drop(b.request_cancel(j1).ok()?);
-                        let binding_b = b.session_binding()?;
-                        assert_ne!(binding_a, binding_b);
+                    let mut salted = unsalted.with_run_salt(salt).ok()?;
+                    assert_eq!(salted.run_salt(), Some(salt));
+                    drop(salted.start_session(sid, wf, Context::empty(), tag).ok()?);
+                    assert_eq!(salted.run_salt(), Some(salt));
 
-                        let foreign_worker = a.worker().clone();
-                        let expected_mismatch = RuntimeError::WorkerSessionMismatch {
-                            expected: Some(binding_b),
-                            actual: binding_a,
-                        };
-                        let mismatch = Coordinator::recover(
-                            b.store().clone(),
-                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
-                            foreign_worker.clone(),
-                            DeterministicEnv::new(),
-                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
-                            b.contexts().clone(),
-                        );
-                        assert_eq!(mismatch.err(), Some(expected_mismatch.clone()));
-
-                        let mut b_rec = Coordinator::recover(
-                            b.store().clone(),
-                            InMemoryPatternCatalog::new(),
-                            DurableMockWorker::default(),
-                            DeterministicEnv::new(),
-                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
-                            b.contexts().clone(),
-                        )
-                        .ok()?;
-                        *b_rec.worker_mut() = foreign_worker.clone();
-                        assert_eq!(b_rec.tick(), Err(expected_mismatch.clone()));
-                        assert_eq!(b_rec.request_cancel(j1), Err(expected_mismatch.clone()));
-                        assert_eq!(b_rec.mark_in_doubt(j1), Err(expected_mismatch));
-                        assert!(b_rec.worker().unacked.is_some());
-                        assert_eq!(b_rec.worker().acked, vec![j1]);
-                        assert_eq!(b_rec.worker().cancelled, Vec::new());
-
-                        let mut unstarted = Coordinator::new(
-                            InMemoryEventLogStore::new(),
-                            InMemoryPatternCatalog::new(),
-                            foreign_worker.clone(),
-                            DeterministicEnv::new(),
-                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
-                            ContextStore::new(),
-                        );
-                        let expected_unstarted = RuntimeError::WorkerSessionMismatch {
-                            expected: None,
-                            actual: binding_a,
-                        };
-                        assert_eq!(unstarted.tick(), Err(expected_unstarted.clone()));
-                        assert_eq!(
-                            unstarted.start_session(
-                                SessionId::const_new::<99>(),
-                                wf.clone(),
-                                Context::empty(),
-                                tag,
-                            ),
-                            Err(expected_unstarted)
-                        );
-
-                        let mut a_rec = Coordinator::recover(
-                            a.store().clone(),
-                            InMemoryPatternCatalog::new(),
-                            foreign_worker,
-                            DeterministicEnv::new(),
-                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
-                            a.contexts().clone(),
-                        )
-                        .ok()?;
-                        assert_eq!(a_rec.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                        assert_eq!(a_rec.tick().map(|o| o.kind()), Ok(TickKind::Completed));
-                        assert_eq!(a_rec.worker().acked, vec![j1, j1]);
-                    }
+                    let recovered = Coordinator::recover(
+                        salted.store().clone(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        salted.worker().clone(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        salted.contexts().clone(),
+                    )
+                    .ok()?;
+                    assert_eq!(recovered.run_salt(), Some(salt));
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));
@@ -8718,6 +8797,7 @@ mod proptests {
             #[derive(Default)]
             struct CancelSpyWorker {
                 cancelled: Vec<JobId>,
+                reports: VecDeque<WorkerReport<u16>>,
             }
 
             impl WorkerPort<u16> for CancelSpyWorker {
@@ -8730,7 +8810,7 @@ mod proptests {
                 }
 
                 fn poll_report(&mut self) -> Option<WorkerReport<u16>> {
-                    None
+                    self.reports.pop_front()
                 }
             }
 
@@ -8821,7 +8901,20 @@ mod proptests {
                         prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                         prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                         if mark_running {
-                            coord.worker_mut().cancelled.clear();
+                            coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                            prop_assert_eq!(
+                                coord.tick().map(|o| o.kind()),
+                                Ok(TickKind::Progressed)
+                            );
+                            prop_assert_eq!(
+                                coord.view().job(j1).map(|r| r.phase),
+                                Some(JobPhase::Running)
+                            );
+                        } else {
+                            prop_assert_eq!(
+                                coord.view().job(j1).map(|r| r.phase),
+                                Some(JobPhase::Submitted)
+                            );
                         }
                         prop_assert!(coord.request_cancel(j1).is_ok());
                         prop_assert_eq!(coord.worker().cancelled.as_slice(), &[j1]);
@@ -8894,6 +8987,14 @@ mod proptests {
                         );
                     }
                 }
+            }
+        }
+
+        mod try_recover_with_context_sink {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(32))]
 
                 #[test]
                 fn distinct_run_salts_separate_identical_restarts_and_preserve_foreign_worker(
@@ -8964,6 +9065,182 @@ mod proptests {
                                 actual,
                             })
                         );
+                    }
+                }
+            }
+        }
+
+        mod verify_worker_binding {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(32))]
+
+                #[test]
+                fn agrees_with_recover_for_any_persisted_run_salt(
+                    salt_a_raw in 1u64..=9_223_372_036_854_775_807,
+                    salt_b_raw in 1u64..=9_223_372_036_854_775_807,
+                ) {
+                    prop_assume!(salt_a_raw != salt_b_raw);
+                    if let (Some(nz_a), Some(nz_b), Ok(wf)) = (
+                        core::num::NonZeroU64::new(salt_a_raw),
+                        core::num::NonZeroU64::new(salt_b_raw),
+                        sequence(vec![CapabilityId::const_new::<1>()]),
+                    ) && let (Ok(salt_a), Ok(salt_b)) = (
+                        crate::domain::SessionRunSalt::try_new(nz_a),
+                        crate::domain::SessionRunSalt::try_new(nz_b),
+                    ) {
+                        type PropCoord = Coordinator<
+                            u16,
+                            InMemoryEventLogStore,
+                            InMemoryPatternCatalog<CapabilityId, GuardTag>,
+                            PropDurableWorker,
+                            DeterministicEnv,
+                        >;
+                        let sid = SessionId::const_new::<1>();
+                        let tag = GuardTag::const_new::<1>();
+                        let Ok(mut a) = Coordinator::new(
+                            InMemoryEventLogStore::new(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            PropDurableWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::<u16>::new(),
+                        )
+                        .with_run_salt(salt_a) else {
+                            prop_assert!(false, "fresh coordinator must accept run salt");
+                            return Ok(());
+                        };
+                        prop_assert!(a.start_session(sid, wf.clone(), Context::empty(), tag).is_ok());
+
+                        let Ok(mut b) = Coordinator::new(
+                            InMemoryEventLogStore::new(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            PropDurableWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::<u16>::new(),
+                        )
+                        .with_run_salt(salt_b) else {
+                            prop_assert!(false, "fresh coordinator must accept run salt");
+                            return Ok(());
+                        };
+                        prop_assert!(b.start_session(sid, wf, Context::empty(), tag).is_ok());
+
+                        let expected_a = a.session_binding();
+                        let expected_b = b.session_binding();
+                        prop_assert_eq!(
+                            PropCoord::verify_worker_binding(a.store(), a.contexts(), a.worker()),
+                            Ok(expected_a)
+                        );
+                        prop_assert_eq!(
+                            PropCoord::verify_worker_binding(b.store(), b.contexts(), a.worker())
+                                .err(),
+                            expected_a.map(|actual| RuntimeError::WorkerSessionMismatch {
+                                expected: expected_b,
+                                actual,
+                            })
+                        );
+                    }
+                }
+            }
+        }
+
+        mod with_run_salt {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(32))]
+
+                #[test]
+                fn rejects_post_start_salt_change_for_any_salt_pair(
+                    salt_a_raw in 1u64..=9_223_372_036_854_775_807,
+                    salt_b_raw in 1u64..=9_223_372_036_854_775_807,
+                ) {
+                    if let (Some(nz_a), Some(nz_b), Ok(wf)) = (
+                        core::num::NonZeroU64::new(salt_a_raw),
+                        core::num::NonZeroU64::new(salt_b_raw),
+                        sequence(vec![CapabilityId::const_new::<1>()]),
+                    ) && let (Ok(salt_a), Ok(salt_b)) = (
+                        crate::domain::SessionRunSalt::try_new(nz_a),
+                        crate::domain::SessionRunSalt::try_new(nz_b),
+                    ) {
+                        let Ok(mut coord) = Coordinator::new(
+                            InMemoryEventLogStore::new(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            PropDurableWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::<u16>::new(),
+                        )
+                        .with_run_salt(salt_a) else {
+                            prop_assert!(false, "fresh coordinator must accept run salt");
+                            return Ok(());
+                        };
+                        prop_assert_eq!(coord.run_salt(), Some(salt_a));
+                        prop_assert!(coord
+                            .start_session(
+                                SessionId::const_new::<1>(),
+                                wf,
+                                Context::empty(),
+                                GuardTag::const_new::<1>(),
+                            )
+                            .is_ok());
+                        prop_assert_eq!(
+                            coord.with_run_salt(salt_b).err(),
+                            Some(RuntimeError::Kernel(
+                                symbiote_kernel::KernelError::SessionAlreadyStarted,
+                            ))
+                        );
+                    }
+                }
+            }
+        }
+
+        mod run_salt {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(32))]
+
+                #[test]
+                fn round_trips_persisted_salt_through_recovery(
+                    salt_raw in 1u64..=9_223_372_036_854_775_807,
+                ) {
+                    if let (Some(nz), Ok(wf)) = (
+                        core::num::NonZeroU64::new(salt_raw),
+                        sequence(vec![CapabilityId::const_new::<1>()]),
+                    ) && let Ok(salt) = crate::domain::SessionRunSalt::try_new(nz)
+                    {
+                        let Ok(mut coord) = Coordinator::new(
+                            InMemoryEventLogStore::new(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            PropDurableWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::<u16>::new(),
+                        )
+                        .with_run_salt(salt) else {
+                            prop_assert!(false, "fresh coordinator must accept run salt");
+                            return Ok(());
+                        };
+                        prop_assert!(coord
+                            .start_session(
+                                SessionId::const_new::<1>(),
+                                wf,
+                                Context::empty(),
+                                GuardTag::const_new::<1>(),
+                            )
+                            .is_ok());
+                        let recovered = Coordinator::recover(
+                            coord.store().clone(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            coord.worker().clone(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            coord.contexts().clone(),
+                        );
+                        prop_assert_eq!(recovered.ok().and_then(|c| c.run_salt()), Some(salt));
                     }
                 }
             }
