@@ -4318,9 +4318,8 @@ fn kernel_18_cancel_requested_forbids_retry_and_preserves_reconcile_cancel() -> 
     d.ok(Command::SubmitJob { job: j1, deadline_epoch_ms: None })?;
     d.ok(Command::RequestCancel { job: j1 })?;
     let in_doubt = d.ok(Command::MarkInDoubt { job: j1 })?;
-    let evid = d.ok(Command::RecordRetryEvidence { job: j1, evidence })?;
     assert_eq!(
-        d.reject(Command::RetryJob { superseded: j1, replacement: j2, evidence_event: evid.id() })?,
+        d.reject(Command::RecordRetryEvidence { job: j1, evidence })?,
         Refusal::DomainRejected(KernelError::CancelRequestedForbidsRetry(j1))
     );
     assert_eq!(d.state.view().job(j2), None);
@@ -4329,29 +4328,29 @@ fn kernel_18_cancel_requested_forbids_retry_and_preserves_reconcile_cancel() -> 
         Some((JobPhase::InDoubt, true))
     );
 
-    // Tampered Fact::JobRetried superseding a CancelRequested Job fails ExecutionState::replay.
-    let mut tampered = d.state.event_log().accepted().to_vec();
-    let mut replay_log = symbiote_event_log::EventLog::new();
-    for acc in &tampered {
-        drop(replay_log.restore_accepted(acc.id(), acc.payload().clone())?);
-    }
-    let forged = replay_log.admit(
-        Proposal::new(
-            ev(1, 999)?,
-            Fact::JobRetried {
-                superseded: j1,
-                replacement: j2,
-                evidence_event: evid.id(),
-                causes: vec![evid.id(), in_doubt.id()],
-            },
-        ),
-        |_, _| Ok::<(), core::convert::Infallible>(()),
+    let assert_tampered_replay_rejected =
+        |base: &[Accepted<Fact>], id: EventId, fact: Fact| -> TestResult {
+            let mut tampered = base.to_vec();
+            let mut replay_log = symbiote_event_log::EventLog::new();
+            for acc in &tampered {
+                drop(replay_log.restore_accepted(acc.id(), acc.payload().clone())?);
+            }
+            let forged = replay_log
+                .admit(Proposal::new(id, fact), |_, _| Ok::<(), core::convert::Infallible>(()))?;
+            tampered.push(forged);
+            assert_eq!(
+                ExecutionState::replay(&tampered),
+                Err(KernelError::CancelRequestedForbidsRetry(j1))
+            );
+            Ok(())
+        };
+
+    // Tampered Fact::RetryEvidenceRecorded on a CancelRequested Job fails ExecutionState::replay.
+    assert_tampered_replay_rejected(
+        d.state.event_log().accepted(),
+        ev(1, 998)?,
+        Fact::RetryEvidenceRecorded { job: j1, evidence, causes: vec![in_doubt.id()] },
     )?;
-    tampered.push(forged);
-    assert_eq!(
-        ExecutionState::replay(&tampered),
-        Err(KernelError::CancelRequestedForbidsRetry(j1))
-    );
 
     // ReconcileRunning preserves cancel_requested so AcknowledgeCancel + Cancelled complete cleanly.
     d.ok(Command::ReconcileRunning { job: j1 })?;
@@ -4383,7 +4382,7 @@ fn kernel_18_cancel_requested_forbids_retry_and_preserves_reconcile_cancel() -> 
     let prior_evid = d2.ok(Command::RecordRetryEvidence { job: j1, evidence })?;
     d2.ok(Command::ReconcileRunning { job: j1 })?;
     d2.ok(Command::RequestCancel { job: j1 })?;
-    d2.ok(Command::MarkInDoubt { job: j1 })?;
+    let in_doubt_2 = d2.ok(Command::MarkInDoubt { job: j1 })?;
     assert_eq!(
         d2.reject(Command::RetryJob {
             superseded: j1,
@@ -4393,6 +4392,16 @@ fn kernel_18_cancel_requested_forbids_retry_and_preserves_reconcile_cancel() -> 
         Refusal::DomainRejected(KernelError::CancelRequestedForbidsRetry(j1))
     );
     assert_eq!(d2.state.view().job(j2), None);
+    assert_tampered_replay_rejected(
+        d2.state.event_log().accepted(),
+        ev(1, 999)?,
+        Fact::JobRetried {
+            superseded: j1,
+            replacement: j2,
+            evidence_event: prior_evid.id(),
+            causes: vec![prior_evid.id(), in_doubt_2.id()],
+        },
+    )?;
     Ok(())
 }
 

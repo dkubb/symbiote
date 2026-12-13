@@ -1016,6 +1016,9 @@ impl ExecutionState {
         if job_state.record.phase != JobPhase::InDoubt {
             return Err(KernelError::InvalidPhaseTransition { job, phase: job_state.record.phase });
         }
+        if job_state.record.cancel_requested {
+            return Err(KernelError::CancelRequestedForbidsRetry(job));
+        }
         let mut raw_causes = Vec::with_capacity(2);
         raw_causes.extend(job_state.in_doubt_event);
         raw_causes.push(job_state.latest_event);
