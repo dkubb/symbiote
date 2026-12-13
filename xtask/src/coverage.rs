@@ -884,4 +884,271 @@ mod tests {
         let covered_gt_count = sample_json((10, 11, 0), (5, 5), (5, 5), (0, 0, 0));
         assert!(parse_llvm_cov_totals(&covered_gt_count).is_err());
     }
+
+    #[cfg(unix)]
+    mod subprocess_tests {
+        use std::ffi::{OsStr, OsString};
+        use std::fs;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::super::run_with_cargo;
+        use super::sample_json;
+
+        static TEST_TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+        struct TestTempDir {
+            path: PathBuf,
+        }
+
+        impl TestTempDir {
+            fn new(prefix: &str) -> Result<Self, String> {
+                let base = std::env::temp_dir();
+                let pid = std::process::id();
+                for _ in 0..64 {
+                    let seq = TEST_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                    let candidate = base.join(format!("symbiote-cov-{prefix}-{pid}-{seq}"));
+                    match fs::create_dir(&candidate) {
+                        Ok(()) => return Ok(Self { path: candidate }),
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(err) => {
+                            return Err(format!(
+                                "failed to create temp dir `{}`: {err}",
+                                candidate.display()
+                            ));
+                        }
+                    }
+                }
+                Err(format!("exhausted temp dir candidates for `{prefix}`"))
+            }
+
+            fn write_file(&self, rel: &str, content: &str) -> Result<PathBuf, String> {
+                let target = self.path.join(rel);
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|err| format!("failed to create `{}`: {err}", parent.display()))?;
+                }
+                fs::write(&target, content)
+                    .map_err(|err| format!("failed to write `{}`: {err}", target.display()))?;
+                Ok(target)
+            }
+        }
+
+        impl Drop for TestTempDir {
+            fn drop(&mut self) {
+                drop(fs::remove_dir_all(&self.path));
+            }
+        }
+
+        fn install_fake_cargo(
+            dir: &TestTempDir,
+            json_payload: &str,
+        ) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf), String> {
+            let repo_dir = dir.path.join("repo");
+            fs::create_dir_all(&repo_dir)
+                .map_err(|err| format!("failed to create `{}`: {err}", repo_dir.display()))?;
+            let log_path = dir.path.join("invocations.log");
+            let json_path = dir.write_file("report.json", json_payload)?;
+            let script = "\
+#!/bin/sh
+printf '%s|%s\\n' \"$RUSTUP_TOOLCHAIN\" \"$*\" >> \"$FAKE_CARGO_LOG\"
+case \"$2\" in
+  clean)
+    if [ \"$FAKE_CARGO_MODE\" = \"fail-clean\" ]; then
+      printf 'simulated clean failure\\n' >&2
+      exit 7
+    fi
+    exit 0
+    ;;
+  report)
+    printf 'warning: noisy stderr that must stay separate from stdout\\n' >&2
+    if [ \"$FAKE_CARGO_MODE\" = \"fail-report\" ]; then
+      cat \"$FAKE_CARGO_JSON_FILE\"
+      exit 9
+    fi
+    if [ \"$FAKE_CARGO_MODE\" = \"non-utf8-report\" ]; then
+      printf '\\377\\376\\n'
+      exit 0
+    fi
+    cat \"$FAKE_CARGO_JSON_FILE\"
+    exit 0
+    ;;
+  *)
+    if [ \"$FAKE_CARGO_MODE\" = \"fail-test\" ]; then
+      printf 'simulated test failure\\n' >&2
+      exit 8
+    fi
+    exit 0
+    ;;
+esac
+";
+            let cargo_path = dir.write_file("bin/fake-cargo", script)?;
+            fs::set_permissions(&cargo_path, fs::Permissions::from_mode(0o755))
+                .map_err(|err| format!("failed to chmod `{}`: {err}", cargo_path.display()))?;
+            Ok((repo_dir, cargo_path, log_path, json_path))
+        }
+
+        fn base_envs(log_path: &Path, json_path: &Path, mode: &str) -> Vec<(OsString, OsString)> {
+            vec![
+                (OsString::from("FAKE_CARGO_LOG"), log_path.as_os_str().to_os_string()),
+                (OsString::from("FAKE_CARGO_JSON_FILE"), json_path.as_os_str().to_os_string()),
+                (OsString::from("FAKE_CARGO_MODE"), OsString::from(mode)),
+            ]
+        }
+
+        #[test]
+        fn executes_stages_in_order_and_separates_report_stdout_from_stderr() -> Result<(), String>
+        {
+            let dir = TestTempDir::new("order-stderr")?;
+            let full_json = sample_json((200, 200, 0), (30, 30), (150, 150), (24, 24, 0));
+            let (repo_dir, cargo_path, log_path, json_path) = install_fake_cargo(&dir, &full_json)?;
+            let envs = base_envs(&log_path, &json_path, "ok");
+
+            let mut out = Vec::new();
+            let result = run_with_cargo(
+                &repo_dir,
+                &[],
+                Some(OsStr::new("nightly-2026-12-10")),
+                cargo_path.as_os_str(),
+                &envs,
+                &mut out,
+            );
+            assert_eq!(result, Ok(()));
+
+            let rendered = String::from_utf8(out)
+                .map_err(|err| format!("report output was not UTF-8: {err}"))?;
+            assert!(rendered.contains("mode=strict"));
+            assert!(rendered.contains("toolchain=nightly-2026-12-10"));
+            assert!(rendered.contains("100.00%"));
+            assert!(!rendered.contains("noisy stderr"));
+
+            let log = fs::read_to_string(&log_path)
+                .map_err(|err| format!("failed to read `{}`: {err}", log_path.display()))?;
+            let lines: Vec<&str> = log.lines().collect();
+            assert_eq!(
+                lines,
+                vec![
+                    "nightly-2026-12-10|llvm-cov clean --workspace",
+                    "nightly-2026-12-10|llvm-cov --workspace --all-targets --branch --no-report",
+                    "nightly-2026-12-10|llvm-cov report --json --summary-only",
+                ]
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn propagates_nonzero_stage_exits_and_rejects_non_utf8_report_stdout() -> Result<(), String>
+        {
+            let full_json = sample_json((100, 100, 0), (20, 20), (80, 80), (12, 12, 0));
+
+            for (mode, expected_invocations, expected_err) in [
+                ("fail-clean", 1usize, "exited with"),
+                ("fail-test", 2usize, "exited with"),
+                ("fail-report", 3usize, "exited with"),
+                ("non-utf8-report", 3usize, "non-UTF-8"),
+            ] {
+                let dir = TestTempDir::new(mode)?;
+                let (repo_dir, cargo_path, log_path, json_path) =
+                    install_fake_cargo(&dir, &full_json)?;
+                let envs = base_envs(&log_path, &json_path, mode);
+
+                let mut out = Vec::new();
+                let result =
+                    run_with_cargo(&repo_dir, &[], None, cargo_path.as_os_str(), &envs, &mut out);
+                assert!(
+                    result.as_ref().is_err_and(|msg| msg.contains(expected_err)),
+                    "mode `{mode}` expected error containing `{expected_err}`, got: {result:?}"
+                );
+                assert!(
+                    out.is_empty(),
+                    "mode `{mode}` must not emit a coverage report after failure"
+                );
+
+                let log = fs::read_to_string(&log_path)
+                    .map_err(|err| format!("failed to read `{}`: {err}", log_path.display()))?;
+                assert_eq!(
+                    log.lines().count(),
+                    expected_invocations,
+                    "mode `{mode}` ran unexpected number of stages: {log}"
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn succeeds_without_temp_files_under_relative_non_unicode_and_missing_tmpdir()
+        -> Result<(), String> {
+            let full_json = sample_json((100, 100, 0), (20, 20), (80, 80), (12, 12, 0));
+            let tmpdir_cases: [(&str, OsString); 3] = [
+                ("relative-dot", OsString::from(".")),
+                ("non-unicode", OsStr::from_bytes(b"bad-\xff-tmpdir").to_os_string()),
+                ("nonexistent", OsString::from("/nonexistent-symbiote-coverage-tmpdir")),
+            ];
+
+            for (label, tmpdir_val) in tmpdir_cases {
+                let dir = TestTempDir::new(label)?;
+                let (repo_dir, cargo_path, log_path, json_path) =
+                    install_fake_cargo(&dir, &full_json)?;
+                let mut envs = base_envs(&log_path, &json_path, "ok");
+                envs.push((OsString::from("TMPDIR"), tmpdir_val));
+
+                let mut out = Vec::new();
+                let result =
+                    run_with_cargo(&repo_dir, &[], None, cargo_path.as_os_str(), &envs, &mut out);
+                assert_eq!(result, Ok(()), "TMPDIR case `{label}` should succeed");
+
+                let leftover: Vec<PathBuf> = fs::read_dir(&repo_dir)
+                    .map_err(|err| format!("failed to read `{}`: {err}", repo_dir.display()))?
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .collect();
+                assert!(
+                    leftover.is_empty(),
+                    "TMPDIR case `{label}` must not create files in repo_root: {leftover:?}"
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn enforces_strict_and_report_only_gates_end_to_end() -> Result<(), String> {
+            let dir = TestTempDir::new("gate-modes")?;
+            let missed_json = sample_json((100, 100, 0), (20, 20), (80, 80), (12, 11, 1));
+            let (repo_dir, cargo_path, log_path, json_path) =
+                install_fake_cargo(&dir, &missed_json)?;
+            let envs = base_envs(&log_path, &json_path, "ok");
+
+            let mut strict_out = Vec::new();
+            let strict_res = run_with_cargo(
+                &repo_dir,
+                &[],
+                None,
+                cargo_path.as_os_str(),
+                &envs,
+                &mut strict_out,
+            );
+            assert!(
+                strict_res
+                    .as_ref()
+                    .is_err_and(|msg| msg.contains("branches") && msg.contains("1 missed")),
+                "expected strict mode branch-miss failure, got: {strict_res:?}"
+            );
+            assert!(String::from_utf8_lossy(&strict_out).contains("mode=strict"));
+
+            let mut report_out = Vec::new();
+            let report_res = run_with_cargo(
+                &repo_dir,
+                &["--report-only".to_owned()],
+                None,
+                cargo_path.as_os_str(),
+                &envs,
+                &mut report_out,
+            );
+            assert_eq!(report_res, Ok(()));
+            assert!(String::from_utf8_lossy(&report_out).contains("mode=report-only"));
+            Ok(())
+        }
+    }
 }
