@@ -606,17 +606,72 @@ fn is_python_extension(path: &Path) -> bool {
     })
 }
 
-fn strip_matching_quotes(token: &str) -> &str {
-    token
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| token.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-        .unwrap_or(token)
+fn tokenize_shebang_args(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    for ch in line.chars() {
+        if escaped {
+            current.push(ch);
+            in_token = true;
+            escaped = false;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\\' => {
+                escaped = true;
+                in_token = true;
+            }
+            '\'' => {
+                in_single = true;
+                in_token = true;
+            }
+            '"' => {
+                in_double = true;
+                in_token = true;
+            }
+            c if c.is_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            _ => {
+                current.push(ch);
+                in_token = true;
+            }
+        }
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    tokens
 }
 
 fn is_python_program(token: &str) -> bool {
-    let unquoted = strip_matching_quotes(token);
-    let base = unquoted.rsplit(['/', '\\']).next().unwrap_or(unquoted).to_ascii_lowercase();
+    let base = token.rsplit(['/', '\\']).next().unwrap_or(token).to_ascii_lowercase();
     if let Some(suffix) = base.strip_prefix("python") {
         return suffix.is_empty() || suffix.bytes().all(|b| b.is_ascii_digit() || b == b'.');
     }
@@ -626,6 +681,57 @@ fn is_python_program(token: &str) -> bool {
     false
 }
 
+fn extract_shebang_command(tokens: &[String]) -> Option<(&str, &[String])> {
+    let (first, rest) = tokens.split_first()?;
+    let first_base = first.rsplit(['/', '\\']).next().unwrap_or(first);
+    if !first_base.eq_ignore_ascii_case("env") {
+        return Some((first.as_str(), rest));
+    }
+
+    let mut skip_next = false;
+    let mut end_of_opts = false;
+    for (idx, token) in rest.iter().enumerate() {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if !end_of_opts {
+            if token == "--" {
+                end_of_opts = true;
+                continue;
+            }
+            if matches!(token.as_str(), "-u" | "--unset" | "-C" | "--chdir" | "-a" | "--argv0") {
+                skip_next = true;
+                continue;
+            }
+            if let Some(after_s) = token.strip_prefix("-S")
+                && !after_s.is_empty()
+            {
+                if matches!(after_s, "-u" | "--unset" | "-C" | "--chdir" | "-a" | "--argv0") {
+                    skip_next = true;
+                    continue;
+                }
+                if after_s == "--" {
+                    end_of_opts = true;
+                    continue;
+                }
+                if !after_s.starts_with('-') && !after_s.contains('=') {
+                    return Some((after_s, &rest[idx + 1..]));
+                }
+                continue;
+            }
+            if token.starts_with('-') {
+                continue;
+            }
+        }
+        if token.contains('=') || token.is_empty() {
+            continue;
+        }
+        return Some((token.as_str(), &rest[idx + 1..]));
+    }
+    None
+}
+
 fn has_python_shebang(prefix: &[u8]) -> bool {
     if !prefix.starts_with(b"#!") || prefix.starts_with(b"#![") {
         return false;
@@ -633,44 +739,11 @@ fn has_python_shebang(prefix: &[u8]) -> bool {
     let first_line_end =
         prefix.iter().position(|&b| b == b'\n' || b == b'\r').unwrap_or(prefix.len());
     let first_line = String::from_utf8_lossy(&prefix[2..first_line_end]);
-    let mut parts = first_line.split_whitespace();
-    let Some(raw_first) = parts.next() else {
+    let tokens = tokenize_shebang_args(&first_line);
+    let Some((cmd, _args)) = extract_shebang_command(&tokens) else {
         return false;
     };
-    let first = strip_matching_quotes(raw_first);
-    if is_python_program(first) {
-        return true;
-    }
-    let first_base = first.rsplit(['/', '\\']).next().unwrap_or(first);
-    if !first_base.eq_ignore_ascii_case("env") {
-        return false;
-    }
-    let mut skip_next = false;
-    for raw_token in parts {
-        let token = strip_matching_quotes(raw_token);
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        if matches!(token, "-u" | "--unset" | "-C" | "--chdir") {
-            skip_next = true;
-            continue;
-        }
-        if let Some(after_s) = token.strip_prefix("-S")
-            && !after_s.is_empty()
-        {
-            let prog = strip_matching_quotes(after_s);
-            if !prog.starts_with('-') && !prog.contains('=') {
-                return is_python_program(prog);
-            }
-            continue;
-        }
-        if token.starts_with('-') || token.contains('=') {
-            continue;
-        }
-        return is_python_program(token);
-    }
-    false
+    is_python_program(cmd)
 }
 
 fn file_has_python_shebang(path: &Path) -> Result<bool, String> {
@@ -2721,6 +2794,10 @@ TOTAL                                         600                70    88.33%   
             b"#!/usr/bin/env -S 'python3.12' -u\n".as_slice(),
             b"#!/usr/bin/env -S \"/usr/bin/python3\" -u\n".as_slice(),
             b"#!/usr/bin/env -S \"FOO=1\" \"python3\"\n".as_slice(),
+            b"#!/usr/bin/env -S FOO=\"one two\" \"python3\" -u\n".as_slice(),
+            b"#!/usr/bin/env -S FOO='one two' 'python3.12' -u\n".as_slice(),
+            b"#!/usr/bin/env -S FOO=one\\ two python3\n".as_slice(),
+            b"#!/usr/bin/env -SFOO=\"one two\" python3\n".as_slice(),
             b"#!/usr/bin/env -Spython3\n".as_slice(),
             b"#!/usr/bin/env -u PYTHONPATH FOO=1 python3\n".as_slice(),
             b"#!/usr/bin/python\n".as_slice(),
@@ -2738,6 +2815,8 @@ TOTAL                                         600                70    88.33%   
         for ok in [
             b"#!/usr/bin/env bash\necho hi\n".as_slice(),
             b"#!/usr/bin/env -S \"bash\" -u\n".as_slice(),
+            b"#!/usr/bin/env -S FOO=\"one two\" \"bash\" -u\n".as_slice(),
+            b"#!/usr/bin/env -S FOO=\"python3\" bash\n".as_slice(),
             b"#!/bin/sh\necho python3\n".as_slice(),
             b"#![forbid(unsafe_code)]\n".as_slice(),
             b"#!/usr/bin/env pythonic-tool\n".as_slice(),
