@@ -466,6 +466,13 @@ pub enum KernelError {
         /// Missing or mismatched evidence `EventId`.
         evidence_event: EventId,
     },
+    /// `RecordRetryEvidence` exceeded the bounded per-job cap (`MAX_RETRY_EVIDENCE_PER_JOB`).
+    RetryEvidenceLimitExceeded {
+        /// Target `JobId`.
+        job: JobId,
+        /// Maximum permitted accepted retry-evidence records for one `Job`.
+        max: usize,
+    },
     /// An active `CancelRequested` signal forbids retrying this `Job`.
     CancelRequestedForbidsRetry(JobId),
     /// `RecordLateNotification` requires a `Retried`, `Failed`, or `Cancelled` predecessor `Job`.
@@ -569,6 +576,9 @@ impl fmt::Display for KernelError {
             }
             Self::RetryEvidenceNotFound { job, evidence_event } => {
                 fmt_retry_evidence_not_found(f, *job, *evidence_event)
+            }
+            Self::RetryEvidenceLimitExceeded { job, max } => {
+                write!(f, "retry evidence limit ({max}) exceeded for job {}", job.as_u64())
             }
             Self::CancelRequestedForbidsRetry(job) => {
                 write!(f, "active cancellation request forbids retry for job {}", job.as_u64())
@@ -831,10 +841,12 @@ mod tests {
     #[cfg(feature = "serde")]
     use super::Command;
     use super::{Fact, KernelError};
+    #[cfg(feature = "serde")]
+    use crate::domain::SessionRunSalt;
     use crate::domain::{
         CapabilityId, CompositeEntryRejectionReason, FailureKind, INITIAL_REVISION_ID, JobId,
         JobPhase, KernelToken, ROOT_SCOPE_ID, RetrySafetyEvidence, RetryWitnessId, RevisionId,
-        SessionId, SessionRunSalt, SpliceRejectionReason,
+        SessionId, SpliceRejectionReason,
     };
 
     fn sample_facts_for_causes(
@@ -992,6 +1004,10 @@ mod tests {
                     reason: FailureKind::CapabilityError,
                 },
                 KernelError::RetryEvidenceNotFound { job, evidence_event: e1 },
+                KernelError::RetryEvidenceLimitExceeded {
+                    job,
+                    max: crate::domain::MAX_RETRY_EVIDENCE_PER_JOB,
+                },
                 KernelError::CancelRequestedForbidsRetry(job),
                 KernelError::LateNotificationRequiresTerminalPredecessor {
                     job,

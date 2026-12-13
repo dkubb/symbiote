@@ -6,8 +6,8 @@ use symbiote_petri::GuardTag;
 use vstd::prelude::{Seq, SpecNeg, View, int};
 
 use crate::domain::{
-    ExpansionState, FailureKind, JobPhase, LateNotificationCount, RevisionId, ScopeOutputState,
-    SpliceAdmissibility,
+    ExpansionState, FailureKind, JobPhase, LateNotificationCount, RetryEvidenceCount, RevisionId,
+    ScopeOutputState, SpliceAdmissibility,
 };
 
 const _: () = assert!(KERNEL_MAX_CONTEXT_ITEMS == MAX_CONTEXT_ITEMS);
@@ -516,6 +516,80 @@ verin::verus! {
             !recorded_count.spec_can_record(),
         ensures
             !spec_valid_late_notification(phase, recorded_count),
+    {
+    }
+
+    /// Canonical specification of bounded per-job retry-safety evidence admission.
+    pub open spec fn spec_valid_retry_evidence(
+        phase: JobPhase,
+        cancel_requested: bool,
+        recorded_count: RetryEvidenceCount,
+    ) -> bool {
+        matches!(phase, JobPhase::InDoubt) && !cancel_requested && recorded_count.spec_can_record()
+    }
+
+    /// Check whether a `Job` in `phase` with `cancel_requested` and `recorded_count`
+    /// evidence records may record one more durable `RetryEvidenceRecorded` fact,
+    /// returning the incremented count when valid.
+    #[inline]
+    #[must_use]
+    pub fn check_retry_evidence_allowed(
+        phase: JobPhase,
+        cancel_requested: bool,
+        recorded_count: RetryEvidenceCount,
+    ) -> (out: Option<RetryEvidenceCount>)
+        ensures
+            spec_valid_retry_evidence(phase, cancel_requested, recorded_count) <==> out is Some,
+            out matches Some(next) ==> (
+                matches!(phase, JobPhase::InDoubt)
+                    && !cancel_requested
+                    && next@ == recorded_count@ + 1
+                    && next@ <= 16
+            ),
+            !matches!(phase, JobPhase::InDoubt) ==> out is None,
+            cancel_requested ==> out is None,
+            !recorded_count.spec_can_record() ==> out is None,
+    {
+        if matches!(phase, JobPhase::InDoubt) && !cancel_requested {
+            recorded_count.increment()
+        } else {
+            None
+        }
+    }
+
+    /// Prove that non-`InDoubt` phases forbid recording retry-safety evidence.
+    pub proof fn retry_evidence_requires_in_doubt(
+        phase: JobPhase,
+        cancel_requested: bool,
+        recorded_count: RetryEvidenceCount,
+    )
+        requires
+            !matches!(phase, JobPhase::InDoubt),
+        ensures
+            !spec_valid_retry_evidence(phase, cancel_requested, recorded_count),
+    {
+    }
+
+    /// Prove that an active `CancelRequested` signal forbids recording retry-safety evidence.
+    pub proof fn retry_evidence_forbids_cancel_requested(
+        phase: JobPhase,
+        recorded_count: RetryEvidenceCount,
+    )
+        ensures
+            !spec_valid_retry_evidence(phase, true, recorded_count),
+    {
+    }
+
+    /// Prove that reaching `RetryEvidenceCount::MAX` (`16`) forbids additional evidence records.
+    pub proof fn retry_evidence_respects_per_job_bound(
+        phase: JobPhase,
+        cancel_requested: bool,
+        recorded_count: RetryEvidenceCount,
+    )
+        requires
+            !recorded_count.spec_can_record(),
+        ensures
+            !spec_valid_retry_evidence(phase, cancel_requested, recorded_count),
     {
     }
 
@@ -1496,6 +1570,43 @@ mod tests {
             assert_eq!(check_late_notification_allowed(phase, LateNotificationCount::ZERO), None);
         }
     }
+
+    mod check_retry_evidence_allowed {
+        use super::super::check_retry_evidence_allowed;
+        use crate::domain::{JobPhase, RetryEvidenceCount};
+
+        #[test]
+        fn enforces_in_doubt_cancel_and_per_job_cap() {
+            assert_eq!(
+                check_retry_evidence_allowed(JobPhase::InDoubt, false, RetryEvidenceCount::ZERO)
+                    .map(RetryEvidenceCount::as_u8),
+                Some(1)
+            );
+            assert_eq!(
+                check_retry_evidence_allowed(JobPhase::InDoubt, false, RetryEvidenceCount::MAX),
+                None
+            );
+            assert_eq!(
+                check_retry_evidence_allowed(JobPhase::InDoubt, true, RetryEvidenceCount::ZERO),
+                None
+            );
+            for phase in [
+                JobPhase::Created,
+                JobPhase::Submitted,
+                JobPhase::Running,
+                JobPhase::CancelObserved,
+                JobPhase::Succeeded,
+                JobPhase::Failed,
+                JobPhase::Cancelled,
+                JobPhase::Retried,
+            ] {
+                assert_eq!(
+                    check_retry_evidence_allowed(phase, false, RetryEvidenceCount::ZERO),
+                    None
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1691,6 +1802,33 @@ mod proptests {
                     prop_assert_eq!(res.map(|v| v as u128), Some(exact));
                 } else {
                     prop_assert_eq!(res, None);
+                }
+            }
+        }
+    }
+
+    mod check_retry_evidence_allowed {
+        use proptest::prelude::*;
+
+        use super::super::check_retry_evidence_allowed;
+        use crate::domain::{JobPhase, RetryEvidenceCount};
+
+        proptest! {
+            #[test]
+            fn matches_in_doubt_uncancelled_and_per_job_cap(
+                phase_idx in 0usize..9,
+                cancel_requested in any::<bool>(),
+                count_raw in 0u8..=16,
+            ) {
+                let phase = JobPhase::members()[phase_idx];
+                if let Ok(count) = RetryEvidenceCount::try_new(count_raw) {
+                    let res = check_retry_evidence_allowed(phase, cancel_requested, count);
+                    let expected_ok =
+                        phase == JobPhase::InDoubt && !cancel_requested && count_raw < 16;
+                    prop_assert_eq!(res.is_some(), expected_ok);
+                    if let Some(next) = res {
+                        prop_assert_eq!(next.as_u8(), count_raw + 1);
+                    }
                 }
             }
         }

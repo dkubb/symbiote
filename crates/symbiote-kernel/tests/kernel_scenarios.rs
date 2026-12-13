@@ -61,7 +61,8 @@ impl Driver {
             session: SessionId::try_new(session)?,
             workflow,
             initial_context_id: ctx,
-            entry_outcome: outcome, run_salt: None,
+            entry_outcome: outcome,
+            run_salt: None,
         })
     }
 
@@ -279,7 +280,8 @@ fn kernel_01_start_session_and_lowered_atomic_lifecycle() -> TestResult {
             session: SessionId::const_new::<7>(),
             workflow: wf,
             initial_context_id: ctx1,
-            entry_outcome: ok_tag, run_salt: None,
+            entry_outcome: ok_tag,
+            run_salt: None,
         },
         DiagnosticTimestamp::new(12_345),
     ))?;
@@ -372,7 +374,8 @@ fn kernel_02_refusals_leave_state_unchanged_and_consume_event_ids() -> TestResul
                 session: SessionId::const_new::<1>(),
                 workflow: wf.clone(),
                 initial_context_id: ContextId::const_new::<1>(),
-                entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
+                entry_outcome: GuardTag::const_new::<1>(),
+                run_salt: None,
             },
         )),
         Err(Refusal::RepeatedRejectedId(ev(1, 1)?))
@@ -384,7 +387,8 @@ fn kernel_02_refusals_leave_state_unchanged_and_consume_event_ids() -> TestResul
             session: SessionId::const_new::<1>(),
             workflow: wf.clone(),
             initial_context_id: ContextId::const_new::<1>(),
-            entry_outcome: GuardTag::const_new::<2>(), run_salt: None,
+            entry_outcome: GuardTag::const_new::<2>(),
+            run_salt: None,
         },
     ))?;
     assert_eq!(
@@ -402,7 +406,8 @@ fn kernel_02_refusals_leave_state_unchanged_and_consume_event_ids() -> TestResul
                 session: SessionId::const_new::<2>(),
                 workflow: wf.clone(),
                 initial_context_id: ContextId::const_new::<1>(),
-                entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
+                entry_outcome: GuardTag::const_new::<1>(),
+                run_salt: None,
             },
         )),
         Err(Refusal::DomainRejected(KernelError::SessionAlreadyStarted))
@@ -415,7 +420,8 @@ fn kernel_02_refusals_leave_state_unchanged_and_consume_event_ids() -> TestResul
             session: SessionId::const_new::<1>(),
             workflow: wf,
             initial_context_id: ContextId::const_new::<1>(),
-            entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
+            entry_outcome: GuardTag::const_new::<1>(),
+            run_salt: None,
         },
     ))?;
     assert_eq!(
@@ -1894,7 +1900,8 @@ fn kernel_09_replay_handles_cancel_and_rejects_tampered_facts() -> TestResult {
                     session: SessionId::const_new::<1>(),
                     workflow: wf.clone(),
                     initial_context_id: ctx,
-                    entry_outcome: tag, run_salt: None,
+                    entry_outcome: tag,
+                    run_salt: None,
                     causes: vec![],
                 },
             ),
@@ -2029,7 +2036,8 @@ fn forged_start_event(
                     session: SessionId::const_new::<1>(),
                     workflow: wf.clone(),
                     initial_context_id: ctx,
-                    entry_outcome: tag, run_salt: None,
+                    entry_outcome: tag,
+                    run_salt: None,
                     causes: vec![],
                 },
             ),
@@ -3330,7 +3338,8 @@ fn kernel_14_reject_composite_entry_in_returned_child_scope_and_splice_confluenc
             session: SessionId::const_new::<15>(),
             workflow: parent_wf,
             initial_context_id: ctx,
-            entry_outcome: tag, run_salt: None,
+            entry_outcome: tag,
+            run_salt: None,
         },
     )?;
     let _ = apply_cmd(
@@ -3803,7 +3812,8 @@ fn prepare_two_branch_state<Item: Clone + Eq>(
         session: SessionId::const_new::<15>(),
         workflow: two_branch_composite_workflow()?,
         initial_context_id: seed_ctx,
-        entry_outcome: g1, run_salt: None,
+        entry_outcome: g1,
+        run_salt: None,
     })?;
     for (job_raw, tid_raw, out_ctx) in [(1, 1, seed_ctx), (2, 2, left_ctx), (3, 3, right_ctx)] {
         let job = JobId::try_new(job_raw)?;
@@ -4014,7 +4024,8 @@ fn prepare_two_branch_atomic_join_state(
         session: SessionId::const_new::<1>(),
         workflow: wf,
         initial_context_id: seed,
-        entry_outcome: tag, run_salt: None,
+        entry_outcome: tag,
+        run_salt: None,
     })?;
     for (job_raw, tid_raw, out_ctx) in [(1, 1, seed), (2, 2, left), (3, 3, right)] {
         let job = JobId::try_new(job_raw)?;
@@ -4212,7 +4223,8 @@ fn assert_overlapping_diamond_dedup() -> TestResult {
                 session: SessionId::const_new::<1>(),
                 workflow: build_overlapping_diamond_workflow()?,
                 initial_context_id: root_ctx,
-                entry_outcome: tag, run_salt: None,
+                entry_outcome: tag,
+                run_salt: None,
             },
         ),
         &store,
@@ -4727,5 +4739,47 @@ fn kernel_20_same_transition_sibling_splices_remain_isolated() -> TestResult {
     seq_exit.sort();
     assert_eq!(seq_exit, vec![ContextId::const_new::<31>(), ContextId::const_new::<40>()]);
     assert_eq!(ExecutionState::replay(seq_d.state.event_log().accepted())?, seq_d.state);
+    Ok(())
+}
+
+#[test]
+fn kernel_retry_evidence_per_job_cap_bounds_event_log_growth() -> TestResult {
+    let mut d = Driver::new();
+    let ctx1 = ContextId::const_new::<1>();
+    let tag = GuardTag::const_new::<1>();
+    let j1 = JobId::const_new::<1>();
+    let wf = single_atomic_workflow(CapabilityId::const_new::<1>(), None)?;
+    d.start(1, wf, ctx1, tag)?;
+    d.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: j1,
+        transition: TransitionId::const_new::<1>(),
+        selected_indices: vec![0],
+    })?;
+    d.ok(Command::SubmitJob { job: j1, deadline_epoch_ms: None })?;
+    d.ok(Command::MarkInDoubt { job: j1 })?;
+
+    for idx in 1..=u64::try_from(symbiote_kernel::MAX_RETRY_EVIDENCE_PER_JOB)? {
+        let ev = RetrySafetyEvidence::typed_semantics(RetryWitnessId::try_new(idx)?);
+        d.ok(Command::RecordRetryEvidence { job: j1, evidence: ev })?;
+    }
+    assert_eq!(
+        d.state.view().retry_evidence_count(j1),
+        Some(symbiote_kernel::RetryEvidenceCount::MAX)
+    );
+
+    let extra = RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<100>());
+    assert_eq!(
+        d.reject(Command::RecordRetryEvidence { job: j1, evidence: extra })?,
+        Refusal::DomainRejected(KernelError::RetryEvidenceLimitExceeded {
+            job: j1,
+            max: symbiote_kernel::MAX_RETRY_EVIDENCE_PER_JOB,
+        })
+    );
+    let mut replayed = ExecutionState::replay(d.state.event_log().accepted())?;
+    for &id in d.state.event_log().rejected() {
+        replayed.restore_rejected(id)?;
+    }
+    assert_eq!(replayed, d.state);
     Ok(())
 }

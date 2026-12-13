@@ -14,15 +14,16 @@ use symbiote_petri::{
 use crate::domain::{
     CapabilityId, CompositeEntryRejectionReason, EpochMillis, ExpansionState, FailureKind,
     INITIAL_REVISION_ID, JobId, JobPhase, KernelToken, LateNotificationCount,
-    MAX_LATE_NOTIFICATIONS_PER_JOB, ROOT_SCOPE_ID, RetrySafetyEvidence, RevisionId,
+    MAX_LATE_NOTIFICATIONS_PER_JOB, MAX_RETRY_EVIDENCE_PER_JOB, ROOT_SCOPE_ID, RetryEvidenceCount,
+    RetrySafetyEvidence, RevisionId,
     ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId, SessionRunSalt,
     SpliceAdmissibility, SpliceRejectionReason,
 };
 use crate::proofs::{
     DEFAULT_COMPOSITE_ENTRY_OUTCOME, ExpansionAction, LifecycleAction, ScopeAction, ScopeRole,
     check_composite_entry_outcome, check_expansion_resolution, check_late_notification_allowed,
-    check_phase_transition, check_revision_strictly_increasing, check_scope_action,
-    check_splice_admissibility, checked_provenance_join_len,
+    check_phase_transition, check_retry_evidence_allowed, check_revision_strictly_increasing,
+    check_scope_action, check_splice_admissibility, checked_provenance_join_len,
 };
 use crate::protocol::{
     Command, CompositeEntryInput, CreatedJobSummary, Fact, JobRecord, KernelError, ReadyTransition,
@@ -89,6 +90,7 @@ struct JobState {
     cancel_requested_event: Option<EventId>,
     cancel_acknowledged_event: Option<EventId>,
     retry_evidence_events: BTreeMap<EventId, RetrySafetyEvidence>,
+    retry_evidence_count: RetryEvidenceCount,
     late_notifications: SortedEventIds,
     late_notification_count: LateNotificationCount,
 }
@@ -189,6 +191,7 @@ enum TransitionEffect {
     RecordRetryEvidence {
         job: JobId,
         evidence: RetrySafetyEvidence,
+        next_count: RetryEvidenceCount,
     },
     RetryJob {
         superseded: JobId,
@@ -1025,12 +1028,25 @@ impl ExecutionState {
         let Some(job_state) = self.jobs.get(&job) else {
             return Err(KernelError::UnknownJob(job));
         };
-        if job_state.record.phase != JobPhase::InDoubt {
-            return Err(KernelError::InvalidPhaseTransition { job, phase: job_state.record.phase });
-        }
-        if job_state.record.cancel_requested {
-            return Err(KernelError::CancelRequestedForbidsRetry(job));
-        }
+        let Some(next_count) = check_retry_evidence_allowed(
+            job_state.record.phase,
+            job_state.record.cancel_requested,
+            job_state.retry_evidence_count,
+        ) else {
+            if job_state.record.phase != JobPhase::InDoubt {
+                return Err(KernelError::InvalidPhaseTransition {
+                    job,
+                    phase: job_state.record.phase,
+                });
+            }
+            if job_state.record.cancel_requested {
+                return Err(KernelError::CancelRequestedForbidsRetry(job));
+            }
+            return Err(KernelError::RetryEvidenceLimitExceeded {
+                job,
+                max: MAX_RETRY_EVIDENCE_PER_JOB,
+            });
+        };
         let mut raw_causes = Vec::with_capacity(2);
         raw_causes.extend(job_state.in_doubt_event);
         raw_causes.push(job_state.latest_event);
@@ -1039,7 +1055,7 @@ impl ExecutionState {
         Ok(WitnessedTransition {
             event_id,
             fact,
-            effect: TransitionEffect::RecordRetryEvidence { job, evidence },
+            effect: TransitionEffect::RecordRetryEvidence { job, evidence, next_count },
         })
     }
 
@@ -1454,8 +1470,7 @@ impl ExecutionState {
         input_tokens: &[(PortKind, KernelToken)],
     ) -> Result<Command, KernelError> {
         let expected: Vec<KernelToken> = input_tokens.iter().map(|(_, t)| *t).collect();
-        let selected_indices =
-            self.find_replay_indices(event_id, scope, transition, &expected)?;
+        let selected_indices = self.find_replay_indices(event_id, scope, transition, &expected)?;
         Ok(Command::CreateJob { scope, job, transition, selected_indices })
     }
 
@@ -1674,9 +1689,10 @@ impl ExecutionState {
                     }
                 });
             }
-            TransitionEffect::RecordRetryEvidence { job, evidence } => {
+            TransitionEffect::RecordRetryEvidence { job, evidence, next_count } => {
                 let _ = self.jobs.entry(job).and_modify(|job_state| {
                     let _ = job_state.retry_evidence_events.insert(event_id, evidence);
+                    job_state.retry_evidence_count = next_count;
                     job_state.latest_event = event_id;
                 });
             }
@@ -1831,6 +1847,7 @@ impl ExecutionState {
                 cancel_requested_event: None,
                 cancel_acknowledged_event: None,
                 retry_evidence_events: BTreeMap::new(),
+                retry_evidence_count: RetryEvidenceCount::ZERO,
                 late_notifications: SortedEventIds::default(),
                 late_notification_count: LateNotificationCount::ZERO,
             },
@@ -2255,6 +2272,13 @@ impl<'a> ExecutionView<'a> {
     #[must_use]
     pub fn late_notification_count(&self, job: JobId) -> Option<LateNotificationCount> {
         self.state.jobs.get(&job).map(|j| j.late_notification_count)
+    }
+
+    /// Return the bounded [`RetryEvidenceCount`] recorded for `job`, or `None` if unknown.
+    #[inline]
+    #[must_use]
+    pub fn retry_evidence_count(&self, job: JobId) -> Option<RetryEvidenceCount> {
+        self.state.jobs.get(&job).map(|j| j.retry_evidence_count)
     }
 
     /// Borrow the recorded [`RetrySafetyEvidence`] for `job` at `evidence_event`, if present.
@@ -2800,7 +2824,8 @@ mod tests {
                             session: SessionId::const_new::<1>(),
                             workflow: wf,
                             initial_context_id: ctx,
-                            entry_outcome: g1, run_salt: None,
+                            entry_outcome: g1,
+                            run_salt: None,
                         },
                     ))
                     .is_ok()
@@ -2874,7 +2899,8 @@ mod tests {
                 session: SessionId::const_new::<1>(),
                 workflow: wf,
                 initial_context_id: ContextId::const_new::<1>(),
-                entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
+                entry_outcome: GuardTag::const_new::<1>(),
+                run_salt: None,
             };
             let witnessed = state.validate_command(e1, cmd.clone()).ok();
             assert_eq!(witnessed.as_ref().map(super::WitnessedTransition::event_id), Some(e1));
@@ -3105,7 +3131,8 @@ mod tests {
                             session: SessionId::const_new::<1>(),
                             workflow: wf,
                             initial_context_id: ContextId::const_new::<1>(),
-                            entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
+                            entry_outcome: GuardTag::const_new::<1>(),
+                            run_salt: None,
                         };
                         let before_start = state.clone();
                         assert_eq!(
@@ -3171,7 +3198,8 @@ mod tests {
                                     session: SessionId::const_new::<1>(),
                                     workflow: wf,
                                     initial_context_id: ContextId::const_new::<1>(),
-                                    entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
+                                    entry_outcome: GuardTag::const_new::<1>(),
+                                    run_salt: None,
                                 },
                             )
                             .is_ok()
@@ -3290,7 +3318,8 @@ mod tests {
                                     session: SessionId::const_new::<1>(),
                                     workflow: wf,
                                     initial_context_id: ContextId::const_new::<1>(),
-                                    entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
+                                    entry_outcome: GuardTag::const_new::<1>(),
+                                    run_salt: None,
                                 },
                             )
                             .is_ok()
@@ -3450,7 +3479,8 @@ mod tests {
                                     session: SessionId::const_new::<1>(),
                                     workflow: wf,
                                     initial_context_id: seed,
-                                    entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
+                                    entry_outcome: GuardTag::const_new::<1>(),
+                                    run_salt: None,
                                 },
                             ),
                             store,
@@ -3589,7 +3619,8 @@ mod tests {
                                 session: SessionId::const_new::<1>(),
                                 workflow: wf,
                                 initial_context_id: seed_id,
-                                entry_outcome: tag, run_salt: None,
+                                entry_outcome: tag,
+                                run_salt: None,
                             },
                         ),
                         (
@@ -3829,7 +3860,8 @@ mod tests {
                                 session: SessionId::const_new::<1>(),
                                 workflow: wf,
                                 initial_context_id: seed,
-                                entry_outcome: tag, run_salt: None,
+                                entry_outcome: tag,
+                                run_salt: None,
                             },
                             Command::CreateJob {
                                 scope: ROOT_SCOPE_ID,
@@ -4017,7 +4049,8 @@ mod tests {
                             session: SessionId::const_new::<1>(),
                             workflow: wf.clone(),
                             initial_context_id: missing,
-                            entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
+                            entry_outcome: GuardTag::const_new::<1>(),
+                            run_salt: None,
                         };
                         let before = state.clone();
                         assert_eq!(
@@ -4050,7 +4083,8 @@ mod tests {
                             session: SessionId::const_new::<1>(),
                             workflow: wf,
                             initial_context_id: ctx,
-                            entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
+                            entry_outcome: GuardTag::const_new::<1>(),
+                            run_salt: None,
                         };
                         let before_good = state.clone();
                         assert_eq!(
@@ -4125,7 +4159,8 @@ mod tests {
                             session: SessionId::const_new::<1>(),
                             workflow: wf,
                             initial_context_id: seed,
-                            entry_outcome: tag, run_salt: None,
+                            entry_outcome: tag,
+                            run_salt: None,
                         };
                         let enter = |ctx| Command::EnterComposite {
                             parent_scope: ROOT_SCOPE_ID,
@@ -4330,7 +4365,8 @@ mod tests {
                                 session: SessionId::const_new::<1>(),
                                 workflow: wf,
                                 initial_context_id: seed,
-                                entry_outcome: tag, run_salt: None,
+                                entry_outcome: tag,
+                                run_salt: None,
                             },
                         ),
                         (
@@ -4399,7 +4435,8 @@ mod tests {
                                         session: SessionId::const_new::<1>(),
                                         workflow: wf,
                                         initial_context_id: ctx,
-                                        entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
+                                        entry_outcome: GuardTag::const_new::<1>(),
+                                        run_salt: None,
                                     },
                                 ),
                                 &store,
@@ -4480,7 +4517,8 @@ mod tests {
                                     session: SessionId::const_new::<1>(),
                                     workflow: wf,
                                     initial_context_id: ContextId::const_new::<1>(),
-                                    entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
+                                    entry_outcome: GuardTag::const_new::<1>(),
+                                    run_salt: None,
                                 },
                             ))
                             .is_ok()
@@ -4585,7 +4623,8 @@ mod tests {
                         session: SessionId::const_new::<1>(),
                         workflow: wf,
                         initial_context_id: ctx,
-                        entry_outcome, run_salt: None,
+                        entry_outcome,
+                        run_salt: None,
                     },
                     Command::CreateJob {
                         scope: ROOT_SCOPE_ID,
@@ -4630,7 +4669,8 @@ mod tests {
                                         session: SessionId::const_new::<1>(),
                                         workflow: wf.clone(),
                                         initial_context_id: ctx1,
-                                        entry_outcome: g1, run_salt: None,
+                                        entry_outcome: g1,
+                                        run_salt: None,
                                     },
                                 ))
                                 .ok()?,
@@ -4862,7 +4902,8 @@ mod tests {
                                     session: SessionId::const_new::<1>(),
                                     workflow: wf,
                                     initial_context_id: ContextId::const_new::<1>(),
-                                    entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
+                                    entry_outcome: GuardTag::const_new::<1>(),
+                                    run_salt: None,
                                 },
                             ))
                             .is_ok()
@@ -4947,7 +4988,8 @@ mod tests {
                                     session: SessionId::const_new::<1>(),
                                     workflow: wf,
                                     initial_context_id: ContextId::const_new::<1>(),
-                                    entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
+                                    entry_outcome: GuardTag::const_new::<1>(),
+                                    run_salt: None,
                                 },
                             ))
                             .is_ok()
@@ -4987,6 +5029,108 @@ mod tests {
                     assert_eq!(state.view().retry_evidence(job, e4), None);
                     assert_eq!(state.view().retry_evidence(JobId::const_new::<9>(), e5), None);
                 });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod retry_evidence_count {
+            use super::*;
+            use crate::{KernelError, MAX_RETRY_EVIDENCE_PER_JOB, RetryEvidenceCount};
+
+            #[test]
+            fn tracks_bounded_per_job_retry_evidence_and_rejects_excess() {
+                let checked = (|| -> Option<()> {
+                    let (p1, p2, t1) = (
+                        PlaceId::const_new::<1>(),
+                        PlaceId::const_new::<2>(),
+                        TransitionId::const_new::<1>(),
+                    );
+                    let tr = Transition::try_atomic(
+                        t1,
+                        vec![InputPort::dependency(p1, None)],
+                        vec![p2],
+                        CapabilityId::const_new::<1>(),
+                    )
+                    .ok()?;
+                    let wf = WorkflowNet::try_new(
+                        PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?,
+                        p1,
+                        p2,
+                        Vec::new(),
+                    )
+                    .ok()?;
+                    let mut state = ExecutionState::new();
+                    let job = JobId::const_new::<1>();
+                    assert_eq!(state.view().retry_evidence_count(job), None);
+                    for (seq, cmd) in [
+                        (
+                            1,
+                            Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: wf,
+                                initial_context_id: ContextId::const_new::<1>(),
+                                entry_outcome: GuardTag::const_new::<1>(),
+                                run_salt: None,
+                            },
+                        ),
+                        (
+                            2,
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job,
+                                transition: t1,
+                                selected_indices: vec![0],
+                            },
+                        ),
+                        (3, Command::SubmitJob { job, deadline_epoch_ms: None }),
+                        (4, Command::MarkInDoubt { job }),
+                    ] {
+                        drop(state.apply(Proposal::new(EventId::try_new(1, seq).ok()?, cmd)).ok()?);
+                    }
+                    assert_eq!(
+                        state.view().retry_evidence_count(job),
+                        Some(RetryEvidenceCount::ZERO)
+                    );
+                    for i in 1..=u64::try_from(MAX_RETRY_EVIDENCE_PER_JOB).ok()? {
+                        let ev =
+                            RetrySafetyEvidence::typed_semantics(RetryWitnessId::try_new(i).ok()?);
+                        drop(
+                            state
+                                .apply(Proposal::new(
+                                    EventId::try_new(1, 4 + i).ok()?,
+                                    Command::RecordRetryEvidence { job, evidence: ev },
+                                ))
+                                .ok()?,
+                        );
+                        assert_eq!(
+                            state
+                                .view()
+                                .retry_evidence_count(job)
+                                .map(RetryEvidenceCount::as_usize),
+                            Some(usize::try_from(i).ok()?)
+                        );
+                    }
+                    assert_eq!(
+                        state.view().retry_evidence_count(job),
+                        Some(RetryEvidenceCount::MAX)
+                    );
+                    let overflow_ev =
+                        RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<999>());
+                    assert_eq!(
+                        state.apply(Proposal::new(
+                            EventId::try_new(1, 100).ok()?,
+                            Command::RecordRetryEvidence { job, evidence: overflow_ev },
+                        )),
+                        Err(Refusal::DomainRejected(KernelError::RetryEvidenceLimitExceeded {
+                            job,
+                            max: MAX_RETRY_EVIDENCE_PER_JOB,
+                        }))
+                    );
+                    let mut replayed = ExecutionState::replay(state.event_log().accepted()).ok()?;
+                    replayed.restore_rejected(EventId::try_new(1, 100).ok()?).ok()?;
+                    assert_eq!(replayed, state);
+                    Some(())
+                })();
                 assert_eq!(checked, Some(()));
             }
         }
@@ -5034,7 +5178,8 @@ mod tests {
                                         session: SessionId::const_new::<1>(),
                                         workflow: parent_wf.clone(),
                                         initial_context_id: ContextId::const_new::<1>(),
-                                        entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
+                                        entry_outcome: GuardTag::const_new::<1>(),
+                                        run_salt: None,
                                     },
                                 ))
                                 .is_ok()
@@ -5113,7 +5258,8 @@ mod tests {
                                 session: SessionId::const_new::<1>(),
                                 workflow: root_wf,
                                 initial_context_id: ContextId::const_new::<1>(),
-                                entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
+                                entry_outcome: GuardTag::const_new::<1>(),
+                                run_salt: None,
                             },
                         ))
                         .ok()?,
@@ -5273,7 +5419,8 @@ mod tests {
                                         session: SessionId::const_new::<1>(),
                                         workflow: wf,
                                         initial_context_id: ContextId::const_new::<1>(),
-                                        entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
+                                        entry_outcome: GuardTag::const_new::<1>(),
+                                        run_salt: None,
                                     },
                                 ))
                                 .is_ok()
@@ -5600,7 +5747,8 @@ mod tests {
                         session: SessionId::const_new::<1>(),
                         workflow: parent_wf,
                         initial_context_id: ctx,
-                        entry_outcome: tag, run_salt: None,
+                        entry_outcome: tag,
+                        run_salt: None,
                     },
                 )?;
                 let enter_ev = apply_ev(
@@ -5796,7 +5944,8 @@ mod proptests {
                                 session,
                                 workflow: wf,
                                 initial_context_id: ctx,
-                                entry_outcome: tag, run_salt: None,
+                                entry_outcome: tag,
+                                run_salt: None,
                             },
                         ))
                         .is_ok()

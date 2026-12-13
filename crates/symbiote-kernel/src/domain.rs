@@ -64,6 +64,22 @@ impl LateNotificationCount {
     pub const MAX: Self = Self::const_new::<64>();
 }
 
+/// Maximum accepted `Fact::RetryEvidenceRecorded` facts retained per `InDoubt` `Job`.
+pub const MAX_RETRY_EVIDENCE_PER_JOB: usize = 16;
+
+/// Bounded count of accepted retry-safety evidence records for one `Job` in `0..=16`.
+#[verin::domain(0..=16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RetryEvidenceCount(u8);
+
+impl RetryEvidenceCount {
+    /// Zero recorded retry-safety evidence attestations.
+    pub const ZERO: Self = Self::const_new::<0>();
+
+    /// Maximum permitted retry-safety evidence attestations per `Job` (`16`).
+    pub const MAX: Self = Self::const_new::<16>();
+}
+
 impl RevisionId {
     /// Maximum representable `RevisionId` (`9223372036854775807`, `i64::MAX`).
     pub const MAX: Self = Self::const_new::<9_223_372_036_854_775_807>();
@@ -598,6 +614,62 @@ verin::verus! {
         {
             let raw = self.as_u8();
             if raw < 64 {
+                Self::try_new(raw + 1).ok()
+            } else {
+                None
+            }
+        }
+    }
+
+    impl RetryEvidenceCount {
+        /// Return the underlying raw `u8` count in `0..=16`.
+        #[inline]
+        #[must_use]
+        pub const fn as_u8(self) -> (out: u8)
+            ensures
+                out == self@,
+                out <= 16,
+        {
+            *self.as_inner()
+        }
+
+        /// Return the count as a `usize` in `0..=16`.
+        #[inline]
+        #[must_use]
+        pub const fn as_usize(self) -> (out: usize)
+            ensures
+                out as int == self@,
+                out <= 16,
+        {
+            *self.as_inner() as usize
+        }
+
+        /// Specification predicate: `true` when another retry-evidence record fits below the cap (`16`).
+        pub open spec fn spec_can_record(self) -> bool {
+            self@ < 16
+        }
+
+        /// Return `true` when another retry-evidence record fits below the per-job cap (`16`).
+        #[inline]
+        #[must_use]
+        pub const fn can_record(self) -> (out: bool)
+            ensures
+                out == self.spec_can_record(),
+        {
+            self.as_u8() < 16
+        }
+
+        /// Increment the recorded retry-evidence count by `1`, or return `None` at [`Self::MAX`].
+        #[inline]
+        #[must_use]
+        pub fn increment(self) -> (out: Option<Self>)
+            ensures
+                self.spec_can_record() <==> out is Some,
+                out matches Some(next) ==> (next@ == self@ + 1 && next@ <= 16),
+                out is None ==> self@ == 16,
+        {
+            let raw = self.as_u8();
+            if raw < 16 {
                 Self::try_new(raw + 1).ok()
             } else {
                 None
@@ -1325,6 +1397,32 @@ mod tests {
             }
         }
     }
+
+    mod retry_evidence_count {
+        use super::super::{MAX_RETRY_EVIDENCE_PER_JOB, RetryEvidenceCount};
+
+        #[test]
+        fn enforces_zero_to_max_bound_and_increment() {
+            assert_eq!(RetryEvidenceCount::ZERO.as_u8(), 0);
+            assert_eq!(RetryEvidenceCount::ZERO.as_usize(), 0);
+            assert!(RetryEvidenceCount::ZERO.can_record());
+            assert_eq!(RetryEvidenceCount::MAX.as_usize(), MAX_RETRY_EVIDENCE_PER_JOB);
+            assert!(!RetryEvidenceCount::MAX.can_record());
+            assert_eq!(RetryEvidenceCount::MAX.increment(), None);
+            assert!(RetryEvidenceCount::try_new(17).is_err());
+
+            let mut cur = RetryEvidenceCount::ZERO;
+            for expected in 1..=16u8 {
+                let next = cur.increment();
+                assert_eq!(next.map(RetryEvidenceCount::as_u8), Some(expected));
+                if let Some(updated) = next {
+                    cur = updated;
+                }
+            }
+            assert_eq!(cur, RetryEvidenceCount::MAX);
+            assert_eq!(cur.increment(), None);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1481,6 +1579,29 @@ mod proptests {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    mod retry_evidence_count {
+        use proptest::prelude::*;
+
+        use super::super::RetryEvidenceCount;
+
+        proptest! {
+            #[test]
+            fn try_new_and_increment_match_bound(raw in any::<u8>()) {
+                let parsed = RetryEvidenceCount::try_new(raw);
+                prop_assert_eq!(parsed.is_ok(), raw <= 16);
+                if let Ok(count) = parsed {
+                    prop_assert_eq!(count.as_u8(), raw);
+                    prop_assert_eq!(count.as_usize(), usize::from(raw));
+                    prop_assert_eq!(count.can_record(), raw < 16);
+                    prop_assert_eq!(
+                        count.increment().map(RetryEvidenceCount::as_u8),
+                        (raw < 16).then_some(raw + 1)
+                    );
                 }
             }
         }
