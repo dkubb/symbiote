@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use symbiote_adapter_cli::{
     CapabilityTaskRouter, CliExecutionMode, CliFailureDiagnostic, CliTaskRoute,
     ConcurrentCliWorkerPort, ExitCode, ProcessExit, ProcessSpawner, PromptText, SyntheticOutcome,
-    TaskRoute, TaskRouteKey, WorkingDir,
+    TaskRoute, TaskRouteKey, UnroutedJobPolicy, WorkingDir,
 };
 use symbiote_context::{Context, ContextStore};
 use symbiote_event_log::{Accepted, DEFAULT_MAX_EVENTS, EventId};
@@ -75,6 +75,8 @@ struct PersistedPlanBindings {
     filter: String,
     #[serde(default)]
     worker_mode: CliExecutionMode,
+    #[serde(default)]
+    base_dir: Option<String>,
     bindings: Vec<PersistedPlanBinding>,
 }
 
@@ -418,12 +420,36 @@ pub fn load_and_compile_plan(
     Ok(graph.compile(filter.to_plan_filter())?)
 }
 
-fn fallback_plan_working_dir(plan_path: &PlanPath) -> Result<WorkingDir, AppError> {
+fn fallback_plan_working_dir(
+    plan_path: &PlanPath,
+    mode: ExecutionMode,
+) -> Result<WorkingDir, AppError> {
     let parent = Path::new(plan_path.as_str())
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let raw = parent.to_str().ok_or_else(|| AppError::InvalidConfig {
+    let resolved = match fs::canonicalize(parent) {
+        Ok(canonical) => canonical,
+        Err(err) if mode == ExecutionMode::DryRun => {
+            std::path::absolute(parent).map_err(|abs_err| AppError::InvalidConfig {
+                field: "plan_path",
+                detail: format!(
+                    "failed to resolve plan parent directory `{}`: {abs_err} ({err})",
+                    parent.display()
+                ),
+            })?
+        }
+        Err(err) => {
+            return Err(AppError::InvalidConfig {
+                field: "plan_path",
+                detail: format!(
+                    "failed to canonicalize plan parent directory `{}`: {err}",
+                    parent.display()
+                ),
+            });
+        }
+    };
+    let raw = resolved.to_str().ok_or_else(|| AppError::InvalidConfig {
         field: "plan_path",
         detail: "plan parent directory is not valid UTF-8".to_owned(),
     })?;
@@ -440,26 +466,42 @@ fn resolve_task_working_dir(
         return Ok(fallback_dir.clone());
     };
     let raw_path = Path::new(worktree.as_str());
-    let resolved = if raw_path.is_absolute() {
-        worktree.as_str().to_owned()
+    let joined = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
     } else {
-        Path::new(fallback_dir.as_str()).join(raw_path).to_string_lossy().into_owned()
+        Path::new(fallback_dir.as_str()).join(raw_path)
     };
-    let dir = WorkingDir::try_new(resolved).map_err(|err| AppError::InvalidConfig {
-        field: "git_worktree_path",
-        detail: err.to_string(),
-    })?;
-    if mode == ExecutionMode::Execute && !Path::new(dir.as_str()).is_dir() {
-        let task_label = binding.task_id().map_or("unknown", TaskId::as_str);
-        return Err(AppError::InvalidConfig {
+    let resolved_path = if mode == ExecutionMode::Execute {
+        if !joined.is_dir() {
+            let task_label = binding.task_id().map_or("unknown", TaskId::as_str);
+            return Err(AppError::InvalidConfig {
+                field: "git_worktree_path",
+                detail: format!(
+                    "task `{task_label}` worktree directory `{}` does not exist",
+                    joined.display()
+                ),
+            });
+        }
+        fs::canonicalize(&joined).map_err(|err| AppError::InvalidConfig {
             field: "git_worktree_path",
             detail: format!(
-                "task `{task_label}` worktree directory `{}` does not exist",
-                dir.as_str()
+                "failed to canonicalize worktree directory `{}`: {err}",
+                joined.display()
             ),
-        });
-    }
-    Ok(dir)
+        })?
+    } else if let Ok(canonical) = fs::canonicalize(&joined) {
+        canonical
+    } else {
+        std::path::absolute(&joined).unwrap_or(joined)
+    };
+    let raw = resolved_path.to_str().ok_or_else(|| AppError::InvalidConfig {
+        field: "git_worktree_path",
+        detail: "task worktree directory is not valid UTF-8".to_owned(),
+    })?;
+    WorkingDir::try_new(raw.to_owned()).map_err(|err| AppError::InvalidConfig {
+        field: "git_worktree_path",
+        detail: err.to_string(),
+    })
 }
 
 fn render_task_instructions(binding: &TaskBinding) -> Result<PromptText, AppError> {
@@ -488,24 +530,12 @@ fn render_task_instructions(binding: &TaskBinding) -> Result<PromptText, AppErro
         .map_err(|err| AppError::InvalidConfig { field: "instructions", detail: err.to_string() })
 }
 
-/// Build a [`CapabilityTaskRouter`] and bounded [`CompiledStepList`] from `compiled`.
-///
-/// Synthetic `PlanFork` and `PlanJoin` transitions bind directly to an empty
-/// [`SyntheticOutcome`] with `GuardTag(1)` so structural synchronization runs
-/// instantaneously without spawning subprocesses. Real `PlanTask` transitions
-/// bind to [`CliTaskRoute`] carrying task instructions and a validated
-/// [`WorkingDir`].
-///
-/// # Errors
-///
-/// Returns [`AppError`] if any task instructions, working directory, or route
-/// capacity check fails validation.
-pub fn build_plan_router(
+fn build_plan_router_with_base(
     plan_path: &PlanPath,
     compiled: &CompiledPlan,
     mode: ExecutionMode,
-) -> Result<(CapabilityTaskRouter, CompiledStepList), AppError> {
-    let fallback_dir = fallback_plan_working_dir(plan_path)?;
+) -> Result<(CapabilityTaskRouter, CompiledStepList, WorkingDir), AppError> {
+    let fallback_dir = fallback_plan_working_dir(plan_path, mode)?;
     let mut router = CapabilityTaskRouter::new();
     let mut steps = Vec::with_capacity(compiled.bindings().len());
 
@@ -553,7 +583,28 @@ pub fn build_plan_router(
     steps.sort_by_key(|step| step.transition_id);
     let step_list = CompiledStepList::try_new(steps)
         .map_err(|err| AppError::InvalidConfig { field: "steps", detail: err.to_string() })?;
-    Ok((router, step_list))
+    Ok((router, step_list, fallback_dir))
+}
+
+/// Build a [`CapabilityTaskRouter`] and bounded [`CompiledStepList`] from `compiled`.
+///
+/// Synthetic `PlanFork` and `PlanJoin` transitions bind directly to an empty
+/// [`SyntheticOutcome`] with `GuardTag(1)` so structural synchronization runs
+/// instantaneously without spawning subprocesses. Real `PlanTask` transitions
+/// bind to [`CliTaskRoute`] carrying task instructions and a canonicalized
+/// [`WorkingDir`].
+///
+/// # Errors
+///
+/// Returns [`AppError`] if any task instructions, working directory, or route
+/// capacity check fails validation.
+pub fn build_plan_router(
+    plan_path: &PlanPath,
+    compiled: &CompiledPlan,
+    mode: ExecutionMode,
+) -> Result<(CapabilityTaskRouter, CompiledStepList), AppError> {
+    let (router, steps, _base_dir) = build_plan_router_with_base(plan_path, compiled, mode)?;
+    Ok((router, steps))
 }
 
 /// Look up the root-scope [`TaskBinding`] in `compiled` for a `Job` at
@@ -1169,6 +1220,7 @@ fn build_persisted_plan_bindings(
     steps: &CompiledStepList,
     filter: PlanFilterMode,
     worker_mode: CliExecutionMode,
+    base_dir: &WorkingDir,
 ) -> PersistedPlanBindings {
     let bindings = steps
         .iter()
@@ -1190,7 +1242,12 @@ fn build_persisted_plan_bindings(
             }
         })
         .collect();
-    PersistedPlanBindings { filter: filter.as_str().to_owned(), worker_mode, bindings }
+    PersistedPlanBindings {
+        filter: filter.as_str().to_owned(),
+        worker_mode,
+        base_dir: Some(base_dir.as_str().to_owned()),
+        bindings,
+    }
 }
 
 fn save_plan_bindings(state_dir: &Path, bindings: &PersistedPlanBindings) -> Result<(), AppError> {
@@ -1416,7 +1473,8 @@ where
     O: FnMut(&str),
 {
     let compiled = load_and_compile_plan(&options.plan_path, options.filter)?;
-    let (router, steps) = build_plan_router(&options.plan_path, &compiled, options.execution_mode)?;
+    let (mut router, steps, base_dir) =
+        build_plan_router_with_base(&options.plan_path, &compiled, options.execution_mode)?;
 
     if options.execution_mode == ExecutionMode::DryRun {
         let dry_run = PlanDryRunSummary {
@@ -1441,13 +1499,22 @@ where
         return Ok(PlanExecutionOutput::DryRun(dry_run));
     }
 
-    let persisted_bindings =
-        build_persisted_plan_bindings(&compiled, &steps, options.filter, options.worker_mode);
-    let provider_config = build_cli_provider_config(
+    let persisted_bindings = build_persisted_plan_bindings(
+        &compiled,
+        &steps,
+        options.filter,
+        options.worker_mode,
+        &base_dir,
+    );
+    let mut provider_config = build_cli_provider_config(
         options.provider.to_cli_provider_kind(),
         options.model.clone(),
         options.worker_mode,
     );
+    provider_config.working_dir = Some(base_dir);
+    if options.worker_mode == CliExecutionMode::WorkspaceWrite {
+        router = router.with_unrouted_policy(UnroutedJobPolicy::FailClosed);
+    }
     let worker =
         ConcurrentCliWorkerPort::new(provider_config, spawner, Vec::new()).with_task_router(router);
     let params = PlanLoopParams {
@@ -2024,9 +2091,10 @@ tasks:
 
                 let (router, dry_steps) =
                     build_plan_router(&plan_path, &compiled, ExecutionMode::DryRun).ok()?;
+                let canon_rel_wt = fs::canonicalize(&rel_wt).ok()?;
                 assert_eq!(
                     dry_steps[0].working_dir.as_ref().map(symbiote_adapter_cli::WorkingDir::as_str),
-                    rel_wt.to_str()
+                    canon_rel_wt.to_str()
                 );
                 let root_key = symbiote_adapter_cli::TaskRouteKey::root(
                     dry_steps[0].transition_id,
@@ -2052,20 +2120,32 @@ tasks:
                         .working_dir
                         .as_ref()
                         .map(symbiote_adapter_cli::WorkingDir::as_str),
-                    rel_wt.to_str()
+                    canon_rel_wt.to_str()
                 );
 
-                // Bare filename without parent resolves relative worktree against `.`.
+                // Bare filename without parent pins canonical current directory instead of `.`.
                 let bare_plan = PlanPath::try_new("plan.yaml".to_owned()).ok()?;
                 let (_, bare_steps) =
                     build_plan_router(&bare_plan, &compiled, ExecutionMode::DryRun).ok()?;
+                let expected_bare = fs::canonicalize(".").ok()?.join("wt-1");
                 assert_eq!(
                     bare_steps[0]
                         .working_dir
                         .as_ref()
                         .map(symbiote_adapter_cli::WorkingDir::as_str),
-                    Some("./wt-1")
+                    expected_bare.to_str()
                 );
+
+                // Missing plan parent succeeds in DryRun via absolute path and fails closed in Execute.
+                let missing_plan = PlanPath::try_new(
+                    tmp.path.join("no-such-parent/plan.yaml").to_str()?.to_owned(),
+                )
+                .ok()?;
+                assert!(build_plan_router(&missing_plan, &compiled, ExecutionMode::DryRun).is_ok());
+                assert!(matches!(
+                    build_plan_router(&missing_plan, &compiled, ExecutionMode::Execute),
+                    Err(AppError::InvalidConfig { field: "plan_path", .. })
+                ));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -2335,9 +2415,10 @@ tasks:
                 let compiled = load_and_compile_plan(&good_path, PlanFilterMode::Runnable).ok()?;
                 let (_, steps) =
                     build_plan_router(&good_path, &compiled, ExecutionMode::Execute).ok()?;
+                let canon_wt_dir = fs::canonicalize(&wt_dir).ok()?;
                 assert_eq!(
                     steps[0].working_dir.as_ref().map(symbiote_adapter_cli::WorkingDir::as_str),
-                    wt_dir.to_str()
+                    canon_wt_dir.to_str()
                 );
 
                 let missing_wt = tmp.path.join("does-not-exist-wt");
@@ -3336,14 +3417,18 @@ tasks:
                         let res = build_plan_router(&plan_path, &compiled, ExecutionMode::DryRun);
                         prop_assert!(res.is_ok());
                         if let Ok((router, steps)) = res {
-                            let expected = plan_dir.join(&wt_name);
-                            prop_assert_eq!(
-                                steps[0]
-                                    .working_dir
-                                    .as_ref()
-                                    .map(symbiote_adapter_cli::WorkingDir::as_str),
-                                expected.to_str()
-                            );
+                            let canon_plan_dir = fs::canonicalize(&plan_dir);
+                            prop_assert!(canon_plan_dir.is_ok());
+                            if let Ok(canon_plan_dir) = canon_plan_dir {
+                                let expected = canon_plan_dir.join(&wt_name);
+                                prop_assert_eq!(
+                                    steps[0]
+                                        .working_dir
+                                        .as_ref()
+                                        .map(symbiote_adapter_cli::WorkingDir::as_str),
+                                    expected.to_str()
+                                );
+                            }
                             let root_key = symbiote_adapter_cli::TaskRouteKey::root(
                                 steps[0].transition_id,
                                 steps[0].capability_id,
