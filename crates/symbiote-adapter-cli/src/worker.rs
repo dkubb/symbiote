@@ -1352,8 +1352,16 @@ impl<S: ProcessSpawner, C: ClockPort> WorkerPort<String> for ConcurrentCliWorker
                     ..
                 }
                 | LiveProcessState::UnconfirmedStop { .. } => return,
-                LiveProcessState::Stopping { reason: StopReason::Cancelled, .. } => {
+                LiveProcessState::Stopping {
+                    reason: StopReason::Cancelled,
+                    ref mut attempts_remaining,
+                } => {
                     if live.handle.kill().is_err() {
+                        *attempts_remaining = attempts_remaining.saturating_sub(1);
+                        if *attempts_remaining == 0 {
+                            live.state =
+                                LiveProcessState::UnconfirmedStop { reason: StopReason::Cancelled };
+                        }
                         return;
                     }
                 }
@@ -4262,6 +4270,58 @@ mod tests {
                         })
                 );
             }
+        }
+
+        #[test]
+        fn repeated_send_cancel_consumes_cli_stop_retry_budget() {
+            #[derive(Clone)]
+            struct CountingFailKillHandle {
+                kill_calls: Arc<std::sync::atomic::AtomicUsize>,
+            }
+            impl SpawnedProcess for CountingFailKillHandle {
+                fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                    Ok(None)
+                }
+                fn kill(&mut self) -> Result<(), ProcessError> {
+                    let _ = self.kill_calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    Err(ProcessError::IoFailed("EPERM".to_owned()))
+                }
+            }
+            struct SingleSpawner(Option<CountingFailKillHandle>);
+            impl ProcessSpawner for SingleSpawner {
+                type Handle = CountingFailKillHandle;
+                fn spawn(&mut self, _: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                    self.0.take().ok_or(ProcessError::NoScriptedResponse)
+                }
+            }
+
+            let kill_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut port = ConcurrentCliWorkerPort::new(
+                CliProviderConfig::agy(),
+                SingleSpawner(Some(CountingFailKillHandle { kill_calls: Arc::clone(&kill_calls) })),
+                Vec::new(),
+            );
+            let job = JobId::const_new::<1>();
+            assert_eq!(
+                port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+
+            for _ in 0..usize::from(MAX_STOPPING_KILL_ATTEMPTS) + 10 {
+                port.send_cancel(job);
+            }
+            assert_eq!(
+                kill_calls.load(std::sync::atomic::Ordering::Acquire),
+                1 + usize::from(MAX_STOPPING_KILL_ATTEMPTS)
+            );
+            assert_eq!(port.poll_report(), None);
+            assert_eq!(
+                kill_calls.load(std::sync::atomic::Ordering::Acquire),
+                1 + usize::from(MAX_STOPPING_KILL_ATTEMPTS)
+            );
+            assert_eq!(port.in_flight_count(), 1);
+            assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
         }
     }
 }
