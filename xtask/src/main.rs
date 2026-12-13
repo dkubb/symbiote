@@ -1523,6 +1523,11 @@ fn run_verus_for_features(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::{
         CovCounts, ISOLATED_LIB_CHECK_FEATURES, TaskCommand, UNIFIED_CHECK_FEATURES,
         aggregate_dst_coverage_by_crate, check_no_python, check_rust_hygiene,
@@ -1532,6 +1537,68 @@ mod tests {
         find_forbidden_tier0_manifest_dep, find_rust_hygiene_violations, has_manifest_feature,
         has_python_shebang, parse_package_name, plan_test_invocations, resolve_repo_root,
     };
+
+    static TEST_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    const MAX_TEST_TEMP_ATTEMPTS: usize = 64;
+
+    struct TestTempDir {
+        path: PathBuf,
+    }
+
+    impl TestTempDir {
+        fn new(label: &str) -> Result<Self, String> {
+            Self::create_in(
+                &std::env::temp_dir(),
+                label,
+                &TEST_TEMP_COUNTER,
+                MAX_TEST_TEMP_ATTEMPTS,
+            )
+        }
+
+        fn create_in(
+            base: &Path,
+            label: &str,
+            counter: &AtomicU64,
+            max_attempts: usize,
+        ) -> Result<Self, String> {
+            let pid = std::process::id();
+            for _ in 0..max_attempts {
+                let id = counter.fetch_add(1, Ordering::Relaxed);
+                let path = base.join(format!("symbiote-xtask-main-{label}-{pid}-{id}"));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Ok(Self { path }),
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(err) => {
+                        return Err(format!(
+                            "failed to create temp dir `{}`: {err}",
+                            path.display()
+                        ));
+                    }
+                }
+            }
+            Err(format!(
+                "failed to create exclusive temp dir under `{}` after {max_attempts} attempts",
+                base.display()
+            ))
+        }
+
+        fn write(&self, rel: &str, content: &str) -> Result<(), String> {
+            let target = self.path.join(rel);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|err| {
+                    format!("failed to create parent `{}`: {err}", parent.display())
+                })?;
+            }
+            fs::write(&target, content)
+                .map_err(|err| format!("failed to write `{}`: {err}", target.display()))
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.path));
+        }
+    }
 
     #[test]
     fn command_wire_round_trip() {
@@ -1740,16 +1807,6 @@ TOTAL                                         600                70    88.33%   
 
     #[test]
     fn hygiene_catches_coverage_attributes_and_scans_xtask_root() -> Result<(), String> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        struct Guard(std::path::PathBuf);
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                drop(std::fs::remove_dir_all(&self.0));
-            }
-        }
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-
         for (label, snippet) in [
             ("outer coverage(off)", "#[coverage(off)] fn f() {}"),
             ("inner coverage(off)", "#![coverage(off)]\nfn f() {}"),
@@ -1768,24 +1825,15 @@ TOTAL                                         600                70    88.33%   
             );
         }
 
-        let root = std::env::temp_dir().join(format!(
-            "symbiote-xtask-hygiene-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(root.join("xtask/src")).map_err(|e| e.to_string())?;
-        let _guard = Guard(root.clone());
-
-        std::fs::write(
-            root.join("xtask/src/fixture.rs"),
+        let dir = TestTempDir::new("hygiene")?;
+        dir.write(
+            "xtask/src/fixture.rs",
             "const TEST_STR: &str = \"#[coverage(off)] admit();\";\n",
-        )
-        .map_err(|e| e.to_string())?;
-        assert_eq!(check_rust_hygiene(&root), Ok(()));
+        )?;
+        assert_eq!(check_rust_hygiene(&dir.path), Ok(()));
 
-        std::fs::write(root.join("xtask/src/escape.rs"), "#![coverage(off)]\nfn f() {}\n")
-            .map_err(|e| e.to_string())?;
-        let err = check_rust_hygiene(&root);
+        dir.write("xtask/src/escape.rs", "#![coverage(off)]\nfn f() {}\n")?;
+        let err = check_rust_hygiene(&dir.path);
         assert!(err.as_ref().is_err_and(|m| m.contains("coverage(...)")));
         Ok(())
     }
@@ -1836,51 +1884,20 @@ TOTAL                                         600                70    88.33%   
 
     #[test]
     fn discovers_isolated_lib_and_schema_tests_under_apps_and_crates() -> Result<(), String> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        struct Guard(std::path::PathBuf);
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                drop(std::fs::remove_dir_all(&self.0));
-            }
-        }
-
-        static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-        let pid = std::process::id();
-        let base = std::env::temp_dir();
-        let mut root = None;
-        for _ in 0..64 {
-            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let candidate = base.join(format!("symbiote-xtask-main-test-{pid}-{seq}"));
-            match std::fs::create_dir(&candidate) {
-                Ok(()) => {
-                    root = Some(candidate);
-                    break;
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(err) => return Err(err.to_string()),
-            }
-        }
-        let root = root.ok_or_else(|| "failed to create exclusive temp test dir".to_owned())?;
-        let _guard = Guard(root.clone());
-
-        std::fs::create_dir_all(root.join("apps/demo-app/src")).map_err(|e| e.to_string())?;
-        std::fs::create_dir_all(root.join("apps/demo-app/tests")).map_err(|e| e.to_string())?;
-        std::fs::write(
-            root.join("apps/demo-app/Cargo.toml"),
+        let dir = TestTempDir::new("discover-apps")?;
+        dir.write(
+            "apps/demo-app/Cargo.toml",
             "[package]\nname = \"demo-app\"\n[features]\nserde = []\nschemars = []\n",
-        )
-        .map_err(|e| e.to_string())?;
-        std::fs::write(root.join("apps/demo-app/src/lib.rs"), "").map_err(|e| e.to_string())?;
-        std::fs::write(root.join("apps/demo-app/tests/schema_tests.rs"), "")
-            .map_err(|e| e.to_string())?;
+        )?;
+        dir.write("apps/demo-app/src/lib.rs", "")?;
+        dir.write("apps/demo-app/tests/schema_tests.rs", "")?;
 
         assert_eq!(
-            discover_isolated_lib_feature_checks(&root),
+            discover_isolated_lib_feature_checks(&dir.path),
             Ok(vec![("demo-app".to_owned(), "schemars"), ("demo-app".to_owned(), "serde"),])
         );
         assert_eq!(
-            discover_isolated_schemars_test_packages(&root),
+            discover_isolated_schemars_test_packages(&dir.path),
             Ok(vec!["demo-app".to_owned()])
         );
         Ok(())
@@ -1939,16 +1956,6 @@ TOTAL                                         600                70    88.33%   
     #[test]
     fn no_python_check_rejects_extensions_and_shebangs_while_allowing_shell_and_rust()
     -> Result<(), String> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        struct Guard(std::path::PathBuf);
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                drop(std::fs::remove_dir_all(&self.0));
-            }
-        }
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-
         for bad in [
             b"#!/usr/bin/env python\nprint(1)\n".as_slice(),
             b"#!/usr/bin/env python3\n".as_slice(),
@@ -1980,31 +1987,54 @@ TOTAL                                         600                70    88.33%   
             );
         }
 
-        let root = std::env::temp_dir().join(format!(
-            "symbiote-xtask-nopy-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-        let _guard = Guard(root.clone());
+        let dir = TestTempDir::new("nopy")?;
+        dir.write("ok.sh", "#!/usr/bin/env bash\necho ok\n")?;
+        dir.write("lib.rs", "#![forbid(unsafe_code)]\n")?;
+        assert_eq!(check_no_python(&dir.path), Ok(()));
 
-        std::fs::write(root.join("ok.sh"), "#!/usr/bin/env bash\necho ok\n")
-            .map_err(|e| e.to_string())?;
-        std::fs::write(root.join("lib.rs"), "#![forbid(unsafe_code)]\n")
-            .map_err(|e| e.to_string())?;
-        assert_eq!(check_no_python(&root), Ok(()));
-
-        let shebang_script = root.join("helper");
-        std::fs::write(&shebang_script, "#!/usr/bin/env python3\nprint('hi')\n")
-            .map_err(|e| e.to_string())?;
-        let err = check_no_python(&root);
+        dir.write("helper", "#!/usr/bin/env python3\nprint('hi')\n")?;
+        let err = check_no_python(&dir.path);
         assert!(err.as_ref().is_err_and(|m| m.contains("Python shebang")));
-        std::fs::remove_file(&shebang_script).map_err(|e| e.to_string())?;
+        fs::remove_file(dir.path.join("helper")).map_err(|e| e.to_string())?;
 
-        let pyi_file = root.join("stubs.PYI");
-        std::fs::write(&pyi_file, "x: int\n").map_err(|e| e.to_string())?;
-        let err = check_no_python(&root);
+        dir.write("stubs.PYI", "x: int\n")?;
+        let err = check_no_python(&dir.path);
         assert!(err.as_ref().is_err_and(|m| m.contains("Python script")));
+        Ok(())
+    }
+
+    #[test]
+    fn test_temp_dir_preserves_preexisting_marker_on_collision_and_early_error()
+    -> Result<(), String> {
+        let sandbox = TestTempDir::new("collision-sandbox")?;
+        let pid = std::process::id();
+        let colliding = sandbox.path.join(format!("symbiote-xtask-main-fixture-{pid}-0"));
+        let marker = colliding.join("owner");
+        fs::create_dir(&colliding).map_err(|err| err.to_string())?;
+        fs::write(&marker, b"previous owner").map_err(|err| err.to_string())?;
+
+        // 1. Exhausted retry budget: Drop is never armed and colliding marker survives.
+        assert!(TestTempDir::create_in(&sandbox.path, "fixture", &AtomicU64::new(0), 1).is_err());
+        assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
+
+        // 2. Normal completion: retries past colliding dir and cleans only owned dir.
+        let owned = TestTempDir::create_in(&sandbox.path, "fixture", &AtomicU64::new(0), 4)?;
+        let owned_path = owned.path.clone();
+        assert_ne!(owned_path, colliding);
+        owned.write("xtask/src/ok.rs", "pub fn ok() {}\n")?;
+        assert_eq!(check_rust_hygiene(&owned.path), Ok(()));
+        drop(owned);
+        assert!(!owned_path.exists());
+        assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
+
+        // 3. Early-error check failure after exclusive creation: owned dir cleaned, marker intact.
+        let owned_err = TestTempDir::create_in(&sandbox.path, "fixture", &AtomicU64::new(0), 4)?;
+        let err_path = owned_err.path.clone();
+        owned_err.write("xtask/src/bad.rs", "#![coverage(off)]\nfn f() {}\n")?;
+        assert!(check_rust_hygiene(&owned_err.path).is_err());
+        drop(owned_err);
+        assert!(!err_path.exists());
+        assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
         Ok(())
     }
 
