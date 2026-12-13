@@ -3015,8 +3015,27 @@ fn check_flow_mapping_uses(
     None
 }
 
+fn find_latest_tag_violation(line_no: usize, text: &str) -> Option<String> {
+    for raw_token in text
+        .split(|c: char| c.is_whitespace() || matches!(c, '[' | ']' | '{' | '}' | ',' | '"' | '\''))
+    {
+        let token = raw_token.trim_end_matches(':');
+        if token.is_empty() {
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        if lower.ends_with("-latest") || lower.ends_with(":latest") {
+            return Some(format!(
+                "line {line_no}: forbidden floating `latest` runner or image tag `{token}`"
+            ));
+        }
+    }
+    None
+}
+
 struct YamlBlockScalar {
     parent_indent: usize,
+    skip_body: bool,
     uses_capture: Option<(usize, Option<String>, Vec<String>)>,
 }
 
@@ -3034,6 +3053,10 @@ fn find_workflow_pinning_violation(workflow_yaml: &str) -> Option<String> {
             if indent > scalar.parent_indent {
                 if let Some((_, _, lines)) = &mut scalar.uses_capture {
                     lines.push(trimmed.to_owned());
+                } else if !scalar.skip_body
+                    && let Some(err) = find_latest_tag_violation(line_no, trimmed)
+                {
+                    return Some(err);
                 }
                 continue;
             }
@@ -3064,7 +3087,11 @@ fn find_workflow_pinning_violation(workflow_yaml: &str) -> Option<String> {
             if is_yaml_block_scalar_indicator(val) {
                 let uses_capture =
                     (key == "uses").then(|| (line_no, comment_part.map(str::to_owned), Vec::new()));
-                block_scalar = Some(YamlBlockScalar { parent_indent: indent, uses_capture });
+                block_scalar = Some(YamlBlockScalar {
+                    parent_indent: indent,
+                    skip_body: key == "run",
+                    uses_capture,
+                });
             } else if key == "uses" {
                 if let Some(err) = validate_uses_pin(line_no, val, comment_part) {
                     return Some(err);
@@ -3076,14 +3103,8 @@ fn find_workflow_pinning_violation(workflow_yaml: &str) -> Option<String> {
             }
         }
 
-        for token in code_trimmed
-            .split(|c: char| c.is_whitespace() || matches!(c, '[' | ']' | ',' | '"' | '\'' | ':'))
-        {
-            if token.to_ascii_lowercase().ends_with("-latest") {
-                return Some(format!(
-                    "line {line_no}: forbidden floating `-latest` runner or tag `{token}`"
-                ));
-            }
+        if let Some(err) = find_latest_tag_violation(line_no, code_trimmed) {
+            return Some(err);
         }
     }
 
@@ -4511,11 +4532,31 @@ jobs:
                 "jobs:\n  ci:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: >-\n          actions/checkout@v4\n",
                 "40-character commit SHA",
             ),
-            ("ubuntu-latest runner", "jobs:\n  ci:\n    runs-on: ubuntu-latest\n", "-latest"),
+            ("ubuntu-latest runner", "jobs:\n  ci:\n    runs-on: ubuntu-latest\n", "latest"),
             (
                 "matrix macos-latest runner",
                 "jobs:\n  ci:\n    strategy:\n      matrix:\n        os: [ubuntu-24.04, macos-latest]\n    runs-on: ${{ matrix.os }}\n",
-                "-latest",
+                "latest",
+            ),
+            (
+                "folded runs-on ubuntu-latest",
+                "jobs:\n  ci:\n    runs-on: >-\n      ubuntu-latest\n",
+                "latest",
+            ),
+            (
+                "container rust:latest",
+                "jobs:\n  ci:\n    runs-on: ubuntu-24.04\n    container: rust:latest\n",
+                "latest",
+            ),
+            (
+                "container image latest",
+                "jobs:\n  ci:\n    runs-on: ubuntu-24.04\n    container:\n      image: ghcr.io/org/tool:latest\n",
+                "latest",
+            ),
+            (
+                "flow container image latest",
+                "jobs:\n  ci:\n    runs-on: ubuntu-24.04\n    container: { image: rust:latest }\n",
+                "latest",
             ),
         ] {
             let violation = super::find_workflow_pinning_violation(bad_yaml);
