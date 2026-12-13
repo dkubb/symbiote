@@ -84,6 +84,18 @@ impl<'de> serde::Deserialize<'de> for EventLogIdSnapshot {
         D: serde::Deserializer<'de>,
     {
         let raw = RawEventLogIdSnapshot::deserialize(deserializer)?;
+        if raw.accepted.len() > DEFAULT_MAX_EVENTS {
+            return Err(serde::de::Error::custom(format!(
+                "accepted event count {} exceeds maximum {DEFAULT_MAX_EVENTS} in EventLogIdSnapshot",
+                raw.accepted.len()
+            )));
+        }
+        if raw.rejected.len() > DEFAULT_MAX_REJECTED {
+            return Err(serde::de::Error::custom(format!(
+                "rejected event count {} exceeds maximum {DEFAULT_MAX_REJECTED} in EventLogIdSnapshot",
+                raw.rejected.len()
+            )));
+        }
         let mut rejected = BTreeSet::new();
         for id in raw.rejected {
             if !rejected.insert(id) {
@@ -613,5 +625,46 @@ mod tests {
 
         wide[61_999] = CausalDepth::MAX;
         assert_eq!(compute_next_depth(&wide), None);
+    }
+
+    #[cfg(feature = "serde")]
+    mod event_log_id_snapshot {
+        use super::super::{DEFAULT_MAX_EVENTS, DEFAULT_MAX_REJECTED, EventLogIdSnapshot};
+        use crate::EventId;
+
+        #[test]
+        fn deserialize_rejects_accepted_and_rejected_past_default_caps() {
+            let over_accepted: Vec<EventId> = (1..=u64::try_from(DEFAULT_MAX_EVENTS + 1)
+                .unwrap_or(0))
+                .filter_map(|seq| EventId::try_new(1, seq).ok())
+                .collect();
+            assert_eq!(over_accepted.len(), DEFAULT_MAX_EVENTS + 1);
+            let accepted_json = serde_json::json!({
+                "accepted": over_accepted,
+                "rejected": [],
+            })
+            .to_string();
+            let err = serde_json::from_str::<EventLogIdSnapshot>(&accepted_json).err();
+            assert!(
+                err.as_ref().is_some_and(|e| e.to_string().contains("accepted event count")),
+                "expected accepted capacity error, got {err:?}"
+            );
+
+            let over_rejected: Vec<EventId> = (1..=u64::try_from(DEFAULT_MAX_REJECTED + 1)
+                .unwrap_or(0))
+                .filter_map(|seq| EventId::try_new(2, seq).ok())
+                .collect();
+            assert_eq!(over_rejected.len(), DEFAULT_MAX_REJECTED + 1);
+            let rejected_json = serde_json::json!({
+                "accepted": [],
+                "rejected": over_rejected,
+            })
+            .to_string();
+            let err = serde_json::from_str::<EventLogIdSnapshot>(&rejected_json).err();
+            assert!(
+                err.as_ref().is_some_and(|e| e.to_string().contains("rejected event count")),
+                "expected rejected capacity error, got {err:?}"
+            );
+        }
     }
 }
