@@ -2092,6 +2092,7 @@ struct AdversarialLoopWorker {
     retry_counts: BTreeMap<(symbiote_kernel::ScopeInstanceId, TransitionId), usize>,
     forced_chain_done: bool,
     child_splices_done: BTreeSet<symbiote_kernel::ScopeInstanceId>,
+    cancel_requested_jobs: BTreeSet<JobId>,
 }
 
 impl AdversarialLoopWorker {
@@ -2106,6 +2107,7 @@ impl AdversarialLoopWorker {
             retry_counts: BTreeMap::new(),
             forced_chain_done: false,
             child_splices_done: BTreeSet::new(),
+            cancel_requested_jobs: BTreeSet::new(),
         }
     }
 
@@ -2155,13 +2157,21 @@ impl AdversarialLoopWorker {
                         entry.phase = LoopJobPhase::InDoubt { will_retry };
                         batches.push(vec![WorkerReport::InDoubt { job: job_id }]);
                     } else {
-                        entry.phase = LoopJobPhase::Running;
+                        entry.phase = if self.cancel_requested_jobs.contains(&job_id) {
+                            LoopJobPhase::CancelTimedOut
+                        } else {
+                            LoopJobPhase::Running
+                        };
                         batches.push(vec![WorkerReport::Started { job: job_id }]);
                     }
                     next_in_flight.push(entry);
                 }
                 LoopJobPhase::InDoubt { will_retry: false } => {
-                    entry.phase = LoopJobPhase::Running;
+                    entry.phase = if self.cancel_requested_jobs.contains(&job_id) {
+                        LoopJobPhase::CancelTimedOut
+                    } else {
+                        LoopJobPhase::Running
+                    };
                     batches.push(vec![WorkerReport::Reconciled { job: job_id }]);
                     next_in_flight.push(entry);
                 }
@@ -2258,6 +2268,7 @@ impl WorkerPort<String> for AdversarialLoopWorker {
     }
 
     fn send_cancel(&mut self, job: JobId) {
+        let _ = self.cancel_requested_jobs.insert(job);
         for entry in &mut self.in_flight {
             if entry.job.job_id == job && entry.phase == LoopJobPhase::Running {
                 entry.phase = LoopJobPhase::CancelTimedOut;
@@ -2306,11 +2317,25 @@ impl WorkerPort<String> for AdversarialLoopWorker {
         self.session.binding()
     }
 
+    fn retention_state(&self) -> symbiote_runtime::WorkerRetentionState {
+        if self.has_pending_work()
+            || !self.retry_counts.is_empty()
+            || self.forced_chain_done
+            || !self.child_splices_done.is_empty()
+            || !self.cancel_requested_jobs.is_empty()
+        {
+            symbiote_runtime::WorkerRetentionState::RetainingWork
+        } else {
+            symbiote_runtime::WorkerRetentionState::Clean
+        }
+    }
+
     fn bind_session(
         &mut self,
         binding: symbiote_runtime::SessionBinding,
-    ) -> Result<(), symbiote_runtime::SessionBinding> {
-        self.session.bind_or_verify(binding)
+    ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+        let retention = self.retention_state();
+        self.session.bind_or_verify_with_state(binding, retention)
     }
 }
 

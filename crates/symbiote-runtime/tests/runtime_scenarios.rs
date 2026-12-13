@@ -1740,8 +1740,13 @@ impl WorkerPort<String> for DurableAckWorker {
         self.session.binding()
     }
 
-    fn bind_session(&mut self, binding: SessionBinding) -> Result<(), SessionBinding> {
-        self.session.bind_or_verify(binding)
+    fn bind_session(
+        &mut self,
+        binding: SessionBinding,
+    ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+        self.session
+            .bind_or_verify(binding)
+            .map_err(symbiote_runtime::WorkerSessionError::AlreadyBound)
     }
 }
 
@@ -2476,8 +2481,13 @@ impl WorkerPort<String> for QueuedCancelRetainingWorker {
         self.session.binding()
     }
 
-    fn bind_session(&mut self, binding: SessionBinding) -> Result<(), SessionBinding> {
-        self.session.bind_or_verify(binding)
+    fn bind_session(
+        &mut self,
+        binding: SessionBinding,
+    ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+        self.session
+            .bind_or_verify(binding)
+            .map_err(symbiote_runtime::WorkerSessionError::AlreadyBound)
     }
 }
 

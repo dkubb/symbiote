@@ -485,10 +485,18 @@ mod tests {
                 self.inner.session_binding()
             }
 
+            fn retention_state(&self) -> symbiote_runtime::WorkerRetentionState {
+                if self.injected.is_empty() {
+                    self.inner.retention_state()
+                } else {
+                    symbiote_runtime::WorkerRetentionState::RetainingWork
+                }
+            }
+
             fn bind_session(
                 &mut self,
                 binding: symbiote_runtime::SessionBinding,
-            ) -> Result<(), symbiote_runtime::SessionBinding> {
+            ) -> Result<(), symbiote_runtime::WorkerSessionError> {
                 self.inner.bind_session(binding)
             }
         }

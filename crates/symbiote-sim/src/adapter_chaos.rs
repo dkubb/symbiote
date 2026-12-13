@@ -162,10 +162,14 @@ impl<W: WorkerPort<String>> WorkerPort<String> for SharedWorker<W> {
         self.0.borrow().session_binding()
     }
 
+    fn retention_state(&self) -> symbiote_runtime::WorkerRetentionState {
+        self.0.borrow().retention_state()
+    }
+
     fn bind_session(
         &mut self,
         binding: symbiote_runtime::SessionBinding,
-    ) -> Result<(), symbiote_runtime::SessionBinding> {
+    ) -> Result<(), symbiote_runtime::WorkerSessionError> {
         self.0.borrow_mut().bind_session(binding)
     }
 }
@@ -289,10 +293,14 @@ impl<W: WorkerPort<String>> WorkerPort<String> for DelayedSharedWorker<W> {
         self.inner.session_binding()
     }
 
+    fn retention_state(&self) -> symbiote_runtime::WorkerRetentionState {
+        self.inner.retention_state()
+    }
+
     fn bind_session(
         &mut self,
         binding: symbiote_runtime::SessionBinding,
-    ) -> Result<(), symbiote_runtime::SessionBinding> {
+    ) -> Result<(), symbiote_runtime::WorkerSessionError> {
         self.inner.bind_session(binding)
     }
 }
@@ -1506,8 +1514,10 @@ mod tests {
             fn bind_session(
                 &mut self,
                 binding: symbiote_runtime::SessionBinding,
-            ) -> Result<(), symbiote_runtime::SessionBinding> {
-                self.session.bind_or_verify(binding)
+            ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+                self.session
+                    .bind_or_verify(binding)
+                    .map_err(symbiote_runtime::WorkerSessionError::AlreadyBound)
             }
         }
 
@@ -1615,9 +1625,15 @@ mod tests {
             assert_eq!(delayed.bind_session(b_a), Ok(()));
             assert_eq!(shared.session_binding(), Some(b_a));
             assert_eq!(delayed.session_binding(), Some(b_a));
-            assert_eq!(delayed.bind_session(b_b), Err(b_a));
+            assert_eq!(
+                delayed.bind_session(b_b),
+                Err(symbiote_runtime::WorkerSessionError::AlreadyBound(b_a))
+            );
             let mut shared_mut = shared;
-            assert_eq!(shared_mut.bind_session(b_b), Err(b_a));
+            assert_eq!(
+                shared_mut.bind_session(b_b),
+                Err(symbiote_runtime::WorkerSessionError::AlreadyBound(b_a))
+            );
             assert_eq!(shared_mut.session_binding(), Some(b_a));
         }
     }

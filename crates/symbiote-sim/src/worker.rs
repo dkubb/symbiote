@@ -9,7 +9,7 @@ use symbiote_kernel::{
 use symbiote_petri::{GuardTag, MAX_PLACES, TransitionId};
 use symbiote_runtime::{
     DispatchedJob, ExpansionProposal, SessionBinding, WorkerError, WorkerJobOwnership, WorkerPort,
-    WorkerReport, WorkerSessionSlot,
+    WorkerReport, WorkerRetentionState, WorkerSessionError, WorkerSessionSlot,
 };
 
 use crate::fault::{FaultProfile, Percent};
@@ -736,8 +736,20 @@ impl WorkerPort<String> for SimWorker {
         self.session.binding()
     }
 
-    fn bind_session(&mut self, binding: SessionBinding) -> Result<(), SessionBinding> {
-        self.session.bind_or_verify(binding)
+    fn retention_state(&self) -> WorkerRetentionState {
+        if self.dispatched_count > 0
+            || self.has_pending_work()
+            || !self.cancel_requested_jobs.is_empty()
+        {
+            WorkerRetentionState::RetainingWork
+        } else {
+            WorkerRetentionState::Clean
+        }
+    }
+
+    fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
+        let retention = self.retention_state();
+        self.session.bind_or_verify_with_state(binding, retention)
     }
 }
 
@@ -1520,8 +1532,20 @@ mod tests {
                 assert_eq!(worker.bind_session(b_a), Ok(()));
                 assert_eq!(worker.session_binding(), Some(b_a));
                 assert_eq!(worker.bind_session(b_a), Ok(()));
-                assert_eq!(worker.bind_session(b_b), Err(b_a));
+                assert_eq!(
+                    worker.bind_session(b_b),
+                    Err(symbiote_runtime::WorkerSessionError::AlreadyBound(b_a))
+                );
                 assert_eq!(worker.session_binding(), Some(b_a));
+
+                // Dirty unbound worker holding dispatched work fails closed on bind_session.
+                let mut dirty = SimWorker::new(SimSeed(8), FaultProfile::clean());
+                assert_eq!(dirty.dispatch(dispatched(1, 1, 1)), Ok(()));
+                assert_eq!(
+                    dirty.bind_session(b_a),
+                    Err(symbiote_runtime::WorkerSessionError::DirtyUnbound)
+                );
+                assert_eq!(dirty.session_binding(), None);
             }
         }
     }
@@ -1800,7 +1824,11 @@ mod proptests {
                     prop_assert_eq!(worker.bind_session(b_a), Ok(()));
                     prop_assert_eq!(
                         worker.bind_session(b_b),
-                        if b_a == b_b { Ok(()) } else { Err(b_a) }
+                        if b_a == b_b {
+                            Ok(())
+                        } else {
+                            Err(symbiote_runtime::WorkerSessionError::AlreadyBound(b_a))
+                        }
                     );
                     prop_assert_eq!(worker.session_binding(), Some(b_a));
                 }

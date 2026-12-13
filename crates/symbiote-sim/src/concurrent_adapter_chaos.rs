@@ -239,10 +239,14 @@ impl<W: WorkerPort<String>> WorkerPort<String> for SharedPort<W> {
         self.0.borrow().session_binding()
     }
 
+    fn retention_state(&self) -> symbiote_runtime::WorkerRetentionState {
+        self.0.borrow().retention_state()
+    }
+
     fn bind_session(
         &mut self,
         binding: symbiote_runtime::SessionBinding,
-    ) -> Result<(), symbiote_runtime::SessionBinding> {
+    ) -> Result<(), symbiote_runtime::WorkerSessionError> {
         self.0.borrow_mut().bind_session(binding)
     }
 }
@@ -1413,7 +1417,10 @@ mod tests {
             assert_eq!(port.session_binding(), None);
             assert_eq!(port.bind_session(b_a), Ok(()));
             assert_eq!(port.session_binding(), Some(b_a));
-            assert_eq!(port.bind_session(b_b), Err(b_a));
+            assert_eq!(
+                port.bind_session(b_b),
+                Err(symbiote_runtime::WorkerSessionError::AlreadyBound(b_a))
+            );
             assert_eq!(port.session_binding(), Some(b_a));
         }
     }

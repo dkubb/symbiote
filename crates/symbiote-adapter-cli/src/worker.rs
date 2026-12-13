@@ -11,7 +11,7 @@ use symbiote_atlas::PatternId;
 use symbiote_kernel::{FailureKind, JobId};
 use symbiote_runtime::{
     DispatchedJob, SessionBinding, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
-    WorkerSessionSlot,
+    WorkerRetentionState, WorkerSessionError, WorkerSessionSlot,
 };
 
 use crate::envelope::{parse_provider_response, provider_response_openai_strict_schema};
@@ -378,6 +378,10 @@ impl FailureDiagnosticCache {
 
     fn get(&self, job: JobId) -> Option<&CliFailureDiagnostic> {
         self.entries.get(&job)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     fn record(&mut self, job: JobId, diagnostic: CliFailureDiagnostic) {
@@ -802,8 +806,22 @@ impl<R: ProcessRunner> WorkerPort<String> for CliWorkerPort<R> {
         self.session.binding()
     }
 
-    fn bind_session(&mut self, binding: SessionBinding) -> Result<(), SessionBinding> {
-        self.session.bind_or_verify(binding)
+    fn retention_state(&self) -> WorkerRetentionState {
+        if self.unacked_report.is_some()
+            || !self.reports.is_empty()
+            || !self.pending.is_empty()
+            || !self.cancelled.is_empty()
+            || !self.failure_diagnostics.is_empty()
+        {
+            WorkerRetentionState::RetainingWork
+        } else {
+            WorkerRetentionState::Clean
+        }
+    }
+
+    fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
+        let retention = self.retention_state();
+        self.session.bind_or_verify_with_state(binding, retention)
     }
 }
 
@@ -1190,8 +1208,21 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
         self.session.binding()
     }
 
-    fn bind_session(&mut self, binding: SessionBinding) -> Result<(), SessionBinding> {
-        self.session.bind_or_verify(binding)
+    fn retention_state(&self) -> WorkerRetentionState {
+        if self.unacked_report.is_some()
+            || !self.reports.is_empty()
+            || !self.in_flight.is_empty()
+            || !self.failure_diagnostics.is_empty()
+        {
+            WorkerRetentionState::RetainingWork
+        } else {
+            WorkerRetentionState::Clean
+        }
+    }
+
+    fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
+        let retention = self.retention_state();
+        self.session.bind_or_verify_with_state(binding, retention)
     }
 }
 
@@ -3114,8 +3145,27 @@ mod tests {
             assert_eq!(sync_port.bind_session(b_a), Ok(()));
             assert_eq!(sync_port.session_binding(), Some(b_a));
             assert_eq!(sync_port.bind_session(b_a), Ok(()));
-            assert_eq!(sync_port.bind_session(b_b), Err(b_a));
+            assert_eq!(
+                sync_port.bind_session(b_b),
+                Err(symbiote_runtime::WorkerSessionError::AlreadyBound(b_a))
+            );
             assert_eq!(sync_port.session_binding(), Some(b_a));
+
+            let mut dirty_sync =
+                CliWorkerPort::new(CliProviderConfig::agy(), FakeProcessRunner::new(), Vec::new());
+            assert_eq!(
+                dirty_sync.dispatch(make_job(
+                    JobId::const_new::<1>(),
+                    CapabilityId::const_new::<1>(),
+                    vec![]
+                )),
+                Ok(())
+            );
+            assert_eq!(
+                dirty_sync.bind_session(b_a),
+                Err(symbiote_runtime::WorkerSessionError::DirtyUnbound)
+            );
+            assert_eq!(dirty_sync.session_binding(), None);
 
             let mut conc_port = ConcurrentCliWorkerPort::from_runner(
                 CliProviderConfig::agy(),
@@ -3126,8 +3176,30 @@ mod tests {
             assert_eq!(conc_port.bind_session(b_a), Ok(()));
             assert_eq!(conc_port.session_binding(), Some(b_a));
             assert_eq!(conc_port.bind_session(b_a), Ok(()));
-            assert_eq!(conc_port.bind_session(b_b), Err(b_a));
+            assert_eq!(
+                conc_port.bind_session(b_b),
+                Err(symbiote_runtime::WorkerSessionError::AlreadyBound(b_a))
+            );
             assert_eq!(conc_port.session_binding(), Some(b_a));
+
+            let mut dirty_conc = ConcurrentCliWorkerPort::from_runner(
+                CliProviderConfig::agy(),
+                FakeProcessRunner::new(),
+                Vec::new(),
+            );
+            assert_eq!(
+                dirty_conc.dispatch(make_job(
+                    JobId::const_new::<1>(),
+                    CapabilityId::const_new::<1>(),
+                    vec![]
+                )),
+                Ok(())
+            );
+            assert_eq!(
+                dirty_conc.bind_session(b_a),
+                Err(symbiote_runtime::WorkerSessionError::DirtyUnbound)
+            );
+            assert_eq!(dirty_conc.session_binding(), None);
         }
     }
 }
@@ -3511,7 +3583,11 @@ mod proptests {
                         prop_assert_eq!(port.bind_session(b_a), Ok(()));
                         prop_assert_eq!(
                             port.bind_session(b_b),
-                            if b_a == b_b { Ok(()) } else { Err(b_a) }
+                            if b_a == b_b {
+                                Ok(())
+                            } else {
+                                Err(symbiote_runtime::WorkerSessionError::AlreadyBound(b_a))
+                            }
                         );
                         prop_assert_eq!(port.session_binding(), Some(b_a));
                     } else {
@@ -3526,7 +3602,11 @@ mod proptests {
                         prop_assert_eq!(port.bind_session(b_a), Ok(()));
                         prop_assert_eq!(
                             port.bind_session(b_b),
-                            if b_a == b_b { Ok(()) } else { Err(b_a) }
+                            if b_a == b_b {
+                                Ok(())
+                            } else {
+                                Err(symbiote_runtime::WorkerSessionError::AlreadyBound(b_a))
+                            }
                         );
                         prop_assert_eq!(port.session_binding(), Some(b_a));
                     }

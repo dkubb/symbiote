@@ -70,6 +70,19 @@ pub enum WorkerJobOwnership {
     Owned,
 }
 
+/// Closed two-state classification of whether a [`crate::WorkerPort`] retains
+/// dispatched, queued, in-flight, or unacknowledged work.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WorkerRetentionState {
+    /// Worker holds zero dispatched, queued, in-flight, or unacknowledged work.
+    #[verin(wire = "clean")]
+    Clean,
+    /// Worker holds dispatched, queued, in-flight, or unacknowledged work.
+    #[verin(wire = "retaining_work")]
+    RetainingWork,
+}
+
 /// Compute the 128-bit FNV-1a hash value for `bytes`.
 #[inline]
 #[must_use]
@@ -247,6 +260,15 @@ verin::verus! {
         }
     }
 
+    /// Typed rejection returned by [`WorkerSessionSlot`] and [`crate::WorkerPort::bind_session`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum WorkerSessionError {
+        /// Worker is already bound to a different durable [`SessionBinding`].
+        AlreadyBound(SessionBinding),
+        /// Worker is unbound yet already retains dispatched, in-flight, or buffered work.
+        DirtyUnbound,
+    }
+
     /// Write-once durable [`SessionBinding`] slot for retaining [`crate::WorkerPort`]s.
     ///
     /// Starts unbound, accepts one [`SessionBinding`] on first attachment, succeeds
@@ -321,6 +343,65 @@ verin::verus! {
                         Ok(())
                     } else {
                         Err(existing)
+                    }
+                }
+            }
+        }
+
+        /// Bind once to `expected` only when `retention` is [`WorkerRetentionState::Clean`],
+        /// succeeding idempotently for identical bindings and failing closed without
+        /// overwriting on mismatch or dirty unbound state.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`WorkerSessionError::DirtyUnbound`] when unbound with retained work,
+        /// or [`WorkerSessionError::AlreadyBound`] when bound to a different [`SessionBinding`].
+        pub fn bind_or_verify_with_state(
+            &mut self,
+            expected: SessionBinding,
+            retention: WorkerRetentionState,
+        ) -> (out: Result<(), WorkerSessionError>)
+            ensures
+                match old(self).spec_bound() {
+                    None => {
+                        if matches!(retention, WorkerRetentionState::Clean) {
+                            out is Ok && final(self).spec_bound() == Some(expected)
+                        } else {
+                            out == Err(WorkerSessionError::DirtyUnbound)
+                                && final(self).spec_bound() is None
+                        }
+                    }
+                    Some(existing) => {
+                        if existing.spec_session_id()@ == expected.spec_session_id()@
+                            && existing.spec_origin_digest().spec_high()
+                                == expected.spec_origin_digest().spec_high()
+                            && existing.spec_origin_digest().spec_low()
+                                == expected.spec_origin_digest().spec_low()
+                        {
+                            out is Ok && final(self).spec_bound() == Some(existing)
+                        } else {
+                            out == Err(WorkerSessionError::AlreadyBound(existing))
+                                && final(self).spec_bound() == Some(existing)
+                        }
+                    }
+                },
+        {
+            match self.bound {
+                None => match retention {
+                    WorkerRetentionState::Clean => {
+                        self.bound = Some(expected);
+                        Ok(())
+                    }
+                    WorkerRetentionState::RetainingWork => Err(WorkerSessionError::DirtyUnbound),
+                },
+                Some(existing) => {
+                    if existing.session_id.as_u64() == expected.session_id.as_u64()
+                        && existing.origin_digest.high == expected.origin_digest.high
+                        && existing.origin_digest.low == expected.origin_digest.low
+                    {
+                        Ok(())
+                    } else {
+                        Err(WorkerSessionError::AlreadyBound(existing))
                     }
                 }
             }
@@ -404,6 +485,28 @@ verin::verus! {
             matches!(self, Self::Owned)
         }
     }
+
+    impl WorkerRetentionState {
+        /// Return `true` when the worker holds zero retained work.
+        #[inline]
+        #[must_use]
+        pub const fn is_clean(self) -> (out: bool)
+            ensures
+                out <==> matches!(self, WorkerRetentionState::Clean),
+        {
+            matches!(self, Self::Clean)
+        }
+
+        /// Return `true` when the worker holds dispatched, queued, in-flight, or unacknowledged work.
+        #[inline]
+        #[must_use]
+        pub const fn has_retained_work(self) -> (out: bool)
+            ensures
+                out <==> matches!(self, WorkerRetentionState::RetainingWork),
+        {
+            matches!(self, Self::RetainingWork)
+        }
+    }
 }
 
 impl SessionOriginDigest {
@@ -426,6 +529,19 @@ impl fmt::Display for SessionBinding {
         write!(f, "session {} ({})", self.session_id, self.origin_digest)
     }
 }
+
+impl fmt::Display for WorkerSessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyBound(existing) => {
+                write!(f, "worker port is already bound to {existing}")
+            }
+            Self::DirtyUnbound => f.write_str("unbound worker port already holds retained work"),
+        }
+    }
+}
+
+impl core::error::Error for WorkerSessionError {}
 
 #[cfg(feature = "serde")]
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -483,7 +599,8 @@ mod tests {
 
     use super::{
         ArtifactDigest, ArtifactStatus, SessionBinding, SessionOriginDigest, TickKind,
-        WorkerJobOwnership, WorkerSessionSlot, fnv1a_128_hex,
+        WorkerJobOwnership, WorkerRetentionState, WorkerSessionError, WorkerSessionSlot,
+        fnv1a_128_hex,
     };
 
     mod fnv1a_128_hex {
@@ -868,6 +985,121 @@ mod tests {
             assert_eq!(slot.bind_or_verify(b_c_diff_id), Err(b_a));
             assert_eq!(slot.binding(), Some(b_a));
         }
+
+        mod bind_or_verify_with_state {
+            use super::*;
+
+            #[test]
+            fn rejects_dirty_unbound_binds_clean_and_allows_idempotent_bound_reattach() {
+                let b_a = SessionBinding::new(
+                    SessionId::const_new::<41>(),
+                    SessionOriginDigest::from_bytes(b"goal-A"),
+                );
+                let b_b = SessionBinding::new(
+                    SessionId::const_new::<42>(),
+                    SessionOriginDigest::from_bytes(b"goal-B"),
+                );
+
+                let mut slot = WorkerSessionSlot::new();
+                assert_eq!(
+                    slot.bind_or_verify_with_state(b_a, WorkerRetentionState::RetainingWork),
+                    Err(WorkerSessionError::DirtyUnbound)
+                );
+                assert_eq!(slot.binding(), None);
+
+                assert_eq!(
+                    slot.bind_or_verify_with_state(b_a, WorkerRetentionState::Clean),
+                    Ok(())
+                );
+                assert_eq!(slot.binding(), Some(b_a));
+                assert_eq!(
+                    slot.bind_or_verify_with_state(b_a, WorkerRetentionState::RetainingWork),
+                    Ok(())
+                );
+                assert_eq!(
+                    slot.bind_or_verify_with_state(b_b, WorkerRetentionState::Clean),
+                    Err(WorkerSessionError::AlreadyBound(b_a))
+                );
+                assert_eq!(slot.binding(), Some(b_a));
+            }
+        }
+    }
+
+    mod worker_retention_state {
+        use super::*;
+
+        #[test]
+        fn enforces_two_state_closed_set_wire_round_trip() {
+            assert_eq!(
+                WorkerRetentionState::members(),
+                &[WorkerRetentionState::Clean, WorkerRetentionState::RetainingWork]
+            );
+            for (idx, &state) in WorkerRetentionState::members().iter().enumerate() {
+                assert_eq!(state.index(), idx);
+                assert_eq!(*state.refined_index().as_inner(), idx);
+                assert_eq!(WorkerRetentionState::verus_from_index(idx), Some(state));
+                assert_eq!(WorkerRetentionState::parse(state.as_str()), Ok(state));
+                assert_eq!(WorkerRetentionState::from_str(state.as_str()), Ok(state));
+                assert_eq!(
+                    WorkerRetentionState::verus_parse_bytes(state.as_str().as_bytes()),
+                    Some(state)
+                );
+                assert_eq!(state.to_string(), state.as_str());
+            }
+            assert_eq!(WorkerRetentionState::verus_from_index(2), None);
+            assert_eq!(WorkerRetentionState::verus_parse_bytes(b"other"), None);
+            assert!(WorkerRetentionState::parse("other").is_err());
+        }
+
+        mod is_clean {
+            use super::*;
+
+            #[test]
+            fn returns_true_only_for_clean() {
+                assert!(WorkerRetentionState::Clean.is_clean());
+                assert!(!WorkerRetentionState::RetainingWork.is_clean());
+            }
+        }
+
+        mod has_retained_work {
+            use super::*;
+
+            #[test]
+            fn returns_true_only_for_retaining_work() {
+                assert!(!WorkerRetentionState::Clean.has_retained_work());
+                assert!(WorkerRetentionState::RetainingWork.has_retained_work());
+            }
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn round_trips_json_and_rejects_unknown_wire_values() {
+            for &state in WorkerRetentionState::members() {
+                let encoded = serde_json::to_string(&state);
+                assert!(encoded.is_ok());
+                if let Ok(json) = encoded {
+                    assert_eq!(
+                        serde_json::from_str::<WorkerRetentionState>(&json).ok(),
+                        Some(state)
+                    );
+                }
+            }
+            assert!(serde_json::from_str::<WorkerRetentionState>("\"other\"").is_err());
+        }
+    }
+
+    mod worker_session_error {
+        use super::*;
+
+        #[test]
+        fn displays_both_variants() {
+            let b = SessionBinding::new(
+                SessionId::const_new::<7>(),
+                SessionOriginDigest::from_bytes(b"err"),
+            );
+            assert!(WorkerSessionError::AlreadyBound(b).to_string().contains("already bound"));
+            assert!(WorkerSessionError::DirtyUnbound.to_string().contains("retained work"));
+        }
     }
 }
 
@@ -879,7 +1111,8 @@ mod proptests {
 
     use super::{
         ArtifactDigest, ArtifactStatus, SessionBinding, SessionOriginDigest, TickKind,
-        WorkerJobOwnership, WorkerSessionSlot, fnv1a_128_hex,
+        WorkerJobOwnership, WorkerRetentionState, WorkerSessionError, WorkerSessionSlot,
+        fnv1a_128_hex,
     };
 
     mod fnv1a_128_hex {
@@ -1131,6 +1364,101 @@ mod proptests {
                         prop_assert_eq!(slot.bind_or_verify(b_b), Err(b_a));
                     }
                     prop_assert_eq!(slot.binding(), Some(b_a));
+                }
+            }
+        }
+
+        mod bind_or_verify_with_state {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn enforces_clean_bind_and_dirty_unbound_rejection(
+                    raw_sid_a in 1u64..=10_000,
+                    raw_sid_b in 1u64..=10_000,
+                    digest_a in any::<u128>(),
+                    digest_b in any::<u128>(),
+                    clean_idx in 0usize..2,
+                ) {
+                    if let (Ok(sid_a), Ok(sid_b)) =
+                        (SessionId::try_new(raw_sid_a), SessionId::try_new(raw_sid_b))
+                    {
+                        let b_a = SessionBinding::new(sid_a, SessionOriginDigest::from_u128(digest_a));
+                        let b_b = SessionBinding::new(sid_b, SessionOriginDigest::from_u128(digest_b));
+                        let retention = WorkerRetentionState::members()[clean_idx];
+                        let mut slot = WorkerSessionSlot::new();
+                        if retention.is_clean() {
+                            prop_assert_eq!(slot.bind_or_verify_with_state(b_a, retention), Ok(()));
+                            prop_assert_eq!(slot.binding(), Some(b_a));
+                            prop_assert_eq!(
+                                slot.bind_or_verify_with_state(
+                                    b_a,
+                                    WorkerRetentionState::RetainingWork,
+                                ),
+                                Ok(())
+                            );
+                            prop_assert_eq!(
+                                slot.bind_or_verify_with_state(b_b, WorkerRetentionState::Clean),
+                                if b_a == b_b {
+                                    Ok(())
+                                } else {
+                                    Err(WorkerSessionError::AlreadyBound(b_a))
+                                }
+                            );
+                            prop_assert_eq!(slot.binding(), Some(b_a));
+                        } else {
+                            prop_assert_eq!(
+                                slot.bind_or_verify_with_state(b_a, retention),
+                                Err(WorkerSessionError::DirtyUnbound)
+                            );
+                            prop_assert_eq!(slot.binding(), None);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod worker_retention_state {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn index_and_wire_representation_round_trip(idx in 0usize..2) {
+                let state = WorkerRetentionState::members()[idx];
+                prop_assert_eq!(state.index(), idx);
+                prop_assert_eq!(WorkerRetentionState::verus_from_index(idx), Some(state));
+                prop_assert_eq!(WorkerRetentionState::parse(state.as_str()), Ok(state));
+                prop_assert_eq!(
+                    WorkerRetentionState::verus_parse_bytes(state.as_str().as_bytes()),
+                    Some(state)
+                );
+            }
+        }
+
+        mod is_clean {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_clean_variant(idx in 0usize..2) {
+                    let state = WorkerRetentionState::members()[idx];
+                    prop_assert_eq!(state.is_clean(), state == WorkerRetentionState::Clean);
+                }
+            }
+        }
+
+        mod has_retained_work {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_retaining_work_variant(idx in 0usize..2) {
+                    let state = WorkerRetentionState::members()[idx];
+                    prop_assert_eq!(
+                        state.has_retained_work(),
+                        state == WorkerRetentionState::RetainingWork
+                    );
                 }
             }
         }

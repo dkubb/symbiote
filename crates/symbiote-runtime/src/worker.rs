@@ -7,7 +7,7 @@ use symbiote_context::EffectiveInput;
 use symbiote_kernel::{CapabilityId, FailureKind, JobId, RetrySafetyEvidence, ScopeInstanceId};
 use symbiote_petri::{GuardTag, TransitionId, WorkflowNet};
 
-use crate::domain::{SessionBinding, WorkerJobOwnership};
+use crate::domain::{SessionBinding, WorkerJobOwnership, WorkerRetentionState, WorkerSessionError};
 
 /// Worker-proposed dynamic `Splice` expansion resolved either inline or via [`PatternCatalog`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,18 +222,36 @@ pub trait WorkerPort<Item> {
         None
     }
 
-    /// Bind this worker port to `binding` on first attachment, or verify that it
-    /// already matches `binding`.
+    /// Classify whether this worker currently holds any dispatched, queued,
+    /// in-flight, or unacknowledged work.
+    ///
+    /// Retaining workers override this alongside [`Self::bind_session`] so
+    /// `Coordinator` rejects a dirty unbound worker before mutating
+    /// `EventLogStore` or binding a fresh `Session`.
+    #[must_use]
+    fn retention_state(&self) -> WorkerRetentionState {
+        if self.unacknowledged_report().is_some() {
+            WorkerRetentionState::RetainingWork
+        } else {
+            WorkerRetentionState::Clean
+        }
+    }
+
+    /// Bind this worker port to `binding` on first clean attachment, or verify
+    /// that it already matches `binding`.
     ///
     /// Retaining or stateful workers must delegate to
-    /// [`crate::WorkerSessionSlot::bind_or_verify`] so the first `Session` binds
-    /// once and any mismatched `Session` fails closed with `Err(existing)`.
+    /// [`crate::WorkerSessionSlot::bind_or_verify_with_state`] so the first clean
+    /// `Session` binds once, dirty unbound workers fail closed with
+    /// [`WorkerSessionError::DirtyUnbound`], and any mismatched `Session` fails
+    /// closed with [`WorkerSessionError::AlreadyBound`].
     ///
     /// # Errors
     ///
-    /// Returns `Err(existing)` when this worker port is already bound to a
+    /// Returns [`WorkerSessionError::DirtyUnbound`] when unbound with retained
+    /// work, or [`WorkerSessionError::AlreadyBound`] when already bound to a
     /// different [`SessionBinding`].
-    fn bind_session(&mut self, _binding: SessionBinding) -> Result<(), SessionBinding> {
+    fn bind_session(&mut self, _binding: SessionBinding) -> Result<(), WorkerSessionError> {
         Ok(())
     }
 }
@@ -250,7 +268,7 @@ mod tests {
     use symbiote_petri::{GuardTag, TransitionId};
 
     use super::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};
-    use crate::domain::{SessionBinding, WorkerJobOwnership};
+    use crate::domain::{SessionBinding, WorkerJobOwnership, WorkerRetentionState};
 
     mod expansion_proposal {
         use super::*;
@@ -440,6 +458,7 @@ mod tests {
 
             assert_eq!(worker.job_ownership(job), WorkerJobOwnership::Unknown);
             assert_eq!(worker.unacknowledged_report(), None);
+            assert_eq!(worker.retention_state(), WorkerRetentionState::Clean);
             assert_eq!(worker.session_binding(), None);
             let binding = SessionBinding::new(
                 symbiote_kernel::SessionId::const_new::<1>(),
@@ -465,7 +484,7 @@ mod proptests {
     use symbiote_petri::GuardTag;
 
     use super::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};
-    use crate::domain::{SessionBinding, WorkerJobOwnership};
+    use crate::domain::{SessionBinding, WorkerJobOwnership, WorkerRetentionState};
 
     mod expansion_proposal {
         use super::*;
@@ -584,9 +603,11 @@ mod proptests {
                 );
                 prop_assert_eq!(worker.session_binding(), None);
                 prop_assert_eq!(worker.unacknowledged_report(), None);
+                prop_assert_eq!(worker.retention_state(), WorkerRetentionState::Clean);
                 prop_assert_eq!(worker.bind_session(binding), Ok(()));
                 prop_assert_eq!(worker.session_binding(), None);
                 prop_assert_eq!(worker.unacknowledged_report(), None);
+                prop_assert_eq!(worker.retention_state(), WorkerRetentionState::Clean);
                 let mut expected = Vec::new();
                 for raw in raw_jobs {
                     if let Ok(job) = JobId::try_new(raw) {

@@ -16,7 +16,7 @@ use symbiote_scheduler::{
     BlockedCounts, CausalFifoRanker, Ranker, SchedulerPolicy, SessionDisposition, plan_submissions,
 };
 
-use crate::domain::{SessionBinding, SessionOriginDigest, TickKind};
+use crate::domain::{SessionBinding, SessionOriginDigest, TickKind, WorkerSessionError};
 use crate::env::{EnvError, RuntimeEnv};
 use crate::event_store::{ContextStoreSink, EventLogStore, NoopContextSink, StoreError};
 #[cfg(feature = "serde")]
@@ -199,6 +199,11 @@ pub enum RuntimeError {
         /// Durable [`SessionBinding`] already bound on the attached [`WorkerPort`].
         actual: SessionBinding,
     },
+    /// Attached unbound [`WorkerPort`] already holds dispatched, queued, in-flight, or buffered work.
+    DirtyUnboundWorker {
+        /// Durable [`SessionBinding`] expected by this [`Coordinator`], or `None` if unstarted.
+        expected: Option<SessionBinding>,
+    },
     /// Attempted fresh [`Coordinator::start_session`] against a non-empty [`EventLogStore`].
     StoreNotEmpty,
 }
@@ -240,6 +245,13 @@ impl fmt::Display for RuntimeError {
             Self::WorkerSessionMismatch { expected: None, actual } => write!(
                 f,
                 "worker port is already bound to {actual}, expected an unbound worker for an unstarted session"
+            ),
+            Self::DirtyUnboundWorker { expected: Some(expected) } => write!(
+                f,
+                "unbound worker port already holds retained work and cannot bind to {expected}"
+            ),
+            Self::DirtyUnboundWorker { expected: None } => f.write_str(
+                "unbound worker port already holds retained work and cannot attach to an unstarted session",
             ),
             Self::StoreNotEmpty => {
                 write!(
@@ -1318,35 +1330,65 @@ fn derive_session_binding<Item: Hash>(
     None
 }
 
+fn check_worker_binding_compatible<Item, W: WorkerPort<Item>>(
+    worker: &W,
+    expected: Option<SessionBinding>,
+) -> Result<(), RuntimeError> {
+    match (expected, worker.session_binding()) {
+        (None, Some(actual)) => Err(RuntimeError::WorkerSessionMismatch { expected: None, actual }),
+        (None, None) => {
+            if worker.retention_state().has_retained_work() {
+                Err(RuntimeError::DirtyUnboundWorker { expected: None })
+            } else {
+                Ok(())
+            }
+        }
+        (Some(expected_binding), Some(actual)) => {
+            if actual == expected_binding {
+                Ok(())
+            } else {
+                Err(RuntimeError::WorkerSessionMismatch {
+                    expected: Some(expected_binding),
+                    actual,
+                })
+            }
+        }
+        (Some(expected_binding), None) => {
+            if worker.retention_state().has_retained_work() {
+                Err(RuntimeError::DirtyUnboundWorker { expected: Some(expected_binding) })
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
 fn verify_or_bind_worker<Item, W: WorkerPort<Item>>(
     worker: &mut W,
     expected: Option<SessionBinding>,
 ) -> Result<(), RuntimeError> {
-    match expected {
-        None => {
-            if let Some(actual) = worker.session_binding() {
-                return Err(RuntimeError::WorkerSessionMismatch { expected: None, actual });
-            }
-            Ok(())
+    check_worker_binding_compatible(worker, expected)?;
+    if let Some(expected_binding) = expected {
+        if let Err(err) = worker.bind_session(expected_binding) {
+            return Err(match err {
+                WorkerSessionError::AlreadyBound(actual) => {
+                    RuntimeError::WorkerSessionMismatch { expected: Some(expected_binding), actual }
+                }
+                WorkerSessionError::DirtyUnbound => {
+                    RuntimeError::DirtyUnboundWorker { expected: Some(expected_binding) }
+                }
+            });
         }
-        Some(expected_binding) => {
-            if let Err(actual) = worker.bind_session(expected_binding) {
-                return Err(RuntimeError::WorkerSessionMismatch {
-                    expected: Some(expected_binding),
-                    actual,
-                });
-            }
-            if let Some(actual) = worker.session_binding()
-                && actual != expected_binding
-            {
-                return Err(RuntimeError::WorkerSessionMismatch {
-                    expected: Some(expected_binding),
-                    actual,
-                });
-            }
-            Ok(())
+        if let Some(actual) = worker.session_binding()
+            && actual != expected_binding
+        {
+            return Err(RuntimeError::WorkerSessionMismatch {
+                expected: Some(expected_binding),
+                actual,
+            });
         }
     }
+    Ok(())
 }
 
 fn verify_recovered_contexts<Item>(
@@ -1519,7 +1561,8 @@ mod tests {
 
     use super::{COORDINATOR_PRODUCER, Coordinator, RuntimeError, TickOutcome, WORKER_PRODUCER};
     use crate::domain::{
-        SessionBinding, SessionOriginDigest, TickKind, WorkerJobOwnership, WorkerSessionSlot,
+        SessionBinding, SessionOriginDigest, TickKind, WorkerJobOwnership, WorkerSessionError,
+        WorkerSessionSlot,
     };
     use crate::env::{DeterministicEnv, EnvError};
     use crate::event_store::{EventLogSnapshot, EventLogStore, InMemoryEventLogStore, StoreError};
@@ -1633,6 +1676,13 @@ mod tests {
                             SessionOriginDigest::from_bytes(b"actual"),
                         ),
                     },
+                    RuntimeError::DirtyUnboundWorker {
+                        expected: Some(SessionBinding::new(
+                            SessionId::const_new::<1>(),
+                            SessionOriginDigest::from_bytes(b"expected"),
+                        )),
+                    },
+                    RuntimeError::DirtyUnboundWorker { expected: None },
                     RuntimeError::StoreNotEmpty,
                 ];
                 for err in cases {
@@ -4409,8 +4459,8 @@ mod tests {
                 self.session.binding()
             }
 
-            fn bind_session(&mut self, binding: SessionBinding) -> Result<(), SessionBinding> {
-                self.session.bind_or_verify(binding)
+            fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
+                self.session.bind_or_verify(binding).map_err(WorkerSessionError::AlreadyBound)
             }
         }
 
@@ -5471,6 +5521,69 @@ mod tests {
                 assert_eq!(checked, Some(()));
             }
 
+            #[test]
+            fn rejects_dirty_unbound_worker_on_start_session_tick_and_recover() {
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let tag = GuardTag::const_new::<1>();
+                    let j1 = JobId::const_new::<1>();
+
+                    // Dirty unbound worker holding an unacknowledged report from foreign work.
+                    let mut dirty = DurableMockWorker::default();
+                    dirty.reports.push_back(WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: tag,
+                        context_delta: vec!["foreign".to_owned()],
+                        expansion: None,
+                    });
+                    assert!(dirty.poll_durable_report().is_some());
+                    assert_eq!(dirty.session_binding(), None);
+
+                    // Unstarted Coordinator rejects both tick and start_session without writing EventLogStore.
+                    let mut unstarted = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::new(),
+                        dirty.clone(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::new(),
+                    );
+                    assert_eq!(
+                        unstarted.tick(),
+                        Err(RuntimeError::DirtyUnboundWorker { expected: None })
+                    );
+                    assert_eq!(
+                        unstarted.start_session(
+                            SessionId::const_new::<70>(),
+                            wf,
+                            Context::empty(),
+                            tag,
+                        ),
+                        Err(RuntimeError::DirtyUnboundWorker { expected: None })
+                    );
+                    assert_eq!(unstarted.store().accepted(), []);
+                    assert_eq!(unstarted.worker().session_binding(), None);
+
+                    // Coordinator::recover rejects dirty unbound worker with expected SessionBinding.
+                    let running = make_running_durable_session(SessionId::const_new::<71>(), "g")?;
+                    let expected = running.session_binding()?;
+                    let rec_err = Coordinator::recover(
+                        running.store().clone(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        dirty,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        running.contexts().clone(),
+                    );
+                    assert_eq!(
+                        rec_err.err(),
+                        Some(RuntimeError::DirtyUnboundWorker { expected: Some(expected) })
+                    );
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
             type DurableCoord = Coordinator<
                 String,
                 InMemoryEventLogStore,
@@ -5888,7 +6001,9 @@ mod proptests {
     use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
     use super::{Coordinator, RuntimeError, TickOutcome};
-    use crate::domain::{SessionBinding, TickKind, WorkerJobOwnership, WorkerSessionSlot};
+    use crate::domain::{
+        SessionBinding, TickKind, WorkerJobOwnership, WorkerSessionError, WorkerSessionSlot,
+    };
     use crate::env::DeterministicEnv;
     use crate::event_store::{EventLogSnapshot, EventLogStore, InMemoryEventLogStore, StoreError};
     use crate::worker::{DispatchedJob, WorkerError, WorkerPort, WorkerReport};
@@ -5957,8 +6072,8 @@ mod proptests {
             self.session.binding()
         }
 
-        fn bind_session(&mut self, binding: SessionBinding) -> Result<(), SessionBinding> {
-            self.session.bind_or_verify(binding)
+        fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
+            self.session.bind_or_verify(binding).map_err(WorkerSessionError::AlreadyBound)
         }
     }
 
