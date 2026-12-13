@@ -1807,6 +1807,37 @@ fn is_inert_macro_path(path: &syn::Path) -> bool {
         .is_some_and(|seg| matches!(unraw_ident(&seg.ident).as_str(), "stringify" | "concat"))
 }
 
+fn is_macro_rules_path(path: &syn::Path) -> bool {
+    path.is_ident("macro_rules")
+}
+
+fn extract_macro_rules_expansion_bodies(stream: TokenStream) -> Vec<TokenStream> {
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    let mut bodies = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        match &tokens[i..] {
+            [
+                TokenTree::Group(_matcher),
+                TokenTree::Punct(eq),
+                TokenTree::Punct(gt),
+                TokenTree::Group(transcriber),
+                ..,
+            ] if eq.as_char() == '=' && gt.as_char() == '>' => {
+                bodies.push(transcriber.stream());
+                i += 4;
+                if matches!(tokens.get(i), Some(TokenTree::Punct(semi)) if semi.as_char() == ';') {
+                    i += 1;
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    bodies
+}
+
 fn collect_token_use_bindings(tokens: &[TokenTree]) -> Vec<SynUseBinding> {
     let mut bindings = Vec::new();
     let mut i = 0;
@@ -1954,6 +1985,22 @@ fn tokens_use_verin(stream: TokenStream, enclosing: VerinEnv<'_>) -> bool {
     let mut idx = 0;
     while idx < tokens.len() {
         match &tokens[idx..] {
+            [
+                TokenTree::Ident(kw),
+                TokenTree::Punct(bang),
+                TokenTree::Ident(_name),
+                TokenTree::Group(rules_group),
+                ..,
+            ] if unraw_ident(kw) == "macro_rules" && bang.as_char() == '!' => {
+                if extract_macro_rules_expansion_bodies(rules_group.stream())
+                    .into_iter()
+                    .any(|body| tokens_use_verin(body, env))
+                {
+                    return true;
+                }
+                idx += 4;
+                continue;
+            }
             [TokenTree::Ident(id), TokenTree::Punct(bang), TokenTree::Group(_), ..]
                 if bang.as_char() == '!'
                     && matches!(unraw_ident(id).as_str(), "stringify" | "concat") =>
@@ -1992,7 +2039,15 @@ fn tokens_use_verin(stream: TokenStream, enclosing: VerinEnv<'_>) -> bool {
 }
 
 fn macro_uses_verin(mac: &syn::Macro, enclosing: VerinEnv<'_>) -> bool {
-    !is_inert_macro_path(&mac.path) && tokens_use_verin(mac.tokens.clone(), enclosing)
+    if is_inert_macro_path(&mac.path) {
+        return false;
+    }
+    if is_macro_rules_path(&mac.path) {
+        return extract_macro_rules_expansion_bodies(mac.tokens.clone())
+            .into_iter()
+            .any(|body| tokens_use_verin(body, enclosing));
+    }
+    tokens_use_verin(mac.tokens.clone(), enclosing)
 }
 
 struct VerinExprVisitor<'a> {
@@ -2749,6 +2804,22 @@ fn find_missing_schema_id_in_tokens(
     let mut idx = 0;
     while idx < tokens.len() {
         match &tokens[idx..] {
+            [
+                TokenTree::Ident(kw),
+                TokenTree::Punct(bang),
+                TokenTree::Ident(_name),
+                TokenTree::Group(rules_group),
+                ..,
+            ] if unraw_ident(kw) == "macro_rules" && bang.as_char() == '!' => {
+                if let Some(line) = extract_macro_rules_expansion_bodies(rules_group.stream())
+                    .into_iter()
+                    .find_map(|body| find_missing_schema_id_in_tokens(body, env))
+                {
+                    return Some(line);
+                }
+                idx += 4;
+                continue;
+            }
             [TokenTree::Ident(id), TokenTree::Punct(bang), TokenTree::Group(_), ..]
                 if bang.as_char() == '!'
                     && matches!(unraw_ident(id).as_str(), "stringify" | "concat") =>
@@ -2781,6 +2852,11 @@ fn find_missing_schema_id_in_macro(
 ) -> Option<usize> {
     if is_inert_macro_path(&mac.path) {
         return None;
+    }
+    if is_macro_rules_path(&mac.path) {
+        return extract_macro_rules_expansion_bodies(mac.tokens.clone())
+            .into_iter()
+            .find_map(|body| find_missing_schema_id_in_tokens(body, enclosing));
     }
     find_missing_schema_id_in_tokens(mac.tokens.clone(), enclosing)
 }
@@ -4947,6 +5023,52 @@ Ignore `[fake](missing.md)`.
             }
         ";
         assert_eq!(super::source_uses_verin_macros(dollar_crate_verin_alias), Ok(true));
+    }
+
+    #[test]
+    fn macro_rules_scanners_ignore_matchers_and_inspect_expansion_bodies_only() {
+        let matcher_only_verin = "
+            macro_rules! strip_verin {
+                (#[verin::domain(1..=7)] $name:ident) => {
+                    pub struct $name(u8);
+                };
+            }
+            cfg_if! {
+                if #[cfg(all())] {
+                    macro_rules! nested_strip {
+                        [#[verin::model] $name:ident] => (pub struct $name;);
+                    }
+                }
+            }
+        ";
+        assert_eq!(super::source_uses_verin_macros(matcher_only_verin), Ok(false));
+
+        let matcher_only_schema = "
+            macro_rules! describe_impl {
+                (impl<T> schemars::JsonSchema for $ty:ident<T> {}) => {
+                    \"matched\"
+                };
+            }
+            cfg_if! {
+                if #[cfg(all())] {
+                    macro_rules! nested_describe {
+                        (impl<T> schemars::JsonSchema for $ty:ident<T> {}) => { \"ok\" };
+                    }
+                }
+            }
+        ";
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(matcher_only_schema),
+            Ok(None)
+        );
+
+        let second_arm_body_still_caught = "
+            macro_rules! multi_arm {
+                (#[verin::domain(1..=7)] $name:ident) => { pub struct $name(u8); };
+                ($name:ident) => { #[verin::domain(1..=7)] pub struct $name(u8); };
+            }
+        ";
+        assert_eq!(super::source_uses_verin_macros(second_arm_body_still_caught), Ok(true));
     }
 
     #[test]
