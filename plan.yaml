@@ -973,6 +973,13 @@ tasks:
   depends_on:
   - T-VERIFY-SYN-CODEX
   git_head_revision: 50a18bdcbe31ef2c8a7f341fd1a80591d64ed88a
+- id: T-VERIFY-GATE-HARDENING-CODEX
+  title: Fix xtask scanner edge cases for YAML, module cycles, macro forwarding, and coverage execution
+  description: 'Codex Pass 29 follow-up on T-VERIFY-GATE-HARDENING-R3 + remaining R3 siblings: (1) restore macro-forwarded forbidden-attribute detection (macro_rules! mark { ($m:meta) => { #[$m] } } mark!(coverage(off))), handle trailing commas and env!(CARGO_MANIFEST_DIR) in include!(), fix top-level #[path] sibling precedence, and carry namespace context cleanly across repeated includes; (2) prevent exponential cyclic module-alias scope replication and fixed-point 32-pass truncation in verify_checks.rs, fix out-of-line crate::defs::JsonSchema / Verin alias fallback, handle use $crate:: inside macro transcribers, and avoid false positives on macro invocations; (3) parse GitHub Actions workflow YAML with a real YAML parser (or handle flow sequence mappings, matrix name runners, double-quoted line continuations, and strict SemVer leading-zero rejection); (4) fix acronym plural splitting (LLMIsReady), env -S \_ argument separator and combined uv short flags (-qs); (5) migrate remaining ad-hoc TOML manifest checks (parse_crate_verus_manifest, discover_verus_packages) onto toml::Table and add direct execution tests for stdout coverage capture under relative and non-Unicode TMPDIR.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-VERIFY-GATE-HARDENING-R3
 - id: T-VERUS-POSTCONDITIONS-AND-PROVENANCE
   title: Strengthen Verus postconditions, string provenance accessors, and CompiledBudget model check
   description: 'Astra Verus/Verin audit (/private/tmp/symbiote-verus-audit.3vita26O): (1) strengthen postconditions on all 7 Verus proof functions (compiled_net_budget exact iff, find_conflict_in_range/find_conflict_arc_pair i<j, collect_fresh_u16_in_range prefix & lo-bound, allocate_fresh_u16_ids/place_ids/transition_ids exact min(requested, free_slots) cardinality); (2) strengthen whole-string UTF-8 & alphabet provenance contracts on PatternId, TaskId, and ArtifactDigest; (3) add fork + join < transitions cross-field check to CompiledBudget verin::model.'
