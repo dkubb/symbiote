@@ -408,7 +408,11 @@ static PROCESS_CODEX_SCHEMA_NONCE: std::sync::OnceLock<u64> = std::sync::OnceLoc
 const CODEX_SCHEMA_DIR_PREFIX: &str = "symbiote-codex-schema-";
 const CODEX_SCHEMA_FILE_NAME: &str = "provider-response.schema.json";
 const MAX_STALE_SCHEMA_SWEEP_ENTRIES: usize = 256;
+const MAX_STALE_SCHEMA_SWEEP_SCAN: usize = 4_096;
 const MAX_SCHEMA_DIR_ALLOC_ATTEMPTS: usize = 256;
+
+static STALE_SCHEMA_SWEEP_CURSOR: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 fn fresh_codex_schema_nonce(pid: u32, salt: u64) -> u64 {
     use std::collections::hash_map::RandomState;
@@ -480,13 +484,59 @@ fn is_process_dead(pid: u32) -> bool {
     }
 }
 
-fn sweep_stale_schema_dirs(base: &Path, current_pid: u32) {
-    let Ok(entries) = fs::read_dir(base) else {
-        return;
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SchemaSweepStats {
+    scanned: usize,
+    inspected: usize,
+    removed: usize,
+}
+
+fn try_remove_stale_schema_dir(dir_path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir_path) else {
+        return false;
     };
-    let mut pid_dead_cache = BTreeMap::<u32, bool>::new();
-    let mut matched = 0usize;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    let schema_path = dir_path.join(CODEX_SCHEMA_FILE_NAME);
+    if let Ok(file_meta) = fs::symlink_metadata(&schema_path)
+        && !file_meta.file_type().is_symlink()
+        && file_meta.is_file()
+    {
+        drop(fs::remove_file(&schema_path));
+    }
+    fs::remove_dir(dir_path).is_ok()
+}
+
+fn sweep_stale_schema_pass(
+    base: &Path,
+    current_pid: u32,
+    offset: usize,
+    inspect_budget: usize,
+    pid_dead_cache: &mut BTreeMap<u32, bool>,
+    stats: &mut SchemaSweepStats,
+) -> bool {
+    let Ok(entries) = fs::read_dir(base) else {
+        return true;
+    };
+    let mut skipped = 0usize;
+    let mut hit_eof = true;
     for entry in entries.flatten() {
+        if stats.scanned >= MAX_STALE_SCHEMA_SWEEP_SCAN {
+            hit_eof = false;
+            break;
+        }
+        stats.scanned += 1;
+        if skipped < offset {
+            skipped += 1;
+            continue;
+        }
+        if stats.inspected >= inspect_budget {
+            hit_eof = false;
+            break;
+        }
+        stats.inspected += 1;
+
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
@@ -494,33 +544,68 @@ fn sweep_stale_schema_dirs(base: &Path, current_pid: u32) {
         let Some(entry_pid) = parse_codex_schema_dir_pid(name_str) else {
             continue;
         };
-        if matched >= MAX_STALE_SCHEMA_SWEEP_ENTRIES {
-            break;
-        }
-        matched += 1;
         if entry_pid == current_pid {
             continue;
         }
         let dead = *pid_dead_cache.entry(entry_pid).or_insert_with(|| is_process_dead(entry_pid));
-        if !dead {
-            continue;
+        if dead && try_remove_stale_schema_dir(&entry.path()) {
+            stats.removed += 1;
         }
-        let dir_path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&dir_path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            continue;
-        }
-        let schema_path = dir_path.join(CODEX_SCHEMA_FILE_NAME);
-        if let Ok(file_meta) = fs::symlink_metadata(&schema_path)
-            && !file_meta.file_type().is_symlink()
-            && file_meta.is_file()
-        {
-            drop(fs::remove_file(&schema_path));
-        }
-        drop(fs::remove_dir(&dir_path));
     }
+    hit_eof
+}
+
+fn sweep_stale_schema_dirs_with_cursor(
+    base: &Path,
+    current_pid: u32,
+    cursor: &std::sync::atomic::AtomicUsize,
+) -> SchemaSweepStats {
+    let start_offset = cursor
+        .load(AtomicOrdering::Relaxed)
+        .min(MAX_STALE_SCHEMA_SWEEP_SCAN.saturating_sub(MAX_STALE_SCHEMA_SWEEP_ENTRIES));
+    let mut stats = SchemaSweepStats::default();
+    let mut pid_dead_cache = BTreeMap::<u32, bool>::new();
+
+    let hit_eof = sweep_stale_schema_pass(
+        base,
+        current_pid,
+        start_offset,
+        MAX_STALE_SCHEMA_SWEEP_ENTRIES,
+        &mut pid_dead_cache,
+        &mut stats,
+    );
+    if hit_eof {
+        cursor.store(0, AtomicOrdering::Relaxed);
+        if start_offset > 0
+            && stats.inspected == 0
+            && stats.scanned < MAX_STALE_SCHEMA_SWEEP_ENTRIES
+        {
+            let remaining = MAX_STALE_SCHEMA_SWEEP_ENTRIES - stats.scanned;
+            let _ = sweep_stale_schema_pass(
+                base,
+                current_pid,
+                0,
+                remaining,
+                &mut pid_dead_cache,
+                &mut stats,
+            );
+        }
+    } else {
+        let next = start_offset.saturating_add(stats.inspected);
+        let wrapped =
+            if next.saturating_add(MAX_STALE_SCHEMA_SWEEP_ENTRIES) > MAX_STALE_SCHEMA_SWEEP_SCAN {
+                0
+            } else {
+                next
+            };
+        cursor.store(wrapped, AtomicOrdering::Relaxed);
+    }
+
+    stats
+}
+
+fn sweep_stale_schema_dirs(base: &Path, current_pid: u32) {
+    let _ = sweep_stale_schema_dirs_with_cursor(base, current_pid, &STALE_SCHEMA_SWEEP_CURSOR);
 }
 
 /// Exclusively created RAII JSON Schema file passed to `codex exec --output-schema`.
@@ -3684,6 +3769,85 @@ mod tests {
             assert!(created.is_ok(), "PID reuse with 70 stale dirs must never exhaust startup");
             drop(created);
             drop(std::fs::remove_dir_all(&sandbox));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn codex_schema_sweep_bounds_total_entries_and_rotates_past_256_live_dirs() {
+            use std::process::Command;
+            use std::sync::atomic::AtomicUsize;
+
+            let dead_pid = Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().ok().and_then(
+                |mut child| {
+                    let pid = child.id();
+                    child.wait().ok().map(|_| pid)
+                },
+            );
+            assert!(dead_pid.is_some());
+            if let Some(dead_pid) = dead_pid {
+                let current_pid = std::process::id();
+                let sandbox = std::env::temp_dir().join(format!(
+                    "symbiote-schema-bounded-sweep-{current_pid}-{}",
+                    super::super::NEXT_CODEX_SCHEMA_ID
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                ));
+                assert!(std::fs::create_dir(&sandbox).is_ok());
+
+                // Populate 270 live current-PID dirs + 130 unrelated files + 6 stale dead-PID dirs.
+                for idx in 0..270u64 {
+                    assert!(
+                        std::fs::create_dir(
+                            sandbox.join(format!("symbiote-codex-schema-{current_pid}-{idx}"))
+                        )
+                        .is_ok()
+                    );
+                }
+                for idx in 0..130u64 {
+                    assert!(
+                        std::fs::write(sandbox.join(format!("unrelated-{idx}.tmp")), "x").is_ok()
+                    );
+                }
+                let mut stale_dirs = Vec::new();
+                for idx in 0..6u64 {
+                    let stale = sandbox.join(format!("symbiote-codex-schema-{dead_pid}-{idx}"));
+                    assert!(std::fs::create_dir(&stale).is_ok());
+                    assert!(
+                        std::fs::write(stale.join("provider-response.schema.json"), "{}").is_ok()
+                    );
+                    stale_dirs.push(stale);
+                }
+
+                let cursor = AtomicUsize::new(0);
+                // First sweep inspects at most MAX_STALE_SCHEMA_SWEEP_ENTRIES (256) total entries.
+                let first = super::super::sweep_stale_schema_dirs_with_cursor(
+                    &sandbox,
+                    current_pid,
+                    &cursor,
+                );
+                assert_eq!(first.inspected, super::super::MAX_STALE_SCHEMA_SWEEP_ENTRIES);
+                assert!(first.scanned <= super::super::MAX_STALE_SCHEMA_SWEEP_SCAN);
+
+                // Subsequent bounded sweeps rotate through the remaining entries and remove
+                // all 6 stale directories without starvation behind the 270 live entries.
+                for _ in 0..4 {
+                    let step = super::super::sweep_stale_schema_dirs_with_cursor(
+                        &sandbox,
+                        current_pid,
+                        &cursor,
+                    );
+                    assert!(step.inspected <= super::super::MAX_STALE_SCHEMA_SWEEP_ENTRIES);
+                    assert!(step.scanned <= super::super::MAX_STALE_SCHEMA_SWEEP_SCAN);
+                }
+                for stale in &stale_dirs {
+                    assert!(
+                        !stale.exists(),
+                        "rotating bounded sweep must eventually remove stale dir {}",
+                        stale.display()
+                    );
+                }
+
+                drop(std::fs::remove_dir_all(&sandbox));
+            }
         }
 
         #[test]
