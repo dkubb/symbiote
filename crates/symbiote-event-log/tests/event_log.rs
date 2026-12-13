@@ -515,6 +515,13 @@ fn snapshot_ids_serde_round_trips() -> Result<(), Box<dyn std::error::Error>> {
     assert!(dup_err.is_err());
     assert!(dup_err.err().is_some_and(|e| e.to_string().contains("duplicate accepted")));
 
+    let duplicate_rejected =
+        r#"{"accepted":[],"rejected":[{"producer":2,"seq":1},{"producer":2,"seq":1}]}"#;
+    let dup_rej_err =
+        serde_json::from_str::<symbiote_event_log::EventLogIdSnapshot>(duplicate_rejected);
+    assert!(dup_rej_err.is_err());
+    assert!(dup_rej_err.err().is_some_and(|e| e.to_string().contains("duplicate rejected")));
+
     let overlapping =
         r#"{"accepted":[{"producer":1,"seq":1}],"rejected":[{"producer":1,"seq":1}]}"#;
     let overlap_err = serde_json::from_str::<symbiote_event_log::EventLogIdSnapshot>(overlapping);

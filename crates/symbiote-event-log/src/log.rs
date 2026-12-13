@@ -71,7 +71,7 @@ pub struct EventLogIdSnapshot {
 #[serde(deny_unknown_fields)]
 struct RawEventLogIdSnapshot {
     accepted: Vec<EventId>,
-    rejected: BTreeSet<EventId>,
+    rejected: Vec<EventId>,
 }
 
 #[cfg(feature = "serde")]
@@ -81,6 +81,14 @@ impl<'de> serde::Deserialize<'de> for EventLogIdSnapshot {
         D: serde::Deserializer<'de>,
     {
         let raw = RawEventLogIdSnapshot::deserialize(deserializer)?;
+        let mut rejected = BTreeSet::new();
+        for id in raw.rejected {
+            if !rejected.insert(id) {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate rejected event id {id} in EventLogIdSnapshot"
+                )));
+            }
+        }
         let mut seen = BTreeSet::new();
         for &id in &raw.accepted {
             if !seen.insert(id) {
@@ -88,13 +96,13 @@ impl<'de> serde::Deserialize<'de> for EventLogIdSnapshot {
                     "duplicate accepted event id {id} in EventLogIdSnapshot"
                 )));
             }
-            if raw.rejected.contains(&id) {
+            if rejected.contains(&id) {
                 return Err(serde::de::Error::custom(format!(
                     "event id {id} appears in both accepted and rejected sets of EventLogIdSnapshot"
                 )));
             }
         }
-        Ok(Self { accepted: raw.accepted, rejected: raw.rejected })
+        Ok(Self { accepted: raw.accepted, rejected })
     }
 }
 
