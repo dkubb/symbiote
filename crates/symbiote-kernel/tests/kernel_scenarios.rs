@@ -4289,6 +4289,14 @@ fn kernel_17_provenance_aware_context_join_deduplicates_shared_ancestors_and_pre
     let sib_eff = sib_state.derive_effective_input(JobId::const_new::<4>(), &sib_store)?;
     assert_eq!(sib_eff.context().items(), &["root", "same", "same"]);
 
+    // Missing ancestor [root] in store must propagate MissingContext instead of falling back to LCP.
+    let partial_store =
+        ContextStore::from_entries([(sib_left, Context::try_new(vec!["root", "same"])?)])?;
+    assert_eq!(
+        sib_state.derive_effective_input(JobId::const_new::<4>(), &partial_store),
+        Err(KernelError::MissingContext(sib_root))
+    );
+
     // Part 3: Overflowing provenance-deduplicated join still fails closed with LimitExceeded.
     let mut big_store = ContextStore::<&'static str>::new();
     let big_root = big_store.intern(Context::try_new(vec!["root"])?)?;

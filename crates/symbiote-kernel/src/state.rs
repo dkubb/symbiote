@@ -2487,8 +2487,8 @@ impl ExecutionState {
         if dep_contexts.len() == 1 {
             return Ok(dep_contexts[0].clone());
         }
-        if let Some(result) = try_provenance_join(&dep_origins, &self.token_lineage, store) {
-            return result;
+        if let Some(joined) = try_provenance_join(&dep_origins, &self.token_lineage, store)? {
+            return Ok(joined);
         }
         Context::join(&dep_contexts).map_err(KernelError::Context)
     }
@@ -2575,13 +2575,17 @@ fn try_provenance_join<Item: Clone + Eq>(
     roots: &[EventId],
     lineage: &BTreeMap<EventId, TokenLineage>,
     store: &ContextStore<Item>,
-) -> Option<Result<Context<Item>, KernelError>> {
-    let nodes = collect_indexed_lineage(roots, lineage)?;
+) -> Result<Option<Context<Item>>, KernelError> {
+    let Some(nodes) = collect_indexed_lineage(roots, lineage) else {
+        return Ok(None);
+    };
     let mut deltas: Vec<&[Item]> = Vec::with_capacity(nodes.len());
     let mut delta_lens: Vec<usize> = Vec::with_capacity(nodes.len());
 
     for node in &nodes {
-        let ctx = store.get(node.context_id)?;
+        let Some(ctx) = store.get(node.context_id) else {
+            return Err(KernelError::MissingContext(node.context_id));
+        };
         let items = ctx.items();
 
         let prefix_len = if node.parent_indices.is_empty() {
@@ -2591,8 +2595,8 @@ fn try_provenance_join<Item: Clone + Eq>(
             let mut pos = 0usize;
             for anc_idx in sub_order {
                 let anc_delta = deltas[anc_idx];
-                if !items.get(pos..)?.starts_with(anc_delta) {
-                    return None;
+                if !items.get(pos..).is_some_and(|rest| rest.starts_with(anc_delta)) {
+                    return Ok(None);
                 }
                 pos += anc_delta.len();
             }
@@ -2600,7 +2604,7 @@ fn try_provenance_join<Item: Clone + Eq>(
         };
 
         if node.is_passthrough && items.len() != prefix_len {
-            return None;
+            return Ok(None);
         }
 
         let delta = &items[prefix_len..];
@@ -2609,13 +2613,13 @@ fn try_provenance_join<Item: Clone + Eq>(
     }
 
     let Some(total_len) = checked_provenance_join_len(&delta_lens) else {
-        return Some(Err(KernelError::Context(ContextError::LimitExceeded)));
+        return Err(KernelError::Context(ContextError::LimitExceeded));
     };
     let mut joined = Vec::with_capacity(total_len);
     for delta in deltas {
         joined.extend_from_slice(delta);
     }
-    Some(Context::try_new(joined).map_err(KernelError::Context))
+    Context::try_new(joined).map(Some).map_err(KernelError::Context)
 }
 
 fn dedup_causes(ids: &[EventId]) -> Vec<EventId> {
@@ -4832,7 +4836,7 @@ mod tests {
                         },
                     ));
                     assert_eq!(
-                        try_provenance_join(&[e1, e1], &lin, &store).and_then(Result::ok),
+                        try_provenance_join(&[e1, e1], &lin, &store).ok().flatten(),
                         Context::try_new(vec![1, 2]).ok()
                     );
 
@@ -4854,11 +4858,11 @@ mod tests {
                         },
                     ));
                     assert_eq!(
-                        try_provenance_join(&[e3], &lin, &store).and_then(Result::ok),
+                        try_provenance_join(&[e3], &lin, &store).ok().flatten(),
                         Context::try_new(vec![1, 2, 3]).ok()
                     );
 
-                    // Non-empty passthrough returns None (falls back to Context::join).
+                    // Non-empty passthrough returns Ok(None) (falls back to Context::join).
                     let mut bad_pass = lin.clone();
                     drop(bad_pass.insert(
                         e4,
@@ -4868,9 +4872,9 @@ mod tests {
                             is_passthrough: true,
                         },
                     ));
-                    assert_eq!(try_provenance_join(&[e4], &bad_pass, &store), None);
+                    assert_eq!(try_provenance_join(&[e4], &bad_pass, &store), Ok(None));
 
-                    // Shorter-than-prefix child and mismatched-prefix child return None.
+                    // Shorter-than-prefix child and mismatched-prefix child return Ok(None).
                     let mut short_lin = lin.clone();
                     drop(short_lin.insert(
                         e4,
@@ -4880,7 +4884,7 @@ mod tests {
                             is_passthrough: false,
                         },
                     ));
-                    assert_eq!(try_provenance_join(&[e4], &short_lin, &store), None);
+                    assert_eq!(try_provenance_join(&[e4], &short_lin, &store), Ok(None));
 
                     let mut diff_lin = lin.clone();
                     drop(diff_lin.insert(
@@ -4891,19 +4895,23 @@ mod tests {
                             is_passthrough: false,
                         },
                     ));
-                    assert_eq!(try_provenance_join(&[e4], &diff_lin, &store), None);
+                    assert_eq!(try_provenance_join(&[e4], &diff_lin, &store), Ok(None));
 
-                    // Missing ancestor ContextId in store returns None.
+                    // Missing ancestor ContextId in store fails closed with MissingContext.
+                    let missing_id = ContextId::const_new::<999>();
                     let mut missing_lin = lin;
                     drop(missing_lin.insert(
                         e4,
                         TokenLineage {
-                            context_id: ContextId::const_new::<999>(),
+                            context_id: missing_id,
                             dep_origins: vec![e1],
                             is_passthrough: false,
                         },
                     ));
-                    assert_eq!(try_provenance_join(&[e4], &missing_lin, &store), None);
+                    assert_eq!(
+                        try_provenance_join(&[e4], &missing_lin, &store),
+                        Err(KernelError::MissingContext(missing_id))
+                    );
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));
