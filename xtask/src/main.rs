@@ -6,7 +6,7 @@ mod coverage;
 mod primitive_audit;
 mod verify_checks;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io::Read as _;
@@ -836,7 +836,7 @@ enum IncludedSource {
 
 fn check_rust_hygiene(repo_root: &Path) -> Result<(), String> {
     let mut violations = Vec::new();
-    let mut visited = BTreeSet::new();
+    let mut visited: BTreeMap<PathBuf, Vec<(bool, BTreeSet<String>)>> = BTreeMap::new();
     let empty_namespaces = BTreeSet::new();
     for root in ["crates", "apps", "xtask"] {
         let mut files = Vec::new();
@@ -888,13 +888,17 @@ fn scan_rust_file_hygiene(
     require_syn_file: bool,
     is_path_attr_mod: bool,
     inherited_namespaces: &BTreeSet<String>,
-    visited: &mut BTreeSet<PathBuf>,
+    visited: &mut BTreeMap<PathBuf, Vec<(bool, BTreeSet<String>)>>,
     violations: &mut Vec<String>,
 ) -> Result<(), String> {
     let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
-    if !visited.insert(canonical) {
+    let seen_states = visited.entry(canonical).or_default();
+    if seen_states.iter().any(|(prev_req_syn, prev_ns)| {
+        (!require_syn_file || *prev_req_syn) && inherited_namespaces.is_subset(prev_ns)
+    }) {
         return Ok(());
     }
+    seen_states.push((require_syn_file, inherited_namespaces.clone()));
     let content = fs::read_to_string(file)
         .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
     let stream = match TokenStream::from_str(&content) {
@@ -2850,6 +2854,26 @@ TOTAL                                         600                70    88.33%   
         assert!(
             err.as_ref().is_err_and(|m| m.contains("child.inc") && m.contains("`admit`")),
             "expected inherited realias violation in child.inc, got: {err:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn hygiene_rescans_repeated_includes_under_distinct_verus_namespaces() -> Result<(), String> {
+        let dir = TestTempDir::new("hygiene-repeated-include-ns")?;
+        dir.write(
+            "crates/demo/src/a.rs",
+            "pub struct Log;\nimpl Log { pub fn admit() {} }\ninclude!(\"shared.inc\");\n",
+        )?;
+        dir.write(
+            "crates/demo/src/b.rs",
+            "use vstd::prelude as Log;\ninclude!(\"shared.inc\");\n",
+        )?;
+        dir.write("crates/demo/src/shared.inc", "pub fn run() { Log::admit(); }\n")?;
+        let err = check_rust_hygiene(&dir.path);
+        assert!(
+            err.as_ref().is_err_and(|m| m.contains("shared.inc") && m.contains("`admit`")),
+            "expected repeated include with Verus alias to catch Log::admit(), got: {err:?}"
         );
         Ok(())
     }
