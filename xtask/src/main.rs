@@ -616,9 +616,21 @@ fn tokenize_shebang_args(line: &str) -> Vec<String> {
 
     for ch in line.chars() {
         if escaped {
-            current.push(ch);
-            in_token = true;
             escaped = false;
+            if in_double {
+                current.push(if ch == '_' { ' ' } else { ch });
+                in_token = true;
+            } else if ch == '_' {
+                if in_token {
+                    tokens.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            } else if ch == 'c' {
+                break;
+            } else {
+                current.push(ch);
+                in_token = true;
+            }
             continue;
         }
         if in_single {
@@ -642,8 +654,8 @@ fn tokenize_shebang_args(line: &str) -> Vec<String> {
         match ch {
             '\\' => {
                 escaped = true;
-                in_token = true;
             }
+            '#' if !in_token => break,
             '\'' => {
                 in_single = true;
                 in_token = true;
@@ -700,14 +712,18 @@ fn extract_shebang_command(tokens: &[String]) -> Option<(&str, &[String])> {
                 end_of_opts = true;
                 continue;
             }
-            if matches!(token.as_str(), "-u" | "--unset" | "-C" | "--chdir" | "-a" | "--argv0") {
+            if matches!(
+                token.as_str(),
+                "-u" | "--unset" | "-C" | "--chdir" | "-a" | "--argv0" | "-P"
+            ) {
                 skip_next = true;
                 continue;
             }
             if let Some(after_s) = token.strip_prefix("-S")
                 && !after_s.is_empty()
             {
-                if matches!(after_s, "-u" | "--unset" | "-C" | "--chdir" | "-a" | "--argv0") {
+                if matches!(after_s, "-u" | "--unset" | "-C" | "--chdir" | "-a" | "--argv0" | "-P")
+                {
                     skip_next = true;
                     continue;
                 }
@@ -3018,6 +3034,12 @@ TOTAL                                         600                70    88.33%   
             b"#!/usr/bin/env python3\n".as_slice(),
             b"#!/usr/bin/env -S python3.12 -u\n".as_slice(),
             b"#!/usr/bin/env -S \"python3\" -u\n".as_slice(),
+            b"#!/usr/bin/env -S \"python3\"\\_-u\n".as_slice(),
+            b"#!/usr/bin/env -S FOO=\"one\\_two\" \"python3\"\n".as_slice(),
+            b"#!/usr/bin/env -S python3\\c ignored\n".as_slice(),
+            b"#!/usr/bin/env -P /usr/local/bin python3\n".as_slice(),
+            b"#!/usr/bin/env -S uv\\_run\\_--script\n".as_slice(),
+            b"#!/usr/bin/env -S pipx\\_run\n".as_slice(),
             b"#!/usr/bin/env -S 'python3.12' -u\n".as_slice(),
             b"#!/usr/bin/env -S \"/usr/bin/python3\" -u\n".as_slice(),
             b"#!/usr/bin/env -S \"FOO=1\" \"python3\"\n".as_slice(),
