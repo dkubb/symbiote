@@ -33,7 +33,7 @@ pub(crate) fn retry_store_write<C, T>(
     loop {
         match op(coord) {
             Ok(val) => return Ok(val),
-            Err(RuntimeError::Store(_)) => {
+            Err(RuntimeError::Store(StoreError::Backend(_))) => {
                 *recovered_counter += 1;
                 verify(coord).map_err(SimError::Oracle)?;
             }
@@ -112,7 +112,7 @@ where
             }
             Ok(Some(outcome))
         }
-        Err(RuntimeError::Store(_)) => {
+        Err(RuntimeError::Store(StoreError::Backend(_))) => {
             *store_faults_recovered += 1;
             check_step_invariants_with_contexts(&coord.view(), coord.contexts(), capacity)
                 .map_err(SimError::Oracle)?;

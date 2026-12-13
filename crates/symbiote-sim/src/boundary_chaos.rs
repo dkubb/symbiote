@@ -18,7 +18,7 @@ use symbiote_petri::{
 };
 use symbiote_runtime::{
     Coordinator, DeterministicEnv, DispatchedJob, EventLogStore, ExpansionProposal, RuntimeError,
-    TickKind, TickOutcome, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
+    StoreError, TickKind, TickOutcome, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
@@ -1762,7 +1762,7 @@ fn assert_cancel_refused(
 ) -> Result<(), SimError> {
     loop {
         match coord.request_cancel(job) {
-            Err(RuntimeError::Store(_)) => {
+            Err(RuntimeError::Store(StoreError::Backend(_))) => {
                 *store_faults_recovered += 1;
                 check_step_invariants(&coord.view(), capacity).map_err(SimError::Oracle)?;
                 check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;

@@ -644,9 +644,7 @@ fn encode_jsonl_line<T: serde::Serialize>(
         .map_err(|err| StoreError::Backend(format!("failed to serialize event log line: {err}")))?;
     bytes.push(b'\n');
     if bytes.len() > max_line_bytes {
-        return Err(StoreError::Backend(format!(
-            "serialized event log line exceeds {max_line_bytes} bytes"
-        )));
+        return Err(StoreError::RecordTooLarge { actual: bytes.len(), limit: max_line_bytes });
     }
     check_json_nesting_depth(&bytes, MAX_JSON_NESTING_DEPTH)?;
     Ok(bytes)
@@ -674,8 +672,9 @@ struct ContextStoreSnapshotWire<Item> {
 ///
 /// # Errors
 ///
-/// Returns [`StoreError::Backend`] when `path` is invalid, serialization exceeds
-/// [`MAX_CONTEXTS_FILE_BYTES`], or disk write, sync, or atomic rename fails.
+/// Returns [`StoreError::RecordTooLarge`] when serialization exceeds
+/// [`MAX_CONTEXTS_FILE_BYTES`], or [`StoreError::Backend`] when `path` is
+/// invalid or disk write, sync, or atomic rename fails.
 pub fn save_context_store<Item: Clone + Eq + serde::Serialize>(
     path: impl AsRef<Path>,
     store: &ContextStore<Item>,
@@ -732,9 +731,7 @@ fn encode_context_snapshot<T: serde::Serialize>(
     let bytes = serde_json::to_vec(snapshot)
         .map_err(|err| StoreError::Backend(format!("failed to serialize context store: {err}")))?;
     if bytes.len() > max_bytes {
-        return Err(StoreError::Backend(format!(
-            "serialized context store exceeds {max_bytes} bytes"
-        )));
+        return Err(StoreError::RecordTooLarge { actual: bytes.len(), limit: max_bytes });
     }
     check_json_nesting_depth(&bytes, MAX_JSON_NESTING_DEPTH)?;
     Ok(bytes)
@@ -1751,11 +1748,12 @@ mod tests {
                 ));
 
                 // Encoder errors (failing Serialize + size cap).
-                assert!(matches!(
-                    encode_jsonl_line(&FailingSerialize, 1024),
-                    Err(StoreError::Backend(_))
-                ));
-                assert!(matches!(encode_jsonl_line(&"0123456789", 4), Err(StoreError::Backend(_))));
+                let bad_enc = encode_jsonl_line(&FailingSerialize, 1024);
+                assert!(matches!(bad_enc, Err(StoreError::Backend(_))));
+                assert_eq!(
+                    encode_jsonl_line(&"0123456789", 4),
+                    Err(StoreError::RecordTooLarge { actual: 13, limit: 4 })
+                );
 
                 let ro_dir = TempSessionDir::new("ro-append").ok()?;
                 fs::create_dir_all(ro_dir.path()).ok()?;
@@ -1779,7 +1777,7 @@ mod tests {
                 fail_store.max_line_bytes = 8;
                 assert!(matches!(
                     fail_store.persist_rejected(rej_id, "too-long-for-cap"),
-                    Err(StoreError::Backend(_))
+                    Err(StoreError::RecordTooLarge { limit: 8, .. })
                 ));
                 assert_eq!(fail_store.rejected_reasons(), []);
                 assert!(!fail_store.is_poisoned());
@@ -2275,7 +2273,7 @@ mod tests {
                 ));
                 assert!(matches!(
                     encode_context_snapshot(&"0123456789", 4),
-                    Err(StoreError::Backend(_))
+                    Err(StoreError::RecordTooLarge { actual: 12, limit: 4 })
                 ));
 
                 // Temp creation failure (missing parent) and atomic rename failure (target is a dir).
@@ -2520,11 +2518,11 @@ mod tests {
                 log.max_line_bytes = 8;
                 assert!(matches!(
                     log.persist_context(ContextId::const_new::<2>(), &c2),
-                    Err(StoreError::Backend(_))
+                    Err(StoreError::RecordTooLarge { limit: 8, .. })
                 ));
                 assert!(matches!(
                     log.persist_watermark(Some(ContextId::const_new::<9>())),
-                    Err(StoreError::Backend(_))
+                    Err(StoreError::RecordTooLarge { limit: 8, .. })
                 ));
                 log.max_line_bytes = super::super::MAX_CONTEXT_LOG_LINE_BYTES;
 

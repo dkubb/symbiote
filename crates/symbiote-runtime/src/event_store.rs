@@ -37,6 +37,13 @@ impl EventLogSnapshot {
 pub enum StoreError {
     /// Attempted to persist an [`EventId`] that conflicts with an already persisted event.
     DuplicateEvent(EventId),
+    /// Serialized record permanently exceeds the durable store's byte budget.
+    RecordTooLarge {
+        /// Actual serialized record byte length.
+        actual: usize,
+        /// Maximum permitted record byte length.
+        limit: usize,
+    },
     /// Underlying persistence adapter failed with a descriptive diagnostic message.
     Backend(String),
 }
@@ -45,6 +52,9 @@ impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::DuplicateEvent(id) => write!(f, "event id {id} is already persisted"),
+            Self::RecordTooLarge { actual, limit } => {
+                write!(f, "serialized record of {actual} bytes exceeds maximum {limit} bytes")
+            }
             Self::Backend(message) => write!(f, "event log store backend error: {message}"),
         }
     }
@@ -242,6 +252,9 @@ mod tests {
             let checked = EventId::try_new(1, 7).ok().map(|id| {
                 let dup = StoreError::DuplicateEvent(id);
                 assert!(dup.to_string().contains("1:7"));
+                let too_large = StoreError::RecordTooLarge { actual: 5_000_000, limit: 4_194_304 };
+                assert!(too_large.to_string().contains("5000000"));
+                assert!(too_large.to_string().contains("4194304"));
                 let backend = StoreError::Backend("disk full".to_owned());
                 assert!(backend.to_string().contains("disk full"));
             });

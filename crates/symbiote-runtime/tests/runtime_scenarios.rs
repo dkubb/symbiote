@@ -3123,6 +3123,115 @@ mod durable_persistence_scenarios {
     }
 
     #[test]
+    fn oversized_pattern_ref_expansion_fails_cleanly_on_file_store_without_wedging() {
+        use symbiote_atlas::{Pattern, PatternCatalog, PatternId, PatternVersion};
+        use symbiote_kernel::FailureKind;
+        use symbiote_petri::{InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet};
+        use symbiote_runtime::ExpansionProposal;
+
+        let checked = (|| -> Option<()> {
+            let dir = TempSessionDir::new("oversized-pattern-ref").ok()?;
+            let persistence = SessionPersistence::open(dir.path()).ok()?;
+            let event_store = persistence.open_event_log().ok()?;
+            let (ctx_log, contexts) = persistence.open_context_log::<String>().ok()?;
+
+            // Build Astra's High #4 witness: 208 sequential composites x 220 steps (> 4 MiB event line).
+            let child = sequence(vec![CapabilityId::const_new::<2>(); 220]).ok()?;
+            let n = 208u16;
+            let ps: Vec<PlaceId> = (1..=n + 1).filter_map(|i| PlaceId::try_new(i).ok()).collect();
+            let steps: Vec<Transition<CapabilityId, GuardTag>> = (1..=n)
+                .filter_map(|i| {
+                    Transition::try_composite(
+                        TransitionId::try_new(i).ok()?,
+                        vec![InputPort::dependency(ps[usize::from(i - 1)], None)],
+                        vec![ps[usize::from(i)]],
+                        child.clone(),
+                    )
+                    .ok()
+                })
+                .collect();
+            let huge_wf = WorkflowNet::try_new(
+                PetriNet::try_new(ps.clone(), steps).ok()?,
+                ps[0],
+                ps[usize::from(n)],
+                Vec::new(),
+            )
+            .ok()?;
+
+            let pid = PatternId::try_new("huge/composite".to_owned()).ok()?;
+            let ver = PatternVersion::const_new::<1>();
+            let mut catalog = InMemoryPatternCatalog::new();
+            catalog.register(Pattern::new(pid.clone(), ver, huge_wf)).ok()?;
+
+            let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+            let tag = GuardTag::const_new::<1>();
+            let j1 = JobId::const_new::<1>();
+            let mut coord = Coordinator::with_context_sink(
+                event_store,
+                catalog,
+                ScriptedWorker::default(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                contexts,
+                ctx_log,
+            );
+            drop(
+                coord
+                    .start_session(
+                        SessionId::const_new::<1>(),
+                        wf,
+                        Context::try_new(vec!["seed".to_owned()]).ok()?,
+                        tag,
+                    )
+                    .ok()?,
+            );
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                job: j1,
+                outcome: tag,
+                context_delta: vec!["small-output".to_owned()],
+                expansion: Some(ExpansionProposal::PatternRef { id: pid, version: Some(ver) }),
+            });
+
+            // Oversized serialized Fact::JobSucceeded fails cleanly to JobFailed(ValidationRejected)
+            // instead of wedging subsequent ticks in an infinite retry loop.
+            let outcome = coord.tick().ok()?;
+            assert!(matches!(
+                outcome,
+                TickOutcome::Progressed(ref acc)
+                    if matches!(
+                        acc.payload(),
+                        Fact::JobFailed { job, reason: FailureKind::ValidationRejected, .. }
+                            if *job == j1
+                    )
+            ));
+            assert_eq!(coord.view().admission_count(), 0);
+            assert_eq!(coord.tick(), Ok(TickOutcome::Idle));
+            let live_accepted = coord.view().event_log().accepted().to_vec();
+            drop(coord);
+
+            // Reopening from disk recovers identically with zero corruption.
+            let (re_ctx_log, re_contexts) = persistence.open_context_log::<String>().ok()?;
+            let re_coord = Coordinator::recover_with_context_sink(
+                persistence.open_event_log().ok()?,
+                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                ScriptedWorker::default(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                re_contexts,
+                re_ctx_log,
+            )
+            .ok()?;
+            assert_eq!(re_coord.view().event_log().accepted(), live_accepted.as_slice());
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
     fn scenario_temp_session_dir_preserves_preexisting_marker_on_collision_and_early_error() {
         let checked = (|| -> Option<()> {
             let sandbox = TempSessionDir::new("collision-sandbox").ok()?;

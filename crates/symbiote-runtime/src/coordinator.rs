@@ -840,6 +840,26 @@ where
         report_job: JobId,
         command: Command,
     ) -> Result<TickOutcome, RuntimeError> {
+        let is_report_success = matches!(command, Command::ReportSuccess { .. });
+        match self.admit_worker_command_once(report_job, command) {
+            Err(RuntimeError::Store(StoreError::RecordTooLarge { .. })) if is_report_success => {
+                self.admit_worker_command_once(
+                    report_job,
+                    Command::ReportFailure {
+                        job: report_job,
+                        reason: FailureKind::ValidationRejected,
+                    },
+                )
+            }
+            other => other,
+        }
+    }
+
+    fn admit_worker_command_once(
+        &mut self,
+        report_job: JobId,
+        command: Command,
+    ) -> Result<TickOutcome, RuntimeError> {
         self.env.next_event_id(WORKER_PRODUCER).map_err(RuntimeError::Env).and_then(|event_id| {
             let proposal =
                 Proposal::with_diagnostic(event_id, command, self.env.diagnostic_timestamp());
@@ -1275,10 +1295,18 @@ where
                     reason: FailureKind::ValidationRejected,
                 });
             };
-            let output_context_id = contexts
+            let output_context_id = match contexts
                 .intern_with_persist(extended, |id, ctx| context_sink.persist_context(id, ctx))
-                .map_err(RuntimeError::Store)?
-                .map_err(RuntimeError::Context)?;
+            {
+                Ok(inner) => inner.map_err(RuntimeError::Context)?,
+                Err(StoreError::RecordTooLarge { .. }) => {
+                    return Ok(Command::ReportFailure {
+                        job: *job,
+                        reason: FailureKind::ValidationRejected,
+                    });
+                }
+                Err(err) => return Err(RuntimeError::Store(err)),
+            };
 
             Ok(Command::ReportSuccess {
                 job: *job,
@@ -5246,6 +5274,169 @@ mod tests {
                 let started =
                     recovered_rej.start_session(SessionId::const_new::<1>(), wf, seed, tag).ok()?;
                 assert_eq!(started.id(), EventId::try_new(1, 2).ok()?);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn record_too_large_on_succeeded_fact_retires_cleanly_across_transient_fallback_fault() {
+            struct SizeLimitedStore {
+                inner: InMemoryEventLogStore,
+                fail_next_failure_persist: bool,
+            }
+
+            impl EventLogStore for SizeLimitedStore {
+                fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+                    self.inner.load_snapshot()
+                }
+
+                fn persist_accepted(
+                    &mut self,
+                    event: &symbiote_event_log::Accepted<Fact>,
+                ) -> Result<(), StoreError> {
+                    if matches!(event.payload(), Fact::JobSucceeded { .. }) {
+                        return Err(StoreError::RecordTooLarge {
+                            actual: 5_000_000,
+                            limit: 4_194_304,
+                        });
+                    }
+                    if self.fail_next_failure_persist
+                        && matches!(event.payload(), Fact::JobFailed { .. })
+                    {
+                        self.fail_next_failure_persist = false;
+                        return Err(StoreError::Backend("transient io on fallback".to_owned()));
+                    }
+                    self.inner.persist_accepted(event)
+                }
+
+                fn persist_rejected(
+                    &mut self,
+                    id: EventId,
+                    reason: &str,
+                ) -> Result<(), StoreError> {
+                    self.inner.persist_rejected(id, reason)
+                }
+            }
+
+            let checked = (|| -> Option<()> {
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                let mut coord = Coordinator::new(
+                    SizeLimitedStore {
+                        inner: InMemoryEventLogStore::new(),
+                        fail_next_failure_persist: true,
+                    },
+                    InMemoryPatternCatalog::new(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                drop(
+                    coord
+                        .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: vec!["ok".to_owned()],
+                    expansion: None,
+                });
+                assert_eq!(
+                    coord.tick(),
+                    Err(RuntimeError::Store(StoreError::Backend(
+                        "transient io on fallback".to_owned()
+                    )))
+                );
+                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                let fallback = coord.tick().ok()?;
+                assert!(matches!(
+                    fallback,
+                    TickOutcome::Progressed(ref acc)
+                        if matches!(
+                            acc.payload(),
+                            Fact::JobFailed { job, reason: FailureKind::ValidationRejected, .. }
+                                if *job == j1
+                        )
+                ));
+                assert_eq!(coord.view().admission_count(), 0);
+                assert_eq!(coord.tick(), Ok(TickOutcome::Idle));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn record_too_large_on_context_sink_retires_succeeded_without_wedging() {
+            struct SizeLimitedContextSink {
+                max_item_bytes: usize,
+            }
+
+            impl crate::event_store::ContextStoreSink<String> for SizeLimitedContextSink {
+                fn persist_context(
+                    &mut self,
+                    _id: symbiote_context::ContextId,
+                    context: &Context<String>,
+                ) -> Result<(), StoreError> {
+                    let total: usize = context.items().iter().map(String::len).sum();
+                    if total > self.max_item_bytes {
+                        return Err(StoreError::RecordTooLarge {
+                            actual: total,
+                            limit: self.max_item_bytes,
+                        });
+                    }
+                    Ok(())
+                }
+            }
+
+            let checked = (|| -> Option<()> {
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+
+                let mut ctx_coord = Coordinator::with_context_sink(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::new(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                    SizeLimitedContextSink { max_item_bytes: 16 },
+                );
+                drop(
+                    ctx_coord
+                        .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                assert_eq!(ctx_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(ctx_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                ctx_coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                assert_eq!(ctx_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                ctx_coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: vec!["this-context-exceeds-16-bytes".to_owned()],
+                    expansion: None,
+                });
+                let ctx_failed = ctx_coord.tick().ok()?;
+                assert!(matches!(
+                    ctx_failed,
+                    TickOutcome::Progressed(ref acc)
+                        if matches!(
+                            acc.payload(),
+                            Fact::JobFailed { job, reason: FailureKind::ValidationRejected, .. }
+                                if *job == j1
+                        )
+                ));
+                assert_eq!(ctx_coord.view().admission_count(), 0);
+                assert_eq!(ctx_coord.tick(), Ok(TickOutcome::Idle));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
