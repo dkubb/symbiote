@@ -582,19 +582,37 @@ pub trait ProcessRunner {
     /// Prepare a worker-thread [`ProcessRunner`] instance for one concurrent
     /// dispatch of `spec`.
     ///
-    /// Defaults to cloning `self` so stateless or interior-synchronized
-    /// runners (such as barrier-coordinated parallel runners) execute
-    /// concurrently without holding a shared lock across blocking I/O.
-    /// Value-stateful scripted runners such as [`FakeProcessRunner`] override
-    /// this method to record `spec` and dequeue the next scripted outcome on
-    /// `self` before returning a single-use worker runner.
+    /// Defaults to cloning `self` and delegating to
+    /// [`ProcessRunner::prepare_threaded_with`] so stateless or
+    /// interior-synchronized runners (such as barrier-coordinated parallel
+    /// runners) execute concurrently without holding a shared lock across
+    /// blocking I/O. Value-stateful scripted runners such as
+    /// [`FakeProcessRunner`] override both methods to record `spec` and dequeue
+    /// the next scripted outcome on `self` before returning a single-use worker
+    /// runner.
     #[must_use]
     fn prepare_threaded(&mut self, spec: &CommandSpec) -> Self
     where
         Self: Clone,
     {
+        let fallback = self.clone();
+        self.prepare_threaded_with(spec, fallback)
+    }
+
+    /// Prepare a worker-thread [`ProcessRunner`] instance for one concurrent
+    /// dispatch of `spec`, given a pre-cloned `fallback` runner.
+    ///
+    /// Wrappers whose `Self: Clone` bound does not directly expose `R: Clone`
+    /// (such as `CurlHttpTransport<R>`) delegate here after cloning themselves
+    /// so stateful runners still advance their scripted queue while non-`Clone`
+    /// synchronous runners remain supported.
+    #[must_use]
+    fn prepare_threaded_with(&mut self, spec: &CommandSpec, fallback: Self) -> Self
+    where
+        Self: Sized,
+    {
         let _ = spec;
-        self.clone()
+        fallback
     }
 
     /// Execute `spec` synchronously unless `cancelled` is already set.
@@ -1225,6 +1243,10 @@ impl ProcessRunner for FakeProcessRunner {
         self.recorded.push(spec.clone());
         let next = self.responses.pop_front().unwrap_or(Err(ProcessError::NoScriptedResponse));
         Self::with_responses([next])
+    }
+
+    fn prepare_threaded_with(&mut self, spec: &CommandSpec, _fallback: Self) -> Self {
+        self.prepare_threaded(spec)
     }
 }
 

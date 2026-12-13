@@ -512,19 +512,33 @@ pub trait HttpTransport {
     /// Prepare a worker-thread [`HttpTransport`] instance for one concurrent
     /// dispatch of `request`.
     ///
-    /// Defaults to cloning `self` so stateless or interior-synchronized
-    /// transports (such as barrier-coordinated parallel transports) execute
-    /// concurrently without holding a shared lock across blocking I/O.
-    /// Value-stateful scripted transports such as [`FakeHttpTransport`]
-    /// override this method to record `request` and dequeue the next scripted
-    /// outcome on `self` before returning a single-use worker transport.
+    /// Defaults to cloning `self` and delegating to
+    /// [`HttpTransport::prepare_threaded_with`] so stateless or
+    /// interior-synchronized transports (such as barrier-coordinated parallel
+    /// transports) execute concurrently without holding a shared lock across
+    /// blocking I/O. Value-stateful scripted transports such as
+    /// [`FakeHttpTransport`] and wrapper transports such as
+    /// [`CurlHttpTransport`] override these methods to record `request` and
+    /// advance their scripted queue on `self` before returning a single-use
+    /// worker transport.
     #[must_use]
     fn prepare_threaded(&mut self, request: &HttpRequest) -> Self
     where
         Self: Clone,
     {
+        let fallback = self.clone();
+        self.prepare_threaded_with(request, fallback)
+    }
+
+    /// Prepare a worker-thread [`HttpTransport`] instance for one concurrent
+    /// dispatch of `request`, given a pre-cloned `fallback` transport.
+    #[must_use]
+    fn prepare_threaded_with(&mut self, request: &HttpRequest, fallback: Self) -> Self
+    where
+        Self: Sized,
+    {
         let _ = request;
-        self.clone()
+        fallback
     }
 
     /// Execute an HTTP POST JSON request unless `cancelled` is already set.
@@ -655,6 +669,10 @@ impl HttpTransport for FakeHttpTransport {
         let next = self.responses.pop_front().unwrap_or(Err(TransportError::NoScriptedResponse));
         Self::with_responses([next])
     }
+
+    fn prepare_threaded_with(&mut self, request: &HttpRequest, _fallback: Self) -> Self {
+        self.prepare_threaded(request)
+    }
 }
 
 impl<T: HttpTransport> HttpTransport for Arc<Mutex<T>> {
@@ -768,6 +786,20 @@ impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
         let output =
             self.runner.run(&spec).map_err(|err| TransportError::IoFailed(err.to_string()))?;
         interpret_curl_output(&output)
+    }
+
+    fn prepare_threaded(&mut self, request: &HttpRequest) -> Self
+    where
+        Self: Clone,
+    {
+        let fallback = self.clone();
+        self.prepare_threaded_with(request, fallback)
+    }
+
+    fn prepare_threaded_with(&mut self, request: &HttpRequest, fallback: Self) -> Self {
+        let spec = build_curl_command_spec(&self.program, request);
+        let runner = self.runner.prepare_threaded_with(&spec, fallback.runner);
+        Self { program: fallback.program, runner }
     }
 
     fn post_json_cancellable(
@@ -1947,6 +1979,77 @@ mod tests {
                         body: "{\"id\":\"ok\"}".to_owned(),
                     }))
                 );
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn curl_prepare_threaded_delegates_to_inner_runner_and_preserves_non_clone_runners() {
+            use symbiote_adapter_cli::ProcessRunner;
+
+            struct NonCloneRunner {
+                calls: usize,
+            }
+            impl ProcessRunner for NonCloneRunner {
+                fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                    self.calls += 1;
+                    Ok(ProcessOutput {
+                        exit: ProcessExit::SUCCESS,
+                        stdout: "{\"ok\":true}\n200".to_owned(),
+                        stderr: String::new(),
+                    })
+                }
+            }
+
+            let checked = sample_request(vec![], "{}").map(|request| {
+                // Non-Clone synchronous ProcessRunner remains supported in CurlHttpTransport.
+                let mut non_clone = CurlHttpTransport::new(NonCloneRunner { calls: 0 });
+                assert_eq!(
+                    non_clone.post_json(&request),
+                    Ok(HttpResponse {
+                        status_code: HttpStatusCode::OK,
+                        body: "{\"ok\":true}".to_owned(),
+                    })
+                );
+                assert_eq!(non_clone.runner().calls, 1);
+
+                // Cloneable scripted FakeProcessRunner advances its queue and records specs.
+                let mut runner = FakeProcessRunner::new();
+                runner.push_stdout("{}\n200");
+                runner.push_stdout("{}\n408");
+                let mut wrapped = CurlHttpTransport::new(runner.clone());
+                let mut spawner = ThreadedHttpTransportSpawner::new(CurlHttpTransport::new(runner));
+
+                let ok = HttpResponse { status_code: HttpStatusCode::OK, body: "{}".to_owned() };
+                let timeout = HttpResponse {
+                    status_code: HttpStatusCode::REQUEST_TIMEOUT,
+                    body: "{}".to_owned(),
+                };
+
+                let mut w1 = wrapped.prepare_threaded(&request);
+                let mut w2 = wrapped.prepare_threaded(&request);
+                assert_eq!(
+                    w1.post_json_cancellable(&request, &AtomicBool::new(false)),
+                    Ok(Some(ok.clone()))
+                );
+                assert_eq!(
+                    w2.post_json_cancellable(&request, &AtomicBool::new(false)),
+                    Ok(Some(timeout.clone()))
+                );
+                assert_eq!(wrapped.runner().recorded().len(), 2);
+                assert_eq!(wrapped.runner().remaining(), 0);
+
+                // Through ThreadedHttpTransportSpawner, outcomes arrive in scripted order too.
+                if let (Ok(mut h1), Ok(mut h2)) =
+                    (spawner.spawn_post_json(&request), spawner.spawn_post_json(&request))
+                {
+                    let r1 = poll_http_until_done(&mut h1, Duration::from_secs(5));
+                    let r2 = poll_http_until_done(&mut h2, Duration::from_secs(5));
+                    assert_eq!(r1, Ok(ok));
+                    assert_eq!(r2, Ok(timeout));
+                }
+                assert_eq!(spawner.transport().runner().recorded().len(), 2);
+                assert_eq!(spawner.transport().runner().remaining(), 0);
             });
             assert_eq!(checked, Some(()));
         }
