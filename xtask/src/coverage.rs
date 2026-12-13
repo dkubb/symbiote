@@ -2,13 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-
-use crate::run_status;
 
 /// Default pinned nightly toolchain supporting `cargo llvm-cov --branch`.
 pub const DEFAULT_COVERAGE_TOOLCHAIN: &str = "nightly-2026-12-09";
@@ -121,6 +121,62 @@ impl CoverageTotals {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CommandSpec {
+    program: OsString,
+    args: Vec<OsString>,
+    envs: Vec<(OsString, OsString)>,
+}
+
+fn build_command_specs(toolchain: &str, report_path: &Path) -> (CommandSpec, CommandSpec) {
+    let envs = vec![(OsString::from("RUSTUP_TOOLCHAIN"), OsString::from(toolchain))];
+    let clean = CommandSpec {
+        program: OsString::from("cargo"),
+        args: vec![
+            OsString::from("llvm-cov"),
+            OsString::from("clean"),
+            OsString::from("--workspace"),
+        ],
+        envs: envs.clone(),
+    };
+    let report = CommandSpec {
+        program: OsString::from("cargo"),
+        args: vec![
+            OsString::from("llvm-cov"),
+            OsString::from("--workspace"),
+            OsString::from("--all-targets"),
+            OsString::from("--branch"),
+            OsString::from("--json"),
+            OsString::from("--summary-only"),
+            OsString::from("--output-path"),
+            report_path.as_os_str().to_os_string(),
+        ],
+        envs,
+    };
+    (clean, report)
+}
+
+fn run_command_spec(repo_root: &Path, spec: &CommandSpec) -> Result<(), String> {
+    let mut command = Command::new(&spec.program);
+    command.current_dir(repo_root).args(&spec.args).stdin(Stdio::inherit());
+    for (k, v) in &spec.envs {
+        command.env(k, v);
+    }
+    let status = command
+        .status()
+        .map_err(|err| format!("failed to spawn `{}`: {err}", spec.program.to_string_lossy()))?;
+    if !status.success() {
+        let rendered_args: Vec<String> =
+            spec.args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        return Err(format!(
+            "`{} {}` exited with {status}",
+            spec.program.to_string_lossy(),
+            rendered_args.join(" ")
+        ));
+    }
+    Ok(())
+}
+
 /// Run `cargo xtask coverage` with stale `.profraw` cleanup, nightly `--branch`
 /// instrumentation, and strict 4-axis zero-miss gating by default.
 ///
@@ -136,31 +192,16 @@ impl CoverageTotals {
 /// coverage in strict mode.
 pub fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
     let mode = parse_mode(extra_args)?;
-    let env_override = env::var(COVERAGE_TOOLCHAIN_ENV).ok();
+    let env_override = env::var_os(COVERAGE_TOOLCHAIN_ENV);
     let toolchain = resolve_coverage_toolchain(env_override.as_deref())?;
-    let envs = [("RUSTUP_TOOLCHAIN", toolchain.clone())];
+
+    let report_file = TempFileGuard::create_json()?;
+    let (clean_spec, report_spec) = build_command_specs(&toolchain, &report_file.path);
 
     // Clean stale `.profraw` and workspace coverage artifacts so line-number shifts
     // never skew coverage totals.
-    run_status(repo_root, "cargo", &["llvm-cov", "clean", "--workspace"], &envs)?;
-
-    let report_file = TempFileGuard::create_json()?;
-    let output_path = report_file.path.to_string_lossy().into_owned();
-    run_status(
-        repo_root,
-        "cargo",
-        &[
-            "llvm-cov",
-            "--workspace",
-            "--all-targets",
-            "--branch",
-            "--json",
-            "--summary-only",
-            "--output-path",
-            &output_path,
-        ],
-        &envs,
-    )?;
+    run_command_spec(repo_root, &clean_spec)?;
+    run_command_spec(repo_root, &report_spec)?;
 
     let json = fs::read_to_string(&report_file.path).map_err(|err| {
         format!("failed to read coverage report `{}`: {err}", report_file.path.display())
@@ -170,10 +211,15 @@ pub fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
     evaluate_gate(totals, mode)
 }
 
-fn resolve_coverage_toolchain(override_value: Option<&str>) -> Result<String, String> {
+fn resolve_coverage_toolchain(override_value: Option<&OsStr>) -> Result<String, String> {
     match override_value {
         None => Ok(DEFAULT_COVERAGE_TOOLCHAIN.to_owned()),
-        Some(raw) => {
+        Some(raw_os) => {
+            let raw = raw_os.to_str().ok_or_else(|| {
+                format!(
+                    "invalid `{COVERAGE_TOOLCHAIN_ENV}` value: expected valid UTF-8 toolchain identifier"
+                )
+            })?;
             let trimmed = raw.trim();
             if trimmed.is_empty()
                 || trimmed.len() > 128
@@ -604,9 +650,13 @@ impl<'a> JsonParser<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::{OsStr, OsString};
+    use std::path::Path;
+
     use super::{
-        AxisCounts, CoverageMode, CoverageTotals, DEFAULT_COVERAGE_TOOLCHAIN, evaluate_gate,
-        format_report, parse_llvm_cov_totals, parse_mode, resolve_coverage_toolchain,
+        AxisCounts, CoverageMode, CoverageTotals, DEFAULT_COVERAGE_TOOLCHAIN, build_command_specs,
+        evaluate_gate, format_report, parse_llvm_cov_totals, parse_mode,
+        resolve_coverage_toolchain,
     };
 
     fn sample_json(
@@ -658,13 +708,68 @@ mod tests {
     fn resolves_default_pinned_nightly_toolchain_and_validates_overrides() {
         assert_eq!(resolve_coverage_toolchain(None), Ok(DEFAULT_COVERAGE_TOOLCHAIN.to_owned()));
         assert_eq!(
-            resolve_coverage_toolchain(Some("nightly-2026-11-01")),
+            resolve_coverage_toolchain(Some(OsStr::new("nightly-2026-11-01"))),
             Ok("nightly-2026-11-01".to_owned())
         );
-        assert!(resolve_coverage_toolchain(Some("")).is_err());
-        assert!(resolve_coverage_toolchain(Some("   ")).is_err());
-        assert!(resolve_coverage_toolchain(Some("nightly bad")).is_err());
-        assert!(resolve_coverage_toolchain(Some("nightly/evil")).is_err());
+        assert!(resolve_coverage_toolchain(Some(OsStr::new(""))).is_err());
+        assert!(resolve_coverage_toolchain(Some(OsStr::new("   "))).is_err());
+        assert!(resolve_coverage_toolchain(Some(OsStr::new("nightly bad"))).is_err());
+        assert!(resolve_coverage_toolchain(Some(OsStr::new("nightly/evil"))).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let invalid_utf8 = OsStr::from_bytes(b"nightly-\xff");
+            let err = resolve_coverage_toolchain(Some(invalid_utf8));
+            assert!(err.as_ref().is_err_and(|msg| msg.contains("UTF-8")));
+        }
+    }
+
+    #[test]
+    fn builds_clean_and_branch_coverage_command_specs_preserving_osstr_paths() {
+        let report_path = Path::new("/tmp/coverage-report.json");
+        let (clean, report) = build_command_specs(DEFAULT_COVERAGE_TOOLCHAIN, report_path);
+
+        assert_eq!(clean.program, OsString::from("cargo"));
+        assert_eq!(
+            clean.args,
+            vec![
+                OsString::from("llvm-cov"),
+                OsString::from("clean"),
+                OsString::from("--workspace"),
+            ]
+        );
+        assert_eq!(
+            clean.envs,
+            vec![(OsString::from("RUSTUP_TOOLCHAIN"), OsString::from(DEFAULT_COVERAGE_TOOLCHAIN),)]
+        );
+
+        assert_eq!(report.program, OsString::from("cargo"));
+        assert_eq!(
+            report.args,
+            vec![
+                OsString::from("llvm-cov"),
+                OsString::from("--workspace"),
+                OsString::from("--all-targets"),
+                OsString::from("--branch"),
+                OsString::from("--json"),
+                OsString::from("--summary-only"),
+                OsString::from("--output-path"),
+                OsString::from("/tmp/coverage-report.json"),
+            ]
+        );
+        assert_eq!(report.envs, clean.envs);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let raw_bytes = b"/tmp/symbiote-cov-\xff.json";
+            let non_utf8_path = Path::new(OsStr::from_bytes(raw_bytes));
+            let (_, non_utf8_report) = build_command_specs("nightly-2026-12-09", non_utf8_path);
+            assert_eq!(
+                non_utf8_report.args.last().map(OsString::as_os_str),
+                Some(non_utf8_path.as_os_str())
+            );
+        }
     }
 
     #[test]
