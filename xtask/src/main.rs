@@ -2021,7 +2021,7 @@ fn check_tier0_isolation(repo_root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn split_identifier_words(ident: &str) -> Vec<String> {
+fn split_identifier_words(ident: &str, keep_acronym_plural_s: bool) -> Vec<String> {
     let mut words = Vec::new();
     for part in ident.split('_') {
         if part.is_empty() {
@@ -2035,8 +2035,9 @@ fn split_identifier_words(ident: &str) -> Vec<String> {
             let next = bytes.get(i + 1).copied();
             let lower_or_digit_to_upper =
                 (prev.is_ascii_lowercase() || prev.is_ascii_digit()) && curr.is_ascii_uppercase();
-            let is_acronym_plural_s =
-                next == Some(b's') && bytes.get(i + 2).is_none_or(|b| !b.is_ascii_lowercase());
+            let is_acronym_plural_s = keep_acronym_plural_s
+                && next == Some(b's')
+                && bytes.get(i + 2).is_none_or(|b| !b.is_ascii_lowercase());
             let acronym_end = prev.is_ascii_uppercase()
                 && curr.is_ascii_uppercase()
                 && next.is_some_and(|n| n.is_ascii_lowercase())
@@ -2049,6 +2050,14 @@ fn split_identifier_words(ident: &str) -> Vec<String> {
         words.push(part[start..].to_ascii_lowercase());
     }
     words
+}
+
+fn words_match_needle(words: &[String], prefix_needles: &[String], last_needle: &str) -> bool {
+    let window_len = prefix_needles.len() + 1;
+    words.windows(window_len).any(|window| {
+        &window[..prefix_needles.len()] == prefix_needles
+            && word_matches_stem(&window[prefix_needles.len()], last_needle)
+    })
 }
 
 fn word_matches_stem(word: &str, stem: &str) -> bool {
@@ -2077,7 +2086,7 @@ fn word_matches_stem(word: &str, stem: &str) -> bool {
 }
 
 fn contains_identifier_word(haystack: &str, needle: &str) -> bool {
-    let needle_words = split_identifier_words(needle);
+    let needle_words = split_identifier_words(needle, false);
     let Some((last_needle, prefix_needles)) = needle_words.split_last() else {
         return false;
     };
@@ -2092,11 +2101,15 @@ fn contains_identifier_word(haystack: &str, needle: &str) -> bool {
         while i < bytes.len() && is_ident_char(bytes[i]) {
             i += 1;
         }
-        let words = split_identifier_words(&haystack[start..i]);
-        if words.windows(needle_words.len()).any(|window| {
-            &window[..prefix_needles.len()] == prefix_needles
-                && word_matches_stem(&window[prefix_needles.len()], last_needle)
-        }) {
+        let ident = &haystack[start..i];
+        let standard = split_identifier_words(ident, false);
+        if words_match_needle(&standard, prefix_needles, last_needle) {
+            return true;
+        }
+        let acronym_plural = split_identifier_words(ident, true);
+        if acronym_plural != standard
+            && words_match_needle(&acronym_plural, prefix_needles, last_needle)
+        {
             return true;
         }
     }
@@ -2367,6 +2380,10 @@ mod tests {
         assert!(contains_identifier_word("struct Capabilities;", "capability"));
         assert!(contains_identifier_word("struct LLMs;", "llm"));
         assert!(contains_identifier_word("struct LLMsPool;", "llm"));
+        assert!(contains_identifier_word("struct LLMIsReady;", "llm"));
+        assert!(contains_identifier_word("struct LLMAsInput;", "llm"));
+        assert!(contains_identifier_word("struct JOBIsReady;", "job"));
+        assert!(!contains_identifier_word("struct HTTPIsReady;", "llm"));
         assert!(!contains_identifier_word("let obsession = 1;", "session"));
         assert!(!contains_identifier_word("let obsessions = 1;", "session"));
         assert!(!contains_identifier_word("struct ObsessionState;", "session"));
