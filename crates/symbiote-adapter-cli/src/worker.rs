@@ -1137,6 +1137,9 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
         if let InFlightCliJob::Process(lifecycle) = in_flight_job {
             match lifecycle {
                 ProcessLifecycle::Live { handle, state, .. } => {
+                    if matches!(state, LiveProcessState::Stopping(StopReason::PollFailure(_))) {
+                        return;
+                    }
                     if handle.kill().is_err() {
                         *state = LiveProcessState::Stopping(StopReason::Cancelled);
                         return;
@@ -2963,6 +2966,103 @@ mod tests {
             assert_eq!(port.in_flight_count(), 0);
             assert_eq!(
                 port.failure_diagnostic(job_id).map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::PollFailed)
+            );
+        }
+
+        #[test]
+        fn send_cancel_does_not_overwrite_stopping_poll_failure_state() {
+            struct ScriptedPollFailureHandle {
+                polls: VecDeque<Result<Option<ProcessOutput>, ProcessError>>,
+                kills: VecDeque<Result<(), ProcessError>>,
+            }
+
+            impl SpawnedProcess for ScriptedPollFailureHandle {
+                fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                    self.polls.pop_front().unwrap_or(Ok(None))
+                }
+
+                fn kill(&mut self) -> Result<(), ProcessError> {
+                    self.kills.pop_front().unwrap_or(Ok(()))
+                }
+            }
+
+            struct OneShotSpawner(Option<ScriptedPollFailureHandle>);
+
+            impl ProcessSpawner for OneShotSpawner {
+                type Handle = ScriptedPollFailureHandle;
+
+                fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                    self.0.take().ok_or(ProcessError::NoScriptedResponse)
+                }
+            }
+
+            // Case 1: send_cancel arrives after Stopping(PollFailure), kill keeps failing,
+            // late Ok(Some(output)) arrives -> MUST still emit PollFailure, never Succeeded.
+            let handle_late = ScriptedPollFailureHandle {
+                polls: VecDeque::from([
+                    Err(ProcessError::IoFailed("stream exceeded byte limit".to_owned())),
+                    Ok(Some(ProcessOutput {
+                        exit: ProcessExit::SUCCESS,
+                        stdout: r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"late\"]}"}"#
+                            .to_owned(),
+                        stderr: String::new(),
+                    })),
+                ]),
+                kills: VecDeque::from([
+                    Err(ProcessError::IoFailed("EPERM".to_owned())),
+                    Err(ProcessError::IoFailed("EPERM".to_owned())),
+                ]),
+            };
+            let mut port_late = ConcurrentCliWorkerPort::new(
+                CliProviderConfig::agy(),
+                OneShotSpawner(Some(handle_late)),
+                Vec::new(),
+            );
+            let job_late = JobId::const_new::<21>();
+            assert_eq!(
+                port_late.dispatch(make_job(job_late, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(port_late.poll_report(), Some(WorkerReport::Started { job: job_late }));
+            assert_eq!(port_late.poll_report(), None);
+            port_late.send_cancel(job_late);
+            assert_eq!(
+                port_late.poll_report(),
+                Some(WorkerReport::Failed { job: job_late, reason: FailureKind::CapabilityError })
+            );
+            assert_eq!(port_late.poll_report(), None);
+            assert_eq!(
+                port_late.failure_diagnostic(job_late).map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::PollFailed)
+            );
+
+            // Case 2: send_cancel arrives after Stopping(PollFailure), next poll's kill succeeds
+            // -> MUST emit PollFailure, never CancelAcknowledged or Cancelled.
+            let handle_kill = ScriptedPollFailureHandle {
+                polls: VecDeque::from([Err(ProcessError::IoFailed("pipe error".to_owned()))]),
+                kills: VecDeque::from([Err(ProcessError::IoFailed("EPERM".to_owned())), Ok(())]),
+            };
+            let mut port_kill = ConcurrentCliWorkerPort::new(
+                CliProviderConfig::agy(),
+                OneShotSpawner(Some(handle_kill)),
+                Vec::new(),
+            );
+            let job_kill = JobId::const_new::<22>();
+            assert_eq!(
+                port_kill.dispatch(make_job(job_kill, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(port_kill.poll_report(), Some(WorkerReport::Started { job: job_kill }));
+            assert_eq!(port_kill.poll_report(), None);
+            port_kill.send_cancel(job_kill);
+            assert_eq!(
+                port_kill.poll_report(),
+                Some(WorkerReport::Failed { job: job_kill, reason: FailureKind::CapabilityError })
+            );
+            assert_eq!(port_kill.poll_report(), None);
+            assert_eq!(
+                port_kill.failure_diagnostic(job_kill).map(CliFailureDiagnostic::class),
                 Some(CliFailureClass::PollFailed)
             );
         }
