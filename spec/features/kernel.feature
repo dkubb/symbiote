@@ -218,3 +218,13 @@ Feature: Lowered Petri execution authority and replayable kernel state
       Then the overlapping diamond emits the shared ancestor Job's Context items once in declared port order without duplicating them
       And the parallel independent Jobs retain both equal text items because each originates from a distinct EventId
       And overflowing provenance-deduplicated Context joins still fail closed with ContextError::LimitExceeded
+
+  Rule: Active CancelRequested forbids RetryJob across the Job lifecycle
+
+    @KERNEL-18
+    Scenario: RetryJob fails closed when CancelRequested is active on the superseded InDoubt Job
+      Given a Submitted or Running Job that admits Fact::CancelRequested and later enters JobPhase::InDoubt
+      When accepted RetrySafetyEvidence exists for that Job and Command::RetryJob proposes a replacement Job
+      Then apply rejects Command::RetryJob with KernelError::CancelRequestedForbidsRetry without materializing a replacement Job
+      And ExecutionState::replay rejects a tampered Fact::JobRetried superseding a CancelRequested Job with KernelError::CancelRequestedForbidsRetry
+      And reconciling the InDoubt Job via ReconcileRunning preserves cancel_requested so AcknowledgeCancel and ReportFailure Cancelled complete cancellation cleanly

@@ -1070,7 +1070,9 @@ fn handle_progressed_fact<R: Ranker>(
                 check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
             }
         }
-        Fact::RetryEvidenceRecorded { job, .. } => {
+        Fact::RetryEvidenceRecorded { job, .. }
+            if coord.view().job(job).is_some_and(|rec| !rec.cancel_requested) =>
+        {
             let retried = retry_store_write(
                 coord,
                 |c| c.retry_job(job, accepted.id()),

@@ -255,7 +255,9 @@ verin::verus! {
                 emits_data_tokens: false,
                 admission_delta: -1i8,
             }),
-            (JobPhase::InDoubt, LifecycleAction::Retry) if has_retry_evidence => {
+            (JobPhase::InDoubt, LifecycleAction::Retry)
+                if has_retry_evidence && !cancel_requested =>
+            {
                 Some(TransitionOutcome {
                     next_phase: JobPhase::Retried,
                     emits_data_tokens: false,
@@ -280,6 +282,7 @@ verin::verus! {
             (phase == JobPhase::CancelObserved && action == LifecycleAction::Succeed) ==> out is None,
             (phase == JobPhase::CancelObserved && action == LifecycleAction::MarkInDoubt) ==> out is None,
             (action == LifecycleAction::Retry && !has_retry_evidence) ==> out is None,
+            (action == LifecycleAction::Retry && cancel_requested) ==> out is None,
             out matches Some(res) ==> (
                 res.next_phase == JobPhase::Running
                     ==> (phase == JobPhase::Submitted || phase == JobPhase::InDoubt)
@@ -357,7 +360,9 @@ verin::verus! {
                 emits_data_tokens: false,
                 admission_delta: -1i8,
             }),
-            (JobPhase::InDoubt, LifecycleAction::Retry) if has_retry_evidence => {
+            (JobPhase::InDoubt, LifecycleAction::Retry)
+                if has_retry_evidence && !cancel_requested =>
+            {
                 Some(TransitionOutcome {
                     next_phase: JobPhase::Retried,
                     emits_data_tokens: false,
@@ -436,6 +441,17 @@ verin::verus! {
     )
         ensures
             spec_valid_transition(phase, cancel_requested, false, LifecycleAction::Retry) is None,
+    {
+    }
+
+    /// Prove that an active `CancelRequested` signal forbids `LifecycleAction::Retry`
+    /// so no replacement `Job` can descend from a cancelled `Job` lineage.
+    pub proof fn cancel_requested_forbids_retry(
+        phase: JobPhase,
+        has_retry_evidence: bool,
+    )
+        ensures
+            spec_valid_transition(phase, true, has_retry_evidence, LifecycleAction::Retry) is None,
     {
     }
 
@@ -1086,6 +1102,18 @@ mod tests {
             ),
             None
         );
+        assert_eq!(
+            check_phase_transition(JobPhase::InDoubt, true, true, LifecycleAction::Retry),
+            None
+        );
+        assert_eq!(
+            check_phase_transition(JobPhase::InDoubt, false, true, LifecycleAction::Retry),
+            Some(TransitionOutcome {
+                next_phase: JobPhase::Retried,
+                emits_data_tokens: false,
+                admission_delta: -1,
+            })
+        );
     }
 
     #[test]
@@ -1450,6 +1478,7 @@ mod proptests {
                 }
                 if action == LifecycleAction::Retry {
                     prop_assert!(has_retry_evidence);
+                    prop_assert!(!cancel_requested);
                     prop_assert_eq!(phase, JobPhase::InDoubt);
                 }
                 if action == LifecycleAction::MarkInDoubt {

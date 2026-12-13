@@ -382,6 +382,38 @@ pub fn check_fingerprint_match(
     Ok(())
 }
 
+/// Check that no `Fact::JobRetried` supersedes a `Job` with an active
+/// `Fact::CancelRequested`, and that no `Job` descending via `JobRetried`
+/// from a `CancelRequested` `Job` ever reaches `Fact::JobSucceeded`.
+///
+/// # Errors
+///
+/// Returns [`OracleError::StateMismatch`] with field `cancel_lineage_retry`
+/// or `cancel_lineage_success`.
+pub fn check_cancel_lineage(view: ExecutionView<'_>) -> Result<(), OracleError> {
+    let mut cancel_requested = BTreeSet::new();
+    let mut cancelled_descendants = BTreeSet::new();
+    for ev in view.event_log().accepted() {
+        match ev.payload() {
+            Fact::CancelRequested { job, .. } => {
+                let _ = cancel_requested.insert(*job);
+            }
+            Fact::JobRetried { superseded, replacement, .. }
+                if cancel_requested.contains(superseded)
+                    || cancelled_descendants.contains(superseded) =>
+            {
+                let _ = cancelled_descendants.insert(*replacement);
+                return Err(OracleError::StateMismatch { field: "cancel_lineage_retry" });
+            }
+            Fact::JobSucceeded { job, .. } if cancelled_descendants.contains(job) => {
+                return Err(OracleError::StateMismatch { field: "cancel_lineage_success" });
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Check admission capacity, accepted/rejected `EventId` disjointness, and full
 /// `ExecutionState::replay` parity against the live `view`.
 ///
@@ -393,6 +425,7 @@ pub fn check_step_invariants(
     view: &ExecutionView<'_>,
     capacity: Capacity,
 ) -> Result<(), OracleError> {
+    check_cancel_lineage(*view)?;
     let admitted = view.admission_count();
     if admitted > capacity.as_usize() {
         return Err(OracleError::CapacityExceeded { admitted, capacity });
@@ -426,6 +459,7 @@ pub fn check_step_invariants_with_contexts<Item: Clone + Eq>(
     contexts: &ContextStore<Item>,
     capacity: Capacity,
 ) -> Result<(), OracleError> {
+    check_cancel_lineage(*view)?;
     let admitted = view.admission_count();
     if admitted > capacity.as_usize() {
         return Err(OracleError::CapacityExceeded { admitted, capacity });

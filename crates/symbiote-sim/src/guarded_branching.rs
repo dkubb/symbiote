@@ -555,7 +555,9 @@ fn collect_executed_branches(view: ExecutionView<'_>) -> Vec<CapabilityId> {
 fn find_pending_retry(view: ExecutionView<'_>) -> Option<(JobId, EventId)> {
     for accepted in view.event_log().accepted() {
         if let Fact::RetryEvidenceRecorded { job, .. } = accepted.payload()
-            && view.job(*job).is_some_and(|rec| rec.phase == JobPhase::InDoubt)
+            && view
+                .job(*job)
+                .is_some_and(|rec| rec.phase == JobPhase::InDoubt && !rec.cancel_requested)
         {
             return Some((*job, accepted.id()));
         }

@@ -1071,7 +1071,7 @@ fn classify_admitted_jobs(
             let is_synthetic = binding.is_some_and(|b| {
                 matches!(b.kind(), PlanStepKind::PlanFork | PlanStepKind::PlanJoin)
             });
-            if is_synthetic {
+            if is_synthetic && !record.cancel_requested {
                 if synthetic_in_doubt.is_none() {
                     synthetic_in_doubt = Some((job_id, evidence_by_job.get(&job_id).copied()));
                 }

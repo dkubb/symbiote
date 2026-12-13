@@ -4285,3 +4285,103 @@ fn kernel_17_provenance_aware_context_join_deduplicates_shared_ancestors_and_pre
 
     Ok(())
 }
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-18`).
+#[test]
+fn kernel_18_cancel_requested_forbids_retry_and_preserves_reconcile_cancel() -> TestResult {
+    let wf = single_atomic_workflow(CapabilityId::const_new::<1>(), None)?;
+    let ctx1 = ContextId::const_new::<1>();
+    let tag = GuardTag::const_new::<1>();
+    let j1 = JobId::const_new::<1>();
+    let j2 = JobId::const_new::<2>();
+    let evidence = RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<42>());
+
+    // Case 1: CancelRequested while Submitted -> MarkInDoubt -> RecordRetryEvidence -> RetryJob refused.
+    let mut d = Driver::new();
+    d.start(1, wf.clone(), ctx1, tag)?;
+    d.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: j1,
+        transition: TransitionId::const_new::<1>(),
+        selected_indices: vec![0],
+    })?;
+    d.ok(Command::SubmitJob { job: j1 })?;
+    d.ok(Command::RequestCancel { job: j1 })?;
+    let in_doubt = d.ok(Command::MarkInDoubt { job: j1 })?;
+    let evid = d.ok(Command::RecordRetryEvidence { job: j1, evidence })?;
+    assert_eq!(
+        d.reject(Command::RetryJob { superseded: j1, replacement: j2, evidence_event: evid.id() })?,
+        Refusal::DomainRejected(KernelError::CancelRequestedForbidsRetry(j1))
+    );
+    assert_eq!(d.state.view().job(j2), None);
+    assert_eq!(
+        d.state.view().job(j1).map(|r| (r.phase, r.cancel_requested)),
+        Some((JobPhase::InDoubt, true))
+    );
+
+    // Tampered Fact::JobRetried superseding a CancelRequested Job fails ExecutionState::replay.
+    let mut tampered = d.state.event_log().accepted().to_vec();
+    let mut replay_log = symbiote_event_log::EventLog::new();
+    for acc in &tampered {
+        drop(replay_log.restore_accepted(acc.id(), acc.payload().clone())?);
+    }
+    let forged = replay_log.admit(
+        Proposal::new(
+            ev(1, 999)?,
+            Fact::JobRetried {
+                superseded: j1,
+                replacement: j2,
+                evidence_event: evid.id(),
+                causes: vec![evid.id(), in_doubt.id()],
+            },
+        ),
+        |_, _| Ok::<(), core::convert::Infallible>(()),
+    )?;
+    tampered.push(forged);
+    assert_eq!(
+        ExecutionState::replay(&tampered),
+        Err(KernelError::CancelRequestedForbidsRetry(j1))
+    );
+
+    // ReconcileRunning preserves cancel_requested so AcknowledgeCancel + Cancelled complete cleanly.
+    d.ok(Command::ReconcileRunning { job: j1 })?;
+    assert_eq!(
+        d.state.view().job(j1).map(|r| (r.phase, r.cancel_requested)),
+        Some((JobPhase::Running, true))
+    );
+    d.ok(Command::AcknowledgeCancel { job: j1 })?;
+    d.ok(Command::ReportFailure { job: j1, reason: FailureKind::Cancelled })?;
+    assert_eq!(d.state.view().job(j1).map(|r| r.phase), Some(JobPhase::Cancelled));
+    assert_eq!(d.state.view().admission_count(), 0);
+    let mut replayed = ExecutionState::replay(d.state.event_log().accepted())?;
+    for &rej in d.state.event_log().rejected() {
+        replayed.restore_rejected(rej)?;
+    }
+    assert_eq!(replayed, d.state);
+
+    // Case 2: Evidence recorded BEFORE CancelRequested still cannot authorize RetryJob later.
+    let mut d2 = Driver::new();
+    d2.start(2, wf, ctx1, tag)?;
+    d2.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: j1,
+        transition: TransitionId::const_new::<1>(),
+        selected_indices: vec![0],
+    })?;
+    d2.ok(Command::SubmitJob { job: j1 })?;
+    d2.ok(Command::MarkInDoubt { job: j1 })?;
+    let prior_evid = d2.ok(Command::RecordRetryEvidence { job: j1, evidence })?;
+    d2.ok(Command::ReconcileRunning { job: j1 })?;
+    d2.ok(Command::RequestCancel { job: j1 })?;
+    d2.ok(Command::MarkInDoubt { job: j1 })?;
+    assert_eq!(
+        d2.reject(Command::RetryJob {
+            superseded: j1,
+            replacement: j2,
+            evidence_event: prior_evid.id(),
+        })?,
+        Refusal::DomainRejected(KernelError::CancelRequestedForbidsRetry(j1))
+    );
+    assert_eq!(d2.state.view().job(j2), None);
+    Ok(())
+}

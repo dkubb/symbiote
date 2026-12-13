@@ -454,6 +454,8 @@ pub enum KernelError {
         /// Missing or mismatched evidence `EventId`.
         evidence_event: EventId,
     },
+    /// An active `CancelRequested` signal forbids retrying this `Job`.
+    CancelRequestedForbidsRetry(JobId),
     /// `RecordLateNotification` requires a `Retried`, `Failed`, or `Cancelled` predecessor `Job`.
     LateNotificationRequiresTerminalPredecessor {
         /// Target `JobId`.
@@ -511,11 +513,9 @@ impl fmt::Display for KernelError {
                 write!(f, "scope instance {} already exists", id.as_u64())
             }
             Self::CannotExitRootScope => f.write_str("cannot exit root scope via ExitComposite"),
-            Self::MissingExitToken { scope, index, available } => write!(
-                f,
-                "exit token index {index} is out of bounds for scope {} (available {available})",
-                scope.as_u64()
-            ),
+            Self::MissingExitToken { scope, index, available } => {
+                fmt_missing_exit_token(f, *scope, *index, *available)
+            }
             Self::UnknownJob(id) => write!(f, "unknown job {}", id.as_u64()),
             Self::DuplicateJob(id) => write!(f, "job {} already exists", id.as_u64()),
             Self::ExpectedAtomicTransition(id) => {
@@ -524,23 +524,12 @@ impl fmt::Display for KernelError {
             Self::ExpectedCompositeTransition(id) => {
                 write!(f, "transition {} is not composite", id.as_inner())
             }
-            Self::CompositeEntryContextMismatch { expected: Some(expected), supplied } => write!(
-                f,
-                "composite entry context {} does not match expected context {}",
-                supplied.as_inner(),
-                expected.as_inner()
-            ),
-            Self::CompositeEntryContextMismatch { expected: None, supplied } => write!(
-                f,
-                "composite entry context {} does not match derived dependency context",
-                supplied.as_inner()
-            ),
-            Self::CompositeEntryStillAdmissible { scope, transition } => write!(
-                f,
-                "composite transition {} in scope {} has an admissible entry context",
-                transition.as_inner(),
-                scope.as_u64()
-            ),
+            Self::CompositeEntryContextMismatch { expected, supplied } => {
+                fmt_composite_entry_context_mismatch(f, *expected, *supplied)
+            }
+            Self::CompositeEntryStillAdmissible { scope, transition } => {
+                fmt_composite_entry_still_admissible(f, *scope, *transition)
+            }
             Self::Petri(err) => write!(f, "petri firing error: {err}"),
             Self::InvalidPhaseTransition { job, phase } => {
                 write!(f, "invalid lifecycle transition for job {} in phase {phase}", job.as_u64())
@@ -554,45 +543,34 @@ impl fmt::Display for KernelError {
             Self::ObservedCancellationForbidsSuccess(job) => {
                 write!(f, "observed cancellation forbids success for job {}", job.as_u64())
             }
-            Self::InvalidObservedCancelFailure { job, reason } => write!(
-                f,
-                "observed cancellation on job {} rejects failure reason {reason}",
-                job.as_u64()
-            ),
-            Self::RetryEvidenceNotFound { job, evidence_event } => write!(
-                f,
-                "accepted retry safety evidence {evidence_event} not found for job {}",
-                job.as_u64()
-            ),
+            Self::InvalidObservedCancelFailure { job, reason } => {
+                fmt_invalid_observed_cancel_failure(f, *job, *reason)
+            }
+            Self::RetryEvidenceNotFound { job, evidence_event } => {
+                fmt_retry_evidence_not_found(f, *job, *evidence_event)
+            }
+            Self::CancelRequestedForbidsRetry(job) => {
+                write!(f, "active cancellation request forbids retry for job {}", job.as_u64())
+            }
             Self::LateNotificationRequiresTerminalPredecessor { job, phase } => {
                 write!(f, "late notification rejected for job {} in phase {phase}", job.as_u64())
             }
-            Self::PendingExpansionNotFound { scope, source_result_event } => write!(
-                f,
-                "pending expansion {source_result_event} not found in scope {}",
-                scope.as_u64()
-            ),
-            Self::RevisionNotStrictlyIncreasing { current, proposed } => write!(
-                f,
-                "proposed revision {} is not strictly greater than {}",
-                proposed.as_u64(),
-                current.as_u64()
-            ),
+            Self::PendingExpansionNotFound { scope, source_result_event } => {
+                fmt_pending_expansion_not_found(f, *scope, *source_result_event)
+            }
+            Self::RevisionNotStrictlyIncreasing { current, proposed } => {
+                fmt_revision_not_strictly_increasing(f, *current, *proposed)
+            }
             Self::SpliceRejected(err) => write!(f, "workflow splice rejected: {err}"),
-            Self::SpliceStillAdmissible { scope, source_result_event } => write!(
-                f,
-                "pending expansion {source_result_event} in scope {} is still structurally admissible",
-                scope.as_u64()
-            ),
+            Self::SpliceStillAdmissible { scope, source_result_event } => {
+                fmt_splice_still_admissible(f, *scope, *source_result_event)
+            }
             Self::MissingContext(id) => {
                 write!(f, "context {} is missing from context store", id.as_inner())
             }
-            Self::JobOutputNotMonotonic { job, output_context_id } => write!(
-                f,
-                "output context {} for job {} does not extend its derived input context",
-                output_context_id.as_inner(),
-                job.as_u64()
-            ),
+            Self::JobOutputNotMonotonic { job, output_context_id } => {
+                fmt_job_output_not_monotonic(f, *job, *output_context_id)
+            }
             Self::Context(err) => write!(f, "context error: {err}"),
             Self::ReplayLogMismatch(id) => {
                 write!(f, "replay event {id} failed causal event log verification")
@@ -602,6 +580,114 @@ impl fmt::Display for KernelError {
             }
         }
     }
+}
+
+fn fmt_missing_exit_token(
+    f: &mut fmt::Formatter<'_>,
+    scope: ScopeInstanceId,
+    index: usize,
+    available: usize,
+) -> fmt::Result {
+    write!(
+        f,
+        "exit token index {index} is out of bounds for scope {} (available {available})",
+        scope.as_u64()
+    )
+}
+
+fn fmt_composite_entry_context_mismatch(
+    f: &mut fmt::Formatter<'_>,
+    expected: Option<ContextId>,
+    supplied: ContextId,
+) -> fmt::Result {
+    match expected {
+        Some(expected) => write!(
+            f,
+            "composite entry context {} does not match expected context {}",
+            supplied.as_inner(),
+            expected.as_inner()
+        ),
+        None => write!(
+            f,
+            "composite entry context {} does not match derived dependency context",
+            supplied.as_inner()
+        ),
+    }
+}
+
+fn fmt_composite_entry_still_admissible(
+    f: &mut fmt::Formatter<'_>,
+    scope: ScopeInstanceId,
+    transition: TransitionId,
+) -> fmt::Result {
+    write!(
+        f,
+        "composite transition {} in scope {} has an admissible entry context",
+        transition.as_inner(),
+        scope.as_u64()
+    )
+}
+
+fn fmt_invalid_observed_cancel_failure(
+    f: &mut fmt::Formatter<'_>,
+    job: JobId,
+    reason: FailureKind,
+) -> fmt::Result {
+    write!(f, "observed cancellation on job {} rejects failure reason {reason}", job.as_u64())
+}
+
+fn fmt_retry_evidence_not_found(
+    f: &mut fmt::Formatter<'_>,
+    job: JobId,
+    evidence_event: EventId,
+) -> fmt::Result {
+    write!(f, "accepted retry safety evidence {evidence_event} not found for job {}", job.as_u64())
+}
+
+fn fmt_pending_expansion_not_found(
+    f: &mut fmt::Formatter<'_>,
+    scope: ScopeInstanceId,
+    source_result_event: EventId,
+) -> fmt::Result {
+    write!(f, "pending expansion {source_result_event} not found in scope {}", scope.as_u64())
+}
+
+fn fmt_revision_not_strictly_increasing(
+    f: &mut fmt::Formatter<'_>,
+    current: RevisionId,
+    proposed: RevisionId,
+) -> fmt::Result {
+    write!(
+        f,
+        "proposed revision {} is not strictly greater than {}",
+        proposed.as_u64(),
+        current.as_u64()
+    )
+}
+
+fn fmt_splice_still_admissible(
+    f: &mut fmt::Formatter<'_>,
+    scope: ScopeInstanceId,
+    source_result_event: EventId,
+) -> fmt::Result {
+    write!(
+        f,
+        "pending expansion {source_result_event} in scope {} is still structurally admissible",
+        scope.as_u64()
+    )
+}
+
+fn fmt_job_output_not_monotonic(
+    f: &mut fmt::Formatter<'_>,
+    job: JobId,
+    output_context_id: ContextId,
+) -> fmt::Result {
+    write!(
+        f,
+        "output context {} for job {} does not extend its derived input context",
+        output_context_id.as_inner(),
+        job.as_u64()
+    )
 }
 
 impl core::error::Error for KernelError {}
@@ -878,6 +964,7 @@ mod tests {
                     reason: FailureKind::CapabilityError,
                 },
                 KernelError::RetryEvidenceNotFound { job, evidence_event: e1 },
+                KernelError::CancelRequestedForbidsRetry(job),
                 KernelError::LateNotificationRequiresTerminalPredecessor {
                     job,
                     phase: JobPhase::Running,

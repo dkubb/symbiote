@@ -406,6 +406,13 @@ impl SimWorker {
                 Some(batch)
             }
             InFlightPhase::InDoubt { will_retry: true } => {
+                if self.cancel_requested_jobs.contains(&job_id) {
+                    let mut batch = self.hostile_probes_for_in_doubt(job_id);
+                    batch.push(WorkerReport::Reconciled { job: job_id });
+                    entry.phase = self.running_or_cancel_phase(&entry.job);
+                    next_in_flight.push(entry);
+                    return Some(batch);
+                }
                 let mut batch = self.hostile_probes_for_in_doubt(job_id);
                 let witness_id = RetryWitnessId::try_new(job_id.as_u64())
                     .unwrap_or(RetryWitnessId::const_new::<1>());
@@ -573,7 +580,9 @@ impl SimWorker {
         if self.rng.chance_percent(self.profile.in_doubt_pct.as_u8()) {
             let key = (entry.job.scope, entry.job.transition);
             let prior_retries = self.retry_attempts.get(&key).copied().unwrap_or(0);
-            let will_retry = prior_retries < MAX_TRANSITION_RETRIES && self.rng.chance_percent(50);
+            let will_retry = !self.cancel_requested_jobs.contains(&job_id)
+                && prior_retries < MAX_TRANSITION_RETRIES
+                && self.rng.chance_percent(50);
             if will_retry {
                 let _ = self.retry_attempts.insert(key, prior_retries + 1);
             }
@@ -682,15 +691,19 @@ impl WorkerPort<String> for SimWorker {
     fn send_cancel(&mut self, job: JobId) {
         let _ = self.cancel_requested_jobs.insert(job);
         for entry in &mut self.in_flight {
-            if entry.job.job_id == job && entry.phase == InFlightPhase::Running {
-                let cap = *entry.job.input.capability();
-                let isolated = self.behaviors.get(&cap).is_some_and(|b| b.isolated_branch);
-                let ack_first = match self.cancel_race_mode {
-                    CancelRaceMode::AlwaysAckFirst => true,
-                    CancelRaceMode::AlwaysSuccessFirst => false,
-                    CancelRaceMode::Randomized => isolated && self.rng.chance_percent(50),
-                };
-                entry.phase = InFlightPhase::CancelRace { ack_first };
+            if entry.job.job_id == job {
+                if entry.phase == InFlightPhase::Running {
+                    let cap = *entry.job.input.capability();
+                    let isolated = self.behaviors.get(&cap).is_some_and(|b| b.isolated_branch);
+                    let ack_first = match self.cancel_race_mode {
+                        CancelRaceMode::AlwaysAckFirst => true,
+                        CancelRaceMode::AlwaysSuccessFirst => false,
+                        CancelRaceMode::Randomized => isolated && self.rng.chance_percent(50),
+                    };
+                    entry.phase = InFlightPhase::CancelRace { ack_first };
+                } else if entry.phase == (InFlightPhase::InDoubt { will_retry: true }) {
+                    entry.phase = InFlightPhase::InDoubt { will_retry: false };
+                }
             }
         }
     }

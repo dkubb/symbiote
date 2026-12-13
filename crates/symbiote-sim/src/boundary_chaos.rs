@@ -1797,7 +1797,9 @@ fn assert_cancel_refused(
 fn find_pending_retry(view: ExecutionView<'_>) -> Option<(JobId, EventId)> {
     for accepted in view.event_log().accepted() {
         if let Fact::RetryEvidenceRecorded { job, .. } = accepted.payload()
-            && view.job(*job).is_some_and(|rec| rec.phase == JobPhase::InDoubt)
+            && view
+                .job(*job)
+                .is_some_and(|rec| rec.phase == JobPhase::InDoubt && !rec.cancel_requested)
         {
             return Some((*job, accepted.id()));
         }
@@ -2176,6 +2178,12 @@ impl AdversarialLoopWorker {
                     next_in_flight.push(entry);
                 }
                 LoopJobPhase::InDoubt { will_retry: true } => {
+                    if self.cancel_requested_jobs.contains(&job_id) {
+                        entry.phase = LoopJobPhase::CancelTimedOut;
+                        batches.push(vec![WorkerReport::Reconciled { job: job_id }]);
+                        next_in_flight.push(entry);
+                        continue;
+                    }
                     entry.phase = LoopJobPhase::AwaitingRetry;
                     batches.push(vec![WorkerReport::RetryEvidence {
                         job: job_id,
@@ -2270,8 +2278,12 @@ impl WorkerPort<String> for AdversarialLoopWorker {
     fn send_cancel(&mut self, job: JobId) {
         let _ = self.cancel_requested_jobs.insert(job);
         for entry in &mut self.in_flight {
-            if entry.job.job_id == job && entry.phase == LoopJobPhase::Running {
-                entry.phase = LoopJobPhase::CancelTimedOut;
+            if entry.job.job_id == job {
+                if entry.phase == LoopJobPhase::Running {
+                    entry.phase = LoopJobPhase::CancelTimedOut;
+                } else if entry.phase == (LoopJobPhase::InDoubt { will_retry: true }) {
+                    entry.phase = LoopJobPhase::InDoubt { will_retry: false };
+                }
             }
         }
     }

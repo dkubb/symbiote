@@ -1013,6 +1013,9 @@ impl ExecutionState {
                     phase: job_state.record.phase,
                 });
             }
+            if job_state.record.cancel_requested {
+                return Err(KernelError::CancelRequestedForbidsRetry(superseded));
+            }
             return Err(KernelError::RetryEvidenceNotFound { job: superseded, evidence_event });
         }
         let mut raw_causes = vec![evidence_event];
