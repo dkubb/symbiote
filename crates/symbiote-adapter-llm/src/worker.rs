@@ -290,89 +290,76 @@ struct CompletedHttpJob {
 }
 
 #[derive(Debug)]
-enum ExchangeLifecycle<H> {
-    Live { handle: H, state: LiveExchangeState },
-    Exited(Box<CompletedHttpJob>),
+struct LiveExchange<H> {
+    handle: H,
+    state: LiveExchangeState,
 }
 
-impl<H: SpawnedHttpRequest> ExchangeLifecycle<H> {
-    fn poll_step(&mut self, job_id: JobId) -> bool {
-        let completed = match self {
-            Self::Exited(_) => return true,
-            Self::Live { handle, state } => match state {
-                LiveExchangeState::Running => match handle.try_poll() {
-                    Ok(Some(response)) => Some(CompletedHttpJob {
-                        report: translate_http_response(job_id, &response),
-                        follow_up: None,
-                    }),
-                    Ok(None) => None,
-                    Err(err) => {
-                        let reason = map_transport_error(&err);
-                        if handle.cancel().is_ok() {
-                            Some(CompletedHttpJob {
-                                report: WorkerReport::Failed { job: job_id, reason },
-                                follow_up: None,
-                            })
-                        } else {
-                            *state =
-                                LiveExchangeState::Stopping(HttpStopReason::PollFailure(reason));
-                            None
-                        }
+impl<H: SpawnedHttpRequest> LiveExchange<H> {
+    fn poll_step(&mut self, job_id: JobId) -> Option<CompletedHttpJob> {
+        match self.state {
+            LiveExchangeState::Running => match self.handle.try_poll() {
+                Ok(Some(response)) => Some(CompletedHttpJob {
+                    report: translate_http_response(job_id, &response),
+                    follow_up: None,
+                }),
+                Ok(None) => None,
+                Err(err) => {
+                    let reason = map_transport_error(&err);
+                    if self.handle.cancel().is_ok() {
+                        Some(CompletedHttpJob {
+                            report: WorkerReport::Failed { job: job_id, reason },
+                            follow_up: None,
+                        })
+                    } else {
+                        self.state =
+                            LiveExchangeState::Stopping(HttpStopReason::PollFailure(reason));
+                        None
                     }
-                },
-                LiveExchangeState::Stopping(reason) => {
-                    if handle.cancel().is_ok() {
-                        let done = match *reason {
-                            HttpStopReason::Cancelled => CompletedHttpJob {
-                                report: WorkerReport::CancelAcknowledged { job: job_id },
-                                follow_up: Some(WorkerReport::Failed {
-                                    job: job_id,
-                                    reason: FailureKind::Cancelled,
-                                }),
-                            },
-                            HttpStopReason::PollFailure(failure_reason) => CompletedHttpJob {
+                }
+            },
+            LiveExchangeState::Stopping(reason) => {
+                if self.handle.cancel().is_ok() {
+                    let done = match reason {
+                        HttpStopReason::Cancelled => CompletedHttpJob {
+                            report: WorkerReport::CancelAcknowledged { job: job_id },
+                            follow_up: Some(WorkerReport::Failed {
+                                job: job_id,
+                                reason: FailureKind::Cancelled,
+                            }),
+                        },
+                        HttpStopReason::PollFailure(failure_reason) => CompletedHttpJob {
+                            report: WorkerReport::Failed { job: job_id, reason: failure_reason },
+                            follow_up: None,
+                        },
+                    };
+                    Some(done)
+                } else {
+                    match self.handle.try_poll() {
+                        Ok(Some(response)) => match reason {
+                            HttpStopReason::Cancelled => Some(CompletedHttpJob {
+                                report: translate_http_response(job_id, &response),
+                                follow_up: None,
+                            }),
+                            HttpStopReason::PollFailure(failure_reason) => Some(CompletedHttpJob {
                                 report: WorkerReport::Failed {
                                     job: job_id,
                                     reason: failure_reason,
                                 },
                                 follow_up: None,
-                            },
-                        };
-                        Some(done)
-                    } else {
-                        match handle.try_poll() {
-                            Ok(Some(response)) => match *reason {
-                                HttpStopReason::Cancelled => Some(CompletedHttpJob {
-                                    report: translate_http_response(job_id, &response),
-                                    follow_up: None,
-                                }),
-                                HttpStopReason::PollFailure(failure_reason) => {
-                                    Some(CompletedHttpJob {
-                                        report: WorkerReport::Failed {
-                                            job: job_id,
-                                            reason: failure_reason,
-                                        },
-                                        follow_up: None,
-                                    })
-                                }
-                            },
-                            Ok(None) | Err(_) => None,
-                        }
+                            }),
+                        },
+                        Ok(None) | Err(_) => None,
                     }
                 }
-            },
-        };
-        if let Some(done) = completed {
-            *self = Self::Exited(Box::new(done));
-            return true;
+            }
         }
-        false
     }
 }
 
 #[derive(Debug)]
 enum InFlightHttpJob<H> {
-    Exchange(ExchangeLifecycle<H>),
+    Exchange(LiveExchange<H>),
     ImmediateFailure(FailureKind),
 }
 
@@ -486,7 +473,7 @@ impl<S: HttpTransportSpawner> WorkerPort<String> for ConcurrentOpenResponsesWork
         let in_flight_job =
             match build_open_responses_http_request(&self.config, &self.catalog_ids, &job) {
                 Ok(request) => match self.spawner.spawn_post_json(&request) {
-                    Ok(handle) => InFlightHttpJob::Exchange(ExchangeLifecycle::Live {
+                    Ok(handle) => InFlightHttpJob::Exchange(LiveExchange {
                         handle,
                         state: LiveExchangeState::Running,
                     }),
@@ -504,19 +491,13 @@ impl<S: HttpTransportSpawner> WorkerPort<String> for ConcurrentOpenResponsesWork
         let Some(in_flight_job) = self.in_flight.get_mut(&job) else {
             return;
         };
-        if let InFlightHttpJob::Exchange(lifecycle) = in_flight_job {
-            match lifecycle {
-                ExchangeLifecycle::Live { handle, state } => {
-                    if matches!(state, LiveExchangeState::Stopping(HttpStopReason::PollFailure(_)))
-                    {
-                        return;
-                    }
-                    if handle.cancel().is_err() {
-                        *state = LiveExchangeState::Stopping(HttpStopReason::Cancelled);
-                        return;
-                    }
-                }
-                ExchangeLifecycle::Exited(_) => return,
+        if let InFlightHttpJob::Exchange(live) = in_flight_job {
+            if matches!(live.state, LiveExchangeState::Stopping(HttpStopReason::PollFailure(_))) {
+                return;
+            }
+            if live.handle.cancel().is_err() {
+                live.state = LiveExchangeState::Stopping(HttpStopReason::Cancelled);
+                return;
             }
         }
         drop(self.in_flight.remove(&job));
@@ -532,27 +513,23 @@ impl<S: HttpTransportSpawner> WorkerPort<String> for ConcurrentOpenResponsesWork
             return Some(report);
         }
 
-        let mut ready_job: Option<JobId> = None;
+        let mut completed: Option<(JobId, CompletedHttpJob)> = None;
         for (&job_id, in_flight_job) in &mut self.in_flight {
-            let exited = match in_flight_job {
-                InFlightHttpJob::ImmediateFailure(_) => true,
-                InFlightHttpJob::Exchange(lifecycle) => lifecycle.poll_step(job_id),
+            let maybe_done = match in_flight_job {
+                InFlightHttpJob::ImmediateFailure(reason) => Some(CompletedHttpJob {
+                    report: WorkerReport::Failed { job: job_id, reason: *reason },
+                    follow_up: None,
+                }),
+                InFlightHttpJob::Exchange(live) => live.poll_step(job_id),
             };
-            if exited {
-                ready_job = Some(job_id);
+            if let Some(done) = maybe_done {
+                completed = Some((job_id, done));
                 break;
             }
         }
 
-        let job_id = ready_job?;
-        let done = match self.in_flight.remove(&job_id)? {
-            InFlightHttpJob::ImmediateFailure(reason) => CompletedHttpJob {
-                report: WorkerReport::Failed { job: job_id, reason },
-                follow_up: None,
-            },
-            InFlightHttpJob::Exchange(ExchangeLifecycle::Exited(done)) => *done,
-            InFlightHttpJob::Exchange(ExchangeLifecycle::Live { .. }) => return None,
-        };
+        let (job_id, done) = completed?;
+        drop(self.in_flight.remove(&job_id));
 
         if let Some(next_report) = done.follow_up {
             self.reports.push_back(next_report);
