@@ -15,8 +15,8 @@ use crate::gateway::{
     GatewayError, ResponsesResponseDto, build_responses_request, extract_output_text,
 };
 use crate::transport::{
-    HttpBody, HttpHeader, HttpHeaders, HttpRequest, HttpResponse, HttpTransport,
-    HttpTransportSpawner, SpawnedHttpRequest, ThreadedHttpTransportSpawner, TransportError,
+    HttpBody, HttpHeaders, HttpRequest, HttpResponse, HttpTransport, HttpTransportSpawner,
+    SpawnedHttpRequest, ThreadedHttpTransportSpawner, TransportError,
 };
 
 fn build_open_responses_http_request(
@@ -34,18 +34,15 @@ fn build_open_responses_http_request(
     let Ok(body) = HttpBody::try_new(request_dto.to_json_value().to_string()) else {
         return Err(FailureKind::ValidationRejected);
     };
-    let mut raw_headers = vec![HttpHeader::content_type_json()];
-    if let Some(token) = config.bearer_token() {
-        raw_headers.push(HttpHeader::authorization_bearer(token.clone()));
-    }
-    let headers = HttpHeaders::try_new(raw_headers).unwrap_or_default();
+    let headers = HttpHeaders::for_json_request(config.bearer_token().cloned());
     Ok(HttpRequest { url, headers, body, timeout_secs: config.timeout_secs })
 }
 
 const fn map_transport_error(error: &TransportError) -> FailureKind {
     match error {
         TransportError::TimedOut(_) => FailureKind::TimedOut,
-        TransportError::InsecureAuthorizationEndpoint => FailureKind::ValidationRejected,
+        TransportError::InsecureAuthorizationEndpoint
+        | TransportError::RequestBodyTooLarge { .. } => FailureKind::ValidationRejected,
         TransportError::IoFailed(_)
         | TransportError::InvalidResponse(_)
         | TransportError::NoScriptedResponse => FailureKind::CapabilityError,

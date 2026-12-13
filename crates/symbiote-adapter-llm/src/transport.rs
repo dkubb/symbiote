@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use symbiote_adapter_cli::{
-    CommandArgs, CommandSpec, CommandStdin, ExitCode, ProcessExit, ProcessOutput, ProcessRunner,
-    ProcessSpawner, ProgramName, SpawnedProcess,
+    CommandArgs, CommandSpec, CommandStdin, ExitCode, MAX_COMMAND_STDIN_BYTES, ProcessExit,
+    ProcessOutput, ProcessRunner, ProcessSpawner, ProgramName, SpawnedProcess,
 };
 
 use crate::config::{BearerToken, EndpointUrl, TimeoutSecs};
@@ -425,6 +425,25 @@ impl HttpHeaders {
         Ok(Self { items: headers })
     }
 
+    /// Construct [`HttpHeaders`] for a JSON request with an optional sealed [`BearerToken`].
+    ///
+    /// Statically verified to fit within [`MAX_HTTP_HEADERS`] with zero silent fallbacks.
+    #[must_use]
+    pub fn for_json_request(bearer: Option<BearerToken>) -> Self {
+        const {
+            assert!(
+                2 <= MAX_HTTP_HEADERS,
+                "MAX_HTTP_HEADERS must fit Content-Type and Authorization headers"
+            );
+        }
+        let mut items = Vec::with_capacity(if bearer.is_some() { 2 } else { 1 });
+        items.push(HttpHeader::content_type_json());
+        if let Some(token) = bearer {
+            items.push(HttpHeader::authorization_bearer(token));
+        }
+        Self { items }
+    }
+
     /// Borrow the underlying [`HttpHeader`] slice.
     #[inline]
     #[must_use]
@@ -510,6 +529,13 @@ pub enum TransportError {
     InvalidResponse(String),
     /// Request attempted to transmit authorization credentials over non-loopback `http://`.
     InsecureAuthorizationEndpoint,
+    /// Encoded HTTP request payload exceeded the transport stdin byte bound.
+    RequestBodyTooLarge {
+        /// Encoded payload length in bytes.
+        actual: usize,
+        /// Maximum permitted byte length.
+        max: usize,
+    },
     /// Scripted [`FakeHttpTransport`] had no queued response remaining.
     NoScriptedResponse,
 }
@@ -523,6 +549,9 @@ impl fmt::Display for TransportError {
             Self::InsecureAuthorizationEndpoint => f.write_str(
                 "refusing to send authorization credentials over plaintext http:// to a non-loopback host",
             ),
+            Self::RequestBodyTooLarge { actual, max } => {
+                write!(f, "encoded HTTP request stdin ({actual} bytes) exceeds maximum {max} bytes")
+            }
             Self::NoScriptedResponse => write!(f, "no scripted HTTP response remaining"),
         }
     }
@@ -792,13 +821,25 @@ fn validate_transport_security(request: &HttpRequest) -> Result<(), TransportErr
     Ok(())
 }
 
+fn encode_curl_stdin_with_limit(
+    stdin_raw: String,
+    max_bytes: usize,
+) -> Result<CommandStdin, TransportError> {
+    let actual = stdin_raw.len();
+    if actual > max_bytes {
+        return Err(TransportError::RequestBodyTooLarge { actual, max: max_bytes });
+    }
+    CommandStdin::try_new(stdin_raw)
+        .map_err(|_| TransportError::RequestBodyTooLarge { actual, max: MAX_COMMAND_STDIN_BYTES })
+}
+
 fn build_curl_command_spec(
     program: &ProgramName,
     request: &HttpRequest,
 ) -> Result<CommandSpec, TransportError> {
     validate_transport_security(request)?;
     let stdin_raw = build_curl_stdin_config(request);
-    let stdin = CommandStdin::try_new(stdin_raw).unwrap_or_default();
+    let stdin = encode_curl_stdin_with_limit(stdin_raw, MAX_COMMAND_STDIN_BYTES)?;
     let args = CommandArgs::try_new(vec![
         "-q".to_owned(),
         "-sS".to_owned(),
@@ -811,7 +852,7 @@ fn build_curl_command_spec(
         "-K".to_owned(),
         "-".to_owned(),
     ])
-    .unwrap_or_default();
+    .map_err(|err| TransportError::IoFailed(err.to_string()))?;
     Ok(CommandSpec { program: program.clone(), args, stdin, working_dir: None })
 }
 
@@ -1290,6 +1331,7 @@ mod tests {
                 TransportError::IoFailed("refused".to_owned()),
                 TransportError::InvalidResponse("bad status".to_owned()),
                 TransportError::InsecureAuthorizationEndpoint,
+                TransportError::RequestBodyTooLarge { actual: 4_194_305, max: 4_194_304 },
                 TransportError::NoScriptedResponse,
             ];
             for err in variants {
@@ -1736,6 +1778,30 @@ mod tests {
                                 },
                             );
                     assert_eq!(checked, Some(()));
+                }
+
+                #[test]
+                fn fails_closed_with_request_body_too_large_instead_of_truncating_stdin() {
+                    let oversized = "x".repeat(64);
+                    assert_eq!(
+                        super::super::super::super::encode_curl_stdin_with_limit(oversized, 32),
+                        Err(TransportError::RequestBodyTooLarge { actual: 64, max: 32 })
+                    );
+                    let huge = "y".repeat(symbiote_adapter_cli::MAX_COMMAND_STDIN_BYTES + 1);
+                    assert_eq!(
+                        super::super::super::super::encode_curl_stdin_with_limit(
+                            huge,
+                            symbiote_adapter_cli::MAX_COMMAND_STDIN_BYTES + 10,
+                        ),
+                        Err(TransportError::RequestBodyTooLarge {
+                            actual: symbiote_adapter_cli::MAX_COMMAND_STDIN_BYTES + 1,
+                            max: symbiote_adapter_cli::MAX_COMMAND_STDIN_BYTES,
+                        })
+                    );
+                    assert_eq!(HttpHeaders::for_json_request(None).len(), 1);
+                    if let Ok(tok) = BearerToken::from_str("sk-headers-test") {
+                        assert_eq!(HttpHeaders::for_json_request(Some(tok)).len(), 2);
+                    }
                 }
             }
 
