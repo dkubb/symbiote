@@ -44,6 +44,17 @@ const FORBIDDEN_PERSONAL_PATH_PREFIXES: &[&str] =
 const UNVERIFIED_VERIN_CRATE_ALLOWLIST: &[&str] =
     &["apps/symbiote", "crates/symbiote-adapter-cli", "crates/symbiote-adapter-llm"];
 
+/// Inherited-debt allow-list of Gherkin `@TAG` scenarios in `spec/features/`
+/// not yet referenced in `crates/` or `apps/` Rust tests.
+///
+/// This list is a shrinking ratchet: any new unbound `@TAG` fails
+/// `cargo xtask verify`, and any allow-listed `@TAG` that becomes bound (or is
+/// removed) fails until its stale entry is deleted here.
+const UNBOUND_GHERKIN_TAG_ALLOWLIST: &[&str] = &[
+    "@EL-01", "@EL-02", "@EL-03", "@EL-04", "@EL-05", "@EL-06", "@EL-07", "@EL-08", "@EL-09",
+    "@EL-10", "@EL-11", "@EL-12", "@EL-13",
+];
+
 /// Run all mechanical SDLC ratchet checks against `repo_root`.
 pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
     check_glossary_forbidden_synonyms(repo_root)?;
@@ -54,6 +65,7 @@ pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
     check_no_load_snapshot_unwrap_or_default(repo_root)?;
     check_no_oracle_fingerprint_sort(repo_root)?;
     check_skills_artifacts(repo_root)?;
+    check_gherkin_scenario_tag_parity(repo_root)?;
     check_generic_json_schema_id(repo_root)?;
     check_github_workflows_pinned(repo_root)?;
     Ok(())
@@ -3658,6 +3670,149 @@ fn normalize_relative_link_target(raw: &str) -> Option<String> {
     if path_only.is_empty() { None } else { Some(path_only.to_owned()) }
 }
 
+/// Enforce bidirectional `@TAG` parity between `spec/features/*.feature` and
+/// Rust test/source references under `crates/` and `apps/`:
+///
+/// - No duplicate `@TAG` declarations across `spec/features/*.feature`.
+/// - Every declared `@TAG` must be referenced in `crates/` or `apps/` unless
+///   listed in `UNBOUND_GHERKIN_TAG_ALLOWLIST`.
+/// - Every `@TAG` referenced in `crates/` or `apps/` must exist in
+///   `spec/features/*.feature`.
+/// - Every allow-listed `@TAG` must still be unbound so improvements tighten
+///   the ratchet automatically.
+pub(crate) fn check_gherkin_scenario_tag_parity(repo_root: &Path) -> Result<(), String> {
+    check_gherkin_scenario_tag_parity_with_allowlist(repo_root, UNBOUND_GHERKIN_TAG_ALLOWLIST)
+}
+
+fn check_gherkin_scenario_tag_parity_with_allowlist(
+    repo_root: &Path,
+    allowlist: &[&str],
+) -> Result<(), String> {
+    let features_dir = repo_root.join("spec/features");
+    let mut feature_files = Vec::new();
+    collect_files(&features_dir, &mut feature_files)?;
+    feature_files.sort();
+
+    let mut declared: BTreeMap<String, String> = BTreeMap::new();
+    for file in feature_files {
+        if file.extension().and_then(|e| e.to_str()) != Some("feature") {
+            continue;
+        }
+        let content = fs::read_to_string(&file)
+            .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
+        for (line_idx, line) in content.lines().enumerate() {
+            if !line.trim_start().starts_with('@') {
+                continue;
+            }
+            for tag in extract_scenario_tags(line) {
+                let loc = format!("{}:{}", file.display(), line_idx + 1);
+                if let Some(prev_loc) = declared.insert(tag.clone(), loc.clone()) {
+                    return Err(format!(
+                        "duplicate Gherkin scenario tag `{tag}` declared at `{loc}` (previously at `{prev_loc}`)"
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut referenced: BTreeMap<String, String> = BTreeMap::new();
+    for root in ["crates", "apps"] {
+        let mut rs_files = Vec::new();
+        collect_files(&repo_root.join(root), &mut rs_files)?;
+        rs_files.sort();
+        for file in rs_files {
+            if file.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let content = fs::read_to_string(&file)
+                .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
+            for (line_idx, line) in content.lines().enumerate() {
+                for tag in extract_scenario_tags(line) {
+                    let loc = format!("{}:{}", file.display(), line_idx + 1);
+                    referenced.entry(tag).or_insert(loc);
+                }
+            }
+        }
+    }
+
+    for (tag, ref_loc) in &referenced {
+        if !declared.contains_key(tag) {
+            return Err(format!(
+                "orphaned Gherkin scenario tag `{tag}` referenced at `{ref_loc}` is not declared in `spec/features/*.feature`"
+            ));
+        }
+    }
+
+    let allowlist_set: BTreeSet<&str> = allowlist.iter().copied().collect();
+    let mut observed_unbound: BTreeSet<String> = BTreeSet::new();
+    for (tag, decl_loc) in &declared {
+        if !referenced.contains_key(tag) {
+            if allowlist_set.contains(tag.as_str()) {
+                observed_unbound.insert(tag.clone());
+            } else {
+                return Err(format!(
+                    "unbound Gherkin scenario tag `{tag}` declared at `{decl_loc}` has no matching test reference in `crates/` or `apps/`"
+                ));
+            }
+        }
+    }
+
+    for &allowed in allowlist {
+        if !observed_unbound.contains(allowed) {
+            return Err(format!(
+                "stale UNBOUND_GHERKIN_TAG_ALLOWLIST entry `{allowed}`: remove it from `xtask/src/verify_checks.rs` to tighten the ratchet"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Extract `@[A-Z]+-[0-9]+` scenario tags from a line, ignoring email-like or
+/// identifier-embedded occurrences.
+fn extract_scenario_tags(line: &str) -> Vec<String> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut tags = Vec::new();
+    let mut i = 0;
+
+    while i < len {
+        if bytes[i] != b'@' {
+            i += 1;
+            continue;
+        }
+        let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if !prev_ok {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        let prefix_start = j;
+        while j < len && bytes[j].is_ascii_uppercase() {
+            j += 1;
+        }
+        if j == prefix_start || j >= len || bytes[j] != b'-' {
+            i += 1;
+            continue;
+        }
+        j += 1;
+        let digits_start = j;
+        while j < len && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        let next_ok =
+            j == len || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'-');
+        if j > digits_start && next_ok {
+            tags.push(line[i..j].to_owned());
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+
+    tags
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -3666,13 +3821,13 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        CONTEXT_SENSITIVE_SYNONYMS, check_glossary_forbidden_synonyms,
-        check_no_load_snapshot_unwrap_or_default, check_no_oracle_fingerprint_sort,
-        check_no_oracle_fingerprint_sort_in_source, check_no_personal_paths,
-        check_skills_artifacts, check_tests_before_proptests,
+        CONTEXT_SENSITIVE_SYNONYMS, check_gherkin_scenario_tag_parity_with_allowlist,
+        check_glossary_forbidden_synonyms, check_no_load_snapshot_unwrap_or_default,
+        check_no_oracle_fingerprint_sort, check_no_oracle_fingerprint_sort_in_source,
+        check_no_personal_paths, check_skills_artifacts, check_tests_before_proptests,
         check_tests_before_proptests_in_source, check_verin_crates_enable_verus_with_allowlist,
         check_verus_feature_forwarding, extract_relative_markdown_links,
-        extract_rust_doc_comment_line, find_glossary_synonym_in_line,
+        extract_rust_doc_comment_line, extract_scenario_tags, find_glossary_synonym_in_line,
         find_load_snapshot_unwrap_or_default, find_personal_path_in_line,
         parse_crate_verus_manifest, parse_glossary_forbidden_synonyms, parse_skill_frontmatter,
     };
@@ -5322,5 +5477,71 @@ jobs:
                 "case `{label}` expected violation containing `{expected}`, got: {violation:?}"
             );
         }
+    }
+
+    #[test]
+    fn extract_scenario_tags_matches_valid_bounded_tags_only() {
+        assert_eq!(
+            extract_scenario_tags("  @PETRI-01 @CTX-002 // `@APP-08`"),
+            vec!["@PETRI-01", "@CTX-002", "@APP-08"]
+        );
+        assert_eq!(
+            extract_scenario_tags("email user@EXAMPLE-01 or @lower-01 or @BAD-"),
+            Vec::<String>::new()
+        );
+        assert_eq!(extract_scenario_tags("@PETRI-01-EXTRA or @PETRI-01A"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn gherkin_scenario_tag_parity_enforces_bidirectional_binding_and_ratchet() -> Result<(), String>
+    {
+        let dir = TempDir::new("gherkin-tag-parity")?;
+        dir.write(
+            "spec/features/demo.feature",
+            "Feature: Demo\n  @DEMO-01\n  Scenario: First\n    Given @DEMO-01 context\n",
+        )?;
+        dir.write(
+            "crates/symbiote-demo/tests/demo_scenarios.rs",
+            "/// Scenario `@DEMO-01`.\n#[test]\nfn demo_01() {}\n",
+        )?;
+        assert_eq!(check_gherkin_scenario_tag_parity_with_allowlist(&dir.path, &[]), Ok(()));
+
+        // Unbound declared tag fails unless allowlisted.
+        dir.write(
+            "spec/features/demo.feature",
+            "Feature: Demo\n  @DEMO-01\n  Scenario: First\n  @DEMO-02\n  Scenario: Second\n",
+        )?;
+        assert!(check_gherkin_scenario_tag_parity_with_allowlist(&dir.path, &[]).is_err());
+        assert_eq!(
+            check_gherkin_scenario_tag_parity_with_allowlist(&dir.path, &["@DEMO-02"]),
+            Ok(())
+        );
+
+        // Once bound in tests, stale allowlist entry must fail to tighten the ratchet.
+        dir.write(
+            "crates/symbiote-demo/tests/demo_scenarios.rs",
+            "/// Scenarios `@DEMO-01` and `@DEMO-02`.\n#[test]\nfn demo() {}\n",
+        )?;
+        assert!(
+            check_gherkin_scenario_tag_parity_with_allowlist(&dir.path, &["@DEMO-02"]).is_err()
+        );
+        assert_eq!(check_gherkin_scenario_tag_parity_with_allowlist(&dir.path, &[]), Ok(()));
+
+        // Orphaned test tag missing from `spec/features/` must fail.
+        dir.write(
+            "crates/symbiote-demo/tests/demo_scenarios.rs",
+            "/// Scenarios `@DEMO-01`, `@DEMO-02`, and `@DEMO-99`.\n",
+        )?;
+        assert!(check_gherkin_scenario_tag_parity_with_allowlist(&dir.path, &[]).is_err());
+
+        // Duplicate tag declaration across feature files must fail.
+        dir.write(
+            "crates/symbiote-demo/tests/demo_scenarios.rs",
+            "/// Scenarios `@DEMO-01` and `@DEMO-02`.\n",
+        )?;
+        dir.write("spec/features/dup.feature", "Feature: Dup\n  @DEMO-01\n  Scenario: Copy\n")?;
+        assert!(check_gherkin_scenario_tag_parity_with_allowlist(&dir.path, &[]).is_err());
+
+        Ok(())
     }
 }
