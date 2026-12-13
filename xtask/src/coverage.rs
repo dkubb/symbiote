@@ -1,11 +1,55 @@
 //! Gate-honest LLVM-cov coverage runner and JSON summary evaluator for `cargo xtask coverage`.
 
 use std::collections::BTreeMap;
+use std::env;
 use std::fmt::Write as _;
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::run_status;
+
+/// Default pinned nightly toolchain supporting `cargo llvm-cov --branch`.
+pub const DEFAULT_COVERAGE_TOOLCHAIN: &str = "nightly-2026-12-09";
+
+/// Environment variable overriding the coverage toolchain for `cargo xtask coverage`.
+pub const COVERAGE_TOOLCHAIN_ENV: &str = "LLVM_COV_TOOLCHAIN";
+
+static COVERAGE_REPORT_COUNTER: AtomicU64 = AtomicU64::new(0);
+const MAX_TEMP_REPORT_ATTEMPTS: usize = 64;
+
+struct TempFileGuard {
+    path: PathBuf,
+}
+
+impl TempFileGuard {
+    fn create_json() -> Result<Self, String> {
+        let base = env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..MAX_TEMP_REPORT_ATTEMPTS {
+            let seq = COVERAGE_REPORT_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = base.join(format!("symbiote-llvm-cov-{pid}-{seq}.json"));
+            match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(_) => return Ok(Self { path }),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => {
+                    return Err(format!(
+                        "failed to create temporary coverage report `{}`: {err}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        Err("failed to allocate temporary coverage JSON report path".to_owned())
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        drop(fs::remove_file(&self.path));
+    }
+}
 
 /// Execution mode for `cargo xtask coverage`.
 #[verin::closed_set]
@@ -39,7 +83,7 @@ impl AxisCounts {
 
     fn format_pct(self) -> String {
         if self.count == 0 {
-            return "100.00%".to_owned();
+            return "0.00% (vacuous)".to_owned();
         }
         let bps = u128::from(self.covered).saturating_mul(10_000) / u128::from(self.count);
         let whole = bps / 100;
@@ -48,7 +92,7 @@ impl AxisCounts {
     }
 }
 
-/// Four-axis workspace totals parsed from `cargo llvm-cov --json --summary-only`.
+/// Four-axis workspace totals parsed from `cargo llvm-cov --branch --json --summary-only`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CoverageTotals {
     /// Region coverage totals.
@@ -57,7 +101,7 @@ pub struct CoverageTotals {
     pub functions: AxisCounts,
     /// Line coverage totals.
     pub lines: AxisCounts,
-    /// Branch coverage totals (zero instrumented on stable unless nightly `--branch` is active).
+    /// Branch coverage totals measured via nightly `--branch` instrumentation.
     pub branches: AxisCounts,
 }
 
@@ -77,41 +121,73 @@ impl CoverageTotals {
     }
 }
 
-/// Run `cargo xtask coverage` with stale `.profraw` cleanup and strict zero-miss gating by default.
+/// Run `cargo xtask coverage` with stale `.profraw` cleanup, nightly `--branch`
+/// instrumentation, and strict 4-axis zero-miss gating by default.
 ///
-/// Pass `--report-only` or `--allow-below` to print the summary without failing on misses.
+/// Set `LLVM_COV_TOOLCHAIN` to override the default pinned nightly toolchain.
+/// Pass `--report-only` or `--allow-below` to print the 4-axis summary without
+/// failing on missed counts (vacuous zero-instrumented axes still fail loudly).
 ///
 /// # Errors
 ///
-/// Returns an error if CLI flags are invalid, `cargo llvm-cov` fails, the JSON
-/// summary cannot be parsed, or any axis has missed coverage in strict mode.
+/// Returns an error if CLI flags or `LLVM_COV_TOOLCHAIN` are invalid,
+/// `cargo llvm-cov` fails, the JSON summary cannot be parsed, any axis reports
+/// zero instrumented items (including zero branches), or any axis has missed
+/// coverage in strict mode.
 pub fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
     let mode = parse_mode(extra_args)?;
+    let env_override = env::var(COVERAGE_TOOLCHAIN_ENV).ok();
+    let toolchain = resolve_coverage_toolchain(env_override.as_deref())?;
+    let envs = [("RUSTUP_TOOLCHAIN", toolchain.clone())];
 
     // Clean stale `.profraw` and workspace coverage artifacts so line-number shifts
     // never skew coverage totals.
-    run_status(repo_root, "cargo", &["llvm-cov", "clean", "--workspace"], &[])?;
+    run_status(repo_root, "cargo", &["llvm-cov", "clean", "--workspace"], &envs)?;
 
-    let output = Command::new("cargo")
-        .current_dir(repo_root)
-        .args(["llvm-cov", "--workspace", "--all-targets", "--json", "--summary-only"])
-        .stdin(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .output()
-        .map_err(|err| format!("failed to spawn `cargo llvm-cov`: {err}"))?;
+    let report_file = TempFileGuard::create_json()?;
+    let output_path = report_file.path.to_string_lossy().into_owned();
+    run_status(
+        repo_root,
+        "cargo",
+        &[
+            "llvm-cov",
+            "--workspace",
+            "--all-targets",
+            "--branch",
+            "--json",
+            "--summary-only",
+            "--output-path",
+            &output_path,
+        ],
+        &envs,
+    )?;
 
-    if !output.status.success() {
-        return Err(format!(
-            "`cargo llvm-cov --workspace --all-targets --json --summary-only` exited with {}",
-            output.status
-        ));
-    }
-
-    let stdout = String::from_utf8(output.stdout)
-        .map_err(|err| format!("`cargo llvm-cov` emitted non-UTF-8 JSON stdout: {err}"))?;
-    let totals = parse_llvm_cov_totals(&stdout)?;
-    print!("{}", format_report(totals, mode));
+    let json = fs::read_to_string(&report_file.path).map_err(|err| {
+        format!("failed to read coverage report `{}`: {err}", report_file.path.display())
+    })?;
+    let totals = parse_llvm_cov_totals(&json)?;
+    print!("{}", format_report(totals, mode, &toolchain));
     evaluate_gate(totals, mode)
+}
+
+fn resolve_coverage_toolchain(override_value: Option<&str>) -> Result<String, String> {
+    match override_value {
+        None => Ok(DEFAULT_COVERAGE_TOOLCHAIN.to_owned()),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 128
+                || !trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            {
+                return Err(format!(
+                    "invalid `{COVERAGE_TOOLCHAIN_ENV}` value `{raw}`: expected non-empty toolchain identifier"
+                ));
+            }
+            Ok(trimmed.to_owned())
+        }
+    }
 }
 
 fn parse_mode(extra_args: &[String]) -> Result<CoverageMode, String> {
@@ -128,6 +204,24 @@ fn parse_mode(extra_args: &[String]) -> Result<CoverageMode, String> {
 }
 
 fn evaluate_gate(totals: CoverageTotals, mode: CoverageMode) -> Result<(), String> {
+    let mut vacuous = Vec::new();
+    for (label, axis) in [
+        ("regions", totals.regions),
+        ("functions", totals.functions),
+        ("lines", totals.lines),
+        ("branches", totals.branches),
+    ] {
+        if axis.count == 0 {
+            vacuous.push(format!("{label}: 0 instrumented"));
+        }
+    }
+    if !vacuous.is_empty() {
+        return Err(format!(
+            "coverage gate failed: vacuous zero-count axis detected ({}); ensure a nightly toolchain supporting `--branch` is active via `{COVERAGE_TOOLCHAIN_ENV}`",
+            vacuous.join(", ")
+        ));
+    }
+
     if mode == CoverageMode::ReportOnly || !totals.has_misses() {
         return Ok(());
     }
@@ -151,30 +245,32 @@ fn evaluate_gate(totals: CoverageTotals, mode: CoverageMode) -> Result<(), Strin
     ))
 }
 
-fn format_report(totals: CoverageTotals, mode: CoverageMode) -> String {
+fn format_report(totals: CoverageTotals, mode: CoverageMode, toolchain: &str) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "=== WORKSPACE COVERAGE SUMMARY (mode={}) ===", mode.as_str());
     let _ = writeln!(
         out,
-        "{:<12} {:>10} {:>10} {:>10} {:>10}",
+        "=== WORKSPACE COVERAGE SUMMARY (mode={}, toolchain={toolchain}) ===",
+        mode.as_str()
+    );
+    let _ = writeln!(
+        out,
+        "{:<12} {:>10} {:>10} {:>10} {:>16}",
         "Axis", "Total", "Covered", "Missed", "Cover"
     );
-    let _ = writeln!(out, "{}", "-".repeat(56));
+    let _ = writeln!(out, "{}", "-".repeat(62));
     for (name, axis) in [
         ("Regions", totals.regions),
         ("Functions", totals.functions),
         ("Lines", totals.lines),
         ("Branches", totals.branches),
     ] {
-        let cover = if name == "Branches" && axis.count == 0 {
-            "- (n/a)".to_owned()
-        } else {
-            axis.format_pct()
-        };
         let _ = writeln!(
             out,
-            "{name:<12} {:>10} {:>10} {:>10} {:>10}",
-            axis.count, axis.covered, axis.missed, cover
+            "{name:<12} {:>10} {:>10} {:>10} {:>16}",
+            axis.count,
+            axis.covered,
+            axis.missed,
+            axis.format_pct(),
         );
     }
     out
@@ -509,8 +605,8 @@ impl<'a> JsonParser<'a> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AxisCounts, CoverageMode, CoverageTotals, evaluate_gate, format_report,
-        parse_llvm_cov_totals, parse_mode,
+        AxisCounts, CoverageMode, CoverageTotals, DEFAULT_COVERAGE_TOOLCHAIN, evaluate_gate,
+        format_report, parse_llvm_cov_totals, parse_mode, resolve_coverage_toolchain,
     };
 
     fn sample_json(
@@ -559,29 +655,67 @@ mod tests {
     }
 
     #[test]
-    fn passes_strict_gate_when_all_axes_have_zero_misses() -> Result<(), String> {
-        let stable_full = sample_json((488, 488, 0), (58, 58), (286, 286), (0, 0, 0));
-        let totals = parse_llvm_cov_totals(&stable_full)?;
+    fn resolves_default_pinned_nightly_toolchain_and_validates_overrides() {
+        assert_eq!(resolve_coverage_toolchain(None), Ok(DEFAULT_COVERAGE_TOOLCHAIN.to_owned()));
+        assert_eq!(
+            resolve_coverage_toolchain(Some("nightly-2026-11-01")),
+            Ok("nightly-2026-11-01".to_owned())
+        );
+        assert!(resolve_coverage_toolchain(Some("")).is_err());
+        assert!(resolve_coverage_toolchain(Some("   ")).is_err());
+        assert!(resolve_coverage_toolchain(Some("nightly bad")).is_err());
+        assert!(resolve_coverage_toolchain(Some("nightly/evil")).is_err());
+    }
+
+    #[test]
+    fn passes_strict_gate_when_all_four_axes_are_non_vacuous_and_have_zero_misses()
+    -> Result<(), String> {
+        let nightly_full = sample_json((488, 488, 0), (58, 58), (286, 286), (42, 42, 0));
+        let totals = parse_llvm_cov_totals(&nightly_full)?;
         assert_eq!(
             totals,
             CoverageTotals {
                 regions: AxisCounts { count: 488, covered: 488, missed: 0 },
                 functions: AxisCounts { count: 58, covered: 58, missed: 0 },
                 lines: AxisCounts { count: 286, covered: 286, missed: 0 },
-                branches: AxisCounts { count: 0, covered: 0, missed: 0 },
+                branches: AxisCounts { count: 42, covered: 42, missed: 0 },
             }
         );
         assert_eq!(evaluate_gate(totals, CoverageMode::Strict), Ok(()));
 
-        let rendered = format_report(totals, CoverageMode::Strict);
+        let rendered = format_report(totals, CoverageMode::Strict, DEFAULT_COVERAGE_TOOLCHAIN);
         assert!(rendered.contains("mode=strict"));
+        assert!(rendered.contains(DEFAULT_COVERAGE_TOOLCHAIN));
         assert!(rendered.contains("100.00%"));
-        assert!(rendered.contains("- (n/a)"));
+        assert!(rendered.contains("42"));
+        assert!(!rendered.contains("vacuous"));
+        Ok(())
+    }
 
-        let nightly_full = sample_json((100, 100, 0), (20, 20), (80, 80), (42, 42, 0));
-        let nightly_totals = parse_llvm_cov_totals(&nightly_full)?;
-        assert_eq!(evaluate_gate(nightly_totals, CoverageMode::Strict), Ok(()));
-        assert!(format_report(nightly_totals, CoverageMode::Strict).contains("42"));
+    #[test]
+    fn rejects_vacuous_zero_count_axes_loudly_in_both_strict_and_report_only_modes()
+    -> Result<(), String> {
+        let cases = [
+            ("regions", sample_json((0, 0, 0), (20, 20), (80, 80), (10, 10, 0))),
+            ("functions", sample_json((100, 100, 0), (0, 0), (80, 80), (10, 10, 0))),
+            ("lines", sample_json((100, 100, 0), (20, 20), (0, 0), (10, 10, 0))),
+            ("branches", sample_json((100, 100, 0), (20, 20), (80, 80), (0, 0, 0))),
+        ];
+
+        for (axis_name, payload) in cases {
+            let totals = parse_llvm_cov_totals(&payload)?;
+            for mode in [CoverageMode::Strict, CoverageMode::ReportOnly] {
+                let err = evaluate_gate(totals, mode);
+                assert!(
+                    err.as_ref().is_err_and(|msg| msg.contains("vacuous")
+                        && msg.contains(axis_name)
+                        && msg.contains("0 instrumented")),
+                    "expected vacuous failure for {axis_name} in mode={mode:?}, got: {err:?}"
+                );
+            }
+            let rendered = format_report(totals, CoverageMode::ReportOnly, "nightly-2026-12-09");
+            assert!(rendered.contains("0.00% (vacuous)"));
+        }
         Ok(())
     }
 
