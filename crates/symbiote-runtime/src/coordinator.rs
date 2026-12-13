@@ -1624,7 +1624,7 @@ fn is_capped_late_notification<Item>(view: ExecutionView<'_>, report: &WorkerRep
         return false;
     };
     matches!(record.phase, JobPhase::Retried | JobPhase::Failed | JobPhase::Cancelled)
-        && !count.can_record()
+        && (!count.can_record() || !view.session_late_notification_count().can_record())
 }
 
 fn reconcile_persisted_unacknowledged_report<
@@ -7613,6 +7613,83 @@ mod tests {
                 assert_eq!(recovered.worker().unacked, None);
                 assert_eq!(recovered.view().event_log().accepted().len(), accepted_at_cap);
                 assert_eq!(recovered.view().event_log().rejected().len(), rejected_before_flood);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn session_wide_late_notification_cap_drops_excess_across_jobs_without_log_growth() {
+            use symbiote_kernel::{MAX_LATE_NOTIFICATIONS_PER_JOB, SessionLateNotificationCount};
+
+            let checked = (|| -> Option<()> {
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let tag = GuardTag::const_new::<1>();
+                let mut coord = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::new(),
+                    FloodDurableWorker::new(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                drop(
+                    coord
+                        .start_session(SessionId::const_new::<414>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                // Create 9 retired jobs via InDoubt -> RetryEvidence -> RetryJob.
+                let mut current = JobId::const_new::<1>();
+                let mut retired = Vec::new();
+                for step in 1u64..=9 {
+                    if step == 1 {
+                        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    }
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    drop(coord.mark_in_doubt(current).ok()?);
+                    let ev =
+                        RetrySafetyEvidence::typed_semantics(RetryWitnessId::try_new(step).ok()?);
+                    let ev_id = coord.record_retry_evidence(current, ev).ok()?.id();
+                    drop(coord.retry_job(current, ev_id).ok()?);
+                    retired.push(current);
+                    current = JobId::try_new(step + 1).ok()?;
+                }
+                // Fill the session-wide cap (8 * 64 = 512) across the first 8 retired jobs.
+                for &job in &retired[..8] {
+                    for idx in 0..MAX_LATE_NOTIFICATIONS_PER_JOB {
+                        coord.worker_mut().reports.push_back(WorkerReport::LateNotification {
+                            job,
+                            detail: format!("late-{idx}"),
+                        });
+                    }
+                    for _ in 0..MAX_LATE_NOTIFICATIONS_PER_JOB {
+                        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    }
+                }
+                assert_eq!(
+                    coord.view().session_late_notification_count(),
+                    SessionLateNotificationCount::MAX
+                );
+                let accepted_at_cap = coord.view().event_log().accepted().len();
+                let rejected_at_cap = coord.view().event_log().rejected().len();
+
+                // 9th retired job has 0 per-job late notifications, yet Coordinator drops them
+                // cleanly without writing to accepted or rejected EventLog entries!
+                assert_eq!(
+                    coord.view().late_notification_count(retired[8]),
+                    Some(symbiote_kernel::LateNotificationCount::ZERO)
+                );
+                for idx in 0..5 {
+                    coord.worker_mut().reports.push_back(WorkerReport::LateNotification {
+                        job: retired[8],
+                        detail: format!("session-capped-{idx}"),
+                    });
+                }
+                let acked_before = coord.worker().acked;
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.worker().acked - acked_before, 5);
+                assert_eq!(coord.view().event_log().accepted().len(), accepted_at_cap + 1);
+                assert_eq!(coord.view().event_log().rejected().len(), rejected_at_cap);
                 Some(())
             })();
             assert_eq!(checked, Some(()));
