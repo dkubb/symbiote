@@ -1853,95 +1853,48 @@ tasks:
                 let plan_path = tmp.write_plan("diamond.yaml", DIAMOND_PLAN_YAML)?;
                 let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
                 let e1 = symbiote_event_log::EventId::try_new(1, 1).ok()?;
-                let e2 = symbiote_event_log::EventId::try_new(1, 2).ok()?;
-                let e3 = symbiote_event_log::EventId::try_new(1, 3).ok()?;
-                let e4 = symbiote_event_log::EventId::try_new(1, 4).ok()?;
                 let tok = symbiote_kernel::KernelToken::new(
                     e1,
                     symbiote_context::ContextId::const_new::<1>(),
                     symbiote_petri::GuardTag::const_new::<1>(),
                 );
                 let mut log = symbiote_event_log::EventLog::new();
+                let cases = [
+                    (1u64, 1u64, 1u16, Value::String("plan_fork".to_owned()), Value::Null),
+                    (
+                        2u64,
+                        1u64,
+                        2u16,
+                        Value::String("task".to_owned()),
+                        Value::String("T-LEFT".to_owned()),
+                    ),
+                    (3u64, 2u64, 1u16, Value::Null, Value::Null),
+                    (4u64, 3u64, 1u16, Value::Null, Value::Null),
+                ];
 
-                let root_fork = log
-                    .restore_accepted(
-                        e1,
-                        symbiote_kernel::Fact::JobCreated {
-                            scope: symbiote_kernel::ROOT_SCOPE_ID,
-                            revision: symbiote_kernel::INITIAL_REVISION_ID,
-                            job: symbiote_kernel::JobId::const_new::<1>(),
-                            transition: symbiote_petri::TransitionId::const_new::<1>(),
-                            input_tokens: vec![(symbiote_petri::PortKind::Dependency, tok)],
-                            causes: vec![],
-                        },
-                    )
-                    .ok()?;
-                let root_fork_json: Value =
-                    serde_json::from_str(&format_fact_progress_ndjson(&root_fork, &compiled))
+                for (seq, scope_raw, tr_raw, expected_kind, expected_task) in cases {
+                    let event_id = symbiote_event_log::EventId::try_new(1, seq).ok()?;
+                    let fact = log
+                        .restore_accepted(
+                            event_id,
+                            symbiote_kernel::Fact::JobCreated {
+                                scope: symbiote_kernel::ScopeInstanceId::try_new(scope_raw).ok()?,
+                                revision: symbiote_kernel::INITIAL_REVISION_ID,
+                                job: symbiote_kernel::JobId::try_new(seq).ok()?,
+                                transition: symbiote_petri::TransitionId::try_new(tr_raw).ok()?,
+                                input_tokens: vec![(symbiote_petri::PortKind::Dependency, tok)],
+                                causes: vec![],
+                            },
+                        )
                         .ok()?;
-                assert_eq!(root_fork_json["step_kind"], "plan_fork");
-                assert_eq!(root_fork_json["task_id"], Value::Null);
-
-                let root_task = log
-                    .restore_accepted(
-                        e2,
-                        symbiote_kernel::Fact::JobCreated {
-                            scope: symbiote_kernel::ROOT_SCOPE_ID,
-                            revision: symbiote_kernel::INITIAL_REVISION_ID,
-                            job: symbiote_kernel::JobId::const_new::<2>(),
-                            transition: symbiote_petri::TransitionId::const_new::<2>(),
-                            input_tokens: vec![(symbiote_petri::PortKind::Dependency, tok)],
-                            causes: vec![],
-                        },
-                    )
-                    .ok()?;
-                let root_task_json: Value =
-                    serde_json::from_str(&format_fact_progress_ndjson(&root_task, &compiled))
-                        .ok()?;
-                assert_eq!(root_task_json["step_kind"], "task");
-                assert_eq!(root_task_json["task_id"], "T-LEFT");
-
-                let child_t1 = log
-                    .restore_accepted(
-                        e3,
-                        symbiote_kernel::Fact::JobCreated {
-                            scope: symbiote_kernel::ScopeInstanceId::const_new::<2>(),
-                            revision: symbiote_kernel::INITIAL_REVISION_ID,
-                            job: symbiote_kernel::JobId::const_new::<3>(),
-                            transition: symbiote_petri::TransitionId::const_new::<1>(),
-                            input_tokens: vec![(symbiote_petri::PortKind::Dependency, tok)],
-                            causes: vec![],
-                        },
-                    )
-                    .ok()?;
-                let child_t1_json: Value =
-                    serde_json::from_str(&format_fact_progress_ndjson(&child_t1, &compiled))
-                        .ok()?;
-                assert_eq!(child_t1_json["scope_id"], 2);
-                assert_eq!(child_t1_json["transition_id"], 1);
-                assert_eq!(child_t1_json["step_kind"], Value::Null);
-                assert_eq!(child_t1_json["task_id"], Value::Null);
-
-                let child_t2 = log
-                    .restore_accepted(
-                        e4,
-                        symbiote_kernel::Fact::JobCreated {
-                            scope: symbiote_kernel::ScopeInstanceId::const_new::<2>(),
-                            revision: symbiote_kernel::INITIAL_REVISION_ID,
-                            job: symbiote_kernel::JobId::const_new::<4>(),
-                            transition: symbiote_petri::TransitionId::const_new::<2>(),
-                            input_tokens: vec![(symbiote_petri::PortKind::Dependency, tok)],
-                            causes: vec![],
-                        },
-                    )
-                    .ok()?;
-                let child_t2_json: Value =
-                    serde_json::from_str(&format_fact_progress_ndjson(&child_t2, &compiled))
-                        .ok()?;
-                assert_eq!(child_t2_json["scope_id"], 2);
-                assert_eq!(child_t2_json["transition_id"], 2);
-                assert_eq!(child_t2_json["step_kind"], Value::Null);
-                assert_eq!(child_t2_json["task_id"], Value::Null);
+                    let parsed: Value =
+                        serde_json::from_str(&format_fact_progress_ndjson(&fact, &compiled))
+                            .ok()?;
+                    assert_eq!(parsed["scope_id"], scope_raw);
+                    assert_eq!(parsed["transition_id"], tr_raw);
+                    assert_eq!(parsed.get("step_kind"), Some(&expected_kind));
+                    assert_eq!(parsed.get("task_id"), Some(&expected_task));
+                }
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -3192,54 +3145,77 @@ tasks:
   status: pending
 ";
                     prop_assert!(fs::write(&file_path, yaml).is_ok());
-                    if let (Some(raw), Ok(scope), Ok(tr), Ok(e1)) = (
-                        file_path.to_str(),
-                        symbiote_kernel::ScopeInstanceId::try_new(scope_raw),
-                        symbiote_petri::TransitionId::try_new(tr_raw),
-                        symbiote_event_log::EventId::try_new(1, 1),
-                    ) && let Ok(plan_path) = PlanPath::try_new(raw.to_owned())
-                        && let Ok(compiled) =
-                            load_and_compile_plan(&plan_path, PlanFilterMode::Runnable)
-                    {
-                        let tok = symbiote_kernel::KernelToken::new(
-                            e1,
-                            symbiote_context::ContextId::const_new::<1>(),
-                            symbiote_petri::GuardTag::const_new::<1>(),
-                        );
-                        let mut log = symbiote_event_log::EventLog::new();
-                        if let Ok(accepted) = log.restore_accepted(
-                            e1,
-                            symbiote_kernel::Fact::JobCreated {
-                                scope,
-                                revision: symbiote_kernel::INITIAL_REVISION_ID,
-                                job: symbiote_kernel::JobId::const_new::<1>(),
-                                transition: tr,
-                                input_tokens: vec![(symbiote_petri::PortKind::Dependency, tok)],
-                                causes: vec![],
-                            },
-                        ) {
-                            let line = format_fact_progress_ndjson(&accepted, &compiled);
-                            prop_assert!(!line.contains('\n'));
-                            let parsed = serde_json::from_str::<serde_json::Value>(&line);
-                            prop_assert!(parsed.is_ok());
-                            if let Ok(val) = parsed {
-                                prop_assert_eq!(val["scope_id"].as_u64(), Some(scope_raw));
-                                prop_assert_eq!(
-                                    val["transition_id"].as_u64(),
-                                    Some(u64::from(tr_raw))
+                    let raw = file_path.to_str();
+                    let scope = symbiote_kernel::ScopeInstanceId::try_new(scope_raw);
+                    let tr = symbiote_petri::TransitionId::try_new(tr_raw);
+                    let e1 = symbiote_event_log::EventId::try_new(1, 1);
+                    prop_assert!(raw.is_some());
+                    prop_assert!(scope.is_ok());
+                    prop_assert!(tr.is_ok());
+                    prop_assert!(e1.is_ok());
+                    if let (Some(raw), Ok(scope), Ok(tr), Ok(e1)) = (raw, scope, tr, e1) {
+                        let plan_path = PlanPath::try_new(raw.to_owned());
+                        prop_assert!(plan_path.is_ok());
+                        if let Ok(plan_path) = plan_path {
+                            let compiled =
+                                load_and_compile_plan(&plan_path, PlanFilterMode::Runnable);
+                            prop_assert!(compiled.is_ok());
+                            if let Ok(compiled) = compiled {
+                                let tok = symbiote_kernel::KernelToken::new(
+                                    e1,
+                                    symbiote_context::ContextId::const_new::<1>(),
+                                    symbiote_petri::GuardTag::const_new::<1>(),
                                 );
-                                let expected =
-                                    compiled_binding_for_job(&compiled, scope, tr, None);
-                                prop_assert_eq!(
-                                    val["step_kind"].as_str(),
-                                    expected.map(|b| b.kind().as_str())
+                                let mut log = symbiote_event_log::EventLog::new();
+                                let accepted = log.restore_accepted(
+                                    e1,
+                                    symbiote_kernel::Fact::JobCreated {
+                                        scope,
+                                        revision: symbiote_kernel::INITIAL_REVISION_ID,
+                                        job: symbiote_kernel::JobId::const_new::<1>(),
+                                        transition: tr,
+                                        input_tokens: vec![(
+                                            symbiote_petri::PortKind::Dependency,
+                                            tok,
+                                        )],
+                                        causes: vec![],
+                                    },
                                 );
-                                prop_assert_eq!(
-                                    val["task_id"].as_str(),
-                                    expected
-                                        .and_then(symbiote_plan::TaskBinding::task_id)
-                                        .map(symbiote_plan::TaskId::as_str)
-                                );
+                                prop_assert!(accepted.is_ok());
+                                if let Ok(accepted) = accepted {
+                                    let line = format_fact_progress_ndjson(&accepted, &compiled);
+                                    prop_assert!(!line.contains('\n'));
+                                    let parsed = serde_json::from_str::<serde_json::Value>(&line);
+                                    prop_assert!(parsed.is_ok());
+                                    if let Ok(val) = parsed {
+                                        prop_assert_eq!(val["scope_id"].as_u64(), Some(scope_raw));
+                                        prop_assert_eq!(
+                                            val["transition_id"].as_u64(),
+                                            Some(u64::from(tr_raw))
+                                        );
+                                        let expected =
+                                            compiled_binding_for_job(&compiled, scope, tr, None);
+                                        let expected_step_kind =
+                                            expected.map_or(serde_json::Value::Null, |b| {
+                                                serde_json::Value::String(
+                                                    b.kind().as_str().to_owned(),
+                                                )
+                                            });
+                                        let expected_task_id = expected
+                                            .and_then(symbiote_plan::TaskBinding::task_id)
+                                            .map_or(serde_json::Value::Null, |id| {
+                                                serde_json::Value::String(id.as_str().to_owned())
+                                            });
+                                        prop_assert_eq!(
+                                            val.get("step_kind"),
+                                            Some(&expected_step_kind)
+                                        );
+                                        prop_assert_eq!(
+                                            val.get("task_id"),
+                                            Some(&expected_task_id)
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -3316,8 +3292,10 @@ tasks:
                                     .as_ref()
                                     .and_then(CliFailureDiagnostic::exit)
                                     .and_then(ProcessExit::exit_code)
-                                    .map(|c| u64::from(c.as_u8()));
-                                prop_assert_eq!(val["exit_code"].as_u64(), expected_exit);
+                                    .map_or(serde_json::Value::Null, |c| {
+                                        serde_json::Value::from(u64::from(c.as_u8()))
+                                    });
+                                prop_assert_eq!(val.get("exit_code"), Some(&expected_exit));
                                 prop_assert!(val["diagnostic"].as_str().is_some_and(|s| !s.is_empty()));
                                 if let Some(d) = diag.as_ref() {
                                     prop_assert_eq!(val["diagnostic"].as_str(), Some(d.summary()));
