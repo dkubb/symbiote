@@ -8,9 +8,9 @@ use symbiote_adapter_cli::{
 use symbiote_atlas::PatternId;
 use symbiote_kernel::{FailureKind, JobId};
 use symbiote_runtime::{
-    ClockPort, DispatchedJob, MonotonicInstant, SessionBinding, SystemClock, WorkerError,
-    WorkerJobOwnership, WorkerPort, WorkerReport, WorkerRetentionState, WorkerSessionError,
-    WorkerSessionSlot,
+    ClockPort, DispatchedJob, EpochMillis, MonotonicInstant, SessionBinding, SystemClock,
+    WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport, WorkerRetentionState,
+    WorkerSessionError, WorkerSessionSlot,
 };
 
 use crate::config::OpenResponsesConfig;
@@ -275,6 +275,18 @@ impl<T: HttpTransport> WorkerPort<String> for OpenResponsesWorkerPort<T> {
     fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
         let retention = self.retention_state();
         self.session.bind_or_verify_with_state(binding, retention)
+    }
+
+    fn next_job_deadline(&self) -> Option<EpochMillis> {
+        Some(
+            SystemClock::new()
+                .now_epoch_millis()
+                .saturating_add_millis(u64::from(self.config.timeout_secs.into_inner()) * 1_000),
+        )
+    }
+
+    fn current_epoch_millis(&self) -> Option<EpochMillis> {
+        Some(SystemClock::new().now_epoch_millis())
     }
 }
 
@@ -729,6 +741,18 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
     fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
         let retention = self.retention_state();
         self.session.bind_or_verify_with_state(binding, retention)
+    }
+
+    fn next_job_deadline(&self) -> Option<EpochMillis> {
+        Some(
+            self.clock
+                .now_epoch_millis()
+                .saturating_add_millis(u64::from(self.config.timeout_secs.into_inner()) * 1_000),
+        )
+    }
+
+    fn current_epoch_millis(&self) -> Option<EpochMillis> {
+        Some(self.clock.now_epoch_millis())
     }
 }
 

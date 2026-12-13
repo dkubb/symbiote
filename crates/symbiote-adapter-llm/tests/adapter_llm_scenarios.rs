@@ -1130,3 +1130,128 @@ fn failed_cancel_and_failed_poll_do_not_admit_another_http_job() {
         assert_eq!(checked, Some(()));
     }
 }
+
+struct PendingHttpHandle;
+
+impl SpawnedHttpRequest for PendingHttpHandle {
+    fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+        Ok(None)
+    }
+
+    fn cancel(&mut self) -> Result<(), TransportError> {
+        Ok(())
+    }
+}
+
+struct PendingHttpSpawner;
+
+impl HttpTransportSpawner for PendingHttpSpawner {
+    type Handle = PendingHttpHandle;
+
+    fn spawn_post_json(&mut self, _request: &HttpRequest) -> Result<Self::Handle, TransportError> {
+        Ok(PendingHttpHandle)
+    }
+}
+
+#[test]
+fn crash_recovery_records_llm_deadline_and_times_out_unowned_expired_job() {
+    use symbiote_runtime::{EpochMillis, ManualClock, MonotonicInstant};
+
+    let checked = default_config()
+        .zip(single_step_workflow(CapabilityId::const_new::<1>()))
+        .and_then(|(base_cfg, workflow)| {
+            let origin = EpochMillis::from_millis(1_700_000_000_000);
+            let cfg = base_cfg.with_timeout_secs(TimeoutSecs::const_new::<5>());
+            let worker = ConcurrentOpenResponsesWorkerPort::with_clock(
+                cfg.clone(),
+                PendingHttpSpawner,
+                Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin)),
+                Vec::new(),
+            );
+            let mut coord = Coordinator::new(
+                InMemoryEventLogStore::new(),
+                InMemoryPatternCatalog::new(),
+                worker,
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            drop(
+                coord
+                    .start_session(
+                        SessionId::const_new::<202>(),
+                        workflow,
+                        Context::empty(),
+                        GuardTag::const_new::<1>(),
+                    )
+                    .ok()?,
+            );
+            // Tick 1: CreateJob, Tick 2: SubmitJob (records durable deadline_epoch_ms = origin + 5_000).
+            drop(coord.tick().ok()?);
+            drop(coord.tick().ok()?);
+
+            let job = JobId::const_new::<1>();
+            let expected_deadline = origin.saturating_add_millis(5_000);
+            assert_eq!(
+                coord.view().job(job).and_then(|rec| rec.deadline_epoch_ms),
+                Some(expected_deadline)
+            );
+            let store = coord.store().clone();
+            let contexts = coord.contexts().clone();
+
+            // Recovering before deadline with a fresh unowned LLM worker marks the job InDoubt.
+            let before_worker = ConcurrentOpenResponsesWorkerPort::with_clock(
+                cfg.clone(),
+                PendingHttpSpawner,
+                Arc::new(ManualClock::at_epoch(
+                    MonotonicInstant::ZERO,
+                    origin.saturating_add_millis(4_999),
+                )),
+                Vec::new(),
+            );
+            let mut rec_before = Coordinator::recover(
+                store.clone(),
+                InMemoryPatternCatalog::new(),
+                before_worker,
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                contexts.clone(),
+            )
+            .ok()?;
+            drop(rec_before.tick().ok()?);
+            assert_eq!(rec_before.view().job(job).map(|rec| rec.phase), Some(JobPhase::InDoubt));
+
+            // Recovering at/after deadline with a fresh unowned LLM worker fails it as TimedOut.
+            let after_worker = ConcurrentOpenResponsesWorkerPort::with_clock(
+                cfg,
+                PendingHttpSpawner,
+                Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, expected_deadline)),
+                Vec::new(),
+            );
+            let mut rec_after = Coordinator::recover(
+                store,
+                InMemoryPatternCatalog::new(),
+                after_worker,
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                contexts,
+            )
+            .ok()?;
+            let outcome = rec_after.tick().ok()?;
+            assert_eq!(rec_after.view().job(job).map(|rec| rec.phase), Some(JobPhase::Failed));
+            assert!(matches!(
+                outcome,
+                TickOutcome::Progressed(acc)
+                    if matches!(
+                        acc.payload(),
+                        Fact::JobFailed {
+                            job: failed_job,
+                            reason: FailureKind::TimedOut,
+                            ..
+                        } if *failed_job == job
+                    )
+            ));
+            Some(())
+        });
+    assert_eq!(checked, Some(()));
+}
