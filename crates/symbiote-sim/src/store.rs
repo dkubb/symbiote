@@ -90,7 +90,7 @@ pub(crate) fn step_tick_with_store_parity<Item, S, P, W, E, R>(
     store_faults_recovered: &mut usize,
 ) -> Result<Option<TickOutcome>, SimError>
 where
-    Item: Clone + Eq,
+    Item: Clone + Eq + core::hash::Hash,
     S: EventLogStore,
     P: PatternCatalog<CapabilityId, GuardTag>,
     W: WorkerPort<Item>,

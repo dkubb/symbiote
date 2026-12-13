@@ -1,5 +1,6 @@
 //! Witnessed transition authority, replay-derived `ExecutionState`, and read-only `ExecutionView`.
 
+use core::hash::Hash;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -400,7 +401,7 @@ impl ExecutionState {
     /// Returns [`Refusal`] when `proposal.id` is repeated, causal admission
     /// fails, capacity is exhausted, kernel domain validation rejects the
     /// command, or `contexts` validation fails.
-    pub fn apply_with_contexts<Item: Clone + Eq, Diag>(
+    pub fn apply_with_contexts<Item: Clone + Eq + Hash, Diag>(
         &mut self,
         proposal: Proposal<Command, Diag>,
         contexts: &ContextStore<Item>,
@@ -427,7 +428,7 @@ impl ExecutionState {
     /// Returns `Ok(Err(refusal))` when causal admission, kernel validation, or
     /// `contexts` verification rejects the proposal and `persist` succeeds (or
     /// is skipped for a repeat refusal).
-    pub fn apply_with_contexts_and_persist<Item: Clone + Eq, Diag, PErr>(
+    pub fn apply_with_contexts_and_persist<Item: Clone + Eq + Hash, Diag, PErr>(
         &mut self,
         proposal: Proposal<Command, Diag>,
         contexts: &ContextStore<Item>,
@@ -527,7 +528,7 @@ impl ExecutionState {
     /// Returns [`KernelError`] when any fact violates kernel transition laws,
     /// `contexts` verification (including 0-port and multi-port composite
     /// entries), causal `EventLog` admission, or recorded `CausalDepth`.
-    pub fn replay_with_contexts<Item: Clone + Eq>(
+    pub fn replay_with_contexts<Item: Clone + Eq + Hash>(
         events: &[Accepted<Fact>],
         contexts: &ContextStore<Item>,
     ) -> Result<Self, KernelError> {
@@ -543,7 +544,7 @@ impl ExecutionState {
     /// Returns [`KernelError`] when any fact violates kernel transition laws,
     /// `contexts` verification, causal `EventLog` admission, `max_events`
     /// capacity, or recorded `CausalDepth`.
-    pub fn replay_with_contexts_and_max_events<Item: Clone + Eq>(
+    pub fn replay_with_contexts_and_max_events<Item: Clone + Eq + Hash>(
         events: &[Accepted<Fact>],
         contexts: &ContextStore<Item>,
         max_events: usize,
@@ -2061,7 +2062,7 @@ impl ExecutionState {
         });
     }
 
-    fn verify_witnessed_contexts<Item: Clone + Eq>(
+    fn verify_witnessed_contexts<Item: Clone + Eq + Hash>(
         &self,
         witnessed: &WitnessedTransition,
         contexts: &ContextStore<Item>,
@@ -3604,6 +3605,8 @@ mod tests {
         }
 
         mod apply_with_contexts {
+            use std::hash::Hash;
+
             use symbiote_context::{Context, ContextError, ContextStore, MAX_CONTEXT_ITEMS};
             use symbiote_petri::PortKind;
 
@@ -3681,7 +3684,7 @@ mod tests {
                     .and_then(|net| WorkflowNet::try_new(net, p1, p6, Vec::new()).ok())
             }
 
-            fn run_atomic_with_contexts<Item: Clone + Eq>(
+            fn run_atomic_with_contexts<Item: Clone + Eq + Hash>(
                 state: &mut ExecutionState,
                 contexts: &ContextStore<Item>,
                 seq: &mut u64,
@@ -3714,7 +3717,7 @@ mod tests {
                 Some(())
             }
 
-            fn setup_two_branch_ready<Item: Clone + Eq>(
+            fn setup_two_branch_ready<Item: Clone + Eq + Hash>(
                 wf: WorkflowNet<CapabilityId, GuardTag>,
                 store: &ContextStore<Item>,
                 seed: ContextId,

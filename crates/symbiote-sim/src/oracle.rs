@@ -1,6 +1,7 @@
 //! Step-level `InvariantOracle` and randomized causal replay-confluence verifier.
 
 use core::fmt;
+use core::hash::Hash;
 use std::collections::{BTreeMap, BTreeSet};
 
 use symbiote_context::ContextStore;
@@ -219,7 +220,7 @@ impl InvariantOracle {
     /// # Errors
     ///
     /// Returns [`OracleError`] if any invariant or context-verified replay check fails.
-    pub fn check_step_invariants_with_contexts<Item: Clone + Eq>(
+    pub fn check_step_invariants_with_contexts<Item: Clone + Eq + Hash>(
         view: &ExecutionView<'_>,
         contexts: &ContextStore<Item>,
         capacity: Capacity,
@@ -294,7 +295,7 @@ impl InvariantOracle {
     ///
     /// Returns [`OracleError`] if the snapshot has overlapping accepted/rejected IDs,
     /// fails context-verified replay, or produces a differing [`StateFingerprint`].
-    pub fn verify_replay_confluence_with_contexts<Item: Clone + Eq>(
+    pub fn verify_replay_confluence_with_contexts<Item: Clone + Eq + Hash>(
         snapshot: &EventLogSnapshot,
         contexts: &ContextStore<Item>,
         seed: u64,
@@ -444,7 +445,7 @@ pub fn check_step_invariants(
 /// Returns [`OracleError`] when admission count exceeds `capacity`, accepted and
 /// rejected `EventId` sets overlap, `contexts` fails bijective reconstruction,
 /// context-verified replay fails, or replay diverges from `view`.
-pub fn check_step_invariants_with_contexts<Item: Clone + Eq>(
+pub fn check_step_invariants_with_contexts<Item: Clone + Eq + Hash>(
     view: &ExecutionView<'_>,
     contexts: &ContextStore<Item>,
     capacity: Capacity,
@@ -598,7 +599,7 @@ pub fn verify_replay_confluence(
 ///
 /// Returns [`OracleError`] when `snapshot` lists an overlapping accepted/rejected
 /// `EventId`, fails context-verified baseline or trial replay, or violates replay confluence.
-pub fn verify_replay_confluence_with_contexts<Item: Clone + Eq>(
+pub fn verify_replay_confluence_with_contexts<Item: Clone + Eq + Hash>(
     snapshot: &EventLogSnapshot,
     contexts: &ContextStore<Item>,
     seed: u64,
@@ -692,6 +693,8 @@ fn kahn_linearize(
 
 #[cfg(test)]
 mod tests {
+    use core::hash::Hash;
+
     use symbiote_atlas::{composite_step, fan_out_join, sequence};
     use symbiote_context::{Context, ContextId, ContextStore};
     use symbiote_event_log::{EventId, Proposal};
@@ -710,7 +713,7 @@ mod tests {
         verify_replay_confluence,
     };
 
-    fn apply_seq_with_contexts<Item: Clone + Eq>(
+    fn apply_seq_with_contexts<Item: Clone + Eq + Hash>(
         cmds: Vec<(u16, u64, Command)>,
         contexts: &ContextStore<Item>,
     ) -> Option<ExecutionState> {

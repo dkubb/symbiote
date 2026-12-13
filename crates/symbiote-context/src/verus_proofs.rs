@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
-use crate::{Context, ContextError, ContextId, MAX_CONTEXT_ITEMS};
+use crate::{Context, ContextError, ContextId, MAX_CONTEXT_ITEMS, MAX_CONTEXT_STORE_ENTRIES};
 
 verin::verus! {
     /// Proves that a [`ContextId`] carries its verified range invariant
@@ -699,5 +699,25 @@ verin::verus! {
             }
         }
         Context::try_new(joined)
+    }
+
+    /// Proves that store entry admission enforces [`MAX_CONTEXT_STORE_ENTRIES`]
+    /// with zero overflow on `current_len + 1`.
+    pub fn exec_check_store_capacity(current_len: usize) -> (out: Result<usize, ContextError>)
+        ensures
+            out matches Ok(next_len) ==> (
+                current_len < MAX_CONTEXT_STORE_ENTRIES
+                && next_len == current_len + 1
+                && next_len <= MAX_CONTEXT_STORE_ENTRIES
+            ),
+            out matches Err(err) ==> (
+                err == ContextError::StoreCapacityExceeded
+                && current_len >= MAX_CONTEXT_STORE_ENTRIES
+            ),
+    {
+        if current_len >= MAX_CONTEXT_STORE_ENTRIES {
+            return Err(ContextError::StoreCapacityExceeded);
+        }
+        Ok(current_len + 1)
     }
 }

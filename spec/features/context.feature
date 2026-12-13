@@ -110,3 +110,11 @@ Feature: Bounded Context values, join, and EffectiveInput keys
     Then the first intern returns ContextId 9223372036854775807
     And interning Context [1] again returns ContextId 9223372036854775807
     And interning Context [2] returns ContextError::LimitExceeded
+
+  @CTX-018
+  Scenario: ContextStore caps distinct entries at MAX_CONTEXT_STORE_ENTRIES with hash-indexed deduplication
+    Given an empty ContextStore
+    When the caller interns MAX_CONTEXT_STORE_ENTRIES distinct Context values and re-interns an existing value
+    Then all MAX_CONTEXT_STORE_ENTRIES distinct Contexts receive ascending ContextIds and the duplicate reuses its existing ContextId
+    And interning one additional distinct Context returns ContextError::StoreCapacityExceeded
+    And restoring more than MAX_CONTEXT_STORE_ENTRIES entries returns ContextStoreError::CapacityExceeded

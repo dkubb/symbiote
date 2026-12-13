@@ -27,6 +27,8 @@ use crate::file_store::{DurableContextStore, FileContextLog};
 use crate::worker::{DispatchedJob, WorkerError, WorkerPort, WorkerReport};
 
 mod persisted {
+    use core::hash::Hash;
+
     use symbiote_context::{ContextStore, EffectiveInput};
     use symbiote_event_log::{Accepted, EventId, Proposal, Refusal};
     use symbiote_kernel::{
@@ -115,7 +117,7 @@ mod persisted {
             Ok(())
         }
 
-        pub(super) fn replay_store<Item: Clone + Eq>(
+        pub(super) fn replay_store<Item: Clone + Eq + Hash>(
             store: &S,
             contexts: &ContextStore<Item>,
         ) -> Result<ExecutionState, RuntimeError> {
@@ -146,7 +148,7 @@ mod persisted {
             })
         }
 
-        pub(super) fn recover<Item: Clone + Eq>(
+        pub(super) fn recover<Item: Clone + Eq + Hash>(
             store: S,
             contexts: &ContextStore<Item>,
         ) -> Result<Self, RuntimeError> {
@@ -154,7 +156,7 @@ mod persisted {
             Ok(Self { state, store })
         }
 
-        pub(super) fn apply_and_persist<Item: Clone + Eq, Diag>(
+        pub(super) fn apply_and_persist<Item: Clone + Eq + Hash, Diag>(
             &mut self,
             proposal: Proposal<Command, Diag>,
             contexts: &ContextStore<Item>,
@@ -162,7 +164,7 @@ mod persisted {
             self.apply_and_persist_with_origin(proposal, contexts).map_err(|(err, _)| err)
         }
 
-        pub(super) fn apply_and_persist_with_origin<Item: Clone + Eq, Diag>(
+        pub(super) fn apply_and_persist_with_origin<Item: Clone + Eq + Hash, Diag>(
             &mut self,
             proposal: Proposal<Command, Diag>,
             contexts: &ContextStore<Item>,
@@ -613,7 +615,7 @@ where
 
 impl<Item, S, P, W, E, R, C> Coordinator<Item, S, P, W, E, R, C>
 where
-    Item: Clone + Eq,
+    Item: Clone + Eq + Hash,
     S: EventLogStore,
     E: RuntimeEnv,
 {
@@ -1028,7 +1030,7 @@ where
 
 impl<Item, S, P, W, E, R, C> Coordinator<Item, S, P, W, E, R, C>
 where
-    Item: Clone + Eq,
+    Item: Clone + Eq + Hash,
     S: EventLogStore,
     P: PatternCatalog<CapabilityId, GuardTag>,
     W: WorkerPort<Item>,
@@ -1997,7 +1999,7 @@ fn translate_worker_report<Item, S, P, C>(
     report: &WorkerReport<Item>,
 ) -> Result<Command, RuntimeError>
 where
-    Item: Clone + Eq,
+    Item: Clone + Eq + Hash,
     P: PatternCatalog<CapabilityId, GuardTag>,
     C: ContextStoreSink<Item>,
 {

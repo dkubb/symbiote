@@ -1,12 +1,14 @@
 //! Durable on-disk persistence implementations for `Session` crash recovery.
 
-use std::collections::BTreeMap;
+use core::hash::{BuildHasher as _, Hash};
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use symbiote_context::{Context, ContextError, ContextId, ContextStore};
+use symbiote_context::{Context, ContextError, ContextId, ContextStore, MAX_CONTEXT_STORE_ENTRIES};
 use symbiote_event_log::{Accepted, CausalDepth, DEFAULT_MAX_EVENTS, EventId, EventLog, Proposal};
 use symbiote_kernel::Fact;
 
@@ -32,7 +34,9 @@ pub const MAX_EVENT_LOG_LINE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CONTEXT_LOG_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum permitted stored [`Context`] entry count in `contexts.jsonl`.
-pub const MAX_CONTEXT_LOG_ENTRIES: usize = DEFAULT_MAX_EVENTS;
+pub const MAX_CONTEXT_LOG_ENTRIES: usize = MAX_CONTEXT_STORE_ENTRIES;
+
+const _: () = assert!(MAX_CONTEXT_LOG_ENTRIES == DEFAULT_MAX_EVENTS + 1);
 
 /// Maximum permitted total JSONL record count (entries plus watermarks) in `contexts.jsonl`.
 pub const MAX_CONTEXT_LOG_LINES: usize = MAX_CONTEXT_LOG_ENTRIES * 2;
@@ -818,7 +822,7 @@ fn resolve_context_target(path: &Path) -> Result<(&Path, &str), StoreError> {
 /// # Errors
 ///
 /// Returns [`StoreError::Backend`] when reading or validating `path` fails.
-pub fn load_context_store<Item: serde::de::DeserializeOwned + Eq>(
+pub fn load_context_store<Item: serde::de::DeserializeOwned + Eq + Hash>(
     path: impl AsRef<Path>,
 ) -> Result<ContextStore<Item>, StoreError> {
     load_context_store_with_limit(path.as_ref(), MAX_CONTEXTS_FILE_BYTES)
@@ -879,7 +883,7 @@ fn write_sync_and_rename(
     sync_dir(parent_dir_or_dot(target_path))
 }
 
-fn load_context_store_with_limit<Item: serde::de::DeserializeOwned + Eq>(
+fn load_context_store_with_limit<Item: serde::de::DeserializeOwned + Eq + Hash>(
     path: &Path,
     max_bytes: usize,
 ) -> Result<ContextStore<Item>, StoreError> {
@@ -1074,10 +1078,12 @@ pub struct FileContextLog<Item = String> {
     max_line_bytes: usize,
     max_entries: usize,
     max_lines: usize,
+    hash_builder: RandomState,
     persisted_entries: BTreeMap<ContextId, Context<Item>>,
+    persisted_index: HashMap<u64, Vec<ContextId>>,
 }
 
-impl<Item: Clone + Eq + serde::de::DeserializeOwned> FileContextLog<Item> {
+impl<Item: Clone + Eq + Hash + serde::de::DeserializeOwned> FileContextLog<Item> {
     /// Open or initialize `<dir>/contexts.jsonl` with an exclusive OS file lock and
     /// replay all persisted entries into a restored [`ContextStore`].
     ///
@@ -1113,6 +1119,13 @@ impl<Item: Clone + Eq + serde::de::DeserializeOwned> FileContextLog<Item> {
                     io_backend_error("truncate incomplete trailing context log line", &path, &err)
                 })?;
         }
+        let hash_builder = RandomState::new();
+        let mut persisted_index: HashMap<u64, Vec<ContextId>> =
+            HashMap::with_capacity(replayed.persisted_entries.len());
+        for (&id, ctx) in &replayed.persisted_entries {
+            let hash = hash_builder.hash_one(ctx);
+            persisted_index.entry(hash).or_default().push(id);
+        }
         Ok((
             Self {
                 dir,
@@ -1124,7 +1137,9 @@ impl<Item: Clone + Eq + serde::de::DeserializeOwned> FileContextLog<Item> {
                 max_line_bytes: MAX_CONTEXT_LOG_LINE_BYTES,
                 max_entries: MAX_CONTEXT_LOG_ENTRIES,
                 max_lines: MAX_CONTEXT_LOG_LINES,
+                hash_builder,
                 persisted_entries: replayed.persisted_entries,
+                persisted_index,
             },
             replayed.store,
         ))
@@ -1292,8 +1307,8 @@ struct ReplayedContextLog<Item> {
     tail_health: LogTailHealth,
 }
 
-impl<Item: Clone + Eq + serde::Serialize + serde::de::DeserializeOwned> ContextStoreSink<Item>
-    for FileContextLog<Item>
+impl<Item: Clone + Eq + Hash + serde::Serialize + serde::de::DeserializeOwned>
+    ContextStoreSink<Item> for FileContextLog<Item>
 {
     fn persist_context(
         &mut self,
@@ -1315,9 +1330,12 @@ impl<Item: Clone + Eq + serde::Serialize + serde::de::DeserializeOwned> ContextS
                 self.max_entries
             )));
         }
-        if let Some((&existing, _)) =
-            self.persisted_entries.iter().find(|(_, existing_ctx)| *existing_ctx == context)
-        {
+        let hash = self.hash_builder.hash_one(context);
+        if let Some(existing) = self.persisted_index.get(&hash).and_then(|bucket| {
+            bucket.iter().copied().find(|existing_id| {
+                self.persisted_entries.get(existing_id).is_some_and(|stored| stored == context)
+            })
+        }) {
             return Err(StoreError::Backend(format!(
                 "duplicate context value already persisted under id {existing} in `{}`",
                 self.path.display()
@@ -1346,6 +1364,7 @@ impl<Item: Clone + Eq + serde::Serialize + serde::de::DeserializeOwned> ContextS
             file.write_all(&line).and_then(|()| file.sync_data())
         })?;
         drop(self.persisted_entries.insert(id, context.clone()));
+        self.persisted_index.entry(hash).or_default().push(id);
         Ok(())
     }
 
@@ -1370,7 +1389,7 @@ impl<Item: Clone + Eq + serde::Serialize + serde::de::DeserializeOwned> ContextS
 }
 
 #[cfg(test)]
-fn parse_context_log_reader<R: BufRead, Item: Clone + Eq + serde::de::DeserializeOwned>(
+fn parse_context_log_reader<R: BufRead, Item: Clone + Eq + Hash + serde::de::DeserializeOwned>(
     reader: R,
     path: &Path,
     max_line_bytes: usize,
@@ -1389,7 +1408,7 @@ fn parse_context_log_reader<R: BufRead, Item: Clone + Eq + serde::de::Deserializ
 
 fn parse_context_log_reader_with_policy<
     R: BufRead,
-    Item: Clone + Eq + serde::de::DeserializeOwned,
+    Item: Clone + Eq + Hash + serde::de::DeserializeOwned,
 >(
     mut reader: R,
     path: &Path,
@@ -1489,7 +1508,7 @@ pub struct DurableContextStore<Item = String> {
     store: ContextStore<Item>,
 }
 
-impl<Item: Clone + Eq + serde::de::DeserializeOwned> DurableContextStore<Item> {
+impl<Item: Clone + Eq + Hash + serde::de::DeserializeOwned> DurableContextStore<Item> {
     /// Open or initialize `<dir>/contexts.jsonl` and construct a coupled
     /// [`DurableContextStore`] owning both the replayed [`ContextStore`] and
     /// its exclusive-locked [`FileContextLog`].
@@ -1504,7 +1523,9 @@ impl<Item: Clone + Eq + serde::de::DeserializeOwned> DurableContextStore<Item> {
     }
 }
 
-impl<Item: Clone + Eq + serde::Serialize + serde::de::DeserializeOwned> DurableContextStore<Item> {
+impl<Item: Clone + Eq + Hash + serde::Serialize + serde::de::DeserializeOwned>
+    DurableContextStore<Item>
+{
     /// Intern `context`, persisting any newly allocated binding to
     /// `contexts.jsonl` before committing it to the local [`ContextStore`].
     ///
@@ -1514,7 +1535,7 @@ impl<Item: Clone + Eq + serde::Serialize + serde::de::DeserializeOwned> DurableC
     /// # Errors
     ///
     /// Returns [`StoreError`] when durable persistence fails. Returns
-    /// `Ok(Err(ContextError))` when [`ContextId`] space is exhausted.
+    /// `Ok(Err(ContextError))` when [`ContextId`] space or store capacity is exhausted.
     pub fn intern(
         &mut self,
         context: Context<Item>,
@@ -1524,7 +1545,7 @@ impl<Item: Clone + Eq + serde::Serialize + serde::de::DeserializeOwned> DurableC
     }
 }
 
-impl<Item: Eq> DurableContextStore<Item> {
+impl<Item: Eq + Hash> DurableContextStore<Item> {
     /// Look up the [`ContextId`] of an already-persisted [`Context`] by value equality.
     #[inline]
     #[must_use]
@@ -1661,7 +1682,9 @@ impl SessionPersistence {
     /// # Errors
     ///
     /// Returns [`StoreError`] when the context log cannot be opened, locked, or validated.
-    pub fn open_context_log<Item: Clone + Eq + serde::Serialize + serde::de::DeserializeOwned>(
+    pub fn open_context_log<
+        Item: Clone + Eq + Hash + serde::Serialize + serde::de::DeserializeOwned,
+    >(
         &self,
     ) -> Result<(FileContextLog<Item>, ContextStore<Item>), StoreError> {
         FileContextLog::<Item>::open(&self.dir)
@@ -1673,7 +1696,7 @@ impl SessionPersistence {
     /// # Errors
     ///
     /// Returns [`StoreError`] when the context log cannot be opened, locked, or validated.
-    pub fn open_durable_context_store<Item: Clone + Eq + serde::de::DeserializeOwned>(
+    pub fn open_durable_context_store<Item: Clone + Eq + Hash + serde::de::DeserializeOwned>(
         &self,
     ) -> Result<DurableContextStore<Item>, StoreError> {
         DurableContextStore::<Item>::open(&self.dir)
@@ -1698,7 +1721,7 @@ impl SessionPersistence {
     /// # Errors
     ///
     /// Returns [`StoreError`] when the snapshot fails reading or validation.
-    pub fn load_contexts<Item: serde::de::DeserializeOwned + Eq>(
+    pub fn load_contexts<Item: serde::de::DeserializeOwned + Eq + Hash>(
         &self,
     ) -> Result<ContextStore<Item>, StoreError> {
         load_context_store(self.contexts_path())
@@ -1743,7 +1766,7 @@ impl SessionPersistence {
     ///
     /// Returns [`StoreError`] when the stored contexts fail reading or validation.
     pub fn load_readonly_contexts<
-        Item: Clone + Eq + serde::Serialize + serde::de::DeserializeOwned,
+        Item: Clone + Eq + Hash + serde::Serialize + serde::de::DeserializeOwned,
     >(
         &self,
     ) -> Result<ContextStore<Item>, StoreError> {
@@ -1758,7 +1781,7 @@ impl SessionPersistence {
     ///
     /// Returns [`StoreError`] when the stored contexts fail reading or validation.
     pub fn load_readonly_contexts_with_health<
-        Item: Clone + Eq + serde::Serialize + serde::de::DeserializeOwned,
+        Item: Clone + Eq + Hash + serde::Serialize + serde::de::DeserializeOwned,
     >(
         &self,
     ) -> Result<(ContextStore<Item>, LogTailHealth), StoreError> {
@@ -3116,7 +3139,7 @@ mod tests {
             assert_eq!(checked, Some(()));
         }
 
-        #[derive(Clone, PartialEq, Eq, serde::Deserialize)]
+        #[derive(Clone, PartialEq, Eq, Hash, serde::Deserialize)]
         struct FailSerializeItem;
 
         impl serde::Serialize for FailSerializeItem {
@@ -3289,6 +3312,52 @@ mod tests {
                 ));
                 assert!(opt_log.is_empty());
                 assert_eq!(fs::metadata(opt_log.path()).ok()?.len(), 0);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+        struct CollidingLogItem(u8);
+
+        impl core::hash::Hash for CollidingLogItem {
+            fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+                state.write_u8(0);
+            }
+        }
+
+        #[test]
+        fn resolves_hash_collisions_and_matches_context_store_entry_cap() {
+            assert_eq!(crate::MAX_CONTEXT_LOG_ENTRIES, symbiote_context::MAX_CONTEXT_STORE_ENTRIES);
+            let checked = (|| -> Option<()> {
+                let dir = TempSessionDir::new("context-log-hash-collision").ok()?;
+                let (mut log, _) = FileContextLog::<CollidingLogItem>::open(dir.path()).ok()?;
+                let id1 = ContextId::const_new::<1>();
+                let id2 = ContextId::const_new::<2>();
+                let id3 = ContextId::const_new::<3>();
+                let c1 = Context::try_new(vec![CollidingLogItem(1)]).ok()?;
+                let c2 = Context::try_new(vec![CollidingLogItem(2)]).ok()?;
+
+                assert_eq!(log.persist_context(id1, &c1), Ok(()));
+                assert_eq!(log.persist_context(id2, &c2), Ok(()));
+                assert!(matches!(
+                    log.persist_context(id3, &c1),
+                    Err(StoreError::Backend(msg)) if msg.contains("duplicate context value")
+                ));
+                assert!(matches!(
+                    log.persist_context(id3, &c2),
+                    Err(StoreError::Backend(msg)) if msg.contains("duplicate context value")
+                ));
+                drop(log);
+
+                let (mut reopened, store) =
+                    FileContextLog::<CollidingLogItem>::open(dir.path()).ok()?;
+                assert_eq!(store.find_id(&c1), Some(id1));
+                assert_eq!(store.find_id(&c2), Some(id2));
+                assert!(matches!(
+                    reopened.persist_context(id3, &c2),
+                    Err(StoreError::Backend(msg)) if msg.contains("duplicate context value")
+                ));
                 Some(())
             })();
             assert_eq!(checked, Some(()));

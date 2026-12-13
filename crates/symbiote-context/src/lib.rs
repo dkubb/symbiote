@@ -9,6 +9,7 @@ extern crate alloc;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::error::Error;
+use core::hash::{Hash, Hasher};
 
 #[cfg(all(feature = "verus", verus_keep_ghost))]
 use vstd::prelude::{Seq, View, nat};
@@ -24,10 +25,17 @@ mod verus_proofs;
 /// Maximum item count permitted inside one [`Context`].
 pub const MAX_CONTEXT_ITEMS: usize = 256;
 
+#[cfg(not(all(feature = "verus", verus_keep_ghost)))]
+/// Maximum distinct [`Context`] entries permitted inside one [`ContextStore`].
+pub const MAX_CONTEXT_STORE_ENTRIES: usize = 65_537;
+
 #[cfg(all(feature = "verus", verus_keep_ghost))]
 vstd::prelude::verus! {
     /// Maximum item count permitted inside one [`Context`].
     pub const MAX_CONTEXT_ITEMS: usize = 256;
+
+    /// Maximum distinct [`Context`] entries permitted inside one [`ContextStore`].
+    pub const MAX_CONTEXT_STORE_ENTRIES: usize = 65_537;
 }
 
 /// Immutable identifier that references a [`Context`] value.
@@ -44,9 +52,12 @@ pub enum ContextError {
     /// Join input slice is empty.
     #[verin(wire = "empty_join")]
     EmptyJoin,
-    /// Item count exceeds [`MAX_CONTEXT_ITEMS`].
+    /// Item count exceeds [`MAX_CONTEXT_ITEMS`] or identifier range is exhausted.
     #[verin(wire = "limit_exceeded")]
     LimitExceeded,
+    /// Distinct store entry count exceeds [`MAX_CONTEXT_STORE_ENTRIES`].
+    #[verin(wire = "store_capacity_exceeded")]
+    StoreCapacityExceeded,
 }
 
 impl Error for ContextError {}
@@ -337,6 +348,13 @@ pub enum ContextStoreError {
         /// Later conflicting [`ContextId`] bound to the same [`Context`].
         duplicate: ContextId,
     },
+    /// Snapshot contained more than [`MAX_CONTEXT_STORE_ENTRIES`] distinct entries.
+    CapacityExceeded {
+        /// Entry count that exceeded the maximum.
+        count: usize,
+        /// Maximum permitted entry count.
+        max: usize,
+    },
 }
 
 impl core::fmt::Display for ContextStoreError {
@@ -349,20 +367,64 @@ impl core::fmt::Display for ContextStoreError {
             Self::DuplicateContext { existing, duplicate } => {
                 write!(f, "duplicate context value across ids {existing} and {duplicate}")
             }
+            Self::CapacityExceeded { count, max } => {
+                write!(f, "context store entry count {count} exceeds maximum {max}")
+            }
         }
     }
 }
 
 impl Error for ContextStoreError {}
 
+struct ContextValueHasher {
+    state: u64,
+}
+
+impl ContextValueHasher {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    const fn new() -> Self {
+        Self { state: Self::OFFSET_BASIS }
+    }
+}
+
+impl Hasher for ContextValueHasher {
+    fn finish(&self) -> u64 {
+        self.state
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.state ^= u64::from(byte);
+            self.state = self.state.wrapping_mul(Self::PRIME);
+        }
+    }
+}
+
+fn hash_context<Item: Hash>(context: &Context<Item>) -> u64 {
+    let mut hasher = ContextValueHasher::new();
+    context.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Pure in-memory registry mapping [`ContextId`] handles to [`Context`] values.
 ///
-/// Identifiers allocate deterministically in ascending order, and identical
-/// [`Context`] values reuse their first assigned [`ContextId`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Identifiers allocate deterministically in ascending order, identical
+/// [`Context`] values reuse their first assigned [`ContextId`] via a
+/// hash-indexed reverse lookup, and distinct entries are bounded by
+/// [`MAX_CONTEXT_STORE_ENTRIES`].
+#[derive(Debug, Clone, Eq)]
 pub struct ContextStore<Item> {
     entries: BTreeMap<ContextId, Context<Item>>,
+    by_hash: BTreeMap<u64, Vec<ContextId>>,
     next_id: Option<ContextId>,
+}
+
+impl<Item: PartialEq> PartialEq for ContextStore<Item> {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries && self.next_id == other.next_id
+    }
 }
 
 impl<Item> ContextStore<Item> {
@@ -377,7 +439,7 @@ impl<Item> ContextStore<Item> {
     #[inline]
     #[must_use]
     pub fn with_start_id(start_id: ContextId) -> Self {
-        Self { entries: BTreeMap::new(), next_id: Some(start_id) }
+        Self { entries: BTreeMap::new(), by_hash: BTreeMap::new(), next_id: Some(start_id) }
     }
 
     /// Returns the number of stored [`Context`] values.
@@ -409,19 +471,24 @@ impl<Item> ContextStore<Item> {
     }
 
     /// Finds the deterministic [`ContextId`] assigned to a stored [`Context`]
-    /// equal to `context`.
+    /// equal to `context` via hash-indexed lookup and exact equality verification.
     #[must_use]
     pub fn find_id(&self, context: &Context<Item>) -> Option<ContextId>
     where
-        Item: Eq,
+        Item: Eq + Hash,
     {
-        self.entries.iter().find_map(|(&id, stored)| (stored == context).then_some(id))
+        let hash = hash_context(context);
+        let bucket = self.by_hash.get(&hash)?;
+        bucket
+            .iter()
+            .copied()
+            .find(|id| self.entries.get(id).is_some_and(|stored| stored == context))
     }
 
     /// Returns the existing [`ContextId`] for `context` or stores `context`
     /// under the next deterministic [`ContextId`].
     ///
-    /// Requires `Item: Eq` so non-reflexive `PartialEq` types such as `f64`
+    /// Requires `Item: Eq + Hash` so non-reflexive `PartialEq` types such as `f64`
     /// cannot break bijection:
     ///
     /// ```compile_fail,E0277
@@ -434,11 +501,13 @@ impl<Item> ContextStore<Item> {
     ///
     /// # Errors
     ///
+    /// Returns [`ContextError::StoreCapacityExceeded`] when `context` is not
+    /// present and the store already holds [`MAX_CONTEXT_STORE_ENTRIES`] entries.
     /// Returns [`ContextError::LimitExceeded`] when `context` is not present
     /// and the [`ContextId`] range is exhausted.
     pub fn intern(&mut self, context: Context<Item>) -> Result<ContextId, ContextError>
     where
-        Item: Eq,
+        Item: Eq + Hash,
     {
         let Ok(outcome) =
             self.intern_with_persist(context, |_, _| Ok::<(), core::convert::Infallible>(()));
@@ -455,18 +524,29 @@ impl<Item> ContextStore<Item> {
     /// # Errors
     ///
     /// Returns `Err(err)` when `persist` fails. Returns
-    /// `Ok(Err(ContextError::LimitExceeded))` when `context` is not present
-    /// and the [`ContextId`] range is exhausted.
+    /// `Ok(Err(ContextError::StoreCapacityExceeded))` when `context` is not
+    /// present and the store already holds [`MAX_CONTEXT_STORE_ENTRIES`] entries.
+    /// Returns `Ok(Err(ContextError::LimitExceeded))` when `context` is not
+    /// present and the [`ContextId`] range is exhausted.
     pub fn intern_with_persist<E>(
         &mut self,
         context: Context<Item>,
         persist: impl FnOnce(ContextId, &Context<Item>) -> Result<(), E>,
     ) -> Result<Result<ContextId, ContextError>, E>
     where
-        Item: Eq,
+        Item: Eq + Hash,
     {
-        if let Some(existing) = self.find_id(&context) {
+        let hash = hash_context(&context);
+        if let Some(existing) = self.by_hash.get(&hash).and_then(|bucket| {
+            bucket
+                .iter()
+                .copied()
+                .find(|id| self.entries.get(id).is_some_and(|stored| stored == &context))
+        }) {
             return Ok(Ok(existing));
+        }
+        if self.entries.len() >= MAX_CONTEXT_STORE_ENTRIES {
+            return Ok(Err(ContextError::StoreCapacityExceeded));
         }
         let Some(id) = self.next_id else {
             return Ok(Err(ContextError::LimitExceeded));
@@ -474,6 +554,7 @@ impl<Item> ContextStore<Item> {
         persist(id, &context)?;
         self.next_id = ContextId::try_new(id.into_inner() + 1).ok();
         drop(self.entries.insert(id, context));
+        self.by_hash.entry(hash).or_default().push(id);
         Ok(Ok(id))
     }
 
@@ -489,10 +570,11 @@ impl<Item> ContextStore<Item> {
     /// Restores a [`ContextStore`] from explicit `(ContextId, Context)` pairs.
     ///
     /// Preserves every exact [`ContextId`] assignment, enforces bijection
-    /// between [`ContextId`] and [`Context`] values, and advances the next
-    /// allocation identifier strictly past the maximum restored [`ContextId`].
+    /// between [`ContextId`] and [`Context`] values, enforces
+    /// [`MAX_CONTEXT_STORE_ENTRIES`], and advances the next allocation
+    /// identifier strictly past the maximum restored [`ContextId`].
     ///
-    /// Requires `Item: Eq` so non-reflexive `PartialEq` types such as `f64`
+    /// Requires `Item: Eq + Hash` so non-reflexive `PartialEq` types such as `f64`
     /// cannot bypass duplicate-context checks:
     ///
     /// ```compile_fail,E0277
@@ -508,20 +590,22 @@ impl<Item> ContextStore<Item> {
     /// # Errors
     ///
     /// Returns [`ContextStoreError::DuplicateId`] when `entries` contains two
-    /// pairs with the same [`ContextId`], or [`ContextStoreError::DuplicateContext`]
-    /// when two distinct [`ContextId`]s map to equal [`Context`] values.
+    /// pairs with the same [`ContextId`], [`ContextStoreError::DuplicateContext`]
+    /// when two distinct [`ContextId`]s map to equal [`Context`] values, or
+    /// [`ContextStoreError::CapacityExceeded`] when more than
+    /// [`MAX_CONTEXT_STORE_ENTRIES`] entries are supplied.
     pub fn from_entries(
         entries: impl IntoIterator<Item = (ContextId, Context<Item>)>,
     ) -> Result<Self, ContextStoreError>
     where
-        Item: Eq,
+        Item: Eq + Hash,
     {
-        let map = collect_unique_entries(entries)?;
+        let (map, by_hash) = collect_unique_entries(entries)?;
         let next_id =
             map.keys().next_back().copied().map_or(Some(ContextId::const_new::<1>()), |max_id| {
                 ContextId::try_new(max_id.into_inner() + 1).ok()
             });
-        Ok(Self { entries: map, next_id })
+        Ok(Self { entries: map, by_hash, next_id })
     }
 
     /// Restores a [`ContextStore`] from explicit `(ContextId, Context)` pairs
@@ -534,7 +618,9 @@ impl<Item> ContextStore<Item> {
     ///
     /// Returns [`ContextStoreError::DuplicateId`] when `entries` contains two
     /// pairs with the same [`ContextId`], [`ContextStoreError::DuplicateContext`]
-    /// when two distinct [`ContextId`]s map to equal [`Context`] values, or
+    /// when two distinct [`ContextId`]s map to equal [`Context`] values,
+    /// [`ContextStoreError::CapacityExceeded`] when more than
+    /// [`MAX_CONTEXT_STORE_ENTRIES`] entries are supplied, or
     /// [`ContextStoreError::NextIdNotPastMax`] when `next_id` is `Some(candidate)`
     /// with `candidate <= max_id`.
     pub fn from_entries_with_next_id(
@@ -542,32 +628,48 @@ impl<Item> ContextStore<Item> {
         next_id: Option<ContextId>,
     ) -> Result<Self, ContextStoreError>
     where
-        Item: Eq,
+        Item: Eq + Hash,
     {
-        let map = collect_unique_entries(entries)?;
+        let (map, by_hash) = collect_unique_entries(entries)?;
         if let (Some(&max_id), Some(candidate)) = (map.keys().next_back(), next_id)
             && candidate <= max_id
         {
             return Err(ContextStoreError::NextIdNotPastMax { max_id, next_id: candidate });
         }
-        Ok(Self { entries: map, next_id })
+        Ok(Self { entries: map, by_hash, next_id })
     }
 }
 
-fn collect_unique_entries<Item: Eq>(
+type CollectedEntries<Item> = (BTreeMap<ContextId, Context<Item>>, BTreeMap<u64, Vec<ContextId>>);
+
+fn collect_unique_entries<Item: Eq + Hash>(
     entries: impl IntoIterator<Item = (ContextId, Context<Item>)>,
-) -> Result<BTreeMap<ContextId, Context<Item>>, ContextStoreError> {
-    let mut map = BTreeMap::new();
+) -> Result<CollectedEntries<Item>, ContextStoreError> {
+    let mut map: BTreeMap<ContextId, Context<Item>> = BTreeMap::new();
+    let mut by_hash: BTreeMap<u64, Vec<ContextId>> = BTreeMap::new();
     for (id, ctx) in entries {
         if map.contains_key(&id) {
             return Err(ContextStoreError::DuplicateId(id));
         }
-        if let Some((&existing, _)) = map.iter().find(|(_, stored)| *stored == &ctx) {
+        let hash = hash_context(&ctx);
+        if let Some(existing) = by_hash.get(&hash).and_then(|bucket| {
+            bucket
+                .iter()
+                .copied()
+                .find(|existing_id| map.get(existing_id).is_some_and(|stored| stored == &ctx))
+        }) {
             return Err(ContextStoreError::DuplicateContext { existing, duplicate: id });
         }
+        if map.len() >= MAX_CONTEXT_STORE_ENTRIES {
+            return Err(ContextStoreError::CapacityExceeded {
+                count: map.len() + 1,
+                max: MAX_CONTEXT_STORE_ENTRIES,
+            });
+        }
         drop(map.insert(id, ctx));
+        by_hash.entry(hash).or_default().push(id);
     }
-    Ok(map)
+    Ok((map, by_hash))
 }
 
 impl<Item> Default for ContextStore<Item> {
@@ -739,7 +841,7 @@ mod tests {
 
     use super::{
         Context, ContextError, ContextId, ContextStore, ContextStoreError, EffectiveInput,
-        MAX_CONTEXT_ITEMS, common_prefix_len,
+        MAX_CONTEXT_ITEMS, MAX_CONTEXT_STORE_ENTRIES, common_prefix_len,
     };
 
     /// Bound to `spec/features/context.feature` (`@CTX-001`).
@@ -778,7 +880,11 @@ mod tests {
     fn context_error_closed_set_round_trip_and_display() {
         assert_eq!(
             ContextError::members(),
-            &[ContextError::EmptyJoin, ContextError::LimitExceeded]
+            &[
+                ContextError::EmptyJoin,
+                ContextError::LimitExceeded,
+                ContextError::StoreCapacityExceeded,
+            ]
         );
         for &err in ContextError::members() {
             assert_eq!(ContextError::parse(err.as_str()), Ok(err));
@@ -999,6 +1105,76 @@ mod tests {
             assert_eq!(store.len(), 1);
         });
         assert_eq!(checked, Some(()));
+    }
+
+    /// Bound to `spec/features/context.feature` (`@CTX-018`).
+    #[test]
+    fn ctx_018_context_store_enforces_entry_cap_and_resolves_hash_collisions() {
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct CollidingItem(u64);
+
+        impl core::hash::Hash for CollidingItem {
+            fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+                state.write_u8(0);
+            }
+        }
+
+        // 1. Hash collisions in one bucket disambiguate cleanly by exact Eq.
+        let collision_checked = (|| -> Option<()> {
+            let mut col_store: ContextStore<CollidingItem> = ContextStore::new();
+            let a = Context::try_new(vec![CollidingItem(1)]).ok()?;
+            let b = Context::try_new(vec![CollidingItem(2)]).ok()?;
+            let id_a = col_store.intern(a.clone()).ok()?;
+            let id_b = col_store.intern(b.clone()).ok()?;
+            assert_ne!(id_a, id_b);
+            assert_eq!(col_store.find_id(&a), Some(id_a));
+            assert_eq!(col_store.find_id(&b), Some(id_b));
+            assert_eq!(col_store.intern(b.clone()), Ok(id_b));
+
+            let restored = ContextStore::from_entries([(id_b, b), (id_a, a)]).ok()?;
+            assert_eq!(restored, col_store);
+            Some(())
+        })();
+        assert_eq!(collision_checked, Some(()));
+
+        // 2. Real MAX_CONTEXT_STORE_ENTRIES (65_537) cap interns fast via hash index,
+        // still deduplicates existing entries at cap, and rejects the 65_538th distinct entry.
+        let cap_checked = (|| -> Option<()> {
+            let mut store: ContextStore<usize> = ContextStore::new();
+            for i in 0..MAX_CONTEXT_STORE_ENTRIES {
+                let ctx = Context::try_new(vec![i]).ok()?;
+                let expected_id = ContextId::try_new((i + 1) as u64).ok()?;
+                assert_eq!(store.intern(ctx), Ok(expected_id));
+            }
+            assert_eq!(store.len(), MAX_CONTEXT_STORE_ENTRIES);
+            // Existing entry deduplicates even at full store capacity.
+            assert_eq!(
+                store.intern(Context::try_new(vec![0]).ok()?),
+                Ok(ContextId::const_new::<1>())
+            );
+            // New entry past capacity fails closed with StoreCapacityExceeded.
+            assert_eq!(
+                store.intern(Context::try_new(vec![MAX_CONTEXT_STORE_ENTRIES]).ok()?),
+                Err(ContextError::StoreCapacityExceeded)
+            );
+            // Restoring MAX_CONTEXT_STORE_ENTRIES + 1 entries fails closed with CapacityExceeded.
+            let mut oversized = store.entries();
+            let extra_id = ContextId::try_new((MAX_CONTEXT_STORE_ENTRIES + 1) as u64).ok()?;
+            oversized.push((extra_id, Context::try_new(vec![MAX_CONTEXT_STORE_ENTRIES]).ok()?));
+            let err = ContextStore::from_entries(oversized);
+            assert_eq!(
+                err,
+                Err(ContextStoreError::CapacityExceeded {
+                    count: MAX_CONTEXT_STORE_ENTRIES + 1,
+                    max: MAX_CONTEXT_STORE_ENTRIES,
+                })
+            );
+            if let Err(display_err) = err {
+                assert!(display_err.to_string().contains("exceeds maximum"));
+            }
+            Some(())
+        })();
+        assert_eq!(cap_checked, Some(()));
     }
 
     #[test]

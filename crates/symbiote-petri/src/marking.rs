@@ -11,7 +11,7 @@ use crate::id::PlaceId;
 /// Empty places are omitted and every occupied place keeps its tokens sorted in
 /// ascending [`Ord`] order while preserving duplicates, so two markings with
 /// identical token multisets always compare equal regardless of insertion order.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Marking<T> {
     places: BTreeMap<PlaceId, Vec<T>>,

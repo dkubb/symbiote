@@ -3793,7 +3793,7 @@ fn two_branch_composite_workflow() -> TestResult<WorkflowNet<CapabilityId, Guard
     )?)
 }
 
-fn prepare_two_branch_state<Item: Clone + Eq>(
+fn prepare_two_branch_state<Item: Clone + Eq + core::hash::Hash>(
     store: &ContextStore<Item>,
     seed_ctx: ContextId,
     left_ctx: ContextId,
@@ -4171,7 +4171,7 @@ fn build_overlapping_diamond_workflow()
     Ok(WorkflowNet::try_new(net, p1, p9, Vec::new())?)
 }
 
-fn run_atomic_step<Item: Clone + Eq>(
+fn run_atomic_step<Item: Clone + Eq + core::hash::Hash>(
     state: &mut ExecutionState,
     store: &mut ContextStore<Item>,
     seq: &mut u64,
