@@ -572,6 +572,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 [[package]]
 name = "verin"
 version = "0.0.0"
+source = "git+https://github.com/dkubb/verin.git?rev=125026ed390ff25d6d20344377719a699ed61cb8#125026ed390ff25d6d20344377719a699ed61cb8"
 dependencies = [
  "verin-core",
  "verin-macros",
@@ -580,6 +581,7 @@ dependencies = [
 [[package]]
 name = "verin-core"
 version = "0.0.0"
+source = "git+https://github.com/dkubb/verin.git?rev=125026ed390ff25d6d20344377719a699ed61cb8#125026ed390ff25d6d20344377719a699ed61cb8"
 dependencies = [
  "proptest",
  "schemars",
@@ -591,6 +593,7 @@ dependencies = [
 [[package]]
 name = "verin-macros"
 version = "0.0.0"
+source = "git+https://github.com/dkubb/verin.git?rev=125026ed390ff25d6d20344377719a699ed61cb8#125026ed390ff25d6d20344377719a699ed61cb8"
 dependencies = [
  "proc-macro2",
  "syn 3.0.10",
@@ -600,6 +603,7 @@ dependencies = [
 [[package]]
 name = "verin-macros-impl"
 version = "0.0.0"
+source = "git+https://github.com/dkubb/verin.git?rev=125026ed390ff25d6d20344377719a699ed61cb8#125026ed390ff25d6d20344377719a699ed61cb8"
 dependencies = [
  "proc-macro2",
  "quote",

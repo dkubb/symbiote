@@ -17,7 +17,7 @@ symbiote-context = { path = "../symbiote-context", features = ["serde"] }
 symbiote-kernel  = { path = "../symbiote-kernel", features = ["serde", "schemars"] }
 symbiote-petri   = { path = "../symbiote-petri", features = ["serde", "schemars"] }
 symbiote-runtime = { path = "../symbiote-runtime", features = ["serde"] }
-verin            = { path = "../../../symbiote-2026-dec/.tools/verin-pin", default-features = false, features = ["serde", "schemars"] }
+verin            = { workspace = true, features = ["serde", "schemars"] }
 
 [dev-dependencies]
 proptest           = { version = "1.6", default-features = false, features = ["std"] }

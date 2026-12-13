@@ -15,7 +15,7 @@ symbiote-adapter-cli = { path = "../symbiote-adapter-cli" }
 symbiote-atlas       = { path = "../symbiote-atlas", features = ["serde", "schemars"] }
 symbiote-kernel      = { path = "../symbiote-kernel", features = ["serde", "schemars"] }
 symbiote-runtime     = { path = "../symbiote-runtime", features = ["serde"] }
-verin                = { path = "../../../symbiote-2026-dec/.tools/verin-pin", default-features = false, features = ["serde", "schemars"] }
+verin                = { workspace = true, features = ["serde", "schemars"] }
 
 [dev-dependencies]
 proptest           = { version = "1.6", default-features = false, features = ["std"] }

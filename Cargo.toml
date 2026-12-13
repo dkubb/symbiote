@@ -1,7 +1,10 @@
 [workspace]
 resolver = "3"
 members  = ["crates/*", "apps/*"]
-exclude  = ["xtask", ".tools/verin-pin"]
+exclude  = ["xtask", ".tools"]
+
+[workspace.dependencies]
+verin = { git = "https://github.com/dkubb/verin.git", rev = "125026ed390ff25d6d20344377719a699ed61cb8", default-features = false }
 
 [workspace.package]
 edition      = "2024"

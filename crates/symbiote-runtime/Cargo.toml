@@ -44,7 +44,7 @@ symbiote-event-log = { path = "../symbiote-event-log", default-features = false 
 symbiote-kernel    = { path = "../symbiote-kernel", default-features = false }
 symbiote-petri     = { path = "../symbiote-petri", default-features = false }
 symbiote-scheduler = { path = "../symbiote-scheduler", default-features = false }
-verin              = { path = "../../../symbiote-2026-dec/.tools/verin-pin", default-features = false }
+verin              = { workspace = true }
 vstd               = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["alloc"], optional = true }
 
 [dev-dependencies]

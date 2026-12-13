@@ -22,7 +22,7 @@ proptest = ["verin/proptest", "dep:proptest"]
 proptest = { version = "1.6", default-features = false, features = ["std"], optional = true }
 schemars = { version = "1.2", default-features = false, features = ["derive"], optional = true }
 serde    = { version = "1.0", default-features = false, features = ["alloc", "derive"], optional = true }
-verin    = { path = "../../../symbiote-2026-dec/.tools/verin-pin", default-features = false }
+verin    = { workspace = true }
 vstd     = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["alloc"], optional = true }
 
 [dev-dependencies]
