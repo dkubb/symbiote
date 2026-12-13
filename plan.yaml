@@ -926,10 +926,14 @@ tasks:
 - id: T-MODEL-STATE-SPACE-MINIMIZE
   title: Collapse TaskBinding and CompiledStepSummary to role enums and tighten standalone plan/guard constructors
   description: 'Astra MODEL.md Sections 1-2 + Verus audit Section 4 + Codex Pass 14 schema_id delimiter fix: (1) collapse TaskBinding (384 -> 18) and CompiledStepSummary (96 -> 4) into closed tagged enums where role determines payload by construction; (2) derive trusted PlanTopology/CompiledBudget from validated TaskGraph (eliminating impossible standalone tuples); (3) close standalone Serde holes on SessionDisposition (non-empty Selected/Stuck); (4) make Guard serialization distinguish None vs Some(None); (5) replace schemars 1.2.3 delimiter-free derived schema_id() delegation on Pattern, WorkflowNet, PetriNet, and Transition (and TransitionBody if needed) with explicitly delimited module_path!() + comma-separated A::schema_id(), G::schema_id() plus mirrored RTI unit/proptests and recursive $ref:""#"" support in schema_tests.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: active
+  assignee: antigravity:worker-state-space-minimize
   depends_on:
   - T-VERUS-POSTCONDITIONS-AND-PROVENANCE
+  git_branch: dkubb/refactor/state-space-minimize
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-model-state-space
+  git_base_revision: 0186358aa6f27ad6a27b6cadbeb16e1f8d472094
+  git_head_revision: 0186358aa6f27ad6a27b6cadbeb16e1f8d472094
 - id: T-EFF-CONTEXT-JOIN-SCALE
   title: Solve wide-diamond context explosion with provenance-keyed joins or control edges
   description: 'Wave 3 Self-Hosting Efficiency: eliminate exponential/transitive item duplication in Context::join across wide task diamonds (Astra Finding #3: full 39-task plan currently exceeds MAX_CONTEXT_ITEMS with 2 outputs/task) via provenance-keyed semilattice deduplication and/or explicit control-vs-data edges in symbiote-plan and symbiote-context, with Verus proofs and 50+ task DST verification.'
