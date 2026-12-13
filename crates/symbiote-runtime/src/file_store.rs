@@ -423,11 +423,45 @@ fn parent_dir_or_dot(path: &Path) -> &Path {
     path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
 }
 
-fn ensure_session_dir(dir: &Path) -> Result<(), StoreError> {
+fn collect_missing_dir_chain(dir: &Path) -> (Vec<PathBuf>, Option<PathBuf>) {
+    let mut missing = Vec::new();
+    let mut current = dir.to_path_buf();
+    while !current.exists() {
+        missing.push(current.clone());
+        match current.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => current = parent.to_path_buf(),
+            _ => return (missing, Some(PathBuf::from("."))),
+        }
+    }
+    (missing, Some(current))
+}
+
+fn ensure_dir_durable_with<F>(
+    dir: &Path,
+    operation: &str,
+    mut sync_fn: F,
+) -> Result<(), StoreError>
+where
+    F: FnMut(&Path) -> Result<(), StoreError>,
+{
     if dir.as_os_str().is_empty() {
         return Err(StoreError::Backend("session directory path must not be empty".to_owned()));
     }
-    fs::create_dir_all(dir).map_err(|err| io_backend_error("create session directory", dir, &err))
+    let (missing_chain, existing_parent) = collect_missing_dir_chain(dir);
+    fs::create_dir_all(dir).map_err(|err| io_backend_error(operation, dir, &err))?;
+    if !missing_chain.is_empty() {
+        for created in &missing_chain {
+            sync_fn(created)?;
+        }
+        if let Some(parent) = existing_parent {
+            sync_fn(&parent)?;
+        }
+    }
+    Ok(())
+}
+
+fn ensure_session_dir(dir: &Path) -> Result<(), StoreError> {
+    ensure_dir_durable_with(dir, "create session directory", sync_dir)
 }
 
 fn ensure_existing_session_dir(dir: &Path) -> Result<(), StoreError> {
@@ -681,8 +715,7 @@ pub fn save_context_store<Item: Clone + Eq + serde::Serialize>(
 ) -> Result<(), StoreError> {
     let path = path.as_ref();
     let (parent, file_name) = resolve_context_target(path)?;
-    fs::create_dir_all(parent)
-        .map_err(|err| io_backend_error("create context store directory", parent, &err))?;
+    ensure_dir_durable_with(parent, "create context store directory", sync_dir)?;
 
     let snapshot = ContextStoreSnapshotWire {
         next_id: store.next_id(),
@@ -3330,6 +3363,57 @@ mod tests {
                 drop(owned_early);
                 assert!(!early_parent.exists());
                 assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn ensure_dir_durable_syncs_created_directories_and_preexisting_parent() {
+            let checked = (|| -> Option<()> {
+                let sandbox = TempSessionDir::new("parent-sync").ok()?;
+                let nested = sandbox.parent_path().join("nested").join("session");
+                let mut synced = Vec::new();
+                assert_eq!(
+                    super::super::ensure_dir_durable_with(&nested, "create test dir", |p| {
+                        synced.push(p.to_path_buf());
+                        Ok(())
+                    }),
+                    Ok(())
+                );
+                assert_eq!(
+                    synced,
+                    vec![
+                        nested.clone(),
+                        sandbox.parent_path().join("nested"),
+                        sandbox.parent_path().to_path_buf(),
+                    ]
+                );
+
+                // Already-existing directory requires zero extra parent syncs.
+                synced.clear();
+                assert_eq!(
+                    super::super::ensure_dir_durable_with(&nested, "create test dir", |p| {
+                        synced.push(p.to_path_buf());
+                        Ok(())
+                    }),
+                    Ok(())
+                );
+                assert_eq!(synced, Vec::<PathBuf>::new());
+
+                // Parent sync failure propagates fail-closed.
+                let nested_fail = sandbox.parent_path().join("fail-parent-sync");
+                let fail_res =
+                    super::super::ensure_dir_durable_with(&nested_fail, "create test dir", |p| {
+                        if p == sandbox.parent_path() {
+                            return Err(StoreError::Backend("simulated parent sync error".to_owned()));
+                        }
+                        Ok(())
+                    });
+                assert!(matches!(
+                    fail_res,
+                    Err(StoreError::Backend(msg)) if msg.contains("simulated parent sync error")
+                ));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
