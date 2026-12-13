@@ -2055,10 +2055,11 @@ pub(crate) fn check_generic_json_schema_id(repo_root: &Path) -> Result<(), Strin
     Ok(())
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct JsonSchemaScope {
     crates: BTreeSet<String>,
     traits: BTreeSet<String>,
+    modules: BTreeMap<String, Self>,
 }
 
 impl JsonSchemaScope {
@@ -2066,77 +2067,118 @@ impl JsonSchemaScope {
         Self {
             crates: BTreeSet::from(["schemars".to_owned()]),
             traits: BTreeSet::from(["JsonSchema".to_owned()]),
+            modules: BTreeMap::new(),
         }
+    }
+
+    fn size_fingerprint(&self) -> (usize, usize, usize) {
+        (self.crates.len(), self.traits.len(), self.modules.len())
+    }
+
+    fn resolve_module_path<'a>(&'a self, path: &[&str]) -> Option<&'a Self> {
+        let mut current = self;
+        for &seg in path {
+            current = current.modules.get(seg)?;
+        }
+        Some(current)
     }
 
     fn apply_bindings(&mut self, bindings: &[SynUseBinding], parent: Option<&Self>) {
         loop {
-            let prev = (self.crates.len(), self.traits.len());
+            let prev = self.size_fingerprint();
             for binding in bindings {
-                let segs: Vec<&str> = binding.path.iter().map(String::as_str).collect();
-                if !binding.leading_colon
-                    && let Some(parent_scope) = parent
-                    && let ["super", rest @ ..] = segs.as_slice()
-                {
-                    self.apply_super_binding(rest, binding.local_name.as_deref(), parent_scope);
-                    continue;
-                }
-                let is_schemars_root = |root: &str| {
-                    if binding.leading_colon {
-                        root == "schemars"
-                    } else {
-                        self.crates.contains(root)
-                    }
-                };
-                match segs.as_slice() {
-                    [root] if is_schemars_root(root) => {
-                        if let Some(alias) = &binding.local_name {
-                            self.crates.insert(alias.clone());
-                        }
-                    }
-                    [root, "JsonSchema"] if is_schemars_root(root) => {
-                        if let Some(alias) = &binding.local_name {
-                            self.traits.insert(alias.clone());
-                        }
-                    }
-                    [.., "JsonSchema"] => {
-                        if let Some(alias) = &binding.local_name {
-                            self.traits.insert(alias.clone());
-                        }
-                    }
-                    [item] if !binding.leading_colon && self.traits.contains(*item) => {
-                        if let Some(alias) = &binding.local_name {
-                            self.traits.insert(alias.clone());
-                        }
-                    }
-                    _ => {}
-                }
+                let snapshot = self.clone();
+                self.apply_single_binding(binding, &snapshot, parent);
             }
-            if (self.crates.len(), self.traits.len()) == prev {
+            if self.size_fingerprint() == prev {
                 break;
             }
         }
     }
 
-    fn apply_super_binding(&mut self, rest: &[&str], local_name: Option<&str>, parent: &Self) {
+    fn apply_single_binding(
+        &mut self,
+        binding: &SynUseBinding,
+        lookup: &Self,
+        parent: Option<&Self>,
+    ) {
+        let segs: Vec<&str> = binding.path.iter().map(String::as_str).collect();
+        if !binding.leading_colon
+            && let Some(parent_scope) = parent
+            && let ["super", rest @ ..] = segs.as_slice()
+        {
+            self.apply_from_scope(parent_scope, rest, binding.local_name.as_deref());
+            return;
+        }
+        if !binding.leading_colon
+            && let [head, rest @ ..] = segs.as_slice()
+            && let Some(child_mod) = lookup.modules.get(*head)
+        {
+            self.apply_from_scope(child_mod, rest, binding.local_name.as_deref());
+            return;
+        }
+        let is_schemars_root = |root: &str| {
+            if binding.leading_colon { root == "schemars" } else { lookup.crates.contains(root) }
+        };
+        match segs.as_slice() {
+            [root] if is_schemars_root(root) => {
+                if let Some(alias) = &binding.local_name {
+                    self.crates.insert(alias.clone());
+                }
+            }
+            [root, "JsonSchema"] if is_schemars_root(root) => {
+                if let Some(alias) = &binding.local_name {
+                    self.traits.insert(alias.clone());
+                }
+            }
+            [.., "JsonSchema"] => {
+                if let Some(alias) = &binding.local_name {
+                    self.traits.insert(alias.clone());
+                }
+            }
+            [item] if !binding.leading_colon && lookup.traits.contains(*item) => {
+                if let Some(alias) = &binding.local_name {
+                    self.traits.insert(alias.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_from_scope(&mut self, source: &Self, rest: &[&str], local_name: Option<&str>) {
         match rest {
             [] if local_name.is_none() => {
-                self.crates.extend(parent.crates.iter().cloned());
-                self.traits.extend(parent.traits.iter().cloned());
+                self.crates.extend(source.crates.iter().cloned());
+                self.traits.extend(source.traits.iter().cloned());
+                for (name, sub) in &source.modules {
+                    self.modules.entry(name.clone()).or_insert_with(|| sub.clone());
+                }
             }
             [name] => {
-                if parent.crates.contains(*name)
+                if source.crates.contains(*name)
                     && let Some(alias) = local_name
                 {
                     self.crates.insert(alias.to_owned());
                 }
-                if parent.traits.contains(*name)
+                if source.traits.contains(*name)
                     && let Some(alias) = local_name
                 {
                     self.traits.insert(alias.to_owned());
                 }
+                if let Some(sub) = source.modules.get(*name) {
+                    if let Some(alias) = local_name {
+                        self.modules.insert(alias.to_owned(), sub.clone());
+                    } else {
+                        self.apply_from_scope(sub, &[], None);
+                    }
+                }
             }
-            [root, "JsonSchema"] if parent.crates.contains(*root) => {
+            [head, tail @ ..] if source.modules.contains_key(*head) => {
+                if let Some(sub) = source.modules.get(*head) {
+                    self.apply_from_scope(sub, tail, local_name);
+                }
+            }
+            [root, "JsonSchema"] if source.crates.contains(*root) => {
                 if let Some(alias) = local_name {
                     self.traits.insert(alias.to_owned());
                 }
@@ -2146,17 +2188,67 @@ impl JsonSchemaScope {
     }
 }
 
-fn path_is_json_schema(path: &syn::Path, scope: &JsonSchemaScope) -> bool {
-    let segs: Vec<String> = path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
-    if segs.last().map(String::as_str) == Some("JsonSchema") {
+fn build_json_schema_scope(
+    items: &[syn::Item],
+    parent: Option<&JsonSchemaScope>,
+) -> (JsonSchemaScope, JsonSchemaScope) {
+    let bindings = collect_item_use_bindings(items.iter());
+    let mut scope = JsonSchemaScope::root();
+    scope.apply_bindings(&bindings, parent);
+
+    let mut exported_submods = Vec::new();
+    for item in items {
+        if let syn::Item::Mod(m) = item
+            && let Some((_, mod_items)) = &m.content
+        {
+            let name = unraw_ident(&m.ident);
+            let (_, child_exports) = build_json_schema_scope(mod_items, Some(&scope));
+            scope.modules.insert(name.clone(), child_exports.clone());
+            if !matches!(m.vis, syn::Visibility::Inherited) {
+                exported_submods.push((name, child_exports));
+            }
+        }
+    }
+    scope.apply_bindings(&bindings, parent);
+
+    let mut exports = JsonSchemaScope::default();
+    for (name, sub) in exported_submods {
+        exports.modules.insert(name, sub);
+    }
+    for binding in bindings.iter().filter(|b| b.is_exported) {
+        exports.apply_single_binding(binding, &scope, parent);
+    }
+    (scope, exports)
+}
+
+fn path_segments_are_json_schema(
+    leading_colon: bool,
+    segs: &[&str],
+    scope: &JsonSchemaScope,
+) -> bool {
+    if segs.last().copied() == Some("JsonSchema") {
         return true;
     }
-    if path.leading_colon.is_none()
-        && let [single] = segs.as_slice()
-    {
-        return scope.traits.contains(single);
+    if !leading_colon {
+        if let [single] = segs {
+            return scope.traits.contains(*single);
+        }
+        let stripped = segs.strip_prefix(&["self"]).unwrap_or(segs);
+        if let [mod_path @ .., leaf] = stripped
+            && !mod_path.is_empty()
+            && let Some(target_scope) = scope.resolve_module_path(mod_path)
+            && target_scope.traits.contains(*leaf)
+        {
+            return true;
+        }
     }
     false
+}
+
+fn path_is_json_schema(path: &syn::Path, scope: &JsonSchemaScope) -> bool {
+    let segs: Vec<String> = path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
+    let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    path_segments_are_json_schema(path.leading_colon.is_some(), &seg_refs, scope)
 }
 
 fn tokens_contain_cfg_ident(stream: TokenStream) -> bool {
@@ -2236,9 +2328,7 @@ fn find_missing_schema_id_in_items(items: &[syn::Item], scope: &JsonSchemaScope)
             }
             syn::Item::Mod(item_mod) => {
                 if let Some((_, mod_items)) = &item_mod.content {
-                    let mut child_scope = JsonSchemaScope::root();
-                    let bindings = collect_item_use_bindings(mod_items.iter());
-                    child_scope.apply_bindings(&bindings, Some(scope));
+                    let (child_scope, _) = build_json_schema_scope(mod_items, Some(scope));
                     if let Some(line) = find_missing_schema_id_in_items(mod_items, &child_scope) {
                         return Some(line);
                     }
@@ -2285,9 +2375,7 @@ fn find_missing_schema_id_in_block(
 
 fn find_generic_json_schema_impl_missing_schema_id(source: &str) -> Result<Option<usize>, String> {
     let parsed = syn::parse_file(source).map_err(|err| err.to_string())?;
-    let mut root_scope = JsonSchemaScope::root();
-    let bindings = collect_item_use_bindings(parsed.items.iter());
-    root_scope.apply_bindings(&bindings, None);
+    let (root_scope, _) = build_json_schema_scope(&parsed.items, None);
     Ok(find_missing_schema_id_in_items(&parsed.items, &root_scope))
 }
 
@@ -3657,6 +3745,38 @@ Ignore `[fake](missing.md)`.
         assert_eq!(
             super::find_generic_json_schema_impl_missing_schema_id(harmless_cfg_attr_ok),
             Ok(None)
+        );
+    }
+
+    #[test]
+    fn generic_json_schema_id_ratchet_resolves_local_submodule_reexports() {
+        let imported_reexport = "
+            mod exports { pub use schemars::JsonSchema as LocalTrait; }
+            use exports::LocalTrait;
+            impl<T> LocalTrait for Bad<T> {}
+        ";
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(imported_reexport),
+            Ok(Some(4))
+        );
+
+        let qualified_reexport = "
+            mod exports { pub use schemars::JsonSchema as LocalTrait; }
+            impl<T> exports::LocalTrait for Bad<T> {}
+        ";
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(qualified_reexport),
+            Ok(Some(3))
+        );
+
+        let glob_reexport = "
+            mod exports { pub use schemars::JsonSchema as LocalTrait; }
+            use exports::*;
+            impl<T> LocalTrait for Bad<T> {}
+        ";
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(glob_reexport),
+            Ok(Some(4))
         );
     }
 
