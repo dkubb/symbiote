@@ -293,7 +293,7 @@ mod proptests {
     proptest! {
         #[test]
         fn nullable_guard_round_trips_distinct_states(
-            place_raw in 1u16..=65535,
+            place_raw in 1u16..=4096,
             is_control in any::<bool>(),
             guard in prop_oneof![
                 Just(None),
@@ -301,7 +301,9 @@ mod proptests {
                 any::<u8>().prop_map(|v| Some(Some(v))),
             ],
         ) {
-            if let Ok(place) = PlaceId::try_new(place_raw) {
+            let place = PlaceId::try_new(place_raw);
+            prop_assert!(place.is_ok());
+            if let Ok(place) = place {
                 let kind = if is_control { PortKind::Control } else { PortKind::Dependency };
                 let port = InputPort::new(place, kind, guard);
                 let encoded = serde_json::to_string(&port);
