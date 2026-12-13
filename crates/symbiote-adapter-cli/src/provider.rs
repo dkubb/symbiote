@@ -484,6 +484,7 @@ fn extract_codex_stdout(trimmed: &str) -> Result<String, CliGatewayError> {
     }
 
     let mut last_text: Option<String> = None;
+    let mut pending_error: Option<String> = None;
     for line in trimmed.lines().map(str::trim).filter(|line| !line.is_empty()) {
         let value = parse_strict_json_value(line).map_err(|err| {
             CliGatewayError::MalformedProviderOutput(serde_json_error_summary(&err))
@@ -497,7 +498,7 @@ fn extract_codex_stdout(trimmed: &str) -> Result<String, CliGatewayError> {
         match obj.get("type").and_then(Value::as_str) {
             Some("error") => {
                 let detail = obj.get("message").and_then(Value::as_str).unwrap_or("error");
-                return Err(CliGatewayError::ProviderReportedError(detail.to_owned()));
+                pending_error = Some(detail.to_owned());
             }
             Some("turn.failed") => {
                 let detail = obj
@@ -507,6 +508,9 @@ fn extract_codex_stdout(trimmed: &str) -> Result<String, CliGatewayError> {
                     .and_then(Value::as_str)
                     .unwrap_or("turn failed");
                 return Err(CliGatewayError::ProviderReportedError(detail.to_owned()));
+            }
+            Some("turn.completed") => {
+                pending_error = None;
             }
             Some("item.completed") => {
                 if let Some(item) = obj.get("item").and_then(Value::as_object)
@@ -524,6 +528,10 @@ fn extract_codex_stdout(trimmed: &str) -> Result<String, CliGatewayError> {
             }
             _ => {}
         }
+    }
+
+    if let Some(detail) = pending_error {
+        return Err(CliGatewayError::ProviderReportedError(detail));
     }
 
     last_text.ok_or(CliGatewayError::MissingAssistantText)
@@ -1192,6 +1200,53 @@ mod tests {
                 ),
                 Err(CliGatewayError::MalformedProviderOutput(_))
             ));
+        }
+
+        #[test]
+        fn recovers_from_transient_codex_stream_retry_error_when_turn_completes() {
+            let recovered_stream = concat!(
+                "{\"type\":\"thread.started\",\"thread_id\":\"t-retry\"}\n",
+                "{\"type\":\"error\",\"message\":\"Reconnecting... 1/5\"}\n",
+                "{\"type\":\"error\",\"message\":\"Reconnecting... 2/5\"}\n",
+                "{\"type\":\"item.completed\",\"item\":{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"{\\\"outcome\\\":1,\\\"context_delta\\\":[\\\"retried-ok\\\"]}\"}}\n",
+                "{\"type\":\"turn.completed\"}\n"
+            );
+            assert_eq!(
+                extract_cli_assistant_text(CliProviderKind::Codex, recovered_stream),
+                Ok(r#"{"outcome":1,"context_delta":["retried-ok"]}"#.to_owned())
+            );
+
+            // An error followed by partial assistant text WITHOUT turn.completed stays fatal.
+            let unrecovered_stream = concat!(
+                "{\"type\":\"error\",\"message\":\"stream interrupted\"}\n",
+                "{\"type\":\"item.completed\",\"item\":{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"partial\"}}\n"
+            );
+            assert_eq!(
+                extract_cli_assistant_text(CliProviderKind::Codex, unrecovered_stream),
+                Err(CliGatewayError::ProviderReportedError("stream interrupted".to_owned()))
+            );
+
+            // An error emitted AFTER turn.completed stays fatal.
+            let trailing_error_stream = concat!(
+                "{\"type\":\"item.completed\",\"item\":{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"ok\"}}\n",
+                "{\"type\":\"turn.completed\"}\n",
+                "{\"type\":\"error\",\"message\":\"post-turn failure\"}\n"
+            );
+            assert_eq!(
+                extract_cli_assistant_text(CliProviderKind::Codex, trailing_error_stream),
+                Err(CliGatewayError::ProviderReportedError("post-turn failure".to_owned()))
+            );
+
+            // A genuine turn.failed event is always fatal even after assistant text.
+            let failed_turn_stream = concat!(
+                "{\"type\":\"error\",\"message\":\"Reconnecting... 1/5\"}\n",
+                "{\"type\":\"item.completed\",\"item\":{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"draft\"}}\n",
+                "{\"type\":\"turn.failed\",\"error\":{\"message\":\"context limit exceeded\"}}\n"
+            );
+            assert_eq!(
+                extract_cli_assistant_text(CliProviderKind::Codex, failed_turn_stream),
+                Err(CliGatewayError::ProviderReportedError("context limit exceeded".to_owned()))
+            );
         }
     }
 }
