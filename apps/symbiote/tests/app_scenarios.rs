@@ -476,6 +476,15 @@ fn app_08_live_symbiote_binary_executes_demo_dst_schema_and_rejects_invalid_flag
         }
     }
 
+    let alias_bin = env!("CARGO_BIN_EXE_symbiote");
+    let alias_ver = Command::new(alias_bin).arg("--version").output();
+    assert!(alias_ver.is_ok());
+    if let Ok(out) = alias_ver {
+        assert_eq!(out.status.code(), Some(0));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.starts_with("sym "));
+    }
+
     let missing_status =
         Command::new(bin).args(["status", "/nonexistent-symbiote-dir-404"]).output();
     assert!(missing_status.is_ok());
