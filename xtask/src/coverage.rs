@@ -889,10 +889,12 @@ mod tests {
     mod subprocess_tests {
         use std::ffi::{OsStr, OsString};
         use std::fs;
+        use std::io::Write as _;
         use std::os::unix::ffi::OsStrExt as _;
-        use std::os::unix::fs::PermissionsExt as _;
         use std::path::{Path, PathBuf};
+        use std::process::{Command, Stdio};
         use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread;
 
         use super::super::run_with_cargo;
         use super::sample_json;
@@ -932,6 +934,46 @@ mod tests {
                 }
                 fs::write(&target, content)
                     .map_err(|err| format!("failed to write `{}`: {err}", target.display()))?;
+                Ok(target)
+            }
+
+            // Write and chmod the script inside a dedicated child process so the
+            // parent test process never holds an open writable FD to the script
+            // inode. On Linux, an open write FD in the parent can be inherited
+            // across a sibling test thread's `fork()` before `execve()`, causing
+            // `ETXTBSY` (`os error 26`) when executing the freshly written script.
+            fn write_executable_script(&self, rel: &str, script: &str) -> Result<PathBuf, String> {
+                let target = self.path.join(rel);
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|err| format!("failed to create `{}`: {err}", parent.display()))?;
+                }
+                let mut child = Command::new("/bin/sh")
+                    .args(["-c", "cat > \"$1\" && chmod 0755 \"$1\"", "_"])
+                    .arg(&target)
+                    .stdin(Stdio::piped())
+                    .spawn()
+                    .map_err(|err| {
+                        format!("failed to spawn script writer for `{}`: {err}", target.display())
+                    })?;
+                {
+                    let mut stdin = child
+                        .stdin
+                        .take()
+                        .ok_or_else(|| format!("missing piped stdin for `{}`", target.display()))?;
+                    stdin.write_all(script.as_bytes()).map_err(|err| {
+                        format!("failed to pipe script to `{}`: {err}", target.display())
+                    })?;
+                }
+                let status = child.wait().map_err(|err| {
+                    format!("failed to wait on script writer for `{}`: {err}", target.display())
+                })?;
+                if !status.success() {
+                    return Err(format!(
+                        "script writer for `{}` exited with {status}",
+                        target.display()
+                    ));
+                }
                 Ok(target)
             }
         }
@@ -984,9 +1026,7 @@ case \"$2\" in
     ;;
 esac
 ";
-            let cargo_path = dir.write_file("bin/fake-cargo", script)?;
-            fs::set_permissions(&cargo_path, fs::Permissions::from_mode(0o755))
-                .map_err(|err| format!("failed to chmod `{}`: {err}", cargo_path.display()))?;
+            let cargo_path = dir.write_executable_script("bin/fake-cargo", script)?;
             Ok((repo_dir, cargo_path, log_path, json_path))
         }
 
@@ -1148,6 +1188,39 @@ esac
             );
             assert_eq!(report_res, Ok(()));
             assert!(String::from_utf8_lossy(&report_out).contains("mode=report-only"));
+            Ok(())
+        }
+
+        #[test]
+        fn installs_and_executes_fake_cargo_under_parallel_spawns() -> Result<(), String> {
+            let full_json = sample_json((100, 100, 0), (20, 20), (80, 80), (12, 12, 0));
+            let mut handles = Vec::new();
+            for worker in 0..4usize {
+                let payload = full_json.clone();
+                handles.push(thread::spawn(move || -> Result<(), String> {
+                    for iter in 0..4usize {
+                        let dir = TestTempDir::new(&format!("parallel-{worker}-{iter}"))?;
+                        let (repo_dir, cargo_path, log_path, json_path) =
+                            install_fake_cargo(&dir, &payload)?;
+                        let envs = base_envs(&log_path, &json_path, "ok");
+                        let mut out = Vec::new();
+                        run_with_cargo(
+                            &repo_dir,
+                            &[],
+                            None,
+                            cargo_path.as_os_str(),
+                            &envs,
+                            &mut out,
+                        )?;
+                    }
+                    Ok(())
+                }));
+            }
+            for handle in handles {
+                handle
+                    .join()
+                    .map_err(|_| "parallel fake-cargo worker thread panicked".to_owned())??;
+            }
             Ok(())
         }
     }
