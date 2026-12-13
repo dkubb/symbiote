@@ -1,8 +1,10 @@
 # Upstream `verin` Feature Requests from `symbiote`
 
 This document records concrete ergonomic and verification friction encountered
-while building the 11-crate `symbiote` workspace (434 Verus proofs, 0 errors,
-0 escapes, 0 auto-chosen triggers) with `verin` (pinned at `vs-next` `81be491`).
+while building the `symbiote` workspace with `verin` (pinned at
+`https://github.com/dkubb/verin.git` rev
+`125026ed390ff25d6d20344377719a699ed61cb8`; currently 1,054 Verus proofs across
+9 crates, 0 errors, 0 escapes, 0 auto-chosen triggers).
 
 ## 1. Support `struct`, `enum`, and `const` inside `verin::verus!`
 
