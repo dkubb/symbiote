@@ -126,3 +126,12 @@ Feature: Local CLI provider adapter for agy and codex
       Given CliWorkerPort and ConcurrentCliWorkerPort wired over scripted runners and spawners
       When Jobs fail due to non-zero process exit, spawn error, provider error, empty output, malformed output, missing assistant text, invalid response JSON, and cancellation
       Then failure_diagnostic returns the matching CliFailureClass, FailureKind, optional ProcessExit, and sanitized single-line summary for each failed Job
+
+  Rule: CLI workers enforce bounded per-job wall-clock timeouts via ClockPort
+
+    @ACLI-14
+    Scenario: CliWorkerPort and ConcurrentCliWorkerPort terminate hung subprocesses at the configured wall-clock timeout
+      Given CliWorkerPort and ConcurrentCliWorkerPort configured with a bounded CliTimeoutSecs deadline
+      When a child process exceeds the configured wall-clock deadline without completing
+      Then the worker terminates the subprocess process group and emits Failed with FailureKind::TimedOut
+      And failure_diagnostic records CliFailureClass::TimedOut and releases in-flight capacity

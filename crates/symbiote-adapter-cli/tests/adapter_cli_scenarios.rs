@@ -10,11 +10,11 @@ use std::time::{Duration, Instant};
 
 use symbiote_adapter_cli::{
     CapabilityTaskRouter, CliExecutionMode, CliFailureClass, CliFailureDiagnostic,
-    CliProviderConfig, CliTaskRoute, CliWorkerPort, CommandArgs, CommandSpec, CommandStdin,
-    ConcurrentCliWorkerPort, ExitCode, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput,
-    ProcessRunner, ProcessSpawner, ProgramName, PromptText, SpawnedProcess, StdProcessRunner,
-    StdSpawnedProcess, SyntheticOutcome, TaskRoute, TaskRouteKey, WorkingDir, build_command_spec,
-    provider_response_json_schema, render_job_prompt,
+    CliProviderConfig, CliTaskRoute, CliTimeoutSecs, CliWorkerPort, CommandArgs, CommandSpec,
+    CommandStdin, ConcurrentCliWorkerPort, ExitCode, FakeProcessRunner, ProcessError, ProcessExit,
+    ProcessOutput, ProcessRunner, ProcessSpawner, ProgramName, PromptText, SpawnedProcess,
+    StdProcessRunner, StdSpawnedProcess, SyntheticOutcome, TaskRoute, TaskRouteKey, WorkingDir,
+    build_command_spec, provider_response_json_schema, render_job_prompt,
 };
 use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, fan_out_join,
@@ -1780,4 +1780,100 @@ fn failed_stop_and_failed_wait_do_not_admit_another_physical_job() {
         });
         assert_eq!(checked, Some(()));
     }
+}
+
+/// Bound to `spec/features/adapter-cli.feature` (`@ACLI-14`).
+#[test]
+fn acli_14_cli_workers_enforce_bounded_wall_clock_timeouts() {
+    use symbiote_runtime::{WorkerPort as _, WorkerReport, WorkerRetentionState};
+
+    struct HungShell;
+    impl HungShell {
+        fn command() -> Result<CommandSpec, ProcessError> {
+            let program = ProgramName::try_new("/bin/sh")
+                .map_err(|err| ProcessError::IoFailed(err.to_string()))?;
+            let args = CommandArgs::try_new(vec!["-c".to_owned(), "sleep 30".to_owned()])
+                .map_err(|err| ProcessError::IoFailed(err.to_string()))?;
+            Ok(CommandSpec { program, args, stdin: CommandStdin::empty(), working_dir: None })
+        }
+    }
+    impl ProcessRunner for HungShell {
+        fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+            let cmd = Self::command()?;
+            StdProcessRunner::new().run(&cmd)
+        }
+
+        fn run_with_timeout(
+            &mut self,
+            _spec: &CommandSpec,
+            timeout: CliTimeoutSecs,
+        ) -> Result<ProcessOutput, ProcessError> {
+            let cmd = Self::command()?;
+            StdProcessRunner::new().run_with_timeout(&cmd, timeout)
+        }
+    }
+    impl ProcessSpawner for HungShell {
+        type Handle = StdSpawnedProcess;
+
+        fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+            let cmd = Self::command()?;
+            StdProcessRunner::new().spawn(&cmd)
+        }
+
+        fn spawn_with_timeout(
+            &mut self,
+            _spec: &CommandSpec,
+            timeout: CliTimeoutSecs,
+        ) -> Result<Self::Handle, ProcessError> {
+            let cmd = Self::command()?;
+            StdProcessRunner::new().spawn_with_timeout(&cmd, timeout)
+        }
+    }
+
+    let timeout = CliTimeoutSecs::const_new::<1>();
+    let cfg = CliProviderConfig::agy().with_timeout_secs(timeout);
+    let job = JobId::const_new::<1>();
+    let dispatched = DispatchedJob {
+        job_id: job,
+        scope: ROOT_SCOPE_ID,
+        transition: TransitionId::const_new::<1>(),
+        input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+    };
+
+    // Synchronous CliWorkerPort enforces CliTimeoutSecs on hung subprocesses.
+    let mut sync_port = CliWorkerPort::new(cfg.clone(), HungShell, Vec::new());
+    let sync_started = Instant::now();
+    assert_eq!(sync_port.dispatch(dispatched.clone()), Ok(()));
+    assert_eq!(sync_port.poll_report(), Some(WorkerReport::Started { job }));
+    assert_eq!(
+        sync_port.poll_report(),
+        Some(WorkerReport::Failed { job, reason: FailureKind::TimedOut })
+    );
+    assert!(sync_started.elapsed() < Duration::from_secs(6));
+    assert_eq!(
+        sync_port.failure_diagnostic(job).map(CliFailureDiagnostic::class),
+        Some(CliFailureClass::TimedOut)
+    );
+    assert_eq!(sync_port.retention_state(), WorkerRetentionState::Clean);
+
+    // ConcurrentCliWorkerPort enforces CliTimeoutSecs, terminates the child, and releases capacity.
+    let mut conc_port = ConcurrentCliWorkerPort::new(cfg, HungShell, Vec::new());
+    let conc_started = Instant::now();
+    assert_eq!(conc_port.dispatch(dispatched), Ok(()));
+    assert_eq!(conc_port.poll_report(), Some(WorkerReport::Started { job }));
+    let mut terminal = None;
+    while conc_started.elapsed() < Duration::from_secs(6) {
+        if let Some(report) = conc_port.poll_report() {
+            terminal = Some(report);
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(terminal, Some(WorkerReport::Failed { job, reason: FailureKind::TimedOut }));
+    assert_eq!(conc_port.in_flight_count(), 0);
+    assert_eq!(
+        conc_port.failure_diagnostic(job).map(CliFailureDiagnostic::class),
+        Some(CliFailureClass::TimedOut)
+    );
+    assert_eq!(conc_port.retention_state(), WorkerRetentionState::Clean);
 }

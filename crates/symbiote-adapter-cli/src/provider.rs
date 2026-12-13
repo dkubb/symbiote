@@ -12,7 +12,9 @@ use serde_json::Value;
 use crate::envelope::{
     parse_strict_json_value, provider_response_json_schema, serde_json_error_summary,
 };
-use crate::runner::{CommandArgs, CommandSpec, CommandStdin, ProgramName, WorkingDir};
+use crate::runner::{
+    CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ProgramName, WorkingDir,
+};
 
 /// Maximum number of additional provider-specific CLI arguments permitted in [`ExtraCliArgs`].
 pub const MAX_EXTRA_CLI_ARGS: usize = 64;
@@ -218,6 +220,9 @@ pub struct CliProviderConfig {
     /// Optional validated working directory for child process execution.
     #[serde(default)]
     pub working_dir: Option<WorkingDir>,
+    /// Bounded per-job wall-clock timeout in seconds (`1..=3_600`, default `300`).
+    #[serde(default)]
+    pub timeout_secs: CliTimeoutSecs,
 }
 
 impl CliProviderConfig {
@@ -232,6 +237,7 @@ impl CliProviderConfig {
             extra_args: ExtraCliArgs::empty(),
             model: None,
             working_dir: None,
+            timeout_secs: CliTimeoutSecs::DEFAULT,
         }
     }
 
@@ -252,6 +258,14 @@ impl CliProviderConfig {
     #[must_use]
     pub const fn with_execution_mode(mut self, execution_mode: CliExecutionMode) -> Self {
         self.execution_mode = execution_mode;
+        self
+    }
+
+    /// Override the bounded per-job wall-clock timeout for this provider configuration.
+    #[inline]
+    #[must_use]
+    pub const fn with_timeout_secs(mut self, timeout_secs: CliTimeoutSecs) -> Self {
+        self.timeout_secs = timeout_secs;
         self
     }
 }
@@ -765,6 +779,7 @@ mod tests {
 
     mod cli_provider_config {
         use super::*;
+        use crate::runner::CliTimeoutSecs;
 
         #[test]
         fn constructs_path_resolved_defaults_and_round_trips_json() {
@@ -775,14 +790,20 @@ mod tests {
             assert_eq!(agy.extra_args, ExtraCliArgs::empty());
             assert_eq!(agy.model, None);
             assert_eq!(agy.working_dir, None);
+            assert_eq!(agy.timeout_secs, CliTimeoutSecs::DEFAULT);
 
-            let agy_write = agy.clone().with_execution_mode(CliExecutionMode::WorkspaceWrite);
+            let agy_write = agy
+                .clone()
+                .with_execution_mode(CliExecutionMode::WorkspaceWrite)
+                .with_timeout_secs(CliTimeoutSecs::const_new::<45>());
             assert_eq!(agy_write.execution_mode, CliExecutionMode::WorkspaceWrite);
+            assert_eq!(agy_write.timeout_secs, CliTimeoutSecs::const_new::<45>());
 
             let codex = CliProviderConfig::codex();
             assert_eq!(codex.provider, CliProviderKind::Codex);
             assert_eq!(codex.program, ProgramName::CODEX);
             assert_eq!(codex.execution_mode, CliExecutionMode::ReadOnly);
+            assert_eq!(codex.timeout_secs, CliTimeoutSecs::DEFAULT);
             let codex_write = codex.with_execution_mode(CliExecutionMode::WorkspaceWrite);
             assert_eq!(codex_write.execution_mode, CliExecutionMode::WorkspaceWrite);
 
@@ -805,6 +826,12 @@ mod tests {
             assert!(
                 serde_json::from_str::<CliProviderConfig>(
                     r#"{"provider":"agy","program":"agy","execution_mode":"invalid"}"#
+                )
+                .is_err()
+            );
+            assert!(
+                serde_json::from_str::<CliProviderConfig>(
+                    r#"{"provider":"agy","program":"agy","timeout_secs":0}"#
                 )
                 .is_err()
             );

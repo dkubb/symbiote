@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use symbiote_atlas::PatternId;
 use symbiote_kernel::{FailureKind, JobId};
 use symbiote_runtime::{
-    DispatchedJob, SessionBinding, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
-    WorkerRetentionState, WorkerSessionError, WorkerSessionSlot,
+    ClockPort, DispatchedJob, MonotonicInstant, SessionBinding, SystemClock, WorkerError,
+    WorkerJobOwnership, WorkerPort, WorkerReport, WorkerRetentionState, WorkerSessionError,
+    WorkerSessionSlot,
 };
 
 use crate::envelope::{parse_provider_response, provider_response_openai_strict_schema};
@@ -69,6 +70,9 @@ pub enum CliFailureClass {
     /// Execution terminated due to cooperative cancellation.
     #[verin(wire = "cancelled")]
     Cancelled,
+    /// Local CLI subprocess exceeded its bounded per-job wall-clock timeout.
+    #[verin(wire = "timed_out")]
+    TimedOut,
 }
 
 impl CliFailureClass {
@@ -87,6 +91,7 @@ impl CliFailureClass {
             | Self::MissingAssistantText
             | Self::ValidationRejected => FailureKind::ValidationRejected,
             Self::Cancelled => FailureKind::Cancelled,
+            Self::TimedOut => FailureKind::TimedOut,
         }
     }
 
@@ -106,6 +111,7 @@ impl CliFailureClass {
             Self::MissingAssistantText => "local CLI provider output lacked assistant text",
             Self::ValidationRejected => "provider response failed schema validation",
             Self::Cancelled => "local CLI job cancelled",
+            Self::TimedOut => "local CLI subprocess exceeded wall-clock timeout",
         }
     }
 }
@@ -192,6 +198,7 @@ enum CliFailureKind {
     MissingAssistantText,
     ValidationRejected,
     Cancelled,
+    TimedOut,
 }
 
 impl CliFailureKind {
@@ -208,6 +215,7 @@ impl CliFailureKind {
             Self::MissingAssistantText => CliFailureClass::MissingAssistantText,
             Self::ValidationRejected => CliFailureClass::ValidationRejected,
             Self::Cancelled => CliFailureClass::Cancelled,
+            Self::TimedOut => CliFailureClass::TimedOut,
         }
     }
 }
@@ -271,6 +279,7 @@ impl CliFailureDiagnostic {
                     CliFailureClass::MissingAssistantText => CliFailureKind::MissingAssistantText,
                     CliFailureClass::ValidationRejected => CliFailureKind::ValidationRejected,
                     CliFailureClass::Cancelled => CliFailureKind::Cancelled,
+                    CliFailureClass::TimedOut => CliFailureKind::TimedOut,
                     CliFailureClass::ProcessExit => {
                         return Err(CliFailureDiagnosticError::MissingFailedProcessExit);
                     }
@@ -358,9 +367,8 @@ fn make_summary_detail(raw: &str) -> Option<CliFailureSummary> {
 fn diagnostic_from_process_error(err: &ProcessError) -> CliFailureDiagnostic {
     let kind = match err {
         ProcessError::SpawnFailed { .. } => CliFailureKind::SpawnFailed,
-        ProcessError::IoFailed(_)
-        | ProcessError::TimedOut { .. }
-        | ProcessError::NoScriptedResponse => CliFailureKind::PollFailed,
+        ProcessError::TimedOut { .. } => CliFailureKind::TimedOut,
+        ProcessError::IoFailed(_) | ProcessError::NoScriptedResponse => CliFailureKind::PollFailed,
     };
     CliFailureDiagnostic::from_kind(kind, None)
 }
@@ -816,7 +824,7 @@ impl<R: ProcessRunner> CliWorkerPort<R> {
                 }
             };
 
-        let output = match self.runner.run(&spec) {
+        let output = match self.runner.run_with_timeout(&spec, self.config.timeout_secs) {
             Ok(output) => output,
             Err(err) => {
                 let diag = diagnostic_from_process_error(&err);
@@ -921,16 +929,77 @@ impl<R: ProcessRunner> WorkerPort<String> for CliWorkerPort<R> {
     }
 }
 
+const MAX_STOPPING_KILL_ATTEMPTS: u16 = 16;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StopReason {
     Cancelled,
+    TimedOut,
     PollFailure(CliFailureDiagnostic),
+}
+
+impl StopReason {
+    fn into_confirmed_completion(self, job_id: JobId) -> CompletedCliJob {
+        match self {
+            Self::Cancelled => CompletedCliJob {
+                job_id,
+                report: WorkerReport::CancelAcknowledged { job: job_id },
+                follow_up: Some(WorkerReport::Failed {
+                    job: job_id,
+                    reason: FailureKind::Cancelled,
+                }),
+                diagnostic: Some(CliFailureDiagnostic::from_kind(CliFailureKind::Cancelled, None)),
+            },
+            Self::TimedOut => CompletedCliJob {
+                job_id,
+                report: WorkerReport::Failed { job: job_id, reason: FailureKind::TimedOut },
+                follow_up: None,
+                diagnostic: Some(CliFailureDiagnostic::from_kind(CliFailureKind::TimedOut, None)),
+            },
+            Self::PollFailure(diag) => {
+                let failure_reason = diag.reason();
+                CompletedCliJob {
+                    job_id,
+                    report: WorkerReport::Failed { job: job_id, reason: failure_reason },
+                    follow_up: None,
+                    diagnostic: Some(diag),
+                }
+            }
+        }
+    }
+
+    fn into_exhausted_completion(self, job_id: JobId) -> CompletedCliJob {
+        match self {
+            // Never fabricate CancelAcknowledged when process termination could not be confirmed.
+            Self::Cancelled => CompletedCliJob {
+                job_id,
+                report: WorkerReport::Failed { job: job_id, reason: FailureKind::CapabilityError },
+                follow_up: None,
+                diagnostic: Some(CliFailureDiagnostic::from_kind(CliFailureKind::PollFailed, None)),
+            },
+            Self::TimedOut => CompletedCliJob {
+                job_id,
+                report: WorkerReport::Failed { job: job_id, reason: FailureKind::TimedOut },
+                follow_up: None,
+                diagnostic: Some(CliFailureDiagnostic::from_kind(CliFailureKind::TimedOut, None)),
+            },
+            Self::PollFailure(diag) => {
+                let failure_reason = diag.reason();
+                CompletedCliJob {
+                    job_id,
+                    report: WorkerReport::Failed { job: job_id, reason: failure_reason },
+                    follow_up: None,
+                    diagnostic: Some(diag),
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LiveProcessState {
     Running,
-    Stopping(StopReason),
+    Stopping { reason: StopReason, attempts_remaining: u16 },
 }
 
 #[derive(Debug)]
@@ -945,92 +1014,104 @@ struct CompletedCliJob {
 struct LiveProcess<H> {
     handle: H,
     state: LiveProcessState,
+    deadline: MonotonicInstant,
     _schema_file: Option<Box<dyn core::any::Any + Send>>,
 }
 
 impl<H: SpawnedProcess> LiveProcess<H> {
-    fn poll_step(&mut self, job_id: JobId, provider: CliProviderKind) -> Option<CompletedCliJob> {
+    fn poll_step(
+        &mut self,
+        job_id: JobId,
+        provider: CliProviderKind,
+        now: MonotonicInstant,
+    ) -> Option<CompletedCliJob> {
         match &mut self.state {
-            LiveProcessState::Running => match self.handle.try_wait() {
-                Ok(Some(output)) => {
+            LiveProcessState::Running => self.poll_running(job_id, provider, now),
+            LiveProcessState::Stopping { .. } => self.poll_stopping(job_id, provider),
+        }
+    }
+
+    fn poll_running(
+        &mut self,
+        job_id: JobId,
+        provider: CliProviderKind,
+        now: MonotonicInstant,
+    ) -> Option<CompletedCliJob> {
+        match self.handle.try_wait() {
+            Ok(Some(output)) => {
+                let (report, diagnostic) = translate_cli_output(provider, job_id, &output);
+                Some(CompletedCliJob { job_id, report, follow_up: None, diagnostic })
+            }
+            Ok(None) => {
+                if !now.has_reached(self.deadline) {
+                    return None;
+                }
+                if self.handle.kill().is_ok() {
+                    Some(StopReason::TimedOut.into_confirmed_completion(job_id))
+                } else {
+                    self.state = LiveProcessState::Stopping {
+                        reason: StopReason::TimedOut,
+                        attempts_remaining: MAX_STOPPING_KILL_ATTEMPTS,
+                    };
+                    None
+                }
+            }
+            Err(err) => {
+                let is_timeout = matches!(err, ProcessError::TimedOut { .. });
+                let diag = diagnostic_from_process_error(&err);
+                if self.handle.kill().is_ok() {
+                    let reason = diag.reason();
+                    Some(CompletedCliJob {
+                        job_id,
+                        report: WorkerReport::Failed { job: job_id, reason },
+                        follow_up: None,
+                        diagnostic: Some(diag),
+                    })
+                } else {
+                    let stop_reason = if is_timeout {
+                        StopReason::TimedOut
+                    } else {
+                        StopReason::PollFailure(diag)
+                    };
+                    self.state = LiveProcessState::Stopping {
+                        reason: stop_reason,
+                        attempts_remaining: MAX_STOPPING_KILL_ATTEMPTS,
+                    };
+                    None
+                }
+            }
+        }
+    }
+
+    fn poll_stopping(
+        &mut self,
+        job_id: JobId,
+        provider: CliProviderKind,
+    ) -> Option<CompletedCliJob> {
+        let LiveProcessState::Stopping { reason, attempts_remaining } = &mut self.state else {
+            return None;
+        };
+
+        if self.handle.kill().is_ok() {
+            return Some(reason.clone().into_confirmed_completion(job_id));
+        }
+
+        if let Ok(Some(output)) = self.handle.try_wait() {
+            match reason {
+                StopReason::Cancelled => {
                     let (report, diagnostic) = translate_cli_output(provider, job_id, &output);
                     Some(CompletedCliJob { job_id, report, follow_up: None, diagnostic })
                 }
-                Ok(None) => None,
-                Err(err) => {
-                    let diag = diagnostic_from_process_error(&err);
-                    if self.handle.kill().is_ok() {
-                        let reason = diag.reason();
-                        Some(CompletedCliJob {
-                            job_id,
-                            report: WorkerReport::Failed { job: job_id, reason },
-                            follow_up: None,
-                            diagnostic: Some(diag),
-                        })
-                    } else {
-                        self.state = LiveProcessState::Stopping(StopReason::PollFailure(diag));
-                        None
-                    }
+                StopReason::TimedOut | StopReason::PollFailure(_) => {
+                    Some(reason.clone().into_confirmed_completion(job_id))
                 }
-            },
-            LiveProcessState::Stopping(reason) => {
-                if self.handle.kill().is_ok() {
-                    let done = match reason {
-                        StopReason::Cancelled => CompletedCliJob {
-                            job_id,
-                            report: WorkerReport::CancelAcknowledged { job: job_id },
-                            follow_up: Some(WorkerReport::Failed {
-                                job: job_id,
-                                reason: FailureKind::Cancelled,
-                            }),
-                            diagnostic: Some(CliFailureDiagnostic::from_kind(
-                                CliFailureKind::Cancelled,
-                                None,
-                            )),
-                        },
-                        StopReason::PollFailure(diag) => {
-                            let failure_reason = diag.reason();
-                            CompletedCliJob {
-                                job_id,
-                                report: WorkerReport::Failed {
-                                    job: job_id,
-                                    reason: failure_reason,
-                                },
-                                follow_up: None,
-                                diagnostic: Some(diag.clone()),
-                            }
-                        }
-                    };
-                    Some(done)
-                } else {
-                    match self.handle.try_wait() {
-                        Ok(Some(output)) => match reason {
-                            StopReason::Cancelled => {
-                                let (report, diagnostic) =
-                                    translate_cli_output(provider, job_id, &output);
-                                Some(CompletedCliJob {
-                                    job_id,
-                                    report,
-                                    follow_up: None,
-                                    diagnostic,
-                                })
-                            }
-                            StopReason::PollFailure(diag) => {
-                                let failure_reason = diag.reason();
-                                Some(CompletedCliJob {
-                                    job_id,
-                                    report: WorkerReport::Failed {
-                                        job: job_id,
-                                        reason: failure_reason,
-                                    },
-                                    follow_up: None,
-                                    diagnostic: Some(diag.clone()),
-                                })
-                            }
-                        },
-                        Ok(None) | Err(_) => None,
-                    }
-                }
+            }
+        } else {
+            *attempts_remaining = attempts_remaining.saturating_sub(1);
+            if *attempts_remaining == 0 {
+                Some(reason.clone().into_exhausted_completion(job_id))
+            } else {
+                None
             }
         }
     }
@@ -1043,25 +1124,25 @@ enum InFlightCliJob<H> {
 }
 
 /// Non-blocking [`WorkerPort`] adapter executing atomic `Job`s concurrently
-/// through an injectable [`ProcessSpawner`].
+/// through an injectable [`ProcessSpawner`] and monotonic [`ClockPort`].
 ///
 /// [`WorkerPort::dispatch`] queues `Started` and starts background execution
 /// immediately without waiting for completion. [`WorkerPort::poll_report`]
-/// drains queued lifecycle reports and polls active handles via
-/// [`SpawnedProcess::try_wait`] without blocking, returning `None` while all
-/// spawned processes remain active so `Coordinator` can admit parallel work up
-/// to `Capacity(N)` or report `TickOutcome::Blocked`.
-/// [`WorkerPort::send_cancel`] terminates the active handle via
-/// [`SpawnedProcess::kill`]. When termination succeeds it removes the job and
-/// queues `CancelAcknowledged` followed by `Failed(Cancelled)`. When
-/// termination returns an error it keeps the job tracked in flight without
-/// fabricating cancellation reports and retries [`SpawnedProcess::kill`] on
-/// subsequent [`WorkerPort::poll_report`] calls until termination succeeds or
-/// the process finishes naturally.
+/// drains queued lifecycle reports, enforces per-job wall-clock deadlines via
+/// [`ClockPort`], and polls active handles via [`SpawnedProcess::try_wait`]
+/// without blocking, returning `None` while all spawned processes remain active
+/// so `Coordinator` can admit parallel work up to `Capacity(N)` or report
+/// `TickOutcome::Blocked`. [`WorkerPort::send_cancel`] terminates the active
+/// handle via [`SpawnedProcess::kill`]. When termination succeeds it removes
+/// the job and queues `CancelAcknowledged` followed by `Failed(Cancelled)`.
+/// When termination returns an error it keeps the job tracked in flight without
+/// fabricating cancellation reports and retries [`SpawnedProcess::kill`] up to
+/// a bounded retry ceiling on subsequent [`WorkerPort::poll_report`] calls.
 #[derive(Debug)]
-pub struct ConcurrentCliWorkerPort<S: ProcessSpawner> {
+pub struct ConcurrentCliWorkerPort<S: ProcessSpawner, C = SystemClock> {
     config: CliProviderConfig,
     spawner: S,
+    clock: C,
     catalog_ids: Vec<PatternId>,
     task_router: CapabilityTaskRouter,
     session: WorkerSessionSlot,
@@ -1071,13 +1152,15 @@ pub struct ConcurrentCliWorkerPort<S: ProcessSpawner> {
     failure_diagnostics: FailureDiagnosticCache,
 }
 
-impl<S: ProcessSpawner> ConcurrentCliWorkerPort<S> {
-    /// Construct a [`ConcurrentCliWorkerPort`] with provider configuration, spawner, and catalog IDs.
+impl<S: ProcessSpawner> ConcurrentCliWorkerPort<S, SystemClock> {
+    /// Construct a [`ConcurrentCliWorkerPort`] with provider configuration,
+    /// spawner, catalog IDs, and the real-OS [`SystemClock`].
     #[must_use]
     pub const fn new(config: CliProviderConfig, spawner: S, catalog_ids: Vec<PatternId>) -> Self {
         Self {
             config,
             spawner,
+            clock: SystemClock::new(),
             catalog_ids,
             task_router: CapabilityTaskRouter::new(),
             session: WorkerSessionSlot::new(),
@@ -1086,6 +1169,32 @@ impl<S: ProcessSpawner> ConcurrentCliWorkerPort<S> {
             unacked_report: None,
             failure_diagnostics: FailureDiagnosticCache::new(),
         }
+    }
+}
+
+impl<S: ProcessSpawner, C> ConcurrentCliWorkerPort<S, C> {
+    /// Replace the [`ClockPort`] driving per-job wall-clock deadlines.
+    #[must_use]
+    pub fn with_clock<C2: ClockPort>(self, clock: C2) -> ConcurrentCliWorkerPort<S, C2> {
+        ConcurrentCliWorkerPort {
+            config: self.config,
+            spawner: self.spawner,
+            clock,
+            catalog_ids: self.catalog_ids,
+            task_router: self.task_router,
+            session: self.session,
+            in_flight: self.in_flight,
+            reports: self.reports,
+            unacked_report: self.unacked_report,
+            failure_diagnostics: self.failure_diagnostics,
+        }
+    }
+
+    /// Borrow the active [`ClockPort`].
+    #[inline]
+    #[must_use]
+    pub const fn clock(&self) -> &C {
+        &self.clock
     }
 
     /// Attach a per-capability [`CapabilityTaskRouter`] to this worker port.
@@ -1157,7 +1266,9 @@ impl<S: ProcessSpawner> ConcurrentCliWorkerPort<S> {
     }
 }
 
-impl<R: ProcessRunner + Clone + Send + 'static> ConcurrentCliWorkerPort<ThreadedProcessSpawner<R>> {
+impl<R: ProcessRunner + Clone + Send + 'static>
+    ConcurrentCliWorkerPort<ThreadedProcessSpawner<R>, SystemClock>
+{
     /// Construct a [`ConcurrentCliWorkerPort`] wrapping a cloneable [`ProcessRunner`]
     /// in a [`ThreadedProcessSpawner`].
     #[must_use]
@@ -1170,7 +1281,7 @@ impl<R: ProcessRunner + Clone + Send + 'static> ConcurrentCliWorkerPort<Threaded
     }
 }
 
-impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
+impl<S: ProcessSpawner, C: ClockPort> WorkerPort<String> for ConcurrentCliWorkerPort<S, C> {
     fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
         if self.in_flight.contains_key(&job.job_id) {
             return Err(WorkerError::DispatchRejected(format!(
@@ -1183,13 +1294,18 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
             match prepare_cli_job(&self.config, &self.catalog_ids, &self.task_router, &job) {
                 Ok(PreparedCliJob::Synthetic(outcome)) => InFlightCliJob::Synthetic(outcome),
                 Ok(PreparedCliJob::Command { spec, schema_file }) => {
-                    match self.spawner.spawn(&spec) {
+                    match self.spawner.spawn_with_timeout(&spec, self.config.timeout_secs) {
                         Ok(mut handle) => {
                             let retained_schema =
                                 schema_file.and_then(|file| handle.retain_resource(Box::new(file)));
+                            let deadline = self
+                                .clock
+                                .now()
+                                .saturating_add_millis(self.config.timeout_secs.as_millis());
                             InFlightCliJob::Process(LiveProcess {
                                 handle,
                                 state: LiveProcessState::Running,
+                                deadline,
                                 _schema_file: retained_schema,
                             })
                         }
@@ -1221,12 +1337,25 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
             return;
         };
         if let InFlightCliJob::Process(live) = in_flight_job {
-            if matches!(live.state, LiveProcessState::Stopping(StopReason::PollFailure(_))) {
-                return;
-            }
-            if live.handle.kill().is_err() {
-                live.state = LiveProcessState::Stopping(StopReason::Cancelled);
-                return;
+            match live.state {
+                LiveProcessState::Stopping {
+                    reason: StopReason::PollFailure(_) | StopReason::TimedOut,
+                    ..
+                } => return,
+                LiveProcessState::Stopping { reason: StopReason::Cancelled, .. } => {
+                    if live.handle.kill().is_err() {
+                        return;
+                    }
+                }
+                LiveProcessState::Running => {
+                    if live.handle.kill().is_err() {
+                        live.state = LiveProcessState::Stopping {
+                            reason: StopReason::Cancelled,
+                            attempts_remaining: MAX_STOPPING_KILL_ATTEMPTS,
+                        };
+                        return;
+                    }
+                }
             }
         }
         drop(self.in_flight.remove(&job));
@@ -1244,6 +1373,7 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
             return Some(report);
         }
 
+        let now = self.clock.now();
         let mut completed: Option<(JobId, CompletedCliJob)> = None;
         for (&job_id, in_flight_job) in &mut self.in_flight {
             let maybe_done = match in_flight_job {
@@ -1253,7 +1383,7 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
                     follow_up: None,
                     diagnostic: None,
                 }),
-                InFlightCliJob::Process(live) => live.poll_step(job_id, self.config.provider),
+                InFlightCliJob::Process(live) => live.poll_step(job_id, self.config.provider, now),
             };
             if let Some(done) = maybe_done {
                 completed = Some((job_id, done));
@@ -1334,12 +1464,13 @@ mod tests {
     use symbiote_kernel::{CapabilityId, FailureKind, JobId, ROOT_SCOPE_ID, ScopeInstanceId};
     use symbiote_petri::{GuardTag, TransitionId};
     use symbiote_runtime::{
-        DispatchedJob, ExpansionProposal, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
+        ClockPort, DispatchedJob, ExpansionProposal, ManualClock, MonotonicInstant, WorkerError,
+        WorkerJobOwnership, WorkerPort, WorkerReport,
     };
 
     use super::{
         CliFailureClass, CliFailureDiagnostic, CliFailureSummary, CliWorkerPort,
-        ConcurrentCliWorkerPort, MAX_FAILURE_SUMMARY_BYTES,
+        ConcurrentCliWorkerPort, MAX_FAILURE_SUMMARY_BYTES, MAX_STOPPING_KILL_ATTEMPTS,
     };
     use crate::provider::{CliProviderConfig, CliProviderKind, PromptText};
     use crate::routing::{
@@ -1347,8 +1478,8 @@ mod tests {
         UnroutedJobPolicy,
     };
     use crate::runner::{
-        CommandSpec, ExitCode, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput,
-        ProcessRunner, ProcessSpawner, SpawnedProcess, WorkingDir,
+        CliTimeoutSecs, CommandSpec, ExitCode, FakeProcessRunner, ProcessError, ProcessExit,
+        ProcessOutput, ProcessRunner, ProcessSpawner, SpawnedProcess, WorkingDir,
     };
 
     mod cli_failure_class {
@@ -1358,7 +1489,7 @@ mod tests {
 
         #[test]
         fn round_trips_closed_set_failure_kind_and_default_summaries() {
-            assert_eq!(CliFailureClass::members().len(), 11);
+            assert_eq!(CliFailureClass::members().len(), 12);
             for (idx, &class) in CliFailureClass::members().iter().enumerate() {
                 assert_eq!(class.index(), idx);
                 assert_eq!(*class.refined_index().as_inner(), idx);
@@ -1402,7 +1533,8 @@ mod tests {
                 FailureKind::ValidationRejected
             );
             assert_eq!(CliFailureClass::Cancelled.failure_kind(), FailureKind::Cancelled);
-            assert_eq!(CliFailureClass::verus_from_index(11), None);
+            assert_eq!(CliFailureClass::TimedOut.failure_kind(), FailureKind::TimedOut);
+            assert_eq!(CliFailureClass::verus_from_index(12), None);
             assert!(CliFailureClass::parse("unknown").is_err());
         }
     }
@@ -3740,6 +3872,155 @@ mod tests {
             assert_eq!(conc_port.poll_report(), None);
             assert!(conc_port.failure_diagnostic(j2).is_some());
             assert_eq!(conc_port.retention_state(), symbiote_runtime::WorkerRetentionState::Clean);
+        }
+
+        #[test]
+        fn sync_and_concurrent_ports_report_timed_out_class_and_kill_at_deadline() {
+            let timeout = CliTimeoutSecs::const_new::<2>();
+
+            // Sync port maps ProcessError::TimedOut to FailureKind::TimedOut + CliFailureClass::TimedOut.
+            let mut runner = FakeProcessRunner::new();
+            runner.push_error(ProcessError::TimedOut { timeout });
+            let mut sync_port = CliWorkerPort::new(
+                CliProviderConfig::agy().with_timeout_secs(timeout),
+                runner,
+                Vec::new(),
+            );
+            let j1 = JobId::const_new::<1>();
+            assert_eq!(
+                sync_port.dispatch(make_job(j1, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(sync_port.poll_report(), Some(WorkerReport::Started { job: j1 }));
+            assert_eq!(
+                sync_port.poll_report(),
+                Some(WorkerReport::Failed { job: j1, reason: FailureKind::TimedOut })
+            );
+            assert_eq!(
+                sync_port.failure_diagnostic(j1).map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::TimedOut)
+            );
+
+            // Concurrent port enforces wall-clock deadline deterministically via ManualClock.
+            let clock = Arc::new(ManualClock::new());
+            let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut spawner = ScriptedSpawner::default();
+            spawner.next.push_back(Ok(ScriptedHandle::new(None, Arc::clone(&killed))));
+            let mut conc_port = ConcurrentCliWorkerPort::new(
+                CliProviderConfig::agy().with_timeout_secs(timeout),
+                spawner,
+                Vec::new(),
+            )
+            .with_clock(Arc::clone(&clock));
+            assert_eq!(conc_port.clock().now(), MonotonicInstant::ZERO);
+
+            let j2 = JobId::const_new::<2>();
+            assert_eq!(
+                conc_port.dispatch(make_job(j2, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(conc_port.poll_report(), Some(WorkerReport::Started { job: j2 }));
+
+            assert_eq!(clock.advance_millis(1_999), MonotonicInstant::from_millis(1_999));
+            assert_eq!(conc_port.poll_report(), None);
+            assert!(!killed.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(conc_port.in_flight_count(), 1);
+
+            assert_eq!(clock.advance_millis(1), MonotonicInstant::from_millis(2_000));
+            assert_eq!(
+                conc_port.poll_report(),
+                Some(WorkerReport::Failed { job: j2, reason: FailureKind::TimedOut })
+            );
+            assert!(killed.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(conc_port.in_flight_count(), 0);
+            assert_eq!(
+                conc_port.failure_diagnostic(j2).map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::TimedOut)
+            );
+        }
+
+        #[test]
+        fn send_cancel_does_not_overwrite_stopping_timed_out_state() {
+            let timeout = CliTimeoutSecs::const_new::<1>();
+            let clock = Arc::new(ManualClock::new());
+            let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut handle = ScriptedHandle::new(None, Arc::clone(&killed));
+            handle.kill_results.push_back(Err(ProcessError::IoFailed("EPERM".to_owned())));
+            handle.kill_results.push_back(Ok(()));
+
+            let mut spawner = ScriptedSpawner::default();
+            spawner.next.push_back(Ok(handle));
+            let mut port = ConcurrentCliWorkerPort::new(
+                CliProviderConfig::agy().with_timeout_secs(timeout),
+                spawner,
+                Vec::new(),
+            )
+            .with_clock(Arc::clone(&clock));
+
+            let job = JobId::const_new::<1>();
+            assert_eq!(
+                port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+
+            // Timeout fires and initial kill fails -> Stopping(TimedOut).
+            assert_eq!(clock.advance_millis(1_000), MonotonicInstant::from_millis(1_000));
+            assert_eq!(port.poll_report(), None);
+            assert_eq!(port.in_flight_count(), 1);
+
+            // Late cancel MUST NOT overwrite Stopping(TimedOut) with Cancelled.
+            port.send_cancel(job);
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job, reason: FailureKind::TimedOut })
+            );
+            assert_eq!(port.poll_report(), None);
+            assert!(killed.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(
+                port.failure_diagnostic(job).map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::TimedOut)
+            );
+        }
+
+        #[test]
+        fn stopping_state_kill_retries_are_bounded_and_never_fabricate_cancel_ack() {
+            // Persistent kill failure on cancel retires after MAX_STOPPING_KILL_ATTEMPTS
+            // without ever emitting CancelAcknowledged.
+            let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut handle = ScriptedHandle::new(None, Arc::clone(&killed));
+            for _ in 0..usize::from(MAX_STOPPING_KILL_ATTEMPTS) + 4 {
+                handle.kill_results.push_back(Err(ProcessError::IoFailed("EPERM".to_owned())));
+            }
+            let mut spawner = ScriptedSpawner::default();
+            spawner.next.push_back(Ok(handle));
+            let mut port =
+                ConcurrentCliWorkerPort::new(CliProviderConfig::agy(), spawner, Vec::new());
+
+            let job = JobId::const_new::<1>();
+            assert_eq!(
+                port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+
+            port.send_cancel(job);
+            for _ in 1..MAX_STOPPING_KILL_ATTEMPTS {
+                assert_eq!(port.poll_report(), None);
+                assert_eq!(port.in_flight_count(), 1);
+            }
+            // Repeated send_cancel while Stopping must not reset attempts_remaining.
+            port.send_cancel(job);
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job, reason: FailureKind::CapabilityError })
+            );
+            assert_eq!(port.poll_report(), None);
+            assert_eq!(port.in_flight_count(), 0);
+            assert_eq!(
+                port.failure_diagnostic(job).map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::PollFailed)
+            );
         }
     }
 }
