@@ -15,7 +15,7 @@ path = "src/main.rs"
 
 [[bin]]
 name = "symbiote"
-path = "src/main.rs"
+path = "src/bin/symbiote.rs"
 
 [dependencies]
 clap                 = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }

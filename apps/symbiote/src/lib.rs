@@ -7,11 +7,14 @@
 #![forbid(unsafe_code)]
 
 mod cli;
+mod entry;
 mod format;
 mod plan_runner;
 mod reconcile;
 mod session;
 mod status;
+
+pub use crate::entry::run_main;
 
 use core::time::Duration;
 use std::sync::atomic::AtomicBool;
