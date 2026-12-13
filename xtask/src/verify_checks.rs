@@ -6977,25 +6977,59 @@ runs:
         }
         dir.write("crates/symbiote-petri/Cargo.toml", crate_ok)?;
 
-        // Legacy marker in root Cargo.toml or short/branch rev must fail.
-        for bad_root in [
-            format!(
-                "[workspace]\nexclude = [\"xtask\", \".tools/verin-pin\"]\n[workspace.dependencies]\nverin = {{ git = \"https://github.com/dkubb/verin.git\", rev = \"{REV}\", default-features = false }}\n"
+        // Legacy marker in root Cargo.toml or branch/default-features violations must fail
+        // with their specific diagnostic rather than an incidental mismatch.
+        for (bad_root, expected_err) in [
+            (
+                format!(
+                    "[workspace]\nmembers = [\"crates/*\", \"apps/*\"]\nexclude = [\"xtask\", \".tools/verin-pin\"]\n[workspace.dependencies]\nverin = {{ git = \"https://github.com/dkubb/verin.git\", rev = \"{REV}\", default-features = false }}\n"
+                ),
+                "forbidden legacy path marker",
             ),
-            "[workspace.dependencies]\nverin = { git = \"https://github.com/dkubb/verin.git\", rev = \"125026e\", default-features = false }\n".to_owned(),
-            format!(
-                "[workspace.dependencies]\nverin = {{ git = \"https://github.com/dkubb/verin.git\", rev = \"{REV}\", branch = \"main\", default-features = false }}\n"
+            (
+                format!(
+                    "[workspace]\nmembers = [\"crates/*\", \"apps/*\"]\n[workspace.dependencies]\nverin = {{ git = \"https://github.com/dkubb/verin.git\", rev = \"{REV}\", branch = \"main\", default-features = false }}\n"
+                ),
+                "must not set `branch`",
             ),
-            format!(
-                "[workspace.dependencies]\nverin = {{ git = \"https://github.com/dkubb/verin.git\", rev = \"{REV}\" }}\n"
+            (
+                format!(
+                    "[workspace]\nmembers = [\"crates/*\", \"apps/*\"]\n[workspace.dependencies]\nverin = {{ git = \"https://github.com/dkubb/verin.git\", rev = \"{REV}\" }}\n"
+                ),
+                "default-features = false",
             ),
         ] {
             dir.write("Cargo.toml", &bad_root)?;
+            let err = super::check_verin_pin_parity(&dir.path)
+                .err()
+                .ok_or_else(|| format!("expected failure for root manifest:\n{bad_root}"))?;
             assert!(
-                super::check_verin_pin_parity(&dir.path).is_err(),
-                "expected failure for root manifest:\n{bad_root}"
+                err.contains(expected_err),
+                "expected error containing `{expected_err}` for root manifest:\n{bad_root}\ngot: {err}"
             );
         }
+
+        // Short SHA must fail specifically on 40-char SHA validation even when root,
+        // xtask, and docs all agree on the same short SHA.
+        dir.write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\", \"apps/*\"]\n[workspace.dependencies]\nverin = { git = \"https://github.com/dkubb/verin.git\", rev = \"125026e\", default-features = false }\n",
+        )?;
+        dir.write(
+            "xtask/Cargo.toml",
+            "[package]\nname = \"xtask\"\n[dependencies]\nverin = { git = \"https://github.com/dkubb/verin.git\", rev = \"125026e\", default-features = false }\n",
+        )?;
+        dir.write(
+            "docs/verification.md",
+            "# Verification\n\n- `https://github.com/dkubb/verin.git` rev `125026e`\n",
+        )?;
+        let short_err = super::check_verin_pin_parity(&dir.path)
+            .err()
+            .ok_or_else(|| "expected short SHA to fail 40-char validation".to_owned())?;
+        assert!(
+            short_err.contains("must be a 40-char lowercase git SHA"),
+            "expected 40-char SHA validation error, got: {short_err}"
+        );
 
         Ok(())
     }
