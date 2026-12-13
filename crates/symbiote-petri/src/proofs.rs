@@ -656,7 +656,7 @@ verin::verus! {
             existing@.len() + count <= max_id as int ==> out@.len() == count,
             spec_fresh_ids(out@, existing@, max_id),
     {
-        let mut fresh = Vec::with_capacity(count);
+        let mut fresh = Vec::with_capacity(count.min(usize::from(max_id)));
         collect_fresh_u16_in_range(existing, 1, max_id, count, max_id, &mut fresh);
         proof {
             lemma_fresh_count_lower_bound(existing@, 1, max_id as int);
@@ -891,5 +891,9 @@ mod tests {
         // When capacity is exhausted in a small domain, allocator returns all remaining fresh IDs.
         let saturated = allocate_fresh_u16_ids(&[1, 3], 5, 4);
         assert_eq!(saturated, alloc::vec![2, 4]);
+
+        // Huge requested counts clamp initial reservation to `max_id` instead of OOM panicking.
+        assert_eq!(allocate_fresh_u16_ids(&[1], usize::MAX, 1), alloc::vec::Vec::<u16>::new());
+        assert_eq!(allocate_fresh_u16_ids(&[], usize::MAX, 3), alloc::vec![1, 2, 3]);
     }
 }
