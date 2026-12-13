@@ -795,14 +795,15 @@ tasks:
 - id: T-BUG-PROVIDER-SCHEMA-CODEX
   title: Fix null wire metadata, Petri schema array bounds, YAML round-trip quoting, and DNS host limits
   description: 'Codex Trailing Review Pass 16 follow-up on T-BUG-PROVIDER-SCHEMA-AND-URL: (1) reject explicit JSON null for message role/status/content in symbiote-adapter-llm/gateway.rs instead of mapping null to None/empty Vec; (2) add minItems/maxItems bounds (1..=64 ports, 2..=256 places, 1..=256 transitions) to RawTransition and RawPetriNet JSON schemas in symbiote-petri/src/net.rs so empty inputs:[] fails schema validation as well as parsing; (3) fix differential schema validator in symbiote-adapter-cli/src/envelope.rs to check u64 > i64::MAX against maximum/minimum and handle JSON Schema integer floats (1.0), plus align PatternId whitespace trimming / 64-65 byte boundary coverage; (4) quote YAML null-like tokens (null/Null/NULL/~) and double-quote decoded Unicode line separators (U+0085/U+2028/U+2029) in symbiote-sim/src/plan_chaos.rs YAML renderer so TaskGraph round-trip equality holds; (5) enforce RFC 1035 DNS label (<=63) and total hostname (<=253) limits in symbiote-adapter-llm/config.rs EndpointUrl.'
-  status: active
+  status: completed
   assignee: antigravity:worker-provider-schema-codex
   depends_on:
   - T-BUG-PROVIDER-SCHEMA-AND-URL
   git_branch: dkubb/fix/provider-schema-codex
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-provider-schema-codex
   git_base_revision: 746e563d2784b220aa2802d1f6214f0d83299294
-  git_head_revision: 746e563d2784b220aa2802d1f6214f0d83299294
+  git_head_revision: 0864cb5721e80a25216a0fa36f1f3181c38f69a1
+  evidence: 'HEAD 0864cb5721e80a25216a0fa36f1f3181c38f69a1: 7 atomic commits rejecting explicit JSON null on OutputItemDto::Message, enforcing RFC 1035 DNS label/host bounds on EndpointUrl, fixing serde-only GuardTag test gate + object-only RawPattern decoding in symbiote-atlas, fixing u64/float schema validator + PatternId whitespace parity in envelope.rs, pinning PetriNet/Transition schema array bounds to constructor constants, and quoting null-like/Unicode-separator scalars in plan_chaos YAML rendering. cargo xtask ci, verus, deny, primitive-audit PASS with 0 missed prod lines.'
 - id: T-BUG-RESUME-BASE-PATH
   title: Pin canonical execution base directory on run-plan resume and fix CLI diagnostics
   description: 'Astra Deep Audit High #2 + CLI diagnostics + Verin-Comparison Ledger + Codex Pass 13: (1) canonicalize/pin the execution base directory before route creation and plan_bindings.json comparison so resuming a relative plan.yaml from a different working directory fails closed instead of running tasks in the wrong workspace, AND ensure unmatched/spliced CLI jobs never inherit an arbitrary process CWD under WorkspaceWrite (pin to canonical base dir or fail closed); (2) fix the symbiote run stuck diagnostic wording when root exited with an active side branch; (3) stop echoing dummy inline secret values in CLI parse error messages and stop echoing raw rejected provider payload content into stderr NDJSON diagnostics; (4) fix JobFailed fallback telemetry wording so pre-dispatch ValidationRejected (e.g. context join overflow) is not mislabeled as output validation failure; (5) replace panicking println!/eprintln! in apps/symbiote/src/main.rs with fallible writes and explicit broken-pipe exit policy.'
