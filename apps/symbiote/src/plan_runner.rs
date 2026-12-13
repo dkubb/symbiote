@@ -25,8 +25,9 @@ use symbiote_kernel::{
 };
 use symbiote_petri::{GuardTag, TransitionId};
 use symbiote_plan::{
-    CompiledPlan, MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, MAX_PLAN_YAML_BYTES, PlanStepKind,
-    PlanYaml, TaskBinding, TaskBranch, TaskId, TaskStatus, TaskTitle, parse_plan_yaml,
+    BoundTask, CAP_PLAN_FORK, CAP_PLAN_JOIN, CompiledPlan, MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS,
+    MAX_PLAN_YAML_BYTES, PlanStepKind, PlanYaml, TaskBinding, TaskBindingBody, TaskBranch, TaskId,
+    TaskStatus, TaskTitle, parse_plan_yaml,
 };
 use symbiote_runtime::{
     ContextStoreSink, Coordinator, DeterministicEnv, EventLogStore, InMemoryEventLogStore,
@@ -202,26 +203,119 @@ impl Deref for TaskDependencyList {
 }
 
 /// Observable summary of one compiled `Transition` binding inside a `CompiledPlan`.
+///
+/// Role determines field presence by construction: `PlanFork` carries zero
+/// task metadata or prerequisites, `PlanJoin` carries only its joined leaf
+/// prerequisites, and `Task` carries required `TaskId`, `TaskTitle`,
+/// `TaskStatus`, and resolved `WorkingDir` plus optional `TaskBranch`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompiledStepSummary {
-    /// Deterministic [`CapabilityId`] bound to this `Transition`.
-    pub capability_id: CapabilityId,
-    /// `TransitionId` inside the compiled `WorkflowNet`.
-    pub transition_id: TransitionId,
-    /// Closed [`PlanStepKind`] classification (`PlanFork`, `Task`, or `PlanJoin`).
-    pub kind: PlanStepKind,
-    /// Bound [`TaskId`] for `PlanStepKind::Task`, or `None` for synthetic transitions.
-    pub task_id: Option<TaskId>,
-    /// Bound [`TaskTitle`] for `PlanStepKind::Task`, or `None` for synthetic transitions.
-    pub title: Option<TaskTitle>,
-    /// Bound [`TaskStatus`] for `PlanStepKind::Task`, or `None` for synthetic transitions.
-    pub status: Option<TaskStatus>,
-    /// In-subgraph prerequisite [`TaskId`]s in declared port order.
-    pub depends_on: TaskDependencyList,
-    /// Optional Git branch associated with this `PlanTask`.
-    pub git_branch: Option<TaskBranch>,
-    /// Resolved [`WorkingDir`] for `PlanStepKind::Task`, or `None` for synthetic transitions.
-    pub working_dir: Option<WorkingDir>,
+pub enum CompiledStepSummary {
+    /// Synthetic multi-root `PlanFork` step (`CAP_PLAN_FORK`).
+    PlanFork {
+        /// `TransitionId` inside the compiled `WorkflowNet`.
+        transition_id: TransitionId,
+    },
+    /// Real compiled `PlanTask` step with resolved execution directory.
+    Task {
+        /// Deterministic [`CapabilityId`] bound to this `Transition`.
+        capability_id: CapabilityId,
+        /// `TransitionId` inside the compiled `WorkflowNet`.
+        transition_id: TransitionId,
+        /// Bound [`TaskId`].
+        task_id: TaskId,
+        /// Bound [`TaskTitle`].
+        title: TaskTitle,
+        /// Bound [`TaskStatus`].
+        status: TaskStatus,
+        /// In-subgraph prerequisite [`TaskId`]s in declared port order.
+        depends_on: TaskDependencyList,
+        /// Optional Git branch associated with this `PlanTask`.
+        git_branch: Option<TaskBranch>,
+        /// Resolved [`WorkingDir`] for executing this `PlanTask`.
+        working_dir: WorkingDir,
+    },
+    /// Synthetic multi-leaf `PlanJoin` step (`CAP_PLAN_JOIN`).
+    PlanJoin {
+        /// `TransitionId` inside the compiled `WorkflowNet`.
+        transition_id: TransitionId,
+        /// Joined leaf [`TaskId`]s in canonical compiler port order.
+        depends_on: TaskDependencyList,
+    },
+}
+
+impl CompiledStepSummary {
+    /// Return the deterministic [`CapabilityId`] bound to this step.
+    #[inline]
+    #[must_use]
+    pub const fn capability_id(&self) -> CapabilityId {
+        match self {
+            Self::PlanFork { .. } => CAP_PLAN_FORK,
+            Self::Task { capability_id, .. } => *capability_id,
+            Self::PlanJoin { .. } => CAP_PLAN_JOIN,
+        }
+    }
+
+    /// Return the [`TransitionId`] inside the compiled `WorkflowNet`.
+    #[inline]
+    #[must_use]
+    pub const fn transition_id(&self) -> TransitionId {
+        match self {
+            Self::PlanFork { transition_id }
+            | Self::Task { transition_id, .. }
+            | Self::PlanJoin { transition_id, .. } => *transition_id,
+        }
+    }
+
+    /// Return the closed [`PlanStepKind`] classification of this step.
+    #[inline]
+    #[must_use]
+    pub const fn kind(&self) -> PlanStepKind {
+        match self {
+            Self::PlanFork { .. } => PlanStepKind::PlanFork,
+            Self::Task { .. } => PlanStepKind::Task,
+            Self::PlanJoin { .. } => PlanStepKind::PlanJoin,
+        }
+    }
+
+    /// Return the bound [`TaskId`] for `Task`, or `None` for synthetic steps.
+    #[inline]
+    #[must_use]
+    pub const fn task_id(&self) -> Option<&TaskId> {
+        match self {
+            Self::Task { task_id, .. } => Some(task_id),
+            Self::PlanFork { .. } | Self::PlanJoin { .. } => None,
+        }
+    }
+
+    /// Return the bound [`TaskTitle`] for `Task`, or `None` for synthetic steps.
+    #[inline]
+    #[must_use]
+    pub const fn title(&self) -> Option<&TaskTitle> {
+        match self {
+            Self::Task { title, .. } => Some(title),
+            Self::PlanFork { .. } | Self::PlanJoin { .. } => None,
+        }
+    }
+
+    /// Return the optional Git [`TaskBranch`] for `Task`, or `None` for synthetic steps.
+    #[inline]
+    #[must_use]
+    pub const fn git_branch(&self) -> Option<&TaskBranch> {
+        match self {
+            Self::Task { git_branch, .. } => git_branch.as_ref(),
+            Self::PlanFork { .. } | Self::PlanJoin { .. } => None,
+        }
+    }
+
+    /// Return the resolved [`WorkingDir`] for `Task`, or `None` for synthetic steps.
+    #[inline]
+    #[must_use]
+    pub const fn working_dir(&self) -> Option<&WorkingDir> {
+        match self {
+            Self::Task { working_dir, .. } => Some(working_dir),
+            Self::PlanFork { .. } | Self::PlanJoin { .. } => None,
+        }
+    }
 }
 
 /// Bounded collection of [`CompiledStepSummary`] entries (`0..=MAX_COMPILED_STEPS`).
@@ -458,11 +552,11 @@ fn fallback_plan_working_dir(
 }
 
 fn resolve_task_working_dir(
-    binding: &TaskBinding,
+    task: &BoundTask,
     fallback_dir: &WorkingDir,
     mode: ExecutionMode,
 ) -> Result<WorkingDir, AppError> {
-    let Some(worktree) = binding.git_worktree_path() else {
+    let Some(worktree) = task.git_worktree_path() else {
         return Ok(fallback_dir.clone());
     };
     let raw_path = Path::new(worktree.as_str());
@@ -473,7 +567,7 @@ fn resolve_task_working_dir(
     };
     let resolved_path = if mode == ExecutionMode::Execute {
         if !joined.is_dir() {
-            let task_label = binding.task_id().map_or("unknown", TaskId::as_str);
+            let task_label = task.task_id().as_str();
             return Err(AppError::InvalidConfig {
                 field: "git_worktree_path",
                 detail: format!(
@@ -504,22 +598,22 @@ fn resolve_task_working_dir(
     })
 }
 
-fn render_task_instructions(binding: &TaskBinding) -> Result<PromptText, AppError> {
-    let task_id = binding.task_id().map_or("unknown", TaskId::as_str);
-    let title = binding.title().map_or("Untitled task", TaskTitle::as_str);
+fn render_task_instructions(task: &BoundTask) -> Result<PromptText, AppError> {
+    let task_id = task.task_id().as_str();
+    let title = task.title().as_str();
     let mut text = String::new();
     let _ = writeln!(text, "Execute Symbiote plan task `{task_id}`.");
     let _ = writeln!(text, "Title: {title}");
-    if let Some(description) = binding.description() {
+    if let Some(description) = task.description() {
         let _ = writeln!(text, "Description: {}", description.as_str());
     }
-    if binding.depends_on().is_empty() {
+    if task.depends_on().is_empty() {
         let _ = writeln!(text, "Depends on: none");
     } else {
-        let deps: Vec<&str> = binding.depends_on().iter().map(TaskId::as_str).collect();
+        let deps: Vec<&str> = task.depends_on().iter().map(TaskId::as_str).collect();
         let _ = writeln!(text, "Depends on: {}", deps.join(", "));
     }
-    if let Some(branch) = binding.git_branch() {
+    if let Some(branch) = task.git_branch() {
         let _ = writeln!(text, "Git branch: {}", branch.as_str());
     }
     let _ = write!(
@@ -541,46 +635,60 @@ fn build_plan_router_with_base(
 
     for binding in compiled.bindings().values() {
         let route_key = TaskRouteKey::root(binding.transition_id(), binding.capability_id());
-        let working_dir =
-            match binding.kind() {
-                PlanStepKind::PlanFork | PlanStepKind::PlanJoin => {
-                    let route =
-                        TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>()));
-                    drop(router.insert(route_key, route).map_err(|err| {
-                        AppError::InvalidConfig { field: "task_router", detail: err.to_string() }
-                    })?);
-                    None
+        let step = match binding.body() {
+            TaskBindingBody::PlanFork => {
+                let route =
+                    TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>()));
+                drop(router.insert(route_key, route).map_err(|err| AppError::InvalidConfig {
+                    field: "task_router",
+                    detail: err.to_string(),
+                })?);
+                CompiledStepSummary::PlanFork { transition_id: binding.transition_id() }
+            }
+            TaskBindingBody::PlanJoin(leaves) => {
+                let route =
+                    TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>()));
+                drop(router.insert(route_key, route).map_err(|err| AppError::InvalidConfig {
+                    field: "task_router",
+                    detail: err.to_string(),
+                })?);
+                let depends_on =
+                    TaskDependencyList::try_new(leaves.as_slice().to_vec()).map_err(|err| {
+                        AppError::InvalidConfig { field: "depends_on", detail: err.to_string() }
+                    })?;
+                CompiledStepSummary::PlanJoin { transition_id: binding.transition_id(), depends_on }
+            }
+            TaskBindingBody::Task(task) => {
+                let instructions = render_task_instructions(task)?;
+                let working_dir = resolve_task_working_dir(task, &fallback_dir, mode)?;
+                let route = TaskRoute::Cli(CliTaskRoute::new(
+                    Some(instructions),
+                    Some(working_dir.clone()),
+                ));
+                drop(router.insert(route_key, route).map_err(|err| AppError::InvalidConfig {
+                    field: "task_router",
+                    detail: err.to_string(),
+                })?);
+                let depends_on =
+                    TaskDependencyList::try_new(task.depends_on().to_vec()).map_err(|err| {
+                        AppError::InvalidConfig { field: "depends_on", detail: err.to_string() }
+                    })?;
+                CompiledStepSummary::Task {
+                    capability_id: task.capability_id(),
+                    transition_id: binding.transition_id(),
+                    task_id: task.task_id().clone(),
+                    title: task.title().clone(),
+                    status: task.status(),
+                    depends_on,
+                    git_branch: task.git_branch().cloned(),
+                    working_dir,
                 }
-                PlanStepKind::Task => {
-                    let instructions = render_task_instructions(binding)?;
-                    let dir = resolve_task_working_dir(binding, &fallback_dir, mode)?;
-                    let route =
-                        TaskRoute::Cli(CliTaskRoute::new(Some(instructions), Some(dir.clone())));
-                    drop(router.insert(route_key, route).map_err(|err| {
-                        AppError::InvalidConfig { field: "task_router", detail: err.to_string() }
-                    })?);
-                    Some(dir)
-                }
-            };
-
-        let depends_on =
-            TaskDependencyList::try_new(binding.depends_on().to_vec()).map_err(|err| {
-                AppError::InvalidConfig { field: "depends_on", detail: err.to_string() }
-            })?;
-        steps.push(CompiledStepSummary {
-            capability_id: binding.capability_id(),
-            transition_id: binding.transition_id(),
-            kind: binding.kind(),
-            task_id: binding.task_id().cloned(),
-            title: binding.title().cloned(),
-            status: binding.status(),
-            depends_on,
-            git_branch: binding.git_branch().cloned(),
-            working_dir,
-        });
+            }
+        };
+        steps.push(step);
     }
 
-    steps.sort_by_key(|step| step.transition_id);
+    steps.sort_by_key(CompiledStepSummary::transition_id);
     let step_list = CompiledStepList::try_new(steps)
         .map_err(|err| AppError::InvalidConfig { field: "steps", detail: err.to_string() })?;
     Ok((router, step_list, fallback_dir))
@@ -1225,20 +1333,21 @@ fn build_persisted_plan_bindings(
     let bindings = steps
         .iter()
         .map(|step| {
+            let cap = step.capability_id();
             let description = compiled
                 .bindings()
-                .get(&step.capability_id)
+                .get(&cap)
                 .and_then(TaskBinding::description)
                 .map(|desc| desc.as_str().to_owned());
             PersistedPlanBinding {
-                capability_id: step.capability_id,
-                transition_id: step.transition_id,
-                kind: step.kind,
-                task_id: step.task_id.as_ref().map(|id| id.as_str().to_owned()),
-                title: step.title.as_ref().map(|t| t.as_str().to_owned()),
+                capability_id: cap,
+                transition_id: step.transition_id(),
+                kind: step.kind(),
+                task_id: step.task_id().map(|id| id.as_str().to_owned()),
+                title: step.title().map(|t| t.as_str().to_owned()),
                 description,
-                git_branch: step.git_branch.as_ref().map(|b| b.as_str().to_owned()),
-                working_dir: step.working_dir.as_ref().map(|d| d.as_str().to_owned()),
+                git_branch: step.git_branch().map(|b| b.as_str().to_owned()),
+                working_dir: step.working_dir().map(|d| d.as_str().to_owned()),
             }
         })
         .collect();
@@ -1797,16 +1906,8 @@ tasks:
             assert!(TaskDependencyList::try_new(too_many_deps).is_err());
 
             assert!(CompiledStepList::default().is_empty());
-            let dummy = super::super::CompiledStepSummary {
-                capability_id: symbiote_kernel::CapabilityId::const_new::<1>(),
+            let dummy = super::super::CompiledStepSummary::PlanFork {
                 transition_id: symbiote_petri::TransitionId::const_new::<1>(),
-                kind: PlanStepKind::PlanFork,
-                task_id: None,
-                title: None,
-                status: None,
-                depends_on: TaskDependencyList::default(),
-                git_branch: None,
-                working_dir: None,
             };
             assert!(CompiledStepList::try_new(vec![dummy; MAX_COMPILED_STEPS + 1]).is_err());
 
@@ -2099,21 +2200,21 @@ tasks:
                     build_plan_router(&plan_path, &compiled, ExecutionMode::DryRun).ok()?;
                 let canon_rel_wt = fs::canonicalize(&rel_wt).ok()?;
                 assert_eq!(
-                    dry_steps[0].working_dir.as_ref().map(symbiote_adapter_cli::WorkingDir::as_str),
+                    dry_steps[0].working_dir().map(symbiote_adapter_cli::WorkingDir::as_str),
                     canon_rel_wt.to_str()
                 );
                 let root_key = symbiote_adapter_cli::TaskRouteKey::root(
-                    dry_steps[0].transition_id,
-                    dry_steps[0].capability_id,
+                    dry_steps[0].transition_id(),
+                    dry_steps[0].capability_id(),
                 );
                 let child_key = symbiote_adapter_cli::TaskRouteKey::new(
                     symbiote_kernel::ScopeInstanceId::const_new::<2>(),
-                    dry_steps[0].transition_id,
-                    dry_steps[0].capability_id,
+                    dry_steps[0].transition_id(),
+                    dry_steps[0].capability_id(),
                 );
                 let spliced_key = symbiote_adapter_cli::TaskRouteKey::root(
                     symbiote_petri::TransitionId::const_new::<99>(),
-                    dry_steps[0].capability_id,
+                    dry_steps[0].capability_id(),
                 );
                 assert!(router.get(root_key).is_some());
                 assert_eq!(router.get(child_key), None);
@@ -2122,10 +2223,7 @@ tasks:
                 let (_, exec_steps) =
                     build_plan_router(&plan_path, &compiled, ExecutionMode::Execute).ok()?;
                 assert_eq!(
-                    exec_steps[0]
-                        .working_dir
-                        .as_ref()
-                        .map(symbiote_adapter_cli::WorkingDir::as_str),
+                    exec_steps[0].working_dir().map(symbiote_adapter_cli::WorkingDir::as_str),
                     canon_rel_wt.to_str()
                 );
 
@@ -2135,10 +2233,7 @@ tasks:
                     build_plan_router(&bare_plan, &compiled, ExecutionMode::DryRun).ok()?;
                 let expected_bare = fs::canonicalize(".").ok()?.join("wt-1");
                 assert_eq!(
-                    bare_steps[0]
-                        .working_dir
-                        .as_ref()
-                        .map(symbiote_adapter_cli::WorkingDir::as_str),
+                    bare_steps[0].working_dir().map(symbiote_adapter_cli::WorkingDir::as_str),
                     expected_bare.to_str()
                 );
 
@@ -2423,7 +2518,7 @@ tasks:
                     build_plan_router(&good_path, &compiled, ExecutionMode::Execute).ok()?;
                 let canon_wt_dir = fs::canonicalize(&wt_dir).ok()?;
                 assert_eq!(
-                    steps[0].working_dir.as_ref().map(symbiote_adapter_cli::WorkingDir::as_str),
+                    steps[0].working_dir().map(symbiote_adapter_cli::WorkingDir::as_str),
                     canon_wt_dir.to_str()
                 );
 
@@ -3484,20 +3579,19 @@ tasks:
                                 let expected = canon_plan_dir.join(&wt_name);
                                 prop_assert_eq!(
                                     steps[0]
-                                        .working_dir
-                                        .as_ref()
+                                        .working_dir()
                                         .map(symbiote_adapter_cli::WorkingDir::as_str),
                                     expected.to_str()
                                 );
                             }
                             let root_key = symbiote_adapter_cli::TaskRouteKey::root(
-                                steps[0].transition_id,
-                                steps[0].capability_id,
+                                steps[0].transition_id(),
+                                steps[0].capability_id(),
                             );
                             let child_key = symbiote_adapter_cli::TaskRouteKey::new(
                                 symbiote_kernel::ScopeInstanceId::const_new::<2>(),
-                                steps[0].transition_id,
-                                steps[0].capability_id,
+                                steps[0].transition_id(),
+                                steps[0].capability_id(),
                             );
                             prop_assert!(router.get(root_key).is_some());
                             prop_assert_eq!(router.get(child_key), None);

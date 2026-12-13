@@ -188,19 +188,46 @@ pub fn format_provider_schema() -> String {
 fn compiled_steps_json(steps: &[CompiledStepSummary]) -> Vec<Value> {
     steps
         .iter()
-        .map(|s| {
-            let deps: Vec<&str> = s.depends_on.iter().map(symbiote_plan::TaskId::as_str).collect();
-            json!({
-                "capability_id": *s.capability_id.as_inner(),
-                "transition_id": *s.transition_id.as_inner(),
-                "kind": s.kind.as_str(),
-                "task_id": s.task_id.as_ref().map(symbiote_plan::TaskId::as_str),
-                "title": s.title.as_ref().map(symbiote_plan::TaskTitle::as_str),
-                "status": s.status.map(symbiote_plan::TaskStatus::as_str),
-                "depends_on": deps,
-                "git_branch": s.git_branch.as_ref().map(symbiote_plan::TaskBranch::as_str),
-                "working_dir": s.working_dir.as_ref().map(symbiote_adapter_cli::WorkingDir::as_str),
-            })
+        .map(|s| match s {
+            CompiledStepSummary::PlanFork { transition_id } => json!({
+                "capability_id": *s.capability_id().as_inner(),
+                "transition_id": *transition_id.as_inner(),
+                "kind": symbiote_plan::PlanStepKind::PlanFork.as_str(),
+            }),
+            CompiledStepSummary::PlanJoin { transition_id, depends_on } => {
+                let deps: Vec<&str> =
+                    depends_on.iter().map(symbiote_plan::TaskId::as_str).collect();
+                json!({
+                    "capability_id": *s.capability_id().as_inner(),
+                    "transition_id": *transition_id.as_inner(),
+                    "kind": symbiote_plan::PlanStepKind::PlanJoin.as_str(),
+                    "depends_on": deps,
+                })
+            }
+            CompiledStepSummary::Task {
+                capability_id,
+                transition_id,
+                task_id,
+                title,
+                status,
+                depends_on,
+                git_branch,
+                working_dir,
+            } => {
+                let deps: Vec<&str> =
+                    depends_on.iter().map(symbiote_plan::TaskId::as_str).collect();
+                json!({
+                    "capability_id": *capability_id.as_inner(),
+                    "transition_id": *transition_id.as_inner(),
+                    "kind": symbiote_plan::PlanStepKind::Task.as_str(),
+                    "task_id": task_id.as_str(),
+                    "title": title.as_str(),
+                    "status": status.as_str(),
+                    "depends_on": deps,
+                    "git_branch": git_branch.as_ref().map(symbiote_plan::TaskBranch::as_str),
+                    "working_dir": working_dir.as_str(),
+                })
+            }
         })
         .collect()
 }
@@ -240,15 +267,15 @@ pub fn format_plan_dry_run(summary: &PlanDryRunSummary, format: OutputFormat) ->
     let _ = writeln!(out, "has_plan_join: {}", summary.has_plan_join.as_str());
     let _ = writeln!(out, "steps:");
     for (idx, step) in summary.steps.iter().enumerate() {
-        let label = step.task_id.as_ref().map_or(step.kind.as_str(), symbiote_plan::TaskId::as_str);
-        let dir = step.working_dir.as_ref().map_or("synthetic", |d| d.as_str());
+        let label = step.task_id().map_or(step.kind().as_str(), symbiote_plan::TaskId::as_str);
+        let dir = step.working_dir().map_or("synthetic", symbiote_adapter_cli::WorkingDir::as_str);
         let suffix = if idx + 1 == summary.steps.len() { "" } else { "\n" };
         let _ = write!(
             out,
             "  - cap={} tr={} kind={} label={} working_dir={}{suffix}",
-            *step.capability_id.as_inner(),
-            *step.transition_id.as_inner(),
-            step.kind.as_str(),
+            *step.capability_id().as_inner(),
+            *step.transition_id().as_inner(),
+            step.kind().as_str(),
             label,
             dir,
         );
@@ -555,7 +582,7 @@ mod tests {
         use symbiote_adapter_cli::{CliExecutionMode, WorkingDir};
         use symbiote_kernel::{CapabilityId, SessionId};
         use symbiote_petri::TransitionId;
-        use symbiote_plan::{PlanStepKind, TaskBranch, TaskId, TaskStatus, TaskTitle};
+        use symbiote_plan::{TaskBranch, TaskId, TaskStatus, TaskTitle};
         use symbiote_scheduler::Capacity;
 
         use super::*;
@@ -565,40 +592,39 @@ mod tests {
             PlanRunSummary, SyntheticStepPresence, TaskDependencyList,
         };
 
+        fn sample_compiled_steps() -> Option<CompiledStepList> {
+            let t_id = TaskId::from_str("T-1").ok()?;
+            let t_id2 = TaskId::from_str("T-2").ok()?;
+            let t_title = TaskTitle::from_str("Build feature").ok()?;
+            let t_branch = TaskBranch::from_str("dkubb/add/t1").ok()?;
+            let wdir = WorkingDir::from_str(".").ok()?;
+            let join_deps = TaskDependencyList::try_new(vec![t_id.clone(), t_id2]).ok()?;
+            CompiledStepList::try_new(vec![
+                CompiledStepSummary::PlanFork { transition_id: TransitionId::const_new::<1>() },
+                CompiledStepSummary::Task {
+                    capability_id: CapabilityId::const_new::<1001>(),
+                    transition_id: TransitionId::const_new::<2>(),
+                    task_id: t_id,
+                    title: t_title,
+                    status: TaskStatus::Pending,
+                    depends_on: TaskDependencyList::default(),
+                    git_branch: Some(t_branch),
+                    working_dir: wdir,
+                },
+                CompiledStepSummary::PlanJoin {
+                    transition_id: TransitionId::const_new::<3>(),
+                    depends_on: join_deps,
+                },
+            ])
+            .ok()
+        }
+
         #[test]
         fn formats_dry_run_and_executed_plan_outputs_in_text_and_json() {
             let checked = (|| -> Option<()> {
                 let plan_path = PlanPath::from_str("plan.yaml").ok()?;
                 let state_dir = StateDirPath::from_str(".symbiote/s1").ok()?;
-                let t_id = TaskId::from_str("T-1").ok()?;
-                let t_title = TaskTitle::from_str("Build feature").ok()?;
-                let t_branch = TaskBranch::from_str("dkubb/add/t1").ok()?;
-                let wdir = WorkingDir::from_str(".").ok()?;
-                let steps = CompiledStepList::try_new(vec![
-                    CompiledStepSummary {
-                        capability_id: CapabilityId::const_new::<1>(),
-                        transition_id: TransitionId::const_new::<1>(),
-                        kind: PlanStepKind::PlanFork,
-                        task_id: None,
-                        title: None,
-                        status: None,
-                        depends_on: TaskDependencyList::default(),
-                        git_branch: None,
-                        working_dir: None,
-                    },
-                    CompiledStepSummary {
-                        capability_id: CapabilityId::const_new::<1001>(),
-                        transition_id: TransitionId::const_new::<2>(),
-                        kind: PlanStepKind::Task,
-                        task_id: Some(t_id),
-                        title: Some(t_title),
-                        status: Some(TaskStatus::Pending),
-                        depends_on: TaskDependencyList::default(),
-                        git_branch: Some(t_branch),
-                        working_dir: Some(wdir),
-                    },
-                ])
-                .ok()?;
+                let steps = sample_compiled_steps()?;
 
                 let dry = PlanExecutionOutput::DryRun(PlanDryRunSummary {
                     plan_path: plan_path.clone(),
@@ -623,7 +649,27 @@ mod tests {
                 assert_eq!(dry_val["mode"], "dry-run");
                 assert_eq!(dry_val["worker_mode"], "read-only");
                 assert_eq!(dry_val["has_plan_fork"], true);
-                assert_eq!(dry_val["steps"].as_array().map(Vec::len), Some(2));
+                assert_eq!(dry_val["steps"].as_array().map(Vec::len), Some(3));
+                assert_eq!(
+                    (&dry_val["steps"][0]["kind"], dry_val["steps"][0].get("task_id")),
+                    (&Value::String("plan_fork".to_owned()), None)
+                );
+                assert_eq!(
+                    (&dry_val["steps"][1]["kind"], &dry_val["steps"][1]["task_id"]),
+                    (&Value::String("task".to_owned()), &Value::String("T-1".to_owned()))
+                );
+                assert_eq!(
+                    (
+                        &dry_val["steps"][2]["kind"],
+                        dry_val["steps"][2].get("task_id"),
+                        &dry_val["steps"][2]["depends_on"]
+                    ),
+                    (
+                        &Value::String("plan_join".to_owned()),
+                        None,
+                        &serde_json::json!(["T-1", "T-2"])
+                    )
+                );
 
                 let final_context = Context::try_new(vec!["done".to_owned()]).ok()?;
                 let scope_rollup = ScopeRollupList::try_new(vec![ScopeRollup {
