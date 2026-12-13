@@ -197,6 +197,7 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       And the subsequent Coordinator::tick persists the buffered WorkerReport::Succeeded and completes the Session with replay parity
       And when an InDoubt Job has a buffered pending_report such as WorkerReport::Reconciled after a StoreError, Coordinator::record_retry_evidence and Coordinator::retry_job fail closed with PendingWorkerReport so the buffered reconciliation completes without superseding the Job
       And when a Running Job has a buffered premature WorkerReport::CancelAcknowledged whose refusal write failed with StoreError, Coordinator::request_cancel fails closed with PendingWorkerReport without notifying WorkerPort so flushing first preserves the refusal and permits racing success to complete the Session
+      And when Coordinator recovers with a retained durable WorkerPort holding an unacknowledged report, direct commands before the first recovered tick fail closed with PendingWorkerReport until tick flushes that report
 
   Rule: Coordinator reconciles unowned recovered CancelObserved Jobs to Cancelled and supports direct RetrySafetyEvidence ingress
 
@@ -218,6 +219,8 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       Then Coordinator::recover redelivers WorkerPort::send_cancel before the first tick polls queued work so the retained worker emits CancelAcknowledged and JobCancelled without executing the Job
       And repeating Coordinator::recover across multiple restarts remains idempotent with zero duplicate reports or refused EventIds
       And when a retained WorkerPort already buffered WorkerReport::Succeeded before the crash, redelivering send_cancel preserves that buffered terminal report so ticking completes the Session
+      And swapping in a retained pre-cancel WorkerPort via worker_mut redelivers outstanding CancelRequested at the start of tick before polling can execute queued work
+      And when Coordinator crashed between persisting CancelAcknowledged or a terminal report and calling acknowledge_report, recovery acknowledges that already-persisted report cleanly with zero refused EventIds
 
   Rule: Coordinator binds retaining WorkerPorts to a durable SessionBinding and rejects cross-Session reuse
 
@@ -228,4 +231,6 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       Then Coordinator::recover for Session B fails closed with WorkerSessionMismatch without polling, cancelling, or acknowledging Session A's WorkerPort
       And replacing Session B's WorkerPort via worker_mut with Session A's WorkerPort causes tick, request_cancel, and mark_in_doubt to fail closed with WorkerSessionMismatch
       And attaching Session A's WorkerPort to an unstarted Coordinator fails closed on start_session and tick without mutating Session A's WorkerPort
+      And an unbound retaining WorkerPort that already holds dispatched, queued, in-flight, or buffered work fails closed with DirtyUnboundWorker before mutating EventLogStore
+      And identical independent runs configured with distinct SessionRunSalt values derive distinct SessionBindings while verify_worker_binding and try_recover_with_context_sink reject mismatches without dropping the foreign WorkerPort
       And recovering Session A with its own retained WorkerPort still consumes and completes Session A with replay parity

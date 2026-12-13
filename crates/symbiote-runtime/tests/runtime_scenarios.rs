@@ -2790,6 +2790,93 @@ fn rt_22_session_binding_rejects_cross_session_worker_reuse_and_preserves_foreig
     assert_eq!(checked, Some(()));
 }
 
+/// Bound to `spec/features/runtime.feature` (`@RT-22`).
+#[test]
+fn rt_22_run_salt_disambiguates_identical_restarts_and_try_recover_preserves_foreign_worker() {
+    let checked = (|| -> Option<()> {
+        let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+        let tag = GuardTag::const_new::<1>();
+        let sid = SessionId::const_new::<1>();
+        let salt_a = symbiote_runtime::SessionRunSalt::const_new::<101>();
+        let salt_b = symbiote_runtime::SessionRunSalt::const_new::<202>();
+
+        let mut run_a = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+            DurableAckWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            ContextStore::new(),
+        )
+        .with_run_salt(salt_a);
+        run_a.start_session(sid, wf.clone(), Context::empty(), tag).ok()?;
+
+        let mut run_b = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+            DurableAckWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            ContextStore::new(),
+        )
+        .with_run_salt(salt_b);
+        run_b.start_session(sid, wf, Context::empty(), tag).ok()?;
+
+        let binding_a = run_a.session_binding()?;
+        let binding_b = run_b.session_binding()?;
+        assert_ne!(binding_a, binding_b);
+
+        // Non-consuming pre-check rejects Run A's worker against Run B.
+        assert_eq!(
+            DurableAckCoordinator::verify_worker_binding(
+                run_b.store(),
+                run_b.contexts(),
+                run_a.worker(),
+                Some(salt_b),
+            ),
+            Err(RuntimeError::WorkerSessionMismatch {
+                expected: Some(binding_b),
+                actual: binding_a,
+            })
+        );
+
+        // Non-destructive try_recover_with_context_sink returns Run A's worker intact on mismatch.
+        let mismatch = Coordinator::try_recover_with_context_sink(
+            run_b.store().clone(),
+            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+            run_a.worker().clone(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            run_b.contexts().clone(),
+            symbiote_runtime::NoopContextSink,
+            Some(salt_b),
+        );
+        let Err((returned_worker, err)) = mismatch else {
+            return None;
+        };
+        assert_eq!(
+            err,
+            RuntimeError::WorkerSessionMismatch { expected: Some(binding_b), actual: binding_a }
+        );
+        assert_eq!(returned_worker.session_binding(), Some(binding_a));
+
+        // Returned worker still recovers cleanly onto Run A with salt_a.
+        let recovered_a = Coordinator::try_recover_with_context_sink(
+            run_a.store().clone(),
+            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+            returned_worker,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            run_a.contexts().clone(),
+            symbiote_runtime::NoopContextSink,
+            Some(salt_a),
+        );
+        assert!(recovered_a.is_ok());
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
 #[cfg(feature = "serde")]
 mod durable_persistence_scenarios {
     use std::fs;

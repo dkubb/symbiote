@@ -16,7 +16,9 @@ use symbiote_scheduler::{
     BlockedCounts, CausalFifoRanker, Ranker, SchedulerPolicy, SessionDisposition, plan_submissions,
 };
 
-use crate::domain::{SessionBinding, SessionOriginDigest, TickKind, WorkerSessionError};
+use crate::domain::{
+    SessionBinding, SessionOriginDigest, SessionRunSalt, TickKind, WorkerSessionError,
+};
 use crate::env::{EnvError, RuntimeEnv};
 use crate::event_store::{ContextStoreSink, EventLogStore, NoopContextSink, StoreError};
 #[cfg(feature = "serde")]
@@ -103,10 +105,10 @@ mod persisted {
             Ok(())
         }
 
-        pub(super) fn recover<Item: Clone + Eq>(
-            store: S,
+        pub(super) fn replay_store<Item: Clone + Eq>(
+            store: &S,
             contexts: &ContextStore<Item>,
-        ) -> Result<Self, RuntimeError> {
+        ) -> Result<ExecutionState, RuntimeError> {
             store.load_snapshot().map_err(RuntimeError::Store).and_then(|snapshot| {
                 ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel).and_then(
                     |mut state| {
@@ -120,10 +122,18 @@ mod persisted {
                             ExecutionState::replay_with_contexts(&snapshot.accepted, contexts)
                                 .map_err(RuntimeError::Kernel)?,
                         );
-                        Ok(Self { state, store })
+                        Ok(state)
                     },
                 )
             })
+        }
+
+        pub(super) fn recover<Item: Clone + Eq>(
+            store: S,
+            contexts: &ContextStore<Item>,
+        ) -> Result<Self, RuntimeError> {
+            let state = Self::replay_store(&store, contexts)?;
+            Ok(Self { state, store })
         }
 
         pub(super) fn apply_and_persist<Item: Clone + Eq, Diag>(
@@ -320,6 +330,7 @@ pub struct Coordinator<Item, S, P, W, E, R = CausalFifoRanker, C = NoopContextSi
     pending_dispatch_failure: Option<JobId>,
     recovered_jobs: BTreeSet<JobId>,
     session_binding: Option<SessionBinding>,
+    run_salt: Option<SessionRunSalt>,
     needs_cancel_redelivery: bool,
 }
 
@@ -407,8 +418,29 @@ impl<Item, S, P, W, E, R, C> Coordinator<Item, S, P, W, E, R, C> {
             pending_dispatch_failure: None,
             recovered_jobs: BTreeSet::new(),
             session_binding: None,
+            run_salt: None,
             needs_cancel_redelivery: false,
         }
+    }
+
+    /// Configure an explicit [`SessionRunSalt`] mixed into the derived
+    /// [`SessionOriginDigest`] when [`Self::start_session`] runs.
+    ///
+    /// Keeps replay deterministic while allowing callers to disambiguate
+    /// independent runs that share identical `SessionId`, `WorkflowNet`, and
+    /// initial `Context`.
+    #[inline]
+    #[must_use]
+    pub const fn with_run_salt(mut self, run_salt: SessionRunSalt) -> Self {
+        self.run_salt = Some(run_salt);
+        self
+    }
+
+    /// Return the configured [`SessionRunSalt`], if any.
+    #[inline]
+    #[must_use]
+    pub const fn run_salt(&self) -> Option<SessionRunSalt> {
+        self.run_salt
     }
 
     /// Return the durable [`SessionBinding`] for this `Session`, or `None` before `StartSession`.
@@ -530,18 +562,49 @@ where
     S: EventLogStore,
     E: RuntimeEnv,
 {
-    /// Recover a [`Coordinator`] wired with an explicit [`ContextStoreSink`].
+    /// Verify that `worker` is compatible with the durable `Session` stored in
+    /// `store` without consuming or mutating `worker`.
     ///
-    /// Validates and binds the durable [`SessionBinding`] on `worker` before
-    /// idempotently redelivering [`WorkerPort::send_cancel`] for any recovered
-    /// `Job` with an outstanding [`Fact::CancelRequested`].
+    /// Callers owning live retained workers (such as subprocess-backed ports
+    /// whose `Drop` terminates active children) can run this non-destructive
+    /// pre-check before passing `worker` by value to [`Self::recover`].
     ///
     /// # Errors
     ///
     /// Returns [`RuntimeError`] when snapshot loading, replay validation,
-    /// accepted/rejected disjointness checks, [`ContextStore`] completeness checks,
-    /// or worker [`SessionBinding`] verification fail.
-    pub fn recover_with_context_sink(
+    /// accepted/rejected disjointness checks, [`ContextStore`] completeness
+    /// checks, or worker [`SessionBinding`] compatibility checks fail.
+    pub fn verify_worker_binding(
+        store: &S,
+        contexts: &ContextStore<Item>,
+        worker: &W,
+        run_salt: Option<SessionRunSalt>,
+    ) -> Result<Option<SessionBinding>, RuntimeError>
+    where
+        Item: Hash,
+        W: WorkerPort<Item>,
+    {
+        let state = PersistedState::replay_store(store, contexts)?;
+        let expected = derive_session_binding(state.view(), contexts, run_salt);
+        check_worker_binding_compatible(worker, expected)?;
+        Ok(expected)
+    }
+
+    /// Recover a [`Coordinator`] wired with an explicit [`ContextStoreSink`]
+    /// and optional [`SessionRunSalt`], returning `worker` intact inside
+    /// `Err((worker, err))` whenever recovery or binding verification fails so
+    /// live foreign workers are never dropped on mismatch.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err((worker, err))` when snapshot loading, replay validation,
+    /// accepted/rejected disjointness checks, [`ContextStore`] completeness
+    /// checks, or worker [`SessionBinding`] verification fail.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors recover_with_context_sink port injection with explicit optional SessionRunSalt"
+    )]
+    pub fn try_recover_with_context_sink(
         store: S,
         catalog: P,
         mut worker: W,
@@ -549,14 +612,20 @@ where
         policy: SchedulerPolicy<R>,
         contexts: ContextStore<Item>,
         context_sink: C,
-    ) -> Result<Self, RuntimeError>
+        run_salt: Option<SessionRunSalt>,
+    ) -> Result<Self, (W, RuntimeError)>
     where
         Item: Hash,
         W: WorkerPort<Item>,
     {
-        let persisted = PersistedState::recover(store, &contexts)?;
-        let session_binding = derive_session_binding(persisted.view(), &contexts);
-        verify_or_bind_worker(&mut worker, session_binding)?;
+        let persisted = match PersistedState::recover(store, &contexts) {
+            Ok(persisted) => persisted,
+            Err(err) => return Err((worker, err)),
+        };
+        let session_binding = derive_session_binding(persisted.view(), &contexts, run_salt);
+        if let Err(err) = verify_or_bind_worker(&mut worker, session_binding) {
+            return Err((worker, err));
+        }
         env.advance_past_state(&persisted.view());
         let recovered_jobs = collect_recovered_active_jobs(persisted.view());
         redeliver_outstanding_cancels(persisted.view(), &mut worker);
@@ -574,8 +643,46 @@ where
             pending_dispatch_failure: None,
             recovered_jobs,
             session_binding,
+            run_salt,
             needs_cancel_redelivery: false,
         })
+    }
+
+    /// Recover a [`Coordinator`] wired with an explicit [`ContextStoreSink`].
+    ///
+    /// Validates and binds the durable [`SessionBinding`] on `worker` before
+    /// idempotently redelivering [`WorkerPort::send_cancel`] for any recovered
+    /// `Job` with an outstanding [`Fact::CancelRequested`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when snapshot loading, replay validation,
+    /// accepted/rejected disjointness checks, [`ContextStore`] completeness checks,
+    /// or worker [`SessionBinding`] verification fail.
+    pub fn recover_with_context_sink(
+        store: S,
+        catalog: P,
+        worker: W,
+        env: E,
+        policy: SchedulerPolicy<R>,
+        contexts: ContextStore<Item>,
+        context_sink: C,
+    ) -> Result<Self, RuntimeError>
+    where
+        Item: Hash,
+        W: WorkerPort<Item>,
+    {
+        Self::try_recover_with_context_sink(
+            store,
+            catalog,
+            worker,
+            env,
+            policy,
+            contexts,
+            context_sink,
+            None,
+        )
+        .map_err(|(_worker, err)| err)
     }
 
     fn intern_and_persist_context(
@@ -630,7 +737,8 @@ where
                     entry_outcome,
                 })
             })?;
-        self.session_binding = derive_session_binding(self.persisted.view(), &self.contexts);
+        self.session_binding =
+            derive_session_binding(self.persisted.view(), &self.contexts, self.run_salt);
         verify_or_bind_worker(&mut self.worker, self.session_binding)?;
         Ok(accepted)
     }
@@ -1303,6 +1411,7 @@ fn hash_workflow_net(hasher: &mut Fnv1a128Hasher, workflow: &WorkflowNet<Capabil
 fn derive_session_binding<Item: Hash>(
     view: ExecutionView<'_>,
     contexts: &ContextStore<Item>,
+    run_salt: Option<SessionRunSalt>,
 ) -> Option<SessionBinding> {
     for accepted in view.event_log().accepted() {
         if let Fact::SessionStarted {
@@ -1324,7 +1433,12 @@ fn derive_session_binding<Item: Hash>(
                 hasher.feed_u8(0xff);
             }
             hash_workflow_net(&mut hasher, workflow);
-            return Some(SessionBinding::new(*session, hasher.finish_digest()));
+            let base_digest = hasher.finish_digest();
+            let digest = match run_salt {
+                Some(salt) => base_digest.with_run_salt(salt),
+                None => base_digest,
+            };
+            return Some(SessionBinding::new(*session, digest));
         }
     }
     None
@@ -3651,6 +3765,7 @@ mod tests {
                     pending_dispatch_failure: None,
                     recovered_jobs: BTreeSet::new(),
                     session_binding: None,
+                    run_salt: None,
                     needs_cancel_redelivery: false,
                 };
                 let tag = GuardTag::const_new::<1>();
@@ -3938,6 +4053,7 @@ mod tests {
                     pending_dispatch_failure: None,
                     recovered_jobs: BTreeSet::new(),
                     session_binding: None,
+                    run_salt: None,
                     needs_cancel_redelivery: false,
                 };
                 let init_ctx = Context::try_new(vec!["goal".to_owned()]).ok()?;
@@ -3968,6 +4084,7 @@ mod tests {
                     pending_dispatch_failure: None,
                     recovered_jobs: BTreeSet::new(),
                     session_binding: None,
+                    run_salt: None,
                     needs_cancel_redelivery: false,
                 };
                 atomic_coord
@@ -3997,6 +4114,7 @@ mod tests {
                     pending_dispatch_failure: None,
                     recovered_jobs: BTreeSet::new(),
                     session_binding: None,
+                    run_salt: None,
                     needs_cancel_redelivery: false,
                 };
                 comp_coord
@@ -4037,6 +4155,7 @@ mod tests {
                     pending_dispatch_failure: None,
                     recovered_jobs: BTreeSet::new(),
                     session_binding: None,
+                    run_salt: None,
                     needs_cancel_redelivery: false,
                 };
                 coord.start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag).ok()?;
@@ -5584,6 +5703,225 @@ mod tests {
                 assert_eq!(checked, Some(()));
             }
 
+            #[test]
+            fn verify_worker_binding_checks_compatibility_without_consuming_worker() {
+                let checked = (|| -> Option<()> {
+                    let a = make_running_durable_session(SessionId::const_new::<80>(), "goal-A")?;
+                    let b = make_running_durable_session(SessionId::const_new::<81>(), "goal-B")?;
+                    let binding_a = a.session_binding()?;
+                    let binding_b = b.session_binding()?;
+
+                    assert_eq!(
+                        DurableCoord::verify_worker_binding(
+                            a.store(),
+                            a.contexts(),
+                            a.worker(),
+                            None,
+                        ),
+                        Ok(Some(binding_a))
+                    );
+                    assert_eq!(
+                        DurableCoord::verify_worker_binding(
+                            b.store(),
+                            b.contexts(),
+                            a.worker(),
+                            None,
+                        ),
+                        Err(RuntimeError::WorkerSessionMismatch {
+                            expected: Some(binding_b),
+                            actual: binding_a,
+                        })
+                    );
+                    assert_eq!(
+                        DurableCoord::verify_worker_binding(
+                            &InMemoryEventLogStore::new(),
+                            &ContextStore::new(),
+                            &DurableMockWorker::default(),
+                            None,
+                        ),
+                        Ok(None)
+                    );
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn try_recover_with_context_sink_returns_foreign_worker_without_dropping() {
+                use std::sync::Arc;
+                use std::sync::atomic::{AtomicUsize, Ordering};
+
+                struct DropSpyWorker {
+                    inner: DurableMockWorker,
+                    drops: Arc<AtomicUsize>,
+                }
+
+                impl Drop for DropSpyWorker {
+                    fn drop(&mut self) {
+                        let _ = self.drops.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+
+                impl WorkerPort<String> for DropSpyWorker {
+                    fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+                        self.inner.dispatch(job)
+                    }
+
+                    fn send_cancel(&mut self, job: JobId) {
+                        self.inner.send_cancel(job);
+                    }
+
+                    fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+                        self.inner.poll_report()
+                    }
+
+                    fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+                        self.inner.poll_durable_report()
+                    }
+
+                    fn acknowledge_report(&mut self, job: JobId) {
+                        self.inner.acknowledge_report(job);
+                    }
+
+                    fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+                        self.inner.unacknowledged_report()
+                    }
+
+                    fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+                        self.inner.job_ownership(job)
+                    }
+
+                    fn session_binding(&self) -> Option<SessionBinding> {
+                        self.inner.session_binding()
+                    }
+
+                    fn retention_state(&self) -> crate::domain::WorkerRetentionState {
+                        self.inner.retention_state()
+                    }
+
+                    fn bind_session(
+                        &mut self,
+                        binding: SessionBinding,
+                    ) -> Result<(), WorkerSessionError> {
+                        self.inner.bind_session(binding)
+                    }
+                }
+
+                let checked = (|| -> Option<()> {
+                    let a = make_running_durable_session(SessionId::const_new::<82>(), "goal-A")?;
+                    let b = make_running_durable_session(SessionId::const_new::<83>(), "goal-B")?;
+                    let binding_a = a.session_binding()?;
+                    let binding_b = b.session_binding()?;
+
+                    let drops = Arc::new(AtomicUsize::new(0));
+                    let foreign =
+                        DropSpyWorker { inner: a.worker().clone(), drops: Arc::clone(&drops) };
+                    let mismatch = Coordinator::try_recover_with_context_sink(
+                        b.store().clone(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        foreign,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        b.contexts().clone(),
+                        crate::event_store::NoopContextSink,
+                        None,
+                    );
+                    let Err((returned_worker, err)) = mismatch else {
+                        return None;
+                    };
+                    assert_eq!(
+                        err,
+                        RuntimeError::WorkerSessionMismatch {
+                            expected: Some(binding_b),
+                            actual: binding_a,
+                        }
+                    );
+                    assert_eq!(drops.load(Ordering::SeqCst), 0);
+                    assert_eq!(returned_worker.session_binding(), Some(binding_a));
+
+                    let recovered_a = Coordinator::try_recover_with_context_sink(
+                        a.store().clone(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        returned_worker,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        a.contexts().clone(),
+                        crate::event_store::NoopContextSink,
+                        None,
+                    );
+                    assert!(recovered_a.is_ok());
+                    assert_eq!(drops.load(Ordering::SeqCst), 0);
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn with_run_salt_disambiguates_identical_independent_runs() {
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let tag = GuardTag::const_new::<1>();
+                    let sid = SessionId::const_new::<1>();
+                    let salt_1 = crate::domain::SessionRunSalt::const_new::<1>();
+                    let salt_2 = crate::domain::SessionRunSalt::const_new::<2>();
+
+                    let mut run_1 = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        DurableMockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::new(),
+                    )
+                    .with_run_salt(salt_1);
+                    assert_eq!(run_1.run_salt(), Some(salt_1));
+                    drop(run_1.start_session(sid, wf.clone(), Context::empty(), tag).ok()?);
+
+                    let mut run_2 = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        DurableMockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::new(),
+                    )
+                    .with_run_salt(salt_2);
+                    assert_eq!(run_2.run_salt(), Some(salt_2));
+                    drop(run_2.start_session(sid, wf, Context::empty(), tag).ok()?);
+
+                    let b1 = run_1.session_binding()?;
+                    let b2 = run_2.session_binding()?;
+                    assert_ne!(b1, b2);
+
+                    assert_eq!(
+                        DurableCoord::verify_worker_binding(
+                            run_2.store(),
+                            run_2.contexts(),
+                            run_1.worker(),
+                            Some(salt_2),
+                        ),
+                        Err(RuntimeError::WorkerSessionMismatch { expected: Some(b2), actual: b1 })
+                    );
+                    let rec_1 = Coordinator::try_recover_with_context_sink(
+                        run_1.store().clone(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        run_1.worker().clone(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        run_1.contexts().clone(),
+                        crate::event_store::NoopContextSink,
+                        Some(salt_1),
+                    );
+                    assert!(rec_1.is_ok());
+                    if let Ok(rec) = rec_1 {
+                        assert_eq!(rec.run_salt(), Some(salt_1));
+                        assert_eq!(rec.session_binding(), Some(b1));
+                    }
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
             type DurableCoord = Coordinator<
                 String,
                 InMemoryEventLogStore,
@@ -7008,6 +7346,73 @@ mod proptests {
                             rec_err.err(),
                             expected_a.map(|actual| RuntimeError::WorkerSessionMismatch {
                                 expected: expected_b,
+                                actual,
+                            })
+                        );
+                    }
+                }
+
+                #[test]
+                fn distinct_run_salts_separate_identical_restarts_and_preserve_foreign_worker(
+                    salt_a_raw in 1u64..=10_000,
+                    salt_b_raw in 1u64..=10_000,
+                ) {
+                    prop_assume!(salt_a_raw != salt_b_raw);
+                    if let (Some(nz_a), Some(nz_b), Ok(wf)) = (
+                        core::num::NonZeroU64::new(salt_a_raw),
+                        core::num::NonZeroU64::new(salt_b_raw),
+                        sequence(vec![CapabilityId::const_new::<1>()]),
+                    ) && let (Ok(salt_a), Ok(salt_b)) = (
+                        crate::domain::SessionRunSalt::try_new(nz_a),
+                        crate::domain::SessionRunSalt::try_new(nz_b),
+                    ) {
+                        let sid = SessionId::const_new::<1>();
+                        let tag = GuardTag::const_new::<1>();
+                        let mut a = Coordinator::new(
+                            InMemoryEventLogStore::new(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            PropDurableWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::<u16>::new(),
+                        )
+                        .with_run_salt(salt_a);
+                        prop_assert!(a.start_session(sid, wf.clone(), Context::empty(), tag).is_ok());
+
+                        let mut b = Coordinator::new(
+                            InMemoryEventLogStore::new(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            PropDurableWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::<u16>::new(),
+                        )
+                        .with_run_salt(salt_b);
+                        prop_assert!(b.start_session(sid, wf, Context::empty(), tag).is_ok());
+
+                        let binding_a = a.session_binding();
+                        let binding_b = b.session_binding();
+                        prop_assert_ne!(binding_a, binding_b);
+
+                        let res = Coordinator::try_recover_with_context_sink(
+                            b.store().clone(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            a.worker().clone(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            b.contexts().clone(),
+                            crate::event_store::NoopContextSink,
+                            Some(salt_b),
+                        );
+                        let Err((returned, err)) = res else {
+                            prop_assert!(false, "expected mismatch");
+                            return Ok(());
+                        };
+                        prop_assert_eq!(returned.session_binding(), binding_a);
+                        prop_assert_eq!(
+                            Some(err),
+                            binding_a.map(|actual| RuntimeError::WorkerSessionMismatch {
+                                expected: binding_b,
                                 actual,
                             })
                         );
