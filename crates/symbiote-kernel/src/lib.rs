@@ -16,7 +16,8 @@ pub use crate::domain::{
     INITIAL_REVISION_ID, JobId, JobPhase, KernelToken, LateNotificationCount,
     MAX_LATE_NOTIFICATIONS_PER_JOB, ROOT_SCOPE_ID, RetrySafetyEvidence, RetrySafetyKind,
     RetryWitnessId, RetryWitnessIdError, RevisionId, ScopeDrainState, ScopeInstanceId,
-    ScopeOutputState, SessionId, SpliceAdmissibility, SpliceRejectionReason,
+    ScopeOutputState, SessionId, SessionRunSalt, SessionRunSaltError, SpliceAdmissibility,
+    SpliceRejectionReason,
 };
 pub use crate::proofs::{
     DEFAULT_COMPOSITE_ENTRY_OUTCOME, ExpansionAction, KERNEL_MAX_CONTEXT_ITEMS, LifecycleAction,

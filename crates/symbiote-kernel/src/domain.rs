@@ -15,6 +15,13 @@ use vstd::prelude::{View, int};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SessionId(u64);
 
+/// Bounded positive run salt in `1..=9223372036854775807` disambiguating
+/// independent runs that share identical `SessionId`, `WorkflowNet`, and
+/// initial `Context`.
+#[verin::domain(1..=9223372036854775807)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SessionRunSalt(NonZeroU64);
+
 /// Bounded identifier for a `Revision` of a `WorkflowNet` in `1..=9223372036854775807`.
 #[verin::domain(1..=9223372036854775807)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1280,6 +1287,44 @@ mod tests {
         let wf_schema = schemars::schema_for!(symbiote_petri::WorkflowNet<CapabilityId, symbiote_petri::GuardTag>);
         assert!(wf_schema.as_object().is_some());
     }
+
+    mod session_run_salt {
+        use core::num::NonZeroU64;
+        use core::str::FromStr as _;
+
+        use super::super::SessionRunSalt;
+
+        #[test]
+        fn accepts_positive_i64_max_range_and_rejects_zero_or_overflow() {
+            let one = SessionRunSalt::const_new::<1>();
+            assert_eq!(one.as_inner().get(), 1);
+            assert_eq!(
+                NonZeroU64::new(1).and_then(|nz| SessionRunSalt::try_new(nz).ok()),
+                Some(one)
+            );
+            assert_eq!(SessionRunSalt::from_str("1").ok(), Some(one));
+            assert_eq!(one.to_string(), "1");
+            assert!(
+                NonZeroU64::new(9_223_372_036_854_775_807)
+                    .is_some_and(|nz| SessionRunSalt::try_new(nz).is_ok())
+            );
+            assert!(
+                NonZeroU64::new(9_223_372_036_854_775_808)
+                    .is_some_and(|nz| SessionRunSalt::try_new(nz).is_err())
+            );
+            assert!(SessionRunSalt::from_str("0").is_err());
+
+            #[cfg(feature = "serde")]
+            {
+                let encoded = serde_json::to_string(&one);
+                assert!(encoded.is_ok());
+                if let Ok(json) = encoded {
+                    assert_eq!(serde_json::from_str::<SessionRunSalt>(&json).ok(), Some(one));
+                }
+                assert!(serde_json::from_str::<SessionRunSalt>("0").is_err());
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1404,6 +1449,39 @@ mod proptests {
                 prop_assert_eq!(count.as_usize(), usize::from(raw));
                 prop_assert_eq!(count.can_record(), raw < 64);
                 prop_assert_eq!(count.increment().map(super::LateNotificationCount::as_u8), (raw < 64).then_some(raw + 1));
+            }
+        }
+    }
+
+    mod session_run_salt {
+        use core::num::NonZeroU64;
+
+        use proptest::prelude::*;
+
+        use super::super::SessionRunSalt;
+
+        proptest! {
+            #[test]
+            fn try_new_matches_bounded_positive_range(raw in 1u64..=u64::MAX) {
+                if let Some(nz) = NonZeroU64::new(raw) {
+                    let expected_ok = raw <= 9_223_372_036_854_775_807;
+                    let parsed = SessionRunSalt::try_new(nz);
+                    prop_assert_eq!(parsed.is_ok(), expected_ok);
+                    if let Ok(salt) = parsed {
+                        prop_assert_eq!(salt.as_inner().get(), raw);
+                        #[cfg(feature = "serde")]
+                        {
+                            let encoded = serde_json::to_string(&salt);
+                            prop_assert!(encoded.is_ok());
+                            if let Ok(json) = encoded {
+                                prop_assert_eq!(
+                                    serde_json::from_str::<SessionRunSalt>(&json).ok(),
+                                    Some(salt)
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
     }

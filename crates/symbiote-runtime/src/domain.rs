@@ -1,9 +1,9 @@
 //! Verus-verified `verin` domain types for `symbiote-runtime`.
 
 use core::fmt;
-use core::num::NonZeroU64;
 
 use symbiote_kernel::SessionId;
+pub use symbiote_kernel::{SessionRunSalt, SessionRunSaltError};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{SpecBitOr, SpecBitXor, SpecShl, SpecShr, View, int, nat, old};
 
@@ -13,13 +13,6 @@ use vstd::prelude::{SpecBitOr, SpecBitXor, SpecShl, SpecShr, View, int, nat, old
 #[verin::domain(bytes(32), each_char(ascii_hexdigit_lower))]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ArtifactDigest(String);
-
-/// Bounded positive run salt in `1..=9223372036854775807` disambiguating
-/// independent runs that share identical `SessionId`, `WorkflowNet`, and
-/// initial `Context`.
-#[verin::domain(1..=9223372036854775807)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SessionRunSalt(NonZeroU64);
 
 /// Closed five-state availability taxonomy for an artifact lookup.
 #[verin::closed_set]
@@ -1458,43 +1451,6 @@ mod tests {
         }
     }
 
-    mod session_run_salt {
-        use core::num::NonZeroU64;
-
-        use super::*;
-
-        #[test]
-        fn accepts_positive_i64_max_range_and_rejects_zero_or_overflow() {
-            let one = SessionRunSalt::const_new::<1>();
-            assert_eq!(one.as_inner().get(), 1);
-            assert_eq!(
-                NonZeroU64::new(1).and_then(|nz| SessionRunSalt::try_new(nz).ok()),
-                Some(one)
-            );
-            assert_eq!(SessionRunSalt::from_str("1").ok(), Some(one));
-            assert_eq!(one.to_string(), "1");
-            assert!(
-                NonZeroU64::new(9_223_372_036_854_775_807)
-                    .is_some_and(|nz| SessionRunSalt::try_new(nz).is_ok())
-            );
-            assert!(
-                NonZeroU64::new(9_223_372_036_854_775_808)
-                    .is_some_and(|nz| SessionRunSalt::try_new(nz).is_err())
-            );
-            assert!(SessionRunSalt::from_str("0").is_err());
-
-            #[cfg(feature = "serde")]
-            {
-                let encoded = serde_json::to_string(&one);
-                assert!(encoded.is_ok());
-                if let Ok(json) = encoded {
-                    assert_eq!(serde_json::from_str::<SessionRunSalt>(&json).ok(), Some(one));
-                }
-                assert!(serde_json::from_str::<SessionRunSalt>("0").is_err());
-            }
-        }
-    }
-
     mod worker_retention_state {
         use super::*;
 
@@ -2127,37 +2083,6 @@ mod proptests {
                 prop_assert!(json.is_ok());
                 if let Ok(encoded) = json {
                     prop_assert_eq!(serde_json::from_str::<WorkerSessionSlot>(&encoded).ok(), Some(slot));
-                }
-            }
-        }
-    }
-
-    mod session_run_salt {
-        use core::num::NonZeroU64;
-
-        use super::*;
-
-        proptest! {
-            #[test]
-            fn try_new_matches_bounded_positive_range(raw in 1u64..=u64::MAX) {
-                if let Some(nz) = NonZeroU64::new(raw) {
-                    let expected_ok = raw <= 9_223_372_036_854_775_807;
-                    let parsed = SessionRunSalt::try_new(nz);
-                    prop_assert_eq!(parsed.is_ok(), expected_ok);
-                    if let Ok(salt) = parsed {
-                        prop_assert_eq!(salt.as_inner().get(), raw);
-                        #[cfg(feature = "serde")]
-                        {
-                            let encoded = serde_json::to_string(&salt);
-                            prop_assert!(encoded.is_ok());
-                            if let Ok(json) = encoded {
-                                prop_assert_eq!(
-                                    serde_json::from_str::<SessionRunSalt>(&json).ok(),
-                                    Some(salt)
-                                );
-                            }
-                        }
-                    }
                 }
             }
         }
