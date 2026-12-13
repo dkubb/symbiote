@@ -3,7 +3,10 @@
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
-use crate::{Context, ContextError, ContextId, MAX_CONTEXT_ITEMS, MAX_CONTEXT_STORE_ENTRIES};
+use crate::{
+    Context, ContextError, ContextId, MAX_CONTEXT_ITEMS, MAX_CONTEXT_STORE_ENTRIES,
+    MAX_CONTEXT_TOTAL_BYTES,
+};
 
 verin::verus! {
     /// Proves that a [`ContextId`] carries its verified range invariant
@@ -719,5 +722,68 @@ verin::verus! {
             return Err(ContextError::StoreCapacityExceeded);
         }
         Ok(current_len + 1)
+    }
+
+    /// Spec sum of item payload byte sizes over `sizes[0..n]`.
+    pub open spec fn spec_sum_bytes(sizes: Seq<usize>, n: nat) -> nat
+        decreases n,
+    {
+        if n == 0 {
+            0
+        } else {
+            spec_sum_bytes(sizes, (n - 1) as nat) + sizes[(n - 1) as int] as nat
+        }
+    }
+
+    /// Monotonicity lemma: a prefix byte sum never exceeds the full byte sum.
+    proof fn lemma_sum_bytes_monotone(sizes: Seq<usize>, k: nat, n: nat)
+        requires
+            k <= n,
+            n <= sizes.len(),
+        ensures
+            spec_sum_bytes(sizes, k) <= spec_sum_bytes(sizes, n),
+        decreases n - k,
+    {
+        if k < n {
+            lemma_sum_bytes_monotone(sizes, k, (n - 1) as nat);
+        }
+    }
+
+    /// Proves that checked payload byte accumulation never overflows `usize`
+    /// and accepts iff the exact sum does not exceed [`MAX_CONTEXT_TOTAL_BYTES`].
+    pub fn exec_checked_total_payload_bytes(
+        sizes: &[usize],
+    ) -> (out: Result<usize, ContextError>)
+        ensures
+            out matches Ok(total) ==> (
+                total as nat == spec_sum_bytes(sizes@, sizes@.len())
+                && total <= MAX_CONTEXT_TOTAL_BYTES
+            ),
+            out matches Err(err) ==> (
+                err == ContextError::ByteLimitExceeded
+                && spec_sum_bytes(sizes@, sizes@.len()) > MAX_CONTEXT_TOTAL_BYTES
+            ),
+    {
+        let mut total: usize = 0;
+        let mut i: usize = 0;
+        while i < sizes.len()
+            invariant
+                i <= sizes@.len(),
+                total <= MAX_CONTEXT_TOTAL_BYTES,
+                total as nat == spec_sum_bytes(sizes@, i as nat),
+            decreases sizes@.len() - i,
+        {
+            let item_bytes = sizes[i];
+            if item_bytes > MAX_CONTEXT_TOTAL_BYTES - total {
+                proof {
+                    assert(spec_sum_bytes(sizes@, (i + 1) as nat) == total as nat + item_bytes as nat);
+                    lemma_sum_bytes_monotone(sizes@, (i + 1) as nat, sizes@.len());
+                }
+                return Err(ContextError::ByteLimitExceeded);
+            }
+            total = total + item_bytes;
+            i = i + 1;
+        }
+        Ok(total)
     }
 }

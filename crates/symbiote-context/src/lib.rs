@@ -29,6 +29,11 @@ pub const MAX_CONTEXT_ITEMS: usize = 256;
 /// Maximum distinct [`Context`] entries permitted inside one [`ContextStore`].
 pub const MAX_CONTEXT_STORE_ENTRIES: usize = 65_537;
 
+#[cfg(not(all(feature = "verus", verus_keep_ghost)))]
+/// Maximum total raw item payload bytes permitted inside one [`Context`]
+/// (2 MiB, sized safely beneath the 4 MiB durable JSONL record limit).
+pub const MAX_CONTEXT_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+
 #[cfg(all(feature = "verus", verus_keep_ghost))]
 vstd::prelude::verus! {
     /// Maximum item count permitted inside one [`Context`].
@@ -36,6 +41,9 @@ vstd::prelude::verus! {
 
     /// Maximum distinct [`Context`] entries permitted inside one [`ContextStore`].
     pub const MAX_CONTEXT_STORE_ENTRIES: usize = 65_537;
+
+    /// Maximum total raw item payload bytes permitted inside one [`Context`].
+    pub const MAX_CONTEXT_TOTAL_BYTES: usize = 2 * 1024 * 1024;
 }
 
 /// Immutable identifier that references a [`Context`] value.
@@ -58,6 +66,9 @@ pub enum ContextError {
     /// Distinct store entry count exceeds [`MAX_CONTEXT_STORE_ENTRIES`].
     #[verin(wire = "store_capacity_exceeded")]
     StoreCapacityExceeded,
+    /// Total raw item payload bytes exceed [`MAX_CONTEXT_TOTAL_BYTES`].
+    #[verin(wire = "byte_limit_exceeded")]
+    ByteLimitExceeded,
 }
 
 impl Error for ContextError {}
@@ -206,6 +217,131 @@ impl<Item: Clone> Context<Item> {
         combined.extend_from_slice(&self.items);
         combined.extend_from_slice(suffix);
         Ok(Self { items: combined })
+    }
+}
+
+/// Payload byte-accounting contract for items stored inside a [`Context`].
+///
+/// Implementations report the logical raw byte size of one item so both
+/// in-memory and durable stores enforce the exact same
+/// [`MAX_CONTEXT_TOTAL_BYTES`] cap deterministically.
+pub trait ContextItemBytes {
+    /// Return the logical raw payload byte count of this context item.
+    fn context_item_bytes(&self) -> usize;
+}
+
+impl ContextItemBytes for str {
+    #[inline]
+    fn context_item_bytes(&self) -> usize {
+        self.len()
+    }
+}
+
+impl ContextItemBytes for [u8] {
+    #[inline]
+    fn context_item_bytes(&self) -> usize {
+        self.len()
+    }
+}
+
+impl ContextItemBytes for alloc::string::String {
+    #[inline]
+    fn context_item_bytes(&self) -> usize {
+        self.len()
+    }
+}
+
+impl ContextItemBytes for Vec<u8> {
+    #[inline]
+    fn context_item_bytes(&self) -> usize {
+        self.len()
+    }
+}
+
+impl<T: ContextItemBytes + ?Sized> ContextItemBytes for &T {
+    #[inline]
+    fn context_item_bytes(&self) -> usize {
+        (**self).context_item_bytes()
+    }
+}
+
+impl<T: ContextItemBytes + ?Sized> ContextItemBytes for alloc::boxed::Box<T> {
+    #[inline]
+    fn context_item_bytes(&self) -> usize {
+        (**self).context_item_bytes()
+    }
+}
+
+impl<T: ContextItemBytes + alloc::borrow::ToOwned + ?Sized> ContextItemBytes
+    for alloc::borrow::Cow<'_, T>
+{
+    #[inline]
+    fn context_item_bytes(&self) -> usize {
+        (**self).context_item_bytes()
+    }
+}
+
+impl<T: ContextItemBytes> ContextItemBytes for Option<T> {
+    #[inline]
+    fn context_item_bytes(&self) -> usize {
+        self.as_ref().map_or(0, ContextItemBytes::context_item_bytes)
+    }
+}
+
+macro_rules! impl_fixed_size_context_item_bytes {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl ContextItemBytes for $ty {
+                #[inline]
+                fn context_item_bytes(&self) -> usize {
+                    core::mem::size_of::<Self>()
+                }
+            }
+        )+
+    };
+}
+
+impl_fixed_size_context_item_bytes!(
+    u8,
+    u16,
+    u32,
+    u64,
+    u128,
+    usize,
+    i8,
+    i16,
+    i32,
+    i64,
+    i128,
+    isize,
+    bool,
+    char,
+    ()
+);
+
+impl<Item: ContextItemBytes> Context<Item> {
+    /// Return the saturating sum of raw payload bytes across all items in this [`Context`].
+    #[must_use]
+    pub fn total_payload_bytes(&self) -> usize {
+        self.items.iter().fold(0usize, |acc, item| acc.saturating_add(item.context_item_bytes()))
+    }
+
+    /// Validate that total item payload bytes do not exceed [`MAX_CONTEXT_TOTAL_BYTES`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContextError::ByteLimitExceeded`] when the combined payload
+    /// byte count exceeds [`MAX_CONTEXT_TOTAL_BYTES`].
+    pub fn check_byte_limit(&self) -> Result<usize, ContextError> {
+        let mut total = 0usize;
+        for item in &self.items {
+            let item_bytes = item.context_item_bytes();
+            if item_bytes > MAX_CONTEXT_TOTAL_BYTES - total {
+                return Err(ContextError::ByteLimitExceeded);
+            }
+            total += item_bytes;
+        }
+        Ok(total)
     }
 }
 
@@ -840,8 +976,9 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{
-        Context, ContextError, ContextId, ContextStore, ContextStoreError, EffectiveInput,
-        MAX_CONTEXT_ITEMS, MAX_CONTEXT_STORE_ENTRIES, common_prefix_len,
+        Context, ContextError, ContextId, ContextItemBytes, ContextStore, ContextStoreError,
+        EffectiveInput, MAX_CONTEXT_ITEMS, MAX_CONTEXT_STORE_ENTRIES, MAX_CONTEXT_TOTAL_BYTES,
+        common_prefix_len,
     };
 
     /// Bound to `spec/features/context.feature` (`@CTX-001`).
@@ -884,6 +1021,7 @@ mod tests {
                 ContextError::EmptyJoin,
                 ContextError::LimitExceeded,
                 ContextError::StoreCapacityExceeded,
+                ContextError::ByteLimitExceeded,
             ]
         );
         for &err in ContextError::members() {
@@ -891,6 +1029,51 @@ mod tests {
             assert_eq!(err.to_string(), err.as_str());
         }
         assert!(ContextError::parse("unknown").is_err());
+    }
+
+    #[test]
+    fn context_item_bytes_and_check_byte_limit_enforce_bound() {
+        struct SyntheticBytes(usize);
+
+        impl ContextItemBytes for SyntheticBytes {
+            fn context_item_bytes(&self) -> usize {
+                self.0
+            }
+        }
+
+        let checked = (|| -> Option<()> {
+            assert_eq!("abc".context_item_bytes(), 3);
+            assert_eq!(alloc::string::String::from("hello").context_item_bytes(), 5);
+            assert_eq!(vec![1u8, 2, 3, 4].context_item_bytes(), 4);
+            assert_eq!(alloc::boxed::Box::<str>::from("xy").context_item_bytes(), 2);
+            assert_eq!(alloc::borrow::Cow::Borrowed("abcd").context_item_bytes(), 4);
+            assert_eq!(Some("z").context_item_bytes(), 1);
+            assert_eq!(None::<&str>.context_item_bytes(), 0);
+            assert_eq!(42u64.context_item_bytes(), 8);
+            assert_eq!(().context_item_bytes(), 0);
+
+            let exact = Context::try_new(vec![
+                SyntheticBytes(MAX_CONTEXT_TOTAL_BYTES - 10),
+                SyntheticBytes(10),
+            ])
+            .ok()?;
+            assert_eq!(exact.total_payload_bytes(), MAX_CONTEXT_TOTAL_BYTES);
+            assert_eq!(exact.check_byte_limit(), Ok(MAX_CONTEXT_TOTAL_BYTES));
+
+            let over_by_one =
+                Context::try_new(vec![SyntheticBytes(MAX_CONTEXT_TOTAL_BYTES), SyntheticBytes(1)])
+                    .ok()?;
+            assert_eq!(over_by_one.total_payload_bytes(), MAX_CONTEXT_TOTAL_BYTES + 1);
+            assert_eq!(over_by_one.check_byte_limit(), Err(ContextError::ByteLimitExceeded));
+
+            let saturating =
+                Context::try_new(vec![SyntheticBytes(usize::MAX), SyntheticBytes(usize::MAX)])
+                    .ok()?;
+            assert_eq!(saturating.total_payload_bytes(), usize::MAX);
+            assert_eq!(saturating.check_byte_limit(), Err(ContextError::ByteLimitExceeded));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
     }
 
     /// Bound to `spec/features/context.feature` (`@CTX-003`).
