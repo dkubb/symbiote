@@ -40,6 +40,13 @@ docstrings. Never introduce silent synonyms.
 | `Scheduler` | Noun | A pure read-only policy component that computes `SessionDisposition` and ranks `Created` `Job`s by `(rank, causal_depth, job_id)`. | `planner`, `dispatcher` |
 | `SessionDisposition` | Noun | The four-state scheduler output: `Selected`, `Blocked`, `Stuck`, or `Waiting`. | `sched_result`, `status` |
 | `Pattern` | Noun | A named, validated, externalized `WorkflowNet` stored in a `PatternCatalog` for human or model reuse. | `template`, `blueprint` |
+| `NativeOperation` | Noun | A closed set of deterministic zero-token mechanical operations executed without an LLM call. | `shell_cmd`, `native_hook` |
+| `CapabilityClass` | Noun | A closed set of LLM task capability classes (`Plan`, `Implement`, `Review`, `Fixup`, `Summarize`) used for deterministic model routing. | `role_tier`, `model_slot` |
+| `ProviderFamily` | Noun | A closed set of supported LLM or CLI execution provider families (`OpenAi`, `Gemini`, `Anthropic`, `CodexCli`, `AntigravityCli`). | `vendor_tag`, `backend_name` |
+| `ModelRoute` | Noun | A validated triple pairing a `ProviderFamily`, a bounded `ModelName`, and a strictly positive `TokenBudget`. | `model_cfg`, `route_row` |
+| `RoutingPolicy` | Noun | A total deterministic mapping from every `CapabilityClass` variant to a validated `ModelRoute`. | `model_map`, `routing_table` |
+| `WorkflowAction` | Noun | A closed union classifying an atomic `WorkflowNet` `Transition` payload as either a zero-token `NativeTransition` or a routed `LlmTransition`. | `node_action`, `step_kind` |
+| `WorkflowCostSummary` | Noun | A verified accounting summary of `NativeTransition`, `LlmTransition`, total `Transition` counts, and maximum LLM token budget for a `WorkflowNet`. | `cost_report`, `budget_stats` |
 | `Runtime` | Noun | The thin steppable `Coordinator` and its five injectable effect traits (`EventLogStore`, `ArtifactStore`, `PatternCatalog`, `WorkerPort`, `RuntimeEnv`). | `engine`, `executor_loop` |
 | `WorkerJobOwnership` | Noun | A closed classification (`Unknown` or `Owned`) stating whether a `WorkerPort` holds in-flight execution state or an unacknowledged report for a `Job`. | `worker_owns_flag` |
 | `PlanTask` | Noun | A validated `dag-chart` task definition with a unique `TaskId`, title, `TaskStatus`, ordered `depends_on` list, and optional description or Git metadata. | `yaml_node`, `plan_item` |
