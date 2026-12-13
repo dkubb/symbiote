@@ -730,9 +730,16 @@ tasks:
   git_base_revision: 78173444a6896238b79c7c7af636f711f8807607
   git_head_revision: 7076f612b14c53194235d6c104d0742564024798
   evidence: 'HEAD 7076f612b14c53194235d6c104d0742564024798: 8 atomic Verus-verified commits (symbiote-runtime 111 verified, 0 errors) adding non-destructive Coordinator recovery checks, SessionRunSalt, dirty unbound worker rejection across CLI/LLM/Sim, persisted report ack reconciliation, recovery pending-report ordering, worker_mut cancel redelivery, and SimWorker Dispatched cancel handling. cargo xtask ci, verus, deny, primitive-audit PASS with 3 sibling catches resolved.'
+- id: T-BUG-COORD-RECOVERY-HARDENING
+  title: Harden Coordinator recovery salt, worker swap, cancel correlation, and report ordering
+  description: 'Codex Pass 24 (5 P1 + 4 P2) + DST Ledger PROOF-CANDIDATE-011/012/013 + pattern-ref recovery observation: (1) persist SessionRunSalt inside SessionStarted so salted recovery cannot accept a foreign worker and unsalted recover cannot accept a salted run, and forbid with_run_salt after startup/recovery; (2) preserve exact pending_report identity across worker replacement so refusing an old report cannot ack/clear a newer replacement success; (3) match recovery persisted-report ack against exact PatternRef and exact outcome instead of accepting any expansion or ValidationRejected; (4) include CancelObserved in cancel redelivery and add cancel-request correlation token (PROOF-CANDIDATE-011) so stale/unsolicited CancelAcknowledged cannot wedge a job; (5) ensure verify_worker_binding + try_recover_with_context_sink share salt cleanly so pre-check never drops/kills a valid worker; (6) make persisted Started, Reconciled, and RetryEvidence recovery idempotent without spurious refusals or duplicate facts; (7) enforce per-job report sequence/ordering (PROOF-CANDIDATE-013) so an out-of-order success before Started is never silently dropped; (8) move salt-separation proof into verin::verus! for the full 63-bit domain and place all new Coordinator tests under isolated RTI paths.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-BUG-COORD-RECOVERY-CODEX
 - id: T-BUG-KERNEL-CANCEL-RETRY-AND-SPLICE
   title: Preserve pending cancel across job retry, isolate sibling splices, and bound rejected IDs
-  description: 'Opus Audit High #2, Medium #12 + Low kernel/runtime invariants: (1) refuse RetryJob (or preserve cancel_requested cleanly with a Verus proof lemma in symbiote-kernel/src/proofs.rs) whenever a job has cancel_requested == true so plan_runner auto-retry cannot silently erase an operator cancel; (2) enforce revision-isolated splice semantics when two concurrent jobs on the same transition both propose splices (state.rs:1221); (3) check WorkerPort::job_ownership on retry_job and record_retry_evidence (matching mark_in_doubt); (4) bound rejected-ID set growth in symbiote-event-log after log capacity is reached.'
+  description: 'Opus Audit High #2, Medium #12 + DST Ledger BUG-001, BUG-003, BUG-004, BUG-018, BUG-023, BUG-031 + DST-WEAKNESS-030: (1) BUG-001: refuse RetryJob (or preserve cancel_requested cleanly with a Verus proof lemma in symbiote-kernel/src/proofs.rs and explicit @KERNEL spec in spec/features/kernel.feature) whenever a job has cancel_requested == true so plan_runner auto-retry cannot silently erase an operator cancel; (2) BUG-003: enforce revision-isolated splice semantics when concurrent sibling jobs on the same transition propose splices (state.rs:1222,1267,1893) and specify same-transition sibling behavior in spec/features/kernel.feature; (3) BUG-004: bound accepted late notifications per terminal job in symbiote-kernel and symbiote-runtime so a misbehaving worker flood cannot exhaust the 65,536-event log and wedge a session; (4) BUG-018: check WorkerPort::job_ownership on Coordinator::retry_job and record_retry_evidence (matching mark_in_doubt), and fix SimWorker retry-parked ownership semantics (DST-WEAKNESS-030); (5) BUG-023 + BUG-031: bound rejected-ID set growth in symbiote-event-log after log capacity is reached, and enforce matching rejection count and byte caps in InMemoryEventLogStore matching FileEventLogStore.'
   status: pending
   assignee: https://github.com/dkubb
   depends_on:
@@ -823,7 +830,7 @@ tasks:
   evidence: 'HEAD 86d46fc88c938758772e74c28ed8af7c8fc4778b: 7 atomic commits adding canonical base_dir pinning + isolated process-CWD tests, UnroutedJobPolicy::FailClosed under WorkspaceWrite, CliParseError::SecretFlagForbidden(&''static str) + redacted ParseError summaries, accurate stuck/validation diagnostics, and non-panicking BrokenPipe handling in main.rs. cargo xtask ci, verus, deny, primitive-audit PASS with 0 siblings.'
 - id: T-BUG-RECOVERY-RECONCILE-AND-TRUNCATION
   title: Add symbiote reconcile, auto-truncate torn crash lines, handle context RecordTooLarge, and polish CLI UX
-  description: 'Opus Audit High #3, Medium #5, #6 + Low CLI/storage durability + clap migration + Codex Pass 17 & 19 follow-ups: (1) prevent --max-ticks/--max-blocked-polls budget exits from stranding in-flight jobs unresumably, raise default --max-ticks from 256 to support 100+ task plans, and add a real symbiote reconcile CLI subcommand for in-doubt jobs; (2) safely truncate an incomplete unacknowledged trailing JSONL line on FileEventLogStore/FileContextLog open after a mid-write crash and fsync parent dir when creating a new session directory; (3) ensure oversized contexts.jsonl lines, oversized composite joins (extending CompositeEntryRejectionReason for StoreError::RecordTooLarge), permanent round-trip failures, and rejected-event records retire cleanly without wedging Coordinator, restrict RecordTooLarge fallback strictly to accepted JobSucceeded writes while reusing the uncommitted EventId, enforce StoreNotEmpty unconditionally before session start, verify recovered contexts against the sink on recover_with_context_sink, and reject duplicate rejected IDs on EventLogIdSnapshot JSON decode; (4) migrate apps/symbiote/src/cli.rs to clap (derive) with verin value parsers using std::env::args_os() so non-UTF-8 secret flags never panic/leak, reject canonical WorkingDir paths altered by whitespace trimming, re-check canonical worktree path at dispatch, preserve legacy absolute-path plan_bindings.json resume when base_dir was absent, fix secret-redaction proptest comparison, and enforce --help, --version, distinct exit codes, repeated-flag rejection, resume provider/model parity, stranded-session status, and UTF-8 BOM handling.'
+  description: 'Opus Audit High #3, Medium #5, #6 + DST Ledger BUG-002, BUG-014, BUG-015, BUG-016, BUG-017, BUG-020, BUG-021, BUG-027, BUG-033 + PROOF-CANDIDATE-010 + clap migration + Codex Pass 17 & 19 follow-ups: (1) BUG-014/015/016/017: prevent --max-ticks/--max-blocked-polls budget exits from stranding in-flight jobs unresumably, raise default --max-ticks from 256 to support 100+ task plans, bound --max-blocked-polls sensibly per Bounds Policy (not 694 days), add a real symbiote reconcile CLI subcommand for in-doubt jobs, report stranded/in-doubt/torn-tail accurately in symbiote status instead of active, and enforce resume provider/model parity; (2) BUG-020/027: safely auto-truncate an incomplete unacknowledged trailing JSONL line on FileEventLogStore/FileContextLog open after a mid-write crash (aligning status and resume), and fsync the parent directory when creating a new session or context-store directory; (3) BUG-002: ensure oversized contexts.jsonl lines, oversized composite joins (extending CompositeEntryRejectionReason for StoreError::RecordTooLarge), permanent round-trip failures, and rejected-event records retire cleanly without wedging Coordinator, restrict RecordTooLarge fallback strictly to accepted JobSucceeded writes while reusing the uncommitted EventId, enforce StoreNotEmpty unconditionally before session start, verify recovered contexts against the sink on recover_with_context_sink, and reject duplicate rejected IDs on EventLogIdSnapshot JSON decode; (4) BUG-033 + PROOF-CANDIDATE-010: ensure a refused run-plan or resume never creates contexts.jsonl or mutates the state dir before validation completes; (5) BUG-021: migrate apps/symbiote/src/cli.rs to clap (derive) with verin value parsers using std::env::args_os() so non-UTF-8 secret flags never panic/leak, add --help/--version, distinct exit codes, reject repeated flags and --dry-run --state-dir conflicts, allow -- and leading-dash values cleanly, reject canonical WorkingDir paths altered by whitespace trimming, re-check canonical worktree path at dispatch, preserve legacy absolute-path plan_bindings.json resume when base_dir was absent, and fix secret-redaction proptest comparison.'
   status: pending
   assignee: https://github.com/dkubb
   depends_on:
@@ -853,6 +860,13 @@ tasks:
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-process-group-env
   git_base_revision: 185e651c6b1b174d11ae82d115b9a785cc3c0f60
   git_head_revision: 9ef547fb0bc8b0d3987746c6d76a5bbf0af0af7f
+- id: T-BUG-ADAPTER-BOUNDS-AND-CLOCK
+  title: Add injectable ClockPort, hard CLI task timeouts, stdin EPIPE/retention fixes, and transport security
+  description: 'Opus DST Ledger APPROACH-041, BUG-008, BUG-013, BUG-028, BUG-032, PROOF-CANDIDATE-001/007/012 + Bounds Policy + T-BUG-PROCESS-GROUP-AND-ENV transport.rs siblings: (1) APPROACH-041: introduce an injectable monotonic ClockPort (and temp-name/ID port) in symbiote-runtime/adapters with real OS default and virtual DST clock, removing direct OS clock/sleep calls from product code; (2) BUG-028 + PROOF-CANDIDATE-012: enforce a bounded hard per-job wall-clock timeout for CLI provider children via ClockPort with recorded deadline facts so crash recovery preserves expiry and neither hung children nor stalled cancel acknowledgements wedge runs indefinitely; (3) BUG-008: ignore stdin BrokenPipe when a child process exits 0 with valid output; (4) BUG-013 + PROOF-CANDIDATE-001: fix worker port has_retained_work (exclude diagnostic cache), bound unknown/finished cancel-request tracking, and make finished-job-in-inflight-map unrepresentable by type; (5) BUG-032: prevent unbounded symbiote-codex-schema-* temp directory leaks across abnormal exits via session-scoped placement or bounded startup cleanup; (6) PROOF-CANDIDATE-007 + transport.rs siblings: fail closed instead of unwrap_or_default() on oversized HTTP CommandStdin, redact HttpHeader Authorization Plain in Debug, enforce allows_bearer_token() at transport layer, and redact raw curl stderr/stdout in TransportError.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-BUG-PROCESS-GROUP-AND-ENV
 - id: T-EFF-NATIVE-PROVIDERS
   title: Build native OpenAI OpenResponses and Gemini streaming tool-calling adapters
   description: 'Wave 3 Self-Hosting Efficiency: replace the CLI-delegation stopgap with native OpenAI (OpenResponses) and Gemini HTTP/streaming tool-calling adapters supporting prompt caching, structured JSON schema outputs, fine-grained token/cost accounting, and direct cancellation without spawning external CLI binaries per step.'
@@ -869,20 +883,6 @@ tasks:
   depends_on:
   - T-EFF-NATIVE-PROVIDERS
   - T-BUG-RESUME-BASE-PATH
-- id: T-MODEL-NONZERO-DOMAINS
-  title: Migrate positive integer verin domains and RetryWitnessId to NonZero* backing
-  description: 'Leverage latest verin NonZero* carrier support across the workspace: migrate positive #[verin::domain(1..=...)] newtypes (TransitionId(NonZeroU16), PlaceId(NonZeroU16), GuardTag(NonZeroU16), CapabilityId(NonZeroU16), JobId(NonZeroU64), SessionId(NonZeroU64), ScopeInstanceId(NonZeroU64), RevisionId(NonZeroU64), ContextId(NonZeroU64), ProducerId(NonZeroU64), LocalSeq(NonZeroU64), Capacity(NonZeroUsize), PatternVersion(NonZeroU16), etc.) to NonZero* backing with Option<T> layout-niche static assertions, and replace handwritten RetryWitnessId with #[verin::domain(1..=9_223_372_036_854_775_807)] pub struct RetryWitnessId(NonZeroU64) so it carries BOTH 8-byte Option niche AND generated Verus upper-bound invariant.'
-  status: pending
-  assignee: https://github.com/dkubb
-  depends_on:
-  - T-DEPS-UPDATE-VERIN
-- id: T-REFACTOR-THISERROR
-  title: Migrate typed error enums to thiserror and ban anyhow in cargo-deny
-  description: 'Ratified engineering preference: add thiserror cleanly (atomic dep add + migration commits) across workspace crates and apps/symbiote to replace handwritten Display/core::error::Error boilerplate on typed error enums while preserving Verus compatibility, and ban anyhow in .cargo/deny.toml so untyped boxed errors cannot be introduced.'
-  status: pending
-  assignee: https://github.com/dkubb
-  depends_on:
-  - T-MODEL-NONZERO-DOMAINS
 - id: T-VERIFY-AST-AND-MUTATION-GAPS
   title: Replace substring Verus opt-in check, cover all 16 plan metadata states, and close five test mutation gaps
   description: 'Astra Verin-Comparison Ledger (/private/tmp/symbiote-verin-ledger.5jVGLcFX) + Codex Pass 11 & 12 follow-ups: (1) replace literal substring scanning in xtask/src/verify_checks.rs:1305 with syntax-aware Verin attribute detection so qualified/imported/aliased verin::domain cannot evade and comments/strings do not false-positive; (2) use independent generator bits in crates/symbiote-plan/src/graph.rs:440 to cover all 16/16 legal metadata combinations with a fixed support check; (3) close all five mutation-survivor gaps: scheduler multiset preservation on >5 jobs (plan.rs:1086), unconditional Ok assertion on 7-task in-bounds plan compilation (compile.rs:980), 253/254/255 joined-branch boundary tests in atlas (combinators.rs:1120), 1xx-5xx non-2xx statuses and independent 408 oracle in adapter-llm (worker.rs:1353), and exact JSON null/shape assertions in plan_runner progress proptest (plan_runner.rs:2931); (4) Codex Pass 11: cap Vec::with_capacity(count.min(usize::from(max_id))) in symbiote-petri/src/proofs.rs allocate_fresh_u16_ids; run optional serde/schemars workspace tests in cargo xtask test/ci; strengthen CompiledBudget serde asymmetric boundary fixtures, targeted MissingTask proptest generator, and compiled_budget::try_new RTI module nesting; (5) Codex Pass 12: tighten conditional if-let-Ok setup checks in apps/symbiote/src/{lib.rs,plan_runner.rs} malformed-plan tests and assert attempt==1 on non-AlreadyExists base errors in symbiote-sim/src/file_store_chaos.rs.'
@@ -934,6 +934,35 @@ tasks:
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-verify-syn-codex
   git_base_revision: a8e3aea66782c55c666632e49cbd6ad55af6ccb6
   git_head_revision: a8e3aea66782c55c666632e49cbd6ad55af6ccb6
+- id: T-DEPS-VERIN-PORTABLE-PIN
+  title: Unify portable workspace verin dependency and upgrade pin to latest vs-next release
+  description: 'Opus Audit Medium #8 + DST Ledger BUG-019 + latest vs-next verin upgrade (cdf12ef+): (1) replace all 14 hardcoded ../../../symbiote-2026-dec/.tools/verin-pin crate paths with verin = { workspace = true } in root Cargo.toml so renamed checkouts and worktrees resolve from a single root manifest without depending on the parent folder name; (2) upgrade the pinned verin revision from e65f92d to latest vs-next main (cdf12ef+), record the exact pinned commit in one machine-checked location, add a cargo xtask verify ratchet keeping docs/verification.md and docs/verin-feature-requests.md in sync with the recorded pin, and verify full cargo xtask ci + cargo xtask verus under both verus and verus,serde.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-VERIFY-SYN-CODEX
+- id: T-MODEL-NONZERO-DOMAINS
+  title: Migrate positive integer verin domains and RetryWitnessId to NonZero* backing
+  description: 'Leverage latest verin NonZero* carrier support across the workspace: migrate positive #[verin::domain(1..=...)] newtypes (TransitionId(NonZeroU16), PlaceId(NonZeroU16), GuardTag(NonZeroU16), CapabilityId(NonZeroU16), JobId(NonZeroU64), SessionId(NonZeroU64), ScopeInstanceId(NonZeroU64), RevisionId(NonZeroU64), ContextId(NonZeroU64), ProducerId(NonZeroU64), LocalSeq(NonZeroU64), Capacity(NonZeroUsize), PatternVersion(NonZeroU16), etc.) to NonZero* backing with Option<T> layout-niche static assertions, and replace handwritten RetryWitnessId with #[verin::domain(1..=9_223_372_036_854_775_807)] pub struct RetryWitnessId(NonZeroU64) so it carries BOTH 8-byte Option niche AND generated Verus upper-bound invariant.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-DEPS-UPDATE-VERIN
+  - T-DEPS-VERIN-PORTABLE-PIN
+- id: T-REFACTOR-THISERROR
+  title: Migrate typed error enums to thiserror and ban anyhow in cargo-deny
+  description: 'Ratified engineering preference: add thiserror cleanly (atomic dep add + migration commits) across workspace crates and apps/symbiote to replace handwritten Display/core::error::Error boilerplate on typed error enums while preserving Verus compatibility, and ban anyhow in .cargo/deny.toml so untyped boxed errors cannot be introduced.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-MODEL-NONZERO-DOMAINS
+- id: T-VERIFY-GATE-HARDENING-R3
+  title: Close remaining xtask verify scanner gaps for include!, Tier 0 workspace/plurals, and uv/pipx/pyz
+  description: 'Opus DST Ledger BUG-024: close the four remaining repository-gate bypasses in xtask/src/{main.rs,verify_checks.rs}: (1) follow include!() / inspect included non-.rs source files (e.g. .inc) in the syn Verus-escape and coverage(off) scanners; (2) catch pluralized Tier 0 forbidden harness vocabulary stems (Sessions, jobs, Coordinators, EventLogs, Workflows) without false positives; (3) resolve { workspace = true } dependencies against root [workspace.dependencies] in Tier 0 manifest isolation checks; (4) reject #!/usr/bin/env -S uv run --script, #!/usr/bin/env pipx run, and .pyz archives in the No-Python ratchet.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-VERIFY-SYN-CODEX
 - id: T-VERUS-POSTCONDITIONS-AND-PROVENANCE
   title: Strengthen Verus postconditions, string provenance accessors, and CompiledBudget model check
   description: 'Astra Verus/Verin audit (/private/tmp/symbiote-verus-audit.3vita26O): (1) strengthen postconditions on all 7 Verus proof functions (compiled_net_budget exact iff, find_conflict_in_range/find_conflict_arc_pair i<j, collect_fresh_u16_in_range prefix & lo-bound, allocate_fresh_u16_ids/place_ids/transition_ids exact min(requested, free_slots) cardinality); (2) strengthen whole-string UTF-8 & alphabet provenance contracts on PatternId, TaskId, and ArtifactDigest; (3) add fork + join < transitions cross-field check to CompiledBudget verin::model.'
@@ -970,6 +999,24 @@ tasks:
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-eff-context-join
   git_base_revision: 010faac6d8b8854d3ad5d6e7d61d1089f2bfedb7
   git_head_revision: 010faac6d8b8854d3ad5d6e7d61d1089f2bfedb7
+- id: T-BUG-CONTEXT-AND-PLAN-BOUNDS
+  title: Enforce unified context byte/entry caps, O(1) interning, plan YAML BOM/edge fixes, and app catalog wiring
+  description: 'Opus DST Ledger BUG-022, BUG-029, BUG-030, DST-WEAKNESS-033 + Bounds Policy: (1) BUG-029: enforce a unified hard total context byte cap (~2x expected worst case) across both in-memory ContextStore and DurableContextStore/Coordinator with a typed ContextByteLimitExceeded error (plus optional soft-limit observation hook per Bounds Policy) so in-memory and persisted runs agree and fail early; (2) BUG-030: enforce an explicit entry cap and O(1) indexed deduplication in symbiote-context::ContextStore and FileContextLog, eliminating quadratic interning and load scans; (3) BUG-022: handle leading UTF-8 BOM cleanly in symbiote-plan parser, report duplicate top-level tasks: explicitly as duplicate, and specify/handle inline sequence trailing-comma and multi-line forms in spec/features/plan.feature; (4) DST-WEAKNESS-033: allow symbiote run-plan to configure/load an Atlas pattern catalog so PatternRef dynamic expansions work end-to-end in the application.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-EFF-CONTEXT-JOIN-SCALE
+- id: T-DST-GEN-AND-ORACLE-HARDENING
+  title: Upstream 3-seed separation, high-coverage generators, app/file-store tracks, and strict DST oracles
+  description: 'Opus DST Ledger APPROACH-001..039, APPROACH-042 + DST-WEAKNESS-001..051: upstream the proven DST generator and oracle upgrades into crates/symbiote-sim: (1) APPROACH-042: split single seed into independent (workflow_seed, schedule_seed, fault_seed) streams with reproducible 3-tuple reporting and per-dimension shrinking; (2) promote structured plan-DAG shapes + exact context oracle, hostile YAML exact-error classifier, grammar-aware valid YAML round-tripper, Atlas combinator/catalog track, Tier 0 direct Petri/EventLog/Context/Scheduler model tracks, guided 70/30 kernel command synthesis + targeted refusal fuzzer with expected-refusal assertions, budget-aware boundary-mode generated worlds (fixing DST-WEAKNESS-050), and distinct generator-construction vs liveness errors (DST-WEAKNESS-051); (3) add durable file-store multi-crash track, ambiguous-commit + worker-amnesia faults, real-process fake provider track, and app-layer run-plan + CLI surface fuzzer track; (4) enable cancel-lineage, splice-isolation, worker-ownership, in-doubt/stranded-status, secret-echo, working-dir, and minimum fault-fired oracles by default, plus debug-assertions + overflow-checks DST verification profile.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-BUG-KERNEL-CANCEL-RETRY-AND-SPLICE
+  - T-BUG-RECOVERY-RECONCILE-AND-TRUNCATION
+  - T-BUG-COORD-RECOVERY-HARDENING
+  - T-BUG-ADAPTER-BOUNDS-AND-CLOCK
+  - T-BUG-CONTEXT-AND-PLAN-BOUNDS
 - id: T-EFF-ATLAS-DETERMINISTIC-WORKFLOWS
   title: Add zero-token native workflow transitions and per-capability model routing in Atlas
   description: 'Wave 3 Self-Hosting Efficiency: introduce zero-token deterministic Rust transitions (worktree setup, cargo xtask gates, rebase/ff merge, dag-chart updates) alongside LLM transitions in reusable symbiote-atlas workflow nets (Implement -> Gate -> Review -> Fixup -> Integrate), plus per-capability provider/model routing so mechanical steps cost zero tokens and heavy models run only where needed.'
@@ -987,7 +1034,7 @@ tasks:
   - T-MODEL-STATE-SPACE-MINIMIZE
 - id: T-VERUS-PROD-PROOF-LINKAGE
   title: Link Verus proofs directly to production Context, EventLog, PetriNet, and Scheduler implementations
-  description: 'Opus Audit Medium #11: close proof-to-production gaps so Verus verifies the actual executing code rather than parallel abstract copies: (1) prove generic Context::join/extend/common_prefix_len directly in symbiote-context instead of u64-only copies; (2) link symbiote-event-log vector-clock admission directly to its Verus invariants; (3) either add a real Verus ConflictsResolved type invariant on PetriNet or align docs/verification.md honestly with what is proven; (4) use the Verus-verified TieBreakKey directly in symbiote-scheduler production ordering.'
+  description: 'Opus Audit Medium #11 + DST Ledger BUG-025, BUG-026, PROOF-CANDIDATE-002..009, PROOF-CANDIDATE-014..018: close proof-to-production gaps and replace unreachable defensive code with proofs/types: (1) BUG-025: prove generic Context::join/extend/common_prefix_len directly in symbiote-context instead of dead u64-only copies; (2) PROOF-CANDIDATE-017: link symbiote-event-log vector-clock admission and causal-clock merge directly to Verus invariants; (3) BUG-026 + PROOF-CANDIDATE-002 + PROOF-CANDIDATE-018: formalize guard disjointness on sibling branches in symbiote-petri (closed-set/proof obligation), add a real Verus ConflictsResolved invariant (or align docs/verification.md), and enforce transition output-place cap via bounded type or Verus splice postcondition; (4) PROOF-CANDIDATE-014/015/016: use Verus-verified TieBreakKey in symbiote-scheduler production ordering, prove waiting implies drained scopes, prove greedy port assignment completeness, and eliminate silent workflow revision fallback via total lookup/Verus invariant; (5) PROOF-CANDIDATE-003..009: prove derived bounds (off-by-one blocked-poll cap, status job count <= event count, context-log entries <= events + 1, CLI prompt <= command stdin, selected-batch and compiled-step/rollup caps) and delete unreachable bucket-C error arms where proven.'
   status: pending
   assignee: https://github.com/dkubb
   depends_on:
