@@ -306,8 +306,14 @@ impl schemars::JsonSchema for CommandArgs {
 }
 
 #[verin::domain(bytes(0..=4_194_304))]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct ValidCommandStdin(String);
+
+impl fmt::Debug for ValidCommandStdin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ValidCommandStdin(<redacted {} bytes>)", self.as_str().len())
+    }
+}
 
 /// Typed error returned when constructing [`CommandStdin`] fails validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -322,7 +328,11 @@ impl fmt::Display for CommandStdinError {
 impl core::error::Error for CommandStdinError {}
 
 /// Bounded UTF-8 payload written to child process standard input (`0..=4_194_304` bytes).
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+///
+/// Redacts raw payload bytes in [`fmt::Debug`] and [`fmt::Display`] so stdin
+/// secrets (such as `curl -K -` `Authorization` headers or prompt contents)
+/// never leak into diagnostic formatting.
+#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CommandStdin {
     inner: String,
 }
@@ -363,9 +373,15 @@ impl Deref for CommandStdin {
     }
 }
 
+impl fmt::Debug for CommandStdin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CommandStdin(<redacted {} bytes>)", self.inner.len())
+    }
+}
+
 impl fmt::Display for CommandStdin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.inner)
+        write!(f, "<redacted {} bytes>", self.inner.len())
     }
 }
 
@@ -1580,14 +1596,41 @@ mod tests {
         use super::*;
 
         #[test]
-        fn enforces_byte_cap_and_displays_value() {
+        fn enforces_byte_cap_and_redacts_debug_and_display() {
             let empty = CommandStdin::empty();
             assert!(empty.is_empty());
             assert_eq!(CommandStdin::default(), empty);
+            assert_eq!(format!("{empty:?}"), "CommandStdin(<redacted 0 bytes>)");
+            assert_eq!(empty.to_string(), "<redacted 0 bytes>");
 
-            let valid = CommandStdin::from_str("hello");
-            assert_eq!(valid.as_ref().map(CommandStdin::as_str), Ok("hello"));
-            assert_eq!(valid.as_ref().map(ToString::to_string).as_deref(), Ok("hello"));
+            let secret = "header = \"Authorization: Bearer sk-secret-token-999\"";
+            let valid = CommandStdin::from_str(secret);
+            assert_eq!(valid.as_ref().map(CommandStdin::as_str), Ok(secret));
+            if let Ok(stdin) = &valid {
+                let debug = format!("{stdin:?}");
+                let display = stdin.to_string();
+                assert_eq!(debug, format!("CommandStdin(<redacted {} bytes>)", secret.len()));
+                assert_eq!(display, format!("<redacted {} bytes>", secret.len()));
+                assert!(!debug.contains("sk-secret-token-999"));
+                assert!(!display.contains("sk-secret-token-999"));
+                let spec = CommandSpec {
+                    program: ProgramName::CURL,
+                    args: CommandArgs::empty(),
+                    stdin: stdin.clone(),
+                    working_dir: None,
+                };
+                let spec_debug = format!("{spec:?}");
+                assert!(spec_debug.contains("<redacted"));
+                assert!(!spec_debug.contains("sk-secret-token-999"));
+                if let Ok(inner) = super::super::ValidCommandStdin::try_new(secret.to_owned()) {
+                    let inner_debug = format!("{inner:?}");
+                    assert_eq!(
+                        inner_debug,
+                        format!("ValidCommandStdin(<redacted {} bytes>)", secret.len())
+                    );
+                    assert!(!inner_debug.contains("sk-secret-token-999"));
+                }
+            }
 
             let too_big = CommandStdin::try_new("a".repeat(MAX_COMMAND_STDIN_BYTES + 1));
             assert!(too_big.as_ref().is_err_and(|e| !e.to_string().is_empty()));

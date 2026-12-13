@@ -1338,10 +1338,15 @@ mod tests {
                             assert!(spec.args.contains(&"-".to_owned()));
                             assert!(spec.args.contains(&"--max-time".to_owned()));
                             assert!(spec.args.contains(&"30".to_owned()));
-                            // Credentials and payload MUST NOT appear in process argv.
+                            // Credentials and payload MUST NOT appear in process argv or Debug/Display formatting.
                             assert!(!spec.args.iter().any(|arg| arg.contains("sk-never-in-argv")));
                             assert!(!spec.args.iter().any(|arg| arg.contains("Authorization")));
                             assert!(!spec.args.iter().any(|arg| arg.contains("line1")));
+                            let spec_debug = format!("{spec:?}");
+                            let stdin_display = spec.stdin.to_string();
+                            assert!(spec_debug.contains("<redacted"));
+                            assert!(!spec_debug.contains("sk-never-in-argv"));
+                            assert!(!stdin_display.contains("sk-never-in-argv"));
                             // Headers and body travel via stdin config.
                             assert!(
                                 spec.stdin
