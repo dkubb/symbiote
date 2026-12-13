@@ -798,10 +798,14 @@ tasks:
 - id: T-BUG-WORKER-POLL-AND-IO-PARITY
   title: Preserve live process ownership across poll I/O errors and align sync vs concurrent runner bounds
   description: 'Astra Deep Audit High #3 + Finding #7 + Codex Pass 13 + Codex --output-schema: (1) separate uncertain try_wait I/O failures from confirmed process exit in ConcurrentCliWorkerPort (Running/Stopping/Exited) so failed kill() followed by a poll I/O error never drops the live handle or releases scheduler capacity; (2) align synchronous StdProcessRunner::run and concurrent StdSpawnedProcess on exact MAX_PROCESS_OUTPUT_BYTES (4 MiB), broken-pipe stdin errors, and consistent ProcessError::IoFailed failure classification (not spawn_failed vs poll_failed); (3) fix CurlHttpTransport prepare_threaded delegation; (4) wire codex exec --output-schema <FILE> using an exclusively owned RAII temp JSON schema file (from provider_response_json_schema(), compatible with OpenAI strict schema rules) and reserve --json-schema, --json-schema=*, --output-schema, and --output-schema=* in ExtraCliArgs; (5) tighten CliFailureDiagnostic so contradictory (class, exit) states are unrepresentable, reject embedded newlines in CliFailureSummary, and evict oldest recorded diagnostics (FIFO) rather than lowest JobId.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: active
+  assignee: antigravity:worker-worker-poll-io
   depends_on:
   - T-DOGFOOD-CLI-UX
+  git_branch: dkubb/fix/worker-poll-io-parity
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-worker-poll-io
+  git_base_revision: 9bf34305302bf04caf8849db5fe73dda4615b214
+  git_head_revision: 9bf34305302bf04caf8849db5fe73dda4615b214
 - id: T-EFF-NATIVE-PROVIDERS
   title: Build native OpenAI OpenResponses and Gemini streaming tool-calling adapters
   description: 'Wave 3 Self-Hosting Efficiency: replace the CLI-delegation stopgap with native OpenAI (OpenResponses) and Gemini HTTP/streaming tool-calling adapters supporting prompt caching, structured JSON schema outputs, fine-grained token/cost accounting, and direct cancellation without spawning external CLI binaries per step.'
