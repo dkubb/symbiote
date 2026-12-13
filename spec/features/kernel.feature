@@ -177,7 +177,7 @@ Feature: Lowered Petri execution authority and replayable kernel state
       Given a ScopeInstance holding enabled input Tokens for a Composite Transition
       When Command::RejectCompositeEntry targets a non-composite Transition or unknown ScopeInstance
       Then apply returns ExpectedCompositeTransition or UnknownScope without modifying any Marking
-      When Command::RejectCompositeEntry targets a Composite Transition with ContextLimitExceeded whose consumed Dependency Tokens have fewer than two distinct ContextIds
+      When Command::RejectCompositeEntry targets a Composite Transition with ContextLimitExceeded whose consumed Dependency Tokens all share one EventId origin and ContextId
       Then apply returns CompositeEntryStillAdmissible without modifying any Marking
       When Command::RejectCompositeEntry targets an enabled Composite Transition with ContextLimitExceeded, RecordTooLarge, or InvalidRecord in a Pending or Returned ScopeInstance
       Then Fact::CompositeEntryRejected records the consumed Tokens, active RevisionId, and CompositeEntryRejectionReason
@@ -217,6 +217,7 @@ Feature: Lowered Petri execution authority and replayable kernel state
       When ExecutionState::derive_effective_input joins each converging Transition in declared port order
       Then the overlapping diamond emits the shared ancestor Job's Context items once in declared port order without duplicating them
       And the parallel independent Jobs retain both equal text items because each originates from a distinct EventId
+      And equal-text sibling Jobs feeding a Composite Transition enter with the joined Context or reject overflow cleanly
       And overflowing provenance-deduplicated Context joins still fail closed with ContextError::LimitExceeded
 
   Rule: Active CancelRequested forbids RetryJob across the Job lifecycle

@@ -2444,23 +2444,23 @@ fn derive_composite_entry_outcome(consumed_pairs: &[(PortKind, KernelToken)]) ->
 }
 
 fn single_dependency_context_id(consumed_pairs: &[(PortKind, KernelToken)]) -> Option<ContextId> {
-    let mut dep_ids = consumed_pairs
+    let mut dep_tokens = consumed_pairs
         .iter()
         .filter(|(kind, _)| *kind == PortKind::Dependency)
-        .map(|(_, token)| *token.data());
-    let first = dep_ids.next()?;
-    dep_ids.all(|id| id == first).then_some(first)
+        .map(|(_, token)| (*token.origin(), *token.data()));
+    let (first_origin, first_id) = dep_tokens.next()?;
+    dep_tokens.all(|(origin, id)| origin == first_origin && id == first_id).then_some(first_id)
 }
 
 fn has_distinct_dependency_contexts(consumed_pairs: &[(PortKind, KernelToken)]) -> bool {
-    let mut dep_ids = consumed_pairs
+    let mut dep_tokens = consumed_pairs
         .iter()
         .filter(|(kind, _)| *kind == PortKind::Dependency)
-        .map(|(_, token)| *token.data());
-    let Some(first) = dep_ids.next() else {
+        .map(|(_, token)| (*token.origin(), *token.data()));
+    let Some((first_origin, first_id)) = dep_tokens.next() else {
         return false;
     };
-    dep_ids.any(|id| id != first)
+    dep_tokens.any(|(origin, id)| origin != first_origin || id != first_id)
 }
 
 impl ExecutionState {

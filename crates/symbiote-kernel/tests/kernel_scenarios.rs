@@ -4305,6 +4305,98 @@ fn kernel_17_provenance_aware_context_join_deduplicates_shared_ancestors_and_pre
         Err(KernelError::Context(ContextError::LimitExceeded))
     );
 
+    // Part 4: Equal-text siblings sharing one interned ContextId into a Composite Transition
+    // enter cleanly with [root, same, same] (rejecting [root, same]) and reject 257-item overflow.
+    assert_equal_text_sibling_composite_entry_and_overflow()?;
+
+    Ok(())
+}
+
+fn assert_equal_text_sibling_composite_entry_and_overflow() -> TestResult {
+    // 1. Equal-text siblings [root, same] share one ContextId, join to [root, same, same].
+    let mut store = ContextStore::<&'static str>::new();
+    let root_ctx = store.intern(Context::try_new(vec!["root"])?)?;
+    let same_ctx = store.intern(Context::try_new(vec!["root", "same"])?)?;
+    let joined_ctx = store.intern(Context::try_new(vec!["root", "same", "same"])?)?;
+    let (mut state, seq) = prepare_two_branch_state(&store, root_ctx, same_ctx, same_ctx)?;
+    let ready = state.view().ready_composite_entries().into_iter().next();
+    let Some(ready) = ready else {
+        return Err("expected ready composite entry for equal-text siblings".into());
+    };
+    let derived = state.view().derive_composite_entry_input(&ready, &store)?;
+    assert_eq!(derived.context.items(), &["root", "same", "same"]);
+    assert_eq!(
+        state.apply_with_contexts(
+            Proposal::new(
+                EventId::try_new(1, seq)?,
+                Command::EnterComposite {
+                    parent_scope: ROOT_SCOPE_ID,
+                    child_scope: ScopeInstanceId::const_new::<2>(),
+                    transition: ready.transition,
+                    selected_indices: ready.selected_indices.clone(),
+                    entry_context_id: same_ctx,
+                },
+            ),
+            &store,
+        ),
+        Err(Refusal::DomainRejected(KernelError::CompositeEntryContextMismatch {
+            expected: Some(joined_ctx),
+            supplied: same_ctx,
+        }))
+    );
+    state.apply_with_contexts(
+        Proposal::new(
+            EventId::try_new(1, seq + 1)?,
+            Command::EnterComposite {
+                parent_scope: ROOT_SCOPE_ID,
+                child_scope: ScopeInstanceId::const_new::<2>(),
+                transition: ready.transition,
+                selected_indices: ready.selected_indices,
+                entry_context_id: joined_ctx,
+            },
+        ),
+        &store,
+    )?;
+    let mut replayed_checked =
+        ExecutionState::replay_with_contexts(state.event_log().accepted(), &store)?;
+    replayed_checked.restore_rejected(EventId::try_new(1, seq)?)?;
+    assert_eq!(replayed_checked, state);
+    let mut replayed_unchecked = ExecutionState::replay(state.event_log().accepted())?;
+    replayed_unchecked.restore_rejected(EventId::try_new(1, seq)?)?;
+    assert_eq!(replayed_unchecked, state);
+
+    // 2. Equal-text siblings each appending 128 identical items overflow (1 + 128 + 128 = 257).
+    let mut ov_store = ContextStore::<&'static str>::new();
+    let ov_root = ov_store.intern(Context::try_new(vec!["root"])?)?;
+    let mut half = vec!["root"];
+    half.resize(129, "x");
+    let ov_same = ov_store.intern(Context::try_new(half)?)?;
+    let (mut ov_state, ov_seq) = prepare_two_branch_state(&ov_store, ov_root, ov_same, ov_same)?;
+    let ov_ready = ov_state.view().ready_composite_entries().into_iter().next();
+    let Some(ov_ready) = ov_ready else {
+        return Err("expected ready composite entry for overflowing equal-text siblings".into());
+    };
+    assert_eq!(
+        ov_state.view().derive_composite_entry_input(&ov_ready, &ov_store),
+        Err(KernelError::Context(ContextError::LimitExceeded))
+    );
+    ov_state.apply_with_contexts(
+        Proposal::new(
+            EventId::try_new(1, ov_seq)?,
+            Command::RejectCompositeEntry {
+                parent_scope: ROOT_SCOPE_ID,
+                transition: ov_ready.transition,
+                selected_indices: ov_ready.selected_indices,
+                reason: CompositeEntryRejectionReason::ContextLimitExceeded,
+            },
+        ),
+        &ov_store,
+    )?;
+    assert_eq!(
+        ExecutionState::replay_with_contexts(ov_state.event_log().accepted(), &ov_store)?,
+        ov_state
+    );
+    assert_eq!(ExecutionState::replay(ov_state.event_log().accepted())?, ov_state);
     Ok(())
 }
 
