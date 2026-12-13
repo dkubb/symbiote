@@ -290,13 +290,16 @@ verin::verus! {
         }
 
         /// Specification predicate enforcing compiled `WorkflowNet` place and
-        /// transition structural lower bounds:
+        /// transition structural lower and upper bounds:
         ///
-        /// - Single-root single-leaf plans (`fork == 0 && join == 0`) require
-        ///   `places >= transitions + 1`.
-        /// - Plans with a synthetic `PlanFork` or `PlanJoin` (`fork == 1 || join == 1`)
-        ///   require at least four transitions (`>= 2` tasks with fork+join or `>= 3`
-        ///   tasks with one synthetic transition) and `places >= transitions + 2`.
+        /// - Single-root single-leaf plans (`fork == 0 && join == 0`, `tasks == transitions`):
+        ///   `transitions + 1 <= places <= 2 + tasks * (tasks - 1) / 2`
+        ///   (in particular `transitions == 1` forces `places == 2`, and `transitions == 2` forces `places == 3`).
+        /// - Single-synthetic plans (`fork + join == 1`, `tasks == transitions - 1 >= 3`):
+        ///   `transitions + 2 <= places <= 3 + tasks * (tasks - 1) / 2`.
+        /// - Fork-and-join plans (`fork == 1 && join == 1`, `tasks == transitions - 2 >= 2`):
+        ///   `transitions + 2 <= places <= 2 + 2 * tasks` for `tasks <= 3`,
+        ///   and `transitions + 2 <= places <= 4 + tasks * (tasks - 1) / 2` for `tasks >= 4`.
         pub open spec fn spec_consistent_counts(
             places: usize,
             transitions: usize,
@@ -304,9 +307,26 @@ verin::verus! {
             join: usize,
         ) -> bool {
             if fork == 0 && join == 0 {
-                places >= transitions + 1
+                transitions >= 1
+                    && places >= transitions + 1
+                    && (places as int)
+                        <= 2 + (transitions as int) * ((transitions - 1) as int) / 2
             } else {
-                transitions >= 4 && places >= transitions + 2
+                fork <= 1
+                    && join <= 1
+                    && transitions >= 4
+                    && places >= transitions + 2
+                    && (places as int) <= if fork == 1 && join == 1 {
+                        let tasks = (transitions - 2) as int;
+                        if tasks <= 3 {
+                            2 + 2 * tasks
+                        } else {
+                            4 + tasks * (tasks - 1) / 2
+                        }
+                    } else {
+                        let tasks = (transitions - 1) as int;
+                        3 + tasks * (tasks - 1) / 2
+                    }
             }
         }
 
@@ -321,10 +341,59 @@ verin::verus! {
             ensures
                 ok == Self::spec_consistent_counts(*places, *transitions, *fork, *join),
         {
-            if *fork == 0 && *join == 0 {
-                *places > *transitions
+            let places = *places;
+            let transitions = *transitions;
+            let fork = *fork;
+            let join = *join;
+
+            if fork == 0 && join == 0 {
+                if transitions < 1 || places <= transitions {
+                    return false;
+                }
+                let t = transitions as u128;
+                proof {
+                    assert((t as int) * ((t - 1) as int) <= u128::MAX as int)
+                        by (nonlinear_arith)
+                        requires
+                            1 <= t as int,
+                            t as int <= u64::MAX as int;
+                    assert(2 + (t as int) * ((t - 1) as int) / 2 <= u128::MAX as int)
+                        by (nonlinear_arith)
+                        requires
+                            1 <= t as int,
+                            t as int <= u64::MAX as int;
+                }
+                (places as u128) <= 2u128 + t * (t - 1) / 2
+            } else if fork <= 1 && join <= 1 && transitions >= 4 && places >= 2 && places - 2 >= transitions {
+                let tasks = if fork == 1 && join == 1 {
+                    (transitions - 2) as u128
+                } else {
+                    (transitions - 1) as u128
+                };
+                proof {
+                    assert((tasks as int) * ((tasks - 1) as int) <= u128::MAX as int)
+                        by (nonlinear_arith)
+                        requires
+                            2 <= tasks as int,
+                            tasks as int <= u64::MAX as int;
+                    assert(4 + (tasks as int) * ((tasks - 1) as int) / 2 <= u128::MAX as int)
+                        by (nonlinear_arith)
+                        requires
+                            2 <= tasks as int,
+                            tasks as int <= u64::MAX as int;
+                }
+                let max_places = if fork == 1 && join == 1 {
+                    if tasks <= 3 {
+                        2u128 + 2u128 * tasks
+                    } else {
+                        4u128 + tasks * (tasks - 1) / 2
+                    }
+                } else {
+                    3u128 + tasks * (tasks - 1) / 2
+                };
+                (places as u128) <= max_places
             } else {
-                *transitions >= 4 && *places >= 2 && *places - 2 >= *transitions
+                false
             }
         }
 
@@ -440,6 +509,101 @@ verin::verus! {
         let places = 2 + edges + fork_places + join_places;
         if places > PETRI_MAX_PLACES {
             return None;
+        }
+
+        proof {
+            if fork_transitions == 0 && join_transitions == 0 {
+                assert(roots == 1 && leaves == 1);
+                if edges == 0 {
+                    assert(tasks == 1 && places == 2);
+                } else {
+                    assert(roots + leaves <= tasks);
+                    assert(
+                        (places as int)
+                            <= 2 + (tasks as int) * ((tasks - 1) as int) / 2
+                    );
+                }
+                assert(CompiledBudget::spec_consistent_counts(
+                    places,
+                    transitions,
+                    fork_transitions,
+                    join_transitions,
+                ));
+            } else if fork_transitions == 1 && join_transitions == 0 {
+                assert(roots >= 2 && leaves == 1 && edges > 0 && roots + leaves <= tasks);
+                assert((roots as int) - (roots as int) * ((roots - 1) as int) / 2 <= 1)
+                    by (nonlinear_arith)
+                    requires
+                        2 <= roots as int;
+                assert(CompiledBudget::spec_consistent_counts(
+                    places,
+                    transitions,
+                    fork_transitions,
+                    join_transitions,
+                ));
+            } else if fork_transitions == 0 && join_transitions == 1 {
+                assert(roots == 1 && leaves >= 2 && edges > 0 && roots + leaves <= tasks);
+                assert((leaves as int) - (leaves as int) * ((leaves - 1) as int) / 2 <= 1)
+                    by (nonlinear_arith)
+                    requires
+                        2 <= leaves as int;
+                assert(CompiledBudget::spec_consistent_counts(
+                    places,
+                    transitions,
+                    fork_transitions,
+                    join_transitions,
+                ));
+            } else {
+                assert(fork_transitions == 1 && join_transitions == 1 && roots >= 2 && leaves >= 2);
+                if edges == 0 {
+                    assert(roots == tasks && leaves == tasks && tasks >= 2);
+                    if tasks > 3 {
+                        assert(
+                            2 + 2 * (tasks as int)
+                                <= 4 + (tasks as int) * ((tasks - 1) as int) / 2
+                        ) by (nonlinear_arith)
+                            requires
+                                4 <= tasks as int;
+                    }
+                } else if (roots as int) + (leaves as int) <= (tasks as int) {
+                    assert(tasks >= 4);
+                    assert(
+                        (roots as int) - (roots as int) * ((roots - 1) as int) / 2 <= 1
+                            && (leaves as int) - (leaves as int) * ((leaves - 1) as int) / 2 <= 1
+                    ) by (nonlinear_arith)
+                        requires
+                            2 <= roots as int,
+                            2 <= leaves as int;
+                } else if tasks > 3 {
+                    assert(
+                        2 + ((tasks - leaves) as int) * ((tasks - roots) as int)
+                            + (roots as int) + (leaves as int)
+                            <= 4 + (tasks as int) * ((tasks - 1) as int) / 2
+                    ) by (nonlinear_arith)
+                        requires
+                            4 <= tasks as int,
+                            2 <= roots as int,
+                            (roots as int) < (tasks as int),
+                            2 <= leaves as int,
+                            (leaves as int) < (tasks as int),
+                            (roots as int) + (leaves as int) > (tasks as int);
+                } else {
+                    assert(tasks == 3 && roots == 2 && leaves == 2);
+                    assert(((tasks - leaves) as int) * ((tasks - roots) as int) == 1)
+                        by (nonlinear_arith)
+                        requires
+                            tasks == 3,
+                            roots == 2,
+                            leaves == 2;
+                    assert(edges <= 1);
+                }
+                assert(CompiledBudget::spec_consistent_counts(
+                    places,
+                    transitions,
+                    fork_transitions,
+                    join_transitions,
+                ));
+            }
         }
 
         CompiledBudget::try_new(places, transitions, fork_transitions, join_transitions).ok()
@@ -1339,9 +1503,18 @@ mod tests {
 
             #[test]
             fn accepts_budgets_with_at_least_one_task_and_rejects_missing_task() {
-                for (places, transitions, fork, join) in
-                    [(2, 1, 0, 0), (6, 4, 1, 0), (6, 4, 0, 1), (6, 4, 1, 1), (256, 254, 1, 1)]
-                {
+                for (places, transitions, fork, join) in [
+                    (2, 1, 0, 0),
+                    (3, 2, 0, 0),
+                    (5, 3, 0, 0),
+                    (6, 4, 1, 0),
+                    (9, 5, 1, 0),
+                    (6, 4, 0, 1),
+                    (6, 4, 1, 1),
+                    (8, 5, 1, 1),
+                    (10, 6, 1, 1),
+                    (256, 254, 1, 1),
+                ] {
                     let budget = CompiledBudget::try_new(places, transitions, fork, join);
                     assert_eq!(
                         budget.map(|b| (
@@ -1367,13 +1540,22 @@ mod tests {
 
                 for (places, transitions, fork, join) in [
                     (2, 2, 0, 0),
+                    (3, 1, 0, 0),
+                    (4, 2, 0, 0),
+                    (6, 3, 0, 0),
                     (3, 3, 0, 0),
                     (2, 2, 1, 0),
                     (2, 2, 0, 1),
                     (2, 3, 1, 1),
                     (5, 4, 1, 0),
+                    (7, 4, 1, 0),
+                    (10, 5, 1, 0),
                     (5, 4, 0, 1),
+                    (7, 4, 0, 1),
                     (5, 4, 1, 1),
+                    (7, 4, 1, 1),
+                    (9, 5, 1, 1),
+                    (11, 6, 1, 1),
                     (6, 3, 1, 0),
                     (6, 3, 0, 1),
                     (6, 3, 1, 1),
@@ -1429,8 +1611,10 @@ mod tests {
                     (2, 2, 1, 1),
                     (2, 2, 1, 0),
                     (2, 3, 1, 1),
+                    (3, 1, 0, 0),
                     (3, 3, 0, 0),
                     (5, 4, 1, 1),
+                    (7, 4, 1, 1),
                 ] {
                     let raw = alloc::format!(
                         r#"{{"places":{places},"transitions":{transitions},"fork_transitions":{fork},"join_transitions":{join}}}"#
@@ -1657,11 +1841,35 @@ mod proptests {
         mod try_new {
             use super::*;
 
+            fn expected_counts_ok(
+                places: usize,
+                transitions: usize,
+                fork: usize,
+                join: usize,
+            ) -> bool {
+                if fork == 0 && join == 0 {
+                    transitions >= 1
+                        && places > transitions
+                        && places <= 2 + transitions * (transitions - 1) / 2
+                } else if fork <= 1 && join <= 1 && transitions >= 4 && places >= transitions + 2 {
+                    let max_places = if fork == 1 && join == 1 {
+                        let tasks = transitions - 2;
+                        if tasks <= 3 { 2 + 2 * tasks } else { 4 + tasks * (tasks - 1) / 2 }
+                    } else {
+                        let tasks = transitions - 1;
+                        3 + tasks * (tasks - 1) / 2
+                    };
+                    places <= max_places
+                } else {
+                    false
+                }
+            }
+
             proptest! {
                 #[test]
                 fn matches_bounds_and_requires_task_transition(
                     places in 0usize..=260,
-                    transitions in prop_oneof![0usize..=6, 7usize..=260],
+                    transitions in prop_oneof![0usize..=8, 9usize..=260],
                     fork in 0usize..=3,
                     join in 0usize..=3,
                 ) {
@@ -1670,11 +1878,7 @@ mod proptests {
                         && fork <= 1
                         && join <= 1;
                     let has_task = fork + join < transitions;
-                    let counts_ok = if fork == 0 && join == 0 {
-                        places > transitions
-                    } else {
-                        transitions >= 4 && places >= transitions + 2
-                    };
+                    let counts_ok = expected_counts_ok(places, transitions, fork, join);
                     let expected_ok = fields_ok && has_task && counts_ok;
                     let res = CompiledBudget::try_new(places, transitions, fork, join);
                     prop_assert_eq!(res.is_ok(), expected_ok);
@@ -1690,15 +1894,11 @@ mod proptests {
                     places in 2usize..=256,
                     fork in 0usize..=1,
                     join in 0usize..=1,
-                    delta in 0usize..=4,
+                    delta in 0usize..=6,
                 ) {
                     let transitions = (fork + join + delta).max(1);
                     let res = CompiledBudget::try_new(places, transitions, fork, join);
-                    let counts_ok = if fork == 0 && join == 0 {
-                        places > transitions
-                    } else {
-                        transitions >= 4 && places >= transitions + 2
-                    };
+                    let counts_ok = expected_counts_ok(places, transitions, fork, join);
                     if transitions <= fork + join {
                         prop_assert_eq!(res, Err(CompiledBudgetError::MissingTask));
                     } else if !counts_ok {
