@@ -733,6 +733,206 @@ fn contains_free_verus_call(content: &str, call: &str) -> bool {
     false
 }
 
+fn strip_toml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_double = true,
+            b'\'' => in_single = true,
+            b'#' => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn split_toml_dotted_keys(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if in_double {
+            if escaped {
+                current.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '.' => {
+                let seg = current.trim().to_owned();
+                if !seg.is_empty() {
+                    out.push(seg);
+                }
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    let seg = current.trim().to_owned();
+    if !seg.is_empty() {
+        out.push(seg);
+    }
+    out
+}
+
+fn unquote_toml_string(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+}
+
+fn split_toml_inline_entries(table_body: &str) -> Vec<&str> {
+    let mut entries = Vec::new();
+    let mut start = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    for (idx, b) in table_body.bytes().enumerate() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_double = true,
+            b'\'' => in_single = true,
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b',' if brace_depth == 0 && bracket_depth == 0 => {
+                entries.push(&table_body[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    entries.push(&table_body[start..]);
+    entries
+}
+
+fn is_forbidden_symbiote_dep_field(key: &str, value: &str) -> bool {
+    let Some(unquoted) = unquote_toml_string(value) else {
+        return false;
+    };
+    match key {
+        "package" => unquoted.starts_with("symbiote-"),
+        "path" => unquoted
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .is_some_and(|leaf| leaf.starts_with("symbiote-")),
+        _ => false,
+    }
+}
+
+fn find_forbidden_tier0_manifest_dep(cargo_toml: &str) -> Option<String> {
+    let mut in_dep_section = false;
+    for raw_line in cargo_toml.lines() {
+        let trimmed = strip_toml_comment(raw_line).trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(header) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let header = header.trim().trim_start_matches('[').trim_end_matches(']').trim();
+            let segments = split_toml_dotted_keys(header);
+            let dep_pos = segments.iter().position(|seg| {
+                matches!(seg.as_str(), "dependencies" | "dev-dependencies" | "build-dependencies")
+            });
+            in_dep_section = dep_pos.is_some();
+            if let Some(pos) = dep_pos
+                && segments[pos + 1..].iter().any(|seg| seg.starts_with("symbiote-"))
+            {
+                return Some(trimmed.to_owned());
+            }
+            continue;
+        }
+        if !in_dep_section {
+            continue;
+        }
+        let Some((lhs, rhs)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key_segments = split_toml_dotted_keys(lhs.trim());
+        if key_segments.iter().any(|seg| seg.starts_with("symbiote-")) {
+            return Some(trimmed.to_owned());
+        }
+        let rhs_trimmed = rhs.trim();
+        if let [single_key] = key_segments.as_slice()
+            && is_forbidden_symbiote_dep_field(single_key, rhs_trimmed)
+        {
+            return Some(trimmed.to_owned());
+        }
+        if let Some(inline_body) = rhs_trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+            for entry in split_toml_inline_entries(inline_body) {
+                let Some((field_k, field_v)) = entry.split_once('=') else {
+                    continue;
+                };
+                let field_segs = split_toml_dotted_keys(field_k.trim());
+                if let [field_name] = field_segs.as_slice()
+                    && is_forbidden_symbiote_dep_field(field_name, field_v.trim())
+                {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn check_tier0_isolation(repo_root: &Path) -> Result<(), String> {
     const TIER0_CRATES: &[(&str, &[&str])] = &[
         (
@@ -775,11 +975,8 @@ fn check_tier0_isolation(repo_root: &Path) -> Result<(), String> {
         }
         let cargo_toml = fs::read_to_string(crate_dir.join("Cargo.toml"))
             .map_err(|err| format!("failed to read Cargo.toml for `{crate_name}`: {err}"))?;
-        for line in cargo_toml.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("symbiote-") {
-                return Err(format!("Tier 0 crate `{crate_name}` must not depend on `{trimmed}`"));
-            }
+        if let Some(dep) = find_forbidden_tier0_manifest_dep(&cargo_toml) {
+            return Err(format!("Tier 0 crate `{crate_name}` must not depend on `{dep}`"));
         }
 
         let mut src_files = Vec::new();
@@ -981,8 +1178,9 @@ mod tests {
         aggregate_dst_coverage_by_crate, check_no_python, collect_isolated_manifest_features,
         collect_manifest_feature_flags, contains_identifier_word,
         discover_isolated_lib_feature_checks, discover_isolated_schemars_test_packages,
-        discover_unified_check_features, find_forbidden_rust_pattern, has_manifest_feature,
-        has_python_shebang, parse_package_name, plan_test_invocations, resolve_repo_root,
+        discover_unified_check_features, find_forbidden_rust_pattern,
+        find_forbidden_tier0_manifest_dep, has_manifest_feature, has_python_shebang,
+        parse_package_name, plan_test_invocations, resolve_repo_root,
     };
 
     #[test]
@@ -1303,5 +1501,57 @@ TOTAL                                         600                70    88.33%   
         let err = check_no_python(&root);
         assert!(err.as_ref().is_err_and(|m| m.contains("Python script")));
         Ok(())
+    }
+
+    #[test]
+    fn tier0_manifest_check_rejects_direct_table_renamed_and_path_symbiote_deps() {
+        let clean = r#"
+[package]
+name = "symbiote-petri"
+version = "0.0.0"
+
+[dependencies]
+verin = { path = "../../../symbiote-2026-dec/.tools/verin-pin", default-features = false }
+serde = { version = "1.0", optional = true }
+# symbiote-kernel = { path = "../symbiote-kernel" }
+"#;
+        assert_eq!(find_forbidden_tier0_manifest_dep(clean), None);
+
+        for (label, manifest) in [
+            ("direct key", "[dependencies]\nsymbiote-kernel = { path = \"../symbiote-kernel\" }\n"),
+            (
+                "quoted key",
+                "[dependencies]\n\"symbiote-context\" = { path = \"../symbiote-context\" }\n",
+            ),
+            (
+                "table header",
+                "[dependencies.symbiote-event-log]\npath = \"../symbiote-event-log\"\n",
+            ),
+            (
+                "dev-dependencies table header",
+                "[dev-dependencies.symbiote-petri]\npath = \"../symbiote-petri\"\n",
+            ),
+            (
+                "target-scoped table header",
+                "[target.'cfg(unix)'.dependencies.symbiote-kernel]\nversion = \"0.0.0\"\n",
+            ),
+            (
+                "inline renamed package",
+                "[dependencies]\nker = { package = \"symbiote-kernel\", path = \"../ker\" }\n",
+            ),
+            (
+                "table renamed package",
+                "[dependencies.ker]\npackage = \"symbiote-kernel\"\nversion = \"0.0.0\"\n",
+            ),
+            (
+                "aliased path dependency",
+                "[dependencies]\nker = { path = \"../symbiote-kernel/\" }\n",
+            ),
+        ] {
+            assert!(
+                find_forbidden_tier0_manifest_dep(manifest).is_some(),
+                "expected Tier 0 manifest violation for {label}"
+            );
+        }
     }
 }
