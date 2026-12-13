@@ -732,6 +732,25 @@ fn extract_shebang_command(tokens: &[String]) -> Option<(&str, &[String])> {
     None
 }
 
+fn is_python_command(cmd: &str, args: &[String]) -> bool {
+    if is_python_program(cmd) {
+        return true;
+    }
+    let base = cmd.rsplit(['/', '\\']).next().unwrap_or(cmd).to_ascii_lowercase();
+    match base.as_str() {
+        "uv" => {
+            if let Some(run_idx) = args.iter().position(|arg| arg == "run") {
+                return args[run_idx + 1..]
+                    .iter()
+                    .any(|arg| arg == "--script" || arg.starts_with("--script=") || arg == "-s");
+            }
+            false
+        }
+        "pipx" => args.iter().find(|arg| !arg.starts_with('-')).is_some_and(|sub| sub == "run"),
+        _ => false,
+    }
+}
+
 fn has_python_shebang(prefix: &[u8]) -> bool {
     if !prefix.starts_with(b"#!") || prefix.starts_with(b"#![") {
         return false;
@@ -740,10 +759,10 @@ fn has_python_shebang(prefix: &[u8]) -> bool {
         prefix.iter().position(|&b| b == b'\n' || b == b'\r').unwrap_or(prefix.len());
     let first_line = String::from_utf8_lossy(&prefix[2..first_line_end]);
     let tokens = tokenize_shebang_args(&first_line);
-    let Some((cmd, _args)) = extract_shebang_command(&tokens) else {
+    let Some((cmd, args)) = extract_shebang_command(&tokens) else {
         return false;
     };
-    is_python_program(cmd)
+    is_python_command(cmd, args)
 }
 
 fn file_has_python_shebang(path: &Path) -> Result<bool, String> {
@@ -2804,6 +2823,13 @@ TOTAL                                         600                70    88.33%   
             b"#!/usr/bin/python3\n".as_slice(),
             b"#!/usr/local/bin/python3.11\r\n".as_slice(),
             b"#! /bin/pypy3\n".as_slice(),
+            b"#!/usr/bin/env -S uv run --script\n".as_slice(),
+            b"#!/usr/bin/env -S uv --quiet run --with requests --script\n".as_slice(),
+            b"#!/usr/bin/env -S uv run -s\n".as_slice(),
+            b"#!/usr/local/bin/uv run --script\n".as_slice(),
+            b"#!/usr/bin/env -S pipx run\n".as_slice(),
+            b"#!/usr/bin/env -S pipx --quiet run black\n".as_slice(),
+            b"#!/usr/bin/pipx run\n".as_slice(),
         ] {
             assert!(
                 has_python_shebang(bad),
@@ -2817,6 +2843,8 @@ TOTAL                                         600                70    88.33%   
             b"#!/usr/bin/env -S \"bash\" -u\n".as_slice(),
             b"#!/usr/bin/env -S FOO=\"one two\" \"bash\" -u\n".as_slice(),
             b"#!/usr/bin/env -S FOO=\"python3\" bash\n".as_slice(),
+            b"#!/usr/bin/env -S FOO=\"uv run --script\" bash\n".as_slice(),
+            b"#!/usr/bin/env uv --version\n".as_slice(),
             b"#!/bin/sh\necho python3\n".as_slice(),
             b"#![forbid(unsafe_code)]\n".as_slice(),
             b"#!/usr/bin/env pythonic-tool\n".as_slice(),
