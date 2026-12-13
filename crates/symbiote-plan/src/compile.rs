@@ -959,6 +959,22 @@ mod tests {
             );
             Ok(())
         }
+
+        #[test]
+        fn compiles_seven_independent_tasks_into_nine_bindings_with_fork_and_join() -> TestResult {
+            let mut tasks = Vec::with_capacity(7);
+            for idx in 0..7 {
+                tasks.push(make_task(&format!("T-{idx:02}"), TaskStatus::Pending, &[])?);
+            }
+            let graph = TaskGraph::try_new(tasks)?;
+            let compiled = graph.compile(PlanFilter::All)?;
+            assert!(compiled.has_plan_fork());
+            assert!(compiled.has_plan_join());
+            assert_eq!(compiled.bindings().len(), 9);
+            assert_eq!(compiled.workflow().net().transitions().len(), 9);
+            assert_eq!(fire_compiled_end_to_end(&compiled)?, 1);
+            Ok(())
+        }
     }
 }
 
@@ -986,47 +1002,62 @@ mod proptests {
             for i in 0..n {
                 let mut deps = Vec::new();
                 for j in 0..i {
-                    if bit_idx < edge_mask.len()
-                        && edge_mask[bit_idx]
-                        && let Ok(dep_id) = TaskId::from_str(&format!("T-{j:02}"))
-                    {
-                        deps.push(dep_id);
+                    if bit_idx < edge_mask.len() && edge_mask[bit_idx] {
+                        let dep_id = TaskId::from_str(&format!("T-{j:02}"));
+                        prop_assert!(dep_id.is_ok());
+                        if let Ok(dep_id) = dep_id {
+                            deps.push(dep_id);
+                        }
                     }
                     bit_idx += 1;
                 }
-                if let (Ok(tid), Ok(title)) = (
-                    TaskId::from_str(&format!("T-{i:02}")),
-                    TaskTitle::from_str(&format!("Task {i}")),
-                ) {
+                let tid = TaskId::from_str(&format!("T-{i:02}"));
+                let title = TaskTitle::from_str(&format!("Task {i}"));
+                prop_assert!(tid.is_ok());
+                prop_assert!(title.is_ok());
+                if let (Ok(tid), Ok(title)) = (tid, title) {
                     tasks.push(PlanTask::new(tid, title, TaskStatus::Pending).with_depends_on(deps));
                 }
             }
+            prop_assert_eq!(tasks.len(), n);
 
-            if let Ok(graph) = TaskGraph::try_new(tasks)
-                && let Ok(compiled) = graph.compile(PlanFilter::All)
-            {
-                let wf = compiled.workflow();
-                prop_assert_eq!(wf.net().transitions().len(), compiled.bindings().len());
-                for tr in wf.net().transitions() {
-                    if let TransitionBody::Atomic(cap) = tr.body() {
-                        prop_assert!(compiled.binding(*cap).is_some());
-                    }
-                }
+            let graph = TaskGraph::try_new(tasks);
+            prop_assert!(graph.is_ok(), "in-bounds acyclic tasks must form a valid TaskGraph: {graph:?}");
+            if let Ok(graph) = graph {
+                let compiled = graph.compile(PlanFilter::All);
+                prop_assert!(
+                    compiled.is_ok(),
+                    "in-bounds {n}-task DAG must compile cleanly: {compiled:?}"
+                );
+                if let Ok(compiled) = compiled {
+                    let expected_bindings = n
+                        + usize::from(compiled.has_plan_fork())
+                        + usize::from(compiled.has_plan_join());
+                    prop_assert_eq!(compiled.bindings().len(), expected_bindings);
 
-                let g = GuardTag::const_new::<1>();
-                let mut marking = wf.initial_marking(ColoredToken::new(1u64, 1u64, g));
-                for (next_ev, tr) in (2u64..).zip(wf.net().transitions().iter()) {
-                    let picks = vec![0usize; tr.inputs().len()];
-                    let tok = ColoredToken::new(next_ev, next_ev * 10, g);
-                    let fired = wf.fire(&marking, tr.id(), &picks, &tok);
-                    prop_assert!(fired.is_ok());
-                    if let Ok(outcome) = fired {
-                        marking = outcome.marking().clone();
+                    let wf = compiled.workflow();
+                    prop_assert_eq!(wf.net().transitions().len(), compiled.bindings().len());
+                    for tr in wf.net().transitions() {
+                        if let TransitionBody::Atomic(cap) = tr.body() {
+                            prop_assert!(compiled.binding(*cap).is_some());
+                        }
                     }
+
+                    let g = GuardTag::const_new::<1>();
+                    let mut marking = wf.initial_marking(ColoredToken::new(1u64, 1u64, g));
+                    for (next_ev, tr) in (2u64..).zip(wf.net().transitions().iter()) {
+                        let picks = vec![0usize; tr.inputs().len()];
+                        let tok = ColoredToken::new(next_ev, next_ev * 10, g);
+                        let fired = wf.fire(&marking, tr.id(), &picks, &tok);
+                        prop_assert!(fired.is_ok());
+                        if let Ok(outcome) = fired {
+                            marking = outcome.marking().clone();
+                        }
+                    }
+                    prop_assert_eq!(marking.count_at(wf.exit()), 1);
+                    let total: usize = wf.net().places().iter().map(|&p| marking.count_at(p)).sum();
+                    prop_assert_eq!(total, 1);
                 }
-                prop_assert_eq!(marking.count_at(wf.exit()), 1);
-                let total: usize = wf.net().places().iter().map(|&p| marking.count_at(p)).sum();
-                prop_assert_eq!(total, 1);
             }
         }
     }
