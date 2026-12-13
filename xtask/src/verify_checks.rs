@@ -3007,21 +3007,28 @@ fn validate_uses_pin(
     None
 }
 
-fn check_flow_mapping_uses(
+fn check_flow_value_uses(
     line_no: usize,
-    flow_body: &str,
+    raw_value: &str,
     comment_part: Option<&str>,
 ) -> Option<String> {
-    for entry in split_yaml_flow_entries(flow_body) {
-        if let Some((key, val)) = split_yaml_key_value(entry.trim()) {
-            if key == "uses"
-                && let Some(err) = validate_uses_pin(line_no, val, comment_part)
-            {
-                return Some(err);
+    let trimmed = raw_value.trim().trim_end_matches(',').trim();
+    if let Some(map_body) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        for entry in split_yaml_flow_entries(map_body) {
+            if let Some((key, val)) = split_yaml_key_value(entry.trim()) {
+                if key == "uses"
+                    && let Some(err) = validate_uses_pin(line_no, val, comment_part)
+                {
+                    return Some(err);
+                }
+                if let Some(err) = check_flow_value_uses(line_no, val, comment_part) {
+                    return Some(err);
+                }
             }
-            if let Some(nested) = val.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
-                && let Some(err) = check_flow_mapping_uses(line_no, nested, comment_part)
-            {
+        }
+    } else if let Some(seq_body) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        for item in split_yaml_flow_entries(seq_body) {
+            if let Some(err) = check_flow_value_uses(line_no, item, comment_part) {
                 return Some(err);
             }
         }
@@ -3093,8 +3100,8 @@ fn find_workflow_pinning_violation(workflow_yaml: &str) -> Option<String> {
         let code_trimmed = code_part.trim();
         let item_trimmed = strip_yaml_seq_dash(code_trimmed);
 
-        if let Some(flow_body) = item_trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-            if let Some(err) = check_flow_mapping_uses(line_no, flow_body, comment_part) {
+        if item_trimmed.starts_with('{') || item_trimmed.starts_with('[') {
+            if let Some(err) = check_flow_value_uses(line_no, item_trimmed, comment_part) {
                 return Some(err);
             }
         } else if let Some((key, val)) = split_yaml_key_value(item_trimmed) {
@@ -3110,9 +3117,7 @@ fn find_workflow_pinning_violation(workflow_yaml: &str) -> Option<String> {
                 if let Some(err) = validate_uses_pin(line_no, val, comment_part) {
                     return Some(err);
                 }
-            } else if let Some(flow_body) = val.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
-                && let Some(err) = check_flow_mapping_uses(line_no, flow_body, comment_part)
-            {
+            } else if let Some(err) = check_flow_value_uses(line_no, val, comment_part) {
                 return Some(err);
             }
         }
@@ -4605,6 +4610,38 @@ jobs:
             assert!(
                 violation.as_ref().is_some_and(|msg| msg.contains("version")),
                 "expected version comment rejection for `{bad_comment}`, got: {violation:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn workflow_pinning_ratchet_inspects_yaml_flow_sequences() {
+        let valid_flow_seq = "\
+jobs:
+  ci:
+    runs-on: ubuntu-24.04
+    steps: [{ name: Checkout, uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 }] # v7.0.1
+";
+        assert_eq!(super::find_workflow_pinning_violation(valid_flow_seq), None);
+
+        for (label, bad_yaml) in [
+            (
+                "single-line flow sequence",
+                "jobs:\n  ci:\n    runs-on: ubuntu-24.04\n    steps: [{ uses: actions/checkout@v4 }]\n",
+            ),
+            (
+                "multi-item flow sequence",
+                "jobs:\n  ci:\n    runs-on: ubuntu-24.04\n    steps: [{ uses: ./.github/actions/local }, { uses: actions/checkout@v4 }]\n",
+            ),
+            (
+                "multi-line flow sequence with trailing comma",
+                "jobs:\n  ci:\n    runs-on: ubuntu-24.04\n    steps: [\n      { uses: actions/checkout@v4 },\n    ]\n",
+            ),
+        ] {
+            let violation = super::find_workflow_pinning_violation(bad_yaml);
+            assert!(
+                violation.as_ref().is_some_and(|msg| msg.contains("40-character commit SHA")),
+                "case `{label}` expected SHA pin failure, got: {violation:?}"
             );
         }
     }
