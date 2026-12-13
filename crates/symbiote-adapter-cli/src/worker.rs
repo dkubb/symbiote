@@ -846,7 +846,11 @@ struct CompletedCliJob {
 
 #[derive(Debug)]
 enum ProcessLifecycle<H> {
-    Live { handle: H, state: LiveProcessState, _schema_file: Option<CodexSchemaTempFile> },
+    Live {
+        handle: H,
+        state: LiveProcessState,
+        _schema_file: Option<Box<dyn core::any::Any + Send>>,
+    },
     Exited(Box<CompletedCliJob>),
 }
 
@@ -1081,11 +1085,15 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
                 Ok(PreparedCliJob::Synthetic(outcome)) => InFlightCliJob::Synthetic(outcome),
                 Ok(PreparedCliJob::Command { spec, schema_file }) => {
                     match self.spawner.spawn(&spec) {
-                        Ok(handle) => InFlightCliJob::Process(ProcessLifecycle::Live {
-                            handle,
-                            state: LiveProcessState::Running,
-                            _schema_file: schema_file,
-                        }),
+                        Ok(mut handle) => {
+                            let retained_schema =
+                                schema_file.and_then(|file| handle.retain_resource(Box::new(file)));
+                            InFlightCliJob::Process(ProcessLifecycle::Live {
+                                handle,
+                                state: LiveProcessState::Running,
+                                _schema_file: retained_schema,
+                            })
+                        }
                         Err(err) => {
                             InFlightCliJob::ImmediateFailure(diagnostic_from_process_error(&err))
                         }
@@ -3086,6 +3094,94 @@ mod tests {
                     }
                 });
             assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn codex_threaded_cancel_keeps_output_schema_alive_until_worker_thread_exits() {
+            use std::path::PathBuf;
+
+            #[derive(Clone)]
+            struct GatedSchemaRunner {
+                entered: Arc<Barrier>,
+                release: Arc<Barrier>,
+                captured: Arc<Mutex<Option<PathBuf>>>,
+                existed_at_end: Arc<std::sync::atomic::AtomicBool>,
+            }
+
+            impl ProcessRunner for GatedSchemaRunner {
+                fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                    let schema_path = spec.args.windows(2).find_map(|pair| {
+                        (pair[0] == "--output-schema").then(|| PathBuf::from(&pair[1]))
+                    });
+                    if let Ok(mut guard) = self.captured.lock() {
+                        *guard = schema_path.clone();
+                    }
+                    let _ = self.entered.wait();
+                    let _ = self.release.wait();
+                    if let Some(path) = schema_path {
+                        self.existed_at_end
+                            .store(path.is_file(), std::sync::atomic::Ordering::Release);
+                    }
+                    Ok(ProcessOutput {
+                        exit: ProcessExit::SUCCESS,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    })
+                }
+            }
+
+            let entered = Arc::new(Barrier::new(2));
+            let release = Arc::new(Barrier::new(2));
+            let captured = Arc::new(Mutex::new(None));
+            let existed_at_end = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let runner = GatedSchemaRunner {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                captured: Arc::clone(&captured),
+                existed_at_end: Arc::clone(&existed_at_end),
+            };
+
+            let mut port = ConcurrentCliWorkerPort::from_runner(
+                CliProviderConfig::codex(),
+                runner,
+                Vec::new(),
+            );
+            let job_id = JobId::const_new::<88>();
+            assert_eq!(
+                port.dispatch(make_job(job_id, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+
+            // Wait until the worker thread is actively inside runner.run().
+            let _ = entered.wait();
+
+            // Cancel while the background thread is still executing.
+            port.send_cancel(job_id);
+            assert_eq!(port.poll_report(), Some(WorkerReport::CancelAcknowledged { job: job_id }));
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job: job_id, reason: FailureKind::Cancelled })
+            );
+
+            // Schema file MUST still exist on disk while the worker thread is running.
+            let schema_path = captured.lock().ok().and_then(|g| g.clone());
+            assert!(schema_path.as_ref().is_some_and(|p| p.is_file()));
+
+            // Release the worker thread and wait briefly for drop cleanup on thread exit.
+            let _ = release.wait();
+            if let Some(path) = schema_path {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while path.exists() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "schema file was not cleaned up after worker thread exited"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(existed_at_end.load(std::sync::atomic::Ordering::Acquire));
+                assert!(path.parent().is_some_and(|dir| !dir.exists()));
+            }
         }
 
         #[test]

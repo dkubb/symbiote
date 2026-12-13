@@ -674,6 +674,22 @@ pub trait SpawnedProcess: Send {
     ///
     /// Returns [`ProcessError`] if terminating the child fails unexpectedly.
     fn kill(&mut self) -> Result<(), ProcessError>;
+
+    /// Transfer ownership of an auxiliary execution resource (such as a
+    /// temporary schema file guard) to the background execution lifetime when
+    /// cancellation does not wait synchronously for execution to stop.
+    ///
+    /// Handles that terminate execution synchronously on [`SpawnedProcess::kill`]
+    /// return `Some(resource)` so the caller retains it until exit or reap.
+    /// Background-thread handles such as [`ThreadedProcessHandle`] move
+    /// `resource` into the worker thread and return `None` so it stays alive
+    /// until the worker thread finishes.
+    fn retain_resource(
+        &mut self,
+        resource: Box<dyn core::any::Any + Send>,
+    ) -> Option<Box<dyn core::any::Any + Send>> {
+        Some(resource)
+    }
 }
 
 /// Injectable non-blocking seam for spawning concurrent local CLI processes.
@@ -1252,6 +1268,7 @@ impl ProcessSpawner for StdProcessRunner {
 #[derive(Debug)]
 pub struct ThreadedProcessHandle {
     receiver: Option<mpsc::Receiver<Result<ProcessOutput, ProcessError>>>,
+    resource_tx: Option<mpsc::Sender<Box<dyn core::any::Any + Send>>>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -1272,11 +1289,13 @@ impl SpawnedProcess for ThreadedProcessHandle {
         match receiver.try_recv() {
             Ok(result) => {
                 self.receiver = None;
+                self.resource_tx = None;
                 result.map(Some)
             }
             Err(TryRecvError::Empty) => Ok(None),
             Err(TryRecvError::Disconnected) => {
                 self.receiver = None;
+                self.resource_tx = None;
                 Err(ProcessError::IoFailed("worker thread exited without output".to_owned()))
             }
         }
@@ -1285,7 +1304,18 @@ impl SpawnedProcess for ThreadedProcessHandle {
     fn kill(&mut self) -> Result<(), ProcessError> {
         self.cancelled.store(true, AtomicOrdering::Release);
         self.receiver = None;
+        self.resource_tx = None;
         Ok(())
+    }
+
+    fn retain_resource(
+        &mut self,
+        resource: Box<dyn core::any::Any + Send>,
+    ) -> Option<Box<dyn core::any::Any + Send>> {
+        match self.resource_tx.as_ref() {
+            Some(tx) => tx.send(resource).err().map(|err| err.0),
+            None => Some(resource),
+        }
     }
 }
 
@@ -1342,9 +1372,11 @@ impl<R: ProcessRunner + Clone + Send + 'static> ProcessSpawner for ThreadedProce
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancelled_worker = Arc::clone(&cancelled);
         let (tx, rx) = mpsc::sync_channel::<Result<ProcessOutput, ProcessError>>(1);
+        let (resource_tx, resource_rx) = mpsc::channel::<Box<dyn core::any::Any + Send>>();
 
         let _handle = thread::Builder::new()
             .spawn(move || {
+                let _retained_resources = resource_rx;
                 if cancelled_worker.load(AtomicOrdering::Acquire) {
                     return;
                 }
@@ -1362,7 +1394,7 @@ impl<R: ProcessRunner + Clone + Send + 'static> ProcessSpawner for ThreadedProce
                 detail: err.to_string(),
             })?;
 
-        Ok(ThreadedProcessHandle { receiver: Some(rx), cancelled })
+        Ok(ThreadedProcessHandle { receiver: Some(rx), resource_tx: Some(resource_tx), cancelled })
     }
 }
 
@@ -2790,6 +2822,7 @@ mod tests {
                         assert_eq!(handle.kill(), Ok(()));
                         assert!(handle.is_cancelled());
                         assert!(handle.try_wait().is_err());
+                        assert!(handle.retain_resource(Box::new(42u8)).is_some());
                     }
                 });
             assert_eq!(checked, Some(()));
