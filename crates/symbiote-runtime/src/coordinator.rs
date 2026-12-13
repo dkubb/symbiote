@@ -1423,7 +1423,10 @@ fn collect_outstanding_cancel_jobs(view: ExecutionView<'_>) -> BTreeSet<JobId> {
                 rec.cancel_requested
                     && matches!(
                         rec.phase,
-                        JobPhase::Submitted | JobPhase::Running | JobPhase::InDoubt
+                        JobPhase::Submitted
+                            | JobPhase::Running
+                            | JobPhase::InDoubt
+                            | JobPhase::CancelObserved
                     )
             })
         {
@@ -5780,7 +5783,9 @@ mod tests {
                     .ok()?;
                     assert_eq!(recovered.worker().cancelled, vec![j1]);
 
-                    // 2. Once CancelObserved is persisted, recover does NOT resend send_cancel.
+                    // 2. While CancelObserved is open, recover STILL redelivers send_cancel so
+                    //    a pre-cancel worker snapshot cannot execute queued work; once Cancelled
+                    //    (terminal) is persisted, recover does NOT resend send_cancel.
                     before
                         .worker_mut()
                         .reports
@@ -5799,7 +5804,24 @@ mod tests {
                         before.contexts().clone(),
                     )
                     .ok()?;
-                    assert_eq!(recovered_observed.worker().cancelled, Vec::new());
+                    assert_eq!(recovered_observed.worker().cancelled, vec![j1]);
+
+                    before.worker_mut().reports.push_back(WorkerReport::Failed {
+                        job: j1,
+                        reason: FailureKind::Cancelled,
+                    });
+                    assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(before.view().job(j1).map(|r| r.phase), Some(JobPhase::Cancelled));
+                    let recovered_cancelled = Coordinator::recover(
+                        before.store().clone(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        MockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        before.contexts().clone(),
+                    )
+                    .ok()?;
+                    assert_eq!(recovered_cancelled.worker().cancelled, Vec::new());
 
                     // 3. Submitted job with persisted CancelRequested also redelivers send_cancel.
                     let mut sub_before = make_coordinator(1);
