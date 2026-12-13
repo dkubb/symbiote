@@ -845,14 +845,14 @@ tasks:
 - id: T-BUG-PROCESS-GROUP-AND-ENV
   title: Isolate CLI child process groups, allowlist child env, fix pipe-hang, and harden provider receipts
   description: 'Opus Audit High #1, Medium #9, #10, #13 + Low security hygiene + Codex Pass 19 diagnostic redaction: (1) spawn CLI children with safe std CommandExt::process_group(0) and terminate the entire process group (via safe /bin/kill -- -pgid under forbid(unsafe_code)) on cancel/timeout so descendant tool processes cannot keep editing worktrees; (2) clear child process environment (env_clear) and forward only an explicit safe allowlist so OPENAI_API_KEY/OPENRESPONSES_API_KEY/unrelated secrets never leak to CLI agents; (3) stop hanging on background descendants holding stdout/stderr open once the child exits; (4) decide codex JSONL pass/fail from turn.completed/turn.failed rather than treating transient stream-retry type:error notices as fatal; (5) reject non-string status/unknown objects in agy receipt parsing, redact curl config secrets in CommandStdin Debug/Display, reject BearerToken over plain http:// (except explicit loopback), and redact raw stderr/stdout/provider-error/InvalidPatternId excerpts in worker.rs/envelope.rs diagnostics so untrusted provider payloads never leak into stderr NDJSON.'
-  status: active
+  status: completed
   assignee: antigravity:worker-process-group-env
   depends_on:
   - T-BUG-WORKER-POLL-AND-IO-PARITY
   git_branch: dkubb/fix/process-group-and-env
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-process-group-env
   git_base_revision: 185e651c6b1b174d11ae82d115b9a785cc3c0f60
-  git_head_revision: 185e651c6b1b174d11ae82d115b9a785cc3c0f60
+  git_head_revision: 9ef547fb0bc8b0d3987746c6d76a5bbf0af0af7f
 - id: T-EFF-NATIVE-PROVIDERS
   title: Build native OpenAI OpenResponses and Gemini streaming tool-calling adapters
   description: 'Wave 3 Self-Hosting Efficiency: replace the CLI-delegation stopgap with native OpenAI (OpenResponses) and Gemini HTTP/streaming tool-calling adapters supporting prompt caching, structured JSON schema outputs, fine-grained token/cost accounting, and direct cancellation without spawning external CLI binaries per step.'
