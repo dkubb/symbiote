@@ -736,12 +736,16 @@ mod tests {
                 assert_ne!(owned_path, colliding);
                 let bad_plan = owned_path.join("bad.yaml");
                 assert!(fs::write(&bad_plan, "not: [valid").is_ok());
-                if let Some(raw) = bad_plan.to_str()
-                    && let Ok(cmd) = parse_cli_args(["run-plan", raw, "--dry-run"])
-                {
-                    assert!(
-                        execute_command_with(&cmd, FakeProcessRunner::new(), |_| None).is_err()
-                    );
+                let raw = bad_plan.to_str();
+                assert!(raw.is_some());
+                if let Some(raw) = raw {
+                    let parsed = parse_cli_args(["run-plan", raw, "--dry-run"]);
+                    assert!(parsed.is_ok());
+                    if let Ok(cmd) = parsed {
+                        assert!(
+                            execute_command_with(&cmd, FakeProcessRunner::new(), |_| None).is_err()
+                        );
+                    }
                 }
                 drop(dir);
                 assert!(!owned_path.exists());

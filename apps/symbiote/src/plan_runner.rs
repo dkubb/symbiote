@@ -3385,12 +3385,17 @@ tasks:
                     let owned_path = dir.0.clone();
                     let bad_file = owned_path.join("bad.yaml");
                     assert!(fs::write(&bad_file, "not: [valid").is_ok());
-                    if let Some(raw) = bad_file.to_str()
-                        && let Ok(plan_path) = PlanPath::try_new(raw.to_owned())
-                    {
-                        assert!(
-                            load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).is_err()
-                        );
+                    let raw = bad_file.to_str();
+                    assert!(raw.is_some());
+                    if let Some(raw) = raw {
+                        let plan_path = PlanPath::try_new(raw.to_owned());
+                        assert!(plan_path.is_ok());
+                        if let Ok(plan_path) = plan_path {
+                            assert!(
+                                load_and_compile_plan(&plan_path, PlanFilterMode::Runnable)
+                                    .is_err()
+                            );
+                        }
                     }
                     drop(dir);
                     assert!(!owned_path.exists());
