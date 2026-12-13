@@ -883,7 +883,9 @@ fn execute_compiled_plan<R: Ranker + Clone>(
                 );
             }
             TickOutcome::Progressed(accepted) => {
-                if let Fact::RetryEvidenceRecorded { job, .. } = accepted.payload().clone() {
+                if let Fact::RetryEvidenceRecorded { job, .. } = accepted.payload().clone()
+                    && coord.view().job(job).is_some_and(|rec| !rec.cancel_requested)
+                {
                     handle_retry_evidence(
                         &mut coord,
                         job,

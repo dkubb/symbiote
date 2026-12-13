@@ -296,7 +296,9 @@ fn handle_disk_progressed(
                 .map_err(SimError::Oracle)?;
             check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
         }
-        Fact::RetryEvidenceRecorded { job, .. } => {
+        Fact::RetryEvidenceRecorded { job, .. }
+            if coord.view().job(job).is_some_and(|rec| !rec.cancel_requested) =>
+        {
             let retried = coord.retry_job(job, accepted.id()).map_err(SimError::Runtime)?;
             if let Fact::JobRetried { superseded, .. } = retried.payload() {
                 coord.worker_mut().notify_job_retried(*superseded);
@@ -351,7 +353,9 @@ fn run_in_memory_twin(
                 {
                     drop(coord.request_cancel(job).map_err(SimError::Runtime)?);
                 }
-                Fact::RetryEvidenceRecorded { job, .. } => {
+                Fact::RetryEvidenceRecorded { job, .. }
+                    if coord.view().job(job).is_some_and(|rec| !rec.cancel_requested) =>
+                {
                     let retried = coord.retry_job(job, accepted.id()).map_err(SimError::Runtime)?;
                     if let Fact::JobRetried { superseded, .. } = retried.payload() {
                         coord.worker_mut().notify_job_retried(*superseded);
