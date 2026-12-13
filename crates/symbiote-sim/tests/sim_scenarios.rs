@@ -846,3 +846,183 @@ fn sim_19_concurrent_adapters_handle_parallel_execution_router_and_cancel_pendin
     assert!(llm_retries > 0);
     assert!(llm_cancelled > 0);
 }
+
+struct SiblingSpliceWorker {
+    expand_all: bool,
+    shared_seen: usize,
+    reports: std::collections::VecDeque<symbiote_runtime::WorkerReport<String>>,
+}
+
+impl symbiote_runtime::WorkerPort<String> for SiblingSpliceWorker {
+    fn dispatch(
+        &mut self,
+        job: symbiote_runtime::DispatchedJob<String>,
+    ) -> Result<(), symbiote_runtime::WorkerError> {
+        let cap = *job.input.capability();
+        let tag = symbiote_petri::GuardTag::const_new::<1>();
+        self.reports.push_back(symbiote_runtime::WorkerReport::Started { job: job.job_id });
+        let (delta, expansion) = match cap.as_u16() {
+            1 => ("fork".to_owned(), None),
+            2 => ("branch-a".to_owned(), None),
+            3 => ("branch-b".to_owned(), None),
+            4 => {
+                self.shared_seen += 1;
+                let idx = self.shared_seen;
+                let exp = if self.expand_all || idx == 1 {
+                    let exp_cap = if idx == 1 {
+                        symbiote_kernel::CapabilityId::const_new::<101>()
+                    } else {
+                        symbiote_kernel::CapabilityId::const_new::<102>()
+                    };
+                    symbiote_atlas::sequence(vec![exp_cap])
+                        .ok()
+                        .map(symbiote_runtime::ExpansionProposal::Inline)
+                } else {
+                    None
+                };
+                (format!("shared-{idx}"), exp)
+            }
+            101 => ("exp-1".to_owned(), None),
+            102 => ("exp-2".to_owned(), None),
+            other => (format!("other-{other}"), None),
+        };
+        self.reports.push_back(symbiote_runtime::WorkerReport::Succeeded {
+            job: job.job_id,
+            outcome: tag,
+            context_delta: vec![delta],
+            expansion,
+        });
+        Ok(())
+    }
+
+    fn send_cancel(&mut self, _job: symbiote_kernel::JobId) {}
+
+    fn poll_report(&mut self) -> Option<symbiote_runtime::WorkerReport<String>> {
+        self.reports.pop_front()
+    }
+}
+
+fn two_token_shared_transition_wf()
+-> Option<symbiote_petri::WorkflowNet<symbiote_kernel::CapabilityId, symbiote_petri::GuardTag>> {
+    use symbiote_kernel::CapabilityId;
+    use symbiote_petri::{InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet};
+
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let p3 = PlaceId::const_new::<3>();
+    let p4 = PlaceId::const_new::<4>();
+    let p5 = PlaceId::const_new::<5>();
+    let net = PetriNet::try_new(
+        vec![p1, p2, p3, p4, p5],
+        vec![
+            Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, None)],
+                vec![p2, p3],
+                CapabilityId::const_new::<1>(),
+            )
+            .ok()?,
+            Transition::try_atomic(
+                TransitionId::const_new::<2>(),
+                vec![InputPort::dependency(p2, None)],
+                vec![p4],
+                CapabilityId::const_new::<2>(),
+            )
+            .ok()?,
+            Transition::try_atomic(
+                TransitionId::const_new::<3>(),
+                vec![InputPort::dependency(p3, None)],
+                vec![p4],
+                CapabilityId::const_new::<3>(),
+            )
+            .ok()?,
+            Transition::try_atomic(
+                TransitionId::const_new::<4>(),
+                vec![InputPort::dependency(p4, None)],
+                vec![p5],
+                CapabilityId::const_new::<4>(),
+            )
+            .ok()?,
+        ],
+    )
+    .ok()?;
+    WorkflowNet::try_new(net, p1, p5, vec![]).ok()
+}
+
+#[test]
+fn same_transition_sibling_splices_stay_isolated_in_all_and_first_only_modes() {
+    use std::collections::VecDeque;
+
+    use symbiote_atlas::InMemoryPatternCatalog;
+    use symbiote_context::{Context, ContextStore};
+    use symbiote_kernel::SessionId;
+    use symbiote_petri::GuardTag;
+    use symbiote_runtime::{
+        Coordinator, DeterministicEnv, EventLogStore, InMemoryEventLogStore, TickOutcome,
+    };
+    use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
+    use symbiote_sim::{check_step_invariants, verify_replay_confluence};
+
+    for (expand_all, expected_sets) in [
+        (
+            true,
+            vec![
+                vec!["seed", "fork", "branch-a", "shared-1", "exp-1"],
+                vec!["seed", "fork", "branch-b", "shared-2", "exp-2"],
+            ],
+        ),
+        (
+            false,
+            vec![
+                vec!["seed", "fork", "branch-a", "shared-1", "exp-1"],
+                vec!["seed", "fork", "branch-b", "shared-2"],
+            ],
+        ),
+    ] {
+        let checked = (|| -> Option<()> {
+            let cap = Capacity::const_new::<4>();
+            let mut coord = Coordinator::new(
+                InMemoryEventLogStore::new(),
+                InMemoryPatternCatalog::new(),
+                SiblingSpliceWorker { expand_all, shared_seen: 0, reports: VecDeque::new() },
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(cap, CausalFifoRanker),
+                ContextStore::new(),
+            );
+            drop(
+                coord
+                    .start_session(
+                        SessionId::const_new::<1>(),
+                        two_token_shared_transition_wf()?,
+                        Context::try_new(vec!["seed".to_owned()]).ok()?,
+                        GuardTag::const_new::<1>(),
+                    )
+                    .ok()?,
+            );
+            let mut completed = None;
+            for _ in 0..128 {
+                let outcome = coord.tick().ok()?;
+                assert!(check_step_invariants(&coord.view(), cap).is_ok());
+                if let TickOutcome::Completed(tokens) = outcome {
+                    completed = Some(tokens);
+                    break;
+                }
+            }
+            let tokens = completed?;
+            let mut actual: Vec<Vec<String>> = tokens
+                .iter()
+                .filter_map(|tok| coord.contexts().get(*tok.data()).map(|c| c.items().to_vec()))
+                .collect();
+            actual.sort();
+            let mut expected: Vec<Vec<String>> =
+                expected_sets.iter().map(|v| v.iter().map(|s| (*s).to_owned()).collect()).collect();
+            expected.sort();
+            assert_eq!(actual, expected);
+
+            let snapshot = coord.store().load_snapshot().ok()?;
+            assert!(verify_replay_confluence(&snapshot, 19, 8).is_ok());
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}

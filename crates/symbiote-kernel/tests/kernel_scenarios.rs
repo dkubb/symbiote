@@ -4478,3 +4478,235 @@ fn kernel_19_late_notifications_enforces_per_job_bound_in_apply_and_replay() -> 
     assert_eq!(replayed, d.state);
     Ok(())
 }
+
+fn two_token_same_transition_workflow() -> TestResult<WorkflowNet<CapabilityId, GuardTag>> {
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let p3 = PlaceId::const_new::<3>();
+    let p4 = PlaceId::const_new::<4>();
+    let p5 = PlaceId::const_new::<5>();
+    let net = PetriNet::try_new(
+        vec![p1, p2, p3, p4, p5],
+        vec![
+            Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, None)],
+                vec![p2, p3],
+                CapabilityId::const_new::<1>(),
+            )?,
+            Transition::try_atomic(
+                TransitionId::const_new::<2>(),
+                vec![InputPort::dependency(p2, None)],
+                vec![p4],
+                CapabilityId::const_new::<2>(),
+            )?,
+            Transition::try_atomic(
+                TransitionId::const_new::<3>(),
+                vec![InputPort::dependency(p3, None)],
+                vec![p4],
+                CapabilityId::const_new::<3>(),
+            )?,
+            Transition::try_atomic(
+                TransitionId::const_new::<4>(),
+                vec![InputPort::dependency(p4, None)],
+                vec![p5],
+                CapabilityId::const_new::<4>(),
+            )?,
+        ],
+    )?;
+    Ok(WorkflowNet::try_new(net, p1, p5, vec![])?)
+}
+
+fn seed_two_tokens_at_shared_transition(d: &mut Driver) -> TestResult {
+    let tag = GuardTag::const_new::<1>();
+    let ctx1 = ContextId::const_new::<1>();
+    d.start(1, two_token_same_transition_workflow()?, ctx1, tag)?;
+    d.run_atomic(
+        ROOT_SCOPE_ID,
+        JobId::const_new::<1>(),
+        TransitionId::const_new::<1>(),
+        vec![0],
+        tag,
+        ctx1,
+    )?;
+    d.run_atomic(
+        ROOT_SCOPE_ID,
+        JobId::const_new::<2>(),
+        TransitionId::const_new::<2>(),
+        vec![0],
+        tag,
+        ContextId::const_new::<2>(),
+    )?;
+    d.run_atomic(
+        ROOT_SCOPE_ID,
+        JobId::const_new::<3>(),
+        TransitionId::const_new::<3>(),
+        vec![0],
+        tag,
+        ContextId::const_new::<3>(),
+    )?;
+    Ok(())
+}
+
+fn assert_concurrent_sibling_splices_isolated() -> TestResult {
+    let tag = GuardTag::const_new::<1>();
+    let t_shared = TransitionId::const_new::<4>();
+    let cap_a = CapabilityId::const_new::<101>();
+    let cap_b = CapabilityId::const_new::<102>();
+    let cap_grand = CapabilityId::const_new::<201>();
+    let child_a = single_atomic_workflow(cap_a, None)?;
+    let child_b = single_atomic_workflow(cap_b, None)?;
+    let grand = single_atomic_workflow(cap_grand, None)?;
+
+    let mut d = Driver::new();
+    seed_two_tokens_at_shared_transition(&mut d)?;
+    let ja = JobId::const_new::<4>();
+    let jb = JobId::const_new::<5>();
+    for job in [ja, jb] {
+        d.ok(Command::CreateJob {
+            scope: ROOT_SCOPE_ID,
+            job,
+            transition: t_shared,
+            selected_indices: vec![0],
+        })?;
+        d.ok(Command::SubmitJob { job })?;
+        d.ok(Command::MarkRunning { job })?;
+    }
+    let res_a = d
+        .ok(Command::ReportSuccess {
+            job: ja,
+            outcome: tag,
+            output_context_id: ContextId::const_new::<10>(),
+            proposed_expansion: Some(child_a),
+        })?
+        .id();
+    let res_b = d
+        .ok(Command::ReportSuccess {
+            job: jb,
+            outcome: tag,
+            output_context_id: ContextId::const_new::<20>(),
+            proposed_expansion: Some(child_b),
+        })?
+        .id();
+    d.ok(Command::AdmitSplice {
+        scope: ROOT_SCOPE_ID,
+        source_result_event: res_a,
+        new_revision: RevisionId::const_new::<2>(),
+    })?;
+    d.ok(Command::AdmitSplice {
+        scope: ROOT_SCOPE_ID,
+        source_result_event: res_b,
+        new_revision: RevisionId::const_new::<3>(),
+    })?;
+
+    let mut next_job = 6_u64;
+    let mut next_rev = 4_u64;
+    let mut saw_grand = false;
+    while let Some(ready) = d.state.view().ready_atomic_transitions().into_iter().next() {
+        let job = JobId::try_new(next_job)?;
+        next_job += 1;
+        d.ok(Command::CreateJob {
+            scope: ready.scope,
+            job,
+            transition: ready.transition,
+            selected_indices: ready.selected_indices,
+        })?;
+        let rec = d.state.view().job(job).cloned().ok_or("missing job")?;
+        let input_ctx = *rec.input_tokens[0].1.data();
+        d.ok(Command::SubmitJob { job })?;
+        d.ok(Command::MarkRunning { job })?;
+        let (out_ctx, exp) = if rec.capability == cap_a {
+            assert_eq!(input_ctx, ContextId::const_new::<10>());
+            (ContextId::const_new::<11>(), Some(grand.clone()))
+        } else if rec.capability == cap_grand {
+            assert_eq!(input_ctx, ContextId::const_new::<11>());
+            saw_grand = true;
+            (ContextId::const_new::<12>(), None)
+        } else {
+            assert_eq!(rec.capability, cap_b);
+            assert_eq!(input_ctx, ContextId::const_new::<20>());
+            (ContextId::const_new::<21>(), None)
+        };
+        let succ = d
+            .ok(Command::ReportSuccess {
+                job,
+                outcome: tag,
+                output_context_id: out_ctx,
+                proposed_expansion: exp,
+            })?
+            .id();
+        if rec.capability == cap_a {
+            d.ok(Command::AdmitSplice {
+                scope: ROOT_SCOPE_ID,
+                source_result_event: succ,
+                new_revision: RevisionId::try_new(next_rev)?,
+            })?;
+            next_rev += 1;
+        }
+    }
+    assert!(saw_grand);
+    let mut exit_ctxs: Vec<ContextId> =
+        d.state.view().root_exit_tokens().into_iter().map(|tok| *tok.data()).collect();
+    exit_ctxs.sort();
+    assert_eq!(exit_ctxs, vec![ContextId::const_new::<12>(), ContextId::const_new::<21>()]);
+    assert_eq!(ExecutionState::replay(d.state.event_log().accepted())?, d.state);
+    Ok(())
+}
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-20`).
+#[test]
+fn kernel_20_same_transition_sibling_splices_remain_isolated() -> TestResult {
+    assert_concurrent_sibling_splices_isolated()?;
+
+    // Mode 2 (FirstOnly, sequential): Job A splices C_A before Job B is even created on T4.
+    // Job B does not expand and lands directly on P_exit without running C_A.
+    let tag = GuardTag::const_new::<1>();
+    let t_shared = TransitionId::const_new::<4>();
+    let ja = JobId::const_new::<4>();
+    let jb = JobId::const_new::<5>();
+    let child_a = single_atomic_workflow(CapabilityId::const_new::<101>(), None)?;
+    let mut seq_d = Driver::new();
+    seed_two_tokens_at_shared_transition(&mut seq_d)?;
+    seq_d.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: ja,
+        transition: t_shared,
+        selected_indices: vec![0],
+    })?;
+    seq_d.ok(Command::SubmitJob { job: ja })?;
+    seq_d.ok(Command::MarkRunning { job: ja })?;
+    let seq_res_a = seq_d
+        .ok(Command::ReportSuccess {
+            job: ja,
+            outcome: tag,
+            output_context_id: ContextId::const_new::<30>(),
+            proposed_expansion: Some(child_a),
+        })?
+        .id();
+    seq_d.ok(Command::AdmitSplice {
+        scope: ROOT_SCOPE_ID,
+        source_result_event: seq_res_a,
+        new_revision: RevisionId::const_new::<2>(),
+    })?;
+
+    seq_d.run_atomic(ROOT_SCOPE_ID, jb, t_shared, vec![0], tag, ContextId::const_new::<40>())?;
+    let mut seq_exit: Vec<ContextId> =
+        seq_d.state.view().root_exit_tokens().into_iter().map(|tok| *tok.data()).collect();
+    assert_eq!(seq_exit, vec![ContextId::const_new::<40>()]);
+
+    let ready_a =
+        seq_d.state.view().ready_atomic_transitions().into_iter().next().ok_or("missing c_a")?;
+    seq_d.run_atomic(
+        ready_a.scope,
+        JobId::const_new::<6>(),
+        ready_a.transition,
+        ready_a.selected_indices,
+        tag,
+        ContextId::const_new::<31>(),
+    )?;
+    seq_exit = seq_d.state.view().root_exit_tokens().into_iter().map(|tok| *tok.data()).collect();
+    seq_exit.sort();
+    assert_eq!(seq_exit, vec![ContextId::const_new::<31>(), ContextId::const_new::<40>()]);
+    assert_eq!(ExecutionState::replay(seq_d.state.event_log().accepted())?, seq_d.state);
+    Ok(())
+}

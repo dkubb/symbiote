@@ -1259,11 +1259,13 @@ impl ExecutionState {
                 proposed: new_revision,
             });
         }
-        let (admissibility, spliced) =
-            match scope_state.active_workflow.splice(pending.transition, &pending.child_workflow) {
-                Ok(spliced) => (SpliceAdmissibility::Admissible, Ok(spliced)),
-                Err(err) => (SpliceAdmissibility::Inadmissible, Err(err)),
-            };
+        let (admissibility, spliced) = match scope_state
+            .active_workflow
+            .splice_isolated(pending.transition, &pending.child_workflow)
+        {
+            Ok(spliced) => (SpliceAdmissibility::Admissible, Ok(spliced)),
+            Err(err) => (SpliceAdmissibility::Inadmissible, Err(err)),
+        };
         let _ = check_expansion_resolution(
             ExpansionState::Pending,
             admissibility,
@@ -1304,18 +1306,20 @@ impl ExecutionState {
         if pending.scope != scope {
             return Err(KernelError::PendingExpansionNotFound { scope, source_result_event });
         }
-        let (structural_admissibility, rejection_reason) =
-            match scope_state.active_workflow.splice(pending.transition, &pending.child_workflow) {
-                Ok(_) if !self.highest_revision.has_next() => (
-                    SpliceAdmissibility::Admissible,
-                    Some(SpliceRejectionReason::RevisionSpaceExhausted),
-                ),
-                Ok(_) => (SpliceAdmissibility::Admissible, None),
-                Err(err) => (
-                    SpliceAdmissibility::Inadmissible,
-                    Some(SpliceRejectionReason::from_splice_error(err)),
-                ),
-            };
+        let (structural_admissibility, rejection_reason) = match scope_state
+            .active_workflow
+            .splice_isolated(pending.transition, &pending.child_workflow)
+        {
+            Ok(_) if !self.highest_revision.has_next() => (
+                SpliceAdmissibility::Admissible,
+                Some(SpliceRejectionReason::RevisionSpaceExhausted),
+            ),
+            Ok(_) => (SpliceAdmissibility::Admissible, None),
+            Err(err) => (
+                SpliceAdmissibility::Inadmissible,
+                Some(SpliceRejectionReason::from_splice_error(err)),
+            ),
+        };
         let Some((ExpansionState::Rejected, reason)) = check_expansion_resolution(
             ExpansionState::Pending,
             structural_admissibility,
@@ -1987,11 +1991,13 @@ impl<'a> ExecutionView<'a> {
         if pending.scope != scope {
             return None;
         }
-        let structural =
-            match scope_state.active_workflow.splice(pending.transition, &pending.child_workflow) {
-                Ok(_) => SpliceAdmissibility::Admissible,
-                Err(_) => SpliceAdmissibility::Inadmissible,
-            };
+        let structural = match scope_state
+            .active_workflow
+            .splice_isolated(pending.transition, &pending.child_workflow)
+        {
+            Ok(_) => SpliceAdmissibility::Admissible,
+            Err(_) => SpliceAdmissibility::Inadmissible,
+        };
         Some(check_splice_admissibility(structural, self.state.highest_revision))
     }
 

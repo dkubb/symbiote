@@ -240,3 +240,16 @@ Feature: Lowered Petri execution authority and replayable kernel state
       Then apply rejects the Proposal with KernelError::LateNotificationLimitExceeded without mutating ExecutionState
       And ExecutionState::replay rejects a tampered log containing 65 LateNotificationRecorded Facts for one Job with KernelError::LateNotificationLimitExceeded
       And a second terminal Job retains its own independent budget of 64 late notifications
+
+  Rule: Dynamic splices are isolated per firing so same-transition siblings never cross-contaminate continuations
+
+    @KERNEL-20
+    Scenario: Concurrent and sequential sibling Jobs on the same Transition keep their dynamic splices isolated
+      Given a WorkflowNet where two Tokens reach the same atomic Transition T outputting to P_exit
+      When sibling Job A and sibling Job B both fire T and propose distinct child WorkflowNets C_A and C_B
+      Then AdmitSplice for Job A leaves T outputting to P_exit and forwards only Job A's Token into C_A's spliced entry
+      And AdmitSplice for Job B wires C_B's exit directly to P_exit instead of chaining through C_A
+      And Job A's Token executes only C_A while Job B's Token executes only C_B with exact replay parity
+      When Job A splices C_A before a subsequent sibling Job B fires T without proposing an expansion
+      Then Job B's output Token lands directly on P_exit without executing C_A
+      And nested dynamic splices inside C_A still execute and converge cleanly to P_exit
