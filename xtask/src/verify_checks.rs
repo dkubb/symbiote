@@ -660,101 +660,58 @@ struct CrateVerusManifest {
     verus_feature_entries: Option<Vec<String>>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-enum TomlSection {
-    Other,
-    Package,
-    PackageMetadataVerus,
-    Features,
-    Dependencies,
-    DependencyTable(String),
+fn collect_symbiote_normal_deps(table: &toml::Table, out: &mut Vec<(String, String)>) {
+    let Some(deps) = table.get("dependencies").and_then(toml::Value::as_table) else {
+        return;
+    };
+    for (dep_key, dep_val) in deps {
+        let pkg = dep_val
+            .as_table()
+            .and_then(|spec| spec.get("package"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or(dep_key.as_str());
+        if pkg.starts_with("symbiote-") {
+            out.push((dep_key.clone(), pkg.to_owned()));
+        }
+    }
 }
 
 fn parse_crate_verus_manifest(cargo_toml: &str) -> Result<CrateVerusManifest, String> {
-    let mut section = TomlSection::Other;
-    let mut package_name: Option<String> = None;
-    let mut verus_verified = false;
-    let mut workspace_symbiote_deps: Vec<(String, String)> = Vec::new();
-    let mut verus_feature_entries: Option<Vec<String>> = None;
-    let mut collecting_verus_array = false;
-    let mut verus_array_buf = String::new();
-    let mut dep_table_pkg: Option<String> = None;
+    let parsed: toml::Table =
+        toml::from_str(cargo_toml).map_err(|err| format!("invalid Cargo.toml: {err}"))?;
+    let package = parsed.get("package").and_then(toml::Value::as_table);
+    let package_name = package
+        .and_then(|pkg| pkg.get("name"))
+        .and_then(toml::Value::as_str)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "missing `[package] name` in manifest".to_owned())?;
+    let verus_verified = package
+        .and_then(|pkg| pkg.get("metadata"))
+        .and_then(toml::Value::as_table)
+        .and_then(|meta| meta.get("verus"))
+        .and_then(toml::Value::as_table)
+        .and_then(|verus| verus.get("verify"))
+        .and_then(toml::Value::as_bool)
+        == Some(true);
+    let verus_feature_entries = parsed
+        .get("features")
+        .and_then(toml::Value::as_table)
+        .and_then(|features| features.get("verus"))
+        .and_then(toml::Value::as_array)
+        .map(|items| {
+            items.iter().filter_map(|val| val.as_str().map(str::to_owned)).collect::<Vec<String>>()
+        });
 
-    for raw_line in cargo_toml.lines() {
-        let stripped = strip_toml_comment(raw_line).trim();
-        if stripped.is_empty() {
-            continue;
-        }
-
-        if collecting_verus_array {
-            verus_array_buf.push(' ');
-            verus_array_buf.push_str(stripped);
-            if let Some(entries) = try_finish_toml_string_array(&verus_array_buf) {
-                verus_feature_entries = Some(entries);
-                collecting_verus_array = false;
-                verus_array_buf.clear();
+    let mut workspace_symbiote_deps = Vec::new();
+    collect_symbiote_normal_deps(&parsed, &mut workspace_symbiote_deps);
+    if let Some(targets) = parsed.get("target").and_then(toml::Value::as_table) {
+        for target_val in targets.values() {
+            if let Some(target_tbl) = target_val.as_table() {
+                collect_symbiote_normal_deps(target_tbl, &mut workspace_symbiote_deps);
             }
-            continue;
-        }
-
-        if let Some(header) = stripped.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            if let TomlSection::DependencyTable(ref dep_key) = section {
-                record_dep_table_if_symbiote(
-                    dep_key,
-                    dep_table_pkg.take(),
-                    &mut workspace_symbiote_deps,
-                );
-            }
-            let header = header.trim();
-            section = classify_toml_section(header);
-            continue;
-        }
-
-        let Some((raw_key, raw_val)) = stripped.split_once('=') else {
-            continue;
-        };
-        let key = raw_key.trim().trim_matches('"').trim_matches('\'');
-        let val = raw_val.trim();
-
-        match &section {
-            TomlSection::Package if key == "name" => {
-                if let Some(name) = parse_toml_string(val) {
-                    package_name = Some(name);
-                }
-            }
-            TomlSection::PackageMetadataVerus if key == "verify" => {
-                if val == "true" {
-                    verus_verified = true;
-                }
-            }
-            TomlSection::Features if key == "verus" => {
-                if let Some(entries) = try_finish_toml_string_array(val) {
-                    verus_feature_entries = Some(entries);
-                } else if val.starts_with('[') {
-                    collecting_verus_array = true;
-                    verus_array_buf.clear();
-                    verus_array_buf.push_str(val);
-                }
-            }
-            TomlSection::Dependencies => {
-                let pkg = extract_inline_package_name(val).unwrap_or_else(|| key.to_owned());
-                if pkg.starts_with("symbiote-") {
-                    workspace_symbiote_deps.push((key.to_owned(), pkg));
-                }
-            }
-            TomlSection::DependencyTable(_) if key == "package" => {
-                dep_table_pkg = parse_toml_string(val);
-            }
-            _ => {}
         }
     }
-
-    if let TomlSection::DependencyTable(ref dep_key) = section {
-        record_dep_table_if_symbiote(dep_key, dep_table_pkg, &mut workspace_symbiote_deps);
-    }
-
-    let package_name =
-        package_name.ok_or_else(|| "missing `[package] name` in manifest".to_owned())?;
 
     Ok(CrateVerusManifest {
         package_name,
@@ -762,119 +719,6 @@ fn parse_crate_verus_manifest(cargo_toml: &str) -> Result<CrateVerusManifest, St
         workspace_symbiote_deps,
         verus_feature_entries,
     })
-}
-
-fn classify_toml_section(header: &str) -> TomlSection {
-    match header {
-        "package" => TomlSection::Package,
-        "package.metadata.verus" => TomlSection::PackageMetadataVerus,
-        "features" => TomlSection::Features,
-        "dependencies" => TomlSection::Dependencies,
-        other => {
-            if let Some(dep_key) = other.strip_prefix("dependencies.") {
-                let dep_key = dep_key.trim().trim_matches('"').trim_matches('\'');
-                if !dep_key.is_empty() && !dep_key.contains('.') {
-                    return TomlSection::DependencyTable(dep_key.to_owned());
-                }
-            }
-            TomlSection::Other
-        }
-    }
-}
-
-fn record_dep_table_if_symbiote(
-    dep_key: &str,
-    explicit_pkg: Option<String>,
-    out: &mut Vec<(String, String)>,
-) {
-    let pkg = explicit_pkg.unwrap_or_else(|| dep_key.to_owned());
-    if pkg.starts_with("symbiote-") {
-        out.push((dep_key.to_owned(), pkg));
-    }
-}
-
-fn strip_toml_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' if in_double => {
-                i += 2;
-                continue;
-            }
-            b'"' if !in_single => in_double = !in_double,
-            b'\'' if !in_double => in_single = !in_single,
-            b'#' if !in_double && !in_single => return &line[..i],
-            _ => {}
-        }
-        i += 1;
-    }
-    line
-}
-
-fn parse_toml_string(val: &str) -> Option<String> {
-    let trimmed = val.trim();
-    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        return Some(inner.to_owned());
-    }
-    if let Some(inner) = trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
-        return Some(inner.to_owned());
-    }
-    None
-}
-
-fn extract_inline_package_name(val: &str) -> Option<String> {
-    let trimmed = val.trim();
-    let inner = trimmed.strip_prefix('{')?.strip_suffix('}')?;
-    for part in inner.split(',') {
-        let Some((k, v)) = part.split_once('=') else {
-            continue;
-        };
-        if k.trim() == "package" {
-            return parse_toml_string(v);
-        }
-    }
-    None
-}
-
-fn try_finish_toml_string_array(buf: &str) -> Option<Vec<String>> {
-    let start = buf.find('[')?;
-    let bytes = buf.as_bytes();
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut end = None;
-    let mut i = start + 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' if in_double => {
-                i += 2;
-                continue;
-            }
-            b'"' if !in_single => in_double = !in_double,
-            b'\'' if !in_double => in_single = !in_single,
-            b']' if !in_double && !in_single => {
-                end = Some(i);
-                break;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    let end = end?;
-    let inner = &buf[start + 1..end];
-    let mut items = Vec::new();
-    for part in inner.split(',') {
-        let trimmed = part.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(s) = parse_toml_string(trimmed) {
-            items.push(s);
-        }
-    }
-    Some(items)
 }
 
 /// Ban `.load_snapshot().unwrap_or_default()` across `crates/` and `apps/` so
@@ -4156,8 +4000,8 @@ symbiote-kernel = { path = "../symbiote-kernel" }
         assert_eq!(
             parsed.workspace_symbiote_deps,
             vec![
-                ("symbiote-petri".to_owned(), "symbiote-petri".to_owned()),
                 ("petri_alias".to_owned(), "symbiote-atlas".to_owned()),
+                ("symbiote-petri".to_owned(), "symbiote-petri".to_owned()),
             ]
         );
         assert_eq!(
@@ -4169,6 +4013,26 @@ symbiote-kernel = { path = "../symbiote-kernel" }
                 "dep:vstd".to_owned(),
             ])
         );
+
+        let dotted = r#"
+package.name = "symbiote-dotted"
+package.metadata.verus.verify = true
+features.verus = ["ctx/verus"]
+dependencies.ctx.package = "symbiote-context"
+[target.'cfg(unix)'.dependencies]
+petri = { package = "symbiote-petri", path = "../symbiote-petri" }
+"#;
+        let parsed_dotted = parse_crate_verus_manifest(dotted)?;
+        assert_eq!(parsed_dotted.package_name, "symbiote-dotted");
+        assert!(parsed_dotted.verus_verified);
+        assert_eq!(
+            parsed_dotted.workspace_symbiote_deps,
+            vec![
+                ("ctx".to_owned(), "symbiote-context".to_owned()),
+                ("petri".to_owned(), "symbiote-petri".to_owned()),
+            ]
+        );
+        assert!(parse_crate_verus_manifest("[package\nname = \"bad\"\n").is_err());
         Ok(())
     }
 
