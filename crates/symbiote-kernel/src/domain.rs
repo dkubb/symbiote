@@ -263,7 +263,6 @@ impl RetryWitnessId {
     #[must_use]
     pub const fn const_new<const N: u64>() -> Self {
         const {
-            #[allow(clippy::panic)]
             match Self::try_new(N) {
                 Ok(id) => id,
                 Err(_) => {
