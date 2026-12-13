@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use syn::ext::IdentExt as _;
@@ -1112,24 +1112,7 @@ fn check_verin_crates_enable_verus_with_allowlist(
             };
             let rel_key = format!("{root}/{dir_name}");
             let src_dir = pkg_dir.join("src");
-            let mut rs_files = Vec::new();
-            collect_files(&src_dir, &mut rs_files)?;
-            rs_files.sort();
-
-            let mut uses_verin = false;
-            for file in rs_files {
-                if file.extension().and_then(|e| e.to_str()) != Some("rs") {
-                    continue;
-                }
-                let content = fs::read_to_string(&file)
-                    .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
-                if source_uses_verin_macros(&content)
-                    .map_err(|err| format!("failed to parse `{}`: {err}", file.display()))?
-                {
-                    uses_verin = true;
-                    break;
-                }
-            }
+            let uses_verin = crate_src_uses_verin_macros(&src_dir)?;
 
             if !uses_verin {
                 continue;
@@ -1351,6 +1334,7 @@ struct VerinScopeGraph {
 }
 
 impl VerinScopeGraph {
+    #[cfg(test)]
     fn from_items(items: &[syn::Item]) -> Self {
         let mut graph = Self {
             nodes: vec![VerinModuleNode {
@@ -1482,6 +1466,7 @@ impl VerinScopeGraph {
         if !binding.leading_colon {
             if let ["crate", rest @ ..] = segs.as_slice() {
                 self.eval_from_nodes(mod_id, BTreeSet::from([0]), rest, local_name, &mut delta);
+                eval_verin_unresolved_suffix_fallback(rest, local_name, &mut delta);
                 return delta;
             }
             let super_count = segs.iter().take_while(|&&seg| seg == "super").count();
@@ -1495,12 +1480,14 @@ impl VerinScopeGraph {
                         &mut delta,
                     );
                 }
+                eval_verin_unresolved_suffix_fallback(&segs[super_count..], local_name, &mut delta);
                 return delta;
             }
             if let [head, rest @ ..] = segs.as_slice()
                 && let Some(targets) = self.nodes[mod_id].scope.mod_edges.get(*head)
             {
                 self.eval_from_nodes(mod_id, targets.clone(), rest, local_name, &mut delta);
+                eval_verin_unresolved_suffix_fallback(rest, local_name, &mut delta);
                 return delta;
             }
         }
@@ -1635,6 +1622,38 @@ fn eval_verin_multi_in_ns(
     }
 }
 
+fn eval_verin_unresolved_suffix_fallback(
+    segs: &[&str],
+    local_name: Option<&str>,
+    delta: &mut VerinNs,
+) {
+    match segs {
+        [.., "verin"] => {
+            if let Some(alias) = local_name {
+                delta.crates.insert(alias.to_owned());
+            } else {
+                delta.preludes.insert("prelude".to_owned());
+                delta.insert_all_attrs();
+            }
+        }
+        [.., "verin", "prelude"] => {
+            if let Some(alias) = local_name {
+                delta.preludes.insert(alias.to_owned());
+            } else {
+                delta.insert_all_attrs();
+            }
+        }
+        [.., "verin", item] | [.., "verin", "prelude", item]
+            if VERIN_ATTR_MACROS.contains(item) =>
+        {
+            if let Some(alias) = local_name {
+                delta.attrs.insert(alias.to_owned());
+            }
+        }
+        _ => {}
+    }
+}
+
 fn eval_direct_verin_binding(
     lookup: &VerinNs,
     leading_colon: bool,
@@ -1740,6 +1759,16 @@ fn meta_uses_verin(meta: &syn::Meta, env: VerinEnv<'_>) -> bool {
     let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
 
     if scope_matches_verin_path(&env.graph.nodes[env.mod_id].scope, has_leading, &seg_refs) {
+        return true;
+    }
+
+    if !has_leading
+        && matches!(seg_refs.first(), Some(&"crate" | &"super"))
+        && matches!(
+            seg_refs.as_slice(),
+            [.., "verin", item] | [.., "verin", "prelude", item] if VERIN_ATTR_MACROS.contains(item)
+        )
+    {
         return true;
     }
 
@@ -2166,6 +2195,210 @@ fn item_uses_verin(item: &syn::Item, env: VerinEnv<'_>) -> bool {
     }
 }
 
+fn extract_mod_path_attr(attrs: &[syn::Attribute]) -> Option<String> {
+    for attr in attrs {
+        let segs: Vec<String> =
+            attr.meta.path().segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
+        if segs.len() == 1
+            && segs[0] == "path"
+            && let syn::Meta::NameValue(nv) = &attr.meta
+            && let syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(lit), .. }) = &nv.value
+        {
+            return Some(lit.value());
+        }
+    }
+    None
+}
+
+fn module_search_dirs(file: &Path, is_path_attr_mod: bool) -> (PathBuf, PathBuf) {
+    let parent = file.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+    let file_name = file.file_name().and_then(|name| name.to_str()).unwrap_or("");
+    let parent_name = parent.file_name().and_then(|name| name.to_str()).unwrap_or("");
+    if is_path_attr_mod
+        || matches!(file_name, "lib.rs" | "main.rs" | "mod.rs" | "build.rs")
+        || matches!(parent_name, "tests" | "benches" | "examples" | "bin")
+    {
+        return (parent.clone(), parent);
+    }
+    if let Some(stem) = file.file_stem().and_then(|stem| stem.to_str())
+        && !stem.is_empty()
+    {
+        return (parent.clone(), parent.join(stem));
+    }
+    (parent.clone(), parent)
+}
+
+fn resolve_out_of_line_mod_file(
+    item_mod: &syn::ItemMod,
+    path_attr_dir: &Path,
+    submod_dir: &Path,
+) -> Option<(PathBuf, bool)> {
+    if let Some(rel) = extract_mod_path_attr(&item_mod.attrs) {
+        let candidate = path_attr_dir.join(rel);
+        return candidate.is_file().then_some((candidate, true));
+    }
+    let name = unraw_ident(&item_mod.ident);
+    let direct = submod_dir.join(format!("{name}.rs"));
+    if direct.is_file() {
+        return Some((direct, false));
+    }
+    let nested = submod_dir.join(&name).join("mod.rs");
+    if nested.is_file() {
+        return Some((nested, false));
+    }
+    None
+}
+
+fn load_verin_module_files(
+    graph: &mut VerinScopeGraph,
+    mod_id: usize,
+    items: &[syn::Item],
+    path_attr_dir: &Path,
+    submod_dir: &Path,
+    visited_files: &mut BTreeSet<PathBuf>,
+    loaded: &mut Vec<(usize, syn::File)>,
+) -> Result<(), String> {
+    let bindings = collect_item_use_bindings(items.iter());
+    graph.nodes[mod_id].bindings.extend(bindings);
+    for item in items {
+        let syn::Item::Mod(m) = item else {
+            continue;
+        };
+        let name = unraw_ident(&m.ident);
+        if let Some((_, mod_items)) = &m.content {
+            let child_id = graph.nodes.len();
+            graph.nodes.push(VerinModuleNode {
+                parent: Some(mod_id),
+                bindings: Vec::new(),
+                scope: VerinNs::with_root_verin(),
+                exports: VerinNs::default(),
+                inline_children: BTreeMap::new(),
+            });
+            graph.nodes[mod_id].inline_children.insert(name.clone(), child_id);
+            graph.nodes[mod_id].scope.insert_mod_edge(&name, child_id);
+            if !matches!(m.vis, syn::Visibility::Inherited) {
+                graph.nodes[mod_id].exports.insert_mod_edge(&name, child_id);
+            }
+            let inner_dir = extract_mod_path_attr(&m.attrs)
+                .map_or_else(|| submod_dir.join(&name), |rel| path_attr_dir.join(rel));
+            load_verin_module_files(
+                graph,
+                child_id,
+                mod_items,
+                &inner_dir,
+                &inner_dir,
+                visited_files,
+                loaded,
+            )?;
+        } else if let Some((mod_file, is_path_attr)) =
+            resolve_out_of_line_mod_file(m, path_attr_dir, submod_dir)
+        {
+            let canonical = fs::canonicalize(&mod_file).unwrap_or_else(|_| mod_file.clone());
+            if !visited_files.insert(canonical) {
+                continue;
+            }
+            let content = fs::read_to_string(&mod_file)
+                .map_err(|err| format!("failed to read `{}`: {err}", mod_file.display()))?;
+            let parsed = syn::parse_file(&content)
+                .map_err(|err| format!("failed to parse `{}`: {err}", mod_file.display()))?;
+            let child_id = graph.nodes.len();
+            graph.nodes.push(VerinModuleNode {
+                parent: Some(mod_id),
+                bindings: Vec::new(),
+                scope: VerinNs::with_root_verin(),
+                exports: VerinNs::default(),
+                inline_children: BTreeMap::new(),
+            });
+            graph.nodes[mod_id].scope.insert_mod_edge(&name, child_id);
+            if !matches!(m.vis, syn::Visibility::Inherited) {
+                graph.nodes[mod_id].exports.insert_mod_edge(&name, child_id);
+            }
+            let (child_path_dir, child_submod_dir) = module_search_dirs(&mod_file, is_path_attr);
+            load_verin_module_files(
+                graph,
+                child_id,
+                &parsed.items,
+                &child_path_dir,
+                &child_submod_dir,
+                visited_files,
+                loaded,
+            )?;
+            loaded.push((child_id, parsed));
+        }
+    }
+    Ok(())
+}
+
+fn crate_src_uses_verin_macros(src_dir: &Path) -> Result<bool, String> {
+    let mut rs_files = Vec::new();
+    collect_files(src_dir, &mut rs_files)?;
+    rs_files.sort();
+    let rs_files: Vec<PathBuf> = rs_files
+        .into_iter()
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("rs"))
+        .collect();
+
+    let mut visited_files = BTreeSet::new();
+    let mut ordered_roots = Vec::new();
+    for root_name in ["lib.rs", "main.rs"] {
+        let candidate = src_dir.join(root_name);
+        if candidate.is_file() {
+            ordered_roots.push(candidate);
+        }
+    }
+    for file in rs_files {
+        if !ordered_roots.contains(&file) {
+            ordered_roots.push(file);
+        }
+    }
+
+    for entry_file in ordered_roots {
+        let canonical = fs::canonicalize(&entry_file).unwrap_or_else(|_| entry_file.clone());
+        if !visited_files.insert(canonical) {
+            continue;
+        }
+        let content = fs::read_to_string(&entry_file)
+            .map_err(|err| format!("failed to read `{}`: {err}", entry_file.display()))?;
+        let parsed = syn::parse_file(&content)
+            .map_err(|err| format!("failed to parse `{}`: {err}", entry_file.display()))?;
+        let mut graph = VerinScopeGraph {
+            nodes: vec![VerinModuleNode {
+                parent: None,
+                bindings: Vec::new(),
+                scope: VerinNs::with_root_verin(),
+                exports: VerinNs::default(),
+                inline_children: BTreeMap::new(),
+            }],
+        };
+        let (path_dir, submod_dir) = module_search_dirs(&entry_file, false);
+        let mut loaded = Vec::new();
+        load_verin_module_files(
+            &mut graph,
+            0,
+            &parsed.items,
+            &path_dir,
+            &submod_dir,
+            &mut visited_files,
+            &mut loaded,
+        )?;
+        graph.solve_fixpoint();
+        let root_env = VerinEnv { graph: &graph, mod_id: 0 };
+        if attrs_use_verin(&parsed.attrs, root_env) || items_use_verin(&parsed.items, root_env) {
+            return Ok(true);
+        }
+        for (child_id, child_file) in &loaded {
+            let child_env = VerinEnv { graph: &graph, mod_id: *child_id };
+            if attrs_use_verin(&child_file.attrs, child_env)
+                || items_use_verin(&child_file.items, child_env)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
 fn source_uses_verin_macros(source: &str) -> Result<bool, String> {
     let parsed = syn::parse_file(source).map_err(|err| err.to_string())?;
     let graph = VerinScopeGraph::from_items(&parsed.items);
@@ -5241,6 +5474,43 @@ Ignore `[fake](missing.md)`.
         deep_chain.push_str("mod m40 { pub use verin::domain as bounded; }\n");
         deep_chain.push_str("#[m0::bounded(1..=7)]\npub struct DeepCount(u8);\n");
         assert_eq!(super::source_uses_verin_macros(&deep_chain), Ok(true));
+    }
+
+    #[test]
+    fn verin_scope_resolves_out_of_line_crate_path_aliases() -> Result<(), String> {
+        let single_file = "
+            mod defs;
+            use crate::defs::verin::domain as bounded;
+            #[bounded(1..=7)]
+            pub struct Count(u8);
+        ";
+        assert_eq!(super::source_uses_verin_macros(single_file), Ok(true));
+
+        let single_file_non_verin = "
+            mod domain;
+            use crate::domain::Count;
+            #[derive(Debug)]
+            pub struct Plain(Count);
+        ";
+        assert_eq!(super::source_uses_verin_macros(single_file_non_verin), Ok(false));
+
+        let dir = TempDir::new("verin-out-of-line-mod")?;
+        dir.write(
+            "crates/symbiote-out/Cargo.toml",
+            "[package]\nname = \"symbiote-out\"\nversion = \"0.0.0\"\n",
+        )?;
+        dir.write("crates/symbiote-out/src/defs.rs", "pub use verin::domain as bounded;\n")?;
+        dir.write(
+            "crates/symbiote-out/src/consumer.rs",
+            "use crate::defs::bounded;\n#[bounded(1..=7)]\npub struct Count(u8);\n",
+        )?;
+        dir.write("crates/symbiote-out/src/lib.rs", "mod defs;\nmod consumer;\n")?;
+        let err = check_verin_crates_enable_verus_with_allowlist(&dir.path, &[]);
+        assert!(
+            err.as_ref().is_err_and(|msg| msg.contains("crates/symbiote-out")),
+            "expected out-of-line crate::defs::bounded to require verus metadata, got: {err:?}"
+        );
+        Ok(())
     }
 
     #[test]
