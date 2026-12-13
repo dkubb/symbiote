@@ -1730,6 +1730,37 @@ fn items_use_verin(items: &[syn::Item], scope: &VerinScope) -> bool {
     false
 }
 
+struct VerinExprVisitor<'a> {
+    scope: &'a VerinScope,
+    found: bool,
+}
+
+impl<'ast> syn::visit::Visit<'ast> for VerinExprVisitor<'_> {
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        if self.found {
+            return;
+        }
+        if block_uses_verin(block, self.scope) {
+            self.found = true;
+        }
+    }
+
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        if self.found {
+            return;
+        }
+        if item_uses_verin(item, self.scope) {
+            self.found = true;
+        }
+    }
+}
+
+fn expr_uses_verin(expr: &syn::Expr, scope: &VerinScope) -> bool {
+    let mut visitor = VerinExprVisitor { scope, found: false };
+    syn::visit::visit_expr(&mut visitor, expr);
+    visitor.found
+}
+
 fn block_uses_verin(block: &syn::Block, enclosing: &VerinScope) -> bool {
     let mut scope = enclosing.clone();
     let local_items: Vec<&syn::Item> = block
@@ -1743,12 +1774,34 @@ fn block_uses_verin(block: &syn::Block, enclosing: &VerinScope) -> bool {
     if !local_items.is_empty() {
         let bindings = collect_item_use_bindings(local_items.iter().copied());
         scope.apply_bindings(&bindings, None);
+        for item in &local_items {
+            if let syn::Item::Mod(m) = item
+                && let Some((_, mod_items)) = &m.content
+            {
+                let (_, child_exports) = build_verin_scope(mod_items, Some(&scope));
+                scope.modules.insert(unraw_ident(&m.ident), child_exports);
+            }
+        }
+        scope.apply_bindings(&bindings, None);
     }
     for stmt in &block.stmts {
-        if let syn::Stmt::Item(item) = stmt
-            && item_uses_verin(item, &scope)
-        {
-            return true;
+        match stmt {
+            syn::Stmt::Item(item) if item_uses_verin(item, &scope) => return true,
+            syn::Stmt::Local(local) => {
+                if attrs_use_verin(&local.attrs, &scope)
+                    || local.init.as_ref().is_some_and(|init| {
+                        expr_uses_verin(&init.expr, &scope)
+                            || init
+                                .diverge
+                                .as_ref()
+                                .is_some_and(|(_, expr)| expr_uses_verin(expr, &scope))
+                    })
+                {
+                    return true;
+                }
+            }
+            syn::Stmt::Expr(expr, _) if expr_uses_verin(expr, &scope) => return true,
+            _ => {}
         }
     }
     false
@@ -1760,8 +1813,8 @@ fn item_uses_verin(item: &syn::Item, scope: &VerinScope) -> bool {
         syn::Item::Enum(e) => attrs_use_verin(&e.attrs, scope),
         syn::Item::Union(u) => attrs_use_verin(&u.attrs, scope),
         syn::Item::Type(t) => attrs_use_verin(&t.attrs, scope),
-        syn::Item::Const(c) => attrs_use_verin(&c.attrs, scope),
-        syn::Item::Static(s) => attrs_use_verin(&s.attrs, scope),
+        syn::Item::Const(c) => attrs_use_verin(&c.attrs, scope) || expr_uses_verin(&c.expr, scope),
+        syn::Item::Static(s) => attrs_use_verin(&s.attrs, scope) || expr_uses_verin(&s.expr, scope),
         syn::Item::Fn(f) => attrs_use_verin(&f.attrs, scope) || block_uses_verin(&f.block, scope),
         syn::Item::Mod(m) => {
             if attrs_use_verin(&m.attrs, scope) {
@@ -1779,7 +1832,9 @@ fn item_uses_verin(item: &syn::Item, scope: &VerinScope) -> bool {
                     syn::ImplItem::Fn(f) => {
                         attrs_use_verin(&f.attrs, scope) || block_uses_verin(&f.block, scope)
                     }
-                    syn::ImplItem::Const(c) => attrs_use_verin(&c.attrs, scope),
+                    syn::ImplItem::Const(c) => {
+                        attrs_use_verin(&c.attrs, scope) || expr_uses_verin(&c.expr, scope)
+                    }
                     syn::ImplItem::Type(t) => attrs_use_verin(&t.attrs, scope),
                     _ => false,
                 })
@@ -1791,7 +1846,10 @@ fn item_uses_verin(item: &syn::Item, scope: &VerinScope) -> bool {
                         attrs_use_verin(&f.attrs, scope)
                             || f.default.as_ref().is_some_and(|b| block_uses_verin(b, scope))
                     }
-                    syn::TraitItem::Const(c) => attrs_use_verin(&c.attrs, scope),
+                    syn::TraitItem::Const(c) => {
+                        attrs_use_verin(&c.attrs, scope)
+                            || c.default.as_ref().is_some_and(|(_, e)| expr_uses_verin(e, scope))
+                    }
                     syn::TraitItem::Type(t) => attrs_use_verin(&t.attrs, scope),
                     _ => false,
                 })
@@ -3060,6 +3118,40 @@ Ignore `[fake](missing.md)`.
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn verin_verus_ratchet_walks_const_and_static_initializers() {
+        for (label, src) in [
+            (
+                "const_anon_block",
+                "const _: () = { #[verin::domain(1..=7)] pub struct Count(u8); };\n",
+            ),
+            (
+                "static_block",
+                "static INIT: () = { use verin::model as m; #[m] pub struct M { x: u8 } };\n",
+            ),
+            (
+                "impl_const_block",
+                "struct Host;\nimpl Host { const _: () = { #[verin::closed_set] enum E { A } }; }\n",
+            ),
+            (
+                "let_block_expr",
+                "fn f() { let _ = { #[verin::domain(1..=7)] struct Local(u8); }; }\n",
+            ),
+        ] {
+            assert_eq!(
+                super::source_uses_verin_macros(src),
+                Ok(true),
+                "expected `{label}` initializer to be detected"
+            );
+        }
+        assert_eq!(
+            super::source_uses_verin_macros(
+                "const _: () = { const S: &str = \"#[verin::domain(1..=7)]\"; };\n"
+            ),
+            Ok(false)
+        );
     }
 
     #[test]
