@@ -4139,6 +4139,21 @@ mod durable_persistence_scenarios {
                 )))
             );
             assert_eq!(count_store.rejected_reasons().len(), MAX_REJECTED_EVENTS);
+
+            // 3. Oversized single reasons (ASCII and control-escaped) truncate identically
+            //    in InMemoryEventLogStore and FileEventLogStore before 16 MiB accounting.
+            let dir_big = TempSessionDir::new("rt23-oversized-reason-parity").ok()?;
+            let mut file_big = FileEventLogStore::open(dir_big.path()).ok()?;
+            let mut mem_big = InMemoryEventLogStore::new();
+            let oversized_ascii = "z".repeat(20 * 1024 * 1024);
+            let oversized_ctrl = "\u{0001}".repeat(1024 * 1024);
+            let id_ascii = EventId::try_new(9, 1).ok()?;
+            let id_ctrl = EventId::try_new(9, 2).ok()?;
+            assert_eq!(mem_big.persist_rejected(id_ascii, &oversized_ascii), Ok(()));
+            assert_eq!(file_big.persist_rejected(id_ascii, &oversized_ascii), Ok(()));
+            assert_eq!(mem_big.persist_rejected(id_ctrl, &oversized_ctrl), Ok(()));
+            assert_eq!(file_big.persist_rejected(id_ctrl, &oversized_ctrl), Ok(()));
+            assert_eq!(mem_big.rejected_reasons(), file_big.rejected_reasons());
             Some(())
         })();
         assert_eq!(checked, Some(()));

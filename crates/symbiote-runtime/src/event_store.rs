@@ -10,8 +10,43 @@ use symbiote_kernel::Fact;
 /// Maximum number of permanently rejected [`EventId`] entries permitted in one event log store.
 pub const MAX_REJECTED_EVENTS: usize = DEFAULT_MAX_REJECTED;
 
+/// Maximum permitted raw UTF-8 byte length of one persisted rejected refusal reason.
+pub const MAX_REJECTED_REASON_BYTES: usize = 1024 * 1024;
+
 /// Maximum cumulative byte length of all rejected refusal reasons permitted in one event log store.
 pub const MAX_REJECTED_REASON_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
+const MAX_REJECTED_REASON_JSON_BYTES: usize = (4 * 1024 * 1024) - 256;
+
+const fn json_escaped_char_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 2,
+        '\u{00}'..='\u{1f}' => 6,
+        _ => ch.len_utf8(),
+    }
+}
+
+pub(crate) fn bound_rejected_reason(reason: &str) -> &str {
+    let raw_capped = if reason.len() <= MAX_REJECTED_REASON_BYTES {
+        reason
+    } else {
+        &reason[..reason.floor_char_boundary(MAX_REJECTED_REASON_BYTES)]
+    };
+    if raw_capped.len().saturating_mul(6) <= MAX_REJECTED_REASON_JSON_BYTES {
+        return raw_capped;
+    }
+    let mut json_bytes = 0_usize;
+    let mut end = 0_usize;
+    for (idx, ch) in raw_capped.char_indices() {
+        let escaped = json_escaped_char_len(ch);
+        if json_bytes + escaped > MAX_REJECTED_REASON_JSON_BYTES {
+            return &raw_capped[..end];
+        }
+        json_bytes += escaped;
+        end = idx + ch.len_utf8();
+    }
+    raw_capped
+}
 
 pub(crate) fn check_rejected_bounds(
     current_count: usize,
@@ -269,15 +304,16 @@ impl EventLogStore for InMemoryEventLogStore {
         if self.rejected_ids.contains(&id) {
             return Ok(());
         }
+        let bounded_reason = bound_rejected_reason(reason);
         let next_reason_bytes = check_rejected_bounds(
             self.rejected.len(),
             self.rejected_reason_bytes,
-            reason.len(),
+            bounded_reason.len(),
             self.max_rejected_events,
             self.max_rejected_reason_bytes,
         )?;
         let _ = self.rejected_ids.insert(id);
-        self.rejected.push((id, reason.to_owned()));
+        self.rejected.push((id, bounded_reason.to_owned()));
         self.rejected_reason_bytes = next_reason_bytes;
         Ok(())
     }

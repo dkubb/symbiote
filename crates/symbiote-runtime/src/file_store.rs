@@ -13,7 +13,7 @@ use symbiote_kernel::Fact;
 use crate::domain::LogTailHealth;
 use crate::event_store::{
     ContextStoreSink, EventLogSnapshot, EventLogStore, MAX_REJECTED_EVENTS,
-    MAX_REJECTED_REASON_TOTAL_BYTES, StoreError, check_rejected_bounds,
+    MAX_REJECTED_REASON_TOTAL_BYTES, StoreError, bound_rejected_reason, check_rejected_bounds,
 };
 
 /// File name of the append-only JSONL `EventLog` inside a `Session` directory.
@@ -360,7 +360,9 @@ impl EventLogStore for FileEventLogStore {
         if self.causal_log.contains_rejected(id) {
             return Ok(());
         }
-        let (bounded_reason, line) = encode_rejected_line_bounded(id, reason, self.max_line_bytes)?;
+        let prebounded_reason = bound_rejected_reason(reason);
+        let (bounded_reason, line) =
+            encode_rejected_line_bounded(id, prebounded_reason, self.max_line_bytes)?;
         let next_reason_bytes = check_rejected_bounds(
             self.rejected.len(),
             self.rejected_reason_bytes,
