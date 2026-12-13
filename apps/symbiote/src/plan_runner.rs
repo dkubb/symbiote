@@ -87,7 +87,7 @@ struct PersistedPlanBindings {
 
 /// Bounded total count of `TickKind::Blocked` wait polls across a `run-plan` invocation
 /// (`0..=10_000_000_000`), accommodating up to `MaxTicks` (`10_000`) consecutive
-/// `MaxBlockedPolls` (`1_000_000`) waits without overflowing [`EventCount`].
+/// `MaxBlockedPolls` (`172_800`) waits without overflowing [`EventCount`].
 #[verin::domain(0..=10_000_000_000)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BlockedPollCount(u64);

@@ -225,6 +225,49 @@ pub enum AppError {
     },
 }
 
+/// Process exit code returned on clean execution (`0`).
+pub const EXIT_CODE_SUCCESS: u8 = 0;
+
+/// Process exit code returned on permanent failure (`1`).
+pub const EXIT_CODE_FAILURE: u8 = 1;
+
+/// Process exit code returned on CLI usage or parse errors (`2`).
+pub const EXIT_CODE_USAGE: u8 = 2;
+
+/// Process exit code returned on resumable budget exhaustion (`3`).
+pub const EXIT_CODE_RESUMABLE_STOP: u8 = 3;
+
+/// Process exit code returned when stranded `InDoubt` jobs require `symbiote reconcile` (`4`).
+pub const EXIT_CODE_IN_DOUBT: u8 = 4;
+
+impl AppError {
+    /// Return the stable POSIX process exit code for this [`AppError`].
+    ///
+    /// - `2`: CLI usage / parse error (`AppError::Parse`)
+    /// - `3`: resumable budget stop (`TickBudgetExceeded`, `BlockedPollBudgetExceeded`)
+    /// - `4`: stranded in-doubt session requiring `symbiote reconcile` (`JobsInDoubt`)
+    /// - `1`: permanent failure (all other variants)
+    #[inline]
+    #[must_use]
+    pub const fn exit_code(&self) -> u8 {
+        match self {
+            Self::Parse(_) => EXIT_CODE_USAGE,
+            Self::TickBudgetExceeded { .. } | Self::BlockedPollBudgetExceeded { .. } => {
+                EXIT_CODE_RESUMABLE_STOP
+            }
+            Self::JobsInDoubt(_) => EXIT_CODE_IN_DOUBT,
+            Self::Sim(_)
+            | Self::Runtime(_)
+            | Self::MissingConfig(_)
+            | Self::InvalidConfig { .. }
+            | Self::SessionHalted(_)
+            | Self::PlanParse(_)
+            | Self::PlanCompile(_)
+            | Self::Io { .. } => EXIT_CODE_FAILURE,
+        }
+    }
+}
+
 impl fmt::Display for AppError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

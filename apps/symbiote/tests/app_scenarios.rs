@@ -441,7 +441,7 @@ fn app_08_live_symbiote_binary_executes_demo_dst_schema_and_rejects_invalid_flag
     let bad = Command::new(bin).args(["demo", "--not-a-flag"]).output();
     assert!(bad.is_ok());
     if let Ok(out) = bad {
-        assert!(!out.status.success());
+        assert_eq!(out.status.code(), Some(2));
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("unknown flag `--not-a-flag`"));
     }
@@ -450,10 +450,53 @@ fn app_08_live_symbiote_binary_executes_demo_dst_schema_and_rejects_invalid_flag
         Command::new(bin).args(["schema", "--api-key=sk-binary-secret-marker-42"]).output();
     assert!(secret_inline.is_ok());
     if let Ok(out) = secret_inline {
-        assert!(!out.status.success());
+        assert_eq!(out.status.code(), Some(2));
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("secret flag `--api-key` is forbidden"));
         assert!(!stderr.contains("sk-binary-secret-marker-42"));
+    }
+
+    for help_args in [vec!["--help"], vec!["-h"], vec!["help"], vec!["demo", "--help"]] {
+        let help = Command::new(bin).args(&help_args).output();
+        assert!(help.is_ok());
+        if let Ok(out) = help {
+            assert_eq!(out.status.code(), Some(0));
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(stdout.contains("Usage:"));
+        }
+    }
+
+    for ver_args in [vec!["--version"], vec!["-V"]] {
+        let ver = Command::new(bin).args(&ver_args).output();
+        assert!(ver.is_ok());
+        if let Ok(out) = ver {
+            assert_eq!(out.status.code(), Some(0));
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(stdout.contains("symbiote"));
+        }
+    }
+
+    let missing_status =
+        Command::new(bin).args(["status", "/nonexistent-symbiote-dir-404"]).output();
+    assert!(missing_status.is_ok());
+    if let Ok(out) = missing_status {
+        assert_eq!(out.status.code(), Some(1));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let raw_secret = OsString::from_vec(b"--api-key=\xff\xfe-leak-guard".to_vec());
+        let non_utf8_secret = Command::new(bin).arg("schema").arg(raw_secret).output();
+        assert!(non_utf8_secret.is_ok());
+        if let Ok(out) = non_utf8_secret {
+            assert_eq!(out.status.code(), Some(2));
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains("secret flag `--api-key` is forbidden"));
+            assert!(!stderr.contains("leak-guard"));
+        }
     }
 }
 
@@ -480,7 +523,7 @@ fn symbiote_binary_handles_broken_stdout_and_stderr_pipes_without_panicking() {
         assert_eq!(schema_broken.status.code(), Some(0));
         assert_eq!(schema_broken.stderr, [] as [u8; 0]);
 
-        // 2. Broken stderr pipe on unknown subcommand exits 1 (not 101) with empty stdout.
+        // 2. Broken stderr pipe on unknown subcommand exits 2 (usage error, not 101) with empty stdout.
         let (stderr_read, stderr_write) = io::pipe().ok()?;
         drop(stderr_read);
         let unknown_broken = Command::new(bin)
@@ -489,7 +532,7 @@ fn symbiote_binary_handles_broken_stdout_and_stderr_pipes_without_panicking() {
             .stderr(Stdio::from(stderr_write))
             .output()
             .ok()?;
-        assert_eq!(unknown_broken.status.code(), Some(1));
+        assert_eq!(unknown_broken.status.code(), Some(2));
         assert_eq!(unknown_broken.stdout, [] as [u8; 0]);
         Some(())
     })();

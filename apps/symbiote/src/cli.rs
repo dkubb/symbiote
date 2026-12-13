@@ -4,8 +4,12 @@
 //! unsupported provider values, out-of-range counts, empty goals, and secret
 //! CLI flags fail closed before composition starts.
 
+use core::error::Error as _;
 use core::fmt;
+use std::ffi::{OsStr, OsString};
 
+use clap::error::{ContextKind, ContextValue, ErrorKind};
+use clap::{ArgAction, Args, Parser, Subcommand};
 use symbiote_adapter_cli::{CliExecutionMode, CliProviderKind};
 use symbiote_adapter_llm::{EndpointUrl, ModelName};
 use symbiote_plan::PlanFilter;
@@ -30,8 +34,8 @@ pub const DEFAULT_PLAN_CAPACITY: usize = 2;
 /// Maximum permitted concurrent `Job` admission capacity for `run-plan` (`64`).
 pub const MAX_PLAN_CAPACITY: usize = 64;
 
-/// Default maximum kernel-transition tick budget for `run-plan` (`256`).
-pub const DEFAULT_PLAN_MAX_TICKS: usize = 256;
+/// Default maximum kernel-transition tick budget for `run-plan` (`4_096`).
+pub const DEFAULT_PLAN_MAX_TICKS: usize = 4_096;
 
 /// Default poll interval in milliseconds between `TickKind::Blocked` ticks (`50`).
 pub const DEFAULT_POLL_INTERVAL_MS: u64 = 50;
@@ -39,6 +43,9 @@ pub const DEFAULT_POLL_INTERVAL_MS: u64 = 50;
 /// Default consecutive `TickKind::Blocked` poll budget for `run-plan`
 /// (`72_000`: 60 minutes at [`DEFAULT_POLL_INTERVAL_MS`] = `50` ms).
 pub const DEFAULT_MAX_BLOCKED_POLLS: usize = 72_000;
+
+/// Maximum permitted consecutive `TickKind::Blocked` poll budget (`172_800`).
+pub const MAX_BLOCKED_POLLS: usize = 172_800;
 
 /// Closed set of supported `symbiote` CLI subcommands.
 #[verin::closed_set]
@@ -180,10 +187,15 @@ pub enum ExecutionMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PollIntervalMs(u64);
 
-/// Bounded consecutive `TickKind::Blocked` poll budget before timing out (`1..=1_000_000`).
-#[verin::domain(1..=1_000_000)]
+/// Bounded consecutive `TickKind::Blocked` poll budget before timing out (`1..=172_800`).
+#[verin::domain(1..=172_800)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MaxBlockedPolls(usize);
+
+/// Bounded rendered CLI help or version banner text (`1..=16_384` UTF-8 bytes).
+#[verin::domain(bytes(1..=16_384))]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CliInfoText(String);
 
 /// Bounded count of consecutive seeds executed by `dst` (`1..=100_000`).
 #[verin::domain(1..=100_000)]
@@ -326,6 +338,10 @@ pub struct StatusOptions {
 /// Fully parsed, validated CLI invocation ready for dispatch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
+    /// Emit rendered CLI help text and exit with status `0`.
+    Help(CliInfoText),
+    /// Emit rendered CLI version text and exit with status `0`.
+    Version(CliInfoText),
     /// Execute the hierarchical `WorkflowNet` dynamic `Splice` demo.
     Demo(DemoOptions),
     /// Execute a multi-seed chaos Deterministic Simulation Testing sweep.
@@ -353,11 +369,15 @@ pub enum CliParseError {
     UnexpectedArgument(String),
     /// A subcommand received an unrecognized flag.
     UnknownFlag(String),
+    /// A single-value or non-repeatable flag was supplied more than once.
+    DuplicateFlag(&'static str),
     /// Caller attempted to pass a secret credential through a CLI flag.
     ///
     /// Carries only the canonical static flag name so inline `=<secret>` values
     /// are unrepresentable in `Debug`, `Display`, and `stderr` diagnostics.
     SecretFlagForbidden(&'static str),
+    /// A CLI argument contained invalid UTF-8 bytes.
+    InvalidUtf8Argument,
     /// A value-taking flag lacked its following value argument.
     MissingFlagValue(&'static str),
     /// A flag value failed parsing or domain validation.
@@ -403,10 +423,14 @@ impl fmt::Display for CliParseError {
                 write!(f, "unexpected argument `{arg}`")
             }
             Self::UnknownFlag(flag) => write!(f, "unknown flag `{flag}`"),
+            Self::DuplicateFlag(flag) => {
+                write!(f, "flag `{flag}` cannot be specified more than once")
+            }
             Self::SecretFlagForbidden(flag) => write!(
                 f,
                 "secret flag `{flag}` is forbidden; pass credentials via OPENRESPONSES_API_KEY or OPENAI_API_KEY"
             ),
+            Self::InvalidUtf8Argument => write!(f, "CLI argument contains invalid UTF-8"),
             Self::MissingFlagValue(flag) => write!(f, "missing value for `{flag}`"),
             Self::InvalidFlagValue { flag, value, detail } => {
                 write!(f, "invalid value `{value}` for `{flag}`: {detail}")
@@ -435,426 +459,540 @@ pub const fn usage_text() -> &'static str {
         "  dst      [--start-seed <u64>] [--seeds <1..=100000>] [--json]\n",
         "  schema\n",
         "  run      --provider <agy|codex|openresponses> --goal <TEXT> [--model <NAME>] [--base-url <URL>] [--worker-mode <read-only|workspace-write>] [--max-ticks <1..=10000>] [--json]\n",
-        "  run-plan <plan.yaml> [--provider <agy|codex>] [--worker-mode <read-only|workspace-write>] [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=1000000>] [--json]\n",
+        "  run-plan <plan.yaml> [--provider <agy|codex>] [--worker-mode <read-only|workspace-write>] [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=172800>] [--json]\n",
         "  status   <state-dir> [--json]",
     )
 }
 
-/// Parse command-line arguments (excluding `argv[0]`) into a validated [`CliCommand`].
+#[derive(Parser, Debug)]
+#[command(
+    name = "symbiote",
+    version = env!("CARGO_PKG_VERSION"),
+    about = "Symbiote Petri-net agentic workflow harness",
+    subcommand_required = true,
+    arg_required_else_help = false
+)]
+struct ClapCli {
+    #[command(subcommand)]
+    command: ClapCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum ClapCommand {
+    /// Execute the hierarchical `WorkflowNet` dynamic `Splice` simulation demo.
+    Demo(ClapDemoArgs),
+    /// Execute a multi-seed chaos Deterministic Simulation Testing sweep.
+    Dst(ClapDstArgs),
+    /// Emit the structured provider response JSON Schema.
+    Schema,
+    /// Execute a live provider `Session` wired through `Coordinator`.
+    Run(ClapRunArgs),
+    /// Compile and execute a `dag-chart` `plan.yaml` through concurrent CLI workers.
+    #[command(name = "run-plan")]
+    RunPlan(ClapRunPlanArgs),
+    /// Inspect a durable `Session` state directory read-only.
+    Status(ClapStatusArgs),
+}
+
+#[derive(Args, Debug)]
+struct ClapDemoArgs {
+    /// Explicit seed passed to `symbiote_sim::run_hierarchical_splice_demo`.
+    #[arg(long, value_parser = parse_sim_seed_value)]
+    seed: Option<SimSeed>,
+    /// Enable deterministic chaos fault injection.
+    #[arg(long, action = ArgAction::SetTrue)]
+    chaos: bool,
+    /// Emit pretty-printed JSON output.
+    #[arg(long, action = ArgAction::SetTrue)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct ClapDstArgs {
+    /// Starting seed for `symbiote_sim::run_seed_sweep`.
+    #[arg(long = "start-seed", value_parser = parse_sim_seed_value)]
+    start_seed: Option<SimSeed>,
+    /// Number of consecutive seeds executed under `FaultProfile::chaos` (`1..=100000`).
+    #[arg(long, value_parser = parse_seed_count_value)]
+    seeds: Option<SeedCount>,
+    /// Emit pretty-printed JSON output.
+    #[arg(long, action = ArgAction::SetTrue)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct ClapRunArgs {
+    /// Selected `WorkerPort` provider backend (`agy`, `codex`, `openresponses`).
+    #[arg(long, required = true, value_parser = parse_provider_choice_value)]
+    provider: ProviderChoice,
+    /// Initial goal placed in the root `Context`.
+    #[arg(long, required = true, value_parser = parse_goal_text_value)]
+    goal: GoalText,
+    /// Optional model identifier forwarded to the provider adapter.
+    #[arg(long, value_parser = parse_model_name_value)]
+    model: Option<ModelName>,
+    /// Optional `OpenResponses` endpoint base URL (`openresponses` provider only).
+    #[arg(long = "base-url", value_parser = parse_endpoint_url_value)]
+    base_url: Option<EndpointUrl>,
+    /// Sandbox execution mode forwarded to local CLI providers (`read-only`, `workspace-write`).
+    #[arg(long = "worker-mode", value_parser = parse_worker_mode_value)]
+    worker_mode: Option<CliExecutionMode>,
+    /// Maximum `Coordinator::tick` budget before halting (`1..=10000`).
+    #[arg(long = "max-ticks", value_parser = parse_max_ticks_clap)]
+    max_ticks: Option<MaxTicks>,
+    /// Emit pretty-printed JSON output.
+    #[arg(long, action = ArgAction::SetTrue)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct ClapRunPlanArgs {
+    /// Path to the `dag-chart` `plan.yaml` file.
+    #[arg(value_name = "plan.yaml", value_parser = parse_plan_path_value)]
+    plan_path: PlanPath,
+    /// Selected local CLI provider backend (`agy`, `codex`).
+    #[arg(long, value_parser = parse_cli_provider_choice_value)]
+    provider: Option<CliProviderChoice>,
+    /// Sandbox execution mode forwarded to local CLI workers (`read-only`, `workspace-write`).
+    #[arg(long = "worker-mode", value_parser = parse_worker_mode_value)]
+    worker_mode: Option<CliExecutionMode>,
+    /// Optional model identifier forwarded to the CLI adapter.
+    #[arg(long, value_parser = parse_model_name_value)]
+    model: Option<ModelName>,
+    /// Concurrent `Job` admission capacity (`1..=64`).
+    #[arg(long, value_parser = parse_plan_capacity_clap)]
+    capacity: Option<Capacity>,
+    /// Subgraph selection filter applied before compilation (`runnable`, `all`, `pending`).
+    #[arg(long, value_parser = parse_plan_filter_value)]
+    filter: Option<PlanFilterMode>,
+    /// Durable `Session` state directory path.
+    #[arg(long = "state-dir", value_parser = parse_state_dir_value)]
+    state_dir: Option<StateDirPath>,
+    /// Reopen an existing `--state-dir` and recover via `Coordinator::recover_with_context_sink`.
+    #[arg(long, action = ArgAction::SetTrue)]
+    resume: bool,
+    /// Parse, filter, compile, and validate task bindings without spawning workers or writing files.
+    #[arg(long = "dry-run", action = ArgAction::SetTrue)]
+    dry_run: bool,
+    /// Maximum kernel-transition tick budget (`1..=10000`).
+    #[arg(long = "max-ticks", value_parser = parse_max_ticks_clap)]
+    max_ticks: Option<MaxTicks>,
+    /// Sleep duration in milliseconds between `TickKind::Blocked` polls (`1..=60000`).
+    #[arg(long = "poll-ms", value_parser = parse_poll_ms_clap)]
+    poll_ms: Option<PollIntervalMs>,
+    /// Maximum consecutive `TickKind::Blocked` polls before timing out (`1..=172800`).
+    #[arg(long = "max-blocked-polls", value_parser = parse_max_blocked_polls_clap)]
+    max_blocked_polls: Option<MaxBlockedPolls>,
+    /// Emit pretty-printed JSON output.
+    #[arg(long, action = ArgAction::SetTrue)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct ClapStatusArgs {
+    /// Durable Session state directory to inspect read-only.
+    #[arg(value_name = "state-dir", value_parser = parse_state_dir_value)]
+    state_dir: StateDirPath,
+    /// Emit pretty-printed JSON output.
+    #[arg(long, action = ArgAction::SetTrue)]
+    json: bool,
+}
+
+fn parse_sim_seed_value(raw: &str) -> Result<SimSeed, String> {
+    raw.parse::<u64>().map(SimSeed::new).map_err(|err| err.to_string())
+}
+
+fn parse_seed_count_value(raw: &str) -> Result<SeedCount, String> {
+    let parsed = raw.parse::<u64>().map_err(|err| err.to_string())?;
+    SeedCount::try_new(parsed).map_err(|err| err.to_string())
+}
+
+fn parse_provider_choice_value(raw: &str) -> Result<ProviderChoice, String> {
+    ProviderChoice::parse(raw).map_err(|_| "expected one of: agy, codex, openresponses".to_owned())
+}
+
+fn parse_cli_provider_choice_value(raw: &str) -> Result<CliProviderChoice, String> {
+    CliProviderChoice::parse(raw).map_err(|_| "expected one of: agy, codex".to_owned())
+}
+
+fn parse_worker_mode_value(raw: &str) -> Result<CliExecutionMode, String> {
+    CliExecutionMode::parse(raw)
+        .map_err(|_| "expected one of: read-only, workspace-write".to_owned())
+}
+
+fn parse_goal_text_value(raw: &str) -> Result<GoalText, String> {
+    GoalText::try_new(raw.to_owned()).map_err(|err| err.to_string())
+}
+
+fn parse_model_name_value(raw: &str) -> Result<ModelName, String> {
+    ModelName::try_new(raw.to_owned()).map_err(|err| err.to_string())
+}
+
+fn parse_endpoint_url_value(raw: &str) -> Result<EndpointUrl, String> {
+    EndpointUrl::try_new(raw.to_owned()).map_err(|err| err.to_string())
+}
+
+fn parse_plan_path_value(raw: &str) -> Result<PlanPath, String> {
+    PlanPath::try_new(raw.to_owned()).map_err(|err| err.to_string())
+}
+
+fn parse_state_dir_value(raw: &str) -> Result<StateDirPath, String> {
+    StateDirPath::try_new(raw.to_owned()).map_err(|err| err.to_string())
+}
+
+fn parse_plan_filter_value(raw: &str) -> Result<PlanFilterMode, String> {
+    PlanFilterMode::parse(raw).map_err(|_| "expected one of: runnable, all, pending".to_owned())
+}
+
+fn parse_plan_capacity_clap(raw: &str) -> Result<Capacity, String> {
+    let parsed = raw.parse::<usize>().map_err(|err| err.to_string())?;
+    if parsed == 0 || parsed > MAX_PLAN_CAPACITY {
+        return Err(format!("expected integer in 1..={MAX_PLAN_CAPACITY}"));
+    }
+    Capacity::try_new(parsed).map_err(|err| err.to_string())
+}
+
+fn parse_max_ticks_clap(raw: &str) -> Result<MaxTicks, String> {
+    let parsed = raw.parse::<usize>().map_err(|err| err.to_string())?;
+    MaxTicks::try_new(parsed).map_err(|err| err.to_string())
+}
+
+fn parse_poll_ms_clap(raw: &str) -> Result<PollIntervalMs, String> {
+    let parsed = raw.parse::<u64>().map_err(|err| err.to_string())?;
+    PollIntervalMs::try_new(parsed).map_err(|err| err.to_string())
+}
+
+fn parse_max_blocked_polls_clap(raw: &str) -> Result<MaxBlockedPolls, String> {
+    let parsed = raw.parse::<usize>().map_err(|err| err.to_string())?;
+    MaxBlockedPolls::try_new(parsed).map_err(|err| err.to_string())
+}
+
+fn matched_secret_flag_bytes(arg: &[u8]) -> Option<&'static str> {
+    const SECRET_FLAGS: [(&[u8], &str); 4] = [
+        (b"--api-key", "--api-key"),
+        (b"--bearer-token", "--bearer-token"),
+        (b"--token", "--token"),
+        (b"--secret", "--secret"),
+    ];
+    SECRET_FLAGS.into_iter().find_map(|(prefix, canonical)| {
+        if arg == prefix || arg.strip_prefix(prefix).is_some_and(|tail| tail.first() == Some(&b'='))
+        {
+            Some(canonical)
+        } else {
+            None
+        }
+    })
+}
+
+fn canonical_flag_name(raw: &str) -> &'static str {
+    let head = raw.split_whitespace().next().unwrap_or(raw);
+    match head {
+        "--seed" => "--seed",
+        "--chaos" => "--chaos",
+        "--json" => "--json",
+        "--start-seed" => "--start-seed",
+        "--seeds" => "--seeds",
+        "--provider" => "--provider",
+        "--goal" => "--goal",
+        "--model" => "--model",
+        "--base-url" => "--base-url",
+        "--worker-mode" => "--worker-mode",
+        "--max-ticks" => "--max-ticks",
+        "--capacity" => "--capacity",
+        "--filter" => "--filter",
+        "--state-dir" => "--state-dir",
+        "--resume" => "--resume",
+        "--dry-run" => "--dry-run",
+        "--poll-ms" => "--poll-ms",
+        "--max-blocked-polls" => "--max-blocked-polls",
+        "<plan.yaml>" => "<plan.yaml>",
+        "<state-dir>" => "<state-dir>",
+        _ => "<argument>",
+    }
+}
+
+fn bound_cli_info_text(raw: String) -> Result<CliInfoText, CliParseError> {
+    let trimmed = if raw.len() > 16_384 {
+        let cut = raw.floor_char_boundary(16_384);
+        raw[..cut].to_owned()
+    } else if raw.is_empty() {
+        usage_text().to_owned()
+    } else {
+        raw
+    };
+    CliInfoText::try_new(trimmed).map_err(|err| CliParseError::UnexpectedArgument(err.to_string()))
+}
+
+fn value_taking_flag_name(token: &str) -> Option<&'static str> {
+    match token {
+        "--seed" => Some("--seed"),
+        "--start-seed" => Some("--start-seed"),
+        "--seeds" => Some("--seeds"),
+        "--provider" => Some("--provider"),
+        "--goal" => Some("--goal"),
+        "--model" => Some("--model"),
+        "--base-url" => Some("--base-url"),
+        "--worker-mode" => Some("--worker-mode"),
+        "--max-ticks" => Some("--max-ticks"),
+        "--capacity" => Some("--capacity"),
+        "--filter" => Some("--filter"),
+        "--state-dir" => Some("--state-dir"),
+        "--poll-ms" => Some("--poll-ms"),
+        "--max-blocked-polls" => Some("--max-blocked-polls"),
+        _ => None,
+    }
+}
+
+fn preceding_value_flag(argv: &[String], offending: &str) -> Option<&'static str> {
+    for pair in argv.windows(2) {
+        if pair[0] == "--" {
+            break;
+        }
+        let matches_token = pair[1] == offending
+            || (offending.starts_with('-')
+                && !offending.starts_with("--")
+                && offending.len() == 2
+                && pair[1].starts_with('-')
+                && !pair[1].starts_with("--")
+                && pair[1][1..].contains(&offending[1..]));
+        if matches_token && let Some(flag) = value_taking_flag_name(&pair[0]) {
+            return Some(flag);
+        }
+    }
+    None
+}
+
+fn value_flag_missing_before_flag_token(argv: &[String]) -> Option<&'static str> {
+    for pair in argv.windows(2) {
+        if pair[0] == "--" {
+            break;
+        }
+        if pair[1].starts_with('-')
+            && let Some(flag) = value_taking_flag_name(&pair[0])
+        {
+            return Some(flag);
+        }
+    }
+    None
+}
+
+fn map_clap_error(err: &clap::Error, argv: &[String]) -> Result<CliCommand, CliParseError> {
+    match err.kind() {
+        ErrorKind::DisplayHelp => {
+            if let Some(prev_flag) = value_flag_missing_before_flag_token(argv) {
+                return Err(CliParseError::MissingFlagValue(prev_flag));
+            }
+            bound_cli_info_text(err.to_string()).map(CliCommand::Help)
+        }
+        ErrorKind::DisplayVersion => {
+            if let Some(prev_flag) = value_flag_missing_before_flag_token(argv) {
+                return Err(CliParseError::MissingFlagValue(prev_flag));
+            }
+            bound_cli_info_text(err.to_string()).map(CliCommand::Version)
+        }
+        ErrorKind::MissingSubcommand | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
+            Err(CliParseError::MissingSubcommand)
+        }
+        ErrorKind::InvalidSubcommand => {
+            let sub = err.get(ContextKind::InvalidSubcommand).map_or_default(ToString::to_string);
+            Err(CliParseError::UnknownSubcommand(sub))
+        }
+        ErrorKind::UnknownArgument => {
+            let arg = err.get(ContextKind::InvalidArg).map_or_default(ToString::to_string);
+            if arg.starts_with('-')
+                && let Some(prev_flag) = preceding_value_flag(argv, &arg)
+            {
+                return Err(CliParseError::MissingFlagValue(prev_flag));
+            }
+            if arg.starts_with('-') {
+                Err(CliParseError::UnknownFlag(arg))
+            } else {
+                Err(CliParseError::UnexpectedArgument(arg))
+            }
+        }
+        ErrorKind::TooManyValues => {
+            let arg = err
+                .get(ContextKind::InvalidValue)
+                .or_else(|| err.get(ContextKind::InvalidArg))
+                .map_or_default(ToString::to_string);
+            Err(CliParseError::UnexpectedArgument(arg))
+        }
+        ErrorKind::ArgumentConflict => {
+            let raw = err.get(ContextKind::InvalidArg).map_or_default(ToString::to_string);
+            Err(CliParseError::DuplicateFlag(canonical_flag_name(&raw)))
+        }
+        ErrorKind::InvalidValue => {
+            let raw_arg = err.get(ContextKind::InvalidArg).map_or_default(ToString::to_string);
+            let flag = canonical_flag_name(&raw_arg);
+            let value = err.get(ContextKind::InvalidValue).map(ToString::to_string);
+            match value {
+                None => Err(CliParseError::MissingFlagValue(flag)),
+                Some(val) if val.is_empty() => Err(CliParseError::MissingFlagValue(flag)),
+                Some(val) => Err(CliParseError::InvalidFlagValue {
+                    flag,
+                    value: val,
+                    detail: err.to_string(),
+                }),
+            }
+        }
+        ErrorKind::ValueValidation => {
+            let raw_arg = err.get(ContextKind::InvalidArg).map_or_default(ToString::to_string);
+            let flag = canonical_flag_name(&raw_arg);
+            let value = err.get(ContextKind::InvalidValue).map_or_default(ToString::to_string);
+            let detail = err.source().map_or_else(|| err.to_string(), ToString::to_string);
+            Err(CliParseError::InvalidFlagValue { flag, value, detail })
+        }
+        ErrorKind::MissingRequiredArgument => {
+            let first = match err.get(ContextKind::InvalidArg) {
+                Some(ContextValue::Strings(items)) => items.first().map(String::as_str),
+                Some(ContextValue::String(item)) => Some(item.as_str()),
+                _ => None,
+            }
+            .unwrap_or("");
+            let flag = canonical_flag_name(first);
+            if matches!(flag, "<plan.yaml>" | "<state-dir>") {
+                Err(CliParseError::MissingPositionalArgument(flag))
+            } else {
+                Err(CliParseError::MissingRequiredFlag(flag))
+            }
+        }
+        _ => Err(CliParseError::UnexpectedArgument(err.to_string())),
+    }
+}
+
+/// Parse OS-native command-line arguments (excluding `argv[0]`) into a validated [`CliCommand`].
+///
+/// Pre-scans raw argument bytes before UTF-8 decoding or `clap` parsing so
+/// forbidden secret flags (`--api-key`, `--bearer-token`, `--token`, `--secret`,
+/// with or without `=<value>` and even with non-UTF-8 payloads) always fail
+/// closed with [`CliParseError::SecretFlagForbidden`] without panicking or
+/// echoing secret values.
+///
+/// # Errors
+///
+/// Returns [`CliParseError`] if arguments contain invalid UTF-8, a forbidden
+/// secret flag, missing/unknown subcommand, duplicate/conflicting flags,
+/// invalid domain values, or provider-incompatible options.
+pub fn parse_cli_args_os<I, S>(args: I) -> Result<CliCommand, CliParseError>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    let raw_args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    for raw in &raw_args {
+        if let Some(flag) = matched_secret_flag_bytes(OsStr::as_encoded_bytes(raw.as_os_str())) {
+            return Err(CliParseError::SecretFlagForbidden(flag));
+        }
+    }
+
+    let mut tokens = Vec::with_capacity(raw_args.len() + 1);
+    tokens.push("symbiote".to_owned());
+    for raw in raw_args {
+        let utf8 = raw.into_string().map_err(|_| CliParseError::InvalidUtf8Argument)?;
+        tokens.push(utf8);
+    }
+
+    let parsed = match ClapCli::try_parse_from(&tokens) {
+        Ok(cli) => cli,
+        Err(err) => return map_clap_error(&err, &tokens),
+    };
+
+    match parsed.command {
+        ClapCommand::Demo(args) => Ok(CliCommand::Demo(DemoOptions {
+            seed: args.seed.unwrap_or(SimSeed::new(DEFAULT_SEED)),
+            mode: if args.chaos { DemoMode::Chaos } else { DemoMode::Clean },
+            format: if args.json { OutputFormat::Json } else { OutputFormat::Text },
+        })),
+        ClapCommand::Dst(args) => Ok(CliCommand::Dst(DstOptions {
+            start_seed: args.start_seed.unwrap_or(SimSeed::new(DEFAULT_SEED)),
+            seeds: args.seeds.unwrap_or(SeedCount::const_new::<DEFAULT_DST_SEEDS>()),
+            format: if args.json { OutputFormat::Json } else { OutputFormat::Text },
+        })),
+        ClapCommand::Schema => Ok(CliCommand::Schema),
+        ClapCommand::Run(args) => {
+            if args.base_url.is_some() && args.provider != ProviderChoice::OpenResponses {
+                return Err(CliParseError::UnsupportedFlagForProvider {
+                    flag: "--base-url",
+                    provider: args.provider,
+                });
+            }
+            if args.worker_mode.is_some() && args.provider == ProviderChoice::OpenResponses {
+                return Err(CliParseError::UnsupportedFlagForProvider {
+                    flag: "--worker-mode",
+                    provider: args.provider,
+                });
+            }
+            Ok(CliCommand::Run(RunOptions {
+                provider: args.provider,
+                goal: args.goal,
+                model: args.model,
+                base_url: args.base_url,
+                worker_mode: args.worker_mode.unwrap_or(CliExecutionMode::ReadOnly),
+                max_ticks: args.max_ticks.unwrap_or(MaxTicks::const_new::<DEFAULT_MAX_TICKS>()),
+                format: if args.json { OutputFormat::Json } else { OutputFormat::Text },
+            }))
+        }
+        ClapCommand::RunPlan(args) => {
+            let resume = if args.resume { ResumeMode::Resume } else { ResumeMode::Fresh };
+            let execution_mode =
+                if args.dry_run { ExecutionMode::DryRun } else { ExecutionMode::Execute };
+            if resume == ResumeMode::Resume && execution_mode == ExecutionMode::DryRun {
+                return Err(CliParseError::ConflictingFlags {
+                    first: "--resume",
+                    second: "--dry-run",
+                });
+            }
+            if execution_mode == ExecutionMode::DryRun && args.state_dir.is_some() {
+                return Err(CliParseError::ConflictingFlags {
+                    first: "--dry-run",
+                    second: "--state-dir",
+                });
+            }
+            if resume == ResumeMode::Resume && args.state_dir.is_none() {
+                return Err(CliParseError::MissingRequiredFlag("--state-dir"));
+            }
+            Ok(CliCommand::RunPlan(RunPlanOptions {
+                plan_path: args.plan_path,
+                provider: args.provider.unwrap_or(CliProviderChoice::Agy),
+                worker_mode: args.worker_mode.unwrap_or(CliExecutionMode::ReadOnly),
+                model: args.model,
+                capacity: args.capacity.unwrap_or(Capacity::const_new::<DEFAULT_PLAN_CAPACITY>()),
+                filter: args.filter.unwrap_or(PlanFilterMode::Runnable),
+                state_dir: args.state_dir,
+                resume,
+                execution_mode,
+                max_ticks: args
+                    .max_ticks
+                    .unwrap_or(MaxTicks::const_new::<DEFAULT_PLAN_MAX_TICKS>()),
+                poll_ms: args
+                    .poll_ms
+                    .unwrap_or(PollIntervalMs::const_new::<DEFAULT_POLL_INTERVAL_MS>()),
+                max_blocked_polls: args
+                    .max_blocked_polls
+                    .unwrap_or(MaxBlockedPolls::const_new::<DEFAULT_MAX_BLOCKED_POLLS>()),
+                format: if args.json { OutputFormat::Json } else { OutputFormat::Text },
+            }))
+        }
+        ClapCommand::Status(args) => Ok(CliCommand::Status(StatusOptions {
+            state_dir: args.state_dir,
+            format: if args.json { OutputFormat::Json } else { OutputFormat::Text },
+        })),
+    }
+}
+
+/// Parse UTF-8 command-line arguments (excluding `argv[0]`) into a validated [`CliCommand`].
 ///
 /// # Errors
 ///
 /// Returns [`CliParseError`] if the subcommand is missing or unknown, any flag
-/// is unknown, forbidden as a secret flag, missing its value, fails domain
-/// validation, or violates provider-specific constraints.
+/// is unknown, duplicated, forbidden as a secret flag, missing its value, fails
+/// domain validation, or violates provider-specific constraints.
 pub fn parse_cli_args<I, S>(args: I) -> Result<CliCommand, CliParseError>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let tokens: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
-    for token in &tokens {
-        if let Some(flag) = matched_secret_flag(token) {
-            return Err(CliParseError::SecretFlagForbidden(flag));
-        }
-    }
-    let Some((first, rest)) = tokens.split_first() else {
-        return Err(CliParseError::MissingSubcommand);
-    };
-
-    let cmd =
-        AppCommand::parse(first).map_err(|_| CliParseError::UnknownSubcommand(first.clone()))?;
-
-    match cmd {
-        AppCommand::Demo => parse_demo_args(rest).map(CliCommand::Demo),
-        AppCommand::Dst => parse_dst_args(rest).map(CliCommand::Dst),
-        AppCommand::Schema => parse_schema_args(rest),
-        AppCommand::Run => parse_run_args(rest).map(CliCommand::Run),
-        AppCommand::RunPlan => parse_run_plan_args(rest).map(CliCommand::RunPlan),
-        AppCommand::Status => parse_status_args(rest).map(CliCommand::Status),
-    }
-}
-
-fn matched_secret_flag(arg: &str) -> Option<&'static str> {
-    const SECRET_FLAGS: [&str; 4] = ["--api-key", "--bearer-token", "--token", "--secret"];
-    SECRET_FLAGS.into_iter().find(|&prefix| {
-        arg == prefix || arg.strip_prefix(prefix).is_some_and(|tail| tail.starts_with('='))
-    })
-}
-
-fn reject_unrecognized(arg: &str) -> CliParseError {
-    if arg.starts_with('-') {
-        CliParseError::UnknownFlag(arg.to_owned())
-    } else {
-        CliParseError::UnexpectedArgument(arg.to_owned())
-    }
-}
-
-fn next_flag_value<'a>(
-    flag: &'static str,
-    iter: &mut core::slice::Iter<'a, String>,
-) -> Result<&'a str, CliParseError> {
-    let value = iter.next().map(String::as_str).ok_or(CliParseError::MissingFlagValue(flag))?;
-    if value.starts_with('-') {
-        return Err(CliParseError::MissingFlagValue(flag));
-    }
-    Ok(value)
-}
-
-fn parse_u64_flag(flag: &'static str, raw: &str) -> Result<u64, CliParseError> {
-    raw.parse::<u64>().map_err(|err| CliParseError::InvalidFlagValue {
-        flag,
-        value: raw.to_owned(),
-        detail: err.to_string(),
-    })
-}
-
-fn parse_demo_args(args: &[String]) -> Result<DemoOptions, CliParseError> {
-    let mut opts = DemoOptions::default();
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--seed" => {
-                let raw = next_flag_value("--seed", &mut iter)?;
-                opts.seed = SimSeed::new(parse_u64_flag("--seed", raw)?);
-            }
-            "--chaos" => opts.mode = DemoMode::Chaos,
-            "--json" => opts.format = OutputFormat::Json,
-            other => return Err(reject_unrecognized(other)),
-        }
-    }
-    Ok(opts)
-}
-
-fn parse_dst_args(args: &[String]) -> Result<DstOptions, CliParseError> {
-    let mut opts = DstOptions::default();
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--start-seed" => {
-                let raw = next_flag_value("--start-seed", &mut iter)?;
-                opts.start_seed = SimSeed::new(parse_u64_flag("--start-seed", raw)?);
-            }
-            "--seeds" => {
-                let raw = next_flag_value("--seeds", &mut iter)?;
-                let parsed = parse_u64_flag("--seeds", raw)?;
-                opts.seeds =
-                    SeedCount::try_new(parsed).map_err(|err| CliParseError::InvalidFlagValue {
-                        flag: "--seeds",
-                        value: raw.to_owned(),
-                        detail: err.to_string(),
-                    })?;
-            }
-            "--json" => opts.format = OutputFormat::Json,
-            other => return Err(reject_unrecognized(other)),
-        }
-    }
-    Ok(opts)
-}
-
-fn parse_schema_args(args: &[String]) -> Result<CliCommand, CliParseError> {
-    if let Some(extra) = args.first() {
-        return Err(reject_unrecognized(extra));
-    }
-    Ok(CliCommand::Schema)
-}
-
-fn parse_worker_mode(raw: &str) -> Result<CliExecutionMode, CliParseError> {
-    CliExecutionMode::parse(raw).map_err(|_| CliParseError::InvalidFlagValue {
-        flag: "--worker-mode",
-        value: raw.to_owned(),
-        detail: "expected one of: read-only, workspace-write".to_owned(),
-    })
-}
-
-fn parse_run_args(args: &[String]) -> Result<RunOptions, CliParseError> {
-    let mut provider: Option<ProviderChoice> = None;
-    let mut goal: Option<GoalText> = None;
-    let mut model: Option<ModelName> = None;
-    let mut base_url: Option<EndpointUrl> = None;
-    let mut worker_mode: Option<CliExecutionMode> = None;
-    let mut max_ticks = MaxTicks::const_new::<DEFAULT_MAX_TICKS>();
-    let mut format = OutputFormat::Text;
-
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--provider" => {
-                let raw = next_flag_value("--provider", &mut iter)?;
-                let parsed =
-                    ProviderChoice::parse(raw).map_err(|_| CliParseError::InvalidFlagValue {
-                        flag: "--provider",
-                        value: raw.to_owned(),
-                        detail: "expected one of: agy, codex, openresponses".to_owned(),
-                    })?;
-                provider = Some(parsed);
-            }
-            "--goal" => {
-                let raw = next_flag_value("--goal", &mut iter)?;
-                let parsed = GoalText::try_new(raw.to_owned()).map_err(|err| {
-                    CliParseError::InvalidFlagValue {
-                        flag: "--goal",
-                        value: raw.to_owned(),
-                        detail: err.to_string(),
-                    }
-                })?;
-                goal = Some(parsed);
-            }
-            "--model" => {
-                let raw = next_flag_value("--model", &mut iter)?;
-                let parsed = ModelName::try_new(raw.to_owned()).map_err(|err| {
-                    CliParseError::InvalidFlagValue {
-                        flag: "--model",
-                        value: raw.to_owned(),
-                        detail: err.to_string(),
-                    }
-                })?;
-                model = Some(parsed);
-            }
-            "--base-url" => {
-                let raw = next_flag_value("--base-url", &mut iter)?;
-                let parsed = EndpointUrl::try_new(raw.to_owned()).map_err(|err| {
-                    CliParseError::InvalidFlagValue {
-                        flag: "--base-url",
-                        value: raw.to_owned(),
-                        detail: err.to_string(),
-                    }
-                })?;
-                base_url = Some(parsed);
-            }
-            "--worker-mode" => {
-                let raw = next_flag_value("--worker-mode", &mut iter)?;
-                worker_mode = Some(parse_worker_mode(raw)?);
-            }
-            "--max-ticks" => {
-                let raw = next_flag_value("--max-ticks", &mut iter)?;
-                let parsed =
-                    raw.parse::<usize>().map_err(|err| CliParseError::InvalidFlagValue {
-                        flag: "--max-ticks",
-                        value: raw.to_owned(),
-                        detail: err.to_string(),
-                    })?;
-                max_ticks =
-                    MaxTicks::try_new(parsed).map_err(|err| CliParseError::InvalidFlagValue {
-                        flag: "--max-ticks",
-                        value: raw.to_owned(),
-                        detail: err.to_string(),
-                    })?;
-            }
-            "--json" => format = OutputFormat::Json,
-            other => return Err(reject_unrecognized(other)),
-        }
-    }
-
-    let provider = provider.ok_or(CliParseError::MissingRequiredFlag("--provider"))?;
-    let goal = goal.ok_or(CliParseError::MissingRequiredFlag("--goal"))?;
-
-    if base_url.is_some() && provider != ProviderChoice::OpenResponses {
-        return Err(CliParseError::UnsupportedFlagForProvider { flag: "--base-url", provider });
-    }
-    if worker_mode.is_some() && provider == ProviderChoice::OpenResponses {
-        return Err(CliParseError::UnsupportedFlagForProvider { flag: "--worker-mode", provider });
-    }
-
-    Ok(RunOptions {
-        provider,
-        goal,
-        model,
-        base_url,
-        worker_mode: worker_mode.unwrap_or(CliExecutionMode::ReadOnly),
-        max_ticks,
-        format,
-    })
-}
-
-fn parse_usize_flag(flag: &'static str, raw: &str) -> Result<usize, CliParseError> {
-    raw.parse::<usize>().map_err(|err| CliParseError::InvalidFlagValue {
-        flag,
-        value: raw.to_owned(),
-        detail: err.to_string(),
-    })
-}
-
-fn parse_plan_capacity(raw: &str) -> Result<Capacity, CliParseError> {
-    let parsed = parse_usize_flag("--capacity", raw)?;
-    if parsed == 0 || parsed > MAX_PLAN_CAPACITY {
-        return Err(CliParseError::InvalidFlagValue {
-            flag: "--capacity",
-            value: raw.to_owned(),
-            detail: format!("expected integer in 1..={MAX_PLAN_CAPACITY}"),
-        });
-    }
-    Capacity::try_new(parsed).map_err(|err| CliParseError::InvalidFlagValue {
-        flag: "--capacity",
-        value: raw.to_owned(),
-        detail: err.to_string(),
-    })
-}
-
-fn parse_max_ticks_value(raw: &str) -> Result<MaxTicks, CliParseError> {
-    let parsed = parse_usize_flag("--max-ticks", raw)?;
-    MaxTicks::try_new(parsed).map_err(|err| CliParseError::InvalidFlagValue {
-        flag: "--max-ticks",
-        value: raw.to_owned(),
-        detail: err.to_string(),
-    })
-}
-
-fn parse_poll_ms_value(raw: &str) -> Result<PollIntervalMs, CliParseError> {
-    let parsed = parse_u64_flag("--poll-ms", raw)?;
-    PollIntervalMs::try_new(parsed).map_err(|err| CliParseError::InvalidFlagValue {
-        flag: "--poll-ms",
-        value: raw.to_owned(),
-        detail: err.to_string(),
-    })
-}
-
-fn parse_max_blocked_polls_value(raw: &str) -> Result<MaxBlockedPolls, CliParseError> {
-    let parsed = parse_usize_flag("--max-blocked-polls", raw)?;
-    MaxBlockedPolls::try_new(parsed).map_err(|err| CliParseError::InvalidFlagValue {
-        flag: "--max-blocked-polls",
-        value: raw.to_owned(),
-        detail: err.to_string(),
-    })
-}
-
-fn parse_domain_string_flag<T, E: fmt::Display>(
-    flag: &'static str,
-    raw: &str,
-    ctor: impl FnOnce(String) -> Result<T, E>,
-) -> Result<T, CliParseError> {
-    ctor(raw.to_owned()).map_err(|err| CliParseError::InvalidFlagValue {
-        flag,
-        value: raw.to_owned(),
-        detail: err.to_string(),
-    })
-}
-
-fn parse_run_plan_args(args: &[String]) -> Result<RunPlanOptions, CliParseError> {
-    let mut plan_path: Option<PlanPath> = None;
-    let mut provider = CliProviderChoice::Agy;
-    let mut worker_mode = CliExecutionMode::ReadOnly;
-    let mut model: Option<ModelName> = None;
-    let mut capacity = Capacity::const_new::<DEFAULT_PLAN_CAPACITY>();
-    let mut filter = PlanFilterMode::Runnable;
-    let mut state_dir: Option<StateDirPath> = None;
-    let mut resume = ResumeMode::Fresh;
-    let mut execution_mode = ExecutionMode::Execute;
-    let mut max_ticks = MaxTicks::const_new::<DEFAULT_PLAN_MAX_TICKS>();
-    let mut poll_ms = PollIntervalMs::const_new::<DEFAULT_POLL_INTERVAL_MS>();
-    let mut max_blocked_polls = MaxBlockedPolls::const_new::<DEFAULT_MAX_BLOCKED_POLLS>();
-    let mut format = OutputFormat::Text;
-
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--provider" => {
-                let raw = next_flag_value("--provider", &mut iter)?;
-                provider =
-                    CliProviderChoice::parse(raw).map_err(|_| CliParseError::InvalidFlagValue {
-                        flag: "--provider",
-                        value: raw.to_owned(),
-                        detail: "expected one of: agy, codex".to_owned(),
-                    })?;
-            }
-            "--worker-mode" => {
-                worker_mode = parse_worker_mode(next_flag_value("--worker-mode", &mut iter)?)?;
-            }
-            "--model" => {
-                let raw = next_flag_value("--model", &mut iter)?;
-                model = Some(parse_domain_string_flag("--model", raw, ModelName::try_new)?);
-            }
-            "--capacity" => {
-                capacity = parse_plan_capacity(next_flag_value("--capacity", &mut iter)?)?;
-            }
-            "--filter" => {
-                let raw = next_flag_value("--filter", &mut iter)?;
-                filter =
-                    PlanFilterMode::parse(raw).map_err(|_| CliParseError::InvalidFlagValue {
-                        flag: "--filter",
-                        value: raw.to_owned(),
-                        detail: "expected one of: runnable, all, pending".to_owned(),
-                    })?;
-            }
-            "--state-dir" => {
-                let raw = next_flag_value("--state-dir", &mut iter)?;
-                state_dir =
-                    Some(parse_domain_string_flag("--state-dir", raw, StateDirPath::try_new)?);
-            }
-            "--resume" => resume = ResumeMode::Resume,
-            "--dry-run" => execution_mode = ExecutionMode::DryRun,
-            "--max-ticks" => {
-                max_ticks = parse_max_ticks_value(next_flag_value("--max-ticks", &mut iter)?)?;
-            }
-            "--poll-ms" => {
-                poll_ms = parse_poll_ms_value(next_flag_value("--poll-ms", &mut iter)?)?;
-            }
-            "--max-blocked-polls" => {
-                max_blocked_polls = parse_max_blocked_polls_value(next_flag_value(
-                    "--max-blocked-polls",
-                    &mut iter,
-                )?)?;
-            }
-            "--json" => format = OutputFormat::Json,
-            other if other.starts_with('-') => return Err(reject_unrecognized(other)),
-            positional => {
-                if plan_path.is_some() {
-                    return Err(CliParseError::UnexpectedArgument(positional.to_owned()));
-                }
-                plan_path =
-                    Some(parse_domain_string_flag("<plan.yaml>", positional, PlanPath::try_new)?);
-            }
-        }
-    }
-
-    let plan_path = plan_path.ok_or(CliParseError::MissingPositionalArgument("<plan.yaml>"))?;
-    if resume == ResumeMode::Resume && execution_mode == ExecutionMode::DryRun {
-        return Err(CliParseError::ConflictingFlags { first: "--resume", second: "--dry-run" });
-    }
-    if resume == ResumeMode::Resume && state_dir.is_none() {
-        return Err(CliParseError::MissingRequiredFlag("--state-dir"));
-    }
-
-    Ok(RunPlanOptions {
-        plan_path,
-        provider,
-        worker_mode,
-        model,
-        capacity,
-        filter,
-        state_dir,
-        resume,
-        execution_mode,
-        max_ticks,
-        poll_ms,
-        max_blocked_polls,
-        format,
-    })
-}
-
-fn parse_status_args(args: &[String]) -> Result<StatusOptions, CliParseError> {
-    let mut state_dir: Option<StateDirPath> = None;
-    let mut format = OutputFormat::Text;
-
-    for arg in args {
-        match arg.as_str() {
-            "--json" => format = OutputFormat::Json,
-            other if other.starts_with('-') => return Err(reject_unrecognized(other)),
-            positional => {
-                if state_dir.is_some() {
-                    return Err(CliParseError::UnexpectedArgument(positional.to_owned()));
-                }
-                state_dir = Some(parse_domain_string_flag(
-                    "<state-dir>",
-                    positional,
-                    StateDirPath::try_new,
-                )?);
-            }
-        }
-    }
-
-    let state_dir = state_dir.ok_or(CliParseError::MissingPositionalArgument("<state-dir>"))?;
-    Ok(StatusOptions { state_dir, format })
+    parse_cli_args_os(args.into_iter().map(|s| OsString::from(s.as_ref())))
 }
 
 #[cfg(test)]
@@ -872,9 +1010,10 @@ mod tests {
         AppCommand, CliCommand, CliParseError, CliProviderChoice, DEFAULT_DST_SEEDS,
         DEFAULT_MAX_BLOCKED_POLLS, DEFAULT_MAX_TICKS, DEFAULT_PLAN_CAPACITY,
         DEFAULT_PLAN_MAX_TICKS, DEFAULT_POLL_INTERVAL_MS, DEFAULT_SEED, DemoMode, DemoOptions,
-        DstOptions, ExecutionMode, GoalText, MaxBlockedPolls, MaxTicks, OutputFormat,
-        PlanFilterMode, PlanPath, PollIntervalMs, ProviderChoice, ResumeMode, RunOptions,
-        RunPlanOptions, SeedCount, StateDirPath, StatusOptions, parse_cli_args, usage_text,
+        DstOptions, ExecutionMode, GoalText, MAX_BLOCKED_POLLS, MaxBlockedPolls, MaxTicks,
+        OutputFormat, PlanFilterMode, PlanPath, PollIntervalMs, ProviderChoice, ResumeMode,
+        RunOptions, RunPlanOptions, SeedCount, StateDirPath, StatusOptions, parse_cli_args,
+        parse_cli_args_os, usage_text,
     };
 
     mod output_format_and_demo_mode {
@@ -1126,7 +1265,8 @@ mod tests {
                 Some(3_600_000)
             );
             assert!(MaxBlockedPolls::try_new(0).is_err());
-            assert!(MaxBlockedPolls::try_new(1_000_001).is_err());
+            assert!(MaxBlockedPolls::try_new(MAX_BLOCKED_POLLS).is_ok());
+            assert!(MaxBlockedPolls::try_new(MAX_BLOCKED_POLLS + 1).is_err());
         }
     }
 
@@ -1716,6 +1856,86 @@ mod tests {
                 Err(CliParseError::SecretFlagForbidden("--api-key"))
             );
         }
+
+        #[test]
+        fn supports_help_version_double_dash_inline_hyphen_and_rejects_repeats_and_dry_run_state_dir()
+         {
+            // --help / -h / help / subcommand --help and --version / -V return Help / Version cleanly.
+            for help_args in [
+                vec!["--help"],
+                vec!["-h"],
+                vec!["help"],
+                vec!["demo", "--help"],
+                vec!["run-plan", "-h"],
+            ] {
+                assert!(
+                    matches!(parse_cli_args(&help_args), Ok(CliCommand::Help(ref t)) if t.as_str().contains("Usage:"))
+                );
+            }
+            for ver_args in [vec!["--version"], vec!["-V"]] {
+                assert!(
+                    matches!(parse_cli_args(&ver_args), Ok(CliCommand::Version(ref t)) if t.as_str().contains("symbiote"))
+                );
+            }
+
+            // Repeated single-value flags fail closed.
+            assert_eq!(
+                parse_cli_args(["demo", "--seed", "1", "--seed", "2"]),
+                Err(CliParseError::DuplicateFlag("--seed"))
+            );
+            assert_eq!(
+                parse_cli_args(["run-plan", "plan.yaml", "--capacity", "1", "--capacity", "2"]),
+                Err(CliParseError::DuplicateFlag("--capacity"))
+            );
+
+            // --dry-run cannot combine with --state-dir.
+            assert_eq!(
+                parse_cli_args([
+                    "run-plan",
+                    "plan.yaml",
+                    "--dry-run",
+                    "--state-dir",
+                    ".symbiote/s"
+                ]),
+                Err(CliParseError::ConflictingFlags { first: "--dry-run", second: "--state-dir" })
+            );
+
+            // `--` separator allows hyphen-prefixed positional paths and `--goal=-x` allows hyphen values.
+            assert!(matches!(
+                parse_cli_args(["run-plan", "--", "-plan.yaml"]),
+                Ok(CliCommand::RunPlan(ref opts)) if opts.plan_path.as_str() == "-plan.yaml"
+            ));
+            assert!(matches!(
+                parse_cli_args(["status", "--", "-dir"]),
+                Ok(CliCommand::Status(ref opts)) if opts.state_dir.as_str() == "-dir"
+            ));
+            assert!(matches!(
+                parse_cli_args(["run", "--provider", "agy", "--goal=-x"]),
+                Ok(CliCommand::Run(ref opts)) if opts.goal.as_str() == "-x"
+            ));
+
+            // Non-UTF-8 secret flags fail closed with SecretFlagForbidden before UTF-8 conversion.
+            #[cfg(unix)]
+            {
+                use std::ffi::OsString;
+                use std::os::unix::ffi::OsStringExt as _;
+
+                let bad_secret = OsString::from_vec(b"--api-key=\xff\xfe".to_vec());
+                let res = parse_cli_args_os([
+                    OsString::from("run"),
+                    OsString::from("--provider"),
+                    OsString::from("openresponses"),
+                    OsString::from("--goal"),
+                    OsString::from("ship"),
+                    bad_secret,
+                ]);
+                assert_eq!(res, Err(CliParseError::SecretFlagForbidden("--api-key")));
+
+                let bad_non_secret = OsString::from_vec(b"\xff\xfe".to_vec());
+                let res_utf8 = parse_cli_args_os([OsString::from("status"), bad_non_secret]);
+                assert_eq!(res_utf8, Err(CliParseError::InvalidUtf8Argument));
+            }
+        }
     }
 }
 
@@ -1789,21 +2009,34 @@ mod proptests {
                 val in "[a-zA-Z0-9_-]{4,24}",
                 inline_eq in any::<bool>(),
             ) {
-                let flag = if inline_eq { format!("{prefix}={val}") } else { prefix.to_owned() };
-                let res = parse_cli_args([
-                    "run",
-                    "--provider",
-                    "openresponses",
-                    "--goal",
-                    "ship",
-                    flag.as_str(),
-                ]);
-                prop_assert_eq!(res.clone(), Err(CliParseError::SecretFlagForbidden(prefix)));
-                if inline_eq && let Err(err) = res {
-                    let display = err.to_string();
-                    let debug = format!("{err:?}");
-                    prop_assert!(!display.contains(&val));
-                    prop_assert!(!debug.contains(&val));
+                let baseline = CliParseError::SecretFlagForbidden(prefix);
+                let res = if inline_eq {
+                    let flag = format!("{prefix}={val}");
+                    parse_cli_args([
+                        "run",
+                        "--provider",
+                        "openresponses",
+                        "--goal",
+                        "ship",
+                        flag.as_str(),
+                    ])
+                } else {
+                    parse_cli_args([
+                        "run",
+                        "--provider",
+                        "openresponses",
+                        "--goal",
+                        "ship",
+                        prefix,
+                        val.as_str(),
+                    ])
+                };
+                prop_assert_eq!(res.as_ref().err(), Some(&baseline));
+                if let Err(err) = res {
+                    // Compare byte-for-byte against the value-free baseline so secret
+                    // payloads can never leak even when `val` shares letters with prose.
+                    prop_assert_eq!(err.to_string(), baseline.to_string());
+                    prop_assert_eq!(format!("{err:?}"), format!("{baseline:?}"));
                 }
             }
 
@@ -1863,7 +2096,7 @@ mod proptests {
 
             #[test]
             fn parses_run_plan_default_and_custom_max_blocked_polls(
-                override_polls in prop::option::of(1usize..=1_000_000),
+                override_polls in prop::option::of(1usize..=crate::cli::MAX_BLOCKED_POLLS),
             ) {
                 let mut args = vec!["run-plan".to_owned(), "plan.yaml".to_owned()];
                 if let Some(polls) = override_polls {

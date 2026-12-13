@@ -105,6 +105,9 @@ where
     O: FnMut(&str),
 {
     match command {
+        CliCommand::Help(text) | CliCommand::Version(text) => {
+            Ok(text.as_str().trim_end_matches('\n').to_owned())
+        }
         CliCommand::Demo(opts) => {
             let profile = match opts.mode {
                 DemoMode::Chaos => FaultProfile::chaos(),
@@ -180,12 +183,13 @@ where
 }
 
 pub use crate::cli::{
-    AppCommand, CliCommand, CliParseError, CliProviderChoice, DEFAULT_DST_SEEDS,
+    AppCommand, CliCommand, CliInfoText, CliParseError, CliProviderChoice, DEFAULT_DST_SEEDS,
     DEFAULT_MAX_BLOCKED_POLLS, DEFAULT_MAX_TICKS, DEFAULT_PLAN_CAPACITY, DEFAULT_PLAN_MAX_TICKS,
     DEFAULT_POLL_INTERVAL_MS, DEFAULT_SEED, DemoMode, DemoOptions, DstOptions, ExecutionMode,
-    GoalText, MAX_PLAN_CAPACITY, MaxBlockedPolls, MaxTicks, OutputFormat, PlanFilterMode, PlanPath,
-    PollIntervalMs, ProviderChoice, ResumeMode, RunOptions, RunPlanOptions, SeedCount,
-    StateDirPath, StatusOptions, parse_cli_args, usage_text,
+    GoalText, MAX_BLOCKED_POLLS, MAX_PLAN_CAPACITY, MaxBlockedPolls, MaxTicks, OutputFormat,
+    PlanFilterMode, PlanPath, PollIntervalMs, ProviderChoice, ResumeMode, RunOptions,
+    RunPlanOptions, SeedCount, StateDirPath, StatusOptions, parse_cli_args, parse_cli_args_os,
+    usage_text,
 };
 pub use crate::format::{
     format_demo_report, format_dst_reports, format_plan_dry_run, format_plan_execution_output,
@@ -200,9 +204,10 @@ pub use crate::plan_runner::{
 };
 pub use crate::session::{
     AppError, CAP_CODE, CAP_DRAFT, CAP_INTEGRATE, CAP_PLAN, CAP_REMEDIATE, CAP_TESTS, CAP_VERIFY,
-    DEFAULT_SESSION_CAPACITY, EventCount, HaltKind, MAX_SCOPE_ROLLUPS, PATTERN_FAN_OUT_IMPLEMENT,
-    PATTERN_REMEDIATION, ScopeRollupList, ScopeRollupListError, SessionSummary,
-    build_cli_provider_config, build_starter_catalog, build_starter_workflow,
+    DEFAULT_SESSION_CAPACITY, EXIT_CODE_FAILURE, EXIT_CODE_IN_DOUBT, EXIT_CODE_RESUMABLE_STOP,
+    EXIT_CODE_SUCCESS, EXIT_CODE_USAGE, EventCount, HaltKind, MAX_SCOPE_ROLLUPS,
+    PATTERN_FAN_OUT_IMPLEMENT, PATTERN_REMEDIATION, ScopeRollupList, ScopeRollupListError,
+    SessionSummary, build_cli_provider_config, build_starter_catalog, build_starter_workflow,
     execute_session_with_worker, resolve_openresponses_config, starter_catalog_ids,
 };
 pub use symbiote_runtime::LogTailHealth;
@@ -245,6 +250,34 @@ where
     }
 }
 
+/// Parse OS-native CLI arguments and execute the selected [`AppCommand`] with
+/// production [`StdProcessRunner`] (both `ProcessRunner` and concurrent
+/// `ProcessSpawner`), process environment lookup, and an injectable live NDJSON
+/// progress callback.
+///
+/// # Errors
+///
+/// Returns [`AppError`] if argument parsing, configuration validation,
+/// simulation, plan execution, or provider `Session` execution fails.
+pub fn run_cli_os_with_progress<I, S, O>(args: I, progress: O) -> Result<String, AppError>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<std::ffi::OsString>,
+    O: FnMut(&str),
+{
+    let command = parse_cli_args_os(args)?;
+    let clock = SystemClock::new();
+    let mut runner = StdProcessRunner::new();
+    execute_command_dyn(
+        &command,
+        &mut runner,
+        StdProcessRunner::new(),
+        &|key| std::env::var(key).ok(),
+        |duration| clock.sleep(duration),
+        progress,
+    )
+}
+
 /// Parse CLI arguments and execute the selected [`AppCommand`] with production
 /// [`StdProcessRunner`] (both `ProcessRunner` and concurrent `ProcessSpawner`),
 /// process environment lookup, and an injectable live NDJSON progress callback.
@@ -259,15 +292,8 @@ where
     S: AsRef<str>,
     O: FnMut(&str),
 {
-    let command = parse_cli_args(args)?;
-    let clock = SystemClock::new();
-    let mut runner = StdProcessRunner::new();
-    execute_command_dyn(
-        &command,
-        &mut runner,
-        StdProcessRunner::new(),
-        &|key| std::env::var(key).ok(),
-        |duration| clock.sleep(duration),
+    run_cli_os_with_progress(
+        args.into_iter().map(|s| std::ffi::OsString::from(s.as_ref())),
         progress,
     )
 }

@@ -19,7 +19,9 @@ fn write_line_and_flush<W: io::Write>(writer: &mut W, text: &str) -> io::Result<
 /// - `Ok(output)` encountering any other stdout I/O error reports a best-effort error line to
 ///   `stderr` and returns `ExitCode::FAILURE` (`1`).
 /// - `Err(err)` reports a best-effort error line to `stderr` (ignoring `BrokenPipe` or other
-///   stderr I/O errors) and returns `ExitCode::FAILURE` (`1`).
+///   stderr I/O errors) and returns `ExitCode::from(err.exit_code())` (`2` for CLI parse/usage
+///   errors, `3` for resumable budget stops, `4` for stranded in-doubt sessions, `1` for all
+///   other permanent failures).
 fn emit_cli_result<Out: io::Write, ErrOut: io::Write>(
     result: Result<String, symbiote::AppError>,
     stdout: &mut Out,
@@ -38,14 +40,15 @@ fn emit_cli_result<Out: io::Write, ErrOut: io::Write>(
             }
         },
         Err(err) => {
+            let code = ExitCode::from(err.exit_code());
             drop(write_line_and_flush(stderr, &format!("error: {err}")));
-            ExitCode::FAILURE
+            code
         }
     }
 }
 
 fn main() -> ExitCode {
-    let result = symbiote::run_cli_with_progress(std::env::args().skip(1), |line| {
+    let result = symbiote::run_cli_os_with_progress(std::env::args_os().skip(1), |line| {
         let mut stderr = std::io::stderr().lock();
         drop(write_line_and_flush(&mut stderr, line));
     });
@@ -148,6 +151,47 @@ mod tests {
                 ),
                 ExitCode::FAILURE
             );
+
+            // Distinct POSIX exit codes: 2 = usage/parse, 3 = resumable budget stop, 4 = in-doubt.
+            assert_eq!(
+                emit_cli_result(
+                    Err(symbiote::AppError::Parse(symbiote::CliParseError::MissingSubcommand)),
+                    &mut normal_out,
+                    &mut normal_err,
+                ),
+                ExitCode::from(symbiote::EXIT_CODE_USAGE)
+            );
+            assert_eq!(
+                emit_cli_result(
+                    Err(symbiote::AppError::TickBudgetExceeded {
+                        limit: symbiote::MaxTicks::const_new::<10>(),
+                    }),
+                    &mut normal_out,
+                    &mut normal_err,
+                ),
+                ExitCode::from(symbiote::EXIT_CODE_RESUMABLE_STOP)
+            );
+            assert_eq!(
+                emit_cli_result(
+                    Err(symbiote::AppError::BlockedPollBudgetExceeded {
+                        limit: symbiote::MaxBlockedPolls::const_new::<10>(),
+                    }),
+                    &mut normal_out,
+                    &mut normal_err,
+                ),
+                ExitCode::from(symbiote::EXIT_CODE_RESUMABLE_STOP)
+            );
+            let in_doubt = symbiote::InDoubtJobList::try_new(Vec::new());
+            if let Ok(list) = in_doubt {
+                assert_eq!(
+                    emit_cli_result(
+                        Err(symbiote::AppError::JobsInDoubt(list)),
+                        &mut normal_out,
+                        &mut normal_err,
+                    ),
+                    ExitCode::from(symbiote::EXIT_CODE_IN_DOUBT)
+                );
+            }
         }
     }
 }

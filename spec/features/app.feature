@@ -70,11 +70,11 @@ Feature: Symbiote thin composition root CLI binary
   Rule: The compiled symbiote binary executes CLI subcommands end-to-end
 
     @APP-08
-    Scenario: Live symbiote executable completes demo, chaos JSON demo, dst, and schema and rejects invalid flags
+    Scenario: Live symbiote executable completes demo, chaos JSON demo, dst, schema, help, and version with distinct exit codes
       Given the compiled symbiote executable binary
-      When the test process runs demo, demo --chaos --json, dst --seeds 3, schema, and an unknown flag
-      Then all four valid subcommands exit with code 0 and emit valid output
-      And the unknown flag invocation exits with a non-zero code and prints a diagnostic error
+      When the test process runs demo, demo --chaos --json, dst --seeds 3, schema, --help, --version, an unknown flag, a non-UTF-8 secret flag, and status on a missing directory
+      Then valid subcommands, --help, and --version exit with code 0 and emit valid output
+      And CLI usage, unknown flag, and secret flag errors exit with code 2 while permanent errors exit with code 1, resumable budget stops exit with code 3, and in-doubt halts exit with code 4
 
   Rule: Session execution polls through Blocked ticks until completion, terminal halt, or MaxTicks exhaustion
 
