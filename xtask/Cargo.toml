@@ -8,6 +8,7 @@ license      = "MIT OR Apache-2.0"
 
 [dependencies]
 proc-macro2 = { version = "1.0", features = ["span-locations"] }
+syn         = { version = "3.0", features = ["full", "visit"] }
 verin       = { path = "../../symbiote-2026-dec/.tools/verin-pin", default-features = false }
 
 [lints.rust]
