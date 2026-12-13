@@ -1901,6 +1901,40 @@ fn extend_verin_scope_from_items(
     extend_verin_scope_from_item_refs(scope, &item_refs, ancestors);
 }
 
+fn rewrite_dollar_crate_tokens(stream: TokenStream) -> TokenStream {
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        match &tokens[i..] {
+            [TokenTree::Punct(dollar), TokenTree::Ident(kw), ..]
+                if dollar.as_char() == '$' && unraw_ident(kw) == "crate" =>
+            {
+                out.push(TokenTree::Ident(kw.clone()));
+                i += 2;
+                continue;
+            }
+            [TokenTree::Group(group), ..] => {
+                let mut rebuilt = proc_macro2::Group::new(
+                    group.delimiter(),
+                    rewrite_dollar_crate_tokens(group.stream()),
+                );
+                rebuilt.set_span(group.span());
+                out.push(TokenTree::Group(rebuilt));
+            }
+            [tok, ..] => out.push(tok.clone()),
+            [] => break,
+        }
+        i += 1;
+    }
+    out.into_iter().collect()
+}
+
+fn attr_tokens_use_verin(stream: TokenStream, env: VerinEnv<'_>) -> bool {
+    let normalized = rewrite_dollar_crate_tokens(stream);
+    syn::parse2::<syn::Meta>(normalized).is_ok_and(|meta| meta_uses_verin(&meta, env))
+}
+
 fn tokens_use_verin(stream: TokenStream, enclosing: VerinEnv<'_>) -> bool {
     if let Ok(parsed) = syn::parse2::<syn::File>(stream.clone()) {
         let mut scope = enclosing.scope.clone();
@@ -1930,9 +1964,7 @@ fn tokens_use_verin(stream: TokenStream, enclosing: VerinEnv<'_>) -> bool {
             [TokenTree::Punct(p), TokenTree::Group(group), ..]
                 if p.as_char() == '#' && group.delimiter() == Delimiter::Bracket =>
             {
-                if let Ok(meta) = syn::parse2::<syn::Meta>(group.stream())
-                    && meta_uses_verin(&meta, env)
-                {
+                if attr_tokens_use_verin(group.stream(), env) {
                     return true;
                 }
                 idx += 2;
@@ -1943,9 +1975,7 @@ fn tokens_use_verin(stream: TokenStream, enclosing: VerinEnv<'_>) -> bool {
                     && bang.as_char() == '!'
                     && group.delimiter() == Delimiter::Bracket =>
             {
-                if let Ok(meta) = syn::parse2::<syn::Meta>(group.stream())
-                    && meta_uses_verin(&meta, env)
-                {
+                if attr_tokens_use_verin(group.stream(), env) {
                     return true;
                 }
                 idx += 3;
@@ -2615,7 +2645,22 @@ fn check_token_impl_missing_schema_id(
 
     let mut cursor = close_idx + 1;
     let mut leading_colon = false;
+    let mut trait_segs = Vec::new();
     if matches!(
+        after_impl.get(cursor..cursor + 4),
+        Some([
+            TokenTree::Punct(dollar),
+            TokenTree::Ident(kw),
+            TokenTree::Punct(p1),
+            TokenTree::Punct(p2),
+        ]) if dollar.as_char() == '$'
+            && unraw_ident(kw) == "crate"
+            && p1.as_char() == ':'
+            && p2.as_char() == ':'
+    ) {
+        trait_segs.push("crate".to_owned());
+        cursor += 4;
+    } else if matches!(
         after_impl.get(cursor..cursor + 2),
         Some([TokenTree::Punct(p1), TokenTree::Punct(p2)])
             if p1.as_char() == ':' && p2.as_char() == ':'
@@ -2623,8 +2668,6 @@ fn check_token_impl_missing_schema_id(
         leading_colon = true;
         cursor += 2;
     }
-
-    let mut trait_segs = Vec::new();
     while cursor < after_impl.len() {
         match &after_impl[cursor] {
             TokenTree::Ident(id) if id == "for" => {
@@ -4856,6 +4899,54 @@ Ignore `[fake](missing.md)`.
             super::find_generic_json_schema_impl_missing_schema_id(macro_rules_ok),
             Ok(None)
         );
+
+        let dollar_crate_schema_bad = "
+            macro_rules! impl_schema {
+                ($ty:ident) => {
+                    impl<T> $crate::schemars::JsonSchema for $ty<T> {
+                        fn schema_name() -> Cow<'static, str> { Cow::Borrowed(\"X\") }
+                    }
+                };
+            }
+        ";
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(dollar_crate_schema_bad),
+            Ok(Some(4))
+        );
+
+        let dollar_crate_alias_bad = "
+            pub mod exports { pub use schemars::JsonSchema as JS; }
+            macro_rules! impl_schema {
+                ($ty:ident) => {
+                    impl<T> $crate::exports::JS for $ty<T> {}
+                };
+            }
+        ";
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(dollar_crate_alias_bad),
+            Ok(Some(5))
+        );
+
+        let dollar_crate_verin = "
+            macro_rules! mk {
+                ($n:ident) => {
+                    #[$crate::verin::domain(1..=7)]
+                    pub struct $n(u8);
+                };
+            }
+        ";
+        assert_eq!(super::source_uses_verin_macros(dollar_crate_verin), Ok(true));
+
+        let dollar_crate_verin_alias = "
+            pub mod exports { pub use verin::domain as bounded; }
+            macro_rules! mk {
+                ($n:ident) => {
+                    #[cfg_attr(all(), $crate::exports::bounded(1..=7))]
+                    pub struct $n(u8);
+                };
+            }
+        ";
+        assert_eq!(super::source_uses_verin_macros(dollar_crate_verin_alias), Ok(true));
     }
 
     #[test]
