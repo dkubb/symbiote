@@ -361,7 +361,7 @@ fn diagnostic_from_process_error(err: &ProcessError) -> CliFailureDiagnostic {
         ProcessError::SpawnFailed { .. } => CliFailureKind::SpawnFailed,
         ProcessError::IoFailed(_) | ProcessError::NoScriptedResponse => CliFailureKind::PollFailed,
     };
-    CliFailureDiagnostic::from_kind(kind, make_summary_detail(&err.to_string()))
+    CliFailureDiagnostic::from_kind(kind, None)
 }
 
 #[derive(Debug, Default)]
@@ -2563,13 +2563,13 @@ mod tests {
                     JobId::const_new::<1>(),
                     ProcessError::SpawnFailed {
                         program: "codex".to_owned(),
-                        detail: "missing".to_owned(),
+                        detail: "missing sk-spawn-secret".to_owned(),
                     },
                     CliFailureClass::SpawnFailed,
                 ),
                 (
                     JobId::const_new::<2>(),
-                    ProcessError::IoFailed("broken pipe".to_owned()),
+                    ProcessError::IoFailed("broken pipe Bearer sk-io-secret".to_owned()),
                     CliFailureClass::PollFailed,
                 ),
                 (
@@ -2640,6 +2640,15 @@ mod tests {
                 let threaded_diag = threaded_port.failure_diagnostic(*job_id);
                 let spawner_diag = spawner_port.failure_diagnostic(*job_id);
                 assert_eq!(sync_diag.map(CliFailureDiagnostic::class), Some(*expected_class));
+                assert_eq!(sync_diag.and_then(CliFailureDiagnostic::detail), None);
+                assert_eq!(
+                    sync_diag.map(CliFailureDiagnostic::summary),
+                    Some(expected_class.default_summary())
+                );
+                assert!(sync_diag.is_some_and(|d| {
+                    !d.summary().contains("sk-spawn-secret")
+                        && !d.summary().contains("sk-io-secret")
+                }));
                 assert_eq!(sync_diag, threaded_diag);
                 assert_eq!(sync_diag, spawner_diag);
             }
