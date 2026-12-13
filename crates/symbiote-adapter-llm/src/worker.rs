@@ -505,6 +505,10 @@ impl<S: HttpTransportSpawner> WorkerPort<String> for ConcurrentOpenResponsesWork
         if let InFlightHttpJob::Exchange(lifecycle) = in_flight_job {
             match lifecycle {
                 ExchangeLifecycle::Live { handle, state } => {
+                    if matches!(state, LiveExchangeState::Stopping(HttpStopReason::PollFailure(_)))
+                    {
+                        return;
+                    }
                     if handle.cancel().is_err() {
                         *state = LiveExchangeState::Stopping(HttpStopReason::Cancelled);
                         return;
@@ -1632,6 +1636,111 @@ mod tests {
                     Some(WorkerReport::Failed { job: job_id, reason: FailureKind::TimedOut })
                 );
                 assert_eq!(port.in_flight_count(), 0);
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn send_cancel_does_not_overwrite_stopping_poll_failure_state() {
+            struct ScriptedHttpPollFailureHandle {
+                polls: VecDeque<Result<Option<HttpResponse>, TransportError>>,
+                cancels: VecDeque<Result<(), TransportError>>,
+            }
+
+            impl SpawnedHttpRequest for ScriptedHttpPollFailureHandle {
+                fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+                    self.polls.pop_front().unwrap_or(Ok(None))
+                }
+
+                fn cancel(&mut self) -> Result<(), TransportError> {
+                    self.cancels.pop_front().unwrap_or(Ok(()))
+                }
+            }
+
+            struct OneShotHttpSpawner(Option<ScriptedHttpPollFailureHandle>);
+
+            impl HttpTransportSpawner for OneShotHttpSpawner {
+                type Handle = ScriptedHttpPollFailureHandle;
+
+                fn spawn_post_json(
+                    &mut self,
+                    _request: &HttpRequest,
+                ) -> Result<Self::Handle, TransportError> {
+                    self.0.take().ok_or(TransportError::NoScriptedResponse)
+                }
+            }
+
+            let checked = sample_config(false).map(|cfg| {
+                // Case 1: send_cancel arrives after Stopping(PollFailure(TimedOut)), cancel
+                // keeps failing, late HTTP 200 arrives -> MUST preserve TimedOut, never Succeeded.
+                let handle_late = ScriptedHttpPollFailureHandle {
+                    polls: VecDeque::from([
+                        Err(TransportError::TimedOut("deadline".to_owned())),
+                        Ok(Some(HttpResponse {
+                            status_code: HttpStatusCode::OK,
+                            body: completed_envelope(
+                                r#"{"outcome":1,"context_delta":["late-http-ok"]}"#,
+                            ),
+                        })),
+                    ]),
+                    cancels: VecDeque::from([
+                        Err(TransportError::IoFailed("busy".to_owned())),
+                        Err(TransportError::IoFailed("busy".to_owned())),
+                    ]),
+                };
+                let mut port_late = ConcurrentOpenResponsesWorkerPort::new(
+                    cfg.clone(),
+                    OneShotHttpSpawner(Some(handle_late)),
+                    Vec::new(),
+                );
+                let job_late = JobId::const_new::<31>();
+                assert_eq!(
+                    port_late.dispatch(make_job(job_late, CapabilityId::const_new::<1>(), vec![])),
+                    Ok(())
+                );
+                assert_eq!(port_late.poll_report(), Some(WorkerReport::Started { job: job_late }));
+                assert_eq!(port_late.poll_report(), None);
+                port_late.send_cancel(job_late);
+                assert_eq!(
+                    port_late.poll_report(),
+                    Some(WorkerReport::Failed { job: job_late, reason: FailureKind::TimedOut })
+                );
+                assert_eq!(port_late.poll_report(), None);
+
+                // Case 2: send_cancel arrives after Stopping(PollFailure), next poll's cancel
+                // succeeds -> MUST emit TimedOut, never CancelAcknowledged or Cancelled.
+                let handle_cancel = ScriptedHttpPollFailureHandle {
+                    polls: VecDeque::from([Err(TransportError::TimedOut("deadline".to_owned()))]),
+                    cancels: VecDeque::from([
+                        Err(TransportError::IoFailed("busy".to_owned())),
+                        Ok(()),
+                    ]),
+                };
+                let mut port_cancel = ConcurrentOpenResponsesWorkerPort::new(
+                    cfg,
+                    OneShotHttpSpawner(Some(handle_cancel)),
+                    Vec::new(),
+                );
+                let job_cancel = JobId::const_new::<32>();
+                assert_eq!(
+                    port_cancel.dispatch(make_job(
+                        job_cancel,
+                        CapabilityId::const_new::<1>(),
+                        vec![]
+                    )),
+                    Ok(())
+                );
+                assert_eq!(
+                    port_cancel.poll_report(),
+                    Some(WorkerReport::Started { job: job_cancel })
+                );
+                assert_eq!(port_cancel.poll_report(), None);
+                port_cancel.send_cancel(job_cancel);
+                assert_eq!(
+                    port_cancel.poll_report(),
+                    Some(WorkerReport::Failed { job: job_cancel, reason: FailureKind::TimedOut })
+                );
+                assert_eq!(port_cancel.poll_report(), None);
             });
             assert_eq!(checked, Some(()));
         }
