@@ -4,59 +4,14 @@ use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
-use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Default pinned nightly toolchain supporting `cargo llvm-cov --branch`.
 pub const DEFAULT_COVERAGE_TOOLCHAIN: &str = "nightly-2026-12-09";
 
 /// Environment variable overriding the coverage toolchain for `cargo xtask coverage`.
 pub const COVERAGE_TOOLCHAIN_ENV: &str = "LLVM_COV_TOOLCHAIN";
-
-static COVERAGE_REPORT_COUNTER: AtomicU64 = AtomicU64::new(0);
-const MAX_TEMP_REPORT_ATTEMPTS: usize = 64;
-
-struct TempFileGuard {
-    path: PathBuf,
-}
-
-impl TempFileGuard {
-    fn create_json() -> Result<Self, String> {
-        Self::create_json_in(&env::temp_dir(), &COVERAGE_REPORT_COUNTER, MAX_TEMP_REPORT_ATTEMPTS)
-    }
-
-    fn create_json_in(
-        base: &Path,
-        counter: &AtomicU64,
-        max_attempts: usize,
-    ) -> Result<Self, String> {
-        let pid = std::process::id();
-        for _ in 0..max_attempts {
-            let seq = counter.fetch_add(1, Ordering::Relaxed);
-            let path = base.join(format!("symbiote-llvm-cov-{pid}-{seq}.json"));
-            match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(_) => return Ok(Self { path }),
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(err) => {
-                    return Err(format!(
-                        "failed to create temporary coverage report `{}`: {err}",
-                        path.display()
-                    ));
-                }
-            }
-        }
-        Err("failed to allocate temporary coverage JSON report path".to_owned())
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        drop(fs::remove_file(&self.path));
-    }
-}
 
 /// Execution mode for `cargo xtask coverage`.
 #[verin::closed_set]
@@ -135,7 +90,7 @@ struct CommandSpec {
     envs: Vec<(OsString, OsString)>,
 }
 
-fn build_command_specs(toolchain: &str, report_path: &Path) -> (CommandSpec, CommandSpec) {
+fn build_command_specs(toolchain: &str) -> (CommandSpec, CommandSpec, CommandSpec) {
     let envs = vec![(OsString::from("RUSTUP_TOOLCHAIN"), OsString::from(toolchain))];
     let clean = CommandSpec {
         program: OsString::from("cargo"),
@@ -146,21 +101,34 @@ fn build_command_specs(toolchain: &str, report_path: &Path) -> (CommandSpec, Com
         ],
         envs: envs.clone(),
     };
-    let report = CommandSpec {
+    let test_run = CommandSpec {
         program: OsString::from("cargo"),
         args: vec![
             OsString::from("llvm-cov"),
             OsString::from("--workspace"),
             OsString::from("--all-targets"),
             OsString::from("--branch"),
+            OsString::from("--no-report"),
+        ],
+        envs: envs.clone(),
+    };
+    let report = CommandSpec {
+        program: OsString::from("cargo"),
+        args: vec![
+            OsString::from("llvm-cov"),
+            OsString::from("report"),
             OsString::from("--json"),
             OsString::from("--summary-only"),
-            OsString::from("--output-path"),
-            report_path.as_os_str().to_os_string(),
         ],
         envs,
     };
-    (clean, report)
+    (clean, test_run, report)
+}
+
+fn format_command_spec(spec: &CommandSpec) -> String {
+    let rendered_args: Vec<String> =
+        spec.args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+    format!("{} {}", spec.program.to_string_lossy(), rendered_args.join(" "))
 }
 
 fn run_command_spec(repo_root: &Path, spec: &CommandSpec) -> Result<(), String> {
@@ -173,15 +141,32 @@ fn run_command_spec(repo_root: &Path, spec: &CommandSpec) -> Result<(), String> 
         .status()
         .map_err(|err| format!("failed to spawn `{}`: {err}", spec.program.to_string_lossy()))?;
     if !status.success() {
-        let rendered_args: Vec<String> =
-            spec.args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
-        return Err(format!(
-            "`{} {}` exited with {status}",
-            spec.program.to_string_lossy(),
-            rendered_args.join(" ")
-        ));
+        return Err(format!("`{}` exited with {status}", format_command_spec(spec)));
     }
     Ok(())
+}
+
+fn decode_report_stdout(stdout: Vec<u8>) -> Result<String, String> {
+    String::from_utf8(stdout)
+        .map_err(|err| format!("`cargo llvm-cov report` emitted non-UTF-8 JSON on stdout: {err}"))
+}
+
+fn run_command_stdout(repo_root: &Path, spec: &CommandSpec) -> Result<String, String> {
+    let mut command = Command::new(&spec.program);
+    command.current_dir(repo_root).args(&spec.args).stdin(Stdio::inherit());
+    for (k, v) in &spec.envs {
+        command.env(k, v);
+    }
+    let output = command
+        .output()
+        .map_err(|err| format!("failed to spawn `{}`: {err}", spec.program.to_string_lossy()))?;
+    if !output.stderr.is_empty() {
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    }
+    if !output.status.success() {
+        return Err(format!("`{}` exited with {}", format_command_spec(spec), output.status));
+    }
+    decode_report_stdout(output.stdout)
 }
 
 /// Run `cargo xtask coverage` with stale `.profraw` cleanup, nightly `--branch`
@@ -202,17 +187,14 @@ pub fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
     let env_override = env::var_os(COVERAGE_TOOLCHAIN_ENV);
     let toolchain = resolve_coverage_toolchain(env_override.as_deref())?;
 
-    let report_file = TempFileGuard::create_json()?;
-    let (clean_spec, report_spec) = build_command_specs(&toolchain, &report_file.path);
+    let (clean_spec, test_spec, report_spec) = build_command_specs(&toolchain);
 
     // Clean stale `.profraw` and workspace coverage artifacts so line-number shifts
     // never skew coverage totals.
     run_command_spec(repo_root, &clean_spec)?;
-    run_command_spec(repo_root, &report_spec)?;
+    run_command_spec(repo_root, &test_spec)?;
 
-    let json = fs::read_to_string(&report_file.path).map_err(|err| {
-        format!("failed to read coverage report `{}`: {err}", report_file.path.display())
-    })?;
+    let json = run_command_stdout(repo_root, &report_spec)?;
     let totals = parse_llvm_cov_totals(&json)?;
     print!("{}", format_report(totals, mode, &toolchain));
     evaluate_gate(totals, mode)
@@ -658,14 +640,10 @@ impl<'a> JsonParser<'a> {
 #[cfg(test)]
 mod tests {
     use std::ffi::{OsStr, OsString};
-    use std::fs;
-    use std::io;
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        AxisCounts, CoverageMode, CoverageTotals, DEFAULT_COVERAGE_TOOLCHAIN, TempFileGuard,
-        build_command_specs, evaluate_gate, format_report, parse_llvm_cov_totals, parse_mode,
+        AxisCounts, CoverageMode, CoverageTotals, DEFAULT_COVERAGE_TOOLCHAIN, build_command_specs,
+        decode_report_stdout, evaluate_gate, format_report, parse_llvm_cov_totals, parse_mode,
         resolve_coverage_toolchain,
     };
 
@@ -735,9 +713,8 @@ mod tests {
     }
 
     #[test]
-    fn builds_clean_and_branch_coverage_command_specs_preserving_osstr_paths() {
-        let report_path = Path::new("/tmp/coverage-report.json");
-        let (clean, report) = build_command_specs(DEFAULT_COVERAGE_TOOLCHAIN, report_path);
+    fn builds_clean_test_and_stdout_json_report_command_specs_without_temp_files() {
+        let (clean, test_run, report) = build_command_specs(DEFAULT_COVERAGE_TOOLCHAIN);
 
         assert_eq!(clean.program, OsString::from("cargo"));
         assert_eq!(
@@ -753,33 +730,41 @@ mod tests {
             vec![(OsString::from("RUSTUP_TOOLCHAIN"), OsString::from(DEFAULT_COVERAGE_TOOLCHAIN),)]
         );
 
-        assert_eq!(report.program, OsString::from("cargo"));
+        assert_eq!(test_run.program, OsString::from("cargo"));
         assert_eq!(
-            report.args,
+            test_run.args,
             vec![
                 OsString::from("llvm-cov"),
                 OsString::from("--workspace"),
                 OsString::from("--all-targets"),
                 OsString::from("--branch"),
-                OsString::from("--json"),
-                OsString::from("--summary-only"),
-                OsString::from("--output-path"),
-                OsString::from("/tmp/coverage-report.json"),
+                OsString::from("--no-report"),
             ]
         );
-        assert_eq!(report.envs, clean.envs);
+        assert_eq!(test_run.envs, clean.envs);
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStrExt as _;
-            let raw_bytes = b"/tmp/symbiote-cov-\xff.json";
-            let non_utf8_path = Path::new(OsStr::from_bytes(raw_bytes));
-            let (_, non_utf8_report) = build_command_specs("nightly-2026-12-09", non_utf8_path);
-            assert_eq!(
-                non_utf8_report.args.last().map(OsString::as_os_str),
-                Some(non_utf8_path.as_os_str())
-            );
-        }
+        assert_eq!(report.program, OsString::from("cargo"));
+        assert_eq!(
+            report.args,
+            vec![
+                OsString::from("llvm-cov"),
+                OsString::from("report"),
+                OsString::from("--json"),
+                OsString::from("--summary-only"),
+            ]
+        );
+        assert!(!report.args.iter().any(|arg| arg == "--output-path"));
+        assert_eq!(report.envs, clean.envs);
+    }
+
+    #[test]
+    fn decodes_utf8_stdout_json_and_rejects_invalid_utf8_bytes() {
+        assert_eq!(
+            decode_report_stdout(br#"{"data":[]}"#.to_vec()),
+            Ok(r#"{"data":[]}"#.to_owned())
+        );
+        let err = decode_report_stdout(vec![0xff, 0xfe]);
+        assert!(err.as_ref().is_err_and(|msg| msg.contains("non-UTF-8")));
     }
 
     #[test]
@@ -867,52 +852,5 @@ mod tests {
         );
         let covered_gt_count = sample_json((10, 11, 0), (5, 5), (5, 5), (0, 0, 0));
         assert!(parse_llvm_cov_totals(&covered_gt_count).is_err());
-    }
-
-    #[test]
-    fn temp_report_guard_preserves_preexisting_file_on_collision_and_drop() -> Result<(), String> {
-        struct SandboxDir(PathBuf);
-        impl Drop for SandboxDir {
-            fn drop(&mut self) {
-                drop(fs::remove_dir_all(&self.0));
-            }
-        }
-
-        static SANDBOX_COUNTER: AtomicU64 = AtomicU64::new(0);
-        let pid = std::process::id();
-        let base = std::env::temp_dir();
-        let mut sandbox_path = None;
-        for _ in 0..64 {
-            let seq = SANDBOX_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let candidate = base.join(format!("symbiote-cov-guard-sandbox-{pid}-{seq}"));
-            match fs::create_dir(&candidate) {
-                Ok(()) => {
-                    sandbox_path = Some(candidate);
-                    break;
-                }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(err) => return Err(err.to_string()),
-            }
-        }
-        let sandbox = SandboxDir(
-            sandbox_path.ok_or_else(|| "failed to allocate exclusive sandbox dir".to_owned())?,
-        );
-
-        let colliding = sandbox.0.join(format!("symbiote-llvm-cov-{pid}-0.json"));
-        fs::write(&colliding, b"existing report marker").map_err(|err| err.to_string())?;
-
-        // 1. Exhausted retry budget: pre-existing file is neither truncated nor deleted.
-        assert!(TempFileGuard::create_json_in(&sandbox.0, &AtomicU64::new(0), 1).is_err());
-        assert_eq!(fs::read_to_string(&colliding).ok().as_deref(), Some("existing report marker"));
-
-        // 2. Retry succeeds past colliding path: owned report is cleaned on drop, colliding intact.
-        let owned = TempFileGuard::create_json_in(&sandbox.0, &AtomicU64::new(0), 4)?;
-        let owned_path = owned.path.clone();
-        assert_ne!(owned_path, colliding);
-        fs::write(&owned_path, b"owned payload").map_err(|err| err.to_string())?;
-        drop(owned);
-        assert!(!owned_path.exists());
-        assert_eq!(fs::read_to_string(&colliding).ok().as_deref(), Some("existing report marker"));
-        Ok(())
     }
 }
