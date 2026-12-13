@@ -1407,6 +1407,10 @@ fn is_forbidden_symbiote_dep_field(key: &str, value: &str) -> bool {
     }
 }
 
+fn is_toml_dep_section_segment(seg: &str) -> bool {
+    matches!(seg, "dependencies" | "dev-dependencies" | "build-dependencies")
+}
+
 fn find_forbidden_tier0_manifest_dep(cargo_toml: &str) -> Option<String> {
     let mut in_dep_section = false;
     for raw_line in cargo_toml.lines() {
@@ -1417,9 +1421,7 @@ fn find_forbidden_tier0_manifest_dep(cargo_toml: &str) -> Option<String> {
         if let Some(header) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             let header = header.trim().trim_start_matches('[').trim_end_matches(']').trim();
             let segments = split_toml_dotted_keys(header);
-            let dep_pos = segments.iter().position(|seg| {
-                matches!(seg.as_str(), "dependencies" | "dev-dependencies" | "build-dependencies")
-            });
+            let dep_pos = segments.iter().position(|seg| is_toml_dep_section_segment(seg));
             in_dep_section = dep_pos.is_some();
             if let Some(pos) = dep_pos
                 && segments[pos + 1..].iter().any(|seg| seg.starts_with("symbiote-"))
@@ -1428,19 +1430,25 @@ fn find_forbidden_tier0_manifest_dep(cargo_toml: &str) -> Option<String> {
             }
             continue;
         }
-        if !in_dep_section {
-            continue;
-        }
         let Some((lhs, rhs)) = trimmed.split_once('=') else {
             continue;
         };
         let key_segments = split_toml_dotted_keys(lhs.trim());
-        if key_segments.iter().any(|seg| seg.starts_with("symbiote-")) {
+        let dotted_dep_pos = key_segments.iter().position(|seg| is_toml_dep_section_segment(seg));
+        if !in_dep_section && dotted_dep_pos.is_none() {
+            continue;
+        }
+        let dep_key_segments = if in_dep_section {
+            key_segments.as_slice()
+        } else {
+            &key_segments[dotted_dep_pos.unwrap_or(0) + 1..]
+        };
+        if dep_key_segments.iter().any(|seg| seg.starts_with("symbiote-")) {
             return Some(trimmed.to_owned());
         }
         let rhs_trimmed = rhs.trim();
-        if let [single_key] = key_segments.as_slice()
-            && is_forbidden_symbiote_dep_field(single_key, rhs_trimmed)
+        if let Some(last_key) = dep_key_segments.last()
+            && is_forbidden_symbiote_dep_field(last_key, rhs_trimmed)
         {
             return Some(trimmed.to_owned());
         }
@@ -1450,7 +1458,10 @@ fn find_forbidden_tier0_manifest_dep(cargo_toml: &str) -> Option<String> {
                     continue;
                 };
                 let field_segs = split_toml_dotted_keys(field_k.trim());
-                if let [field_name] = field_segs.as_slice()
+                if field_segs.iter().any(|seg| seg.starts_with("symbiote-")) {
+                    return Some(trimmed.to_owned());
+                }
+                if let Some(field_name) = field_segs.last()
                     && is_forbidden_symbiote_dep_field(field_name, field_v.trim())
                 {
                     return Some(trimmed.to_owned());
@@ -2383,6 +2394,23 @@ serde = { version = "1.0", optional = true }
             (
                 "aliased path dependency",
                 "[dependencies]\nker = { path = \"../symbiote-kernel/\" }\n",
+            ),
+            (
+                "dotted dependency package key",
+                "[dependencies]\nctx.package = \"symbiote-context\"\n",
+            ),
+            ("dotted dependency path key", "[dependencies]\nctx.path = \"../symbiote-context\"\n"),
+            (
+                "dotted dev-dependencies package key",
+                "[dev-dependencies]\nctx.package = \"symbiote-context\"\n",
+            ),
+            (
+                "dotted target dependencies path key",
+                "[target.'cfg(unix)'.dependencies]\nctx.path = \"../symbiote-context\"\n",
+            ),
+            (
+                "target table dotted dependencies package key",
+                "[target.'cfg(unix)']\ndependencies.ctx.package = \"symbiote-context\"\n",
             ),
         ] {
             assert!(
