@@ -609,8 +609,17 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
                     ..
                 }
                 | LiveExchangeState::UnconfirmedStop { .. } => return,
-                LiveExchangeState::Stopping { reason: HttpStopReason::Cancelled, .. } => {
+                LiveExchangeState::Stopping {
+                    reason: HttpStopReason::Cancelled,
+                    ref mut attempts_remaining,
+                } => {
                     if live.handle.cancel().is_err() {
+                        *attempts_remaining = attempts_remaining.saturating_sub(1);
+                        if *attempts_remaining == 0 {
+                            live.state = LiveExchangeState::UnconfirmedStop {
+                                reason: HttpStopReason::Cancelled,
+                            };
+                        }
                         return;
                     }
                 }
@@ -2143,6 +2152,66 @@ mod tests {
                             })
                     );
                 }
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn repeated_send_cancel_consumes_llm_stop_retry_budget() {
+            #[derive(Clone)]
+            struct CountingFailCancelHandle {
+                cancel_calls: Arc<std::sync::atomic::AtomicUsize>,
+            }
+            impl SpawnedHttpRequest for CountingFailCancelHandle {
+                fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+                    Ok(None)
+                }
+                fn cancel(&mut self) -> Result<(), TransportError> {
+                    let _ = self.cancel_calls.fetch_add(1, AtomicOrdering::AcqRel);
+                    Err(TransportError::IoFailed("refused".to_owned()))
+                }
+            }
+            struct SingleSpawner(Option<CountingFailCancelHandle>);
+            impl HttpTransportSpawner for SingleSpawner {
+                type Handle = CountingFailCancelHandle;
+                fn spawn_post_json(
+                    &mut self,
+                    _: &HttpRequest,
+                ) -> Result<Self::Handle, TransportError> {
+                    self.0.take().ok_or_else(|| TransportError::IoFailed("empty".to_owned()))
+                }
+            }
+
+            let checked = sample_config(false).map(|cfg| {
+                let cancel_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let mut port = ConcurrentOpenResponsesWorkerPort::new(
+                    cfg,
+                    SingleSpawner(Some(CountingFailCancelHandle {
+                        cancel_calls: Arc::clone(&cancel_calls),
+                    })),
+                    Vec::new(),
+                );
+                let job = JobId::const_new::<1>();
+                assert_eq!(
+                    port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
+                    Ok(())
+                );
+                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+
+                for _ in 0..usize::from(MAX_STOPPING_CANCEL_ATTEMPTS) + 10 {
+                    port.send_cancel(job);
+                }
+                assert_eq!(
+                    cancel_calls.load(AtomicOrdering::Acquire),
+                    1 + usize::from(MAX_STOPPING_CANCEL_ATTEMPTS)
+                );
+                assert_eq!(port.poll_report(), None);
+                assert_eq!(
+                    cancel_calls.load(AtomicOrdering::Acquire),
+                    1 + usize::from(MAX_STOPPING_CANCEL_ATTEMPTS)
+                );
+                assert_eq!(port.in_flight_count(), 1);
+                assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
             });
             assert_eq!(checked, Some(()));
         }
