@@ -1186,10 +1186,27 @@ impl<S: ProcessSpawner> ConcurrentCliWorkerPort<S, SystemClock> {
     /// spawner, catalog IDs, and the real-OS [`SystemClock`].
     #[must_use]
     pub const fn new(config: CliProviderConfig, spawner: S, catalog_ids: Vec<PatternId>) -> Self {
+        Self::with_clock(config, spawner, SystemClock::new(), catalog_ids)
+    }
+}
+
+impl<S: ProcessSpawner, C> ConcurrentCliWorkerPort<S, C> {
+    /// Construct a [`ConcurrentCliWorkerPort`] with an explicit [`ClockPort`]
+    /// driving per-job wall-clock deadlines.
+    ///
+    /// Clock injection is construction-only so active in-flight deadlines can
+    /// never be shifted across unrelated clock origins.
+    #[must_use]
+    pub const fn with_clock(
+        config: CliProviderConfig,
+        spawner: S,
+        clock: C,
+        catalog_ids: Vec<PatternId>,
+    ) -> Self {
         Self {
             config,
             spawner,
-            clock: SystemClock::new(),
+            clock,
             catalog_ids,
             task_router: CapabilityTaskRouter::new(),
             session: WorkerSessionSlot::new(),
@@ -1197,25 +1214,6 @@ impl<S: ProcessSpawner> ConcurrentCliWorkerPort<S, SystemClock> {
             reports: VecDeque::new(),
             unacked_report: None,
             failure_diagnostics: FailureDiagnosticCache::new(),
-        }
-    }
-}
-
-impl<S: ProcessSpawner, C> ConcurrentCliWorkerPort<S, C> {
-    /// Replace the [`ClockPort`] driving per-job wall-clock deadlines.
-    #[must_use]
-    pub fn with_clock<C2: ClockPort>(self, clock: C2) -> ConcurrentCliWorkerPort<S, C2> {
-        ConcurrentCliWorkerPort {
-            config: self.config,
-            spawner: self.spawner,
-            clock,
-            catalog_ids: self.catalog_ids,
-            task_router: self.task_router,
-            session: self.session,
-            in_flight: self.in_flight,
-            reports: self.reports,
-            unacked_report: self.unacked_report,
-            failure_diagnostics: self.failure_diagnostics,
         }
     }
 
@@ -3944,12 +3942,12 @@ mod tests {
             let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let mut spawner = ScriptedSpawner::default();
             spawner.next.push_back(Ok(ScriptedHandle::new(None, Arc::clone(&killed))));
-            let mut conc_port = ConcurrentCliWorkerPort::new(
+            let mut conc_port = ConcurrentCliWorkerPort::with_clock(
                 CliProviderConfig::agy().with_timeout_secs(timeout),
                 spawner,
+                Arc::clone(&clock),
                 Vec::new(),
-            )
-            .with_clock(Arc::clone(&clock));
+            );
             assert_eq!(conc_port.clock().now(), MonotonicInstant::ZERO);
 
             let j2 = JobId::const_new::<2>();
@@ -3988,12 +3986,12 @@ mod tests {
 
             let mut spawner = ScriptedSpawner::default();
             spawner.next.push_back(Ok(handle));
-            let mut port = ConcurrentCliWorkerPort::new(
+            let mut port = ConcurrentCliWorkerPort::with_clock(
                 CliProviderConfig::agy().with_timeout_secs(timeout),
                 spawner,
+                Arc::clone(&clock),
                 Vec::new(),
-            )
-            .with_clock(Arc::clone(&clock));
+            );
 
             let job = JobId::const_new::<1>();
             assert_eq!(
@@ -4363,12 +4361,12 @@ mod tests {
             spawner
                 .next
                 .push_back(Ok(ScriptedHandle::new(Some(Ok(ready_output)), Arc::clone(&killed))));
-            let mut port = ConcurrentCliWorkerPort::new(
+            let mut port = ConcurrentCliWorkerPort::with_clock(
                 CliProviderConfig::agy().with_timeout_secs(timeout),
                 spawner,
+                Arc::clone(&clock),
                 Vec::new(),
-            )
-            .with_clock(Arc::clone(&clock));
+            );
 
             let job = JobId::const_new::<1>();
             assert_eq!(
