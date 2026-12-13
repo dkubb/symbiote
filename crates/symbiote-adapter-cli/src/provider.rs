@@ -528,6 +528,9 @@ fn extract_codex_stdout(trimmed: &str) -> Result<String, CliGatewayError> {
                     .unwrap_or("turn failed");
                 return Err(CliGatewayError::ProviderReportedError(detail.to_owned()));
             }
+            Some("turn.started") => {
+                last_text = None;
+            }
             Some("turn.completed") => {
                 pending_error = None;
             }
@@ -1316,6 +1319,33 @@ mod tests {
             assert_eq!(
                 extract_cli_assistant_text(CliProviderKind::Codex, failed_turn_stream),
                 Err(CliGatewayError::ProviderReportedError("context limit exceeded".to_owned()))
+            );
+        }
+
+        #[test]
+        fn clears_stale_assistant_text_when_new_codex_turn_starts() {
+            let empty_recovered_turn = concat!(
+                "{\"type\":\"turn.started\"}\n",
+                "{\"type\":\"item.completed\",\"item\":{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"stale-turn-1\"}}\n",
+                "{\"type\":\"error\",\"message\":\"Reconnecting... 1/5\"}\n",
+                "{\"type\":\"turn.started\"}\n",
+                "{\"type\":\"turn.completed\"}\n"
+            );
+            assert_eq!(
+                extract_cli_assistant_text(CliProviderKind::Codex, empty_recovered_turn),
+                Err(CliGatewayError::MissingAssistantText)
+            );
+
+            let fresh_recovered_turn = concat!(
+                "{\"type\":\"turn.started\"}\n",
+                "{\"type\":\"item.completed\",\"item\":{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"stale-turn-1\"}}\n",
+                "{\"type\":\"turn.started\"}\n",
+                "{\"type\":\"item.completed\",\"item\":{\"id\":\"m2\",\"type\":\"agent_message\",\"text\":\"fresh-turn-2\"}}\n",
+                "{\"type\":\"turn.completed\"}\n"
+            );
+            assert_eq!(
+                extract_cli_assistant_text(CliProviderKind::Codex, fresh_recovered_turn),
+                Ok("fresh-turn-2".to_owned())
             );
         }
     }
