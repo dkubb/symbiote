@@ -4887,14 +4887,14 @@ fn check_manifest_no_legacy_verin_paths(manifest_path: &Path, raw: &str) -> Resu
 }
 
 fn is_verin_dependency(dep_key: &str, dep_val: &toml::Value) -> bool {
-    if dep_key == "verin" {
+    if is_verin_package_name(dep_key) {
         return true;
     }
     let Some(spec) = dep_val.as_table() else {
         return false;
     };
-    spec.get("package").and_then(toml::Value::as_str) == Some("verin")
-        || spec.get("git").and_then(toml::Value::as_str) == Some(VERIN_GIT_URL)
+    spec.get("package").and_then(toml::Value::as_str).is_some_and(is_verin_package_name)
+        || spec.get("git").and_then(toml::Value::as_str).is_some_and(is_verin_git_url)
 }
 
 fn validate_verin_git_pin_spec(spec: &toml::Value, label: &str) -> Result<String, String> {
@@ -4943,6 +4943,14 @@ fn extract_root_verin_pin(root: &toml::Table, path: &Path) -> Result<String, Str
                 "`{}` defines duplicate `verin` workspace dependency `{dep_key}`",
                 path.display(),
             ));
+        }
+    }
+    check_no_extra_verin_dep_tables(root, path, false)?;
+    if let Some(targets) = root.get("target").and_then(toml::Value::as_table) {
+        for target_val in targets.values() {
+            if let Some(target_tbl) = target_val.as_table() {
+                check_no_extra_verin_dep_tables(target_tbl, path, false)?;
+            }
         }
     }
     Ok(rev)
@@ -7419,14 +7427,30 @@ runs:
         assert!(super::check_verin_pin_parity(&dir.path).is_err());
         dir.write("docs/verification.md", &docs_ok)?;
 
-        // Mismatched xtask rev must fail.
-        dir.write(
-            "xtask/Cargo.toml",
-            &format!(
-                "[package]\nname = \"xtask\"\n[dependencies]\nverin = {{ git = \"https://github.com/dkubb/verin.git\", rev = \"{OTHER_REV}\", default-features = false }}\n"
+        // Mismatched xtask rev or extra Verin family dependency in xtask must fail.
+        for (bad_xtask, expected_err) in [
+            (
+                format!(
+                    "[package]\nname = \"xtask\"\n[dependencies]\nverin = {{ git = \"https://github.com/dkubb/verin.git\", rev = \"{OTHER_REV}\", default-features = false }}\n"
+                ),
+                "pins `verin` rev",
             ),
-        )?;
-        assert!(super::check_verin_pin_parity(&dir.path).is_err());
+            (
+                format!(
+                    "[package]\nname = \"xtask\"\n[dependencies]\nverin = {{ git = \"https://github.com/dkubb/verin.git\", rev = \"{REV}\", default-features = false }}\nverin-core = {{ git = \"https://github.com/dkubb/verin\", branch = \"main\" }}\n"
+                ),
+                "duplicate `verin` dependency `verin-core`",
+            ),
+        ] {
+            dir.write("xtask/Cargo.toml", &bad_xtask)?;
+            let err = super::check_verin_pin_parity(&dir.path)
+                .err()
+                .ok_or_else(|| format!("expected failure for xtask manifest:\n{bad_xtask}"))?;
+            assert!(
+                err.contains(expected_err),
+                "expected error containing `{expected_err}`, got: {err}"
+            );
+        }
         dir.write("xtask/Cargo.toml", &xtask_ok)?;
 
         // Duplicate inline pin or renamed package in a workspace crate must fail.
@@ -7437,6 +7461,10 @@ runs:
             "[package]\nname = \"symbiote-petri\"\n[dependencies]\nverin = { path = \"../../../symbiote-2026-dec/.tools/verin-pin\", default-features = false }\n".to_owned(),
             "[package]\nname = \"symbiote-petri\"\n[dependencies]\nv = { package = \"verin\", workspace = true }\n".to_owned(),
             "[package]\nname = \"symbiote-petri\"\n[dependencies]\nverin = { workspace = true, default-features = true }\n".to_owned(),
+            "[package]\nname = \"symbiote-petri\"\n[dependencies]\nverin = { workspace = true }\nverin-core = { git = \"https://github.com/dkubb/verin\", branch = \"main\" }\n".to_owned(),
+            "[package]\nname = \"symbiote-petri\"\n[dependencies]\nverin = { workspace = true }\nverin-core = { path = \"../local-verin-core\" }\n".to_owned(),
+            "[package]\nname = \"symbiote-petri\"\n[dependencies]\nverin = { workspace = true }\nvm = { package = \"verin-macros\", path = \"../local-verin-macros\" }\n".to_owned(),
+            "[package]\nname = \"symbiote-petri\"\n[dependencies]\nverin = { workspace = true }\nvmi = { package = \"verin-macros-impl\", git = \"https://github.com/dkubb/verin\" }\n".to_owned(),
         ] {
             dir.write("crates/symbiote-petri/Cargo.toml", &bad_member)?;
             assert!(
@@ -7466,6 +7494,12 @@ runs:
                     "[workspace]\nmembers = [\"crates/*\", \"apps/*\"]\n[workspace.dependencies]\nverin = {{ git = \"https://github.com/dkubb/verin.git\", rev = \"{REV}\" }}\n"
                 ),
                 "default-features = false",
+            ),
+            (
+                format!(
+                    "[workspace]\nmembers = [\"crates/*\", \"apps/*\"]\n[workspace.dependencies]\nverin = {{ git = \"https://github.com/dkubb/verin.git\", rev = \"{REV}\", default-features = false }}\nverin-core = {{ git = \"https://github.com/dkubb/verin\", branch = \"main\" }}\n"
+                ),
+                "duplicate `verin` workspace dependency `verin-core`",
             ),
         ] {
             dir.write("Cargo.toml", &bad_root)?;
