@@ -452,12 +452,6 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
     }
 }
 
-#[derive(Debug)]
-enum InFlightHttpJob<H> {
-    Exchange(LiveExchange<H>),
-    ImmediateFailure(FailureKind),
-}
-
 /// Non-blocking [`WorkerPort`] adapter executing atomic `Job`s concurrently
 /// over an `OpenResponses` `/responses` endpoint via an injectable
 /// [`HttpTransportSpawner`] and monotonic [`ClockPort`].
@@ -484,7 +478,7 @@ pub struct ConcurrentOpenResponsesWorkerPort<S: HttpTransportSpawner, C = System
     clock: C,
     catalog_ids: Vec<PatternId>,
     session: WorkerSessionSlot,
-    in_flight: BTreeMap<JobId, InFlightHttpJob<S::Handle>>,
+    in_flight: BTreeMap<JobId, LiveExchange<S::Handle>>,
     reports: VecDeque<WorkerReport<String>>,
     unacked_report: Option<WorkerReport<String>>,
 }
@@ -597,62 +591,65 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
             )));
         }
 
-        let in_flight_job =
+        let exchange =
             match build_open_responses_http_request(&self.config, &self.catalog_ids, &job) {
                 Ok(request) => match self.spawner.spawn_post_json(&request) {
                     Ok(handle) => {
                         let deadline = self.clock.now().saturating_add_millis(
                             u64::from(self.config.timeout_secs.into_inner()) * 1_000,
                         );
-                        InFlightHttpJob::Exchange(LiveExchange {
-                            handle,
-                            state: LiveExchangeState::Running,
-                            deadline,
-                        })
+                        LiveExchange { handle, state: LiveExchangeState::Running, deadline }
                     }
-                    Err(err) => InFlightHttpJob::ImmediateFailure(map_transport_error(&err)),
+                    Err(err) => {
+                        self.reports.push_back(WorkerReport::Failed {
+                            job: job.job_id,
+                            reason: map_transport_error(&err),
+                        });
+                        return Ok(());
+                    }
                 },
-                Err(reason) => InFlightHttpJob::ImmediateFailure(reason),
+                Err(reason) => {
+                    self.reports.push_back(WorkerReport::Failed { job: job.job_id, reason });
+                    return Ok(());
+                }
             };
 
         self.reports.push_back(WorkerReport::Started { job: job.job_id });
-        drop(self.in_flight.insert(job.job_id, in_flight_job));
+        drop(self.in_flight.insert(job.job_id, exchange));
         Ok(())
     }
 
     fn send_cancel(&mut self, job: JobId) {
-        let Some(in_flight_job) = self.in_flight.get_mut(&job) else {
+        let Some(live) = self.in_flight.get_mut(&job) else {
             return;
         };
-        if let InFlightHttpJob::Exchange(live) = in_flight_job {
-            match live.state {
-                LiveExchangeState::Stopping {
-                    reason: HttpStopReason::PollFailure(_) | HttpStopReason::TimedOut,
-                    ..
-                }
-                | LiveExchangeState::UnconfirmedStop { .. } => return,
-                LiveExchangeState::Stopping {
-                    reason: HttpStopReason::Cancelled,
-                    ref mut attempts_remaining,
-                } => {
-                    if live.handle.cancel().is_err() {
-                        *attempts_remaining = attempts_remaining.saturating_sub(1);
-                        if *attempts_remaining == 0 {
-                            live.state = LiveExchangeState::UnconfirmedStop {
-                                reason: HttpStopReason::Cancelled,
-                            };
-                        }
-                        return;
-                    }
-                }
-                LiveExchangeState::Running => {
-                    if live.handle.cancel().is_err() {
-                        live.state = LiveExchangeState::Stopping {
+        match live.state {
+            LiveExchangeState::Stopping {
+                reason: HttpStopReason::PollFailure(_) | HttpStopReason::TimedOut,
+                ..
+            }
+            | LiveExchangeState::UnconfirmedStop { .. } => return,
+            LiveExchangeState::Stopping {
+                reason: HttpStopReason::Cancelled,
+                ref mut attempts_remaining,
+            } => {
+                if live.handle.cancel().is_err() {
+                    *attempts_remaining = attempts_remaining.saturating_sub(1);
+                    if *attempts_remaining == 0 {
+                        live.state = LiveExchangeState::UnconfirmedStop {
                             reason: HttpStopReason::Cancelled,
-                            attempts_remaining: MAX_STOPPING_CANCEL_ATTEMPTS,
                         };
-                        return;
                     }
+                    return;
+                }
+            }
+            LiveExchangeState::Running => {
+                if live.handle.cancel().is_err() {
+                    live.state = LiveExchangeState::Stopping {
+                        reason: HttpStopReason::Cancelled,
+                        attempts_remaining: MAX_STOPPING_CANCEL_ATTEMPTS,
+                    };
+                    return;
                 }
             }
         }
@@ -671,15 +668,8 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
 
         let now = self.clock.now();
         let mut completed: Option<(JobId, CompletedHttpJob)> = None;
-        for (&job_id, in_flight_job) in &mut self.in_flight {
-            let maybe_done = match in_flight_job {
-                InFlightHttpJob::ImmediateFailure(reason) => Some(CompletedHttpJob {
-                    report: WorkerReport::Failed { job: job_id, reason: *reason },
-                    follow_up: None,
-                }),
-                InFlightHttpJob::Exchange(live) => live.poll_step(job_id, now),
-            };
-            if let Some(done) = maybe_done {
+        for (&job_id, live) in &mut self.in_flight {
+            if let Some(done) = live.poll_step(job_id, now) {
                 completed = Some((job_id, done));
                 break;
             }
@@ -1236,18 +1226,34 @@ mod tests {
                 )));
 
                 let mut port = ConcurrentOpenResponsesWorkerPort::new(cfg, spawner, Vec::new());
-                for id in [
-                    JobId::const_new::<1>(),
-                    JobId::const_new::<2>(),
-                    JobId::const_new::<3>(),
-                    JobId::const_new::<4>(),
-                ] {
+                for id in [JobId::const_new::<1>(), JobId::const_new::<2>()] {
                     assert_eq!(
                         port.dispatch(make_job(id, CapabilityId::const_new::<1>(), vec![])),
                         Ok(())
                     );
                     assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: id }));
                 }
+                // Job 3 fails immediately at spawn: does not emit Started, is not inserted
+                // into in_flight, and cannot have its original failure erased by send_cancel.
+                let job3 = JobId::const_new::<3>();
+                assert_eq!(
+                    port.dispatch(make_job(job3, CapabilityId::const_new::<1>(), vec![])),
+                    Ok(())
+                );
+                assert_eq!(port.in_flight_count(), 2);
+                assert_eq!(port.job_ownership(job3), WorkerJobOwnership::Owned);
+                port.send_cancel(job3);
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Failed { job: job3, reason: FailureKind::TimedOut })
+                );
+
+                let job4 = JobId::const_new::<4>();
+                assert_eq!(
+                    port.dispatch(make_job(job4, CapabilityId::const_new::<1>(), vec![])),
+                    Ok(())
+                );
+                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job4 }));
 
                 assert_eq!(
                     port.poll_report(),
@@ -1260,17 +1266,7 @@ mod tests {
                 );
                 assert_eq!(
                     port.poll_report(),
-                    Some(WorkerReport::Failed {
-                        job: JobId::const_new::<3>(),
-                        reason: FailureKind::TimedOut,
-                    })
-                );
-                assert_eq!(
-                    port.poll_report(),
-                    Some(WorkerReport::Failed {
-                        job: JobId::const_new::<4>(),
-                        reason: FailureKind::CapabilityError,
-                    })
+                    Some(WorkerReport::Failed { job: job4, reason: FailureKind::CapabilityError })
                 );
                 assert_eq!(port.poll_report(), None);
 
