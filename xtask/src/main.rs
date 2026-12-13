@@ -1685,215 +1685,94 @@ fn scan_code_tokens(
     }
 }
 
-fn strip_toml_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for (idx, &b) in bytes.iter().enumerate() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_double = false;
-            }
-            continue;
-        }
-        if in_single {
-            if b == b'\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_double = true,
-            b'\'' => in_single = true,
-            b'#' => return &line[..idx],
-            _ => {}
-        }
+fn parse_workspace_dependencies(root_cargo_toml: &str) -> Result<toml::Table, String> {
+    let parsed: toml::Table = toml::from_str(root_cargo_toml)
+        .map_err(|err| format!("failed to parse workspace Cargo.toml: {err}"))?;
+    let deps = parsed
+        .get("workspace")
+        .and_then(toml::Value::as_table)
+        .and_then(|ws| ws.get("dependencies"))
+        .and_then(toml::Value::as_table)
+        .cloned()
+        .unwrap_or_default();
+    Ok(deps)
+}
+
+fn path_targets_symbiote_crate(raw_path: &str) -> bool {
+    let normalized = raw_path.replace('\\', "/");
+    Path::new(&normalized)
+        .components()
+        .filter_map(|comp| match comp {
+            std::path::Component::Normal(seg) => seg.to_str(),
+            _ => None,
+        })
+        .next_back()
+        .is_some_and(|leaf| leaf.starts_with("symbiote-"))
+}
+
+fn check_dep_spec_forbidden(
+    dep_key: &str,
+    dep_val: &toml::Value,
+    workspace_deps: &toml::Table,
+    allow_workspace_lookup: bool,
+) -> Option<String> {
+    if dep_key.starts_with("symbiote-") {
+        return Some(dep_key.to_owned());
     }
-    line
-}
-
-fn split_toml_dotted_keys(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for ch in raw.chars() {
-        if in_double {
-            if escaped {
-                current.push(ch);
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            } else {
-                current.push(ch);
-            }
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            } else {
-                current.push(ch);
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_double = true,
-            '\'' => in_single = true,
-            '.' => {
-                let seg = current.trim().to_owned();
-                if !seg.is_empty() {
-                    out.push(seg);
-                }
-                current.clear();
-            }
-            _ => current.push(ch),
-        }
+    let spec = dep_val.as_table()?;
+    if let Some(pkg) = spec.get("package").and_then(toml::Value::as_str)
+        && pkg.starts_with("symbiote-")
+    {
+        return Some(format!("{dep_key} (package = {pkg})"));
     }
-    let seg = current.trim().to_owned();
-    if !seg.is_empty() {
-        out.push(seg);
+    if let Some(path) = spec.get("path").and_then(toml::Value::as_str)
+        && path_targets_symbiote_crate(path)
+    {
+        return Some(format!("{dep_key} (path = {path})"));
     }
-    out
-}
-
-fn unquote_toml_string(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    trimmed
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-}
-
-fn split_toml_inline_entries(table_body: &str) -> Vec<&str> {
-    let mut entries = Vec::new();
-    let mut start = 0;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut brace_depth = 0usize;
-    let mut bracket_depth = 0usize;
-    for (idx, b) in table_body.bytes().enumerate() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_double = false;
-            }
-            continue;
-        }
-        if in_single {
-            if b == b'\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_double = true,
-            b'\'' => in_single = true,
-            b'{' => brace_depth += 1,
-            b'}' => brace_depth = brace_depth.saturating_sub(1),
-            b'[' => bracket_depth += 1,
-            b']' => bracket_depth = bracket_depth.saturating_sub(1),
-            b',' if brace_depth == 0 && bracket_depth == 0 => {
-                entries.push(&table_body[start..idx]);
-                start = idx + 1;
-            }
-            _ => {}
-        }
+    if allow_workspace_lookup
+        && spec.get("workspace").and_then(toml::Value::as_bool) == Some(true)
+        && let Some(ws_val) = workspace_deps.get(dep_key)
+    {
+        return check_dep_spec_forbidden(dep_key, ws_val, workspace_deps, false)
+            .map(|reason| format!("{reason} via workspace"));
     }
-    entries.push(&table_body[start..]);
-    entries
+    None
 }
 
-fn is_forbidden_symbiote_dep_field(key: &str, value: &str) -> bool {
-    let Some(unquoted) = unquote_toml_string(value) else {
-        return false;
-    };
-    match key {
-        "package" => unquoted.starts_with("symbiote-"),
-        "path" => unquoted
-            .trim_end_matches(['/', '\\'])
-            .rsplit(['/', '\\'])
-            .next()
-            .is_some_and(|leaf| leaf.starts_with("symbiote-")),
-        _ => false,
-    }
-}
-
-fn is_toml_dep_section_segment(seg: &str) -> bool {
-    matches!(seg, "dependencies" | "dev-dependencies" | "build-dependencies")
-}
-
-fn find_forbidden_tier0_manifest_dep(cargo_toml: &str) -> Option<String> {
-    let mut in_dep_section = false;
-    for raw_line in cargo_toml.lines() {
-        let trimmed = strip_toml_comment(raw_line).trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(header) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            let header = header.trim().trim_start_matches('[').trim_end_matches(']').trim();
-            let segments = split_toml_dotted_keys(header);
-            let dep_pos = segments.iter().position(|seg| is_toml_dep_section_segment(seg));
-            in_dep_section = dep_pos.is_some();
-            if let Some(pos) = dep_pos
-                && segments[pos + 1..].iter().any(|seg| seg.starts_with("symbiote-"))
-            {
-                return Some(trimmed.to_owned());
-            }
-            continue;
-        }
-        let Some((lhs, rhs)) = trimmed.split_once('=') else {
+fn check_dep_tables_forbidden(table: &toml::Table, workspace_deps: &toml::Table) -> Option<String> {
+    for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        let Some(deps) = table.get(section).and_then(toml::Value::as_table) else {
             continue;
         };
-        let key_segments = split_toml_dotted_keys(lhs.trim());
-        let dotted_dep_pos = key_segments.iter().position(|seg| is_toml_dep_section_segment(seg));
-        if !in_dep_section && dotted_dep_pos.is_none() {
-            continue;
-        }
-        let dep_key_segments = if in_dep_section {
-            key_segments.as_slice()
-        } else {
-            &key_segments[dotted_dep_pos.unwrap_or(0) + 1..]
-        };
-        if dep_key_segments.iter().any(|seg| seg.starts_with("symbiote-")) {
-            return Some(trimmed.to_owned());
-        }
-        let rhs_trimmed = rhs.trim();
-        if let Some(last_key) = dep_key_segments.last()
-            && is_forbidden_symbiote_dep_field(last_key, rhs_trimmed)
-        {
-            return Some(trimmed.to_owned());
-        }
-        if let Some(inline_body) = rhs_trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-            for entry in split_toml_inline_entries(inline_body) {
-                let Some((field_k, field_v)) = entry.split_once('=') else {
-                    continue;
-                };
-                let field_segs = split_toml_dotted_keys(field_k.trim());
-                if field_segs.iter().any(|seg| seg.starts_with("symbiote-")) {
-                    return Some(trimmed.to_owned());
-                }
-                if let Some(field_name) = field_segs.last()
-                    && is_forbidden_symbiote_dep_field(field_name, field_v.trim())
-                {
-                    return Some(trimmed.to_owned());
-                }
+        for (dep_key, dep_val) in deps {
+            if let Some(found) = check_dep_spec_forbidden(dep_key, dep_val, workspace_deps, true) {
+                return Some(found);
             }
         }
     }
     None
+}
+
+fn find_forbidden_tier0_manifest_dep(
+    cargo_toml: &str,
+    workspace_deps: &toml::Table,
+) -> Result<Option<String>, String> {
+    let parsed: toml::Table =
+        toml::from_str(cargo_toml).map_err(|err| format!("invalid Cargo.toml: {err}"))?;
+    if let Some(found) = check_dep_tables_forbidden(&parsed, workspace_deps) {
+        return Ok(Some(found));
+    }
+    if let Some(targets) = parsed.get("target").and_then(toml::Value::as_table) {
+        for target_val in targets.values() {
+            if let Some(target_tbl) = target_val.as_table()
+                && let Some(found) = check_dep_tables_forbidden(target_tbl, workspace_deps)
+            {
+                return Ok(Some(found));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn check_tier0_isolation(repo_root: &Path) -> Result<(), String> {
@@ -1945,6 +1824,15 @@ fn check_tier0_isolation(repo_root: &Path) -> Result<(), String> {
         ),
     ];
 
+    let root_manifest_path = repo_root.join("Cargo.toml");
+    let workspace_deps = if root_manifest_path.is_file() {
+        let root_toml = fs::read_to_string(&root_manifest_path)
+            .map_err(|err| format!("failed to read `{}`: {err}", root_manifest_path.display()))?;
+        parse_workspace_dependencies(&root_toml)?
+    } else {
+        toml::Table::new()
+    };
+
     for (crate_name, banned_words) in TIER0_CRATES {
         let crate_dir = repo_root.join("crates").join(crate_name);
         if !crate_dir.is_dir() {
@@ -1952,7 +1840,9 @@ fn check_tier0_isolation(repo_root: &Path) -> Result<(), String> {
         }
         let cargo_toml = fs::read_to_string(crate_dir.join("Cargo.toml"))
             .map_err(|err| format!("failed to read Cargo.toml for `{crate_name}`: {err}"))?;
-        if let Some(dep) = find_forbidden_tier0_manifest_dep(&cargo_toml) {
+        if let Some(dep) = find_forbidden_tier0_manifest_dep(&cargo_toml, &workspace_deps)
+            .map_err(|err| format!("failed to parse Cargo.toml for `{crate_name}`: {err}"))?
+        {
             return Err(format!("Tier 0 crate `{crate_name}` must not depend on `{dep}`"));
         }
 
@@ -2225,11 +2115,12 @@ mod tests {
     use super::{
         CovCounts, ISOLATED_LIB_CHECK_FEATURES, TaskCommand, UNIFIED_CHECK_FEATURES,
         aggregate_dst_coverage_by_crate, check_no_python, check_rust_hygiene,
-        collect_isolated_manifest_features, collect_manifest_feature_flags,
+        check_tier0_isolation, collect_isolated_manifest_features, collect_manifest_feature_flags,
         contains_identifier_word, discover_isolated_lib_feature_checks,
         discover_isolated_schemars_test_packages, discover_unified_check_features,
         find_forbidden_tier0_manifest_dep, find_rust_hygiene_violations, has_manifest_feature,
-        has_python_shebang, parse_package_name, plan_test_invocations, resolve_repo_root,
+        has_python_shebang, parse_package_name, parse_workspace_dependencies,
+        plan_test_invocations, resolve_repo_root,
     };
 
     static TEST_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -2914,7 +2805,16 @@ TOTAL                                         600                70    88.33%   
     }
 
     #[test]
-    fn tier0_manifest_check_rejects_direct_table_renamed_and_path_symbiote_deps() {
+    fn tier0_manifest_check_rejects_direct_table_renamed_and_path_symbiote_deps()
+    -> Result<(), String> {
+        let workspace_toml = r#"
+[workspace.dependencies]
+serde = "1.0"
+ctx = { package = "symbiote-context", path = "crates/symbiote-context" }
+ker_path = { path = "crates/symbiote-kernel/" }
+"#;
+        let workspace_deps = parse_workspace_dependencies(workspace_toml)?;
+
         let clean = r#"
 [package]
 name = "symbiote-petri"
@@ -2922,10 +2822,10 @@ version = "0.0.0"
 
 [dependencies]
 verin = { path = "../../../symbiote-2026-dec/.tools/verin-pin", default-features = false }
-serde = { version = "1.0", optional = true }
+serde = { workspace = true, optional = true }
 # symbiote-kernel = { path = "../symbiote-kernel" }
 "#;
-        assert_eq!(find_forbidden_tier0_manifest_dep(clean), None);
+        assert_eq!(find_forbidden_tier0_manifest_dep(clean, &workspace_deps), Ok(None));
 
         for (label, manifest) in [
             ("direct key", "[dependencies]\nsymbiote-kernel = { path = \"../symbiote-kernel\" }\n"),
@@ -2974,11 +2874,55 @@ serde = { version = "1.0", optional = true }
                 "target table dotted dependencies package key",
                 "[target.'cfg(unix)']\ndependencies.ctx.package = \"symbiote-context\"\n",
             ),
+            (
+                "top-level quoted target cfg with equals",
+                "target.'cfg(target_os = \"linux\")'.dependencies.ctx.package = \"symbiote-context\"\n",
+            ),
+            (
+                "quoted target cfg table with equals",
+                "[target.'cfg(target_os = \"linux\")'.dependencies.ctx]\npackage = \"symbiote-context\"\n",
+            ),
+            (
+                "unicode-escaped package name",
+                "[dependencies]\nctx = { package = \"symbiote-\\u0063ontext\" }\n",
+            ),
+            ("workspace inherited renamed package", "[dependencies]\nctx = { workspace = true }\n"),
+            (
+                "target workspace inherited path dep",
+                "[target.'cfg(target_os = \"linux\")'.dependencies]\nker_path.workspace = true\n",
+            ),
         ] {
-            assert!(
-                find_forbidden_tier0_manifest_dep(manifest).is_some(),
-                "expected Tier 0 manifest violation for {label}"
-            );
+            let found = find_forbidden_tier0_manifest_dep(manifest, &workspace_deps)?;
+            assert!(found.is_some(), "expected Tier 0 manifest violation for {label}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn tier0_isolation_resolves_workspace_inherited_dependencies() -> Result<(), String> {
+        let workspace_toml = r#"
+[workspace.dependencies]
+serde = "1.0"
+ctx = { package = "symbiote-context", path = "crates/symbiote-context" }
+"#;
+        let dir = TestTempDir::new("tier0-workspace-dep")?;
+        dir.write("Cargo.toml", workspace_toml)?;
+        dir.write(
+            "crates/symbiote-petri/Cargo.toml",
+            "[package]\nname = \"symbiote-petri\"\n[dependencies]\nserde = { workspace = true }\n",
+        )?;
+        dir.write("crates/symbiote-petri/src/lib.rs", "pub struct Net;\n")?;
+        assert_eq!(check_tier0_isolation(&dir.path), Ok(()));
+
+        dir.write(
+            "crates/symbiote-petri/Cargo.toml",
+            "[package]\nname = \"symbiote-petri\"\n[dependencies]\nctx = { workspace = true }\n",
+        )?;
+        let err = check_tier0_isolation(&dir.path);
+        assert!(
+            err.as_ref().is_err_and(|m| m.contains("symbiote-context") && m.contains("workspace")),
+            "expected workspace-inherited Tier 0 violation, got: {err:?}"
+        );
+        Ok(())
     }
 }
