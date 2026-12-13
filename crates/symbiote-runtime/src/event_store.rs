@@ -44,8 +44,20 @@ pub enum StoreError {
         /// Maximum permitted record byte length.
         limit: usize,
     },
+    /// Record permanently violates durable encoding, nesting-depth, or round-trip contracts.
+    InvalidRecord(String),
     /// Underlying persistence adapter failed with a descriptive diagnostic message.
     Backend(String),
+}
+
+impl StoreError {
+    /// Return `true` when this error is a permanent record-level rejection that
+    /// cannot succeed by retrying the identical payload.
+    #[inline]
+    #[must_use]
+    pub const fn is_permanent_record_error(&self) -> bool {
+        matches!(self, Self::RecordTooLarge { .. } | Self::InvalidRecord(_))
+    }
 }
 
 impl fmt::Display for StoreError {
@@ -54,6 +66,9 @@ impl fmt::Display for StoreError {
             Self::DuplicateEvent(id) => write!(f, "event id {id} is already persisted"),
             Self::RecordTooLarge { actual, limit } => {
                 write!(f, "serialized record of {actual} bytes exceeds maximum {limit} bytes")
+            }
+            Self::InvalidRecord(message) => {
+                write!(f, "record permanently failed store encoding validation: {message}")
             }
             Self::Backend(message) => write!(f, "event log store backend error: {message}"),
         }
@@ -272,7 +287,12 @@ mod tests {
                 let dup = StoreError::DuplicateEvent(id);
                 assert!(dup.to_string().contains("1:7"));
                 let too_large = StoreError::RecordTooLarge { actual: 5_000_000, limit: 4_194_304 };
+                assert!(too_large.is_permanent_record_error());
                 assert!(too_large.to_string().contains("5000000"));
+                let invalid = StoreError::InvalidRecord("nesting depth exceeded".to_owned());
+                assert!(invalid.is_permanent_record_error());
+                assert!(invalid.to_string().contains("nesting depth exceeded"));
+                assert!(!StoreError::Backend("io".to_owned()).is_permanent_record_error());
                 assert!(too_large.to_string().contains("4194304"));
                 let backend = StoreError::Backend("disk full".to_owned());
                 assert!(backend.to_string().contains("disk full"));

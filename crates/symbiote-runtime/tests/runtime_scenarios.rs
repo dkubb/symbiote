@@ -3668,4 +3668,138 @@ mod durable_persistence_scenarios {
         })();
         assert_eq!(checked, Some(()));
     }
+
+    fn build_composite_join_net() -> Option<symbiote_petri::WorkflowNet<CapabilityId, GuardTag>> {
+        use symbiote_petri::{InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet};
+
+        let child_wf = sequence(vec![CapabilityId::const_new::<99>()]).ok()?;
+        let p1 = PlaceId::const_new::<1>();
+        let p_left = PlaceId::const_new::<2>();
+        let p_right = PlaceId::const_new::<3>();
+        let p_join_left = PlaceId::const_new::<4>();
+        let p_join_right = PlaceId::const_new::<5>();
+        let p_term = PlaceId::const_new::<6>();
+        let p_main = PlaceId::const_new::<7>();
+        let p_exit = PlaceId::const_new::<8>();
+
+        let t1 = Transition::try_atomic(
+            TransitionId::const_new::<1>(),
+            vec![InputPort::dependency(p1, None)],
+            vec![p_left, p_right, p_main],
+            CapabilityId::const_new::<1>(),
+        )
+        .ok()?;
+        let t2 = Transition::try_atomic(
+            TransitionId::const_new::<2>(),
+            vec![InputPort::dependency(p_left, None)],
+            vec![p_join_left],
+            CapabilityId::const_new::<2>(),
+        )
+        .ok()?;
+        let t3 = Transition::try_atomic(
+            TransitionId::const_new::<3>(),
+            vec![InputPort::dependency(p_right, None)],
+            vec![p_join_right],
+            CapabilityId::const_new::<3>(),
+        )
+        .ok()?;
+        let t4 = Transition::try_composite(
+            TransitionId::const_new::<4>(),
+            vec![
+                InputPort::dependency(p_join_left, None),
+                InputPort::dependency(p_join_right, None),
+            ],
+            vec![p_term],
+            child_wf,
+        )
+        .ok()?;
+        let t5 = Transition::try_atomic(
+            TransitionId::const_new::<5>(),
+            vec![InputPort::dependency(p_main, None)],
+            vec![p_exit],
+            CapabilityId::const_new::<4>(),
+        )
+        .ok()?;
+        WorkflowNet::try_new(
+            PetriNet::try_new(
+                vec![p1, p_left, p_right, p_join_left, p_join_right, p_term, p_main, p_exit],
+                vec![t1, t2, t3, t4, t5],
+            )
+            .ok()?,
+            p1,
+            p_exit,
+            vec![p_term],
+        )
+        .ok()
+    }
+
+    /// Bound to `spec/features/runtime.feature` (`@RT-14`, BUG-002).
+    #[test]
+    fn oversized_composite_entry_join_retires_cleanly_on_file_store_without_wedging() {
+        use symbiote_kernel::CompositeEntryRejectionReason;
+
+        let checked = (|| -> Option<()> {
+            let dir = TempSessionDir::new("bug002-composite-too-large").ok()?;
+            let persistence = SessionPersistence::open(dir.path()).ok()?;
+            let event_store = persistence.open_event_log().ok()?;
+            let (context_log, contexts) = persistence.open_context_log::<String>().ok()?;
+            let root_wf = build_composite_join_net()?;
+
+            let mut coord = Coordinator::with_context_sink(
+                event_store,
+                InMemoryPatternCatalog::new(),
+                ScriptedWorker::default(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+                contexts,
+                context_log,
+            );
+            let tag = GuardTag::const_new::<1>();
+            let init = Context::try_new(vec!["root-goal".to_owned()]).ok()?;
+            drop(coord.start_session(SessionId::const_new::<1>(), root_wf, init, tag).ok()?);
+
+            let mut saw_record_too_large_rejection = false;
+            let mut completed = false;
+            for _ in 0..64 {
+                match coord.tick().ok()? {
+                    TickOutcome::Progressed(acc) => match acc.payload() {
+                        Fact::JobSubmitted { job, .. } => {
+                            let cap = coord.view().job(*job)?.capability.as_u16();
+                            let delta = match cap {
+                                2 => vec!["A".repeat(2_500_000)],
+                                3 => vec!["B".repeat(2_500_000)],
+                                _ => vec![format!("cap-{cap}")],
+                            };
+                            coord
+                                .worker_mut()
+                                .reports
+                                .push_back(WorkerReport::Started { job: *job });
+                            coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                                job: *job,
+                                outcome: tag,
+                                context_delta: delta,
+                                expansion: None,
+                            });
+                        }
+                        Fact::CompositeEntryRejected {
+                            reason: CompositeEntryRejectionReason::RecordTooLarge,
+                            ..
+                        } => {
+                            saw_record_too_large_rejection = true;
+                        }
+                        _ => {}
+                    },
+                    TickOutcome::Completed(_) => {
+                        completed = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(saw_record_too_large_rejection);
+            assert!(completed);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
 }

@@ -8,8 +8,9 @@ use symbiote_atlas::PatternCatalog;
 use symbiote_context::{Context, ContextError, ContextId, ContextStore};
 use symbiote_event_log::{Accepted, EventId, ProducerId, Proposal, Refusal};
 use symbiote_kernel::{
-    CapabilityId, Command, ExecutionView, Fact, FailureKind, JobId, JobPhase, KernelError,
-    KernelToken, ReadyTransition, RetrySafetyEvidence, SessionId, UnmatchedDataToken,
+    CapabilityId, Command, CompositeEntryRejectionReason, ExecutionView, Fact, FailureKind, JobId,
+    JobPhase, KernelError, KernelToken, ReadyTransition, RetrySafetyEvidence, SessionId,
+    UnmatchedDataToken,
 };
 use symbiote_petri::{GuardTag, PortKind, TransitionBody, WorkflowNet};
 use symbiote_scheduler::{
@@ -93,6 +94,13 @@ mod persisted {
         Refused { id: EventId, refusal: Refusal<KernelError> },
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum PersistErrorOrigin {
+        AcceptedJobSucceeded,
+        AcceptedCompositeEntered,
+        Other,
+    }
+
     impl<S: EventLogStore> PersistedState<S> {
         pub(super) fn ensure_empty_store_for_fresh_start(&self) -> Result<(), RuntimeError> {
             let log = self.state.view().event_log();
@@ -141,16 +149,36 @@ mod persisted {
             proposal: Proposal<Command, Diag>,
             contexts: &ContextStore<Item>,
         ) -> Result<PersistedOutcome, RuntimeError> {
+            self.apply_and_persist_with_origin(proposal, contexts).map_err(|(err, _)| err)
+        }
+
+        pub(super) fn apply_and_persist_with_origin<Item: Clone + Eq, Diag>(
+            &mut self,
+            proposal: Proposal<Command, Diag>,
+            contexts: &ContextStore<Item>,
+        ) -> Result<PersistedOutcome, (RuntimeError, PersistErrorOrigin)> {
             let event_id = proposal.id();
             let store = &mut self.store;
+            let mut origin = PersistErrorOrigin::Other;
             self.state
                 .apply_with_contexts_and_persist(proposal, contexts, |decision| match decision {
-                    Ok(accepted) => store.persist_accepted(accepted).map_err(RuntimeError::Store),
+                    Ok(accepted) => {
+                        origin = match accepted.payload() {
+                            Fact::JobSucceeded { .. } => PersistErrorOrigin::AcceptedJobSucceeded,
+                            Fact::CompositeEntered { .. } => {
+                                PersistErrorOrigin::AcceptedCompositeEntered
+                            }
+                            _ => PersistErrorOrigin::Other,
+                        };
+                        store.persist_accepted(accepted).map_err(RuntimeError::Store)
+                    }
                     Err((rejected_id, refusal)) => {
+                        origin = PersistErrorOrigin::Other;
                         let reason = refusal.to_string();
                         store.persist_rejected(rejected_id, &reason).map_err(RuntimeError::Store)
                     }
                 })
+                .map_err(|err| (err, origin))
                 .map(|outcome| match outcome {
                     Ok(accepted) => PersistedOutcome::Accepted(accepted),
                     Err(refusal) => PersistedOutcome::Refused { id: event_id, refusal },
@@ -159,7 +187,7 @@ mod persisted {
     }
 }
 
-use persisted::{PersistedOutcome, PersistedState};
+use persisted::{PersistErrorOrigin, PersistedOutcome, PersistedState};
 
 /// Canonical [`ProducerId`] used by [`Coordinator`] for coordinator-originated proposals.
 pub const COORDINATOR_PRODUCER: ProducerId = ProducerId::const_new::<1>();
@@ -1045,44 +1073,77 @@ where
         report_job: JobId,
         command: Command,
     ) -> Result<TickOutcome, RuntimeError> {
-        let is_report_success = matches!(command, Command::ReportSuccess { .. });
-        match self.admit_worker_command_once(report_job, command) {
-            Err(RuntimeError::Store(StoreError::RecordTooLarge { .. })) if is_report_success => {
-                self.admit_worker_command_once(
+        let event_id = self.env.next_event_id(WORKER_PRODUCER).map_err(RuntimeError::Env)?;
+        match self.admit_worker_command_with_id(report_job, event_id, command) {
+            Err((RuntimeError::Store(err), PersistErrorOrigin::AcceptedJobSucceeded))
+                if err.is_permanent_record_error() =>
+            {
+                self.admit_worker_command_with_id(
                     report_job,
+                    event_id,
                     Command::ReportFailure {
                         job: report_job,
                         reason: FailureKind::ValidationRejected,
                     },
                 )
+                .map_err(|(fallback_err, _)| fallback_err)
             }
-            other => other,
+            Err((err, _)) => Err(err),
+            Ok(outcome) => Ok(outcome),
         }
     }
 
-    fn admit_worker_command_once(
+    fn admit_worker_command_with_id(
         &mut self,
         report_job: JobId,
+        event_id: EventId,
         command: Command,
-    ) -> Result<TickOutcome, RuntimeError> {
-        self.env.next_event_id(WORKER_PRODUCER).map_err(RuntimeError::Env).and_then(|event_id| {
-            let proposal =
-                Proposal::with_diagnostic(event_id, command, self.env.diagnostic_timestamp());
-            self.persisted.apply_and_persist(proposal, &self.contexts).map(
-                |outcome| match outcome {
-                    PersistedOutcome::Accepted(accepted) => {
-                        self.pending_report = None;
-                        self.worker.acknowledge_report(report_job);
-                        TickOutcome::Progressed(accepted)
-                    }
-                    PersistedOutcome::Refused { id, refusal } => {
-                        self.pending_report = None;
-                        self.worker.acknowledge_report(report_job);
-                        TickOutcome::ReportRefused { id, reason: refusal.to_string() }
-                    }
-                },
-            )
+    ) -> Result<TickOutcome, (RuntimeError, PersistErrorOrigin)> {
+        let proposal =
+            Proposal::with_diagnostic(event_id, command, self.env.diagnostic_timestamp());
+        self.persisted.apply_and_persist_with_origin(proposal, &self.contexts).map(|outcome| {
+            match outcome {
+                PersistedOutcome::Accepted(accepted) => {
+                    self.pending_report = None;
+                    self.worker.acknowledge_report(report_job);
+                    TickOutcome::Progressed(accepted)
+                }
+                PersistedOutcome::Refused { id, refusal } => {
+                    self.pending_report = None;
+                    self.worker.acknowledge_report(report_job);
+                    TickOutcome::ReportRefused { id, reason: refusal.to_string() }
+                }
+            }
         })
+    }
+
+    fn apply_coordinator_command_with_id(
+        &mut self,
+        event_id: EventId,
+        command: Command,
+    ) -> Result<Accepted<Fact>, (RuntimeError, PersistErrorOrigin)> {
+        let proposal =
+            Proposal::with_diagnostic(event_id, command, self.env.diagnostic_timestamp());
+        self.persisted.apply_and_persist_with_origin(proposal, &self.contexts).and_then(|outcome| {
+            match outcome {
+                PersistedOutcome::Accepted(accepted) => Ok(accepted),
+                PersistedOutcome::Refused { id, refusal } => {
+                    Err((RuntimeError::Refused { id, refusal }, PersistErrorOrigin::Other))
+                }
+            }
+        })
+    }
+
+    fn composite_rejection_reason_for_store_error(
+        err: &StoreError,
+    ) -> Option<CompositeEntryRejectionReason> {
+        match err {
+            StoreError::RecordTooLarge { .. } => {
+                Some(CompositeEntryRejectionReason::RecordTooLarge)
+            }
+            StoreError::InvalidRecord(_) => Some(CompositeEntryRejectionReason::InvalidRecord),
+            StoreError::DuplicateEvent(_) | StoreError::Backend(_) => None,
+        }
     }
 
     fn enter_ready_composite(
@@ -1091,30 +1152,62 @@ where
     ) -> Result<TickOutcome, RuntimeError> {
         self.ensure_event_log_capacity()?;
         match self.persisted.view().derive_composite_entry_input(&ready, &self.contexts) {
-            Ok(entry) => self
-                .intern_and_persist_context(entry.context)
-                .and_then(|entry_context_id| {
-                    self.env
-                        .next_scope_id()
-                        .map_err(RuntimeError::Env)
-                        .map(|child_scope| (entry_context_id, child_scope))
-                })
-                .and_then(|(entry_context_id, child_scope)| {
-                    self.apply_coordinator_command(Command::EnterComposite {
+            Ok(entry) => match self.intern_and_persist_context(entry.context) {
+                Ok(entry_context_id) => {
+                    let child_scope = self.env.next_scope_id().map_err(RuntimeError::Env)?;
+                    let event_id =
+                        self.env.next_event_id(COORDINATOR_PRODUCER).map_err(RuntimeError::Env)?;
+                    let enter_cmd = Command::EnterComposite {
                         parent_scope: ready.scope,
                         child_scope,
                         transition: ready.transition,
-                        selected_indices: ready.selected_indices,
+                        selected_indices: ready.selected_indices.clone(),
                         entry_context_id,
+                    };
+                    match self.apply_coordinator_command_with_id(event_id, enter_cmd) {
+                        Ok(accepted) => Ok(TickOutcome::Progressed(accepted)),
+                        Err((
+                            RuntimeError::Store(ref err),
+                            PersistErrorOrigin::AcceptedCompositeEntered,
+                        )) if Self::composite_rejection_reason_for_store_error(err).is_some() => {
+                            let reason = Self::composite_rejection_reason_for_store_error(err)
+                                .unwrap_or(CompositeEntryRejectionReason::RecordTooLarge);
+                            self.apply_coordinator_command_with_id(
+                                event_id,
+                                Command::RejectCompositeEntry {
+                                    parent_scope: ready.scope,
+                                    transition: ready.transition,
+                                    selected_indices: ready.selected_indices,
+                                    reason,
+                                },
+                            )
+                            .map(TickOutcome::Progressed)
+                            .map_err(|(fallback_err, _)| fallback_err)
+                        }
+                        Err((err, _)) => Err(err),
+                    }
+                }
+                Err(RuntimeError::Store(ref err))
+                    if Self::composite_rejection_reason_for_store_error(err).is_some() =>
+                {
+                    let reason = Self::composite_rejection_reason_for_store_error(err)
+                        .unwrap_or(CompositeEntryRejectionReason::RecordTooLarge);
+                    self.apply_coordinator_command(Command::RejectCompositeEntry {
+                        parent_scope: ready.scope,
+                        transition: ready.transition,
+                        selected_indices: ready.selected_indices,
+                        reason,
                     })
                     .map(TickOutcome::Progressed)
-                }),
+                }
+                Err(err) => Err(err),
+            },
             Err(KernelError::Context(ContextError::LimitExceeded)) => self
                 .apply_coordinator_command(Command::RejectCompositeEntry {
                     parent_scope: ready.scope,
                     transition: ready.transition,
                     selected_indices: ready.selected_indices,
-                    reason: symbiote_kernel::CompositeEntryRejectionReason::ContextLimitExceeded,
+                    reason: CompositeEntryRejectionReason::ContextLimitExceeded,
                 })
                 .map(TickOutcome::Progressed),
             Err(err) => Err(RuntimeError::Kernel(err)),
@@ -1628,7 +1721,7 @@ where
                 .intern_with_persist(extended, |id, ctx| context_sink.persist_context(id, ctx))
             {
                 Ok(inner) => inner.map_err(RuntimeError::Context)?,
-                Err(StoreError::RecordTooLarge { .. }) => {
+                Err(err) if err.is_permanent_record_error() => {
                     return Ok(Command::ReportFailure {
                         job: *job,
                         reason: FailureKind::ValidationRejected,
@@ -6317,6 +6410,238 @@ mod tests {
                 ));
                 assert_eq!(ctx_coord.view().admission_count(), 0);
                 assert_eq!(ctx_coord.tick(), Ok(TickOutcome::Idle));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        struct SelectiveTooLargeStore {
+            inner: InMemoryEventLogStore,
+            fail_accepted_success: bool,
+            fail_rejected: bool,
+        }
+
+        impl EventLogStore for SelectiveTooLargeStore {
+            fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+                self.inner.load_snapshot()
+            }
+
+            fn persist_accepted(
+                &mut self,
+                event: &symbiote_event_log::Accepted<Fact>,
+            ) -> Result<(), StoreError> {
+                if self.fail_accepted_success
+                    && matches!(event.payload(), Fact::JobSucceeded { .. })
+                {
+                    return Err(StoreError::RecordTooLarge { actual: 5_000_000, limit: 4_194_304 });
+                }
+                self.inner.persist_accepted(event)
+            }
+
+            fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
+                if self.fail_rejected {
+                    return Err(StoreError::RecordTooLarge { actual: 5_000_000, limit: 4_194_304 });
+                }
+                self.inner.persist_rejected(id, reason)
+            }
+        }
+
+        #[test]
+        fn record_too_large_fallback_reuses_event_id_and_restricts_to_accepted_success() {
+            let checked = (|| -> Option<()> {
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+
+                // 1. Accepted JobSucceeded RecordTooLarge falls back reusing the exact uncommitted EventId (2:2).
+                let mut coord = Coordinator::new(
+                    SelectiveTooLargeStore {
+                        inner: InMemoryEventLogStore::new(),
+                        fail_accepted_success: true,
+                        fail_rejected: false,
+                    },
+                    InMemoryPatternCatalog::new(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                drop(
+                    coord
+                        .start_session(
+                            SessionId::const_new::<1>(),
+                            wf.clone(),
+                            Context::empty(),
+                            tag,
+                        )
+                        .ok()?,
+                );
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                let started = coord.tick().ok()?;
+                assert!(
+                    matches!(started, TickOutcome::Progressed(ref acc) if acc.id() == EventId::try_new(2, 1).ok()?)
+                );
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: vec!["huge".to_owned()],
+                    expansion: None,
+                });
+                let fallback = coord.tick().ok()?;
+                assert!(matches!(
+                    fallback,
+                    TickOutcome::Progressed(ref acc)
+                        if acc.id() == EventId::try_new(2, 2).ok()?
+                            && matches!(
+                                acc.payload(),
+                                Fact::JobFailed { job, reason: FailureKind::ValidationRejected, .. }
+                                    if *job == j1
+                            )
+                ));
+
+                // 2. Refused ReportSuccess hitting RecordTooLarge on persist_rejected must NOT kill a Submitted job.
+                let mut ref_coord = Coordinator::new(
+                    SelectiveTooLargeStore {
+                        inner: InMemoryEventLogStore::new(),
+                        fail_accepted_success: false,
+                        fail_rejected: true,
+                    },
+                    InMemoryPatternCatalog::new(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                drop(
+                    ref_coord
+                        .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                assert_eq!(ref_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(ref_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                ref_coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: vec!["premature".to_owned()],
+                    expansion: None,
+                });
+                assert!(matches!(
+                    ref_coord.tick(),
+                    Err(RuntimeError::Store(StoreError::RecordTooLarge { .. }))
+                ));
+                assert_eq!(ref_coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Submitted));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn composite_entry_retires_cleanly_on_invalid_record_without_wedging() {
+            struct InvalidContextSink;
+
+            impl crate::event_store::ContextStoreSink<String> for InvalidContextSink {
+                fn persist_context(
+                    &mut self,
+                    _id: symbiote_context::ContextId,
+                    context: &Context<String>,
+                ) -> Result<(), StoreError> {
+                    if context.items().len() >= 4 {
+                        return Err(StoreError::InvalidRecord("non-round-trippable".to_owned()));
+                    }
+                    Ok(())
+                }
+            }
+
+            let checked = (|| -> Option<()> {
+                let tag = GuardTag::const_new::<1>();
+                let child = sequence(vec![CapabilityId::const_new::<9>()]).ok()?;
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let p3 = PlaceId::const_new::<3>();
+                let p4 = PlaceId::const_new::<4>();
+                let p5 = PlaceId::const_new::<5>();
+                let p6 = PlaceId::const_new::<6>();
+                let t1 = Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2, p3],
+                    CapabilityId::const_new::<1>(),
+                )
+                .ok()?;
+                let t2 = Transition::try_atomic(
+                    TransitionId::const_new::<2>(),
+                    vec![InputPort::dependency(p2, None)],
+                    vec![p4],
+                    CapabilityId::const_new::<2>(),
+                )
+                .ok()?;
+                let t3 = Transition::try_atomic(
+                    TransitionId::const_new::<3>(),
+                    vec![InputPort::dependency(p3, None)],
+                    vec![p5],
+                    CapabilityId::const_new::<3>(),
+                )
+                .ok()?;
+                let t4 = Transition::try_composite(
+                    TransitionId::const_new::<4>(),
+                    vec![InputPort::dependency(p4, None), InputPort::dependency(p5, None)],
+                    vec![p6],
+                    child,
+                )
+                .ok()?;
+                let wf = WorkflowNet::try_new(
+                    PetriNet::try_new(vec![p1, p2, p3, p4, p5, p6], vec![t1, t2, t3, t4]).ok()?,
+                    p1,
+                    p6,
+                    Vec::new(),
+                )
+                .ok()?;
+
+                let mut coord = Coordinator::with_context_sink(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::new(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                    InvalidContextSink,
+                );
+                let init = Context::try_new(vec!["root".to_owned()]).ok()?;
+                drop(coord.start_session(SessionId::const_new::<1>(), wf, init, tag).ok()?);
+                let mut saw_invalid_rejection = false;
+                for _ in 0..32 {
+                    match coord.tick().ok()? {
+                        TickOutcome::Progressed(acc) => {
+                            if let Fact::JobSubmitted { job, .. } = acc.payload() {
+                                let delta = format!("d-{}", job.as_u64());
+                                coord
+                                    .worker_mut()
+                                    .reports
+                                    .push_back(WorkerReport::Started { job: *job });
+                                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                                    job: *job,
+                                    outcome: tag,
+                                    context_delta: vec![delta],
+                                    expansion: None,
+                                });
+                            } else if matches!(
+                                acc.payload(),
+                                Fact::CompositeEntryRejected {
+                                    reason: CompositeEntryRejectionReason::InvalidRecord,
+                                    ..
+                                }
+                            ) {
+                                saw_invalid_rejection = true;
+                            }
+                        }
+                        TickOutcome::Idle => break,
+                        _ => {}
+                    }
+                }
+                assert!(saw_invalid_rejection);
+                assert_eq!(coord.tick(), Ok(TickOutcome::Idle));
                 Some(())
             })();
             assert_eq!(checked, Some(()));

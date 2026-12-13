@@ -139,10 +139,10 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
   Rule: Coordinator rejects overflowing composite joins once via RejectCompositeEntry without starving healthy paths
 
     @RT-14
-    Scenario: Overflowing composite join on a Terminal side-branch rejects cleanly and completes the main path
-      Given a WorkflowNet whose Terminal side-branch joins two branches exceeding MAX_CONTEXT_ITEMS into a Composite Transition alongside a healthy main path to exit
+    Scenario: Overflowing or unpersistable composite join on a Terminal side-branch rejects cleanly and completes the main path
+      Given a WorkflowNet whose Terminal side-branch joins two branches exceeding MAX_CONTEXT_ITEMS or durable store record limits into a Composite Transition alongside a healthy main path to exit
       When Coordinator::tick processes the ready Composite Transition
-      Then Coordinator emits Command::RejectCompositeEntry with CompositeEntryRejectionReason::ContextLimitExceeded once
+      Then Coordinator emits Command::RejectCompositeEntry with CompositeEntryRejectionReason::ContextLimitExceeded, RecordTooLarge, or InvalidRecord once
       And the overflowing input Tokens are consumed without creating a child ScopeInstance or refusing an EventId
       And the healthy main path executes to TickOutcome::Completed both at root and nested inside a composite ScopeInstance with replay parity
       And when Coordinator::recover receives a ContextStore missing a referenced ContextId, recovery fails closed with RuntimeError::IncompleteContextRecovery

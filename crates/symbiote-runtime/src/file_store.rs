@@ -238,13 +238,6 @@ impl FileEventLogStore {
         Ok(())
     }
 
-    fn persist_line(&mut self, value: &EventLogLineRef<'_>) -> Result<(), StoreError> {
-        let line = encode_jsonl_line(value, self.max_line_bytes)?;
-        self.append_with_op(line.len(), |file| {
-            file.write_all(&line).and_then(|()| file.sync_data())
-        })
-    }
-
     fn append_with_op(
         &mut self,
         expected_len: usize,
@@ -365,16 +358,19 @@ impl EventLogStore for FileEventLogStore {
         if self.causal_log.contains_rejected(id) {
             return Ok(());
         }
+        let (bounded_reason, line) = encode_rejected_line_bounded(id, reason, self.max_line_bytes)?;
         let next_reason_bytes = check_rejected_bounds(
             self.rejected.len(),
             self.rejected_reason_bytes,
-            reason.len(),
+            bounded_reason.len(),
             self.max_rejected_events,
             self.max_rejected_reason_bytes,
         )?;
-        self.persist_line(&EventLogLineRef::Rejected { id, reason })?;
+        self.append_with_op(line.len(), |file| {
+            file.write_all(&line).and_then(|()| file.sync_data())
+        })?;
         let _ = self.causal_log.record_rejected(id);
-        self.rejected.push((id, reason.to_owned()));
+        self.rejected.push((id, bounded_reason));
         self.rejected_reason_bytes = next_reason_bytes;
         Ok(())
     }
@@ -465,11 +461,7 @@ fn collect_missing_dir_chain(dir: &Path) -> (Vec<PathBuf>, Option<PathBuf>) {
     (missing, Some(current))
 }
 
-fn ensure_dir_durable_with<F>(
-    dir: &Path,
-    operation: &str,
-    mut sync_fn: F,
-) -> Result<(), StoreError>
+fn ensure_dir_durable_with<F>(dir: &Path, operation: &str, mut sync_fn: F) -> Result<(), StoreError>
 where
     F: FnMut(&Path) -> Result<(), StoreError>,
 {
@@ -713,7 +705,7 @@ fn json_nesting_depth(bytes: &[u8]) -> usize {
 fn check_json_nesting_depth(bytes: &[u8], max_depth: usize) -> Result<(), StoreError> {
     let depth = json_nesting_depth(bytes);
     if depth > max_depth {
-        return Err(StoreError::Backend(format!(
+        return Err(StoreError::InvalidRecord(format!(
             "serialized JSON nesting depth {depth} exceeds maximum {max_depth}"
         )));
     }
@@ -724,14 +716,56 @@ fn encode_jsonl_line<T: serde::Serialize>(
     value: &T,
     max_line_bytes: usize,
 ) -> Result<Vec<u8>, StoreError> {
-    let mut bytes = serde_json::to_vec(value)
-        .map_err(|err| StoreError::Backend(format!("failed to serialize event log line: {err}")))?;
+    let mut bytes = serde_json::to_vec(value).map_err(|err| {
+        StoreError::InvalidRecord(format!("failed to serialize event log line: {err}"))
+    })?;
     bytes.push(b'\n');
     if bytes.len() > max_line_bytes {
         return Err(StoreError::RecordTooLarge { actual: bytes.len(), limit: max_line_bytes });
     }
     check_json_nesting_depth(&bytes, MAX_JSON_NESTING_DEPTH)?;
     Ok(bytes)
+}
+
+fn encode_rejected_line_bounded(
+    id: EventId,
+    reason: &str,
+    max_line_bytes: usize,
+) -> Result<(String, Vec<u8>), StoreError> {
+    match encode_jsonl_line(&EventLogLineRef::Rejected { id, reason }, max_line_bytes) {
+        Ok(line) => Ok((reason.to_owned(), line)),
+        Err(StoreError::RecordTooLarge { .. }) if !reason.is_empty() => {
+            let empty_line =
+                encode_jsonl_line(&EventLogLineRef::Rejected { id, reason: "" }, max_line_bytes)?;
+            let mut low = 0usize;
+            let mut high = reason.len();
+            let mut best_end = 0usize;
+            let mut best_line = empty_line;
+            while low < high {
+                let mid = low + (high - low).div_ceil(2);
+                let cut = reason.floor_char_boundary(mid);
+                if cut == low {
+                    break;
+                }
+                match encode_jsonl_line(
+                    &EventLogLineRef::Rejected { id, reason: &reason[..cut] },
+                    max_line_bytes,
+                ) {
+                    Ok(line) => {
+                        best_end = cut;
+                        best_line = line;
+                        low = cut;
+                    }
+                    Err(StoreError::RecordTooLarge { .. }) => {
+                        high = cut.saturating_sub(1);
+                    }
+                    Err(other) => return Err(other),
+                }
+            }
+            Ok((reason[..best_end].to_owned(), best_line))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -811,8 +845,9 @@ fn encode_context_snapshot<T: serde::Serialize>(
     snapshot: &T,
     max_bytes: usize,
 ) -> Result<Vec<u8>, StoreError> {
-    let bytes = serde_json::to_vec(snapshot)
-        .map_err(|err| StoreError::Backend(format!("failed to serialize context store: {err}")))?;
+    let bytes = serde_json::to_vec(snapshot).map_err(|err| {
+        StoreError::InvalidRecord(format!("failed to serialize context store: {err}"))
+    })?;
     if bytes.len() > max_bytes {
         return Err(StoreError::RecordTooLarge { actual: bytes.len(), limit: max_bytes });
     }
@@ -1312,13 +1347,13 @@ impl<Item: Clone + Eq + serde::Serialize + serde::de::DeserializeOwned> ContextS
             Ok(ContextLogLine::Entry { id: decoded_id, context: decoded_ctx })
                 if decoded_id == id && decoded_ctx == *context => {}
             Ok(_) => {
-                return Err(StoreError::Backend(format!(
+                return Err(StoreError::InvalidRecord(format!(
                     "context entry {id} failed round-trip decode equality in `{}`",
                     self.path.display()
                 )));
             }
             Err(err) => {
-                return Err(StoreError::Backend(format!(
+                return Err(StoreError::InvalidRecord(format!(
                     "context entry {id} is not readable by context log decoder in `{}`: {err}",
                     self.path.display()
                 )));
@@ -1805,7 +1840,7 @@ mod tests {
         write_temp_and_rename,
     };
     use crate::domain::LogTailHealth;
-use crate::event_store::{ContextStoreSink, EventLogSnapshot, EventLogStore, StoreError};
+    use crate::event_store::{ContextStoreSink, EventLogSnapshot, EventLogStore, StoreError};
 
     static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
     const MAX_TEMP_DIR_ATTEMPTS: usize = 64;
@@ -2168,7 +2203,7 @@ use crate::event_store::{ContextStoreSink, EventLogSnapshot, EventLogStore, Stor
 
                 // Encoder errors (failing Serialize + size cap).
                 let bad_enc = encode_jsonl_line(&FailingSerialize, 1024);
-                assert!(matches!(bad_enc, Err(StoreError::Backend(_))));
+                assert!(matches!(bad_enc, Err(StoreError::InvalidRecord(_))));
                 assert_eq!(
                     encode_jsonl_line(&"0123456789", 4),
                     Err(StoreError::RecordTooLarge { actual: 13, limit: 4 })
@@ -2426,11 +2461,11 @@ use crate::event_store::{ContextStoreSink, EventLogSnapshot, EventLogStore, Stor
                 }
                 assert!(matches!(
                     encode_jsonl_line(&deep, 64 * 1024),
-                    Err(StoreError::Backend(msg)) if msg.contains("nesting depth")
+                    Err(StoreError::InvalidRecord(msg)) if msg.contains("nesting depth")
                 ));
                 assert!(matches!(
                     encode_context_snapshot(&deep, 64 * 1024),
-                    Err(StoreError::Backend(msg)) if msg.contains("nesting depth")
+                    Err(StoreError::InvalidRecord(msg)) if msg.contains("nesting depth")
                 ));
                 // Escaped braces inside strings do not count toward JSON container nesting depth.
                 let escaped_braces = format!("\"\\{{{}}}\"", "[".repeat(120));
@@ -2688,7 +2723,7 @@ use crate::event_store::{ContextStoreSink, EventLogSnapshot, EventLogStore, Stor
                 // Encoder errors: failing Serialize and byte limit.
                 assert!(matches!(
                     encode_context_snapshot(&FailingSerialize, 1024),
-                    Err(StoreError::Backend(_))
+                    Err(StoreError::InvalidRecord(_))
                 ));
                 assert!(matches!(
                     encode_context_snapshot(&"0123456789", 4),
@@ -3117,7 +3152,7 @@ use crate::event_store::{ContextStoreSink, EventLogSnapshot, EventLogStore, Stor
                 let bad_ctx = Context::try_new(vec![FailSerializeItem]).ok()?;
                 assert!(matches!(
                     bad_log.persist_context(id1, &bad_ctx),
-                    Err(StoreError::Backend(msg)) if msg.contains("serialize")
+                    Err(StoreError::InvalidRecord(msg)) if msg.contains("serialize")
                 ));
                 assert_eq!(bad_log.len(), 0);
                 drop(bad_log);
@@ -3238,7 +3273,7 @@ use crate::event_store::{ContextStoreSink, EventLogSnapshot, EventLogStore, Stor
                 let lossy = Context::try_new(vec![Some(())]).ok()?;
                 assert!(matches!(
                     opt_log.persist_context(id1, &lossy),
-                    Err(StoreError::Backend(msg)) if msg.contains("round-trip decode equality")
+                    Err(StoreError::InvalidRecord(msg)) if msg.contains("round-trip decode equality")
                 ));
                 assert!(opt_log.is_empty());
                 assert_eq!(fs::metadata(opt_log.path()).ok()?.len(), 0);
@@ -3389,7 +3424,8 @@ use crate::event_store::{ContextStoreSink, EventLogSnapshot, EventLogStore, Stor
                 assert_eq!(ev_health, LogTailHealth::TornTrailingLine);
                 assert_eq!(partial_snap.accepted, vec![ev1.clone(), ev2.clone()]);
                 assert_eq!(partial_snap.rejected, vec![rej_id]);
-                let (partial_ctx, ctx_health) = ro.load_readonly_contexts_with_health::<String>().ok()?;
+                let (partial_ctx, ctx_health) =
+                    ro.load_readonly_contexts_with_health::<String>().ok()?;
                 assert_eq!(ctx_health, LogTailHealth::TornTrailingLine);
                 assert_eq!(partial_ctx.get(id1), Some(&c1));
 
@@ -3525,6 +3561,29 @@ use crate::event_store::{ContextStoreSink, EventLogSnapshot, EventLogStore, Stor
         }
 
         #[test]
+        fn persist_rejected_truncates_oversized_reason_when_envelope_fits() {
+            let checked = (|| -> Option<()> {
+                let dir = TempSessionDir::new("rej-trunc").ok()?;
+                let mut trunc_store = FileEventLogStore::open(dir.path()).ok()?;
+                trunc_store.max_line_bytes = 96;
+                let long_rej_id = EventId::try_new(9, 1).ok()?;
+                let long_reason = "r".repeat(512);
+                assert_eq!(trunc_store.persist_rejected(long_rej_id, &long_reason), Ok(()));
+                assert!(
+                    trunc_store
+                        .rejected_reasons()
+                        .iter()
+                        .any(|(id, r)| *id == long_rej_id && r.len() < 96)
+                );
+                drop(trunc_store);
+                let reopened_trunc = FileEventLogStore::open(dir.path()).ok()?;
+                assert!(reopened_trunc.rejected_reasons().iter().any(|(id, _)| *id == long_rej_id));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
         fn ensure_dir_durable_syncs_created_directories_and_preexisting_parent() {
             let checked = (|| -> Option<()> {
                 let sandbox = TempSessionDir::new("parent-sync").ok()?;
@@ -3562,7 +3621,9 @@ use crate::event_store::{ContextStoreSink, EventLogSnapshot, EventLogStore, Stor
                 let fail_res =
                     super::super::ensure_dir_durable_with(&nested_fail, "create test dir", |p| {
                         if p == sandbox.parent_path() {
-                            return Err(StoreError::Backend("simulated parent sync error".to_owned()));
+                            return Err(StoreError::Backend(
+                                "simulated parent sync error".to_owned(),
+                            ));
                         }
                         Ok(())
                     });
