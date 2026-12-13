@@ -155,13 +155,13 @@ verin::verus! {
                     && edges >= tasks - leaves
                     && max_out_degree - 1 <= edges - (tasks - leaves)
                     && (edges - 1) / (max_out_degree as int) < tasks - leaves
-                    && (edges as int) <= (tasks as int) * ((tasks - 1) as int) / 2
-                        - if (roots as int) + (leaves as int) <= (tasks as int) {
-                            (roots as int) * ((roots - 1) as int) / 2
-                                + (leaves as int) * ((leaves - 1) as int) / 2
-                        } else {
-                            0
-                        }
+                    && (edges as int) <= if (roots as int) + (leaves as int) <= (tasks as int) {
+                        (tasks as int) * ((tasks - 1) as int) / 2
+                            - (roots as int) * ((roots - 1) as int) / 2
+                            - (leaves as int) * ((leaves - 1) as int) / 2
+                    } else {
+                        ((tasks - leaves) as int) * ((tasks - roots) as int)
+                    }
             }
         }
 
@@ -239,14 +239,23 @@ verin::verus! {
                                 1 <= r as int,
                                 1 <= l as int,
                                 (r as int) + (l as int) <= t as int;
+                    } else {
+                        assert(((t - l) as int) * ((t - r) as int) <= u128::MAX as int)
+                            by (nonlinear_arith)
+                            requires
+                                1 <= r as int,
+                                (r as int) < (t as int),
+                                1 <= l as int,
+                                (l as int) < (t as int),
+                                t as int <= u64::MAX as int;
                     }
                 }
-                let excluded = if r + l <= t {
-                    r * (r - 1) / 2 + l * (l - 1) / 2
+                let max_edges = if r + l <= t {
+                    t * (t - 1) / 2 - r * (r - 1) / 2 - l * (l - 1) / 2
                 } else {
-                    0
+                    (t - l) * (t - r)
                 };
-                (edges as u128) <= t * (t - 1) / 2 - excluded
+                (edges as u128) <= max_edges
             } else {
                 false
             }
@@ -1273,12 +1282,16 @@ mod tests {
                 (20, 191, 1, 1, 19, 19),
                 (20, 255, 1, 1, 19, 19),
                 (64, 2017, 1, 1, 63, 63),
-                // Exceeding root/leaf-refined simple-DAG bounds.
+                // Exceeding root/leaf-refined simple-DAG bounds (including roots + leaves > tasks).
                 (4, 3, 1, 3, 3, 3),
                 (4, 3, 3, 1, 3, 3),
                 (4, 2, 3, 3, 2, 2),
                 (4, 2, 3, 3, 1, 1),
                 (5, 9, 2, 2, 3, 3),
+                (3, 2, 2, 2, 1, 1),
+                (4, 3, 3, 2, 2, 2),
+                (5, 3, 4, 3, 2, 1),
+                (6, 5, 4, 4, 2, 2),
                 // Exceeding degree-excess bounds `max_deg - 1 <= edges - (tasks - roots|leaves)`.
                 (3, 2, 1, 1, 2, 1),
                 (3, 2, 1, 1, 1, 2),
@@ -1311,6 +1324,10 @@ mod tests {
             // Valid tight root/leaf-refined shapes: `roots + leaves <= tasks` and `roots + leaves > tasks`.
             assert!(PlanTopology::try_new(5, 8, 2, 2, 3, 3).is_ok());
             assert!(PlanTopology::try_new(4, 1, 3, 3, 1, 1).is_ok());
+            assert!(PlanTopology::try_new(3, 1, 2, 2, 1, 1).is_ok());
+            assert!(PlanTopology::try_new(4, 2, 3, 2, 2, 1).is_ok());
+            assert!(PlanTopology::try_new(5, 2, 4, 3, 2, 1).is_ok());
+            assert!(PlanTopology::try_new(6, 4, 4, 4, 2, 2).is_ok());
         }
     }
 
