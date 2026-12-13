@@ -578,60 +578,67 @@ mod tests {
     mod compiled_budget {
         use super::*;
 
-        #[test]
-        fn accepts_budgets_with_at_least_one_task_and_rejects_missing_task() {
-            for (places, transitions, fork, join) in
-                [(2, 1, 0, 0), (2, 2, 1, 0), (2, 2, 0, 1), (2, 3, 1, 1), (256, 256, 1, 1)]
-            {
-                let budget = CompiledBudget::try_new(places, transitions, fork, join);
-                assert_eq!(
-                    budget.map(|b| (
-                        *b.places(),
-                        *b.transitions(),
-                        *b.fork_transitions(),
-                        *b.join_transitions(),
-                        b.has_fork(),
-                        b.has_join(),
-                    )),
-                    Ok((places, transitions, fork, join, fork == 1, join == 1))
-                );
-            }
+        mod try_new {
+            use super::*;
 
-            for (places, transitions, fork, join) in
-                [(2, 1, 1, 0), (2, 1, 0, 1), (2, 1, 1, 1), (2, 2, 1, 1)]
-            {
-                assert_eq!(
-                    CompiledBudget::try_new(places, transitions, fork, join),
-                    Err(CompiledBudgetError::MissingTask)
-                );
-            }
-
-            assert!(CompiledBudget::try_new(1, 1, 0, 0).is_err());
-            assert!(CompiledBudget::try_new(257, 1, 0, 0).is_err());
-            assert!(CompiledBudget::try_new(2, 0, 0, 0).is_err());
-            assert!(CompiledBudget::try_new(2, 257, 0, 0).is_err());
-            assert!(CompiledBudget::try_new(2, 4, 2, 0).is_err());
-            assert!(CompiledBudget::try_new(2, 4, 0, 2).is_err());
-        }
-
-        #[cfg(feature = "serde")]
-        #[test]
-        fn serde_round_trips_valid_budgets_and_rejects_missing_task() {
-            let valid = CompiledBudget::try_new(6, 4, 1, 1);
-            assert!(valid.is_ok());
-            if let Ok(budget) = valid {
-                let encoded = serde_json::to_string(&budget);
-                assert!(encoded.is_ok());
-                if let Ok(json) = encoded {
-                    assert_eq!(serde_json::from_str::<CompiledBudget>(&json).ok(), Some(budget));
+            #[test]
+            fn accepts_budgets_with_at_least_one_task_and_rejects_missing_task() {
+                for (places, transitions, fork, join) in
+                    [(2, 1, 0, 0), (2, 2, 1, 0), (2, 2, 0, 1), (2, 3, 1, 1), (256, 256, 1, 1)]
+                {
+                    let budget = CompiledBudget::try_new(places, transitions, fork, join);
+                    assert_eq!(
+                        budget.map(|b| (
+                            *b.places(),
+                            *b.transitions(),
+                            *b.fork_transitions(),
+                            *b.join_transitions(),
+                            b.has_fork(),
+                            b.has_join(),
+                        )),
+                        Ok((places, transitions, fork, join, fork == 1, join == 1))
+                    );
                 }
+
+                for (places, transitions, fork, join) in
+                    [(2, 1, 1, 0), (2, 1, 0, 1), (2, 1, 1, 1), (2, 2, 1, 1)]
+                {
+                    assert_eq!(
+                        CompiledBudget::try_new(places, transitions, fork, join),
+                        Err(CompiledBudgetError::MissingTask)
+                    );
+                }
+
+                assert!(CompiledBudget::try_new(1, 1, 0, 0).is_err());
+                assert!(CompiledBudget::try_new(257, 1, 0, 0).is_err());
+                assert!(CompiledBudget::try_new(2, 0, 0, 0).is_err());
+                assert!(CompiledBudget::try_new(2, 257, 0, 0).is_err());
+                assert!(CompiledBudget::try_new(2, 4, 2, 0).is_err());
+                assert!(CompiledBudget::try_new(2, 4, 0, 2).is_err());
             }
 
-            for (transitions, fork, join) in [(1, 1, 0), (1, 0, 1), (1, 1, 1), (2, 1, 1)] {
-                let raw = alloc::format!(
-                    r#"{{"places":2,"transitions":{transitions},"fork_transitions":{fork},"join_transitions":{join}}}"#
-                );
-                assert!(serde_json::from_str::<CompiledBudget>(&raw).is_err());
+            #[cfg(feature = "serde")]
+            #[test]
+            fn serde_round_trips_valid_budgets_and_rejects_missing_task() {
+                let valid = CompiledBudget::try_new(6, 4, 1, 1);
+                assert!(valid.is_ok());
+                if let Ok(budget) = valid {
+                    let encoded = serde_json::to_string(&budget);
+                    assert!(encoded.is_ok());
+                    if let Ok(json) = encoded {
+                        assert_eq!(
+                            serde_json::from_str::<CompiledBudget>(&json).ok(),
+                            Some(budget)
+                        );
+                    }
+                }
+
+                for (transitions, fork, join) in [(1, 1, 0), (1, 0, 1), (1, 1, 1), (2, 1, 1)] {
+                    let raw = alloc::format!(
+                        r#"{{"places":2,"transitions":{transitions},"fork_transitions":{fork},"join_transitions":{join}}}"#
+                    );
+                    assert!(serde_json::from_str::<CompiledBudget>(&raw).is_err());
+                }
             }
         }
     }
@@ -791,23 +798,27 @@ mod proptests {
     mod compiled_budget {
         use super::*;
 
-        proptest! {
-            #[test]
-            fn try_new_matches_bounds_and_requires_task_transition(
-                places in 0usize..=260,
-                transitions in 0usize..=260,
-                fork in 0usize..=3,
-                join in 0usize..=3,
-            ) {
-                let fields_ok = (2..=256).contains(&places)
-                    && (1..=256).contains(&transitions)
-                    && fork <= 1
-                    && join <= 1;
-                let expected_ok = fields_ok && fork + join < transitions;
-                let res = CompiledBudget::try_new(places, transitions, fork, join);
-                prop_assert_eq!(res.is_ok(), expected_ok);
-                if fields_ok && !expected_ok {
-                    prop_assert_eq!(res, Err(CompiledBudgetError::MissingTask));
+        mod try_new {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_bounds_and_requires_task_transition(
+                    places in 0usize..=260,
+                    transitions in 0usize..=260,
+                    fork in 0usize..=3,
+                    join in 0usize..=3,
+                ) {
+                    let fields_ok = (2..=256).contains(&places)
+                        && (1..=256).contains(&transitions)
+                        && fork <= 1
+                        && join <= 1;
+                    let expected_ok = fields_ok && fork + join < transitions;
+                    let res = CompiledBudget::try_new(places, transitions, fork, join);
+                    prop_assert_eq!(res.is_ok(), expected_ok);
+                    if fields_ok && !expected_ok {
+                        prop_assert_eq!(res, Err(CompiledBudgetError::MissingTask));
+                    }
                 }
             }
         }
