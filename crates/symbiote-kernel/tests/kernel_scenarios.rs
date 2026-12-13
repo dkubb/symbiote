@@ -1327,7 +1327,7 @@ fn kernel_06_cooperative_cancel_race_and_observed_no_success() -> TestResult {
     );
 
     assert_eq!(
-        d.reject(Command::AcknowledgeCancel { job: j1 })?,
+        d.reject(Command::AcknowledgeCancel { job: j1, cancel_event: None })?,
         Refusal::DomainRejected(KernelError::CancelNotRequested(j1))
     );
     let cancel_req_j1 = d.ok(Command::RequestCancel { job: j1 })?.id();
@@ -1347,7 +1347,7 @@ fn kernel_06_cooperative_cancel_race_and_observed_no_success() -> TestResult {
     assert_eq!(d.state.view().job(j1).map(|j| j.phase), Some(JobPhase::Succeeded));
     assert_eq!(d.state.view().admission_count(), 1);
 
-    let ack_ev = d.ok(Command::AcknowledgeCancel { job: j2 })?;
+    let ack_ev = d.ok(Command::AcknowledgeCancel { job: j2, cancel_event: None })?;
     assert_eq!(ack_ev.payload().causes(), &[cancel_req_j2]);
     let ack_ev = ack_ev.id();
     assert_eq!(d.state.view().job(j2).map(|j| j.phase), Some(JobPhase::CancelObserved));
@@ -1421,7 +1421,7 @@ fn kernel_06_submitted_cancel_links_job_running_for_causal_replay() -> TestResul
     let running = d.ok(Command::MarkRunning { job: j1 })?;
     assert_eq!(running.payload().causes(), &[cancel_req.id()]);
 
-    let ack = d.ok(Command::AcknowledgeCancel { job: j1 })?;
+    let ack = d.ok(Command::AcknowledgeCancel { job: j1, cancel_event: None })?;
     assert_eq!(ack.payload().causes(), &[cancel_req.id(), running.id()]);
     d.ok(Command::ReportFailure { job: j1, reason: FailureKind::Cancelled })?;
 
@@ -1596,7 +1596,7 @@ fn kernel_07_running_mark_in_doubt_and_cancel_observed_forbids_in_doubt() -> Tes
     cancel_driver.ok(Command::SubmitJob { job: j1, deadline_epoch_ms: None })?;
     cancel_driver.ok(Command::MarkRunning { job: j1 })?;
     cancel_driver.ok(Command::RequestCancel { job: j1 })?;
-    cancel_driver.ok(Command::AcknowledgeCancel { job: j1 })?;
+    cancel_driver.ok(Command::AcknowledgeCancel { job: j1, cancel_event: None })?;
     assert_eq!(
         cancel_driver.reject(Command::MarkInDoubt { job: j1 })?,
         Refusal::DomainRejected(KernelError::InvalidPhaseTransition {
@@ -1625,7 +1625,7 @@ fn kernel_07_unknown_job_and_phase_rejections() -> TestResult {
         },
         Command::RetryJob { superseded: unknown, replacement: j0, evidence_event: ev(1, 1)? },
         Command::RequestCancel { job: unknown },
-        Command::AcknowledgeCancel { job: unknown },
+        Command::AcknowledgeCancel { job: unknown, cancel_event: None },
         Command::ReportSuccess {
             job: unknown,
             outcome: tag,
@@ -1659,7 +1659,7 @@ fn kernel_07_unknown_job_and_phase_rejections() -> TestResult {
         })
     );
     assert_eq!(
-        d.reject(Command::AcknowledgeCancel { job: j0 })?,
+        d.reject(Command::AcknowledgeCancel { job: j0, cancel_event: None })?,
         Refusal::DomainRejected(KernelError::InvalidPhaseTransition {
             job: j0,
             phase: JobPhase::Created,
@@ -1840,7 +1840,7 @@ fn kernel_09_full_replay_equivalence() -> TestResult {
     d.ok(Command::MarkInDoubt { job: j5 })?;
     d.ok(Command::ReconcileRunning { job: j5 })?;
     d.ok(Command::RequestCancel { job: j5 })?;
-    d.ok(Command::AcknowledgeCancel { job: j5 })?;
+    d.ok(Command::AcknowledgeCancel { job: j5, cancel_event: None })?;
     d.ok(Command::ReportFailure { job: j5, reason: FailureKind::TimedOut })?;
 
     let replayed = ExecutionState::replay(d.state.event_log().accepted())?;
@@ -4370,7 +4370,7 @@ fn kernel_18_cancel_requested_forbids_retry_and_preserves_reconcile_cancel() -> 
         d.state.view().job(j1).map(|r| (r.phase, r.cancel_requested)),
         Some((JobPhase::Running, true))
     );
-    d.ok(Command::AcknowledgeCancel { job: j1 })?;
+    d.ok(Command::AcknowledgeCancel { job: j1, cancel_event: None })?;
     d.ok(Command::ReportFailure { job: j1, reason: FailureKind::Cancelled })?;
     assert_eq!(d.state.view().job(j1).map(|r| r.phase), Some(JobPhase::Cancelled));
     assert_eq!(d.state.view().admission_count(), 0);

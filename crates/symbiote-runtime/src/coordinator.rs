@@ -2,7 +2,7 @@
 
 use core::fmt;
 use core::hash::{Hash, Hasher};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use symbiote_atlas::PatternCatalog;
 use symbiote_context::{Context, ContextError, ContextId, ContextStore};
@@ -824,7 +824,7 @@ where
         verify_or_bind_worker(&mut self.worker, self.session_binding)?;
         self.ensure_direct_command_ready()?;
         self.apply_coordinator_command(Command::RequestCancel { job })
-            .inspect(|_| self.worker.send_cancel(job))
+            .inspect(|accepted| self.worker.send_cancel_with_token(job, accepted.id()))
     }
 
     /// Mark an unowned `Submitted` or `Running` `Job` as `InDoubt`, persisting [`Fact::JobInDoubt`].
@@ -1108,6 +1108,7 @@ where
                 &self.catalog,
                 &mut self.contexts,
                 &mut self.context_sink,
+                self.worker.requires_cancel_token(),
                 report,
             )?;
             return self.admit_pending_worker_command(report_job, command);
@@ -1464,8 +1465,8 @@ fn collect_recovered_active_jobs(view: ExecutionView<'_>) -> BTreeSet<JobId> {
     active
 }
 
-fn collect_outstanding_cancel_jobs(view: ExecutionView<'_>) -> BTreeSet<JobId> {
-    let mut pending_cancels = BTreeSet::new();
+fn collect_outstanding_cancel_jobs(view: ExecutionView<'_>) -> BTreeMap<JobId, EventId> {
+    let mut pending_cancels = BTreeMap::new();
     for accepted in view.event_log().accepted() {
         if let Fact::CancelRequested { job, .. } = accepted.payload()
             && view.job(*job).is_some_and(|rec| {
@@ -1479,7 +1480,7 @@ fn collect_outstanding_cancel_jobs(view: ExecutionView<'_>) -> BTreeSet<JobId> {
                     )
             })
         {
-            let _ = pending_cancels.insert(*job);
+            let _ = pending_cancels.insert(*job, accepted.id());
         }
     }
     pending_cancels
@@ -1489,8 +1490,8 @@ fn redeliver_outstanding_cancels<Item, W: WorkerPort<Item>>(
     view: ExecutionView<'_>,
     worker: &mut W,
 ) {
-    for job in collect_outstanding_cancel_jobs(view) {
-        worker.send_cancel(job);
+    for (job, cancel_event) in collect_outstanding_cancel_jobs(view) {
+        worker.send_cancel_with_token(job, cancel_event);
     }
 }
 
@@ -1573,14 +1574,22 @@ fn is_unacknowledged_report_already_persisted<
     persisted: &PersistedState<S>,
     catalog: &P,
     contexts: &ContextStore<Item>,
+    requires_cancel_token: bool,
     report: &WorkerReport<Item>,
 ) -> bool {
     let view = persisted.view();
     let accepted = view.event_log().accepted();
     match report {
-        WorkerReport::CancelAcknowledged { job } => accepted
-            .iter()
-            .any(|ev| matches!(ev.payload(), Fact::CancelAcknowledged { job: j, .. } if j == job)),
+        WorkerReport::CancelAcknowledged { job } => !requires_cancel_token
+            && accepted.iter().any(
+                |ev| matches!(ev.payload(), Fact::CancelAcknowledged { job: j, .. } if j == job),
+            ),
+        WorkerReport::CancelAcknowledgedWithToken { job, cancel_event } => view
+            .cancel_requested_event(*job)
+            == Some(*cancel_event)
+            && accepted.iter().any(
+                |ev| matches!(ev.payload(), Fact::CancelAcknowledged { job: j, .. } if j == job),
+            ),
         WorkerReport::Succeeded { job, outcome, context_delta, expansion } => {
             accepted.iter().enumerate().any(|(idx, ev)| match ev.payload() {
                 Fact::JobSucceeded {
@@ -1686,7 +1695,13 @@ fn reconcile_persisted_unacknowledged_report<
     let Some(report) = worker.unacknowledged_report() else {
         return false;
     };
-    if is_unacknowledged_report_already_persisted(persisted, catalog, contexts, &report) {
+    if is_unacknowledged_report_already_persisted(
+        persisted,
+        catalog,
+        contexts,
+        worker.requires_cancel_token(),
+        &report,
+    ) {
         worker.acknowledge_report(report.job_id());
         return false;
     }
@@ -1978,6 +1993,7 @@ fn translate_worker_report<Item, S, P, C>(
     catalog: &P,
     contexts: &mut ContextStore<Item>,
     context_sink: &mut C,
+    requires_cancel_token: bool,
     report: &WorkerReport<Item>,
 ) -> Result<Command, RuntimeError>
 where
@@ -1992,7 +2008,23 @@ where
         WorkerReport::RetryEvidence { job, evidence } => {
             Ok(Command::RecordRetryEvidence { job: *job, evidence: *evidence })
         }
-        WorkerReport::CancelAcknowledged { job } => Ok(Command::AcknowledgeCancel { job: *job }),
+        WorkerReport::CancelAcknowledged { job } => {
+            if requires_cancel_token
+                && persisted
+                    .view()
+                    .job(*job)
+                    .is_some_and(|rec| rec.phase == JobPhase::Running && rec.cancel_requested)
+            {
+                // Uncorrelated CancelAcknowledged from a token-enforcing worker must be refused
+                // cleanly via the kernel without transitioning Running -> CancelObserved.
+                Ok(Command::MarkRunning { job: *job })
+            } else {
+                Ok(Command::AcknowledgeCancel { job: *job, cancel_event: None })
+            }
+        }
+        WorkerReport::CancelAcknowledgedWithToken { job, cancel_event } => {
+            Ok(Command::AcknowledgeCancel { job: *job, cancel_event: Some(*cancel_event) })
+        }
         WorkerReport::Failed { job, reason } => {
             if persisted.view().job(*job).is_some_and(|rec| rec.phase == JobPhase::Created) {
                 // Workers only observe admitted Jobs; route premature Created failures
@@ -7079,6 +7111,150 @@ mod tests {
                         uncancelled_rec.resolve_in_doubt_cancelled(j1),
                         Err(RuntimeError::Kernel(KernelError::CancelNotRequested(j1)))
                     );
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod cancel_correlation {
+            use super::*;
+
+            #[derive(Default, Clone)]
+            struct TokenCancelWorker {
+                inner: DurableMockWorker,
+                cancel_tokens: Vec<(JobId, EventId)>,
+            }
+
+            impl WorkerPort<String> for TokenCancelWorker {
+                fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+                    self.inner.dispatch(job)
+                }
+
+                fn send_cancel(&mut self, job: JobId) {
+                    self.inner.send_cancel(job);
+                }
+
+                fn send_cancel_with_token(&mut self, job: JobId, cancel_event: EventId) {
+                    self.cancel_tokens.push((job, cancel_event));
+                    self.inner.send_cancel(job);
+                }
+
+                fn requires_cancel_token(&self) -> bool {
+                    true
+                }
+
+                fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+                    self.inner.poll_report()
+                }
+
+                fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+                    self.inner.poll_durable_report()
+                }
+
+                fn acknowledge_report(&mut self, job: JobId) {
+                    self.inner.acknowledge_report(job);
+                }
+
+                fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+                    self.inner.unacknowledged_report()
+                }
+
+                fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+                    self.inner.job_ownership(job)
+                }
+
+                fn session_binding(&self) -> Option<SessionBinding> {
+                    self.inner.session_binding()
+                }
+
+                fn retention_state(&self) -> crate::domain::WorkerRetentionState {
+                    self.inner.retention_state()
+                }
+
+                fn bind_session(
+                    &mut self,
+                    binding: SessionBinding,
+                ) -> Result<(), WorkerSessionError> {
+                    self.inner.bind_session(binding)
+                }
+            }
+
+            #[test]
+            fn rejects_mismatched_and_uncorrelated_cancel_acks_without_wedging_job() {
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let tag = GuardTag::const_new::<1>();
+                    let j1 = JobId::const_new::<1>();
+                    let mut coord = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::new(),
+                        TokenCancelWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::<String>::new(),
+                    );
+                    drop(
+                        coord
+                            .start_session(SessionId::const_new::<87>(), wf, Context::empty(), tag)
+                            .ok()?,
+                    );
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    coord.worker_mut().inner.reports.push_back(WorkerReport::Started { job: j1 });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                    let cancel_ev = coord.request_cancel(j1).ok()?.id();
+                    assert_eq!(coord.worker().cancel_tokens, vec![(j1, cancel_ev)]);
+
+                    // 1. Bare uncorrelated CancelAcknowledged is refused and does NOT wedge j1.
+                    coord
+                        .worker_mut()
+                        .inner
+                        .reports
+                        .push_back(WorkerReport::CancelAcknowledged { job: j1 });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                    assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+
+                    // 2. Wrong cancel_event token is refused with CancelRequestMismatch.
+                    let wrong_ev = EventId::try_new(1, 1).ok()?;
+                    coord.worker_mut().inner.reports.push_back(
+                        WorkerReport::CancelAcknowledgedWithToken {
+                            job: j1,
+                            cancel_event: wrong_ev,
+                        },
+                    );
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                    assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+
+                    // 3. Matching token transitions Running -> CancelObserved, and recovery
+                    //    reconciles an unacknowledged matching token idempotently while
+                    //    redelivering the exact cancel_event token.
+                    let matching = WorkerReport::CancelAcknowledgedWithToken {
+                        job: j1,
+                        cancel_event: cancel_ev,
+                    };
+                    coord.worker_mut().inner.reports.push_back(matching.clone());
+                    let mut w_unacked = coord.worker().clone();
+                    assert_eq!(w_unacked.poll_durable_report(), Some(matching));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(
+                        coord.view().job(j1).map(|r| r.phase),
+                        Some(JobPhase::CancelObserved)
+                    );
+
+                    w_unacked.cancel_tokens.clear();
+                    let rec = Coordinator::recover(
+                        coord.store().clone(),
+                        InMemoryPatternCatalog::new(),
+                        w_unacked,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        coord.contexts().clone(),
+                    )
+                    .ok()?;
+                    assert_eq!(rec.worker().unacknowledged_report(), None);
+                    assert_eq!(rec.worker().cancel_tokens, vec![(j1, cancel_ev)]);
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));

@@ -47,7 +47,8 @@ impl Driver {
             session: SessionId::const_new::<1>(),
             workflow,
             initial_context_id: ContextId::const_new::<1>(),
-            entry_outcome: outcome, run_salt: None,
+            entry_outcome: outcome,
+            run_salt: None,
         })
     }
 }
@@ -246,7 +247,8 @@ fn sched_04_plan_submissions_blocks_across_all_admitted_phases() -> TestResult {
     let _ = drv.ok(Command::SubmitJob { job: JobId::const_new::<3>(), deadline_epoch_ms: None })?;
     let _ = drv.ok(Command::MarkRunning { job: JobId::const_new::<3>() })?;
     let _ = drv.ok(Command::RequestCancel { job: JobId::const_new::<3>() })?;
-    let _ = drv.ok(Command::AcknowledgeCancel { job: JobId::const_new::<3>() })?;
+    let _ =
+        drv.ok(Command::AcknowledgeCancel { job: JobId::const_new::<3>(), cancel_event: None })?;
 
     // Both InDoubt and CancelObserved count as admitted -> capacity 2 full, J4 queued.
     assert_eq!(

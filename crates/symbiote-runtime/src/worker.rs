@@ -4,6 +4,7 @@ use core::fmt;
 
 use symbiote_atlas::{PatternCatalog, PatternId, PatternVersion};
 use symbiote_context::EffectiveInput;
+use symbiote_event_log::EventId;
 use symbiote_kernel::{
     CapabilityId, EpochMillis, FailureKind, JobId, RetrySafetyEvidence, ScopeInstanceId,
 };
@@ -114,6 +115,15 @@ pub enum WorkerReport<Item> {
         /// Target `JobId`.
         job: JobId,
     },
+    /// Worker observed an active cooperative cancellation signal correlated with the
+    /// persisted `Fact::CancelRequested` `EventId` (`AcknowledgeCancel`).
+    CancelAcknowledgedWithToken {
+        /// Target `JobId`.
+        job: JobId,
+        /// `EventId` of the `Fact::CancelRequested` signal received via
+        /// [`WorkerPort::send_cancel_with_token`].
+        cancel_event: EventId,
+    },
     /// Worker finished the `Job` successfully with outcome tag, context delta, and optional expansion.
     Succeeded {
         /// Target `JobId`.
@@ -152,6 +162,7 @@ impl<Item> WorkerReport<Item> {
             | Self::Reconciled { job }
             | Self::RetryEvidence { job, .. }
             | Self::CancelAcknowledged { job }
+            | Self::CancelAcknowledgedWithToken { job, .. }
             | Self::Succeeded { job, .. }
             | Self::Failed { job, .. }
             | Self::LateNotification { job, .. } => *job,
@@ -173,6 +184,24 @@ pub trait WorkerPort<Item> {
 
     /// Deliver a cooperative cancellation signal to a previously submitted `Job`.
     fn send_cancel(&mut self, job: JobId);
+
+    /// Deliver a cooperative cancellation signal tagged with the persisted
+    /// `Fact::CancelRequested` `EventId` so correlated workers can echo the exact
+    /// token in [`WorkerReport::CancelAcknowledgedWithToken`].
+    ///
+    /// Defaults to forwarding to [`Self::send_cancel`].
+    fn send_cancel_with_token(&mut self, job: JobId, _cancel_event: EventId) {
+        self.send_cancel(job);
+    }
+
+    /// Return `true` when this worker enforces correlated cancellation tokens and
+    /// uncorrelated [`WorkerReport::CancelAcknowledged`] reports must be refused.
+    ///
+    /// Defaults to `false` for legacy workers that emit [`WorkerReport::CancelAcknowledged`].
+    #[must_use]
+    fn requires_cancel_token(&self) -> bool {
+        false
+    }
 
     /// Poll the next buffered [`WorkerReport`], if any is ready.
     #[must_use]
@@ -354,34 +383,40 @@ mod tests {
         use super::*;
 
         mod job_id {
+            use symbiote_event_log::EventId;
+
             use super::*;
 
             #[test]
             fn returns_target_job_id_for_every_variant() {
-                let job = JobId::const_new::<42>();
-                let reports = [
-                    WorkerReport::<u8>::Started { job },
-                    WorkerReport::InDoubt { job },
-                    WorkerReport::Reconciled { job },
-                    WorkerReport::RetryEvidence {
-                        job,
-                        evidence: RetrySafetyEvidence::typed_semantics(
-                            RetryWitnessId::const_new::<7>(),
-                        ),
-                    },
-                    WorkerReport::CancelAcknowledged { job },
-                    WorkerReport::Succeeded {
-                        job,
-                        outcome: GuardTag::const_new::<1>(),
-                        context_delta: vec![1],
-                        expansion: None,
-                    },
-                    WorkerReport::Failed { job, reason: FailureKind::TimedOut },
-                    WorkerReport::LateNotification { job, detail: "late".to_owned() },
-                ];
-                for report in &reports {
-                    assert_eq!(report.job_id(), job);
-                }
+                let checked = EventId::try_new(1, 9).ok().map(|cancel_event| {
+                    let job = JobId::const_new::<42>();
+                    let reports = [
+                        WorkerReport::<u8>::Started { job },
+                        WorkerReport::InDoubt { job },
+                        WorkerReport::Reconciled { job },
+                        WorkerReport::RetryEvidence {
+                            job,
+                            evidence: RetrySafetyEvidence::typed_semantics(
+                                RetryWitnessId::const_new::<7>(),
+                            ),
+                        },
+                        WorkerReport::CancelAcknowledged { job },
+                        WorkerReport::CancelAcknowledgedWithToken { job, cancel_event },
+                        WorkerReport::Succeeded {
+                            job,
+                            outcome: GuardTag::const_new::<1>(),
+                            context_delta: vec![1],
+                            expansion: None,
+                        },
+                        WorkerReport::Failed { job, reason: FailureKind::TimedOut },
+                        WorkerReport::LateNotification { job, detail: "late".to_owned() },
+                    ];
+                    for report in &reports {
+                        assert_eq!(report.job_id(), job);
+                    }
+                });
+                assert_eq!(checked, Some(()));
             }
         }
     }
@@ -544,15 +579,19 @@ mod proptests {
         use super::*;
 
         mod job_id {
+            use symbiote_event_log::EventId;
+
             use super::*;
 
             proptest! {
                 #[test]
                 fn matches_embedded_job_id_across_all_variants(
                     raw_job in 1u64..=10_000,
-                    variant in 0u8..8,
+                    variant in 0u8..9,
                 ) {
-                    if let Ok(job) = JobId::try_new(raw_job) {
+                    if let (Ok(job), Ok(cancel_event)) =
+                        (JobId::try_new(raw_job), EventId::try_new(1, raw_job))
+                    {
                         let report = match variant {
                             0 => WorkerReport::<u8>::Started { job },
                             1 => WorkerReport::InDoubt { job },
@@ -564,13 +603,14 @@ mod proptests {
                                 ),
                             },
                             4 => WorkerReport::CancelAcknowledged { job },
-                            5 => WorkerReport::Succeeded {
+                            5 => WorkerReport::CancelAcknowledgedWithToken { job, cancel_event },
+                            6 => WorkerReport::Succeeded {
                                 job,
                                 outcome: GuardTag::const_new::<1>(),
                                 context_delta: Vec::new(),
                                 expansion: None,
                             },
-                            6 => WorkerReport::Failed {
+                            7 => WorkerReport::Failed {
                                 job,
                                 reason: FailureKind::CapabilityError,
                             },

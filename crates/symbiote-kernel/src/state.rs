@@ -675,7 +675,9 @@ impl ExecutionState {
                 self.validate_retry_job(event_id, superseded, replacement, evidence_event)
             }
             Command::RequestCancel { job } => self.validate_request_cancel(event_id, job),
-            Command::AcknowledgeCancel { job } => self.validate_acknowledge_cancel(event_id, job),
+            Command::AcknowledgeCancel { job, cancel_event } => {
+                self.validate_acknowledge_cancel(event_id, job, cancel_event)
+            }
             Command::ReportSuccess { job, outcome, output_context_id, proposed_expansion } => self
                 .validate_report_success(
                     event_id,
@@ -1143,6 +1145,7 @@ impl ExecutionState {
         &self,
         event_id: EventId,
         job: JobId,
+        cancel_event: Option<EventId>,
     ) -> Result<WitnessedTransition, KernelError> {
         let Some(job_state) = self.jobs.get(&job) else {
             return Err(KernelError::UnknownJob(job));
@@ -1161,6 +1164,14 @@ impl ExecutionState {
             }
             return Err(KernelError::CancelNotRequested(job));
         };
+        if let Some(supplied) = cancel_event {
+            let Some(expected) = job_state.cancel_requested_event else {
+                return Err(KernelError::CancelNotRequested(job));
+            };
+            if supplied != expected {
+                return Err(KernelError::CancelRequestMismatch { job, expected, supplied });
+            }
+        }
         let mut raw_causes = Vec::with_capacity(2);
         raw_causes.extend(job_state.cancel_requested_event);
         raw_causes.push(job_state.latest_event);
@@ -1557,7 +1568,9 @@ impl ExecutionState {
                 })
             }
             Fact::CancelRequested { job, .. } => Ok(Command::RequestCancel { job: *job }),
-            Fact::CancelAcknowledged { job, .. } => Ok(Command::AcknowledgeCancel { job: *job }),
+            Fact::CancelAcknowledged { job, .. } => {
+                Ok(Command::AcknowledgeCancel { job: *job, cancel_event: None })
+            }
             Fact::JobSucceeded { job, outcome, output_context_id, proposed_expansion, .. } => {
                 Ok(Command::ReportSuccess {
                     job: *job,
@@ -2243,6 +2256,13 @@ impl<'a> ExecutionView<'a> {
     #[must_use]
     pub fn job(&self, job: JobId) -> Option<&'a JobRecord> {
         self.state.jobs.get(&job).map(|j| &j.record)
+    }
+
+    /// Return the accepted `Fact::CancelRequested` `EventId` for `job`, if cancellation was requested.
+    #[inline]
+    #[must_use]
+    pub fn cancel_requested_event(&self, job: JobId) -> Option<EventId> {
+        self.state.jobs.get(&job).and_then(|j| j.cancel_requested_event)
     }
 
     /// Return the current active `RevisionId` for `scope`, if it exists.
@@ -5287,6 +5307,103 @@ mod tests {
                     let mut replayed = ExecutionState::replay(state.event_log().accepted()).ok()?;
                     replayed.restore_rejected(overflow_id).ok()?;
                     assert_eq!(replayed, state);
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod cancel_requested_event {
+            use super::*;
+            use crate::{JobPhase, KernelError};
+
+            #[test]
+            fn exposes_cancel_event_and_rejects_mismatched_cancel_token() {
+                let checked = (|| -> Option<()> {
+                    let (p1, p2, t1) = (
+                        PlaceId::const_new::<1>(),
+                        PlaceId::const_new::<2>(),
+                        TransitionId::const_new::<1>(),
+                    );
+                    let tr = Transition::try_atomic(
+                        t1,
+                        vec![InputPort::dependency(p1, None)],
+                        vec![p2],
+                        CapabilityId::const_new::<1>(),
+                    )
+                    .ok()?;
+                    let wf = WorkflowNet::try_new(
+                        PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?,
+                        p1,
+                        p2,
+                        Vec::new(),
+                    )
+                    .ok()?;
+                    let mut state = ExecutionState::new();
+                    let job = JobId::const_new::<1>();
+                    assert_eq!(state.view().cancel_requested_event(job), None);
+                    for (seq, cmd) in [
+                        (
+                            1,
+                            Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: wf,
+                                initial_context_id: ContextId::const_new::<1>(),
+                                entry_outcome: GuardTag::const_new::<1>(),
+                                run_salt: None,
+                            },
+                        ),
+                        (
+                            2,
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job,
+                                transition: t1,
+                                selected_indices: vec![0],
+                            },
+                        ),
+                        (3, Command::SubmitJob { job, deadline_epoch_ms: None }),
+                        (4, Command::MarkRunning { job }),
+                    ] {
+                        drop(state.apply(Proposal::new(EventId::try_new(1, seq).ok()?, cmd)).ok()?);
+                    }
+                    assert_eq!(state.view().cancel_requested_event(job), None);
+                    let cancel_ev = EventId::try_new(1, 5).ok()?;
+                    drop(
+                        state
+                            .apply(Proposal::new(cancel_ev, Command::RequestCancel { job }))
+                            .ok()?,
+                    );
+                    assert_eq!(state.view().cancel_requested_event(job), Some(cancel_ev));
+
+                    // Wrong token is refused with CancelRequestMismatch without transitioning phase.
+                    let wrong_ev = EventId::try_new(1, 1).ok()?;
+                    assert_eq!(
+                        state.apply(Proposal::new(
+                            EventId::try_new(1, 6).ok()?,
+                            Command::AcknowledgeCancel { job, cancel_event: Some(wrong_ev) },
+                        )),
+                        Err(Refusal::DomainRejected(KernelError::CancelRequestMismatch {
+                            job,
+                            expected: cancel_ev,
+                            supplied: wrong_ev,
+                        }))
+                    );
+                    assert_eq!(state.view().job(job).map(|r| r.phase), Some(JobPhase::Running));
+
+                    // Matching token transitions Running -> CancelObserved cleanly.
+                    drop(
+                        state
+                            .apply(Proposal::new(
+                                EventId::try_new(1, 7).ok()?,
+                                Command::AcknowledgeCancel { job, cancel_event: Some(cancel_ev) },
+                            ))
+                            .ok()?,
+                    );
+                    assert_eq!(
+                        state.view().job(job).map(|r| r.phase),
+                        Some(JobPhase::CancelObserved)
+                    );
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));

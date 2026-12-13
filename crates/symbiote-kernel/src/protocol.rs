@@ -123,6 +123,12 @@ pub enum Command {
     AcknowledgeCancel {
         /// Target `JobId`.
         job: JobId,
+        /// Optional `EventId` of the active `Fact::CancelRequested` being acknowledged.
+        ///
+        /// When supplied, the kernel rejects mismatched or stale cancellation tokens with
+        /// [`KernelError::CancelRequestMismatch`].
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+        cancel_event: Option<EventId>,
     },
     /// Report success for a `Running` `Job`, optionally proposing a child `WorkflowNet` expansion.
     ReportSuccess {
@@ -450,6 +456,16 @@ pub enum KernelError {
     CancelAlreadyRequested(JobId),
     /// `AcknowledgeCancel` requires a prior `RequestCancel` on this `Job`.
     CancelNotRequested(JobId),
+    /// `AcknowledgeCancel` supplied a cancellation correlation `EventId` that does not match
+    /// the accepted `Fact::CancelRequested` for this `Job`.
+    CancelRequestMismatch {
+        /// Target `JobId`.
+        job: JobId,
+        /// Accepted `EventId` of the active `Fact::CancelRequested` for `job`.
+        expected: EventId,
+        /// Rejected caller-supplied correlation `EventId`.
+        supplied: EventId,
+    },
     /// A `Job` in `JobPhase::CancelObserved` cannot transition to `JobPhase::Succeeded`.
     ObservedCancellationForbidsSuccess(JobId),
     /// A `Job` in `JobPhase::CancelObserved` accepts only `Cancelled` or `TimedOut` failure reasons.
@@ -572,6 +588,13 @@ impl fmt::Display for KernelError {
             }
             Self::CancelNotRequested(job) => {
                 write!(f, "cancellation has not been requested for job {}", job.as_u64())
+            }
+            Self::CancelRequestMismatch { job, expected, supplied } => {
+                write!(
+                    f,
+                    "cancellation token {supplied} does not match expected request {expected} for job {}",
+                    job.as_u64()
+                )
             }
             Self::ObservedCancellationForbidsSuccess(job) => {
                 write!(f, "observed cancellation forbids success for job {}", job.as_u64())
@@ -1006,6 +1029,7 @@ mod tests {
                 KernelError::InvalidPhaseTransition { job, phase: JobPhase::Created },
                 KernelError::CancelAlreadyRequested(job),
                 KernelError::CancelNotRequested(job),
+                KernelError::CancelRequestMismatch { job, expected: e1, supplied: e1 },
                 KernelError::ObservedCancellationForbidsSuccess(job),
                 KernelError::InvalidObservedCancelFailure {
                     job,
