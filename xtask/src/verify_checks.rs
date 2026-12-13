@@ -2182,12 +2182,10 @@ fn find_missing_schema_id_in_items(items: &[syn::Item], scope: &JsonSchemaScope)
     for item in items {
         match item {
             syn::Item::Impl(item_impl) => {
-                let has_type_param = item_impl
-                    .generics
-                    .params
-                    .iter()
-                    .any(|param| matches!(param, syn::GenericParam::Type(_)));
-                if has_type_param
+                let has_type_or_const_param = item_impl.generics.params.iter().any(|param| {
+                    matches!(param, syn::GenericParam::Type(_) | syn::GenericParam::Const(_))
+                });
+                if has_type_or_const_param
                     && let Some((trait_path, _)) = &item_impl.trait_
                     && path_is_json_schema(trait_path, scope)
                     && !impl_has_unconditional_schema_id(item_impl)
@@ -3565,6 +3563,29 @@ Ignore `[fake](missing.md)`.
         ";
         assert_eq!(
             super::find_generic_json_schema_impl_missing_schema_id(scoped_alias_non_leak),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn generic_json_schema_id_ratchet_enforces_const_generic_impls() {
+        let const_generic_bad = "
+            impl<const N: usize> schemars::JsonSchema for Buffer<N> {
+                fn schema_name() -> Cow<'static, str> { Cow::Borrowed(\"Buffer\") }
+            }
+        ";
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(const_generic_bad),
+            Ok(Some(2))
+        );
+        let const_generic_ok = "
+            impl<const N: usize> schemars::JsonSchema for Buffer<N> {
+                fn schema_name() -> Cow<'static, str> { Cow::Borrowed(\"Buffer\") }
+                fn schema_id() -> Cow<'static, str> { Cow::Owned(format!(\"Buffer<{N}>\")) }
+            }
+        ";
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(const_generic_ok),
             Ok(None)
         );
     }
