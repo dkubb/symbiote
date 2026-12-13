@@ -10,7 +10,8 @@ use core::ops::Deref;
 use serde_json::Value;
 
 use crate::envelope::{
-    parse_strict_json_value, provider_response_json_schema, serde_json_error_summary,
+    ResponseSchemaProfile, parse_strict_json_value, provider_response_json_schema,
+    serde_json_error_summary,
 };
 use crate::runner::{
     CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ProgramName, WorkingDir,
@@ -174,6 +175,16 @@ impl CliProviderKind {
         match self {
             Self::Agy => ProgramName::AGY,
             Self::Codex => ProgramName::CODEX,
+        }
+    }
+
+    /// Return the [`ResponseSchemaProfile`] enforced by this local CLI provider.
+    #[inline]
+    #[must_use]
+    pub const fn schema_profile(self) -> ResponseSchemaProfile {
+        match self {
+            Self::Agy => ResponseSchemaProfile::Standard,
+            Self::Codex => ResponseSchemaProfile::OpenAiStrict,
         }
     }
 }
@@ -785,6 +796,10 @@ mod tests {
         fn constructs_path_resolved_defaults_and_round_trips_json() {
             let agy = CliProviderConfig::agy();
             assert_eq!(agy.provider, CliProviderKind::Agy);
+            assert_eq!(
+                agy.provider.schema_profile(),
+                crate::envelope::ResponseSchemaProfile::Standard
+            );
             assert_eq!(agy.program, ProgramName::AGY);
             assert_eq!(agy.execution_mode, CliExecutionMode::ReadOnly);
             assert_eq!(agy.extra_args, ExtraCliArgs::empty());
@@ -801,6 +816,10 @@ mod tests {
 
             let codex = CliProviderConfig::codex();
             assert_eq!(codex.provider, CliProviderKind::Codex);
+            assert_eq!(
+                codex.provider.schema_profile(),
+                crate::envelope::ResponseSchemaProfile::OpenAiStrict
+            );
             assert_eq!(codex.program, ProgramName::CODEX);
             assert_eq!(codex.execution_mode, CliExecutionMode::ReadOnly);
             assert_eq!(codex.timeout_secs, CliTimeoutSecs::DEFAULT);

@@ -16,7 +16,7 @@ use symbiote_kernel::{CapabilityId, ROOT_SCOPE_ID, ScopeInstanceId};
 use symbiote_petri::{GuardTag, TransitionId};
 use symbiote_runtime::DispatchedJob;
 
-use crate::envelope::render_job_prompt;
+use crate::envelope::{ResponseSchemaProfile, render_job_prompt_for_profile};
 use crate::provider::PromptText;
 use crate::runner::WorkingDir;
 
@@ -314,6 +314,27 @@ impl CapabilityTaskRouter {
     }
 }
 
+/// Render a deterministic structured instruction payload for `job` embedding
+/// the JSON Schema selected by `profile`, optionally prefixing capability-specific
+/// `instructions` ahead of the standard `Job` `Context`, `PatternId` catalog,
+/// and JSON Schema contract.
+#[must_use]
+pub fn render_routed_job_prompt_for_profile(
+    job: &DispatchedJob<String>,
+    catalog_ids: &[PatternId],
+    instructions: Option<&PromptText>,
+    profile: ResponseSchemaProfile,
+) -> String {
+    let base = render_job_prompt_for_profile(job, catalog_ids, profile);
+    let Some(custom) = instructions else {
+        return base;
+    };
+    let mut out = String::with_capacity(custom.as_str().len() + base.len() + 24);
+    let _ = writeln!(out, "Task instructions:\n{}\n", custom.as_str());
+    out.push_str(&base);
+    out
+}
+
 /// Render a deterministic structured instruction payload for `job`, optionally
 /// prefixing capability-specific `instructions` ahead of the standard `Job`
 /// `Context`, `PatternId` catalog, and JSON Schema contract.
@@ -323,14 +344,12 @@ pub fn render_routed_job_prompt(
     catalog_ids: &[PatternId],
     instructions: Option<&PromptText>,
 ) -> String {
-    let base = render_job_prompt(job, catalog_ids);
-    let Some(custom) = instructions else {
-        return base;
-    };
-    let mut out = String::with_capacity(custom.as_str().len() + base.len() + 24);
-    let _ = writeln!(out, "Task instructions:\n{}\n", custom.as_str());
-    out.push_str(&base);
-    out
+    render_routed_job_prompt_for_profile(
+        job,
+        catalog_ids,
+        instructions,
+        ResponseSchemaProfile::Standard,
+    )
 }
 
 #[cfg(test)]
@@ -348,8 +367,11 @@ mod tests {
     use super::{
         CapabilityTaskRouter, CliTaskRoute, MAX_TASK_ROUTES, SyntheticOutcome, TaskRoute,
         TaskRouteError, TaskRouteKey, UnroutedJobPolicy, render_routed_job_prompt,
+        render_routed_job_prompt_for_profile,
     };
-    use crate::envelope::render_job_prompt;
+    use crate::envelope::{
+        ResponseSchemaProfile, render_job_prompt, render_job_prompt_for_profile,
+    };
     use crate::provider::PromptText;
     use crate::runner::WorkingDir;
 
@@ -585,6 +607,31 @@ mod tests {
                         render_routed_job_prompt(&job, std::slice::from_ref(&pid), Some(&custom));
                     assert!(routed.starts_with("Task instructions:\nWork only in worktree A.\n"));
                     assert!(routed.ends_with(&base));
+
+                    let strict_base = render_job_prompt_for_profile(
+                        &job,
+                        std::slice::from_ref(&pid),
+                        ResponseSchemaProfile::OpenAiStrict,
+                    );
+                    let strict_routed = render_routed_job_prompt_for_profile(
+                        &job,
+                        std::slice::from_ref(&pid),
+                        Some(&custom),
+                        ResponseSchemaProfile::OpenAiStrict,
+                    );
+                    assert!(
+                        strict_routed.starts_with("Task instructions:\nWork only in worktree A.\n")
+                    );
+                    assert!(strict_routed.ends_with(&strict_base));
+                    assert_eq!(
+                        render_routed_job_prompt_for_profile(
+                            &job,
+                            std::slice::from_ref(&pid),
+                            None,
+                            ResponseSchemaProfile::OpenAiStrict,
+                        ),
+                        strict_base
+                    );
                 });
             assert_eq!(checked, Some(()));
         }
@@ -626,8 +673,11 @@ mod proptests {
 
     use super::{
         CapabilityTaskRouter, SyntheticOutcome, TaskRoute, TaskRouteKey, render_routed_job_prompt,
+        render_routed_job_prompt_for_profile,
     };
-    use crate::envelope::render_job_prompt;
+    use crate::envelope::{
+        ResponseSchemaProfile, render_job_prompt, render_job_prompt_for_profile,
+    };
     use crate::provider::PromptText;
 
     mod task_route_key {
@@ -725,6 +775,40 @@ mod proptests {
                     prop_assert!(routed.contains(&custom_raw));
                     prop_assert!(routed.ends_with(&base));
                     prop_assert_eq!(render_routed_job_prompt(&job, &[], None), base);
+                }
+            }
+        }
+    }
+
+    mod render_routed_job_prompt_for_profile {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn preserves_profile_base_suffix_and_custom_instructions(
+                cap in 1u16..=u16::MAX,
+                profile_idx in 0usize..2,
+                custom_raw in "[A-Za-z0-9 _.:/-]{1,64}",
+            ) {
+                if let (Ok(cap_id), Ok(custom)) =
+                    (CapabilityId::try_new(cap), PromptText::try_new(custom_raw.clone()))
+                {
+                    let profile = ResponseSchemaProfile::members()[profile_idx];
+                    let job = DispatchedJob {
+                        job_id: JobId::const_new::<1>(),
+                        scope: ROOT_SCOPE_ID,
+                        transition: TransitionId::const_new::<1>(),
+                        input: EffectiveInput::new(cap_id, Context::empty()),
+                    };
+                    let base = render_job_prompt_for_profile(&job, &[], profile);
+                    let routed =
+                        render_routed_job_prompt_for_profile(&job, &[], Some(&custom), profile);
+                    prop_assert!(routed.contains(&custom_raw));
+                    prop_assert!(routed.ends_with(&base));
+                    prop_assert_eq!(
+                        render_routed_job_prompt_for_profile(&job, &[], None, profile),
+                        base
+                    );
                 }
             }
         }

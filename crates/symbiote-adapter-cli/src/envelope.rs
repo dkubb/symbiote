@@ -590,6 +590,31 @@ fn normalize_openai_strict_node(value: &mut serde_json::Value, is_root: bool) {
     }
 }
 
+/// Closed provider JSON Schema dialect embedded in rendered `Job` prompts.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ResponseSchemaProfile {
+    /// Standard closed JSON Schema from [`provider_response_json_schema`]
+    /// (enforced by `agy --json-schema`).
+    #[verin(wire = "standard")]
+    Standard,
+    /// `OpenAI` strict-mode JSON Schema from [`provider_response_openai_strict_schema`]
+    /// (enforced by `codex exec --output-schema` and `OpenResponses` `text.format`).
+    #[verin(wire = "openai-strict")]
+    OpenAiStrict,
+}
+
+impl ResponseSchemaProfile {
+    /// Export the JSON Schema corresponding to this [`ResponseSchemaProfile`].
+    #[must_use]
+    pub fn json_schema(self) -> serde_json::Value {
+        match self {
+            Self::Standard => provider_response_json_schema(),
+            Self::OpenAiStrict => provider_response_openai_strict_schema(),
+        }
+    }
+}
+
 /// Export the `OpenAI` strict-mode JSON Schema derived from
 /// [`provider_response_json_schema`] for `codex exec --output-schema` and
 /// `OpenResponses` `text.format` (`strict: true`).
@@ -742,14 +767,21 @@ fn validate_workflow_net_object_shapes(value: &serde_json::Value) -> Result<(), 
     Ok(())
 }
 
-/// Render a deterministic structured instruction string for a [`DispatchedJob`].
+/// Render a deterministic structured instruction string for a [`DispatchedJob`]
+/// embedding the JSON Schema selected by `profile`.
 ///
 /// Includes the `Job`'s identifiers, `CapabilityId`, derived `Context` items
 /// serialized as an escaped JSON array inside an untrusted-data framing block,
 /// registered `PatternId` values, and the JSON Schema from
-/// [`provider_response_json_schema`].
+/// [`ResponseSchemaProfile::json_schema`] so the prompt matches the schema
+/// enforced by the target provider (`Standard` for `agy`, `OpenAiStrict` for
+/// `codex` and `OpenResponses`).
 #[must_use]
-pub fn render_job_prompt(job: &DispatchedJob<String>, catalog_ids: &[PatternId]) -> String {
+pub fn render_job_prompt_for_profile(
+    job: &DispatchedJob<String>,
+    catalog_ids: &[PatternId],
+    profile: ResponseSchemaProfile,
+) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "Execute Symbiote Job {} in ScopeInstance {}.", job.job_id, job.scope);
     let _ = writeln!(out, "Transition: {}", job.transition);
@@ -772,10 +804,21 @@ pub fn render_job_prompt(job: &DispatchedJob<String>, catalog_ids: &[PatternId])
         }
     }
 
-    let schema = provider_response_json_schema();
+    let schema = profile.json_schema();
     let _ = writeln!(out, "Return only one JSON object matching this schema:");
     let _ = writeln!(out, "{schema:#}");
     out
+}
+
+/// Render a deterministic structured instruction string for a [`DispatchedJob`].
+///
+/// Includes the `Job`'s identifiers, `CapabilityId`, derived `Context` items
+/// serialized as an escaped JSON array inside an untrusted-data framing block,
+/// registered `PatternId` values, and the JSON Schema from
+/// [`provider_response_json_schema`].
+#[must_use]
+pub fn render_job_prompt(job: &DispatchedJob<String>, catalog_ids: &[PatternId]) -> String {
+    render_job_prompt_for_profile(job, catalog_ids, ResponseSchemaProfile::Standard)
 }
 
 fn extract_json_payload(raw_text: &str) -> Result<&str, ParseError> {
@@ -821,9 +864,10 @@ mod tests {
     use symbiote_runtime::{DispatchedJob, ExpansionProposal};
 
     use super::{
-        ExpansionDto, ParseError, ParsedProviderOutput, ProviderResponseDto,
+        ExpansionDto, ParseError, ParsedProviderOutput, ProviderResponseDto, ResponseSchemaProfile,
         json_error_category_label, parse_provider_response, provider_response_json_schema,
-        provider_response_openai_strict_schema, render_job_prompt, serde_json_error_summary,
+        provider_response_openai_strict_schema, render_job_prompt, render_job_prompt_for_profile,
+        serde_json_error_summary,
     };
 
     mod parse_error {
@@ -1850,6 +1894,70 @@ mod tests {
             }));
         }
     }
+
+    mod response_schema_profile {
+        use core::str::FromStr;
+        use verin::ClosedSet;
+
+        use super::*;
+
+        #[test]
+        fn exports_matching_schema_and_round_trips_closed_set() {
+            assert_eq!(
+                ResponseSchemaProfile::members(),
+                &[ResponseSchemaProfile::Standard, ResponseSchemaProfile::OpenAiStrict]
+            );
+            for (idx, &profile) in ResponseSchemaProfile::members().iter().enumerate() {
+                assert_eq!(profile.index(), idx);
+                assert_eq!(*profile.refined_index().as_inner(), idx);
+                assert_eq!(ResponseSchemaProfile::verus_from_index(idx), Some(profile));
+                assert_eq!(ResponseSchemaProfile::parse(profile.as_str()), Ok(profile));
+                assert_eq!(ResponseSchemaProfile::from_str(profile.as_str()), Ok(profile));
+                assert_eq!(profile.to_string(), profile.as_str());
+            }
+            assert_eq!(ResponseSchemaProfile::verus_from_index(2), None);
+            assert!(ResponseSchemaProfile::parse("unknown").is_err());
+            assert_eq!(
+                ResponseSchemaProfile::Standard.json_schema(),
+                provider_response_json_schema()
+            );
+            assert_eq!(
+                ResponseSchemaProfile::OpenAiStrict.json_schema(),
+                provider_response_openai_strict_schema()
+            );
+        }
+    }
+
+    mod render_job_prompt_for_profile {
+        use super::*;
+
+        #[test]
+        fn embeds_exact_schema_for_standard_and_openai_strict_profiles() {
+            let job = DispatchedJob {
+                job_id: JobId::const_new::<1>(),
+                scope: ROOT_SCOPE_ID,
+                transition: TransitionId::const_new::<2>(),
+                input: EffectiveInput::new(CapabilityId::const_new::<3>(), Context::empty()),
+            };
+            let standard_prompt =
+                render_job_prompt_for_profile(&job, &[], ResponseSchemaProfile::Standard);
+            let strict_prompt =
+                render_job_prompt_for_profile(&job, &[], ResponseSchemaProfile::OpenAiStrict);
+
+            assert_eq!(standard_prompt, render_job_prompt(&job, &[]));
+            assert_ne!(standard_prompt, strict_prompt);
+
+            let marker = "Return only one JSON object matching this schema:\n";
+            let standard_json = standard_prompt
+                .split_once(marker)
+                .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok());
+            let strict_json = strict_prompt
+                .split_once(marker)
+                .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok());
+            assert_eq!(standard_json, Some(provider_response_json_schema()));
+            assert_eq!(strict_json, Some(provider_response_openai_strict_schema()));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1862,8 +1970,9 @@ mod proptests {
     use symbiote_runtime::{DispatchedJob, ExpansionProposal};
 
     use super::{
-        ExpansionDto, ParseError, ProviderResponseDto, parse_provider_response,
-        provider_response_json_schema, render_job_prompt,
+        ExpansionDto, ParseError, ProviderResponseDto, ResponseSchemaProfile,
+        parse_provider_response, provider_response_json_schema,
+        provider_response_openai_strict_schema, render_job_prompt, render_job_prompt_for_profile,
     };
 
     mod provider_response_json_schema {
@@ -2163,6 +2272,51 @@ mod proptests {
                     for id in &catalog_ids {
                         prop_assert!(rendered.contains(id.as_str()));
                     }
+                }
+            }
+        }
+    }
+
+    mod response_schema_profile {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn closed_set_and_json_schema_match_profile_variants(idx in 0usize..2) {
+                let profile = ResponseSchemaProfile::members()[idx];
+                prop_assert_eq!(ResponseSchemaProfile::parse(profile.as_str()), Ok(profile));
+                let expected = match profile {
+                    ResponseSchemaProfile::Standard => provider_response_json_schema(),
+                    ResponseSchemaProfile::OpenAiStrict => provider_response_openai_strict_schema(),
+                };
+                prop_assert_eq!(profile.json_schema(), expected);
+            }
+        }
+    }
+
+    mod render_job_prompt_for_profile {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn embeds_profile_schema_exact_json_value(
+                cap in 1u16..=u16::MAX,
+                profile_idx in 0usize..2,
+            ) {
+                if let Ok(cap_id) = CapabilityId::try_new(cap) {
+                    let profile = ResponseSchemaProfile::members()[profile_idx];
+                    let job = DispatchedJob {
+                        job_id: JobId::const_new::<1>(),
+                        scope: ROOT_SCOPE_ID,
+                        transition: TransitionId::const_new::<1>(),
+                        input: EffectiveInput::new(cap_id, Context::empty()),
+                    };
+                    let rendered = render_job_prompt_for_profile(&job, &[], profile);
+                    let marker = "Return only one JSON object matching this schema:\n";
+                    let embedded = rendered
+                        .split_once(marker)
+                        .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok());
+                    prop_assert_eq!(embedded, Some(profile.json_schema()));
                 }
             }
         }

@@ -13,8 +13,9 @@ mod runner;
 mod worker;
 
 pub use crate::envelope::{
-    ExpansionDto, ParseError, ParsedProviderOutput, ProviderResponseDto, parse_provider_response,
-    provider_response_json_schema, provider_response_openai_strict_schema, render_job_prompt,
+    ExpansionDto, ParseError, ParsedProviderOutput, ProviderResponseDto, ResponseSchemaProfile,
+    parse_provider_response, provider_response_json_schema, provider_response_openai_strict_schema,
+    render_job_prompt, render_job_prompt_for_profile,
 };
 pub use crate::provider::{
     CliArg, CliExecutionMode, CliGatewayError, CliProviderConfig, CliProviderKind, ExtraCliArgs,
@@ -24,6 +25,7 @@ pub use crate::provider::{
 pub use crate::routing::{
     CapabilityTaskRouter, CliTaskRoute, MAX_TASK_ROUTES, SyntheticOutcome, TaskRoute,
     TaskRouteError, TaskRouteKey, UnroutedJobPolicy, render_routed_job_prompt,
+    render_routed_job_prompt_for_profile,
 };
 pub use crate::runner::{
     CliTimeoutSecs, CommandArgs, CommandArgsError, CommandSpec, CommandStdin, CommandStdinError,
