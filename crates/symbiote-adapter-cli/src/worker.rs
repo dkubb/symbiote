@@ -403,27 +403,50 @@ impl FailureDiagnosticCache {
 }
 
 static NEXT_CODEX_SCHEMA_ID: AtomicU64 = AtomicU64::new(1);
+static PROCESS_CODEX_SCHEMA_NONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 
 const CODEX_SCHEMA_DIR_PREFIX: &str = "symbiote-codex-schema-";
 const CODEX_SCHEMA_FILE_NAME: &str = "provider-response.schema.json";
 const MAX_STALE_SCHEMA_SWEEP_ENTRIES: usize = 256;
+const MAX_SCHEMA_DIR_ALLOC_ATTEMPTS: usize = 256;
+
+fn fresh_codex_schema_nonce(pid: u32, salt: u64) -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher as _;
+
+    RandomState::new().hash_one((pid, salt))
+}
+
+fn process_codex_schema_nonce() -> u64 {
+    *PROCESS_CODEX_SCHEMA_NONCE.get_or_init(|| fresh_codex_schema_nonce(std::process::id(), 0))
+}
+
+fn is_ascii_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_hex_nonce(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
 
 fn parse_codex_schema_dir_pid(dir_name: &str) -> Option<u32> {
     let rest = dir_name.strip_prefix(CODEX_SCHEMA_DIR_PREFIX)?;
     let mut parts = rest.split('-');
     let pid_str = parts.next()?;
-    let seq_str = parts.next()?;
-    let legacy_nanos = parts.next();
-    if parts.next().is_some() {
+    let second = parts.next()?;
+    let third = parts.next();
+    if parts.next().is_some() || !is_ascii_digits(pid_str) {
         return None;
     }
-    if pid_str.is_empty()
-        || !pid_str.bytes().all(|b| b.is_ascii_digit())
-        || seq_str.is_empty()
-        || !seq_str.bytes().all(|b| b.is_ascii_digit())
-        || legacy_nanos
-            .is_some_and(|nanos| nanos.is_empty() || !nanos.bytes().all(|b| b.is_ascii_digit()))
-    {
+    let valid_suffix = match third {
+        // Legacy 2-part: `<pid>-<seq>`
+        None => is_ascii_digits(second),
+        // Current 3-part: `<pid>-<16hex-nonce>-<seq>` or legacy 3-part: `<pid>-<seq>-<nanos>`
+        Some(third_str) => {
+            (is_hex_nonce(second) || is_ascii_digits(second)) && is_ascii_digits(third_str)
+        }
+    };
+    if !valid_suffix {
         return None;
     }
     pid_str.parse::<u32>().ok().filter(|&pid| pid > 0)
@@ -523,9 +546,22 @@ impl CodexSchemaTempFile {
     fn create_in(base: &Path, schema_json: &str) -> io::Result<Self> {
         let pid = std::process::id();
         sweep_stale_schema_dirs(base, pid);
-        for _ in 0..64 {
+        Self::create_in_with_nonce(base, schema_json, pid, process_codex_schema_nonce())
+    }
+
+    fn create_in_with_nonce(
+        base: &Path,
+        schema_json: &str,
+        pid: u32,
+        initial_nonce: u64,
+    ) -> io::Result<Self> {
+        let mut nonce = initial_nonce;
+        for attempt in 0..MAX_SCHEMA_DIR_ALLOC_ATTEMPTS {
             let seq = NEXT_CODEX_SCHEMA_ID.fetch_add(1, AtomicOrdering::Relaxed);
-            let dir = base.join(format!("{CODEX_SCHEMA_DIR_PREFIX}{pid}-{seq}"));
+            if attempt > 0 {
+                nonce = fresh_codex_schema_nonce(pid, seq);
+            }
+            let dir = base.join(format!("{CODEX_SCHEMA_DIR_PREFIX}{pid}-{nonce:016x}-{seq}"));
             match fs::create_dir(&dir) {
                 Ok(()) => {
                     let canonical_dir = match fs::canonicalize(&dir) {
@@ -3590,6 +3626,64 @@ mod tests {
                 drop(created);
                 drop(std::fs::remove_dir_all(&sandbox));
             }
+        }
+
+        #[test]
+        fn codex_schema_temp_file_survives_pid_reuse_with_70_stale_dirs() {
+            let pid = std::process::id();
+            let nonce = 0xdead_beef_cafe_babe_u64;
+            let sandbox = std::env::temp_dir().join(format!(
+                "symbiote-schema-pid-reuse-test-{pid}-{}",
+                super::super::NEXT_CODEX_SCHEMA_ID
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            assert!(std::fs::create_dir(&sandbox).is_ok());
+
+            // Pre-populate 70 stale legacy directories AND pre-collide the next
+            // sequence values for `nonce` under the exact same PID.
+            let next_seq =
+                super::super::NEXT_CODEX_SCHEMA_ID.load(std::sync::atomic::Ordering::Relaxed);
+            for offset in 0..70u64 {
+                assert!(
+                    std::fs::create_dir(
+                        sandbox.join(format!("symbiote-codex-schema-{pid}-{}", offset + 1))
+                    )
+                    .is_ok()
+                );
+                assert!(
+                    std::fs::create_dir(sandbox.join(format!(
+                        "symbiote-codex-schema-{pid}-{nonce:016x}-{}",
+                        next_seq + offset
+                    )))
+                    .is_ok()
+                );
+            }
+
+            // Parser accepts new hex-nonce format as well as legacy formats.
+            assert_eq!(
+                super::super::parse_codex_schema_dir_pid(&format!(
+                    "symbiote-codex-schema-{pid}-{nonce:016x}-1"
+                )),
+                Some(pid)
+            );
+            assert_eq!(
+                super::super::parse_codex_schema_dir_pid(&format!("symbiote-codex-schema-{pid}-1")),
+                Some(pid)
+            );
+            assert_eq!(
+                super::super::parse_codex_schema_dir_pid("symbiote-codex-schema-42-nothex-1"),
+                None
+            );
+
+            let created = super::super::CodexSchemaTempFile::create_in_with_nonce(
+                &sandbox,
+                r#"{"type":"object"}"#,
+                pid,
+                nonce,
+            );
+            assert!(created.is_ok(), "PID reuse with 70 stale dirs must never exhaust startup");
+            drop(created);
+            drop(std::fs::remove_dir_all(&sandbox));
         }
 
         #[test]
