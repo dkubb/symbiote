@@ -1445,6 +1445,28 @@ fn redeliver_outstanding_cancels<Item, W: WorkerPort<Item>>(
     }
 }
 
+fn next_phase_for_job_fact(fact: &Fact, target_job: JobId) -> Option<JobPhase> {
+    match fact {
+        Fact::JobCreated { job, .. } if *job == target_job => Some(JobPhase::Created),
+        Fact::JobRetried { replacement, .. } if *replacement == target_job => {
+            Some(JobPhase::Created)
+        }
+        Fact::JobSubmitted { job, .. } if *job == target_job => Some(JobPhase::Submitted),
+        Fact::JobRunning { job, .. } if *job == target_job => Some(JobPhase::Running),
+        Fact::JobInDoubt { job, .. } if *job == target_job => Some(JobPhase::InDoubt),
+        Fact::CancelAcknowledged { job, .. } if *job == target_job => {
+            Some(JobPhase::CancelObserved)
+        }
+        Fact::JobSucceeded { job, .. } if *job == target_job => Some(JobPhase::Succeeded),
+        Fact::JobFailed { job, .. } if *job == target_job => Some(JobPhase::Failed),
+        Fact::JobCancelled { job, .. } if *job == target_job => Some(JobPhase::Cancelled),
+        Fact::JobRetried { superseded, .. } if *superseded == target_job => {
+            Some(JobPhase::Retried)
+        }
+        _ => None,
+    }
+}
+
 fn phase_before_fact_for_job(
     accepted: &[Accepted<Fact>],
     target_job: JobId,
@@ -1452,41 +1474,48 @@ fn phase_before_fact_for_job(
 ) -> Option<JobPhase> {
     let mut phase = None;
     for ev in accepted.iter().take(target_idx) {
-        match ev.payload() {
-            Fact::JobCreated { job, .. } if *job == target_job => {
-                phase = Some(JobPhase::Created);
-            }
-            Fact::JobRetried { replacement, .. } if *replacement == target_job => {
-                phase = Some(JobPhase::Created);
-            }
-            Fact::JobSubmitted { job, .. } if *job == target_job => {
-                phase = Some(JobPhase::Submitted);
-            }
-            Fact::JobRunning { job, .. } if *job == target_job => {
-                phase = Some(JobPhase::Running);
-            }
-            Fact::JobInDoubt { job, .. } if *job == target_job => {
-                phase = Some(JobPhase::InDoubt);
-            }
-            Fact::CancelAcknowledged { job, .. } if *job == target_job => {
-                phase = Some(JobPhase::CancelObserved);
-            }
-            Fact::JobSucceeded { job, .. } if *job == target_job => {
-                phase = Some(JobPhase::Succeeded);
-            }
-            Fact::JobFailed { job, .. } if *job == target_job => {
-                phase = Some(JobPhase::Failed);
-            }
-            Fact::JobCancelled { job, .. } if *job == target_job => {
-                phase = Some(JobPhase::Cancelled);
-            }
-            Fact::JobRetried { superseded, .. } if *superseded == target_job => {
-                phase = Some(JobPhase::Retried);
-            }
-            _ => {}
+        if let Some(next) = next_phase_for_job_fact(ev.payload(), target_job) {
+            phase = Some(next);
         }
     }
     phase
+}
+
+fn last_phase_transition_for_job(
+    accepted: &[Accepted<Fact>],
+    target_job: JobId,
+) -> Option<(JobPhase, JobPhase)> {
+    let mut prev = None;
+    let mut last = None;
+    for ev in accepted {
+        if let Some(next) = next_phase_for_job_fact(ev.payload(), target_job) {
+            if let Some(before) = prev {
+                last = Some((before, next));
+            }
+            prev = Some(next);
+        }
+    }
+    last
+}
+
+fn has_retry_evidence_in_current_in_doubt(
+    accepted: &[Accepted<Fact>],
+    target_job: JobId,
+    target_evidence: RetrySafetyEvidence,
+) -> bool {
+    let Some(in_doubt_idx) = accepted
+        .iter()
+        .rposition(|ev| matches!(ev.payload(), Fact::JobInDoubt { job, .. } if *job == target_job))
+    else {
+        return false;
+    };
+    accepted[in_doubt_idx + 1..].iter().any(|ev| {
+        matches!(
+            ev.payload(),
+            Fact::RetryEvidenceRecorded { job, evidence, .. }
+                if *job == target_job && *evidence == target_evidence
+        )
+    })
 }
 
 fn is_unacknowledged_report_already_persisted<
@@ -1564,11 +1593,21 @@ fn is_unacknowledged_report_already_persisted<
                 Fact::JobFailed { job: j, reason: r, .. } if j == job && r == reason
             )
         }),
-        WorkerReport::Started { .. }
-        | WorkerReport::InDoubt { .. }
-        | WorkerReport::Reconciled { .. }
-        | WorkerReport::RetryEvidence { .. }
-        | WorkerReport::LateNotification { .. } => false,
+        WorkerReport::Started { job } => {
+            view.job(*job).is_some_and(|rec| rec.phase == JobPhase::Running)
+                && last_phase_transition_for_job(accepted, *job)
+                    == Some((JobPhase::Submitted, JobPhase::Running))
+        }
+        WorkerReport::Reconciled { job } => {
+            view.job(*job).is_some_and(|rec| rec.phase == JobPhase::Running)
+                && last_phase_transition_for_job(accepted, *job)
+                    == Some((JobPhase::InDoubt, JobPhase::Running))
+        }
+        WorkerReport::RetryEvidence { job, evidence } => {
+            view.job(*job).is_some_and(|rec| rec.phase == JobPhase::InDoubt)
+                && has_retry_evidence_in_current_in_doubt(accepted, *job, *evidence)
+        }
+        WorkerReport::InDoubt { .. } | WorkerReport::LateNotification { .. } => false,
     }
 }
 
@@ -6202,6 +6241,151 @@ mod tests {
             }
 
             #[test]
+            fn reconciles_persisted_started_and_reconciled_idempotently() {
+                let checked = (|| -> Option<()> {
+                    let j1 = JobId::const_new::<1>();
+                    let tag = GuardTag::const_new::<1>();
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+
+                    // 1. Crash after persisting JobRunning (Started) + CancelRequested before ack.
+                    let mut c1 = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::new(),
+                        DurableMockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::new(),
+                    );
+                    drop(
+                        c1.start_session(SessionId::const_new::<68>(), wf, Context::empty(), tag)
+                            .ok()?,
+                    );
+                    assert_eq!(c1.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(c1.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    c1.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                    let mut w1_unacked = c1.worker().clone();
+                    assert_eq!(
+                        w1_unacked.poll_durable_report(),
+                        Some(WorkerReport::Started { job: j1 })
+                    );
+                    assert_eq!(c1.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    drop(c1.request_cancel(j1).ok()?);
+                    let rec1 = Coordinator::recover(
+                        c1.store().clone(),
+                        InMemoryPatternCatalog::new(),
+                        w1_unacked,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        c1.contexts().clone(),
+                    )
+                    .ok()?;
+                    assert_eq!(rec1.worker().unacknowledged_report(), None);
+                    assert_eq!(rec1.store().rejected_reasons(), &[]);
+
+                    // 2. Crash after Reconciled (InDoubt -> Running): Reconciled reconciles
+                    //    idempotently, while stale Started is NOT auto-acknowledged.
+                    let mut c2 = make_running_durable_session(SessionId::const_new::<69>(), "g")?;
+                    c2.worker_mut().reports.push_back(WorkerReport::InDoubt { job: j1 });
+                    assert_eq!(c2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    c2.worker_mut().reports.push_back(WorkerReport::Reconciled { job: j1 });
+                    let mut w3_rec = c2.worker().clone();
+                    assert_eq!(
+                        w3_rec.poll_durable_report(),
+                        Some(WorkerReport::Reconciled { job: j1 })
+                    );
+                    assert_eq!(c2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    let rec3 = Coordinator::recover(
+                        c2.store().clone(),
+                        InMemoryPatternCatalog::new(),
+                        w3_rec,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        c2.contexts().clone(),
+                    )
+                    .ok()?;
+                    assert_eq!(rec3.worker().unacknowledged_report(), None);
+
+                    let mut w3_stale_started = c2.worker().clone();
+                    w3_stale_started.reports.push_back(WorkerReport::Started { job: j1 });
+                    assert_eq!(
+                        w3_stale_started.poll_durable_report(),
+                        Some(WorkerReport::Started { job: j1 })
+                    );
+                    let mut rec3_stale = Coordinator::recover(
+                        c2.store().clone(),
+                        InMemoryPatternCatalog::new(),
+                        w3_stale_started,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        c2.contexts().clone(),
+                    )
+                    .ok()?;
+                    assert!(rec3_stale.worker().unacknowledged_report().is_some());
+                    assert_eq!(rec3_stale.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn reconciles_persisted_retry_evidence_idempotently() {
+                let checked = (|| -> Option<()> {
+                    let j1 = JobId::const_new::<1>();
+                    let mut c2 = make_running_durable_session(SessionId::const_new::<70>(), "g")?;
+                    c2.worker_mut().reports.push_back(WorkerReport::InDoubt { job: j1 });
+                    assert_eq!(c2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    let ev1 = RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>());
+                    let ev2 = RetrySafetyEvidence::explicit_policy(RetryWitnessId::const_new::<2>());
+                    c2.worker_mut()
+                        .reports
+                        .push_back(WorkerReport::RetryEvidence { job: j1, evidence: ev1 });
+                    let mut w2_same = c2.worker().clone();
+                    assert_eq!(
+                        w2_same.poll_durable_report(),
+                        Some(WorkerReport::RetryEvidence { job: j1, evidence: ev1 })
+                    );
+                    assert_eq!(c2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    let count_before = c2.view().event_log().accepted().len();
+
+                    // Identical RetryEvidence reconciles without duplicating Fact::RetryEvidenceRecorded.
+                    let rec2_same = Coordinator::recover(
+                        c2.store().clone(),
+                        InMemoryPatternCatalog::new(),
+                        w2_same,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        c2.contexts().clone(),
+                    )
+                    .ok()?;
+                    assert_eq!(rec2_same.worker().unacknowledged_report(), None);
+                    assert_eq!(rec2_same.view().event_log().accepted().len(), count_before);
+
+                    // Distinct RetryEvidence is NOT auto-acknowledged and still records cleanly.
+                    let mut w2_diff = c2.worker().clone();
+                    w2_diff
+                        .reports
+                        .push_back(WorkerReport::RetryEvidence { job: j1, evidence: ev2 });
+                    assert_eq!(
+                        w2_diff.poll_durable_report(),
+                        Some(WorkerReport::RetryEvidence { job: j1, evidence: ev2 })
+                    );
+                    let mut rec2_diff = Coordinator::recover(
+                        c2.store().clone(),
+                        InMemoryPatternCatalog::new(),
+                        w2_diff,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        c2.contexts().clone(),
+                    )
+                    .ok()?;
+                    assert!(rec2_diff.worker().unacknowledged_report().is_some());
+                    assert_eq!(rec2_diff.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
             fn rejects_dirty_unbound_worker_on_start_session_tick_and_recover() {
                 let checked = (|| -> Option<()> {
                     let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
@@ -7600,7 +7784,7 @@ mod tests {
 
                 let mut old_snap = FloodDurableWorker::new();
                 old_snap.session = before.worker().session;
-                old_snap.unacked = Some(WorkerReport::Started { job: j1 });
+                old_snap.unacked = Some(WorkerReport::CancelAcknowledged { job: j1 });
 
                 let mut newer_snap = FloodDurableWorker::new();
                 newer_snap.session = before.worker().session;
