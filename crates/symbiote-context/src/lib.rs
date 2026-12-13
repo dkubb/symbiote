@@ -491,6 +491,15 @@ pub enum ContextStoreError {
         /// Maximum permitted entry count.
         max: usize,
     },
+    /// Snapshot contained a [`Context`] whose payload exceeded [`MAX_CONTEXT_TOTAL_BYTES`].
+    ByteLimitExceeded {
+        /// [`ContextId`] of the oversized entry.
+        id: ContextId,
+        /// Observed payload byte count.
+        actual: usize,
+        /// Maximum permitted payload byte count.
+        max: usize,
+    },
 }
 
 impl core::fmt::Display for ContextStoreError {
@@ -505,6 +514,9 @@ impl core::fmt::Display for ContextStoreError {
             }
             Self::CapacityExceeded { count, max } => {
                 write!(f, "context store entry count {count} exceeds maximum {max}")
+            }
+            Self::ByteLimitExceeded { id, actual, max } => {
+                write!(f, "context {id} payload size {actual} bytes exceeds maximum {max}")
             }
         }
     }
@@ -637,13 +649,15 @@ impl<Item> ContextStore<Item> {
     ///
     /// # Errors
     ///
+    /// Returns [`ContextError::ByteLimitExceeded`] when `context` exceeds
+    /// [`MAX_CONTEXT_TOTAL_BYTES`].
     /// Returns [`ContextError::StoreCapacityExceeded`] when `context` is not
     /// present and the store already holds [`MAX_CONTEXT_STORE_ENTRIES`] entries.
     /// Returns [`ContextError::LimitExceeded`] when `context` is not present
     /// and the [`ContextId`] range is exhausted.
     pub fn intern(&mut self, context: Context<Item>) -> Result<ContextId, ContextError>
     where
-        Item: Eq + Hash,
+        Item: Eq + Hash + ContextItemBytes,
     {
         let Ok(outcome) =
             self.intern_with_persist(context, |_, _| Ok::<(), core::convert::Infallible>(()));
@@ -654,12 +668,15 @@ impl<Item> ContextStore<Item> {
     /// with the next deterministic `(ContextId, &Context<Item>)` before
     /// committing `context` into this store.
     ///
-    /// When `context` is already interned, `persist` is not called.
+    /// When `context` exceeds [`MAX_CONTEXT_TOTAL_BYTES`] or is already
+    /// interned, `persist` is not called.
     /// When `persist` returns `Err(err)`, the store remains unchanged.
     ///
     /// # Errors
     ///
     /// Returns `Err(err)` when `persist` fails. Returns
+    /// `Ok(Err(ContextError::ByteLimitExceeded))` when `context` exceeds
+    /// [`MAX_CONTEXT_TOTAL_BYTES`]. Returns
     /// `Ok(Err(ContextError::StoreCapacityExceeded))` when `context` is not
     /// present and the store already holds [`MAX_CONTEXT_STORE_ENTRIES`] entries.
     /// Returns `Ok(Err(ContextError::LimitExceeded))` when `context` is not
@@ -670,8 +687,11 @@ impl<Item> ContextStore<Item> {
         persist: impl FnOnce(ContextId, &Context<Item>) -> Result<(), E>,
     ) -> Result<Result<ContextId, ContextError>, E>
     where
-        Item: Eq + Hash,
+        Item: Eq + Hash + ContextItemBytes,
     {
+        if let Err(err) = context.check_byte_limit() {
+            return Ok(Err(err));
+        }
         let hash = hash_context(&context);
         if let Some(existing) = self.by_hash.get(&hash).and_then(|bucket| {
             bucket
@@ -727,14 +747,16 @@ impl<Item> ContextStore<Item> {
     ///
     /// Returns [`ContextStoreError::DuplicateId`] when `entries` contains two
     /// pairs with the same [`ContextId`], [`ContextStoreError::DuplicateContext`]
-    /// when two distinct [`ContextId`]s map to equal [`Context`] values, or
+    /// when two distinct [`ContextId`]s map to equal [`Context`] values,
     /// [`ContextStoreError::CapacityExceeded`] when more than
-    /// [`MAX_CONTEXT_STORE_ENTRIES`] entries are supplied.
+    /// [`MAX_CONTEXT_STORE_ENTRIES`] entries are supplied, or
+    /// [`ContextStoreError::ByteLimitExceeded`] when any entry exceeds
+    /// [`MAX_CONTEXT_TOTAL_BYTES`].
     pub fn from_entries(
         entries: impl IntoIterator<Item = (ContextId, Context<Item>)>,
     ) -> Result<Self, ContextStoreError>
     where
-        Item: Eq + Hash,
+        Item: Eq + Hash + ContextItemBytes,
     {
         let (map, by_hash) = collect_unique_entries(entries)?;
         let next_id =
@@ -756,7 +778,9 @@ impl<Item> ContextStore<Item> {
     /// pairs with the same [`ContextId`], [`ContextStoreError::DuplicateContext`]
     /// when two distinct [`ContextId`]s map to equal [`Context`] values,
     /// [`ContextStoreError::CapacityExceeded`] when more than
-    /// [`MAX_CONTEXT_STORE_ENTRIES`] entries are supplied, or
+    /// [`MAX_CONTEXT_STORE_ENTRIES`] entries are supplied,
+    /// [`ContextStoreError::ByteLimitExceeded`] when any entry exceeds
+    /// [`MAX_CONTEXT_TOTAL_BYTES`], or
     /// [`ContextStoreError::NextIdNotPastMax`] when `next_id` is `Some(candidate)`
     /// with `candidate <= max_id`.
     pub fn from_entries_with_next_id(
@@ -764,7 +788,7 @@ impl<Item> ContextStore<Item> {
         next_id: Option<ContextId>,
     ) -> Result<Self, ContextStoreError>
     where
-        Item: Eq + Hash,
+        Item: Eq + Hash + ContextItemBytes,
     {
         let (map, by_hash) = collect_unique_entries(entries)?;
         if let (Some(&max_id), Some(candidate)) = (map.keys().next_back(), next_id)
@@ -778,7 +802,7 @@ impl<Item> ContextStore<Item> {
 
 type CollectedEntries<Item> = (BTreeMap<ContextId, Context<Item>>, BTreeMap<u64, Vec<ContextId>>);
 
-fn collect_unique_entries<Item: Eq + Hash>(
+fn collect_unique_entries<Item: Eq + Hash + ContextItemBytes>(
     entries: impl IntoIterator<Item = (ContextId, Context<Item>)>,
 ) -> Result<CollectedEntries<Item>, ContextStoreError> {
     let mut map: BTreeMap<ContextId, Context<Item>> = BTreeMap::new();
@@ -786,6 +810,13 @@ fn collect_unique_entries<Item: Eq + Hash>(
     for (id, ctx) in entries {
         if map.contains_key(&id) {
             return Err(ContextStoreError::DuplicateId(id));
+        }
+        if ctx.check_byte_limit().is_err() {
+            return Err(ContextStoreError::ByteLimitExceeded {
+                id,
+                actual: ctx.total_payload_bytes(),
+                max: MAX_CONTEXT_TOTAL_BYTES,
+            });
         }
         let hash = hash_context(&ctx);
         if let Some(existing) = by_hash.get(&hash).and_then(|bucket| {
@@ -1302,6 +1333,12 @@ mod tests {
             }
         }
 
+        impl ContextItemBytes for CollidingItem {
+            fn context_item_bytes(&self) -> usize {
+                core::mem::size_of::<u64>()
+            }
+        }
+
         // 1. Hash collisions in one bucket disambiguate cleanly by exact Eq.
         let collision_checked = (|| -> Option<()> {
             let mut col_store: ContextStore<CollidingItem> = ContextStore::new();
@@ -1358,6 +1395,46 @@ mod tests {
             Some(())
         })();
         assert_eq!(cap_checked, Some(()));
+    }
+
+    /// Bound to `spec/features/context.feature` (`@CTX-019`).
+    #[test]
+    fn ctx_019_context_store_enforces_max_context_total_bytes() {
+        let checked = (|| -> Option<()> {
+            let mut store: ContextStore<alloc::string::String> = ContextStore::new();
+            let exact = Context::try_new(vec!["a".repeat(MAX_CONTEXT_TOTAL_BYTES)]).ok()?;
+            let id = store.intern(exact.clone()).ok()?;
+            assert_eq!(id, ContextId::const_new::<1>());
+            assert_eq!(store.next_id(), Some(ContextId::const_new::<2>()));
+
+            let oversized =
+                Context::try_new(vec!["a".repeat(MAX_CONTEXT_TOTAL_BYTES), "b".into()]).ok()?;
+            let mut persist_called = false;
+            let interned = store.intern_with_persist(oversized.clone(), |_, _| {
+                persist_called = true;
+                Ok::<(), ()>(())
+            });
+            assert_eq!(interned, Ok(Err(ContextError::ByteLimitExceeded)));
+            assert!(!persist_called);
+            assert_eq!(store.len(), 1);
+            assert_eq!(store.next_id(), Some(ContextId::const_new::<2>()));
+
+            let restore_err =
+                ContextStore::from_entries([(ContextId::const_new::<1>(), oversized)]);
+            assert_eq!(
+                restore_err,
+                Err(ContextStoreError::ByteLimitExceeded {
+                    id: ContextId::const_new::<1>(),
+                    actual: MAX_CONTEXT_TOTAL_BYTES + 1,
+                    max: MAX_CONTEXT_TOTAL_BYTES,
+                })
+            );
+            if let Err(display_err) = restore_err {
+                assert!(display_err.to_string().contains("payload size"));
+            }
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
     }
 
     #[test]

@@ -255,3 +255,12 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       And Coordinator acknowledges and drops excess capped terminal-job LateNotifications in bounded per-tick batches without consuming EventIds or rejected slots
       And premature LateNotifications for non-terminal, Succeeded, or unknown Jobs still refuse cleanly via TickOutcome::ReportRefused
       And the healthy main branch completes the Session with replay parity
+
+  Rule: In-memory and durable ContextStores enforce the identical MAX_CONTEXT_TOTAL_BYTES limit early
+
+    @RT-25
+    Scenario: Coordinator fails oversized Contexts identically across in-memory and SessionPersistence stores
+      Given both an in-memory Coordinator and a SessionPersistence Coordinator configured with MAX_CONTEXT_TOTAL_BYTES
+      When start_session, WorkerReport::Succeeded, or a fan-in atomic Job produces a Context exceeding MAX_CONTEXT_TOTAL_BYTES
+      Then both Coordinators fail early with RuntimeError::Context(ContextError::ByteLimitExceeded) without writing partial durable state or dispatching oversized inputs
+      And when a Terminal side-branch Composite Transition join exceeds MAX_CONTEXT_TOTAL_BYTES, both Coordinators emit CompositeEntryRejectionReason::RecordTooLarge once and complete the healthy main path

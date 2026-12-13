@@ -118,3 +118,11 @@ Feature: Bounded Context values, join, and EffectiveInput keys
     Then all MAX_CONTEXT_STORE_ENTRIES distinct Contexts receive ascending ContextIds and the duplicate reuses its existing ContextId
     And interning one additional distinct Context returns ContextError::StoreCapacityExceeded
     And restoring more than MAX_CONTEXT_STORE_ENTRIES entries returns ContextStoreError::CapacityExceeded
+
+  @CTX-019
+  Scenario: ContextStore rejects Context values whose payload exceeds MAX_CONTEXT_TOTAL_BYTES
+    Given an empty ContextStore
+    When the caller interns a Context at MAX_CONTEXT_TOTAL_BYTES and then a Context at MAX_CONTEXT_TOTAL_BYTES + 1 bytes
+    Then the Context at MAX_CONTEXT_TOTAL_BYTES interns cleanly
+    And the Context exceeding MAX_CONTEXT_TOTAL_BYTES returns ContextError::ByteLimitExceeded without invoking persist or advancing next_id
+    And restoring an entry exceeding MAX_CONTEXT_TOTAL_BYTES returns ContextStoreError::ByteLimitExceeded

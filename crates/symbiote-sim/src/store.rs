@@ -54,7 +54,7 @@ pub(crate) fn start_session_with_retries<Item, P, W, E, R>(
     store_faults_recovered: &mut usize,
 ) -> Result<(), SimError>
 where
-    Item: Clone + Eq + core::hash::Hash,
+    Item: Clone + Eq + core::hash::Hash + symbiote_context::ContextItemBytes,
     W: WorkerPort<Item>,
     E: RuntimeEnv,
 {
@@ -90,7 +90,7 @@ pub(crate) fn step_tick_with_store_parity<Item, S, P, W, E, R>(
     store_faults_recovered: &mut usize,
 ) -> Result<Option<TickOutcome>, SimError>
 where
-    Item: Clone + Eq + core::hash::Hash,
+    Item: Clone + Eq + core::hash::Hash + symbiote_context::ContextItemBytes,
     S: EventLogStore,
     P: PatternCatalog<CapabilityId, GuardTag>,
     W: WorkerPort<Item>,

@@ -4016,8 +4016,10 @@ mod durable_persistence_scenarios {
                         Fact::JobSubmitted { job, .. } => {
                             let cap = coord.view().job(*job)?.capability.as_u16();
                             let delta = match cap {
-                                2 => vec!["A".repeat(2_500_000)],
-                                3 => vec!["B".repeat(2_500_000)],
+                                // Each 450 KiB NUL string stays under MAX_CONTEXT_TOTAL_BYTES (2 MiB)
+                                // and JSON-escapes to 2.7 MiB (< 4 MiB); joining both stays at 900 KiB
+                                // raw while JSON-escaping to 5.4 MiB (> 4 MiB JSONL record cap).
+                                2 | 3 => vec!["\u{0000}".repeat(450_000)],
                                 _ => vec![format!("cap-{cap}")],
                             };
                             coord
@@ -4312,6 +4314,250 @@ mod durable_persistence_scenarios {
             .ok()?;
             assert!(matches!(rec_owned.tick(), Ok(TickOutcome::Blocked(_))));
             assert_eq!(rec_owned.view().job(job).map(|rec| rec.phase), Some(JobPhase::Submitted));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    fn make_rt25_mem_coord(
+        cap: Capacity,
+    ) -> Coordinator<
+        String,
+        symbiote_runtime::InMemoryEventLogStore,
+        InMemoryPatternCatalog<CapabilityId, GuardTag>,
+        ScriptedWorker,
+        DeterministicEnv,
+    > {
+        Coordinator::new(
+            symbiote_runtime::InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            ScriptedWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(cap, CausalFifoRanker),
+            ContextStore::<String>::new(),
+        )
+    }
+
+    type Rt25FileCoord = Coordinator<
+        String,
+        symbiote_runtime::FileEventLogStore,
+        InMemoryPatternCatalog<CapabilityId, GuardTag>,
+        ScriptedWorker,
+        DeterministicEnv,
+        CausalFifoRanker,
+        symbiote_runtime::FileContextLog<String>,
+    >;
+
+    fn make_rt25_file_coord(dir: &TempSessionDir, cap: Capacity) -> Option<Rt25FileCoord> {
+        let bundle = SessionPersistence::open(dir.path()).ok()?;
+        let (ctx_log, ctx_store) = bundle.open_context_log::<String>().ok()?;
+        Some(Coordinator::with_context_sink(
+            bundle.open_event_log().ok()?,
+            InMemoryPatternCatalog::new(),
+            ScriptedWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(cap, CausalFifoRanker),
+            ctx_store,
+            ctx_log,
+        ))
+    }
+
+    fn drive_rt25_fanin_to_error<
+        S: EventLogStore,
+        C: symbiote_runtime::ContextStoreSink<String>,
+    >(
+        coord: &mut Coordinator<
+            String,
+            S,
+            InMemoryPatternCatalog<CapabilityId, GuardTag>,
+            ScriptedWorker,
+            DeterministicEnv,
+            CausalFifoRanker,
+            C,
+        >,
+        wf: symbiote_petri::WorkflowNet<CapabilityId, GuardTag>,
+        tag: GuardTag,
+    ) -> Option<RuntimeError> {
+        use symbiote_context::MAX_CONTEXT_TOTAL_BYTES;
+
+        drop(coord.start_session(SessionId::const_new::<3>(), wf, Context::empty(), tag).ok()?);
+        for _ in 0..32 {
+            match coord.tick() {
+                Ok(TickOutcome::Progressed(acc)) => {
+                    if let Fact::JobSubmitted { job, .. } = acc.payload() {
+                        let cap = coord.view().job(*job)?.capability.as_u16();
+                        let delta = match cap {
+                            2 => vec!["A".repeat(MAX_CONTEXT_TOTAL_BYTES / 2 + 1)],
+                            3 => vec!["B".repeat(MAX_CONTEXT_TOTAL_BYTES / 2 + 1)],
+                            _ => vec!["root".to_owned()],
+                        };
+                        coord.worker_mut().reports.push_back(WorkerReport::Started { job: *job });
+                        coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                            job: *job,
+                            outcome: tag,
+                            context_delta: delta,
+                            expansion: None,
+                        });
+                    }
+                }
+                Err(err) => return Some(err),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn drive_rt25_comp_to_done<S: EventLogStore, C: symbiote_runtime::ContextStoreSink<String>>(
+        coord: &mut Coordinator<
+            String,
+            S,
+            InMemoryPatternCatalog<CapabilityId, GuardTag>,
+            ScriptedWorker,
+            DeterministicEnv,
+            CausalFifoRanker,
+            C,
+        >,
+        wf: symbiote_petri::WorkflowNet<CapabilityId, GuardTag>,
+        tag: GuardTag,
+    ) -> Option<bool> {
+        use symbiote_context::MAX_CONTEXT_TOTAL_BYTES;
+        use symbiote_kernel::CompositeEntryRejectionReason;
+
+        drop(coord.start_session(SessionId::const_new::<4>(), wf, Context::empty(), tag).ok()?);
+        let mut rejected = false;
+        for _ in 0..64 {
+            match coord.tick().ok()? {
+                TickOutcome::Progressed(acc) => match acc.payload() {
+                    Fact::JobSubmitted { job, .. } => {
+                        let cap = coord.view().job(*job)?.capability.as_u16();
+                        let delta = match cap {
+                            2 => vec!["A".repeat(MAX_CONTEXT_TOTAL_BYTES / 2 + 1)],
+                            3 => vec!["B".repeat(MAX_CONTEXT_TOTAL_BYTES / 2 + 1)],
+                            _ => vec![format!("cap-{cap}")],
+                        };
+                        coord.worker_mut().reports.push_back(WorkerReport::Started { job: *job });
+                        coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                            job: *job,
+                            outcome: tag,
+                            context_delta: delta,
+                            expansion: None,
+                        });
+                    }
+                    Fact::CompositeEntryRejected {
+                        reason: CompositeEntryRejectionReason::RecordTooLarge,
+                        ..
+                    } => {
+                        rejected = true;
+                    }
+                    _ => {}
+                },
+                TickOutcome::Completed(_) => return Some(rejected),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Bound to `spec/features/runtime.feature` (`@RT-25`).
+    #[test]
+    fn rt_25_unified_context_byte_cap_parity_across_in_memory_and_durable_stores() {
+        use symbiote_atlas::fan_out_join;
+        use symbiote_context::{ContextError, MAX_CONTEXT_TOTAL_BYTES};
+
+        let checked = (|| -> Option<()> {
+            let tag = GuardTag::const_new::<1>();
+            let wf_one = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+            let oversized =
+                Context::try_new(vec!["z".repeat(MAX_CONTEXT_TOTAL_BYTES), "!".to_owned()]).ok()?;
+
+            // 1. start_session rejects > MAX_CONTEXT_TOTAL_BYTES identically in memory and on disk.
+            let dir_start = TempSessionDir::new("rt25-start-oversized").ok()?;
+            let mut mem_start = make_rt25_mem_coord(Capacity::const_new::<2>());
+            let mut file_start = make_rt25_file_coord(&dir_start, Capacity::const_new::<2>())?;
+            assert_eq!(
+                mem_start.start_session(
+                    SessionId::const_new::<1>(),
+                    wf_one.clone(),
+                    oversized.clone(),
+                    tag,
+                ),
+                Err(RuntimeError::Context(ContextError::ByteLimitExceeded))
+            );
+            assert_eq!(
+                file_start.start_session(
+                    SessionId::const_new::<1>(),
+                    wf_one.clone(),
+                    oversized,
+                    tag,
+                ),
+                Err(RuntimeError::Context(ContextError::ByteLimitExceeded))
+            );
+            assert_eq!(file_start.store().load_snapshot().ok()?.accepted.len(), 0);
+            assert!(file_start.contexts().is_empty());
+
+            // 2. WorkerReport::Succeeded exceeding MAX_CONTEXT_TOTAL_BYTES fails early identically.
+            let dir_succ = TempSessionDir::new("rt25-succeeded-oversized").ok()?;
+            let mut mem_succ = make_rt25_mem_coord(Capacity::const_new::<2>());
+            let mut file_succ = make_rt25_file_coord(&dir_succ, Capacity::const_new::<2>())?;
+            let half = "h".repeat(MAX_CONTEXT_TOTAL_BYTES / 2 + 1);
+            let init_half = Context::try_new(vec![half.clone()]).ok()?;
+            let s2 = SessionId::const_new::<2>();
+            drop(mem_succ.start_session(s2, wf_one.clone(), init_half.clone(), tag).ok()?);
+            drop(file_succ.start_session(s2, wf_one, init_half, tag).ok()?);
+            let j1 = JobId::const_new::<1>();
+            for _ in 0..2 {
+                assert!(matches!(mem_succ.tick(), Ok(TickOutcome::Progressed(_))));
+                assert!(matches!(file_succ.tick(), Ok(TickOutcome::Progressed(_))));
+            }
+            for reports in [&mut mem_succ.worker_mut().reports, &mut file_succ.worker_mut().reports]
+            {
+                reports.push_back(WorkerReport::Started { job: j1 });
+                reports.push_back(WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: vec![half.clone()],
+                    expansion: None,
+                });
+            }
+            assert!(matches!(mem_succ.tick(), Ok(TickOutcome::Progressed(_))));
+            assert!(matches!(file_succ.tick(), Ok(TickOutcome::Progressed(_))));
+            assert_eq!(
+                mem_succ.tick(),
+                Err(RuntimeError::Context(ContextError::ByteLimitExceeded))
+            );
+            assert_eq!(
+                file_succ.tick(),
+                Err(RuntimeError::Context(ContextError::ByteLimitExceeded))
+            );
+
+            // 3. Fan-in atomic join exceeding MAX_CONTEXT_TOTAL_BYTES fails early before dispatch.
+            let fan_wf = fan_out_join(
+                CapabilityId::const_new::<1>(),
+                vec![CapabilityId::const_new::<2>(), CapabilityId::const_new::<3>()],
+                CapabilityId::const_new::<4>(),
+            )
+            .ok()?;
+            let dir_fan = TempSessionDir::new("rt25-fanin-oversized").ok()?;
+            let mut mem_fan = make_rt25_mem_coord(Capacity::const_new::<4>());
+            let mut file_fan = make_rt25_file_coord(&dir_fan, Capacity::const_new::<4>())?;
+            assert_eq!(
+                drive_rt25_fanin_to_error(&mut mem_fan, fan_wf.clone(), tag),
+                Some(RuntimeError::Context(ContextError::ByteLimitExceeded))
+            );
+            assert_eq!(
+                drive_rt25_fanin_to_error(&mut file_fan, fan_wf, tag),
+                Some(RuntimeError::Context(ContextError::ByteLimitExceeded))
+            );
+            assert_eq!(mem_fan.worker().dispatched.len(), 3);
+            assert_eq!(file_fan.worker().dispatched.len(), 3);
+
+            // 4. Composite side-branch join exceeding MAX_CONTEXT_TOTAL_BYTES retires cleanly.
+            let comp_wf = build_composite_join_net()?;
+            let dir_comp = TempSessionDir::new("rt25-composite-byte-cap").ok()?;
+            let mut mem_comp = make_rt25_mem_coord(Capacity::const_new::<4>());
+            let mut file_comp = make_rt25_file_coord(&dir_comp, Capacity::const_new::<4>())?;
+            assert_eq!(drive_rt25_comp_to_done(&mut mem_comp, comp_wf.clone(), tag), Some(true));
+            assert_eq!(drive_rt25_comp_to_done(&mut file_comp, comp_wf, tag), Some(true));
             Some(())
         })();
         assert_eq!(checked, Some(()));

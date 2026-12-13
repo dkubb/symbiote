@@ -4171,7 +4171,7 @@ fn build_overlapping_diamond_workflow()
     Ok(WorkflowNet::try_new(net, p1, p9, Vec::new())?)
 }
 
-fn run_atomic_step<Item: Clone + Eq + core::hash::Hash>(
+fn run_atomic_step<Item: Clone + Eq + core::hash::Hash + symbiote_context::ContextItemBytes>(
     state: &mut ExecutionState,
     store: &mut ContextStore<Item>,
     seq: &mut u64,

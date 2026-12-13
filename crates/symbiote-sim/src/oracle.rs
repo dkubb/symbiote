@@ -4,7 +4,7 @@ use core::fmt;
 use core::hash::Hash;
 use std::collections::{BTreeMap, BTreeSet};
 
-use symbiote_context::ContextStore;
+use symbiote_context::{ContextItemBytes, ContextStore};
 use symbiote_event_log::{Accepted, CausalRecord, EventId};
 use symbiote_kernel::{
     CapabilityId, CreatedJobSummary, ExecutionState, ExecutionView, Fact, JobId, JobRecord,
@@ -220,7 +220,7 @@ impl InvariantOracle {
     /// # Errors
     ///
     /// Returns [`OracleError`] if any invariant or context-verified replay check fails.
-    pub fn check_step_invariants_with_contexts<Item: Clone + Eq + Hash>(
+    pub fn check_step_invariants_with_contexts<Item: Clone + Eq + Hash + ContextItemBytes>(
         view: &ExecutionView<'_>,
         contexts: &ContextStore<Item>,
         capacity: Capacity,
@@ -445,7 +445,7 @@ pub fn check_step_invariants(
 /// Returns [`OracleError`] when admission count exceeds `capacity`, accepted and
 /// rejected `EventId` sets overlap, `contexts` fails bijective reconstruction,
 /// context-verified replay fails, or replay diverges from `view`.
-pub fn check_step_invariants_with_contexts<Item: Clone + Eq + Hash>(
+pub fn check_step_invariants_with_contexts<Item: Clone + Eq + Hash + ContextItemBytes>(
     view: &ExecutionView<'_>,
     contexts: &ContextStore<Item>,
     capacity: Capacity,

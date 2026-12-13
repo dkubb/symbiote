@@ -5,7 +5,7 @@ use core::hash::{Hash, Hasher};
 use std::collections::{BTreeMap, BTreeSet};
 
 use symbiote_atlas::PatternCatalog;
-use symbiote_context::{Context, ContextError, ContextId, ContextStore};
+use symbiote_context::{Context, ContextError, ContextId, ContextItemBytes, ContextStore};
 use symbiote_event_log::{Accepted, EventId, ProducerId, Proposal, Refusal};
 use symbiote_kernel::{
     CapabilityId, Command, CompositeEntryRejectionReason, EpochMillis, ExecutionView, Fact,
@@ -427,7 +427,7 @@ impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R, FileContextLog<Item>>
         durable_contexts: DurableContextStore<Item>,
     ) -> Result<Self, RuntimeError>
     where
-        Item: Clone + Eq + Hash + serde::Serialize + serde::de::DeserializeOwned,
+        Item: Clone + Eq + Hash + ContextItemBytes + serde::Serialize + serde::de::DeserializeOwned,
         S: EventLogStore,
         P: PatternCatalog<CapabilityId, GuardTag>,
         W: WorkerPort<Item>,
@@ -597,7 +597,7 @@ where
         contexts: ContextStore<Item>,
     ) -> Result<Self, RuntimeError>
     where
-        Item: Hash,
+        Item: Hash + ContextItemBytes,
         P: PatternCatalog<CapabilityId, GuardTag>,
         W: WorkerPort<Item>,
     {
@@ -615,7 +615,7 @@ where
 
 impl<Item, S, P, W, E, R, C> Coordinator<Item, S, P, W, E, R, C>
 where
-    Item: Clone + Eq + Hash,
+    Item: Clone + Eq + Hash + ContextItemBytes,
     S: EventLogStore,
     E: RuntimeEnv,
 {
@@ -1030,7 +1030,7 @@ where
 
 impl<Item, S, P, W, E, R, C> Coordinator<Item, S, P, W, E, R, C>
 where
-    Item: Clone + Eq + Hash,
+    Item: Clone + Eq + Hash + ContextItemBytes,
     S: EventLogStore,
     P: PatternCatalog<CapabilityId, GuardTag>,
     W: WorkerPort<Item>,
@@ -1357,6 +1357,14 @@ where
                     })
                     .map(TickOutcome::Progressed)
                 }
+                Err(RuntimeError::Context(ContextError::ByteLimitExceeded)) => self
+                    .apply_coordinator_command(Command::RejectCompositeEntry {
+                        parent_scope: ready.scope,
+                        transition: ready.transition,
+                        selected_indices: ready.selected_indices,
+                        reason: CompositeEntryRejectionReason::RecordTooLarge,
+                    })
+                    .map(TickOutcome::Progressed),
                 Err(err) => Err(err),
             },
             Err(KernelError::Context(ContextError::LimitExceeded)) => self
@@ -1418,6 +1426,7 @@ where
             }
             Err(err) => return Err(RuntimeError::Kernel(err)),
         };
+        let _ = input.context().check_byte_limit().map_err(RuntimeError::Context)?;
 
         let deadline_epoch_ms = self.worker.next_job_deadline();
         let accepted =
@@ -1999,7 +2008,7 @@ fn translate_worker_report<Item, S, P, C>(
     report: &WorkerReport<Item>,
 ) -> Result<Command, RuntimeError>
 where
-    Item: Clone + Eq + Hash,
+    Item: Clone + Eq + Hash + ContextItemBytes,
     P: PatternCatalog<CapabilityId, GuardTag>,
     C: ContextStoreSink<Item>,
 {
