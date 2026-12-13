@@ -913,14 +913,15 @@ tasks:
 - id: T-VERIFY-SYN-ESCAPES-AND-BRANCH-COV
   title: Harden xtask verify with syn Verus-escape scanning, Tier 0/Python checks, branch coverage, and CI workflow
   description: 'Opus Audit High #4, Medium #7 + Low verification hygiene: (1) parse Rust AST with syn in xtask verify to catch path-qualified vstd::prelude::admit()/verus_builtin::assume(), uninterp, fndecl, verus_verify, axiom fn, #[verifier::external], #![coverage(off)], and scan xtask/ itself; (2) enable true 4-axis branch coverage (--branch via pinned nightly toolchain or explicit mode) in xtask coverage so branch misses actually fail the gate; (3) harden Tier 0 isolation check against [dependencies.symbiote-*], renamed packages, and CamelCase harness vocabulary, harden no-Python check for python shebangs, enable clippy::allow_attributes_without_reason, and add SHA-pinned .github/workflows/ci.yml.'
-  status: active
+  status: completed
   assignee: antigravity:worker-verify-syn-escapes
   depends_on:
   - T-VERIFY-AST-AND-MUTATION-GAPS
   git_branch: dkubb/add/syn-escapes-branch-cov
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-verify-syn-escapes
   git_base_revision: 8f6b9c71b87184916dd251f3ce75f018f2197d79
-  git_head_revision: 8f6b9c71b87184916dd251f3ce75f018f2197d79
+  git_head_revision: 9bccbf70cf758a167b425a4905b9864d0ec8882d
+  evidence: 'HEAD 9bccbf70cf758a167b425a4905b9864d0ec8882d: 16 atomic commits migrating Verus escape + coverage(...), verin opt-in, and generic JsonSchema xtask checks onto syn AST parsing across crates/apps/xtask, enabling true nightly --branch 4-axis coverage (nightly-2026-12-09), hardening Tier 0 manifest/CamelCase + No-Python shebang checks, enabling allow_attributes_without_reason=deny, restoring default-feature xtask test passes, and adding SHA-pinned .github/workflows/ci.yml + workflow pinning ratchet. cargo xtask ci, verus, deny (workspace + xtask), primitive-audit, and coverage --report-only PASS.'
 - id: T-VERUS-POSTCONDITIONS-AND-PROVENANCE
   title: Strengthen Verus postconditions, string provenance accessors, and CompiledBudget model check
   description: 'Astra Verus/Verin audit (/private/tmp/symbiote-verus-audit.3vita26O): (1) strengthen postconditions on all 7 Verus proof functions (compiled_net_budget exact iff, find_conflict_in_range/find_conflict_arc_pair i<j, collect_fresh_u16_in_range prefix & lo-bound, allocate_fresh_u16_ids/place_ids/transition_ids exact min(requested, free_slots) cardinality); (2) strengthen whole-string UTF-8 & alphabet provenance contracts on PatternId, TaskId, and ArtifactDigest; (3) add fork + join < transitions cross-field check to CompiledBudget verin::model.'
