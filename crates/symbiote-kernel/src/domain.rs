@@ -742,6 +742,94 @@ verin::verus! {
             !self.is_open()
         }
     }
+
+    /// Wall-clock timestamp expressed in milliseconds since
+    /// `1970-01-01T00:00:00Z` for durable cross-restart `Job` deadlines.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct EpochMillis {
+        millis: u64,
+    }
+
+    impl EpochMillis {
+        /// Spec accessor for the underlying millisecond timestamp value.
+        pub closed spec fn spec_millis(self) -> u64 {
+            self.millis
+        }
+
+        /// Construct an [`EpochMillis`] from raw milliseconds since `1970-01-01T00:00:00Z`.
+        #[inline]
+        #[must_use]
+        pub const fn from_millis(millis: u64) -> (out: Self)
+            ensures
+                out.spec_millis() == millis,
+        {
+            Self { millis }
+        }
+
+        /// Return the underlying milliseconds since `1970-01-01T00:00:00Z`.
+        #[inline]
+        #[must_use]
+        pub const fn as_millis(self) -> (out: u64)
+            ensures
+                out == self.spec_millis(),
+        {
+            self.millis
+        }
+
+        /// Advance this timestamp by `delta_ms` milliseconds, saturating at `u64::MAX`.
+        #[inline]
+        #[must_use]
+        pub const fn saturating_add_millis(self, delta_ms: u64) -> (out: Self)
+            ensures
+                out.spec_millis() >= self.spec_millis(),
+                if (self.spec_millis() as int) + (delta_ms as int) <= u64::MAX as int {
+                    out.spec_millis() as int == (self.spec_millis() as int) + (delta_ms as int)
+                } else {
+                    out.spec_millis() == u64::MAX
+                },
+        {
+            if self.millis > u64::MAX - delta_ms {
+                Self { millis: u64::MAX }
+            } else {
+                Self { millis: self.millis + delta_ms }
+            }
+        }
+
+        /// Return `true` if and only if this timestamp has reached or passed `deadline`.
+        #[inline]
+        #[must_use]
+        pub const fn has_reached(self, deadline: Self) -> (out: bool)
+            ensures
+                out == (self.spec_millis() >= deadline.spec_millis()),
+        {
+            self.millis >= deadline.millis
+        }
+    }
+}
+
+impl EpochMillis {
+    /// Zero wall-clock timestamp origin (`1970-01-01T00:00:00Z`, `0 ms`).
+    pub const ZERO: Self = Self::from_millis(0);
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for EpochMillis {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_u64(self.as_millis())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for EpochMillis {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        u64::deserialize(deserializer).map(Self::from_millis)
+    }
 }
 
 #[cfg(test)]
@@ -752,11 +840,28 @@ mod tests {
     use verin::ClosedSet;
 
     use super::{
-        CapabilityId, CompositeEntryRejectionReason, ExpansionState, FailureKind,
+        CapabilityId, CompositeEntryRejectionReason, EpochMillis, ExpansionState, FailureKind,
         INITIAL_REVISION_ID, JobId, JobPhase, ROOT_SCOPE_ID, RetrySafetyEvidence, RetrySafetyKind,
         RetryWitnessId, RetryWitnessIdError, RevisionId, ScopeDrainState, ScopeInstanceId,
         ScopeOutputState, SessionId, SpliceAdmissibility, SpliceRejectionReason,
     };
+
+    #[test]
+    fn epoch_millis_enforces_saturating_addition_and_deadline_ordering() {
+        let start = EpochMillis::from_millis(1_700_000_000_000);
+        assert_eq!(EpochMillis::ZERO.as_millis(), 0);
+        assert_eq!(start.as_millis(), 1_700_000_000_000);
+        let deadline = start.saturating_add_millis(5_000);
+        assert_eq!(deadline.as_millis(), 1_700_000_005_000);
+        assert!(!start.has_reached(deadline));
+        assert!(!EpochMillis::from_millis(1_700_000_004_999).has_reached(deadline));
+        assert!(deadline.has_reached(deadline));
+        assert!(EpochMillis::from_millis(1_700_000_005_001).has_reached(deadline));
+        assert_eq!(
+            EpochMillis::from_millis(u64::MAX - 5).saturating_add_millis(10),
+            EpochMillis::from_millis(u64::MAX)
+        );
+    }
 
     const MAX_I64_U64: u64 = 9_223_372_036_854_775_807;
 
