@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 use symbiote_adapter_cli::{
-    CapabilityTaskRouter, CliExecutionMode, CliFailureDiagnostic, CliTaskRoute,
-    ConcurrentCliWorkerPort, ExitCode, ProcessExit, ProcessSpawner, PromptText, SyntheticOutcome,
-    TaskRoute, TaskRouteKey, UnroutedJobPolicy, WorkingDir,
+    CapabilityTaskRouter, CliExecutionMode, CliFailureDiagnostic, CliTaskRoute, CommandSpec,
+    ConcurrentCliWorkerPort, ExitCode, ProcessError, ProcessExit, ProcessSpawner, PromptText,
+    SyntheticOutcome, TaskRoute, TaskRouteKey, UnroutedJobPolicy, WorkingDir,
 };
 use symbiote_context::{Context, ContextStore};
 use symbiote_event_log::{Accepted, DEFAULT_MAX_EVENTS, EventId};
@@ -518,6 +518,61 @@ pub fn load_and_compile_plan(
     Ok(graph.compile(filter.to_plan_filter())?)
 }
 
+fn validated_working_dir(field: &'static str, raw: &str) -> Result<WorkingDir, AppError> {
+    let dir = WorkingDir::try_new(raw.to_owned())
+        .map_err(|err| AppError::InvalidConfig { field, detail: err.to_string() })?;
+    if dir.as_str() != raw {
+        return Err(AppError::InvalidConfig {
+            field,
+            detail: format!(
+                "canonical directory path `{raw}` cannot start or end with ASCII whitespace"
+            ),
+        });
+    }
+    Ok(dir)
+}
+
+struct PinnedWorktreeSpawner<S> {
+    inner: S,
+}
+
+impl<S: ProcessSpawner> ProcessSpawner for PinnedWorktreeSpawner<S> {
+    type Handle = S::Handle;
+
+    fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+        if let Some(dir) = spec.working_dir.as_ref() {
+            let expected = Path::new(dir.as_str());
+            if !expected.is_dir() {
+                return Err(ProcessError::SpawnFailed {
+                    program: spec.program.as_str().to_owned(),
+                    detail: format!(
+                        "pinned working directory `{}` no longer exists or is not a directory",
+                        expected.display()
+                    ),
+                });
+            }
+            let actual = fs::canonicalize(expected).map_err(|err| ProcessError::SpawnFailed {
+                program: spec.program.as_str().to_owned(),
+                detail: format!(
+                    "failed to re-canonicalize pinned working directory `{}` at dispatch: {err}",
+                    expected.display()
+                ),
+            })?;
+            if actual != expected {
+                return Err(ProcessError::SpawnFailed {
+                    program: spec.program.as_str().to_owned(),
+                    detail: format!(
+                        "pinned working directory `{}` drifted to `{}` before dispatch",
+                        expected.display(),
+                        actual.display()
+                    ),
+                });
+            }
+        }
+        self.inner.spawn(spec)
+    }
+}
+
 fn fallback_plan_working_dir(
     plan_path: &PlanPath,
     mode: ExecutionMode,
@@ -551,8 +606,7 @@ fn fallback_plan_working_dir(
         field: "plan_path",
         detail: "plan parent directory is not valid UTF-8".to_owned(),
     })?;
-    WorkingDir::try_new(raw.to_owned())
-        .map_err(|err| AppError::InvalidConfig { field: "plan_path", detail: err.to_string() })
+    validated_working_dir("plan_path", raw)
 }
 
 fn resolve_task_working_dir(
@@ -596,10 +650,7 @@ fn resolve_task_working_dir(
         field: "git_worktree_path",
         detail: "task worktree directory is not valid UTF-8".to_owned(),
     })?;
-    WorkingDir::try_new(raw.to_owned()).map_err(|err| AppError::InvalidConfig {
-        field: "git_worktree_path",
-        detail: err.to_string(),
-    })
+    validated_working_dir("git_worktree_path", raw)
 }
 
 fn render_task_instructions(task: &BoundTask) -> Result<PromptText, AppError> {
@@ -1784,8 +1835,12 @@ where
     if options.worker_mode == CliExecutionMode::WorkspaceWrite {
         router = router.with_unrouted_policy(UnroutedJobPolicy::FailClosed);
     }
-    let worker =
-        ConcurrentCliWorkerPort::new(provider_config, spawner, Vec::new()).with_task_router(router);
+    let worker = ConcurrentCliWorkerPort::new(
+        provider_config,
+        PinnedWorktreeSpawner { inner: spawner },
+        Vec::new(),
+    )
+    .with_task_router(router);
     let params = PlanLoopParams {
         options,
         compiled: &compiled,
@@ -3557,6 +3612,72 @@ tasks:
                     |_| {},
                 );
                 assert!(matches!(resumed, Ok(PlanExecutionOutput::Executed(_))));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn rejects_whitespace_trimmed_working_dirs_and_rechecks_canonical_worktree_at_dispatch() {
+            let checked = (|| -> Option<()> {
+                // 1. Canonical path ending in ASCII whitespace fails closed instead of silently trimming.
+                let tmp = TempPlanDir::new("ws-worktree").ok()?;
+                let trailing_ws_dir = tmp.path.join("wt-trailing ");
+                fs::create_dir(&trailing_ws_dir).ok()?;
+                let trailing_plan = trailing_ws_dir.join("plan.yaml");
+                fs::write(&trailing_plan, "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n")
+                    .ok()?;
+                let trailing_plan_path =
+                    PlanPath::try_new(trailing_plan.to_str()?.to_owned()).ok()?;
+                let ws_opts = base_options(trailing_plan_path);
+                assert!(matches!(
+                    execute_plan_with_spawner(
+                        &ws_opts,
+                        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                        |_| {},
+                        |_| {},
+                    ),
+                    Err(AppError::InvalidConfig { field: "plan_path", ref detail })
+                        if detail.contains("ASCII whitespace")
+                ));
+
+                // 2. PinnedWorktreeSpawner rejects a pinned worktree swapped to a symlink or removed at dispatch.
+                let pinned_dir = tmp.path.join("pinned");
+                let other_dir = tmp.path.join("other");
+                fs::create_dir(&pinned_dir).ok()?;
+                fs::create_dir(&other_dir).ok()?;
+                let canon_pinned = fs::canonicalize(&pinned_dir).ok()?;
+                let mut spawner = super::super::PinnedWorktreeSpawner {
+                    inner: ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                };
+                let spec = CommandSpec {
+                    program: symbiote_adapter_cli::ProgramName::try_new("agy".to_owned()).ok()?,
+                    args: symbiote_adapter_cli::CommandArgs::empty(),
+                    stdin: symbiote_adapter_cli::CommandStdin::try_new(String::new()).ok()?,
+                    working_dir: Some(
+                        symbiote_adapter_cli::WorkingDir::try_new(
+                            canon_pinned.to_str()?.to_owned(),
+                        )
+                        .ok()?,
+                    ),
+                };
+
+                // Remove the pinned directory -> dispatch fails closed before calling inner spawner.
+                fs::remove_dir(&pinned_dir).ok()?;
+                assert!(matches!(
+                    spawner.spawn(&spec),
+                    Err(ProcessError::SpawnFailed { ref detail, .. }) if detail.contains("no longer exists")
+                ));
+
+                // Replace the pinned path with a symlink pointing to `other_dir` -> dispatch detects drift!
+                #[cfg(unix)]
+                {
+                    std::os::unix::fs::symlink(&other_dir, &pinned_dir).ok()?;
+                    assert!(matches!(
+                        spawner.spawn(&spec),
+                        Err(ProcessError::SpawnFailed { ref detail, .. }) if detail.contains("drifted")
+                    ));
+                }
                 Some(())
             })();
             assert_eq!(checked, Some(()));
