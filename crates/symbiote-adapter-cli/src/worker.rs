@@ -912,16 +912,30 @@ impl<H: SpawnedProcess> ProcessLifecycle<H> {
                         Some(done)
                     } else {
                         match handle.try_wait() {
-                            Ok(Some(output)) => {
-                                let (report, diagnostic) =
-                                    translate_cli_output(provider, job_id, &output);
-                                Some(CompletedCliJob {
-                                    job_id,
-                                    report,
-                                    follow_up: None,
-                                    diagnostic,
-                                })
-                            }
+                            Ok(Some(output)) => match reason {
+                                StopReason::Cancelled => {
+                                    let (report, diagnostic) =
+                                        translate_cli_output(provider, job_id, &output);
+                                    Some(CompletedCliJob {
+                                        job_id,
+                                        report,
+                                        follow_up: None,
+                                        diagnostic,
+                                    })
+                                }
+                                StopReason::PollFailure(diag) => {
+                                    let failure_reason = diag.reason();
+                                    Some(CompletedCliJob {
+                                        job_id,
+                                        report: WorkerReport::Failed {
+                                            job: job_id,
+                                            reason: failure_reason,
+                                        },
+                                        follow_up: None,
+                                        diagnostic: Some(diag.clone()),
+                                    })
+                                }
+                            },
                             Ok(None) | Err(_) => None,
                         }
                     }
@@ -2871,6 +2885,72 @@ mod tests {
                 Some(WorkerReport::Failed { job: job_id, reason: FailureKind::CapabilityError })
             );
             assert!(killed.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(port.in_flight_count(), 0);
+            assert_eq!(
+                port.failure_diagnostic(job_id).map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::PollFailed)
+            );
+        }
+
+        #[test]
+        fn stopping_poll_failure_preserves_failure_even_when_late_output_arrives() {
+            struct PollErrorThenLateSuccessHandle {
+                polls: VecDeque<Result<Option<ProcessOutput>, ProcessError>>,
+            }
+
+            impl SpawnedProcess for PollErrorThenLateSuccessHandle {
+                fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                    self.polls.pop_front().unwrap_or(Ok(None))
+                }
+
+                fn kill(&mut self) -> Result<(), ProcessError> {
+                    Err(ProcessError::IoFailed("EPERM".to_owned()))
+                }
+            }
+
+            struct SingleHandleSpawner(Option<PollErrorThenLateSuccessHandle>);
+
+            impl ProcessSpawner for SingleHandleSpawner {
+                type Handle = PollErrorThenLateSuccessHandle;
+
+                fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                    self.0.take().ok_or(ProcessError::NoScriptedResponse)
+                }
+            }
+
+            let handle = PollErrorThenLateSuccessHandle {
+                polls: VecDeque::from([
+                    Err(ProcessError::IoFailed("stream exceeded byte limit".to_owned())),
+                    Ok(Some(ProcessOutput {
+                        exit: ProcessExit::SUCCESS,
+                        stdout: r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"late\"]}"}"#
+                            .to_owned(),
+                        stderr: String::new(),
+                    })),
+                ]),
+            };
+            let mut port = ConcurrentCliWorkerPort::new(
+                CliProviderConfig::agy(),
+                SingleHandleSpawner(Some(handle)),
+                Vec::new(),
+            );
+            let job_id = JobId::const_new::<19>();
+            assert_eq!(
+                port.dispatch(make_job(job_id, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+
+            // First poll hits IoFailed and kill() fails -> Stopping(PollFailure).
+            assert_eq!(port.poll_report(), None);
+            assert_eq!(port.in_flight_count(), 1);
+
+            // Second poll: kill() still fails, late Ok(Some(output)) arrives,
+            // MUST preserve PollFailure rather than returning Succeeded.
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job: job_id, reason: FailureKind::CapabilityError })
+            );
             assert_eq!(port.in_flight_count(), 0);
             assert_eq!(
                 port.failure_diagnostic(job_id).map(CliFailureDiagnostic::class),

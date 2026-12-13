@@ -339,10 +339,21 @@ impl<H: SpawnedHttpRequest> ExchangeLifecycle<H> {
                         Some(done)
                     } else {
                         match handle.try_poll() {
-                            Ok(Some(response)) => Some(CompletedHttpJob {
-                                report: translate_http_response(job_id, &response),
-                                follow_up: None,
-                            }),
+                            Ok(Some(response)) => match *reason {
+                                HttpStopReason::Cancelled => Some(CompletedHttpJob {
+                                    report: translate_http_response(job_id, &response),
+                                    follow_up: None,
+                                }),
+                                HttpStopReason::PollFailure(failure_reason) => {
+                                    Some(CompletedHttpJob {
+                                        report: WorkerReport::Failed {
+                                            job: job_id,
+                                            reason: failure_reason,
+                                        },
+                                        follow_up: None,
+                                    })
+                                }
+                            },
                             Ok(None) | Err(_) => None,
                         }
                     }
@@ -1553,6 +1564,74 @@ mod tests {
                     Err(symbiote_runtime::WorkerSessionError::DirtyUnbound)
                 );
                 assert_eq!(dirty_conc.session_binding(), None);
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn stopping_poll_failure_preserves_timeout_even_when_late_response_arrives() {
+            struct TimeoutThenLateOkHandle {
+                polls: VecDeque<Result<Option<HttpResponse>, TransportError>>,
+            }
+
+            impl SpawnedHttpRequest for TimeoutThenLateOkHandle {
+                fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+                    self.polls.pop_front().unwrap_or(Ok(None))
+                }
+
+                fn cancel(&mut self) -> Result<(), TransportError> {
+                    Err(TransportError::IoFailed("cancel failed".to_owned()))
+                }
+            }
+
+            struct SingleExchangeSpawner(Option<TimeoutThenLateOkHandle>);
+
+            impl HttpTransportSpawner for SingleExchangeSpawner {
+                type Handle = TimeoutThenLateOkHandle;
+
+                fn spawn_post_json(
+                    &mut self,
+                    _request: &HttpRequest,
+                ) -> Result<Self::Handle, TransportError> {
+                    self.0.take().ok_or(TransportError::NoScriptedResponse)
+                }
+            }
+
+            let checked = sample_config(false).map(|cfg| {
+                let handle = TimeoutThenLateOkHandle {
+                    polls: VecDeque::from([
+                        Err(TransportError::TimedOut("request timed out".to_owned())),
+                        Ok(Some(HttpResponse {
+                            status_code: HttpStatusCode::OK,
+                            body: completed_envelope(
+                                r#"{"outcome":1,"context_delta":["late-http-ok"]}"#,
+                            ),
+                        })),
+                    ]),
+                };
+                let mut port = ConcurrentOpenResponsesWorkerPort::new(
+                    cfg,
+                    SingleExchangeSpawner(Some(handle)),
+                    Vec::new(),
+                );
+                let job_id = JobId::const_new::<29>();
+                assert_eq!(
+                    port.dispatch(make_job(job_id, CapabilityId::const_new::<1>(), vec![])),
+                    Ok(())
+                );
+                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+
+                // First poll times out and cancel() fails -> Stopping(PollFailure(TimedOut)).
+                assert_eq!(port.poll_report(), None);
+                assert_eq!(port.in_flight_count(), 1);
+
+                // Second poll: cancel() still fails and late HTTP 200 arrives;
+                // MUST preserve TimedOut rather than reporting Succeeded.
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Failed { job: job_id, reason: FailureKind::TimedOut })
+                );
+                assert_eq!(port.in_flight_count(), 0);
             });
             assert_eq!(checked, Some(()));
         }
