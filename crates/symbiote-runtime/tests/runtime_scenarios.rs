@@ -4432,3 +4432,91 @@ fn resolve_in_doubt_cancelled_unblocks_session_after_crash_between_cancel_reques
     })();
     assert_eq!(checked, Some(()));
 }
+
+#[test]
+fn ordered_worker_port_holds_out_of_order_succeeded_across_recovery_until_started_arrives() {
+    use symbiote_runtime::{JobReportSeq, OrderedWorkerPort, SequencedWorkerReport};
+
+    let checked = (|| -> Option<()> {
+        let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+        let tag = GuardTag::const_new::<1>();
+        let j1 = JobId::const_new::<1>();
+        let mut before = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            OrderedWorkerPort::new(DurableAckWorker::default()),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            ContextStore::<String>::new(),
+        );
+        before
+            .start_session(
+                SessionId::const_new::<421>(),
+                wf,
+                Context::try_new(vec!["goal".to_owned()]).ok()?,
+                tag,
+            )
+            .ok()?;
+        assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+        // Succeeded(seq=2) arrives BEFORE Started(seq=1): held durably without refusal.
+        before
+            .worker_mut()
+            .enqueue_sequenced_report(SequencedWorkerReport {
+                seq: JobReportSeq::const_new::<2>(),
+                report: WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: vec!["ordered-ok".to_owned()],
+                    expansion: None,
+                },
+            })
+            .ok()?;
+        assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
+        assert_eq!(before.view().event_log().rejected().len(), 0);
+        assert_eq!(before.view().job(j1).map(|r| r.phase), Some(JobPhase::Submitted));
+
+        // Crash and recover while Succeeded(seq=2) is still held: job stays Owned, not InDoubt.
+        let mut after = Coordinator::recover(
+            before.store().clone(),
+            InMemoryPatternCatalog::new(),
+            before.worker().clone(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            before.contexts().clone(),
+        )
+        .ok()?;
+        assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
+        assert_eq!(after.view().job(j1).map(|r| r.phase), Some(JobPhase::Submitted));
+
+        // Started(seq=1) arrives: Coordinator delivers Started then Succeeded and completes.
+        after
+            .worker_mut()
+            .enqueue_sequenced_report(SequencedWorkerReport {
+                seq: JobReportSeq::const_new::<1>(),
+                report: WorkerReport::Started { job: j1 },
+            })
+            .ok()?;
+        assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        let items = match after.tick().ok()? {
+            TickOutcome::Completed(toks) => {
+                after.contexts().get(*toks.first()?.data())?.items().to_vec()
+            }
+            _ => return None,
+        };
+        assert_eq!(items, vec!["goal".to_owned(), "ordered-ok".to_owned()]);
+        assert_eq!(after.view().event_log().rejected().len(), 0);
+        assert_eq!(
+            ExecutionState::replay(after.store().accepted()).map(|st| st
+                .view()
+                .event_log()
+                .accepted()
+                .to_vec()),
+            Ok(after.view().event_log().accepted().to_vec())
+        );
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}

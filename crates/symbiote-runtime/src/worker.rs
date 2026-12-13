@@ -1,6 +1,7 @@
 //! Port 3 (`PatternCatalog` expansion bridge) and Port 4 (`WorkerPort`) contracts.
 
 use core::fmt;
+use std::collections::{BTreeMap, VecDeque};
 
 use symbiote_atlas::{PatternCatalog, PatternId, PatternVersion};
 use symbiote_context::EffectiveInput;
@@ -10,7 +11,10 @@ use symbiote_kernel::{
 };
 use symbiote_petri::{GuardTag, TransitionId, WorkflowNet};
 
-use crate::domain::{SessionBinding, WorkerJobOwnership, WorkerRetentionState, WorkerSessionError};
+use crate::domain::{
+    JobReportSeq, ReportSeqDisposition, SessionBinding, WorkerJobOwnership, WorkerRetentionState,
+    WorkerSessionError, check_report_seq,
+};
 
 /// Worker-proposed dynamic `Splice` expansion resolved either inline or via [`PatternCatalog`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -302,6 +306,361 @@ pub trait WorkerPort<Item> {
     }
 }
 
+/// Maximum out-of-order future [`SequencedWorkerReport`]s buffered per `Job` while
+/// waiting for earlier sequence numbers to arrive.
+pub const MAX_OUT_OF_ORDER_REPORTS_PER_JOB: usize = 16;
+
+/// One [`WorkerReport`] tagged with its monotonic per-job [`JobReportSeq`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub struct SequencedWorkerReport<Item> {
+    /// Monotonic 1-based sequence number within `report.job_id()`.
+    pub seq: JobReportSeq,
+    /// Underlying [`WorkerReport`] payload.
+    pub report: WorkerReport<Item>,
+}
+
+/// Typed error returned when enqueueing an invalid or overflowing [`SequencedWorkerReport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReportOrderError {
+    /// Received sequence number is strictly less than the next expected sequence for `job`.
+    StaleReportSeq {
+        /// Target `JobId`.
+        job: JobId,
+        /// Next expected [`JobReportSeq`].
+        expected: JobReportSeq,
+        /// Rejected stale [`JobReportSeq`].
+        received: JobReportSeq,
+    },
+    /// Received future sequence number is already buffered for `job`.
+    DuplicateBufferedSeq {
+        /// Target `JobId`.
+        job: JobId,
+        /// Duplicate buffered [`JobReportSeq`].
+        seq: JobReportSeq,
+    },
+    /// Per-job out-of-order buffer reached [`MAX_OUT_OF_ORDER_REPORTS_PER_JOB`].
+    BufferLimitExceeded {
+        /// Target `JobId`.
+        job: JobId,
+        /// Maximum buffered out-of-order reports per `Job`.
+        max: usize,
+    },
+    /// Per-job sequence counter reached [`JobReportSeq::MAX`] and cannot advance further.
+    SequenceExhausted {
+        /// Target `JobId`.
+        job: JobId,
+    },
+}
+
+impl fmt::Display for ReportOrderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StaleReportSeq { job, expected, received } => write!(
+                f,
+                "stale worker report sequence {} for job {} (expected >= {})",
+                received.as_u64(),
+                job.as_u64(),
+                expected.as_u64()
+            ),
+            Self::DuplicateBufferedSeq { job, seq } => write!(
+                f,
+                "duplicate buffered worker report sequence {} for job {}",
+                seq.as_u64(),
+                job.as_u64()
+            ),
+            Self::BufferLimitExceeded { job, max } => write!(
+                f,
+                "out-of-order worker report buffer limit ({max}) exceeded for job {}",
+                job.as_u64()
+            ),
+            Self::SequenceExhausted { job } => {
+                write!(f, "worker report sequence space exhausted for job {}", job.as_u64())
+            }
+        }
+    }
+}
+
+impl core::error::Error for ReportOrderError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct JobOrderState<Item> {
+    next_expected: Option<JobReportSeq>,
+    buffered: BTreeMap<JobReportSeq, WorkerReport<Item>>,
+}
+
+impl<Item> Default for JobOrderState<Item> {
+    fn default() -> Self {
+        Self { next_expected: Some(JobReportSeq::INITIAL), buffered: BTreeMap::new() }
+    }
+}
+
+/// Bounded durable per-job reorder buffer guaranteeing strict monotonic delivery
+/// (`1, 2, 3, ...`) for every `Job`.
+///
+/// Prevents a valid `Succeeded(seq=2)` report arriving before `Started(seq=1)`
+/// from being refused and stranding the workflow while bounding buffered
+/// out-of-order reports per `Job` to [`MAX_OUT_OF_ORDER_REPORTS_PER_JOB`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PerJobReportOrderer<Item> {
+    per_job: BTreeMap<JobId, JobOrderState<Item>>,
+    ready: VecDeque<WorkerReport<Item>>,
+    unacknowledged: Option<WorkerReport<Item>>,
+}
+
+impl<Item> Default for PerJobReportOrderer<Item> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<Item> PerJobReportOrderer<Item> {
+    /// Create an empty [`PerJobReportOrderer`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { per_job: BTreeMap::new(), ready: VecDeque::new(), unacknowledged: None }
+    }
+
+    /// Enqueue one [`SequencedWorkerReport`], releasing it (and any newly contiguous
+    /// buffered reports) into the durable ready queue in strict ascending sequence order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReportOrderError::SequenceExhausted`], [`ReportOrderError::StaleReportSeq`],
+    /// [`ReportOrderError::DuplicateBufferedSeq`], or [`ReportOrderError::BufferLimitExceeded`].
+    pub fn enqueue(
+        &mut self,
+        sequenced: SequencedWorkerReport<Item>,
+    ) -> Result<(), ReportOrderError> {
+        let job = sequenced.report.job_id();
+        let state = self.per_job.entry(job).or_default();
+        let Some(expected) = state.next_expected else {
+            return Err(ReportOrderError::SequenceExhausted { job });
+        };
+        match check_report_seq(expected, sequenced.seq) {
+            ReportSeqDisposition::InOrder => {
+                self.ready.push_back(sequenced.report);
+                let mut cursor = expected.next();
+                while let Some(next_seq) = cursor {
+                    if let Some(buffered_report) = state.buffered.remove(&next_seq) {
+                        self.ready.push_back(buffered_report);
+                        cursor = next_seq.next();
+                    } else {
+                        break;
+                    }
+                }
+                state.next_expected = cursor;
+                Ok(())
+            }
+            ReportSeqDisposition::OutOfOrderFuture => {
+                if state.buffered.contains_key(&sequenced.seq) {
+                    return Err(ReportOrderError::DuplicateBufferedSeq { job, seq: sequenced.seq });
+                }
+                if state.buffered.len() >= MAX_OUT_OF_ORDER_REPORTS_PER_JOB {
+                    return Err(ReportOrderError::BufferLimitExceeded {
+                        job,
+                        max: MAX_OUT_OF_ORDER_REPORTS_PER_JOB,
+                    });
+                }
+                drop(state.buffered.insert(sequenced.seq, sequenced.report));
+                Ok(())
+            }
+            ReportSeqDisposition::StaleOrDuplicate => {
+                Err(ReportOrderError::StaleReportSeq { job, expected, received: sequenced.seq })
+            }
+        }
+    }
+
+    /// Poll the next contiguous report durably, retaining it until [`Self::acknowledge`].
+    #[must_use]
+    pub fn poll_durable(&mut self) -> Option<WorkerReport<Item>>
+    where
+        Item: Clone,
+    {
+        if let Some(existing) = &self.unacknowledged {
+            return Some(existing.clone());
+        }
+        let next = self.ready.pop_front()?;
+        self.unacknowledged = Some(next.clone());
+        Some(next)
+    }
+
+    /// Acknowledge and retire the currently delivered report when it belongs to `job`.
+    pub fn acknowledge(&mut self, job: JobId) {
+        if self.unacknowledged.as_ref().is_some_and(|report| report.job_id() == job) {
+            self.unacknowledged = None;
+        }
+    }
+
+    /// Peek at the currently unacknowledged report, if any.
+    #[must_use]
+    pub fn unacknowledged_report(&self) -> Option<WorkerReport<Item>>
+    where
+        Item: Clone,
+    {
+        self.unacknowledged.clone()
+    }
+
+    /// Return the next expected [`JobReportSeq`] for `job`, or `None` if sequence space exhausted.
+    #[must_use]
+    pub fn next_expected_seq(&self, job: JobId) -> Option<JobReportSeq> {
+        self.per_job.get(&job).map_or(Some(JobReportSeq::INITIAL), |state| state.next_expected)
+    }
+
+    /// Return the number of out-of-order future reports currently buffered for `job`.
+    #[must_use]
+    pub fn buffered_out_of_order_len(&self, job: JobId) -> usize {
+        self.per_job.get(&job).map_or(0, |state| state.buffered.len())
+    }
+
+    /// Return `true` when any unacknowledged, ready, or out-of-order report is held for `job`.
+    #[must_use]
+    pub fn has_pending_for_job(&self, job: JobId) -> bool {
+        self.unacknowledged.as_ref().is_some_and(|r| r.job_id() == job)
+            || self.ready.iter().any(|r| r.job_id() == job)
+            || self.per_job.get(&job).is_some_and(|state| !state.buffered.is_empty())
+    }
+
+    /// Return `true` when any unacknowledged, ready, or out-of-order report is held for any `Job`.
+    #[must_use]
+    pub fn has_any_pending(&self) -> bool {
+        self.unacknowledged.is_some()
+            || !self.ready.is_empty()
+            || self.per_job.values().any(|state| !state.buffered.is_empty())
+    }
+}
+
+/// [`WorkerPort`] decorator enforcing monotonic per-job report delivery via
+/// [`PerJobReportOrderer`] while preserving durable ownership and retention state
+/// across crash recovery.
+#[derive(Debug, Clone)]
+pub struct OrderedWorkerPort<W, Item> {
+    inner: W,
+    orderer: PerJobReportOrderer<Item>,
+}
+
+impl<W, Item> OrderedWorkerPort<W, Item> {
+    /// Wrap `inner` with an empty [`PerJobReportOrderer`].
+    #[must_use]
+    pub const fn new(inner: W) -> Self {
+        Self { inner, orderer: PerJobReportOrderer::new() }
+    }
+
+    /// Borrow the wrapped [`WorkerPort`].
+    #[inline]
+    #[must_use]
+    pub const fn inner(&self) -> &W {
+        &self.inner
+    }
+
+    /// Mutably borrow the wrapped [`WorkerPort`].
+    #[inline]
+    pub const fn inner_mut(&mut self) -> &mut W {
+        &mut self.inner
+    }
+
+    /// Unwrap the inner [`WorkerPort`].
+    #[inline]
+    #[must_use]
+    pub fn into_inner(self) -> W {
+        self.inner
+    }
+
+    /// Borrow the per-job [`PerJobReportOrderer`].
+    #[inline]
+    #[must_use]
+    pub const fn orderer(&self) -> &PerJobReportOrderer<Item> {
+        &self.orderer
+    }
+
+    /// Enqueue one [`SequencedWorkerReport`] into the per-job reorder guard.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`ReportOrderError`] from [`PerJobReportOrderer::enqueue`].
+    pub fn enqueue_sequenced_report(
+        &mut self,
+        sequenced: SequencedWorkerReport<Item>,
+    ) -> Result<(), ReportOrderError> {
+        self.orderer.enqueue(sequenced)
+    }
+}
+
+impl<W, Item> WorkerPort<Item> for OrderedWorkerPort<W, Item>
+where
+    W: WorkerPort<Item>,
+    Item: Clone,
+{
+    fn dispatch(&mut self, job: DispatchedJob<Item>) -> Result<(), WorkerError> {
+        self.inner.dispatch(job)
+    }
+
+    fn send_cancel(&mut self, job: JobId) {
+        self.inner.send_cancel(job);
+    }
+
+    fn send_cancel_with_token(&mut self, job: JobId, cancel_event: EventId) {
+        self.inner.send_cancel_with_token(job, cancel_event);
+    }
+
+    fn requires_cancel_token(&self) -> bool {
+        self.inner.requires_cancel_token()
+    }
+
+    fn poll_report(&mut self) -> Option<WorkerReport<Item>> {
+        if let Some(report) = self.orderer.poll_durable() {
+            let job = report.job_id();
+            self.orderer.acknowledge(job);
+            return Some(report);
+        }
+        self.inner.poll_report()
+    }
+
+    fn poll_durable_report(&mut self) -> Option<WorkerReport<Item>> {
+        if let Some(report) = self.orderer.poll_durable() {
+            return Some(report);
+        }
+        self.inner.poll_durable_report()
+    }
+
+    fn acknowledge_report(&mut self, job: JobId) {
+        if self.orderer.unacknowledged_report().is_some_and(|r| r.job_id() == job) {
+            self.orderer.acknowledge(job);
+        } else {
+            self.inner.acknowledge_report(job);
+        }
+    }
+
+    fn unacknowledged_report(&self) -> Option<WorkerReport<Item>> {
+        self.orderer.unacknowledged_report().or_else(|| self.inner.unacknowledged_report())
+    }
+
+    fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+        if self.orderer.has_pending_for_job(job) {
+            WorkerJobOwnership::Owned
+        } else {
+            self.inner.job_ownership(job)
+        }
+    }
+
+    fn session_binding(&self) -> Option<SessionBinding> {
+        self.inner.session_binding()
+    }
+
+    fn retention_state(&self) -> WorkerRetentionState {
+        if self.orderer.has_any_pending() {
+            WorkerRetentionState::RetainingWork
+        } else {
+            self.inner.retention_state()
+        }
+    }
+
+    fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
+        self.inner.bind_session(binding)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use symbiote_atlas::{
@@ -524,6 +883,220 @@ mod tests {
             assert_eq!(worker.job_ownership(job), WorkerJobOwnership::Unknown);
         }
     }
+
+    mod per_job_report_orderer {
+        use super::super::{
+            MAX_OUT_OF_ORDER_REPORTS_PER_JOB, PerJobReportOrderer, ReportOrderError,
+            SequencedWorkerReport,
+        };
+        use super::*;
+        use crate::domain::JobReportSeq;
+
+        #[test]
+        fn holds_out_of_order_succeeded_until_started_arrives_and_enforces_bounds() {
+            let job = JobId::const_new::<1>();
+            let mut orderer = PerJobReportOrderer::<u8>::new();
+            assert_eq!(orderer.next_expected_seq(job), Some(JobReportSeq::INITIAL));
+            assert!(!orderer.has_pending_for_job(job));
+            assert!(!orderer.has_any_pending());
+
+            let succeeded = WorkerReport::Succeeded {
+                job,
+                outcome: GuardTag::const_new::<1>(),
+                context_delta: vec![7],
+                expansion: None,
+            };
+            // Succeeded(seq=2) arrives before Started(seq=1): held durably, not released yet.
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<2>(),
+                    report: succeeded.clone(),
+                }),
+                Ok(())
+            );
+            assert_eq!(orderer.buffered_out_of_order_len(job), 1);
+            assert!(orderer.has_pending_for_job(job));
+            assert!(orderer.has_any_pending());
+            assert_eq!(orderer.poll_durable(), None);
+
+            // Duplicate future seq=2 is rejected cleanly.
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<2>(),
+                    report: succeeded.clone(),
+                }),
+                Err(ReportOrderError::DuplicateBufferedSeq {
+                    job,
+                    seq: JobReportSeq::const_new::<2>(),
+                })
+            );
+
+            // Started(seq=1) arrives: releases Started then Succeeded in strict order!
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<1>(),
+                    report: WorkerReport::Started { job },
+                }),
+                Ok(())
+            );
+            assert_eq!(orderer.buffered_out_of_order_len(job), 0);
+            assert_eq!(orderer.next_expected_seq(job), Some(JobReportSeq::const_new::<3>()));
+
+            // Stale seq=1 or seq=2 is rejected.
+            assert_eq!(
+                orderer.enqueue(SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<1>(),
+                    report: WorkerReport::Started { job },
+                }),
+                Err(ReportOrderError::StaleReportSeq {
+                    job,
+                    expected: JobReportSeq::const_new::<3>(),
+                    received: JobReportSeq::const_new::<1>(),
+                })
+            );
+
+            assert_eq!(orderer.poll_durable(), Some(WorkerReport::Started { job }));
+            // Re-polling before acknowledge returns the same unacknowledged report.
+            assert_eq!(orderer.poll_durable(), Some(WorkerReport::Started { job }));
+            orderer.acknowledge(job);
+            assert_eq!(orderer.poll_durable(), Some(succeeded));
+            orderer.acknowledge(job);
+            assert_eq!(orderer.poll_durable(), None);
+            assert!(!orderer.has_pending_for_job(job));
+        }
+
+        #[test]
+        fn enforces_per_job_buffer_cap_and_displays_all_errors() {
+            let checked = (|| -> Option<()> {
+                let job = JobId::const_new::<1>();
+                let job2 = JobId::const_new::<2>();
+                let mut orderer = PerJobReportOrderer::<u8>::new();
+                for offset in 0..MAX_OUT_OF_ORDER_REPORTS_PER_JOB {
+                    let seq = JobReportSeq::try_new(u64::try_from(offset + 2).ok()?).ok()?;
+                    assert_eq!(
+                        orderer.enqueue(SequencedWorkerReport {
+                            seq,
+                            report: WorkerReport::Started { job: job2 },
+                        }),
+                        Ok(())
+                    );
+                }
+                let overflow_seq = JobReportSeq::try_new(
+                    u64::try_from(MAX_OUT_OF_ORDER_REPORTS_PER_JOB + 2).ok()?,
+                )
+                .ok()?;
+                assert_eq!(
+                    orderer.enqueue(SequencedWorkerReport {
+                        seq: overflow_seq,
+                        report: WorkerReport::Started { job: job2 },
+                    }),
+                    Err(ReportOrderError::BufferLimitExceeded {
+                        job: job2,
+                        max: MAX_OUT_OF_ORDER_REPORTS_PER_JOB,
+                    })
+                );
+                for err in [
+                    ReportOrderError::StaleReportSeq {
+                        job,
+                        expected: JobReportSeq::const_new::<2>(),
+                        received: JobReportSeq::const_new::<1>(),
+                    },
+                    ReportOrderError::DuplicateBufferedSeq {
+                        job,
+                        seq: JobReportSeq::const_new::<2>(),
+                    },
+                    ReportOrderError::BufferLimitExceeded {
+                        job,
+                        max: MAX_OUT_OF_ORDER_REPORTS_PER_JOB,
+                    },
+                    ReportOrderError::SequenceExhausted { job },
+                ] {
+                    assert_ne!(err.to_string(), "");
+                }
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod ordered_worker_port {
+        use std::collections::VecDeque;
+
+        use super::super::{OrderedWorkerPort, SequencedWorkerReport};
+        use super::*;
+        use crate::domain::JobReportSeq;
+
+        #[derive(Default)]
+        struct StubWorker {
+            reports: VecDeque<WorkerReport<u8>>,
+            cancels: Vec<(JobId, Option<symbiote_event_log::EventId>)>,
+        }
+
+        impl WorkerPort<u8> for StubWorker {
+            fn dispatch(&mut self, _job: DispatchedJob<u8>) -> Result<(), WorkerError> {
+                Ok(())
+            }
+
+            fn send_cancel(&mut self, job: JobId) {
+                self.cancels.push((job, None));
+            }
+
+            fn send_cancel_with_token(
+                &mut self,
+                job: JobId,
+                cancel_event: symbiote_event_log::EventId,
+            ) {
+                self.cancels.push((job, Some(cancel_event)));
+            }
+
+            fn poll_report(&mut self) -> Option<WorkerReport<u8>> {
+                self.reports.pop_front()
+            }
+        }
+
+        #[test]
+        fn preserves_ownership_and_retention_while_future_reports_wait() {
+            let job = JobId::const_new::<3>();
+            let mut port = OrderedWorkerPort::new(StubWorker::default());
+            assert_eq!(port.job_ownership(job), WorkerJobOwnership::Unknown);
+            assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
+
+            let succeeded = WorkerReport::Succeeded {
+                job,
+                outcome: GuardTag::const_new::<1>(),
+                context_delta: vec![9],
+                expansion: None,
+            };
+            assert_eq!(
+                port.enqueue_sequenced_report(SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<2>(),
+                    report: succeeded.clone(),
+                }),
+                Ok(())
+            );
+            assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
+            assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+            assert_eq!(port.poll_durable_report(), None);
+
+            assert_eq!(
+                port.enqueue_sequenced_report(SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<1>(),
+                    report: WorkerReport::Started { job },
+                }),
+                Ok(())
+            );
+            assert_eq!(port.poll_durable_report(), Some(WorkerReport::Started { job }));
+            assert_eq!(port.unacknowledged_report(), Some(WorkerReport::Started { job }));
+            port.acknowledge_report(job);
+            assert_eq!(port.poll_durable_report(), Some(succeeded));
+            port.acknowledge_report(job);
+            assert_eq!(port.poll_durable_report(), None);
+            assert_eq!(port.job_ownership(job), WorkerJobOwnership::Unknown);
+            assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
+            assert_eq!(port.inner().cancels.len(), 0);
+            assert_eq!(port.into_inner().reports.len(), 0);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -684,6 +1257,44 @@ mod proptests {
                     );
                 }
                 prop_assert_eq!(worker.poll_durable_report(), None);
+            }
+        }
+    }
+
+    mod per_job_report_orderer {
+        use super::super::{PerJobReportOrderer, SequencedWorkerReport};
+        use super::*;
+        use crate::domain::JobReportSeq;
+
+        proptest! {
+            #[test]
+            fn arbitrary_permutation_delivers_strict_ascending_order_per_job(
+                perm in Just((1u64..=8).collect::<Vec<u64>>()).prop_shuffle(),
+            ) {
+                let job = JobId::const_new::<1>();
+                let mut orderer = PerJobReportOrderer::<u8>::new();
+                for seq_raw in perm {
+                    if let Ok(seq) = JobReportSeq::try_new(seq_raw) {
+                        let report = WorkerReport::LateNotification {
+                            job,
+                            detail: seq_raw.to_string(),
+                        };
+                        prop_assert_eq!(
+                            orderer.enqueue(SequencedWorkerReport { seq, report }),
+                            Ok(())
+                        );
+                    }
+                }
+                let mut delivered = Vec::new();
+                while let Some(report) = orderer.poll_durable() {
+                    if let WorkerReport::LateNotification { detail, .. } = report {
+                        delivered.push(detail);
+                    }
+                    orderer.acknowledge(job);
+                }
+                let expected: Vec<String> = (1u64..=8).map(|n| n.to_string()).collect();
+                prop_assert_eq!(delivered, expected);
+                prop_assert!(!orderer.has_any_pending());
             }
         }
     }

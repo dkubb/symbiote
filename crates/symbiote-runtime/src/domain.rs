@@ -139,6 +139,39 @@ impl ArtifactDigest {
     }
 }
 
+/// Bounded positive per-job worker report sequence number in `1..=9223372036854775807`.
+///
+/// Monotonic per-job sequencing allows workers or transport adapters whose reports
+/// can arrive out of order (for example `Succeeded(seq=2)` before `Started(seq=1)`)
+/// to buffer future reports durably until every preceding sequence number arrives.
+#[verin::domain(1..=9223372036854775807)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct JobReportSeq(u64);
+
+impl JobReportSeq {
+    /// First expected sequence number (`1`) for any newly dispatched `Job`.
+    pub const INITIAL: Self = Self::const_new::<1>();
+
+    /// Maximum representable [`JobReportSeq`] (`9223372036854775807`, `i64::MAX`).
+    pub const MAX: Self = Self::const_new::<9_223_372_036_854_775_807>();
+}
+
+/// Closed three-state classification comparing a received [`JobReportSeq`] against
+/// the next expected [`JobReportSeq`] for one `Job`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReportSeqDisposition {
+    /// Received sequence matches the next expected sequence and is ready immediately.
+    #[verin(wire = "in_order")]
+    InOrder,
+    /// Received sequence is strictly greater than expected and must be held until gaps fill.
+    #[verin(wire = "out_of_order_future")]
+    OutOfOrderFuture,
+    /// Received sequence is strictly less than expected (stale or already delivered).
+    #[verin(wire = "stale_or_duplicate")]
+    StaleOrDuplicate,
+}
+
 verin::verus! {
     /// 128-bit content-addressed digest anchoring a `Session`'s durable origin.
     ///
@@ -712,6 +745,91 @@ verin::verus! {
         {
             matches!(self, Self::Completed | Self::Stuck)
         }
+    }
+
+    impl JobReportSeq {
+        /// Return the underlying raw `u64` value in `1..=9223372036854775807`.
+        #[inline]
+        #[must_use]
+        pub const fn as_u64(self) -> (out: u64)
+            ensures
+                out == self@,
+                1 <= out && out <= 9_223_372_036_854_775_807,
+        {
+            *self.as_inner()
+        }
+
+        /// Specification predicate: `true` when a strictly greater [`JobReportSeq`] exists.
+        pub open spec fn spec_has_next(self) -> bool {
+            self@ < 9_223_372_036_854_775_807
+        }
+
+        /// Return the next strictly greater [`JobReportSeq`], or `None` at [`Self::MAX`].
+        #[inline]
+        #[must_use]
+        pub fn next(self) -> (out: Option<Self>)
+            ensures
+                self.spec_has_next() <==> out is Some,
+                out matches Some(next) ==> (next@ == self@ + 1 && next@ <= 9_223_372_036_854_775_807),
+                out is None ==> self@ == 9_223_372_036_854_775_807,
+        {
+            let raw = self.as_u64();
+            if raw < 9_223_372_036_854_775_807 {
+                Self::try_new(raw + 1).ok()
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Canonical specification classifying `received` against the `expected` [`JobReportSeq`].
+    pub open spec fn spec_classify_report_seq(
+        expected: JobReportSeq,
+        received: JobReportSeq,
+    ) -> ReportSeqDisposition {
+        if received@ == expected@ {
+            ReportSeqDisposition::InOrder
+        } else if received@ > expected@ {
+            ReportSeqDisposition::OutOfOrderFuture
+        } else {
+            ReportSeqDisposition::StaleOrDuplicate
+        }
+    }
+
+    /// Classify a received per-job report sequence number against the next expected sequence.
+    #[inline]
+    #[must_use]
+    pub const fn check_report_seq(
+        expected: JobReportSeq,
+        received: JobReportSeq,
+    ) -> (out: ReportSeqDisposition)
+        ensures
+            out == spec_classify_report_seq(expected, received),
+            matches!(out, ReportSeqDisposition::InOrder) <==> received@ == expected@,
+            matches!(out, ReportSeqDisposition::OutOfOrderFuture) <==> received@ > expected@,
+            matches!(out, ReportSeqDisposition::StaleOrDuplicate) <==> received@ < expected@,
+    {
+        let exp = expected.as_u64();
+        let rec = received.as_u64();
+        if rec == exp {
+            ReportSeqDisposition::InOrder
+        } else if rec > exp {
+            ReportSeqDisposition::OutOfOrderFuture
+        } else {
+            ReportSeqDisposition::StaleOrDuplicate
+        }
+    }
+
+    /// Prove trichotomy: every `(expected, received)` sequence pair classifies uniquely.
+    pub proof fn report_seq_trichotomy(expected: JobReportSeq, received: JobReportSeq)
+        ensures
+            (spec_classify_report_seq(expected, received) == ReportSeqDisposition::InOrder)
+                <==> (received@ == expected@),
+            (spec_classify_report_seq(expected, received) == ReportSeqDisposition::OutOfOrderFuture)
+                <==> (received@ > expected@),
+            (spec_classify_report_seq(expected, received) == ReportSeqDisposition::StaleOrDuplicate)
+                <==> (received@ < expected@),
+    {
     }
 
     impl WorkerJobOwnership {
@@ -1552,6 +1670,46 @@ mod tests {
             assert!(LogTailHealth::parse("unknown").is_err());
         }
     }
+
+    mod job_report_seq {
+        use super::super::JobReportSeq;
+
+        #[test]
+        fn enforces_positive_i64_max_bounds_and_next_progression() {
+            assert_eq!(JobReportSeq::INITIAL.as_u64(), 1);
+            assert_eq!(JobReportSeq::INITIAL.next().map(JobReportSeq::as_u64), Some(2));
+            assert_eq!(JobReportSeq::MAX.as_u64(), 9_223_372_036_854_775_807);
+            assert_eq!(JobReportSeq::MAX.next(), None);
+            assert!(JobReportSeq::try_new(0).is_err());
+            assert!(JobReportSeq::try_new(9_223_372_036_854_775_808).is_err());
+        }
+    }
+
+    mod check_report_seq {
+        use super::super::{JobReportSeq, ReportSeqDisposition, check_report_seq};
+
+        #[test]
+        fn classifies_in_order_future_and_stale_sequences() {
+            let s1 = JobReportSeq::const_new::<1>();
+            let s2 = JobReportSeq::const_new::<2>();
+            let s3 = JobReportSeq::const_new::<3>();
+            assert_eq!(check_report_seq(s2, s2), ReportSeqDisposition::InOrder);
+            assert_eq!(check_report_seq(s2, s3), ReportSeqDisposition::OutOfOrderFuture);
+            assert_eq!(check_report_seq(s2, s1), ReportSeqDisposition::StaleOrDuplicate);
+            assert_eq!(
+                ReportSeqDisposition::members(),
+                &[
+                    ReportSeqDisposition::InOrder,
+                    ReportSeqDisposition::OutOfOrderFuture,
+                    ReportSeqDisposition::StaleOrDuplicate,
+                ]
+            );
+            for (idx, &disp) in ReportSeqDisposition::members().iter().enumerate() {
+                assert_eq!(ReportSeqDisposition::verus_from_index(idx), Some(disp));
+                assert_eq!(ReportSeqDisposition::parse(disp.as_str()), Ok(disp));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2154,6 +2312,52 @@ mod proptests {
                 prop_assert_eq!(LogTailHealth::verus_from_index(idx), Some(health));
                 prop_assert_eq!(LogTailHealth::parse(health.as_str()), Ok(health));
                 prop_assert_eq!(health.is_torn(), health == LogTailHealth::TornTrailingLine);
+            }
+        }
+    }
+
+    mod job_report_seq {
+        use proptest::prelude::*;
+
+        use super::super::JobReportSeq;
+
+        proptest! {
+            #[test]
+            fn try_new_and_next_match_positive_i64_range(raw in any::<u64>()) {
+                let in_range = (1..=9_223_372_036_854_775_807).contains(&raw);
+                let parsed = JobReportSeq::try_new(raw);
+                prop_assert_eq!(parsed.is_ok(), in_range);
+                if let Ok(seq) = parsed {
+                    prop_assert_eq!(seq.as_u64(), raw);
+                    let expected_next =
+                        (raw < 9_223_372_036_854_775_807).then_some(raw.saturating_add(1));
+                    prop_assert_eq!(seq.next().map(JobReportSeq::as_u64), expected_next);
+                }
+            }
+        }
+    }
+
+    mod check_report_seq {
+        use proptest::prelude::*;
+
+        use super::super::{JobReportSeq, ReportSeqDisposition, check_report_seq};
+
+        proptest! {
+            #[test]
+            fn matches_total_ordering_over_full_domain(
+                expected_raw in 1u64..=9_223_372_036_854_775_807,
+                received_raw in 1u64..=9_223_372_036_854_775_807,
+            ) {
+                if let (Ok(expected), Ok(received)) =
+                    (JobReportSeq::try_new(expected_raw), JobReportSeq::try_new(received_raw))
+                {
+                    let expected_disp = match received_raw.cmp(&expected_raw) {
+                        core::cmp::Ordering::Equal => ReportSeqDisposition::InOrder,
+                        core::cmp::Ordering::Greater => ReportSeqDisposition::OutOfOrderFuture,
+                        core::cmp::Ordering::Less => ReportSeqDisposition::StaleOrDuplicate,
+                    };
+                    prop_assert_eq!(check_report_seq(expected, received), expected_disp);
+                }
             }
         }
     }

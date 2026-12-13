@@ -32,9 +32,10 @@ pub use crate::coordinator::{
     MAX_LATE_NOTIFICATION_DETAIL_BYTES, RuntimeError, TickOutcome, WORKER_PRODUCER,
 };
 pub use crate::domain::{
-    ArtifactDigest, ArtifactDigestError, ArtifactStatus, LogTailHealth, SessionBinding,
-    SessionOriginDigest, SessionRunSalt, SessionRunSaltError, TickKind, WorkerJobOwnership,
-    WorkerRetentionState, WorkerSessionError, WorkerSessionSlot, fnv1a_128_hex,
+    ArtifactDigest, ArtifactDigestError, ArtifactStatus, JobReportSeq, LogTailHealth,
+    ReportSeqDisposition, SessionBinding, SessionOriginDigest, SessionRunSalt, SessionRunSaltError,
+    TickKind, WorkerJobOwnership, WorkerRetentionState, WorkerSessionError, WorkerSessionSlot,
+    check_report_seq, fnv1a_128_hex,
 };
 pub use crate::env::{DeterministicEnv, EnvError, RuntimeEnv};
 pub use crate::event_store::{
@@ -48,4 +49,8 @@ pub use crate::file_store::{
     MAX_CONTEXT_LOG_LINES, MAX_CONTEXTS_FILE_BYTES, MAX_EVENT_LOG_LINE_BYTES,
     MAX_JSON_NESTING_DEPTH, SessionPersistence, load_context_store, save_context_store,
 };
-pub use crate::worker::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};
+pub use crate::worker::{
+    DispatchedJob, ExpansionProposal, MAX_OUT_OF_ORDER_REPORTS_PER_JOB, OrderedWorkerPort,
+    PerJobReportOrderer, ReportOrderError, SequencedWorkerReport, WorkerError, WorkerPort,
+    WorkerReport,
+};
