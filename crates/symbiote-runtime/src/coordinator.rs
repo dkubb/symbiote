@@ -854,6 +854,51 @@ where
         Ok(accepted)
     }
 
+    /// Resolve an unowned `InDoubt` `Job` with an active cancellation request into
+    /// `JobPhase::Cancelled`, persisting [`Fact::JobCancelled`].
+    ///
+    /// Enables a recovered [`Coordinator`] that crashed between [`Fact::CancelRequested`]
+    /// and [`Fact::CancelAcknowledged`] (and restarted with an unowning worker that moved
+    /// `job` into `InDoubt`) to release admission capacity and terminate the cancelled `Job`
+    /// without violating `CancelRequestedForbidsRetry`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] if a pending dispatch failure awaits cleanup, `EventLog`
+    /// capacity is exhausted, a buffered [`WorkerReport`] awaits persistence, `worker` is
+    /// bound to another `Session`, [`WorkerPort::job_ownership`] still reports
+    /// [`crate::WorkerJobOwnership::Owned`] for `job`, `job` is unknown, not in
+    /// [`JobPhase::InDoubt`], or has no active cancellation request, or ID allocation,
+    /// kernel admission, or persistence fails.
+    pub fn resolve_in_doubt_cancelled(&mut self, job: JobId) -> Result<Accepted<Fact>, RuntimeError>
+    where
+        W: WorkerPort<Item>,
+    {
+        verify_or_bind_worker(&mut self.worker, self.session_binding)?;
+        self.ensure_direct_command_ready()?;
+        if self.worker.job_ownership(job).is_owned() {
+            return Err(RuntimeError::WorkerStillOwnsJob(job));
+        }
+        let Some(record) = self.persisted.view().job(job) else {
+            return Err(RuntimeError::Kernel(KernelError::UnknownJob(job)));
+        };
+        if record.phase != JobPhase::InDoubt {
+            return Err(RuntimeError::Kernel(KernelError::InvalidPhaseTransition {
+                job,
+                phase: record.phase,
+            }));
+        }
+        if !record.cancel_requested {
+            return Err(RuntimeError::Kernel(KernelError::CancelNotRequested(job)));
+        }
+        let accepted = self.apply_coordinator_command(Command::ReportFailure {
+            job,
+            reason: FailureKind::Cancelled,
+        })?;
+        let _ = self.recovered_jobs.remove(&job);
+        Ok(accepted)
+    }
+
     /// Record typed [`RetrySafetyEvidence`] authorizing retry of an `InDoubt` `Job`,
     /// persisting [`Fact::RetryEvidenceRecorded`].
     ///
@@ -6920,6 +6965,126 @@ mod tests {
             }
         }
 
+        mod resolve_in_doubt_cancelled {
+            use super::*;
+
+            #[test]
+            fn resolves_orphaned_cancelled_in_doubt_job_and_frees_capacity() {
+                let checked = (|| -> Option<()> {
+                    let j1 = JobId::const_new::<1>();
+                    let mut before =
+                        make_running_durable_session(SessionId::const_new::<85>(), "g")?;
+                    assert_eq!(
+                        before.resolve_in_doubt_cancelled(j1),
+                        Err(RuntimeError::WorkerStillOwnsJob(j1))
+                    );
+                    drop(before.request_cancel(j1).ok()?);
+                    assert_eq!(
+                        before.resolve_in_doubt_cancelled(j1),
+                        Err(RuntimeError::WorkerStillOwnsJob(j1))
+                    );
+
+                    // Recover with a fresh unowning worker -> tick marks j1 InDoubt.
+                    let mut after = Coordinator::recover(
+                        before.store().clone(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        DurableMockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        before.contexts().clone(),
+                    )
+                    .ok()?;
+                    assert_eq!(
+                        after.resolve_in_doubt_cancelled(j1),
+                        Err(RuntimeError::Kernel(KernelError::InvalidPhaseTransition {
+                            job: j1,
+                            phase: JobPhase::Running,
+                        }))
+                    );
+                    assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(after.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+                    assert_eq!(after.view().job(j1).map(|r| r.cancel_requested), Some(true));
+                    assert_eq!(after.view().admission_count(), 1);
+                    assert_eq!(
+                        after.resolve_in_doubt_cancelled(JobId::const_new::<99>()),
+                        Err(RuntimeError::Kernel(
+                            KernelError::UnknownJob(JobId::const_new::<99>())
+                        ))
+                    );
+
+                    // Pending unacknowledged report blocks resolve_in_doubt_cancelled.
+                    after.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                    assert_eq!(
+                        after.worker_mut().poll_durable_report(),
+                        Some(WorkerReport::Started { job: j1 })
+                    );
+                    assert_eq!(
+                        after.resolve_in_doubt_cancelled(j1),
+                        Err(RuntimeError::PendingWorkerReport(j1))
+                    );
+                    assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+
+                    // Now resolve_in_doubt_cancelled terminates j1 as Cancelled and frees capacity.
+                    let cancelled = after.resolve_in_doubt_cancelled(j1).ok()?;
+                    assert!(matches!(
+                        cancelled.payload(),
+                        Fact::JobCancelled { job, .. } if *job == j1
+                    ));
+                    assert_eq!(after.view().job(j1).map(|r| r.phase), Some(JobPhase::Cancelled));
+                    assert_eq!(after.view().admission_count(), 0);
+                    assert_eq!(
+                        after.resolve_in_doubt_cancelled(j1),
+                        Err(RuntimeError::Kernel(KernelError::InvalidPhaseTransition {
+                            job: j1,
+                            phase: JobPhase::Cancelled,
+                        }))
+                    );
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn rejects_uncancelled_in_doubt_job_with_cancel_not_requested() {
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let tag = GuardTag::const_new::<1>();
+                    let j1 = JobId::const_new::<1>();
+                    let mut uncancelled = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        DurableMockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::<String>::new(),
+                    );
+                    drop(
+                        uncancelled
+                            .start_session(SessionId::const_new::<86>(), wf, Context::empty(), tag)
+                            .ok()?,
+                    );
+                    assert_eq!(uncancelled.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(uncancelled.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    let mut uncancelled_rec = Coordinator::recover(
+                        uncancelled.store().clone(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        DurableMockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        uncancelled.contexts().clone(),
+                    )
+                    .ok()?;
+                    assert_eq!(uncancelled_rec.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(
+                        uncancelled_rec.resolve_in_doubt_cancelled(j1),
+                        Err(RuntimeError::Kernel(KernelError::CancelNotRequested(j1)))
+                    );
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
+
         #[test]
         fn start_session_rejects_fresh_coordinator_on_non_empty_store() {
             let checked = (|| -> Option<()> {
@@ -9318,6 +9483,88 @@ mod proptests {
                             coord.contexts().clone(),
                         );
                         prop_assert_eq!(recovered.ok().and_then(|c| c.run_salt()), Some(salt));
+                    }
+                }
+            }
+        }
+
+        mod resolve_in_doubt_cancelled {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(32))]
+
+                #[test]
+                fn resolves_any_crashed_cancel_request_with_fresh_worker_and_replay_parity(
+                    cap_raw in 1u16..=64,
+                    mark_running in any::<bool>(),
+                ) {
+                    if let Ok(cap) = CapabilityId::try_new(cap_raw)
+                        && let Ok(wf) = sequence(vec![cap])
+                    {
+                        let tag = GuardTag::const_new::<1>();
+                        let j1 = JobId::const_new::<1>();
+                        let mut before = Coordinator::new(
+                            InMemoryEventLogStore::new(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            AutoWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::<u16>::new(),
+                        );
+                        prop_assert!(before
+                            .start_session(
+                                SessionId::const_new::<1>(),
+                                wf,
+                                Context::empty(),
+                                tag,
+                            )
+                            .is_ok());
+                        prop_assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        prop_assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        if mark_running {
+                            before.worker_mut().reports.clear();
+                            before
+                                .worker_mut()
+                                .reports
+                                .push_back(WorkerReport::Started { job: j1 });
+                            prop_assert_eq!(
+                                before.tick().map(|o| o.kind()),
+                                Ok(TickKind::Progressed)
+                            );
+                        }
+                        prop_assert!(before.request_cancel(j1).is_ok());
+
+                        // Crash before CancelAcknowledged and recover with a fresh unowning worker.
+                        let Ok(mut after) = Coordinator::recover(
+                            before.store().clone(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            AutoWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            before.contexts().clone(),
+                        ) else {
+                            prop_assert!(false, "fresh worker recovery must succeed");
+                            return Ok(());
+                        };
+                        prop_assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        prop_assert_eq!(
+                            after.view().job(j1).map(|r| (r.phase, r.cancel_requested)),
+                            Some((JobPhase::InDoubt, true))
+                        );
+                        let res = after.resolve_in_doubt_cancelled(j1);
+                        prop_assert!(res.is_ok());
+                        prop_assert_eq!(
+                            after.view().job(j1).map(|r| r.phase),
+                            Some(JobPhase::Cancelled)
+                        );
+                        prop_assert_eq!(after.view().admission_count(), 0);
+                        prop_assert!(after.view().is_all_scopes_drained());
+                        prop_assert_eq!(
+                            symbiote_kernel::ExecutionState::replay(after.store().accepted())
+                                .map(|st| st.view().event_log().accepted().to_vec()),
+                            Ok(after.view().event_log().accepted().to_vec())
+                        );
                     }
                 }
             }

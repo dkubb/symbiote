@@ -4317,3 +4317,118 @@ mod durable_persistence_scenarios {
         assert_eq!(checked, Some(()));
     }
 }
+
+fn build_cancel_split_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+    let (p_entry, p_a, p_b, p_side, p_exit) = (
+        PlaceId::const_new::<1>(),
+        PlaceId::const_new::<2>(),
+        PlaceId::const_new::<3>(),
+        PlaceId::const_new::<4>(),
+        PlaceId::const_new::<5>(),
+    );
+    let t_split = Transition::try_atomic(
+        TransitionId::const_new::<1>(),
+        vec![InputPort::dependency(p_entry, None)],
+        vec![p_a, p_b],
+        CapabilityId::const_new::<1>(),
+    )
+    .ok()?;
+    let t_side = Transition::try_atomic(
+        TransitionId::const_new::<2>(),
+        vec![InputPort::dependency(p_a, None)],
+        vec![p_side],
+        CapabilityId::const_new::<2>(),
+    )
+    .ok()?;
+    let t_main = Transition::try_atomic(
+        TransitionId::const_new::<3>(),
+        vec![InputPort::dependency(p_b, None)],
+        vec![p_exit],
+        CapabilityId::const_new::<3>(),
+    )
+    .ok()?;
+    WorkflowNet::try_new(
+        PetriNet::try_new(vec![p_entry, p_a, p_b, p_side, p_exit], vec![t_split, t_side, t_main])
+            .ok()?,
+        p_entry,
+        p_exit,
+        vec![p_side],
+    )
+    .ok()
+}
+
+#[test]
+fn resolve_in_doubt_cancelled_unblocks_session_after_crash_between_cancel_request_and_ack() {
+    let checked = (|| -> Option<()> {
+        let wf = build_cancel_split_workflow()?;
+        let tag = GuardTag::const_new::<1>();
+        let (j1, j2, j3) =
+            (JobId::const_new::<1>(), JobId::const_new::<2>(), JobId::const_new::<3>());
+        let mut before = new_coordinator(InMemoryPatternCatalog::new(), 1);
+        before
+            .start_session(
+                SessionId::const_new::<420>(),
+                wf,
+                Context::try_new(vec!["goal".to_owned()]).ok()?,
+                tag,
+            )
+            .ok()?;
+        tick_progressed(&mut before, 2);
+        before.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+        before.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job: j1,
+            outcome: tag,
+            context_delta: vec!["split".to_owned()],
+            expansion: None,
+        });
+        tick_progressed(&mut before, 2);
+        tick_progressed(&mut before, 3); // create j2, create j3, submit j2
+        before.worker_mut().reports.push_back(WorkerReport::Started { job: j2 });
+        tick_progressed(&mut before, 1);
+        assert_eq!(before.view().job(j2).map(|r| r.phase), Some(JobPhase::Running));
+        before.request_cancel(j2).ok()?;
+
+        // Crash before CancelAcknowledged and restart with a fresh unowning worker:
+        // j2 moves to (InDoubt, cancel_requested = true), holding capacity 1.
+        let mut after = Coordinator::recover(
+            before.store().clone(),
+            InMemoryPatternCatalog::new(),
+            ScriptedWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            before.contexts().clone(),
+        )
+        .ok()?;
+        tick_progressed(&mut after, 1);
+        assert_eq!(
+            after.view().job(j2).map(|r| (r.phase, r.cancel_requested)),
+            Some((JobPhase::InDoubt, true))
+        );
+        assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
+
+        after.resolve_in_doubt_cancelled(j2).ok()?;
+        assert_eq!(after.view().job(j2).map(|r| r.phase), Some(JobPhase::Cancelled));
+        assert_eq!(after.view().admission_count(), 0);
+
+        tick_progressed(&mut after, 1); // submits j3
+        after.worker_mut().reports.push_back(WorkerReport::Started { job: j3 });
+        after.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job: j3,
+            outcome: tag,
+            context_delta: vec!["main-done".to_owned()],
+            expansion: None,
+        });
+        tick_progressed(&mut after, 2);
+        assert!(matches!(after.tick().ok()?, TickOutcome::Completed(_)));
+        assert_eq!(
+            ExecutionState::replay(after.store().accepted()).map(|st| st
+                .view()
+                .event_log()
+                .accepted()
+                .to_vec()),
+            Ok(after.view().event_log().accepted().to_vec())
+        );
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
