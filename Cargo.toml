@@ -22,11 +22,12 @@ rust_2024_compatibility = { level = "deny", priority = -1 }
 unexpected_cfgs         = { level = "deny", check-cfg = ['cfg(kani)', 'cfg(verus_only)', 'cfg(verus_keep_ghost)'] }
 
 [workspace.lints.clippy]
-all           = { level = "deny", priority = -1 }
-pedantic      = { level = "deny", priority = -1 }
-unwrap_used   = "deny"
-expect_used   = "deny"
-panic         = "deny"
-todo          = "deny"
-unimplemented = "deny"
-unreachable   = "deny"
+all                              = { level = "deny", priority = -1 }
+pedantic                         = { level = "deny", priority = -1 }
+allow_attributes_without_reason  = "deny"
+unwrap_used                      = "deny"
+expect_used                      = "deny"
+panic                            = "deny"
+todo                             = "deny"
+unimplemented                    = "deny"
+unreachable                      = "deny"
