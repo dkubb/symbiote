@@ -10,12 +10,14 @@ Verus gates over time.
     `#[verin::closed_set]`, `#[verin::model]`, `verin::verus!`) across the
     board so domain bounds and cross-field invariants are verified by Verus and
     cannot drift during design evolution.
-- **`NonZero*` backing when zero is excluded:** Whenever an integer
-    `#[verin::domain]` excludes `0` (such as `1..=` or `100..=599`), use the
-    matching `NonZero*` inner type (`NonZeroU16`, `NonZeroU64`, etc.), which
-    `verin` supports natively across Verus, `const_new`, and `proptest`, so the
-    representable state space excludes `0` structurally and `Option<T>` carries
-    zero size overhead.
+- **Tightest integer and `NonZero*` backing for `#[verin::domain]`:** Always
+    pick the smallest integer width that covers the declared `min..=max` range
+    (for example, `u16` for `0..=65_535` such as `CausalDepth`, `u32` for
+    `0..=1_000_000`), and whenever the domain excludes `0` (`1..=` or
+    `100..=599`), use the matching `NonZero*` inner type (`NonZeroU16`,
+    `NonZeroU32`, `NonZeroU64`, etc.), which `verin` supports natively across
+    Verus, `const_new`, and `proptest`, minimizing representable state space and
+    eliminating `Option<T>` size overhead.
 - **Zero primitive obsession inside the inner system:** Confine raw primitives
     (`String`, bare integers, raw booleans, raw paths/bytes) to outer system
     boundaries (ingress/egress wire DTOs, CLI parsing, and syscall/FFI
@@ -109,6 +111,8 @@ Verus gates over time.
 - **Use `clap` for CLI binaries:** Parse CLI arguments, subcommands, `--help`,
     and flag validation in `apps/symbiote` with `clap` (`derive`) paired with
     `verin` typed value parsers instead of hand-rolled argument loops.
-- **Install CLI binary as `sym`:** Expose the `apps/symbiote` executable as
-    `sym` (`[[bin]] name = "sym"` and `#[command(name = "sym")]`) while keeping
-    the Cargo package name `symbiote`.
+- **Install CLI binary as `sym` (with `symbiote` alias):** Expose `sym` as the
+    primary CLI executable (`default-run = "sym"`, `[[bin]] name = "sym"`,
+    `#[command(name = "sym")]`, and all docs/READMEs) while also installing
+    `symbiote` (`[[bin]] name = "symbiote"`) as an alias from the same
+    `apps/symbiote` package.
