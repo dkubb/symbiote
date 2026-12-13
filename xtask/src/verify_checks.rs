@@ -2304,6 +2304,260 @@ fn impl_has_unconditional_schema_id(item_impl: &syn::ItemImpl) -> bool {
     })
 }
 
+fn extend_json_schema_scope_from_items(scope: &mut JsonSchemaScope, items: &[syn::Item]) {
+    let bindings = collect_item_use_bindings(items.iter());
+    scope.apply_bindings(&bindings, None);
+    for item in items {
+        if let syn::Item::Mod(m) = item
+            && let Some((_, mod_items)) = &m.content
+        {
+            let (_, child_exports) = build_json_schema_scope(mod_items, Some(scope));
+            scope.modules.insert(unraw_ident(&m.ident), child_exports);
+        }
+    }
+    scope.apply_bindings(&bindings, None);
+}
+
+fn find_matching_angle_close(tokens: &[TokenTree], open_idx: usize) -> Option<usize> {
+    let mut depth: usize = 0;
+    let mut prev_dash = false;
+    for (offset, tt) in tokens[open_idx..].iter().enumerate() {
+        match tt {
+            TokenTree::Punct(p) if p.as_char() == '<' => {
+                depth += 1;
+                prev_dash = false;
+            }
+            TokenTree::Punct(p) if p.as_char() == '>' => {
+                if !prev_dash {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(open_idx + offset);
+                    }
+                }
+                prev_dash = false;
+            }
+            TokenTree::Punct(p) => prev_dash = p.as_char() == '-',
+            _ => prev_dash = false,
+        }
+    }
+    None
+}
+
+fn token_generics_have_type_or_const(generic_tokens: &[TokenTree]) -> bool {
+    let mut depth: usize = 0;
+    let mut prev_dash = false;
+    let mut param_start = 0usize;
+    for (idx, tt) in generic_tokens.iter().enumerate() {
+        match tt {
+            TokenTree::Punct(p) if p.as_char() == '<' => {
+                depth += 1;
+                prev_dash = false;
+            }
+            TokenTree::Punct(p) if p.as_char() == '>' => {
+                if !prev_dash {
+                    depth = depth.saturating_sub(1);
+                }
+                prev_dash = false;
+            }
+            TokenTree::Punct(p) if p.as_char() == ',' && depth == 0 => {
+                if let Some(first) = generic_tokens[param_start..idx].first()
+                    && !matches!(first, TokenTree::Punct(q) if q.as_char() == '\'')
+                {
+                    return true;
+                }
+                param_start = idx + 1;
+                prev_dash = false;
+            }
+            TokenTree::Punct(p) => prev_dash = p.as_char() == '-',
+            _ => prev_dash = false,
+        }
+    }
+    generic_tokens[param_start..]
+        .first()
+        .is_some_and(|first| !matches!(first, TokenTree::Punct(q) if q.as_char() == '\''))
+}
+
+fn token_impl_body_has_unconditional_schema_id(body: TokenStream) -> bool {
+    let tokens: Vec<TokenTree> = body.into_iter().collect();
+    let mut idx = 0;
+    let mut pending_cfg = false;
+
+    while idx < tokens.len() {
+        match &tokens[idx..] {
+            [TokenTree::Punct(p), TokenTree::Group(group), ..]
+                if p.as_char() == '#' && group.delimiter() == Delimiter::Bracket =>
+            {
+                let attr_cfg = match syn::parse2::<syn::Meta>(group.stream()) {
+                    Ok(meta) => meta_has_cfg(&meta),
+                    Err(_) => tokens_contain_cfg_ident(group.stream()),
+                };
+                pending_cfg |= attr_cfg;
+                idx += 2;
+                continue;
+            }
+            [TokenTree::Punct(p), TokenTree::Punct(bang), TokenTree::Group(_), ..]
+                if p.as_char() == '#' && bang.as_char() == '!' =>
+            {
+                idx += 3;
+                continue;
+            }
+            [TokenTree::Ident(kw), TokenTree::Ident(fn_name), ..] if kw == "fn" => {
+                if unraw_ident(fn_name) == "schema_id" && !pending_cfg {
+                    return true;
+                }
+                idx += 2;
+                continue;
+            }
+            [TokenTree::Punct(p), ..] if p.as_char() == ';' => {
+                pending_cfg = false;
+            }
+            [TokenTree::Group(g), ..] if g.delimiter() == Delimiter::Brace => {
+                pending_cfg = false;
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    false
+}
+
+fn check_token_impl_missing_schema_id(
+    impl_line: usize,
+    after_impl: &[TokenTree],
+    scope: &JsonSchemaScope,
+) -> Option<usize> {
+    if !matches!(after_impl.first(), Some(TokenTree::Punct(p)) if p.as_char() == '<') {
+        return None;
+    }
+    let close_idx = find_matching_angle_close(after_impl, 0)?;
+    if !token_generics_have_type_or_const(&after_impl[1..close_idx]) {
+        return None;
+    }
+
+    let mut cursor = close_idx + 1;
+    let mut leading_colon = false;
+    if matches!(
+        after_impl.get(cursor..cursor + 2),
+        Some([TokenTree::Punct(p1), TokenTree::Punct(p2)])
+            if p1.as_char() == ':' && p2.as_char() == ':'
+    ) {
+        leading_colon = true;
+        cursor += 2;
+    }
+
+    let mut trait_segs = Vec::new();
+    while cursor < after_impl.len() {
+        match &after_impl[cursor] {
+            TokenTree::Ident(id) if id == "for" => {
+                cursor += 1;
+                break;
+            }
+            TokenTree::Ident(id) => {
+                trait_segs.push(unraw_ident(id));
+                cursor += 1;
+                if matches!(after_impl.get(cursor), Some(TokenTree::Punct(p)) if p.as_char() == '<')
+                    && let Some(end) = find_matching_angle_close(after_impl, cursor)
+                {
+                    cursor = end + 1;
+                }
+                if matches!(
+                    after_impl.get(cursor..cursor + 2),
+                    Some([TokenTree::Punct(p1), TokenTree::Punct(p2)])
+                        if p1.as_char() == ':' && p2.as_char() == ':'
+                ) {
+                    cursor += 2;
+                }
+            }
+            TokenTree::Punct(p) if p.as_char() == ';' => return None,
+            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => return None,
+            _ => return None,
+        }
+    }
+
+    let seg_refs: Vec<&str> = trait_segs.iter().map(String::as_str).collect();
+    if seg_refs.is_empty() || !path_segments_are_json_schema(leading_colon, &seg_refs, scope) {
+        return None;
+    }
+
+    let mut angle_depth: usize = 0;
+    let mut prev_dash = false;
+    for tt in &after_impl[cursor..] {
+        match tt {
+            TokenTree::Punct(p) if p.as_char() == '<' => {
+                angle_depth += 1;
+                prev_dash = false;
+            }
+            TokenTree::Punct(p) if p.as_char() == '>' => {
+                if !prev_dash {
+                    angle_depth = angle_depth.saturating_sub(1);
+                }
+                prev_dash = false;
+            }
+            TokenTree::Punct(p) if p.as_char() == ';' && angle_depth == 0 => return None,
+            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace && angle_depth == 0 => {
+                return (!token_impl_body_has_unconditional_schema_id(g.stream()))
+                    .then_some(impl_line);
+            }
+            TokenTree::Punct(p) => prev_dash = p.as_char() == '-',
+            _ => prev_dash = false,
+        }
+    }
+    None
+}
+
+fn find_missing_schema_id_in_tokens(
+    stream: TokenStream,
+    enclosing: &JsonSchemaScope,
+) -> Option<usize> {
+    if let Ok(parsed) = syn::parse2::<syn::File>(stream.clone()) {
+        let mut scope = enclosing.clone();
+        extend_json_schema_scope_from_items(&mut scope, &parsed.items);
+        return find_missing_schema_id_in_items(&parsed.items, &scope);
+    }
+
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    let mut scope = enclosing.clone();
+    let local_bindings = collect_token_use_bindings(&tokens);
+    if !local_bindings.is_empty() {
+        scope.apply_bindings(&local_bindings, None);
+    }
+
+    let mut idx = 0;
+    while idx < tokens.len() {
+        match &tokens[idx..] {
+            [TokenTree::Ident(id), TokenTree::Punct(bang), TokenTree::Group(_), ..]
+                if bang.as_char() == '!'
+                    && matches!(unraw_ident(id).as_str(), "stringify" | "concat") =>
+            {
+                idx += 3;
+                continue;
+            }
+            [TokenTree::Ident(id), after @ ..] if id == "impl" => {
+                if let Some(line) =
+                    check_token_impl_missing_schema_id(id.span().start().line, after, &scope)
+                {
+                    return Some(line);
+                }
+            }
+            [TokenTree::Group(group), ..] => {
+                if let Some(line) = find_missing_schema_id_in_tokens(group.stream(), &scope) {
+                    return Some(line);
+                }
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn find_missing_schema_id_in_macro(mac: &syn::Macro, enclosing: &JsonSchemaScope) -> Option<usize> {
+    if is_inert_macro_path(&mac.path) {
+        return None;
+    }
+    find_missing_schema_id_in_tokens(mac.tokens.clone(), enclosing)
+}
+
 struct JsonSchemaExprVisitor<'a> {
     scope: &'a JsonSchemaScope,
     found_line: Option<usize>,
@@ -2322,6 +2576,13 @@ impl<'ast> syn::visit::Visit<'ast> for JsonSchemaExprVisitor<'_> {
             return;
         }
         self.found_line = find_missing_schema_id_in_items(std::slice::from_ref(item), self.scope);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if self.found_line.is_some() {
+            return;
+        }
+        self.found_line = find_missing_schema_id_in_macro(mac, self.scope);
     }
 }
 
@@ -2359,6 +2620,11 @@ fn find_missing_schema_id_in_items(items: &[syn::Item], scope: &JsonSchemaScope)
                                 return Some(line);
                             }
                         }
+                        syn::ImplItem::Macro(m) => {
+                            if let Some(line) = find_missing_schema_id_in_macro(&m.mac, scope) {
+                                return Some(line);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -2377,6 +2643,11 @@ fn find_missing_schema_id_in_items(items: &[syn::Item], scope: &JsonSchemaScope)
                             if let Some((_, expr)) = &c.default
                                 && let Some(line) = find_missing_schema_id_in_expr(expr, scope)
                             {
+                                return Some(line);
+                            }
+                        }
+                        syn::TraitItem::Macro(m) => {
+                            if let Some(line) = find_missing_schema_id_in_macro(&m.mac, scope) {
                                 return Some(line);
                             }
                         }
@@ -2404,6 +2675,11 @@ fn find_missing_schema_id_in_items(items: &[syn::Item], scope: &JsonSchemaScope)
             }
             syn::Item::Static(item_static) => {
                 if let Some(line) = find_missing_schema_id_in_expr(&item_static.expr, scope) {
+                    return Some(line);
+                }
+            }
+            syn::Item::Macro(item_macro) => {
+                if let Some(line) = find_missing_schema_id_in_macro(&item_macro.mac, scope) {
                     return Some(line);
                 }
             }
@@ -2465,7 +2741,11 @@ fn find_missing_schema_id_in_block(
                     return Some(line);
                 }
             }
-            syn::Stmt::Macro(_) => {}
+            syn::Stmt::Macro(stmt_mac) => {
+                if let Some(line) = find_missing_schema_id_in_macro(&stmt_mac.mac, &scope) {
+                    return Some(line);
+                }
+            }
         }
     }
     None
@@ -3921,6 +4201,63 @@ Ignore `[fake](missing.md)`.
             };
         ";
         assert_eq!(super::find_generic_json_schema_impl_missing_schema_id(const_anon_ok), Ok(None));
+    }
+
+    #[test]
+    fn generic_json_schema_id_ratchet_inspects_macro_rules_and_macro_bodies() {
+        let macro_rules_bad = "
+            macro_rules! impl_schema {
+                ($ty:ident) => {
+                    impl<T> schemars::JsonSchema for $ty<T> {
+                        fn schema_name() -> Cow<'static, str> { Cow::Borrowed(\"X\") }
+                    }
+                };
+            }
+        ";
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(macro_rules_bad),
+            Ok(Some(4))
+        );
+
+        let macro_rules_const_bad = "
+            macro_rules! impl_buf_schema {
+                ($ty:ident) => {
+                    impl<const N: usize> schemars::JsonSchema for $ty<N> {
+                        #[cfg_attr(all(), cfg(any()))]
+                        fn schema_id() -> Cow<'static, str> { Cow::Borrowed(\"X\") }
+                    }
+                };
+            }
+        ";
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(macro_rules_const_bad),
+            Ok(Some(4))
+        );
+
+        let cfg_if_bad = "
+            cfg_if! {
+                if #[cfg(feature = \"schemars\")] {
+                    impl<T> schemars::JsonSchema for Gated<T> {}
+                }
+            }
+        ";
+        assert_eq!(super::find_generic_json_schema_impl_missing_schema_id(cfg_if_bad), Ok(Some(4)));
+
+        let macro_rules_ok = "
+            macro_rules! impl_schema {
+                ($ty:ident) => {
+                    impl<T> schemars::JsonSchema for $ty<T> {
+                        fn schema_id() -> Cow<'static, str> { Cow::Borrowed(\"X\") }
+                    }
+                    impl<'a> schemars::JsonSchema for $ty<'a> {}
+                };
+            }
+            const INERT: &str = stringify!(impl<T> schemars::JsonSchema for Ignored<T> {});
+        ";
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(macro_rules_ok),
+            Ok(None)
+        );
     }
 
     #[test]
