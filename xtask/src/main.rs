@@ -201,26 +201,59 @@ fn run_check(repo_root: &Path) -> Result<(), String> {
 fn discover_isolated_lib_feature_checks(
     repo_root: &Path,
 ) -> Result<Vec<(String, &'static str)>, String> {
-    let crates_dir = repo_root.join("crates");
-    if !crates_dir.is_dir() {
-        return Ok(Vec::new());
-    }
     let mut checks = Vec::new();
-    let entries = fs::read_dir(&crates_dir)
-        .map_err(|err| format!("failed to read `{}`: {err}", crates_dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|err| format!("failed to read crate entry: {err}"))?;
-        let pkg_dir = entry.path();
-        let manifest_path = pkg_dir.join("Cargo.toml");
-        if !manifest_path.is_file() || !pkg_dir.join("src/lib.rs").is_file() {
+    for root in ["crates", "apps"] {
+        let dir = repo_root.join(root);
+        if !dir.is_dir() {
             continue;
         }
-        let content = fs::read_to_string(&manifest_path)
-            .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
-        checks.extend(collect_isolated_manifest_features(&content, ISOLATED_LIB_CHECK_FEATURES)?);
+        let entries = fs::read_dir(&dir)
+            .map_err(|err| format!("failed to read `{}`: {err}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| format!("failed to read crate entry: {err}"))?;
+            let pkg_dir = entry.path();
+            let manifest_path = pkg_dir.join("Cargo.toml");
+            if !manifest_path.is_file() || !pkg_dir.join("src/lib.rs").is_file() {
+                continue;
+            }
+            let content = fs::read_to_string(&manifest_path)
+                .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
+            checks
+                .extend(collect_isolated_manifest_features(&content, ISOLATED_LIB_CHECK_FEATURES)?);
+        }
     }
     checks.sort();
     Ok(checks)
+}
+
+fn discover_isolated_schemars_test_packages(repo_root: &Path) -> Result<Vec<String>, String> {
+    let mut packages = Vec::new();
+    for root in ["crates", "apps"] {
+        let dir = repo_root.join(root);
+        if !dir.is_dir() {
+            continue;
+        }
+        let entries = fs::read_dir(&dir)
+            .map_err(|err| format!("failed to read `{}`: {err}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| format!("failed to read crate entry: {err}"))?;
+            let pkg_dir = entry.path();
+            let manifest_path = pkg_dir.join("Cargo.toml");
+            if !manifest_path.is_file() || !pkg_dir.join("tests/schema_tests.rs").is_file() {
+                continue;
+            }
+            let content = fs::read_to_string(&manifest_path)
+                .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
+            if has_manifest_feature(&content, "schemars") {
+                let name = parse_package_name(&content).ok_or_else(|| {
+                    format!("missing package name in `{}`", manifest_path.display())
+                })?;
+                packages.push(name);
+            }
+        }
+    }
+    packages.sort();
+    Ok(packages)
 }
 
 fn collect_isolated_manifest_features(
@@ -314,9 +347,47 @@ fn has_library_crates(repo_root: &Path) -> bool {
 }
 
 fn run_test(repo_root: &Path) -> Result<(), String> {
-    run_status(repo_root, "cargo", &["test", "--workspace", "--all-targets"], &[])?;
+    let unified_features = discover_unified_check_features(repo_root)?;
+    if unified_features.is_empty() {
+        run_status(repo_root, "cargo", &["test", "--workspace", "--all-targets"], &[])?;
+    } else {
+        let joined = unified_features.join(",");
+        run_status(
+            repo_root,
+            "cargo",
+            &["test", "--workspace", "--all-targets", "--features", &joined],
+            &[],
+        )?;
+    }
+    for package in discover_isolated_schemars_test_packages(repo_root)? {
+        run_status(
+            repo_root,
+            "cargo",
+            &[
+                "test",
+                "-p",
+                &package,
+                "--no-default-features",
+                "--features",
+                "schemars",
+                "--test",
+                "schema_tests",
+            ],
+            &[],
+        )?;
+    }
     if has_library_crates(repo_root) {
-        run_status(repo_root, "cargo", &["test", "--workspace", "--doc"], &[])?;
+        if unified_features.is_empty() {
+            run_status(repo_root, "cargo", &["test", "--workspace", "--doc"], &[])?;
+        } else {
+            let joined = unified_features.join(",");
+            run_status(
+                repo_root,
+                "cargo",
+                &["test", "--workspace", "--doc", "--features", &joined],
+                &[],
+            )?;
+        }
     }
     run_status(repo_root, "cargo", &["test", "--manifest-path", "xtask/Cargo.toml"], &[])
 }
@@ -826,8 +897,9 @@ mod tests {
         CovCounts, ISOLATED_LIB_CHECK_FEATURES, TaskCommand, UNIFIED_CHECK_FEATURES,
         aggregate_dst_coverage_by_crate, collect_isolated_manifest_features,
         collect_manifest_feature_flags, contains_identifier_word,
-        discover_isolated_lib_feature_checks, discover_unified_check_features,
-        find_forbidden_rust_pattern, has_manifest_feature, parse_package_name, resolve_repo_root,
+        discover_isolated_lib_feature_checks, discover_isolated_schemars_test_packages,
+        discover_unified_check_features, find_forbidden_rust_pattern, has_manifest_feature,
+        parse_package_name, resolve_repo_root,
     };
 
     #[test]
@@ -968,6 +1040,63 @@ TOTAL                                         600                70    88.33%   
                 assert!(checks.contains(&("symbiote-kernel".to_owned(), "serde")));
                 assert!(!checks.iter().any(|(_, feature)| *feature == "verus"));
             }
+            let schema_pkgs = discover_isolated_schemars_test_packages(&root);
+            assert_eq!(
+                schema_pkgs,
+                Ok(vec!["symbiote-atlas".to_owned(), "symbiote-petri".to_owned()])
+            );
         }
+    }
+
+    #[test]
+    fn discovers_isolated_lib_and_schema_tests_under_apps_and_crates() -> Result<(), String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                drop(std::fs::remove_dir_all(&self.0));
+            }
+        }
+
+        static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let base = std::env::temp_dir();
+        let mut root = None;
+        for _ in 0..64 {
+            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = base.join(format!("symbiote-xtask-main-test-{pid}-{seq}"));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => {
+                    root = Some(candidate);
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+        let root = root.ok_or_else(|| "failed to create exclusive temp test dir".to_owned())?;
+        let _guard = Guard(root.clone());
+
+        std::fs::create_dir_all(root.join("apps/demo-app/src")).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(root.join("apps/demo-app/tests")).map_err(|e| e.to_string())?;
+        std::fs::write(
+            root.join("apps/demo-app/Cargo.toml"),
+            "[package]\nname = \"demo-app\"\n[features]\nserde = []\nschemars = []\n",
+        )
+        .map_err(|e| e.to_string())?;
+        std::fs::write(root.join("apps/demo-app/src/lib.rs"), "").map_err(|e| e.to_string())?;
+        std::fs::write(root.join("apps/demo-app/tests/schema_tests.rs"), "")
+            .map_err(|e| e.to_string())?;
+
+        assert_eq!(
+            discover_isolated_lib_feature_checks(&root),
+            Ok(vec![("demo-app".to_owned(), "schemars"), ("demo-app".to_owned(), "serde"),])
+        );
+        assert_eq!(
+            discover_isolated_schemars_test_packages(&root),
+            Ok(vec!["demo-app".to_owned()])
+        );
+        Ok(())
     }
 }
