@@ -842,16 +842,21 @@ const ALLOWED_CHILD_ENV_EXACT: &[&str] = &[
     "TMPDIR",
     "CARGO_HOME",
     "RUSTUP_HOME",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_RUNTIME_DIR",
 ];
-
-const ALLOWED_CHILD_ENV_PREFIXES: &[&str] = &["LC_", "XDG_"];
 
 fn is_allowed_child_env_key(key: &std::ffi::OsStr) -> bool {
     let Some(name) = key.to_str() else {
         return false;
     };
     ALLOWED_CHILD_ENV_EXACT.contains(&name)
-        || ALLOWED_CHILD_ENV_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
 }
 
 fn build_std_command(spec: &CommandSpec) -> Command {
@@ -889,6 +894,7 @@ where
 fn kill_process_group(pgid: u32) -> io::Result<()> {
     let target = format!("-{pgid}");
     let status = Command::new("/bin/kill")
+        .env_clear()
         .args(["-s", "KILL", "--", &target])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -2125,6 +2131,51 @@ mod tests {
                                 && !text.contains("OPENAI_API_KEY")
                                 && !text.contains("OPENRESPONSES_API_KEY")
                                 && !text.contains("sk-must-not-leak")
+                        }));
+                    });
+                    assert_eq!(checked, Some(()));
+                }
+
+                #[test]
+                fn strips_unlisted_lc_and_xdg_keys_while_forwarding_explicit_safe_list() {
+                    use std::ffi::OsString;
+
+                    let real_path =
+                        std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
+                    let synthetic_env: Vec<(OsString, OsString)> = vec![
+                        (OsString::from("PATH"), real_path),
+                        (OsString::from("LC_ALL"), OsString::from("C")),
+                        (OsString::from("LC_CTYPE"), OsString::from("UTF-8")),
+                        (OsString::from("LC_MESSAGES"), OsString::from("C")),
+                        (OsString::from("XDG_CONFIG_HOME"), OsString::from("/tmp/symbiote-cfg")),
+                        (OsString::from("XDG_CACHE_HOME"), OsString::from("/tmp/symbiote-cache")),
+                        (OsString::from("XDG_DATA_HOME"), OsString::from("/tmp/symbiote-data")),
+                        (OsString::from("XDG_STATE_HOME"), OsString::from("/tmp/symbiote-state")),
+                        (OsString::from("XDG_RUNTIME_DIR"), OsString::from("/tmp/symbiote-rt")),
+                        (OsString::from("LC_API_KEY"), OsString::from("sk-lc-must-not-leak")),
+                        (OsString::from("XDG_TOKEN"), OsString::from("sk-xdg-must-not-leak")),
+                    ];
+                    let checked = sample_spec("/bin/sh", &["-c", "printenv"], "").map(|spec| {
+                        let mut cmd = super::super::super::super::build_std_command_with_env(
+                            &spec,
+                            synthetic_env,
+                        );
+                        let out = cmd.output();
+                        assert!(out.as_ref().is_ok_and(|o| {
+                            let text = String::from_utf8_lossy(&o.stdout);
+                            o.status.success()
+                                && text.contains("LC_ALL=C")
+                                && text.contains("LC_CTYPE=UTF-8")
+                                && text.contains("LC_MESSAGES=C")
+                                && text.contains("XDG_CONFIG_HOME=/tmp/symbiote-cfg")
+                                && text.contains("XDG_CACHE_HOME=/tmp/symbiote-cache")
+                                && text.contains("XDG_DATA_HOME=/tmp/symbiote-data")
+                                && text.contains("XDG_STATE_HOME=/tmp/symbiote-state")
+                                && text.contains("XDG_RUNTIME_DIR=/tmp/symbiote-rt")
+                                && !text.contains("LC_API_KEY")
+                                && !text.contains("XDG_TOKEN")
+                                && !text.contains("sk-lc-must-not-leak")
+                                && !text.contains("sk-xdg-must-not-leak")
                         }));
                     });
                     assert_eq!(checked, Some(()));
