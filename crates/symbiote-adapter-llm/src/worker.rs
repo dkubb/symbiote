@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use symbiote_adapter_cli::{PromptText, parse_provider_response, render_job_prompt};
+use symbiote_adapter_cli::{
+    PromptText, ResponseSchemaProfile, parse_provider_response, render_job_prompt_for_profile,
+};
 use symbiote_atlas::PatternId;
 use symbiote_kernel::{FailureKind, JobId};
 use symbiote_runtime::{
@@ -25,7 +27,11 @@ fn build_open_responses_http_request(
     catalog_ids: &[PatternId],
     job: &DispatchedJob<String>,
 ) -> Result<HttpRequest, FailureKind> {
-    let Ok(prompt) = PromptText::try_new(render_job_prompt(job, catalog_ids)) else {
+    let Ok(prompt) = PromptText::try_new(render_job_prompt_for_profile(
+        job,
+        catalog_ids,
+        ResponseSchemaProfile::OpenAiStrict,
+    )) else {
         return Err(FailureKind::ValidationRejected);
     };
     let Ok(url) = config.base_url().responses_url() else {
@@ -1986,6 +1992,97 @@ mod tests {
                 );
                 assert_eq!(port.poll_report(), None);
                 assert_eq!(port.in_flight_count(), 0);
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn open_responses_workers_embed_strict_schema_matching_text_format() {
+            let checked = sample_config(false).map(|cfg| {
+                let expected = symbiote_adapter_cli::provider_response_openai_strict_schema();
+                let marker = "Return only one JSON object matching this schema:\n";
+                let ok_body = serde_json::json!({
+                    "id": "resp_schema_parity",
+                    "status": "completed",
+                    "output": [{
+                        "type": "message",
+                        "content": [{
+                            "type": "output_text",
+                            "text": "{\"outcome\":1,\"context_delta\":[\"ok\"],\"expansion\":null}"
+                        }]
+                    }]
+                })
+                .to_string();
+
+                let mut sync_transport = FakeHttpTransport::new();
+                sync_transport.push_json_ok(ok_body.clone());
+                let mut sync_port =
+                    OpenResponsesWorkerPort::new(cfg.clone(), sync_transport, Vec::new());
+                let sync_job =
+                    make_job(JobId::const_new::<1>(), CapabilityId::const_new::<1>(), vec![]);
+                assert_eq!(sync_port.dispatch(sync_job), Ok(()));
+                assert_eq!(
+                    sync_port.poll_report(),
+                    Some(WorkerReport::Started { job: JobId::const_new::<1>() })
+                );
+                assert!(matches!(sync_port.poll_report(), Some(WorkerReport::Succeeded { .. })));
+
+                let mut conc_transport = FakeHttpTransport::new();
+                conc_transport.push_json_ok(ok_body);
+                let mut conc_port = ConcurrentOpenResponsesWorkerPort::from_transport(
+                    cfg,
+                    conc_transport,
+                    Vec::new(),
+                );
+                let conc_job =
+                    make_job(JobId::const_new::<2>(), CapabilityId::const_new::<1>(), vec![]);
+                assert_eq!(conc_port.dispatch(conc_job), Ok(()));
+                assert_eq!(
+                    conc_port.poll_report(),
+                    Some(WorkerReport::Started { job: JobId::const_new::<2>() })
+                );
+                let conc_terminal = loop {
+                    if let Some(report) = conc_port.poll_report() {
+                        break report;
+                    }
+                    std::thread::yield_now();
+                };
+                assert!(matches!(conc_terminal, WorkerReport::Succeeded { .. }));
+
+                for recorded in
+                    [sync_port.transport().recorded(), conc_port.spawner().transport().recorded()]
+                {
+                    assert_eq!(recorded.len(), 1);
+                    let request_json =
+                        serde_json::from_str::<serde_json::Value>(recorded[0].body.as_str()).ok();
+                    let text_format_schema = request_json
+                        .as_ref()
+                        .and_then(|v| v.pointer("/text/format/schema"))
+                        .cloned();
+                    let prompt_schema = request_json
+                        .as_ref()
+                        .and_then(|v| v.get("input"))
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|prompt| prompt.split_once(marker))
+                        .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok());
+
+                    assert_eq!(text_format_schema.as_ref(), Some(&expected));
+                    assert_eq!(prompt_schema, text_format_schema);
+                    let input_port =
+                        prompt_schema.as_ref().and_then(|s| s.pointer("/$defs/InputPort"));
+                    let required = input_port
+                        .and_then(|d| d.get("required"))
+                        .and_then(serde_json::Value::as_array);
+                    assert!(required.is_some_and(|req| req.contains(&serde_json::json!("guard"))));
+                    assert!(
+                        input_port
+                            .and_then(|d| d.pointer("/properties/guard/anyOf"))
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|variants| {
+                                variants.iter().any(|v| v == &serde_json::json!({"type": "null"}))
+                            })
+                    );
+                }
             });
             assert_eq!(checked, Some(()));
         }
