@@ -39,10 +39,10 @@ pub enum CliFailureClass {
     /// Rendered instruction payload exceeded [`PromptText`] byte bounds.
     #[verin(wire = "prompt_too_large")]
     PromptTooLarge,
-    /// Spawning or executing the local CLI subprocess failed with a [`ProcessError`].
+    /// Spawning the local CLI subprocess failed with [`ProcessError::SpawnFailed`].
     #[verin(wire = "spawn_failed")]
     SpawnFailed,
-    /// Polling an in-flight child handle failed with a [`ProcessError`].
+    /// Subprocess stream I/O or child status polling failed with a [`ProcessError`].
     #[verin(wire = "poll_failed")]
     PollFailed,
     /// Subprocess terminated with a non-zero exit code or OS signal.
@@ -352,16 +352,12 @@ fn make_summary_detail(raw: &str) -> Option<CliFailureSummary> {
     CliFailureSummary::try_new(sanitize_single_line(raw, MAX_FAILURE_SUMMARY_BYTES)).ok()
 }
 
-fn diagnostic_from_process_error(kind: CliFailureKind, err: &ProcessError) -> CliFailureDiagnostic {
-    CliFailureDiagnostic::from_kind(kind, make_summary_detail(&err.to_string()))
-}
-
-fn diagnostic_from_poll_error(err: &ProcessError) -> CliFailureDiagnostic {
+fn diagnostic_from_process_error(err: &ProcessError) -> CliFailureDiagnostic {
     let kind = match err {
         ProcessError::SpawnFailed { .. } => CliFailureKind::SpawnFailed,
-        _ => CliFailureKind::PollFailed,
+        ProcessError::IoFailed(_) | ProcessError::NoScriptedResponse => CliFailureKind::PollFailed,
     };
-    diagnostic_from_process_error(kind, err)
+    CliFailureDiagnostic::from_kind(kind, make_summary_detail(&err.to_string()))
 }
 
 #[derive(Debug, Default)]
@@ -624,7 +620,7 @@ impl<R: ProcessRunner> CliWorkerPort<R> {
         let output = match self.runner.run(&spec) {
             Ok(output) => output,
             Err(err) => {
-                let diag = diagnostic_from_process_error(CliFailureKind::SpawnFailed, &err);
+                let diag = diagnostic_from_process_error(&err);
                 let reason = diag.reason();
                 self.failure_diagnostics.record(job.job_id, diag);
                 return WorkerReport::Failed { job: job.job_id, reason };
@@ -873,10 +869,9 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
                     Ok(handle) => {
                         InFlightCliJob::Process { handle, cancel_state: CancelState::Active }
                     }
-                    Err(err) => InFlightCliJob::ImmediateFailure(diagnostic_from_process_error(
-                        CliFailureKind::SpawnFailed,
-                        &err,
-                    )),
+                    Err(err) => {
+                        InFlightCliJob::ImmediateFailure(diagnostic_from_process_error(&err))
+                    }
                 },
                 Err(diag) => InFlightCliJob::ImmediateFailure(diag),
             };
@@ -963,7 +958,7 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
                         }
                         Ok(None) => {}
                         Err(err) => {
-                            let diag = diagnostic_from_poll_error(&err);
+                            let diag = diagnostic_from_process_error(&err);
                             let reason = diag.reason();
                             completed = Some(CompletedCliJob {
                                 job_id,
@@ -2330,6 +2325,99 @@ mod tests {
                 Some(CliFailureClass::PollFailed)
             );
             assert_eq!(port.failure_diagnostic(JobId::const_new::<5>()), None);
+        }
+
+        #[test]
+        fn classifies_process_errors_identically_across_sync_threaded_and_spawner_ports() {
+            let errors = [
+                (
+                    JobId::const_new::<1>(),
+                    ProcessError::SpawnFailed {
+                        program: "codex".to_owned(),
+                        detail: "missing".to_owned(),
+                    },
+                    CliFailureClass::SpawnFailed,
+                ),
+                (
+                    JobId::const_new::<2>(),
+                    ProcessError::IoFailed("broken pipe".to_owned()),
+                    CliFailureClass::PollFailed,
+                ),
+                (
+                    JobId::const_new::<3>(),
+                    ProcessError::NoScriptedResponse,
+                    CliFailureClass::PollFailed,
+                ),
+            ];
+
+            let mut sync_runner = FakeProcessRunner::new();
+            let mut threaded_runner = FakeProcessRunner::new();
+            let mut direct_spawner = ScriptedSpawner::default();
+            for (_, err, _) in &errors {
+                sync_runner.push_error(err.clone());
+                threaded_runner.push_error(err.clone());
+                direct_spawner.next.push_back(Err(err.clone()));
+            }
+
+            let mut sync_port =
+                CliWorkerPort::new(CliProviderConfig::codex(), sync_runner, Vec::new());
+            let mut threaded_port = ConcurrentCliWorkerPort::from_runner(
+                CliProviderConfig::codex(),
+                threaded_runner,
+                Vec::new(),
+            );
+            let mut spawner_port = ConcurrentCliWorkerPort::new(
+                CliProviderConfig::codex(),
+                direct_spawner,
+                Vec::new(),
+            );
+
+            for (job_id, _, expected_class) in &errors {
+                let job = make_job(*job_id, CapabilityId::const_new::<1>(), vec![]);
+
+                assert_eq!(sync_port.dispatch(job.clone()), Ok(()));
+                assert_eq!(sync_port.poll_report(), Some(WorkerReport::Started { job: *job_id }));
+                assert_eq!(
+                    sync_port.poll_report(),
+                    Some(WorkerReport::Failed {
+                        job: *job_id,
+                        reason: FailureKind::CapabilityError,
+                    })
+                );
+
+                assert_eq!(threaded_port.dispatch(job.clone()), Ok(()));
+                assert_eq!(
+                    threaded_port.poll_report(),
+                    Some(WorkerReport::Started { job: *job_id })
+                );
+                assert_eq!(
+                    poll_next_report(&mut threaded_port, Duration::from_secs(5)),
+                    Some(WorkerReport::Failed {
+                        job: *job_id,
+                        reason: FailureKind::CapabilityError,
+                    })
+                );
+
+                assert_eq!(spawner_port.dispatch(job), Ok(()));
+                assert_eq!(
+                    spawner_port.poll_report(),
+                    Some(WorkerReport::Started { job: *job_id })
+                );
+                assert_eq!(
+                    spawner_port.poll_report(),
+                    Some(WorkerReport::Failed {
+                        job: *job_id,
+                        reason: FailureKind::CapabilityError,
+                    })
+                );
+
+                let sync_diag = sync_port.failure_diagnostic(*job_id);
+                let threaded_diag = threaded_port.failure_diagnostic(*job_id);
+                let spawner_diag = spawner_port.failure_diagnostic(*job_id);
+                assert_eq!(sync_diag.map(CliFailureDiagnostic::class), Some(*expected_class));
+                assert_eq!(sync_diag, threaded_diag);
+                assert_eq!(sync_diag, spawner_diag);
+            }
         }
 
         #[test]
