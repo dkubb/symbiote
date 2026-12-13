@@ -960,11 +960,15 @@ tasks:
 - id: T-EFF-CONTEXT-JOIN-SCALE
   title: Solve wide-diamond context explosion with provenance-keyed joins or control edges
   description: 'Wave 3 Self-Hosting Efficiency: eliminate exponential/transitive item duplication in Context::join across wide task diamonds (Astra Finding #3: full 39-task plan currently exceeds MAX_CONTEXT_ITEMS with 2 outputs/task) via provenance-keyed semilattice deduplication and/or explicit control-vs-data edges in symbiote-plan and symbiote-context, with Verus proofs and 50+ task DST verification.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: active
+  assignee: antigravity:worker-eff-context-join
   depends_on:
   - T-MODEL-STATE-SPACE-MINIMIZE
   - T-BUG-STORAGE-OWNERSHIP-AND-SIZE
+  git_branch: dkubb/change/context-join-scale
+  git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-eff-context-join
+  git_base_revision: 010faac6d8b8854d3ad5d6e7d61d1089f2bfedb7
+  git_head_revision: 010faac6d8b8854d3ad5d6e7d61d1089f2bfedb7
 - id: T-EFF-ATLAS-DETERMINISTIC-WORKFLOWS
   title: Add zero-token native workflow transitions and per-capability model routing in Atlas
   description: 'Wave 3 Self-Hosting Efficiency: introduce zero-token deterministic Rust transitions (worktree setup, cargo xtask gates, rebase/ff merge, dag-chart updates) alongside LLM transitions in reusable symbiote-atlas workflow nets (Implement -> Gate -> Review -> Fixup -> Integrate), plus per-capability provider/model routing so mechanical steps cost zero tokens and heavy models run only where needed.'
