@@ -308,6 +308,7 @@ pub struct Coordinator<Item, S, P, W, E, R = CausalFifoRanker, C = NoopContextSi
     pending_dispatch_failure: Option<JobId>,
     recovered_jobs: BTreeSet<JobId>,
     session_binding: Option<SessionBinding>,
+    needs_cancel_redelivery: bool,
 }
 
 impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R, NoopContextSink> {
@@ -394,6 +395,7 @@ impl<Item, S, P, W, E, R, C> Coordinator<Item, S, P, W, E, R, C> {
             pending_dispatch_failure: None,
             recovered_jobs: BTreeSet::new(),
             session_binding: None,
+            needs_cancel_redelivery: false,
         }
     }
 
@@ -447,9 +449,14 @@ impl<Item, S, P, W, E, R, C> Coordinator<Item, S, P, W, E, R, C> {
     }
 
     /// Mutably borrow the injected [`WorkerPort`].
+    ///
+    /// Marks outstanding [`Fact::CancelRequested`] signals for idempotent
+    /// redelivery on the next [`Self::tick`] so replacing the worker cannot
+    /// bypass cooperative cancellation before queued work executes.
     #[inline]
     #[must_use]
     pub const fn worker_mut(&mut self) -> &mut W {
+        self.needs_cancel_redelivery = true;
         &mut self.worker
     }
 
@@ -553,6 +560,7 @@ where
             pending_dispatch_failure: None,
             recovered_jobs,
             session_binding,
+            needs_cancel_redelivery: false,
         })
     }
 
@@ -790,6 +798,10 @@ where
     /// derivation, or worker dispatch fails.
     pub fn tick(&mut self) -> Result<TickOutcome, RuntimeError> {
         verify_or_bind_worker(&mut self.worker, self.session_binding)?;
+        if self.needs_cancel_redelivery {
+            redeliver_outstanding_cancels(self.persisted.view(), &mut self.worker);
+            self.needs_cancel_redelivery = false;
+        }
 
         if let Some(job) = self.pending_dispatch_failure {
             let accepted = self.apply_coordinator_command(Command::ReportFailure {
@@ -3478,6 +3490,7 @@ mod tests {
                     pending_dispatch_failure: None,
                     recovered_jobs: BTreeSet::new(),
                     session_binding: None,
+                    needs_cancel_redelivery: false,
                 };
                 let tag = GuardTag::const_new::<1>();
                 let j1 = JobId::const_new::<1>();
@@ -3764,6 +3777,7 @@ mod tests {
                     pending_dispatch_failure: None,
                     recovered_jobs: BTreeSet::new(),
                     session_binding: None,
+                    needs_cancel_redelivery: false,
                 };
                 let init_ctx = Context::try_new(vec!["goal".to_owned()]).ok()?;
                 assert_eq!(
@@ -3793,6 +3807,7 @@ mod tests {
                     pending_dispatch_failure: None,
                     recovered_jobs: BTreeSet::new(),
                     session_binding: None,
+                    needs_cancel_redelivery: false,
                 };
                 atomic_coord
                     .start_session(SessionId::const_new::<2>(), wf.clone(), init_ctx.clone(), tag)
@@ -3821,6 +3836,7 @@ mod tests {
                     pending_dispatch_failure: None,
                     recovered_jobs: BTreeSet::new(),
                     session_binding: None,
+                    needs_cancel_redelivery: false,
                 };
                 comp_coord
                     .start_session(SessionId::const_new::<3>(), comp_wf, init_ctx, tag)
@@ -3860,6 +3876,7 @@ mod tests {
                     pending_dispatch_failure: None,
                     recovered_jobs: BTreeSet::new(),
                     session_binding: None,
+                    needs_cancel_redelivery: false,
                 };
                 coord.start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag).ok()?;
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
@@ -5092,6 +5109,32 @@ mod tests {
                     )
                     .ok()?;
                     assert_eq!(recovered_sub.worker().cancelled, vec![j1]);
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn worker_mut_replacement_redelivers_outstanding_cancels_before_polling() {
+                let checked = (|| -> Option<()> {
+                    let j1 = JobId::const_new::<1>();
+
+                    let mut coord =
+                        make_running_durable_session(SessionId::const_new::<61>(), "g")?;
+                    let pre_cancel_worker = coord.worker().clone();
+                    drop(coord.request_cancel(j1).ok()?);
+                    assert_eq!(coord.worker().cancelled, vec![j1]);
+
+                    // Swapping in a retained pre-cancel worker from the same Session must
+                    // redeliver send_cancel at the start of tick before polling queued work.
+                    *coord.worker_mut() = pre_cancel_worker;
+                    assert_eq!(coord.worker().cancelled, Vec::new());
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
+                    assert_eq!(coord.worker().cancelled, vec![j1]);
+
+                    // Subsequent tick without another worker_mut does not resend cancel.
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
+                    assert_eq!(coord.worker().cancelled, vec![j1]);
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));
@@ -6415,6 +6458,48 @@ mod proptests {
                             prop_assert!(coord.worker().cancelled.iter().all(|id| *id == j1));
                             spy = core::mem::take(coord.worker_mut());
                         }
+                    }
+                }
+
+                #[test]
+                fn redelivers_outstanding_cancel_after_worker_mut_replacement(
+                    cap_raw in 1u16..=64,
+                    mark_running in any::<bool>(),
+                ) {
+                    if let Ok(cap) = CapabilityId::try_new(cap_raw)
+                        && let Ok(wf) = sequence(vec![cap])
+                    {
+                        let tag = GuardTag::const_new::<1>();
+                        let j1 = JobId::const_new::<1>();
+                        let mut coord = Coordinator::new(
+                            InMemoryEventLogStore::new(),
+                            InMemoryPatternCatalog::new(),
+                            CancelSpyWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::<u16>::new(),
+                        );
+                        prop_assert!(coord
+                            .start_session(
+                                SessionId::const_new::<1>(),
+                                wf,
+                                Context::empty(),
+                                tag,
+                            )
+                            .is_ok());
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        if mark_running {
+                            coord.worker_mut().cancelled.clear();
+                        }
+                        prop_assert!(coord.request_cancel(j1).is_ok());
+                        prop_assert_eq!(coord.worker().cancelled.as_slice(), &[j1]);
+
+                        // Replacing worker via worker_mut triggers cancel redelivery on next tick.
+                        *coord.worker_mut() = CancelSpyWorker::default();
+                        prop_assert!(coord.worker().cancelled.is_empty());
+                        prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
+                        prop_assert_eq!(coord.worker().cancelled.as_slice(), &[j1]);
                     }
                 }
 

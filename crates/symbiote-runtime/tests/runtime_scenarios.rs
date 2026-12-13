@@ -2360,6 +2360,7 @@ fn rt_21_recover_redelivers_outstanding_cancel_and_preserves_buffered_success() 
         assert_eq!(before.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
 
         let worker_before_cancel = before.worker().clone();
+        let worker_before_cancel_for_swap = worker_before_cancel.clone();
         let mut worker_with_buffered_success = before.worker().clone();
         assert!(matches!(
             worker_with_buffered_success.poll_durable_report(),
@@ -2423,6 +2424,17 @@ fn rt_21_recover_redelivers_outstanding_cancel_and_preserves_buffered_success() 
         assert_eq!(recovered_done.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
         assert_eq!(recovered_done.tick().map(|o| o.kind()), Ok(TickKind::Completed));
         assert_eq!(recovered_done.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
+
+        // 4. Swapping in a retained pre-cancel worker via worker_mut redelivers send_cancel
+        //    at the start of tick before poll_durable_report can execute queued work.
+        let mut swapped = before;
+        let pre_cancel_clone = worker_before_cancel_for_swap;
+        *swapped.worker_mut() = pre_cancel_clone;
+        assert_eq!(swapped.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(swapped.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(swapped.view().job(j1).map(|r| r.phase), Some(JobPhase::Cancelled));
+        assert_eq!(swapped.worker().executed, Vec::new());
+        assert_eq!(swapped.store().rejected_reasons(), &[]);
         Some(())
     })();
     assert_eq!(checked, Some(()));
