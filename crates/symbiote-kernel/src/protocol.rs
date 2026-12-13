@@ -514,6 +514,8 @@ pub enum KernelError {
     ReplayLogMismatch(EventId),
     /// Rejected `EventId` conflicts with an already accepted event in the `EventLog`.
     EventIdConflict(EventId),
+    /// `EventLog` reached its maximum accepted or rejected identifier capacity.
+    EventLogCapacityExceeded,
 }
 
 impl fmt::Display for KernelError {
@@ -594,6 +596,7 @@ impl fmt::Display for KernelError {
             Self::EventIdConflict(id) => {
                 write!(f, "event {id} conflicts with an already accepted event")
             }
+            Self::EventLogCapacityExceeded => f.write_str("event log capacity exceeded"),
         }
     }
 }
@@ -1006,6 +1009,7 @@ mod tests {
                 KernelError::Context(ContextError::LimitExceeded),
                 KernelError::ReplayLogMismatch(e1),
                 KernelError::EventIdConflict(e1),
+                KernelError::EventLogCapacityExceeded,
             ];
 
             for err in errors {

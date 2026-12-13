@@ -123,8 +123,16 @@ mod persisted {
                 ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel).and_then(
                     |mut state| {
                         for &rejected_id in &snapshot.rejected {
-                            if state.restore_rejected(rejected_id).is_err() {
-                                return Err(RuntimeError::SnapshotConflict(rejected_id));
+                            if let Err(err) = state.restore_rejected(rejected_id) {
+                                return Err(match err {
+                                    KernelError::EventLogCapacityExceeded => {
+                                        RuntimeError::EventLogCapacityExceeded
+                                    }
+                                    KernelError::EventIdConflict(id) => {
+                                        RuntimeError::SnapshotConflict(id)
+                                    }
+                                    other => RuntimeError::Kernel(other),
+                                });
                             }
                         }
                         super::verify_recovered_contexts(state.view(), contexts)?;

@@ -554,9 +554,13 @@ impl ExecutionState {
     /// # Errors
     ///
     /// Returns [`KernelError::EventIdConflict`] when `id` already exists in the
-    /// accepted history of the [`EventLog`].
+    /// accepted history of the [`EventLog`], or
+    /// [`KernelError::EventLogCapacityExceeded`] when the rejected-ID cap is reached.
     pub fn restore_rejected(&mut self, id: EventId) -> Result<(), KernelError> {
-        self.log.record_rejected(id).map_err(|_| KernelError::EventIdConflict(id))
+        self.log.record_rejected(id).map_err(|refusal| match refusal {
+            Refusal::CapacityExceeded => KernelError::EventLogCapacityExceeded,
+            _ => KernelError::EventIdConflict(id),
+        })
     }
 
     /// Derive the structural value-equality [`EffectiveInput`] for `job` by joining only
@@ -4464,6 +4468,17 @@ mod tests {
                         Err(KernelError::EventIdConflict(accepted_id))
                     );
                     assert!(!state.event_log().contains_rejected(accepted_id));
+
+                    let mut capped = ExecutionState::with_max_events(1);
+                    assert_eq!(capped.restore_rejected(rejected_id), Ok(()));
+                    assert_eq!(capped.restore_rejected(rejected_id), Ok(()));
+                    if let Ok(extra_id) = EventId::try_new(1, 3) {
+                        assert_eq!(
+                            capped.restore_rejected(extra_id),
+                            Err(KernelError::EventLogCapacityExceeded)
+                        );
+                        assert!(!capped.event_log().contains_rejected(extra_id));
+                    }
                 });
                 assert_eq!(checked, Some(()));
             }
@@ -6429,6 +6444,24 @@ mod proptests {
                                 Err(Refusal::RepeatedRejectedId(cand_id))
                             );
                         }
+                    }
+                }
+
+                #[test]
+                fn returns_capacity_exceeded_at_rejected_cap(cap in 0usize..=4) {
+                    let mut state = ExecutionState::with_max_events(cap);
+                    for seq in 1..=u64::try_from(cap).unwrap_or(0) {
+                        if let Ok(id) = EventId::try_new(1, seq) {
+                            prop_assert_eq!(state.restore_rejected(id), Ok(()));
+                            prop_assert_eq!(state.restore_rejected(id), Ok(()));
+                        }
+                    }
+                    if let Ok(overflow) = EventId::try_new(1, u64::try_from(cap + 1).unwrap_or(1)) {
+                        prop_assert_eq!(
+                            state.restore_rejected(overflow),
+                            Err(KernelError::EventLogCapacityExceeded)
+                        );
+                        prop_assert!(!state.event_log().contains_rejected(overflow));
                     }
                 }
             }
