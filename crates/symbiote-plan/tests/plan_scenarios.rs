@@ -274,6 +274,14 @@ tasks:
         Err(PlanParseError::DuplicateField { .. })
     ));
     assert!(matches!(
+        parse_plan_yaml(&PlanYaml::try_new("tasks: []\ntasks: []\n".to_owned())?),
+        Err(PlanParseError::DuplicateTopLevelKey { line: 2, ref key }) if key == "tasks"
+    ));
+    assert!(matches!(
+        parse_plan_yaml(&PlanYaml::try_new("tasks:\ntasks: []\n".to_owned())?),
+        Err(PlanParseError::DuplicateTopLevelKey { line: 2, ref key }) if key == "tasks"
+    ));
+    assert!(matches!(
         parse_plan_yaml(&PlanYaml::try_new(
             "tasks:\n- id: T-1\n  title: 'unterminated\n  status: pending\n".to_owned()
         )?),

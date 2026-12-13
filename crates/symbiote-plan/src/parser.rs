@@ -34,6 +34,13 @@ pub enum PlanParseError {
         /// Unrecognized key text.
         key: String,
     },
+    /// Document declared a top-level YAML key more than once.
+    DuplicateTopLevelKey {
+        /// 1-based line number of the duplicate key.
+        line: usize,
+        /// Duplicated top-level key text.
+        key: String,
+    },
     /// A task mapping declared an unrecognized field outside the `dag-chart` schema.
     UnknownTaskField {
         /// 1-based line number of the unrecognized field.
@@ -80,6 +87,9 @@ impl fmt::Display for PlanParseError {
             }
             Self::UnknownTopLevelKey { line, key } => {
                 write!(f, "unknown top-level YAML key `{key}` on line {line}")
+            }
+            Self::DuplicateTopLevelKey { line, key } => {
+                write!(f, "duplicate top-level YAML key `{key}` on line {line}")
             }
             Self::UnknownTaskField { line, field } => {
                 write!(f, "unknown task field `{field}` on line {line}")
@@ -234,6 +244,14 @@ fn split_yaml_lines(raw: &str) -> Result<Vec<&str>, PlanParseError> {
     Ok(lines)
 }
 
+fn reject_extra_top_level_key(line: usize, key: &str) -> PlanParseError {
+    if key == "tasks" {
+        PlanParseError::DuplicateTopLevelKey { line, key: key.to_owned() }
+    } else {
+        PlanParseError::UnknownTopLevelKey { line, key: key.to_owned() }
+    }
+}
+
 fn parse_plan_yaml_str(raw: &str) -> Result<TaskGraph, PlanParseError> {
     let lines = split_yaml_lines(raw)?;
     let mut cursor = LineCursor { lines, pos: 0 };
@@ -281,10 +299,7 @@ fn parse_plan_yaml_str(raw: &str) -> Result<TaskGraph, PlanParseError> {
         let indent = leading_spaces(extra_text, extra_line)?;
         if indent == 0 {
             let (key, _) = split_key_value(extra_text, extra_line)?;
-            return Err(PlanParseError::UnknownTopLevelKey {
-                line: extra_line,
-                key: key.to_owned(),
-            });
+            return Err(reject_extra_top_level_key(extra_line, key));
         }
         return Err(PlanParseError::YamlSyntax {
             line: extra_line,
@@ -413,10 +428,7 @@ fn parse_tasks_body(
     if strip_seq_dash(trimmed).is_none() {
         if list_indent == 0 && trimmed.contains(':') {
             let (key, _) = split_key_value(trimmed, first_item_line)?;
-            return Err(PlanParseError::UnknownTopLevelKey {
-                line: first_item_line,
-                key: key.to_owned(),
-            });
+            return Err(reject_extra_top_level_key(first_item_line, key));
         }
         return Err(PlanParseError::YamlSyntax {
             line: first_item_line,
@@ -1725,6 +1737,7 @@ mod tests {
                 PlanParseError::YamlSyntax { line: 3, detail: "bad".into() },
                 PlanParseError::MissingTasksSection,
                 PlanParseError::UnknownTopLevelKey { line: 1, key: "extra".into() },
+                PlanParseError::DuplicateTopLevelKey { line: 2, key: "tasks".into() },
                 PlanParseError::UnknownTaskField { line: 4, field: "typo".into() },
                 PlanParseError::DuplicateField { line: 5, field: "status".into() },
                 PlanParseError::MissingRequiredField { line: 2, field: "title" },
