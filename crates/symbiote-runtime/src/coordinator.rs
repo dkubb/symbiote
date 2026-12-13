@@ -104,9 +104,11 @@ mod persisted {
     impl<S: EventLogStore> PersistedState<S> {
         pub(super) fn ensure_empty_store_for_fresh_start(&self) -> Result<(), RuntimeError> {
             let log = self.state.view().event_log();
-            if log.is_empty() && log.rejected().is_empty() {
+            if log.is_empty() {
                 let snapshot = self.store.load_snapshot().map_err(RuntimeError::Store)?;
-                if !snapshot.is_empty() {
+                if !snapshot.accepted.is_empty()
+                    || snapshot.rejected.iter().any(|id| !log.rejected().contains(id))
+                {
                     return Err(RuntimeError::StoreNotEmpty);
                 }
             }
@@ -6253,6 +6255,48 @@ mod tests {
         }
 
         #[test]
+        fn start_session_rejects_non_empty_store_even_after_unstarted_refusal() {
+            let checked = (|| -> Option<()> {
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let tag = GuardTag::const_new::<1>();
+                let seed = Context::try_new(vec!["seed".to_owned()]).ok()?;
+
+                let mut first = make_coordinator(1);
+                drop(
+                    first
+                        .start_session(SessionId::const_new::<1>(), wf.clone(), seed.clone(), tag)
+                        .ok()?,
+                );
+                let existing_store = first.store().clone();
+
+                let mut fresh = Coordinator::new(
+                    existing_store,
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                // Record a rejected worker report on the unstarted coordinator so
+                // `log.rejected()` becomes non-empty while `log.is_empty()` stays true.
+                fresh
+                    .worker_mut()
+                    .reports
+                    .push_back(WorkerReport::Started { job: JobId::const_new::<99>() });
+                assert_eq!(fresh.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                assert!(!fresh.view().event_log().rejected().is_empty());
+
+                // Fresh start_session must STILL detect the unseen accepted history in store.
+                assert_eq!(
+                    fresh.start_session(SessionId::const_new::<2>(), wf, seed, tag),
+                    Err(RuntimeError::StoreNotEmpty)
+                );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
         fn record_too_large_on_succeeded_fact_retires_cleanly_across_transient_fallback_fault() {
             struct SizeLimitedStore {
                 inner: InMemoryEventLogStore,
@@ -6537,23 +6581,23 @@ mod tests {
             assert_eq!(checked, Some(()));
         }
 
+        struct InvalidContextSink;
+
+        impl crate::event_store::ContextStoreSink<String> for InvalidContextSink {
+            fn persist_context(
+                &mut self,
+                _id: symbiote_context::ContextId,
+                context: &Context<String>,
+            ) -> Result<(), StoreError> {
+                if context.items().len() >= 4 {
+                    return Err(StoreError::InvalidRecord("non-round-trippable".to_owned()));
+                }
+                Ok(())
+            }
+        }
+
         #[test]
         fn composite_entry_retires_cleanly_on_invalid_record_without_wedging() {
-            struct InvalidContextSink;
-
-            impl crate::event_store::ContextStoreSink<String> for InvalidContextSink {
-                fn persist_context(
-                    &mut self,
-                    _id: symbiote_context::ContextId,
-                    context: &Context<String>,
-                ) -> Result<(), StoreError> {
-                    if context.items().len() >= 4 {
-                        return Err(StoreError::InvalidRecord("non-round-trippable".to_owned()));
-                    }
-                    Ok(())
-                }
-            }
-
             let checked = (|| -> Option<()> {
                 let tag = GuardTag::const_new::<1>();
                 let child = sequence(vec![CapabilityId::const_new::<9>()]).ok()?;
