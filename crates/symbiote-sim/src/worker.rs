@@ -401,7 +401,7 @@ impl SimWorker {
             InFlightPhase::InDoubt { will_retry: false } => {
                 let mut batch = self.hostile_probes_for_in_doubt(job_id);
                 batch.push(WorkerReport::Reconciled { job: job_id });
-                entry.phase = InFlightPhase::Running;
+                entry.phase = self.running_or_cancel_phase(&entry.job);
                 next_in_flight.push(entry);
                 Some(batch)
             }
@@ -580,8 +580,27 @@ impl SimWorker {
             entry.phase = InFlightPhase::InDoubt { will_retry };
             WorkerReport::InDoubt { job: job_id }
         } else {
-            entry.phase = InFlightPhase::Running;
+            entry.phase = self.running_or_cancel_phase(&entry.job);
             WorkerReport::Started { job: job_id }
+        }
+    }
+
+    fn resolve_cancel_ack_first(&mut self, cap: CapabilityId) -> bool {
+        let isolated = self.behaviors.get(&cap).is_some_and(|b| b.isolated_branch);
+        match self.cancel_race_mode {
+            CancelRaceMode::AlwaysAckFirst => true,
+            CancelRaceMode::AlwaysSuccessFirst => false,
+            CancelRaceMode::Randomized => isolated && self.rng.chance_percent(50),
+        }
+    }
+
+    fn running_or_cancel_phase(&mut self, job: &DispatchedJob<String>) -> InFlightPhase {
+        if self.cancel_requested_jobs.contains(&job.job_id) {
+            InFlightPhase::CancelRace {
+                ack_first: self.resolve_cancel_ack_first(*job.input.capability()),
+            }
+        } else {
+            InFlightPhase::Running
         }
     }
 
@@ -904,10 +923,11 @@ mod tests {
             let mut ack_worker = SimWorker::new(SimSeed(1), FaultProfile::clean())
                 .with_cancel_race_mode(CancelRaceMode::AlwaysAckFirst);
             assert_eq!(ack_worker.dispatch(dispatched(1, 1, 1)), Ok(()));
-            // send_cancel before Started is ignored until Running.
+            // send_cancel while Dispatched is honored once Started moves the job to Running.
             ack_worker.send_cancel(JobId::const_new::<1>());
             assert_eq!(ack_worker.step_delivery(), 1);
             assert!(matches!(ack_worker.poll_report(), Some(WorkerReport::Started { .. })));
+            // Idempotent redelivery after Started does not disturb CancelRace state.
             ack_worker.send_cancel(JobId::const_new::<1>());
             assert_eq!(ack_worker.step_delivery(), 3);
             assert_eq!(ack_worker.observed_cancel_races(), 1);
@@ -1343,6 +1363,145 @@ mod tests {
             }
 
             #[test]
+            fn honors_single_send_cancel_on_dispatched_and_reconciled_in_doubt_jobs() {
+                let j1 = JobId::const_new::<1>();
+
+                // Direct SimWorker: one send_cancel while Dispatched cancels after Started.
+                let mut direct = SimWorker::new(SimSeed(41), FaultProfile::clean())
+                    .with_cancel_race_mode(CancelRaceMode::AlwaysAckFirst);
+                assert_eq!(direct.dispatch(dispatched(1, 1, 1)), Ok(()));
+                direct.send_cancel(j1);
+                assert_eq!(direct.step_delivery(), 1);
+                assert_eq!(direct.poll_report(), Some(WorkerReport::Started { job: j1 }));
+                assert_eq!(direct.step_delivery(), 3);
+                assert_eq!(direct.observed_cancel_races(), 1);
+                assert_eq!(
+                    direct.poll_report(),
+                    Some(WorkerReport::CancelAcknowledged { job: j1 })
+                );
+                assert!(
+                    matches!(direct.poll_report(), Some(WorkerReport::Succeeded { job, .. }) if job == j1)
+                );
+                assert_eq!(
+                    direct.poll_report(),
+                    Some(WorkerReport::Failed { job: j1, reason: FailureKind::Cancelled })
+                );
+
+                // InDoubt job that reconciles back to Running also honors earlier send_cancel.
+                let mut profile = FaultProfile::clean();
+                profile.in_doubt_pct = Percent::HUNDRED;
+                let mut in_doubt_worker = None;
+                for seed in 1u64..=32 {
+                    let mut candidate = SimWorker::new(SimSeed(seed), profile)
+                        .with_cancel_race_mode(CancelRaceMode::AlwaysAckFirst);
+                    assert_eq!(candidate.dispatch(dispatched(1, 1, 1)), Ok(()));
+                    candidate.send_cancel(j1);
+                    assert_eq!(candidate.step_delivery(), 1);
+                    assert_eq!(candidate.poll_report(), Some(WorkerReport::InDoubt { job: j1 }));
+                    assert_eq!(candidate.step_delivery(), 1);
+                    if candidate.poll_report() == Some(WorkerReport::Reconciled { job: j1 }) {
+                        in_doubt_worker = Some(candidate);
+                        break;
+                    }
+                }
+                assert!(in_doubt_worker.is_some());
+                if let Some(mut reconciled) = in_doubt_worker {
+                    assert_eq!(reconciled.step_delivery(), 3);
+                    assert_eq!(reconciled.observed_cancel_races(), 1);
+                    assert_eq!(
+                        reconciled.poll_report(),
+                        Some(WorkerReport::CancelAcknowledged { job: j1 })
+                    );
+                }
+            }
+
+            #[test]
+            fn honors_recovered_submitted_cancel_under_always_ack_first() {
+                let j1 = JobId::const_new::<1>();
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok();
+                let checked = wf.and_then(|wf| {
+                    let tag = GuardTag::const_new::<1>();
+                    let worker = SimWorker::new(SimSeed(42), FaultProfile::clean())
+                        .with_cancel_race_mode(CancelRaceMode::AlwaysAckFirst);
+                    let mut before = symbiote_runtime::Coordinator::new(
+                        symbiote_runtime::InMemoryEventLogStore::new(),
+                        symbiote_atlas::InMemoryPatternCatalog::new(),
+                        worker,
+                        symbiote_runtime::DeterministicEnv::new(),
+                        symbiote_scheduler::SchedulerPolicy::new(
+                            symbiote_scheduler::Capacity::const_new::<1>(),
+                            symbiote_scheduler::CausalFifoRanker,
+                        ),
+                        symbiote_context::ContextStore::new(),
+                    );
+                    before
+                        .start_session(
+                            symbiote_kernel::SessionId::const_new::<42>(),
+                            wf,
+                            Context::empty(),
+                            tag,
+                        )
+                        .ok()?;
+                    assert_eq!(
+                        before.tick().map(|o| o.kind()),
+                        Ok(symbiote_runtime::TickKind::Progressed)
+                    );
+                    assert_eq!(
+                        before.tick().map(|o| o.kind()),
+                        Ok(symbiote_runtime::TickKind::Progressed)
+                    );
+                    assert_eq!(
+                        before.view().job(j1).map(|r| r.phase),
+                        Some(symbiote_kernel::JobPhase::Submitted)
+                    );
+                    let retained_before_cancel = before.worker().clone();
+                    before.request_cancel(j1).ok()?;
+
+                    let mut recovered = symbiote_runtime::Coordinator::recover(
+                        before.store().clone(),
+                        symbiote_atlas::InMemoryPatternCatalog::new(),
+                        retained_before_cancel,
+                        symbiote_runtime::DeterministicEnv::new(),
+                        symbiote_scheduler::SchedulerPolicy::new(
+                            symbiote_scheduler::Capacity::const_new::<1>(),
+                            symbiote_scheduler::CausalFifoRanker,
+                        ),
+                        before.contexts().clone(),
+                    )
+                    .ok()?;
+
+                    assert_eq!(recovered.worker_mut().step_delivery(), 1);
+                    assert_eq!(
+                        recovered.tick().map(|o| o.kind()),
+                        Ok(symbiote_runtime::TickKind::Progressed)
+                    );
+                    assert_eq!(recovered.worker_mut().step_delivery(), 3);
+                    assert_eq!(
+                        recovered.tick().map(|o| o.kind()),
+                        Ok(symbiote_runtime::TickKind::Progressed)
+                    );
+                    assert_eq!(
+                        recovered.view().job(j1).map(|r| r.phase),
+                        Some(symbiote_kernel::JobPhase::CancelObserved)
+                    );
+                    assert_eq!(
+                        recovered.tick().map(|o| o.kind()),
+                        Ok(symbiote_runtime::TickKind::ReportRefused)
+                    );
+                    assert_eq!(
+                        recovered.tick().map(|o| o.kind()),
+                        Ok(symbiote_runtime::TickKind::Progressed)
+                    );
+                    assert_eq!(
+                        recovered.view().job(j1).map(|r| r.phase),
+                        Some(symbiote_kernel::JobPhase::Cancelled)
+                    );
+                    Some(())
+                });
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
             fn binds_session_once_and_rejects_mismatches() {
                 let b_a = symbiote_runtime::SessionBinding::new(
                     symbiote_kernel::SessionId::const_new::<41>(),
@@ -1372,7 +1531,7 @@ mod proptests {
     use symbiote_petri::{GuardTag, TransitionId};
     use symbiote_runtime::{DispatchedJob, WorkerJobOwnership, WorkerPort, WorkerReport};
 
-    use super::{CapabilityBehavior, SimWorker};
+    use super::{CancelRaceMode, CapabilityBehavior, SimWorker};
     use crate::fault::FaultProfile;
     use crate::rng::SimSeed;
 
@@ -1565,6 +1724,48 @@ mod proptests {
                     worker.acknowledge_report(job_id);
                     prop_assert!(!worker.has_pending_work());
                     prop_assert_eq!(worker.job_ownership(job_id), WorkerJobOwnership::Unknown);
+                }
+            }
+
+            #[test]
+            fn dispatched_send_cancel_always_honors_ack_first_after_started(
+                seed in any::<u64>(),
+                raw_job in 1u64..=10_000,
+            ) {
+                if let Ok(job_id) = JobId::try_new(raw_job) {
+                    let mut worker = SimWorker::new(SimSeed(seed), FaultProfile::clean())
+                        .with_cancel_race_mode(CancelRaceMode::AlwaysAckFirst);
+                    let job = DispatchedJob {
+                        job_id,
+                        scope: ROOT_SCOPE_ID,
+                        transition: TransitionId::const_new::<1>(),
+                        input: EffectiveInput::new(
+                            CapabilityId::const_new::<1>(),
+                            Context::empty(),
+                        ),
+                    };
+                    prop_assert_eq!(worker.dispatch(job), Ok(()));
+                    worker.send_cancel(job_id);
+                    prop_assert_eq!(worker.step_delivery(), 1);
+                    prop_assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: job_id }));
+                    prop_assert_eq!(worker.step_delivery(), 3);
+                    prop_assert_eq!(worker.observed_cancel_races(), 1);
+                    prop_assert_eq!(
+                        worker.poll_report(),
+                        Some(WorkerReport::CancelAcknowledged { job: job_id })
+                    );
+                    let saw_stale_success = matches!(
+                        worker.poll_report(),
+                        Some(WorkerReport::Succeeded { job, .. }) if job == job_id
+                    );
+                    prop_assert!(saw_stale_success);
+                    prop_assert_eq!(
+                        worker.poll_report(),
+                        Some(WorkerReport::Failed {
+                            job: job_id,
+                            reason: symbiote_kernel::FailureKind::Cancelled,
+                        })
+                    );
                 }
             }
 
