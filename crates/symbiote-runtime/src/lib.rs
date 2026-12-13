@@ -30,8 +30,8 @@ pub use crate::coordinator::{
 };
 pub use crate::domain::{
     ArtifactDigest, ArtifactDigestError, ArtifactStatus, SessionBinding, SessionOriginDigest,
-    TickKind, WorkerJobOwnership, WorkerRetentionState, WorkerSessionError, WorkerSessionSlot,
-    fnv1a_128_hex,
+    SessionRunSalt, SessionRunSaltError, TickKind, WorkerJobOwnership, WorkerRetentionState,
+    WorkerSessionError, WorkerSessionSlot, fnv1a_128_hex,
 };
 pub use crate::env::{DeterministicEnv, EnvError, RuntimeEnv};
 pub use crate::event_store::{

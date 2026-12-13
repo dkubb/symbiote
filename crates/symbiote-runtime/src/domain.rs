@@ -1,6 +1,7 @@
 //! Verus-verified `verin` domain types for `symbiote-runtime`.
 
 use core::fmt;
+use core::num::NonZeroU64;
 
 use symbiote_kernel::SessionId;
 #[cfg(verus_keep_ghost)]
@@ -12,6 +13,13 @@ use vstd::prelude::{SpecBitOr, SpecShl, SpecShr, View, old};
 #[verin::domain(bytes(32), each_char(ascii_hexdigit_lower))]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ArtifactDigest(String);
+
+/// Bounded positive run salt in `1..=9223372036854775807` disambiguating
+/// independent runs that share identical `SessionId`, `WorkflowNet`, and
+/// initial `Context`.
+#[verin::domain(1..=9223372036854775807)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SessionRunSalt(NonZeroU64);
 
 /// Closed five-state availability taxonomy for an artifact lookup.
 #[verin::closed_set]
@@ -516,6 +524,21 @@ impl SessionOriginDigest {
     pub fn from_bytes(bytes: &[u8]) -> Self {
         Self::from_u128(fnv1a_128(bytes))
     }
+
+    /// Mix an explicit [`SessionRunSalt`] into this [`SessionOriginDigest`] so
+    /// independent runs with identical `SessionId`, `WorkflowNet`, and initial
+    /// `Context` produce distinct durable [`SessionBinding`]s.
+    #[inline]
+    #[must_use]
+    pub fn with_run_salt(self, run_salt: SessionRunSalt) -> Self {
+        const PREFIX: &[u8; 20] = b"symbiote:run-salt:v1";
+        let mut buf = [0u8; 44];
+        buf[..20].copy_from_slice(PREFIX);
+        buf[20..28].copy_from_slice(&self.high.to_le_bytes());
+        buf[28..36].copy_from_slice(&self.low.to_le_bytes());
+        buf[36..44].copy_from_slice(&run_salt.as_inner().get().to_le_bytes());
+        Self::from_bytes(&buf)
+    }
 }
 
 impl fmt::Display for SessionOriginDigest {
@@ -590,6 +613,28 @@ impl<'de> serde::Deserialize<'de> for SessionBinding {
     }
 }
 
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerSessionSlotWire {
+    bound: Option<SessionBinding>,
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for WorkerSessionSlot {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        WorkerSessionSlotWire { bound: self.binding() }.serialize(serializer)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for WorkerSessionSlot {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = WorkerSessionSlotWire::deserialize(deserializer)?;
+        Ok(Self { bound: wire.bound })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::str::FromStr;
@@ -598,8 +643,8 @@ mod tests {
     use verin::{ClosedSet, DomainType};
 
     use super::{
-        ArtifactDigest, ArtifactStatus, SessionBinding, SessionOriginDigest, TickKind,
-        WorkerJobOwnership, WorkerRetentionState, WorkerSessionError, WorkerSessionSlot,
+        ArtifactDigest, ArtifactStatus, SessionBinding, SessionOriginDigest, SessionRunSalt,
+        TickKind, WorkerJobOwnership, WorkerRetentionState, WorkerSessionError, WorkerSessionSlot,
         fnv1a_128_hex,
     };
 
@@ -956,6 +1001,23 @@ mod tests {
             }
         }
 
+        mod with_run_salt {
+            use super::*;
+
+            #[test]
+            fn disambiguates_distinct_run_salts_deterministically() {
+                let base = SessionOriginDigest::from_bytes(b"same-plan");
+                let s1 = SessionRunSalt::const_new::<1>();
+                let s2 = SessionRunSalt::const_new::<2>();
+                let d1 = base.with_run_salt(s1);
+                let d1_again = base.with_run_salt(s1);
+                let d2 = base.with_run_salt(s2);
+                assert_eq!(d1, d1_again);
+                assert_ne!(d1, base);
+                assert_ne!(d1, d2);
+            }
+        }
+
         #[cfg(feature = "serde")]
         #[test]
         fn round_trips_json_and_denies_unknown_fields() {
@@ -1130,6 +1192,71 @@ mod tests {
                 assert_eq!(slot.binding(), Some(b_a));
             }
         }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn round_trips_json_for_unbound_and_bound_slots_and_denies_unknown_fields() {
+            let empty = WorkerSessionSlot::new();
+            let empty_json = serde_json::to_string(&empty);
+            assert!(empty_json.is_ok());
+            if let Ok(json) = empty_json {
+                assert_eq!(serde_json::from_str::<WorkerSessionSlot>(&json).ok(), Some(empty));
+            }
+
+            let mut bound = WorkerSessionSlot::new();
+            let binding = SessionBinding::new(
+                SessionId::const_new::<42>(),
+                SessionOriginDigest::from_bytes(b"slot-serde"),
+            );
+            assert_eq!(bound.bind_or_verify(binding), Ok(()));
+            let bound_json = serde_json::to_string(&bound);
+            assert!(bound_json.is_ok());
+            if let Ok(json) = bound_json {
+                assert_eq!(serde_json::from_str::<WorkerSessionSlot>(&json).ok(), Some(bound));
+            }
+
+            assert!(
+                serde_json::from_str::<WorkerSessionSlot>(r#"{"bound":null,"extra":true}"#)
+                    .is_err()
+            );
+        }
+    }
+
+    mod session_run_salt {
+        use core::num::NonZeroU64;
+
+        use super::*;
+
+        #[test]
+        fn accepts_positive_i64_max_range_and_rejects_zero_or_overflow() {
+            let one = SessionRunSalt::const_new::<1>();
+            assert_eq!(one.as_inner().get(), 1);
+            assert_eq!(
+                NonZeroU64::new(1).and_then(|nz| SessionRunSalt::try_new(nz).ok()),
+                Some(one)
+            );
+            assert_eq!(SessionRunSalt::from_str("1").ok(), Some(one));
+            assert_eq!(one.to_string(), "1");
+            assert!(
+                NonZeroU64::new(9_223_372_036_854_775_807)
+                    .is_some_and(|nz| SessionRunSalt::try_new(nz).is_ok())
+            );
+            assert!(
+                NonZeroU64::new(9_223_372_036_854_775_808)
+                    .is_some_and(|nz| SessionRunSalt::try_new(nz).is_err())
+            );
+            assert!(SessionRunSalt::from_str("0").is_err());
+
+            #[cfg(feature = "serde")]
+            {
+                let encoded = serde_json::to_string(&one);
+                assert!(encoded.is_ok());
+                if let Ok(json) = encoded {
+                    assert_eq!(serde_json::from_str::<SessionRunSalt>(&json).ok(), Some(one));
+                }
+                assert!(serde_json::from_str::<SessionRunSalt>("0").is_err());
+            }
+        }
     }
 
     mod worker_retention_state {
@@ -1217,8 +1344,8 @@ mod proptests {
     use verin::ClosedSet;
 
     use super::{
-        ArtifactDigest, ArtifactStatus, SessionBinding, SessionOriginDigest, TickKind,
-        WorkerJobOwnership, WorkerRetentionState, WorkerSessionError, WorkerSessionSlot,
+        ArtifactDigest, ArtifactStatus, SessionBinding, SessionOriginDigest, SessionRunSalt,
+        TickKind, WorkerJobOwnership, WorkerRetentionState, WorkerSessionError, WorkerSessionSlot,
         fnv1a_128_hex,
     };
 
@@ -1482,6 +1609,40 @@ mod proptests {
             }
         }
 
+        mod with_run_salt {
+            use core::num::NonZeroU64;
+
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn is_deterministic_and_separates_distinct_salts(
+                    high in any::<u64>(),
+                    low in any::<u64>(),
+                    salt_a_raw in 1u64..=10_000,
+                    salt_b_raw in 1u64..=10_000,
+                ) {
+                    if let (Some(nz_a), Some(nz_b)) =
+                        (NonZeroU64::new(salt_a_raw), NonZeroU64::new(salt_b_raw))
+                        && let (Ok(salt_a), Ok(salt_b)) = (
+                            SessionRunSalt::try_new(nz_a),
+                            SessionRunSalt::try_new(nz_b),
+                        )
+                    {
+                        let base = SessionOriginDigest::from_parts(high, low);
+                        let da = base.with_run_salt(salt_a);
+                        let db = base.with_run_salt(salt_b);
+                        prop_assert_eq!(da, base.with_run_salt(salt_a));
+                        if salt_a == salt_b {
+                            prop_assert_eq!(da, db);
+                        } else {
+                            prop_assert_ne!(da, db);
+                        }
+                    }
+                }
+            }
+        }
+
         #[cfg(feature = "serde")]
         proptest! {
             #[test]
@@ -1685,6 +1846,58 @@ mod proptests {
                 }
             }
         }
+
+        #[cfg(feature = "serde")]
+        proptest! {
+            #[test]
+            fn round_trips_json_for_unbound_or_bound_slot(
+                maybe_bound in proptest::option::of((1u64..=10_000, any::<u64>(), any::<u64>()))
+            ) {
+                let mut slot = WorkerSessionSlot::new();
+                if let Some((raw_sid, high, low)) = maybe_bound
+                    && let Ok(sid) = SessionId::try_new(raw_sid)
+                {
+                    let binding = SessionBinding::new(sid, SessionOriginDigest::from_parts(high, low));
+                    prop_assert_eq!(slot.bind_or_verify(binding), Ok(()));
+                }
+                let json = serde_json::to_string(&slot);
+                prop_assert!(json.is_ok());
+                if let Ok(encoded) = json {
+                    prop_assert_eq!(serde_json::from_str::<WorkerSessionSlot>(&encoded).ok(), Some(slot));
+                }
+            }
+        }
+    }
+
+    mod session_run_salt {
+        use core::num::NonZeroU64;
+
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn try_new_matches_bounded_positive_range(raw in 1u64..=u64::MAX) {
+                if let Some(nz) = NonZeroU64::new(raw) {
+                    let expected_ok = raw <= 9_223_372_036_854_775_807;
+                    let parsed = SessionRunSalt::try_new(nz);
+                    prop_assert_eq!(parsed.is_ok(), expected_ok);
+                    if let Ok(salt) = parsed {
+                        prop_assert_eq!(salt.as_inner().get(), raw);
+                        #[cfg(feature = "serde")]
+                        {
+                            let encoded = serde_json::to_string(&salt);
+                            prop_assert!(encoded.is_ok());
+                            if let Ok(json) = encoded {
+                                prop_assert_eq!(
+                                    serde_json::from_str::<SessionRunSalt>(&json).ok(),
+                                    Some(salt)
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     mod worker_retention_state {
@@ -1701,6 +1914,17 @@ mod proptests {
                     WorkerRetentionState::verus_parse_bytes(state.as_str().as_bytes()),
                     Some(state)
                 );
+                #[cfg(feature = "serde")]
+                {
+                    let encoded = serde_json::to_string(&state);
+                    prop_assert!(encoded.is_ok());
+                    if let Ok(json) = encoded {
+                        prop_assert_eq!(
+                            serde_json::from_str::<WorkerRetentionState>(&json).ok(),
+                            Some(state)
+                        );
+                    }
+                }
             }
         }
 
