@@ -1038,6 +1038,50 @@ fn kill_process_group(pgid: u32) -> io::Result<GroupKillOutcome> {
     Err(io::Error::other("process group kill exited unsuccessfully"))
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn parse_ps_group_has_only_zombies(stdout: &str, leader_pid: u32) -> Option<bool> {
+    let mut saw_leader_zombie = false;
+    let mut saw_any_row = false;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let member_pid = parts.next()?.parse::<u32>().ok()?;
+        let group_id = parts.next()?.parse::<u32>().ok()?;
+        let stat = parts.next()?;
+        if parts.next().is_some() || group_id != leader_pid {
+            return None;
+        }
+        saw_any_row = true;
+        if !stat.starts_with('Z') {
+            return Some(false);
+        }
+        if member_pid == leader_pid {
+            saw_leader_zombie = true;
+        }
+    }
+    Some(saw_any_row && saw_leader_zombie)
+}
+
+#[cfg(target_os = "macos")]
+fn process_group_has_only_zombies(leader_pid: u32) -> io::Result<bool> {
+    let pgid_arg = leader_pid.to_string();
+    let output = Command::new("/bin/ps")
+        .env_clear()
+        .args(["-o", "pid=,pgid=,stat=", "-g", &pgid_arg])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()?;
+    if !output.status.success() {
+        return Ok(false);
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_ps_group_has_only_zombies(&stdout, leader_pid).unwrap_or(false))
+}
+
 fn status_to_process_exit(status: ExitStatus) -> ProcessExit {
     status
         .code()
@@ -1286,14 +1330,21 @@ impl ManagedChild for Child {
                     self.kill()
                 }
                 GroupKillOutcome::PermissionDenied => {
-                    if cfg!(target_os = "macos") && self.try_wait()?.is_some() {
-                        Ok(())
-                    } else {
-                        Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "process group kill not permitted",
-                        ))
+                    #[cfg(target_os = "macos")]
+                    {
+                        // On macOS/XNU, kill(-pgid, SIGKILL) returns EPERM both when
+                        // only zombie processes remain in the group AND when living
+                        // group members cannot be signaled. Never trust leader exit
+                        // alone; confirm every member in the process group is a zombie
+                        // without reaping the leader.
+                        if process_group_has_only_zombies(self.id()).unwrap_or(false) {
+                            return Ok(());
+                        }
                     }
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "process group kill not permitted",
+                    ))
                 }
             }
         }
@@ -3168,6 +3219,24 @@ mod tests {
                 };
                 kill_and_reap(&mut unkillable, &ManualClock::new());
                 assert_eq!(unkillable_reaps.load(Ordering::Acquire), 0);
+            }
+
+            #[test]
+            fn macos_eperm_group_parser_requires_zombie_leader_and_zero_living_members() {
+                use super::super::super::parse_ps_group_has_only_zombies;
+
+                assert_eq!(parse_ps_group_has_only_zombies("42 42 Z\n", 42), Some(true));
+                assert_eq!(parse_ps_group_has_only_zombies("42 42 Z+\n43 42 Z\n", 42), Some(true));
+                // Living descendant alongside zombie leader MUST NOT confirm empty group.
+                assert_eq!(parse_ps_group_has_only_zombies("42 42 Z\n43 42 S\n", 42), Some(false));
+                // Living leader alone MUST NOT confirm empty group.
+                assert_eq!(parse_ps_group_has_only_zombies("42 42 S\n", 42), Some(false));
+                // Empty output or missing leader row fails closed.
+                assert_eq!(parse_ps_group_has_only_zombies("", 42), Some(false));
+                assert_eq!(parse_ps_group_has_only_zombies("43 42 Z\n", 42), Some(false));
+                // Mismatched PGID or malformed rows return None (fail closed).
+                assert_eq!(parse_ps_group_has_only_zombies("42 99 Z\n", 42), None);
+                assert_eq!(parse_ps_group_has_only_zombies("bad row\n", 42), None);
             }
 
             #[test]
