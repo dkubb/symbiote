@@ -977,6 +977,13 @@ tasks:
   depends_on:
   - T-EFF-CONTEXT-JOIN-SCALE
   - T-BUG-COORD-CMD-ORDER-AND-CANCEL
+- id: T-MODEL-STATE-SPACE-CODEX
+  title: Align provider prompt/strict schemas, length-prefix schema_id, and tighten plan/scheduler invariants
+  description: 'Codex Trailing Review Pass 23 follow-up on T-MODEL-STATE-SPACE-MINIMIZE: (1) P1: render provider_response_openai_strict_schema() in prompts for Codex and OpenResponses (matching --output-schema / text.format) and provider_response_json_schema() for Agy so prompts never contradict enforced schemas on InputPort.guard; (2) length-prefix generic parameter IDs in schema_id() across all 6 multi-parameter types (Pattern, WorkflowNet, PetriNet, Transition, TransitionBody, ColoredToken) so comma-bearing IDs cannot collide; (3) align ColoredToken Deserialize and JsonSchema required-field semantics for Option<T> fields; (4) cap TaskBinding capability to 1001..=1256, preserve JoinedLeaves/validated task payload in CompiledStepSummary, and tighten CompiledBudget/PlanTopology consistency (1-task -> 2 places); (5) eliminate Blocked/Waiting silent fallback on SelectedBatch/UnmatchedTokenBatch construction in symbiote-scheduler/src/plan.rs; (6) fix port.rs proptest PlaceId range (1..=4096), petri_scenarios.rs positional InputPort test [1,"dependency",1], and format.rs dry-run fixture consistency.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-MODEL-STATE-SPACE-MINIMIZE
 - id: T-VERUS-PROD-PROOF-LINKAGE
   title: Link Verus proofs directly to production Context, EventLog, PetriNet, and Scheduler implementations
   description: 'Opus Audit Medium #11: close proof-to-production gaps so Verus verifies the actual executing code rather than parallel abstract copies: (1) prove generic Context::join/extend/common_prefix_len directly in symbiote-context instead of u64-only copies; (2) link symbiote-event-log vector-clock admission directly to its Verus invariants; (3) either add a real Verus ConflictsResolved type invariant on PetriNet or align docs/verification.md honestly with what is proven; (4) use the Verus-verified TieBreakKey directly in symbiote-scheduler production ordering.'
