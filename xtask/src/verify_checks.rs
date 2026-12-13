@@ -1449,7 +1449,7 @@ impl VerinScopeGraph {
             inline_children: BTreeMap::new(),
         });
         forked.register_module_items(block_id, items);
-        forked.solve_fixpoint();
+        forked.solve_fixpoint_from(block_id);
         (forked, block_id)
     }
 
@@ -1465,7 +1465,7 @@ impl VerinScopeGraph {
             exports: VerinNs::default(),
             inline_children: BTreeMap::new(),
         });
-        forked.solve_fixpoint();
+        forked.solve_fixpoint_from(local_id);
         (forked, local_id)
     }
 
@@ -1497,9 +1497,13 @@ impl VerinScopeGraph {
     }
 
     fn solve_fixpoint(&mut self) {
+        self.solve_fixpoint_from(0);
+    }
+
+    fn solve_fixpoint_from(&mut self, start_mod: usize) {
         loop {
             let mut changed = false;
-            for mod_id in 0..self.nodes.len() {
+            for mod_id in start_mod..self.nodes.len() {
                 let bindings = self.nodes[mod_id].bindings.clone();
                 for binding in &bindings {
                     let delta = self.eval_binding(mod_id, binding);
@@ -2253,6 +2257,15 @@ fn expr_uses_verin(expr: &syn::Expr, env: VerinEnv<'_>) -> bool {
     visitor.found
 }
 
+fn items_affect_local_scope(items: &[&syn::Item]) -> bool {
+    items.iter().any(|item| {
+        matches!(
+            item,
+            syn::Item::Use(_) | syn::Item::ExternCrate(_) | syn::Item::Mod(_) | syn::Item::Macro(_)
+        )
+    })
+}
+
 fn block_uses_verin(block: &syn::Block, enclosing: VerinEnv<'_>) -> bool {
     let local_items: Vec<&syn::Item> = block
         .stmts
@@ -2263,12 +2276,12 @@ fn block_uses_verin(block: &syn::Block, enclosing: VerinEnv<'_>) -> bool {
         })
         .collect();
     let forked_storage;
-    let env = if local_items.is_empty() {
-        enclosing
-    } else {
+    let env = if items_affect_local_scope(&local_items) {
         let (forked, block_id) = enclosing.graph.fork_with_items(enclosing.mod_id, &local_items);
         forked_storage = forked;
         VerinEnv { graph: &forked_storage, mod_id: block_id }
+    } else {
+        enclosing
     };
     for stmt in &block.stmts {
         match stmt {
@@ -2824,7 +2837,7 @@ impl JsonSchemaScopeGraph {
             inline_children: BTreeMap::new(),
         });
         forked.register_module_items(block_id, items);
-        forked.solve_fixpoint();
+        forked.solve_fixpoint_from(block_id);
         (forked, block_id)
     }
 
@@ -2840,7 +2853,7 @@ impl JsonSchemaScopeGraph {
             exports: JsonSchemaNs::default(),
             inline_children: BTreeMap::new(),
         });
-        forked.solve_fixpoint();
+        forked.solve_fixpoint_from(local_id);
         (forked, local_id)
     }
 
@@ -2872,9 +2885,13 @@ impl JsonSchemaScopeGraph {
     }
 
     fn solve_fixpoint(&mut self) {
+        self.solve_fixpoint_from(0);
+    }
+
+    fn solve_fixpoint_from(&mut self, start_mod: usize) {
         loop {
             let mut changed = false;
-            for mod_id in 0..self.nodes.len() {
+            for mod_id in start_mod..self.nodes.len() {
                 let bindings = self.nodes[mod_id].bindings.clone();
                 for binding in &bindings {
                     let delta = self.eval_binding(mod_id, binding);
@@ -3686,12 +3703,12 @@ fn find_missing_schema_id_in_block(
         })
         .collect();
     let forked_storage;
-    let env = if local_items.is_empty() {
-        enclosing
-    } else {
+    let env = if items_affect_local_scope(&local_items) {
         let (forked, block_id) = enclosing.graph.fork_with_items(enclosing.mod_id, &local_items);
         forked_storage = forked;
         JsonSchemaEnv { graph: &forked_storage, mod_id: block_id }
+    } else {
+        enclosing
     };
     for stmt in &block.stmts {
         match stmt {
