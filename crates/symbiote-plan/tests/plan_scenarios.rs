@@ -171,6 +171,37 @@ tasks:
     Ok(())
 }
 
+fn assert_unicode_separators_and_null_tokens() -> TestResult {
+    for sep in ['\u{0085}', '\u{2028}', '\u{2029}'] {
+        assert!(matches!(
+            parse_plan_yaml(&PlanYaml::try_new(format!(
+                "tasks:\n- id: A\n  title: Build\n  status: error\n- id: B\n  title: Publish\n  status: pending # blocked{sep}  depends_on: [A]\n"
+            ))?),
+            Err(PlanParseError::YamlSyntax { line: 7, .. })
+        ));
+    }
+    let null_meta = parse_plan_yaml(&PlanYaml::try_new(
+        "tasks:\n- id: A\n  title: Build\n  status: pending\n  git_branch: null\n  git_worktree_path: ~\n  assignee: NULL\n"
+            .to_owned(),
+    )?)?;
+    let task_a = null_meta.get(&TaskId::from_str("A")?).ok_or("missing A")?;
+    assert_eq!(
+        (task_a.git_branch(), task_a.git_worktree_path(), task_a.assignee()),
+        (None, None, None)
+    );
+    let quoted_meta = parse_plan_yaml(&PlanYaml::try_new(
+        "tasks:\n- id: A\n  title: Build\n  status: pending\n  git_branch: \"null\"\n".to_owned(),
+    )?)?;
+    assert_eq!(
+        quoted_meta
+            .get(&TaskId::from_str("A")?)
+            .and_then(|t| t.git_branch())
+            .map(TaskBranch::as_str),
+        Some("null")
+    );
+    Ok(())
+}
+
 /// Scenario `@PLAN-04`: `parse_plan_yaml` parses valid `dag-chart` YAML and fails closed on invalid input.
 #[test]
 fn plan_04_parse_plan_yaml_handles_dag_chart_syntax_and_rejects_invalid() -> TestResult {
@@ -263,6 +294,7 @@ tasks:
         )?),
         Err(PlanParseError::YamlSyntax { line: 9, .. })
     ));
+    assert_unicode_separators_and_null_tokens()?;
     Ok(())
 }
 

@@ -185,7 +185,7 @@ fn is_doc_marker(line: &str, marker: &str) -> bool {
             && strip_inline_comment(rest).is_empty())
 }
 
-fn split_yaml_lines(raw: &str) -> Vec<&str> {
+fn split_yaml_lines(raw: &str) -> Result<Vec<&str>, PlanParseError> {
     let mut lines = Vec::new();
     let bytes = raw.as_bytes();
     let mut start = 0usize;
@@ -206,6 +206,23 @@ fn split_yaml_lines(raw: &str) -> Vec<&str> {
                 }
                 start = i;
             }
+            0xC2 if bytes.get(i + 1) == Some(&0x85) => {
+                return Err(PlanParseError::YamlSyntax {
+                    line: lines.len() + 1,
+                    detail: "raw Unicode line separator U+0085 is not permitted in YAML".to_owned(),
+                });
+            }
+            0xE2 if bytes.get(i + 1) == Some(&0x80)
+                && matches!(bytes.get(i + 2), Some(0xA8 | 0xA9)) =>
+            {
+                let code = if bytes[i + 2] == 0xA8 { "U+2028" } else { "U+2029" };
+                return Err(PlanParseError::YamlSyntax {
+                    line: lines.len() + 1,
+                    detail: alloc::format!(
+                        "raw Unicode line separator {code} is not permitted in YAML"
+                    ),
+                });
+            }
             _ => {
                 i += 1;
             }
@@ -214,11 +231,11 @@ fn split_yaml_lines(raw: &str) -> Vec<&str> {
     if start < bytes.len() {
         lines.push(&raw[start..]);
     }
-    lines
+    Ok(lines)
 }
 
 fn parse_plan_yaml_str(raw: &str) -> Result<TaskGraph, PlanParseError> {
-    let lines = split_yaml_lines(raw);
+    let lines = split_yaml_lines(raw)?;
     let mut cursor = LineCursor { lines, pos: 0 };
 
     cursor.skip_ignorable();
@@ -552,6 +569,49 @@ fn canonical_field_name(key: &str) -> Option<&'static str> {
     }
 }
 
+fn parse_optional_scalar_field(
+    cursor: &mut LineCursor<'_>,
+    line_no: usize,
+    raw_val: &str,
+    field_indent: usize,
+    field: &'static str,
+    builder: &mut RawTaskBuilder,
+) -> Result<(), PlanParseError> {
+    let ParsedScalar::String(val) = parse_scalar(cursor, line_no, raw_val, field_indent)? else {
+        return Ok(());
+    };
+    let map_err = |err: alloc::string::String| PlanParseError::InvalidFieldValue {
+        line: line_no,
+        field,
+        detail: err,
+    };
+    match field {
+        "description" => {
+            builder.description =
+                Some(TaskDescription::try_new(val).map_err(|e| map_err(e.to_string()))?);
+        }
+        "git_branch" => {
+            builder.git_branch =
+                Some(TaskBranch::try_new(val).map_err(|e| map_err(e.to_string()))?);
+        }
+        "git_worktree_path" => {
+            builder.git_worktree_path =
+                Some(TaskWorktreePath::try_new(val).map_err(|e| map_err(e.to_string()))?);
+        }
+        "assignee" => {
+            builder.assignee =
+                Some(TaskAssignee::try_new(val).map_err(|e| map_err(e.to_string()))?);
+        }
+        "error" | "evidence" => {
+            let _validated = TaskDescription::try_new(val).map_err(|e| map_err(e.to_string()))?;
+        }
+        _ => {
+            validate_git_object_id(&val, line_no, field)?;
+        }
+    }
+    Ok(())
+}
+
 fn parse_task_field(
     cursor: &mut LineCursor<'_>,
     line_no: usize,
@@ -570,7 +630,7 @@ fn parse_task_field(
 
     match field {
         "id" => {
-            let val = parse_scalar(cursor, line_no, raw_val, field_indent)?;
+            let val = parse_required_scalar(cursor, line_no, raw_val, field_indent, "id")?;
             builder.id =
                 Some(TaskId::try_new(val).map_err(|err| PlanParseError::InvalidFieldValue {
                     line: line_no,
@@ -579,7 +639,7 @@ fn parse_task_field(
                 })?);
         }
         "title" => {
-            let val = parse_scalar(cursor, line_no, raw_val, field_indent)?;
+            let val = parse_required_scalar(cursor, line_no, raw_val, field_indent, "title")?;
             builder.title =
                 Some(TaskTitle::try_new(val).map_err(|err| PlanParseError::InvalidFieldValue {
                     line: line_no,
@@ -587,18 +647,8 @@ fn parse_task_field(
                     detail: err.to_string(),
                 })?);
         }
-        "description" => {
-            let val = parse_scalar(cursor, line_no, raw_val, field_indent)?;
-            builder.description = Some(TaskDescription::try_new(val).map_err(|err| {
-                PlanParseError::InvalidFieldValue {
-                    line: line_no,
-                    field: "description",
-                    detail: err.to_string(),
-                }
-            })?);
-        }
         "status" => {
-            let val = parse_scalar(cursor, line_no, raw_val, field_indent)?;
+            let val = parse_required_scalar(cursor, line_no, raw_val, field_indent, "status")?;
             builder.status = Some(TaskStatus::from_str(&val).map_err(|err| {
                 PlanParseError::InvalidFieldValue {
                     line: line_no,
@@ -610,49 +660,11 @@ fn parse_task_field(
         "depends_on" => {
             parse_depends_on_field(cursor, line_no, raw_val, field_indent, builder)?;
         }
-        "git_branch" => {
-            let val = parse_scalar(cursor, line_no, raw_val, field_indent)?;
-            builder.git_branch = Some(TaskBranch::try_new(val).map_err(|err| {
-                PlanParseError::InvalidFieldValue {
-                    line: line_no,
-                    field: "git_branch",
-                    detail: err.to_string(),
-                }
-            })?);
-        }
-        "git_worktree_path" => {
-            let val = parse_scalar(cursor, line_no, raw_val, field_indent)?;
-            builder.git_worktree_path = Some(TaskWorktreePath::try_new(val).map_err(|err| {
-                PlanParseError::InvalidFieldValue {
-                    line: line_no,
-                    field: "git_worktree_path",
-                    detail: err.to_string(),
-                }
-            })?);
-        }
-        "assignee" => {
-            let val = parse_scalar(cursor, line_no, raw_val, field_indent)?;
-            builder.assignee = Some(TaskAssignee::try_new(val).map_err(|err| {
-                PlanParseError::InvalidFieldValue {
-                    line: line_no,
-                    field: "assignee",
-                    detail: err.to_string(),
-                }
-            })?);
-        }
-        "error" | "evidence" => {
-            let val = parse_scalar(cursor, line_no, raw_val, field_indent)?;
-            let _validated = TaskDescription::try_new(val).map_err(|err| {
-                PlanParseError::InvalidFieldValue { line: line_no, field, detail: err.to_string() }
-            })?;
-        }
-        "git_base_revision" | "git_head_revision" => {
-            let val = parse_scalar(cursor, line_no, raw_val, field_indent)?;
-            validate_git_object_id(&val, line_no, field)?;
+        "git_prerequisites" => {
+            parse_git_prerequisites(cursor, line_no, raw_val, field_indent)?;
         }
         _ => {
-            // `git_prerequisites`: strictly validate nested prerequisite mappings.
-            parse_git_prerequisites(cursor, line_no, raw_val, field_indent)?;
+            parse_optional_scalar_field(cursor, line_no, raw_val, field_indent, field, builder)?;
         }
     }
 
@@ -742,7 +754,8 @@ fn parse_depends_on_field(
         };
         check_depends_on_cap(builder.depends_on.len(), item_line)?;
         cursor.advance();
-        let val = parse_scalar(cursor, item_line, raw_item, expected_indent)?;
+        let val =
+            parse_required_scalar(cursor, item_line, raw_item, expected_indent, "depends_on")?;
         push_depends_on_item(val, item_line, &mut builder.depends_on)?;
     }
 
@@ -843,23 +856,40 @@ fn parse_plain_scalar(
     Ok(out)
 }
 
+enum ParsedScalar {
+    Null,
+    String(String),
+}
+
+#[inline]
+fn is_yaml_null_token(plain: &str) -> bool {
+    matches!(plain, "" | "~" | "null" | "Null" | "NULL")
+}
+
 fn parse_scalar_on_line(
     cursor: &mut LineCursor<'_>,
     line_no: usize,
     start_trimmed: &str,
     field_indent: usize,
-) -> Result<String, PlanParseError> {
+) -> Result<ParsedScalar, PlanParseError> {
     if start_trimmed.starts_with('\'') {
-        return parse_single_quoted(cursor, start_trimmed, line_no, field_indent);
+        return parse_single_quoted(cursor, start_trimmed, line_no, field_indent)
+            .map(ParsedScalar::String);
     }
     if start_trimmed.starts_with('"') {
-        return parse_double_quoted(cursor, start_trimmed, line_no, field_indent);
+        return parse_double_quoted(cursor, start_trimmed, line_no, field_indent)
+            .map(ParsedScalar::String);
     }
     let trimmed = trim_yaml_ws_end(start_trimmed);
     if let Some(style) = parse_block_scalar_header(trimmed, line_no)? {
-        return parse_block_scalar(cursor, field_indent, style);
+        return parse_block_scalar(cursor, field_indent, style).map(ParsedScalar::String);
     }
-    parse_plain_scalar(cursor, line_no, trimmed, field_indent)
+    let plain = parse_plain_scalar(cursor, line_no, trimmed, field_indent)?;
+    if is_yaml_null_token(&plain) {
+        Ok(ParsedScalar::Null)
+    } else {
+        Ok(ParsedScalar::String(plain))
+    }
 }
 
 fn parse_scalar(
@@ -867,7 +897,7 @@ fn parse_scalar(
     line_no: usize,
     raw_val: &str,
     field_indent: usize,
-) -> Result<String, PlanParseError> {
+) -> Result<ParsedScalar, PlanParseError> {
     let start_trimmed = trim_yaml_ws_start(raw_val);
     if !start_trimmed.starts_with('\'')
         && !start_trimmed.starts_with('"')
@@ -891,9 +921,26 @@ fn parse_scalar(
             }
         }
         cursor.pos = saved_pos;
-        return Ok(String::new());
+        return Ok(ParsedScalar::Null);
     }
     parse_scalar_on_line(cursor, line_no, start_trimmed, field_indent)
+}
+
+fn parse_required_scalar(
+    cursor: &mut LineCursor<'_>,
+    line_no: usize,
+    raw_val: &str,
+    field_indent: usize,
+    field: &'static str,
+) -> Result<String, PlanParseError> {
+    match parse_scalar(cursor, line_no, raw_val, field_indent)? {
+        ParsedScalar::String(val) => Ok(val),
+        ParsedScalar::Null => Err(PlanParseError::InvalidFieldValue {
+            line: line_no,
+            field,
+            detail: "null value is not permitted for required field".to_owned(),
+        }),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1350,6 +1397,13 @@ fn parse_inline_depends_item(
         }
         validate_plain_scalar_start(part, line_no)?;
         validate_plain_scalar_body(part, line_no)?;
+        if is_yaml_null_token(part) {
+            return Err(PlanParseError::InvalidFieldValue {
+                line: line_no,
+                field: "depends_on",
+                detail: "null value is not permitted in `depends_on`".to_owned(),
+            });
+        }
         part.to_owned()
     };
     push_depends_on_item(parsed, line_no, out)
@@ -1615,7 +1669,7 @@ fn parse_git_prerequisite_field(
         });
     }
 
-    let val = parse_scalar(cursor, line_no, raw_val, entry_indent)?;
+    let val = parse_required_scalar(cursor, line_no, raw_val, entry_indent, "git_prerequisites")?;
     if key == "id" {
         let id = TaskId::try_new(val).map_err(|err| PlanParseError::InvalidFieldValue {
             line: line_no,
@@ -2071,6 +2125,79 @@ tasks:
 
             let cr_doc = "tasks:\r- id: T-1\r  title: CR task\r  status: pending";
             assert_eq!(TaskGraph::from_str(cr_doc)?.len(), 1);
+            Ok(())
+        }
+
+        #[test]
+        fn maps_yaml_null_tokens_to_absence_and_preserves_quoted_or_block_literals() -> TestResult {
+            let omitted =
+                TaskGraph::from_str("tasks:\n- id: A\n  title: Build\n  status: pending\n")?;
+            let explicit_nulls = TaskGraph::from_str(
+                "\
+tasks:
+- id: A
+  title: Build
+  status: pending
+  description: Null
+  git_branch: null
+  git_worktree_path: ~
+  assignee: NULL
+  error: ~
+  evidence: null
+  git_base_revision: null
+  git_head_revision: ~
+",
+            )?;
+            assert_eq!(explicit_nulls, omitted);
+
+            let empty_plain = TaskGraph::from_str(
+                "\
+tasks:
+- id: A
+  title: Build
+  status: pending
+  description:
+  git_branch:
+  git_worktree_path:
+  assignee:
+  error:
+  evidence:
+  git_base_revision:
+  git_head_revision:
+",
+            )?;
+            assert_eq!(empty_plain, omitted);
+
+            let quoted_and_block = TaskGraph::from_str(
+                "\
+tasks:
+- id: A
+  title: Build
+  status: pending
+  description: |-
+    null
+  git_branch: \"null\"
+  git_worktree_path: '~'
+  assignee: \"NULL\"
+",
+            )?;
+            let task = quoted_and_block.get(&TaskId::from_str("A")?).ok_or("missing A")?;
+            assert_eq!(task.description().map(TaskDescription::as_str), Some("null"));
+            assert_eq!(task.git_branch().map(TaskBranch::as_str), Some("null"));
+            assert_eq!(task.git_worktree_path().map(TaskWorktreePath::as_str), Some("~"));
+            assert_eq!(task.assignee().map(crate::domain::TaskAssignee::as_str), Some("NULL"));
+            assert_ne!(quoted_and_block, omitted);
+
+            // Escaped Unicode separators inside double-quoted scalars remain valid data.
+            let escaped_sep = TaskGraph::from_str(
+                "tasks:\n- id: A\n  title: Build\n  description: \"a\\u0085b\\u2028c\\u2029d\"\n  status: pending\n",
+            )?;
+            assert_eq!(
+                escaped_sep
+                    .get(&TaskId::from_str("A")?)
+                    .and_then(|t| t.description().map(TaskDescription::as_str)),
+                Some("a\u{0085}b\u{2028}c\u{2029}d")
+            );
             Ok(())
         }
 
@@ -3066,6 +3193,70 @@ tasks:
                 Err(PlanParseError::InvalidFieldValue { field: "depends_on", .. })
             ));
         }
+
+        #[test]
+        fn rejects_raw_unicode_line_separators_and_null_tokens_on_required_fields() {
+            // Raw U+0085, U+2028, and U+2029 after inline comments or between fields must fail closed.
+            for sep in ['\u{0085}', '\u{2028}', '\u{2029}'] {
+                let comment_smuggle = format!(
+                    "tasks:\n- id: A\n  title: Build\n  status: error\n- id: B\n  title: Publish\n  status: pending # blocked{sep}  depends_on: [A]\n"
+                );
+                assert!(
+                    matches!(
+                        TaskGraph::from_str(&comment_smuggle),
+                        Err(PlanParseError::YamlSyntax { line: 7, .. })
+                    ),
+                    "expected YamlSyntax for raw U+{:04X}",
+                    u32::from(sep)
+                );
+
+                let task_boundary = format!(
+                    "tasks:\n- id: A\n  title: Build\n  status: pending{sep}- id: B\n  title: Next\n  status: pending\n"
+                );
+                assert!(
+                    matches!(
+                        TaskGraph::from_str(&task_boundary),
+                        Err(PlanParseError::YamlSyntax { line: 4, .. })
+                    ),
+                    "expected YamlSyntax at task boundary for raw U+{:04X}",
+                    u32::from(sep)
+                );
+            }
+
+            // Null tokens on required fields and dependencies must fail closed.
+            for null_tok in ["~", "null", "Null", "NULL"] {
+                assert!(matches!(
+                    TaskGraph::from_str(&format!(
+                        "tasks:\n- id: {null_tok}\n  title: Ok\n  status: pending\n"
+                    )),
+                    Err(PlanParseError::InvalidFieldValue { field: "id", .. })
+                ));
+                assert!(matches!(
+                    TaskGraph::from_str(&format!(
+                        "tasks:\n- id: A\n  title: {null_tok}\n  status: pending\n"
+                    )),
+                    Err(PlanParseError::InvalidFieldValue { field: "title", .. })
+                ));
+                assert!(matches!(
+                    TaskGraph::from_str(&format!(
+                        "tasks:\n- id: A\n  title: Ok\n  status: {null_tok}\n"
+                    )),
+                    Err(PlanParseError::InvalidFieldValue { field: "status", .. })
+                ));
+                assert!(matches!(
+                    TaskGraph::from_str(&format!(
+                        "tasks:\n- id: A\n  title: Ok\n  status: pending\n  depends_on: [{null_tok}]\n"
+                    )),
+                    Err(PlanParseError::InvalidFieldValue { field: "depends_on", .. })
+                ));
+                assert!(matches!(
+                    TaskGraph::from_str(&format!(
+                        "tasks:\n- id: A\n  title: Ok\n  status: pending\n  depends_on:\n  - {null_tok}\n"
+                    )),
+                    Err(PlanParseError::InvalidFieldValue { field: "depends_on", .. })
+                ));
+            }
+        }
     }
 }
 
@@ -3103,6 +3294,63 @@ mod proptests {
         #[test]
         fn arbitrary_garbage_never_panics_parser(raw in any::<String>()) {
             drop(raw.parse::<TaskGraph>());
+        }
+
+        #[test]
+        fn raw_unicode_line_separators_after_comment_always_fail_closed(
+            sep_idx in 0usize..3,
+            comment in "[a-z0-9 _-]{0,20}",
+        ) {
+            const SEPS: [char; 3] = ['\u{0085}', '\u{2028}', '\u{2029}'];
+            let sep = SEPS[sep_idx];
+            let yaml = format!(
+                "tasks:\n- id: A\n  title: Build\n  status: error\n- id: B\n  title: Publish\n  status: pending # {comment}{sep}  depends_on: [A]\n"
+            );
+            let is_syntax_err = matches!(
+                yaml.parse::<TaskGraph>(),
+                Err(super::PlanParseError::YamlSyntax { line: 7, .. })
+            );
+            prop_assert!(is_syntax_err);
+        }
+
+        #[test]
+        fn yaml_null_tokens_match_omission_while_quoted_tokens_preserve_text(
+            token_idx in 0usize..4,
+            quoted in any::<bool>(),
+        ) {
+            const NULL_TOKENS: [&str; 4] = ["~", "null", "Null", "NULL"];
+            let token = NULL_TOKENS[token_idx];
+            let rendered = if quoted {
+                format!("\"{token}\"")
+            } else {
+                String::from(token)
+            };
+            let yaml = format!(
+                "tasks:\n- id: A\n  title: Build\n  status: pending\n  git_branch: {rendered}\n  git_worktree_path: {rendered}\n  assignee: {rendered}\n"
+            );
+            let parsed = yaml.parse::<TaskGraph>();
+            prop_assert!(parsed.is_ok());
+            if let Ok(graph) = parsed {
+                let task = &graph.tasks()[0];
+                if quoted {
+                    prop_assert_eq!(
+                        task.git_branch().map(crate::domain::TaskBranch::as_str),
+                        Some(token)
+                    );
+                    prop_assert_eq!(
+                        task.git_worktree_path().map(crate::domain::TaskWorktreePath::as_str),
+                        Some(token)
+                    );
+                    prop_assert_eq!(
+                        task.assignee().map(crate::domain::TaskAssignee::as_str),
+                        Some(token)
+                    );
+                } else {
+                    prop_assert_eq!(task.git_branch(), None);
+                    prop_assert_eq!(task.git_worktree_path(), None);
+                    prop_assert_eq!(task.assignee(), None);
+                }
+            }
         }
     }
 }
