@@ -150,6 +150,10 @@ impl<W: WorkerPort<String>> WorkerPort<String> for SharedWorker<W> {
         self.0.borrow_mut().acknowledge_report(job);
     }
 
+    fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+        self.0.borrow().unacknowledged_report()
+    }
+
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
         self.0.borrow().job_ownership(job)
     }
@@ -271,6 +275,14 @@ impl<W: WorkerPort<String>> WorkerPort<String> for DelayedSharedWorker<W> {
 
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
         self.inner.job_ownership(job)
+    }
+
+    fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+        if matches!(self.delay.borrow().gate, DelayGate::Exposed(_)) {
+            self.inner.unacknowledged_report()
+        } else {
+            None
+        }
     }
 
     fn session_binding(&self) -> Option<symbiote_runtime::SessionBinding> {
@@ -1468,6 +1480,10 @@ mod tests {
                 if self.unacked.as_ref().is_some_and(|rep| rep.job_id() == job) {
                     self.unacked = None;
                 }
+            }
+
+            fn unacknowledged_report(&self) -> Option<symbiote_runtime::WorkerReport<String>> {
+                self.unacked.clone()
             }
 
             fn job_ownership(

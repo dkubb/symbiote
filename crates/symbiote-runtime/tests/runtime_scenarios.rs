@@ -1722,6 +1722,10 @@ impl WorkerPort<String> for DurableAckWorker {
         }
     }
 
+    fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+        self.unacked.clone()
+    }
+
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
         if self.unacked.as_ref().is_some_and(|r| r.job_id() == job)
             || self.reports.iter().any(|r| r.job_id() == job)
@@ -2085,6 +2089,142 @@ fn rt_19_direct_commands_guard_buffered_pending_report() {
     assert_eq!(checked, Some(()));
 }
 
+/// Bound to `spec/features/runtime.feature` (`@RT-19`).
+#[test]
+fn rt_19_recovered_cancel_ack_refusal_blocks_direct_commands_before_first_tick() {
+    let checked = (|| -> Option<()> {
+        let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+        let tag = GuardTag::const_new::<1>();
+        let j1 = JobId::const_new::<1>();
+        let evidence = RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<19>());
+
+        // Crash after premature CancelAcknowledged refusal fails to persist, then recover
+        // with retained DurableAckWorker: direct commands before first recovered tick must
+        // fail closed with PendingWorkerReport so request_cancel cannot overtake the refusal.
+        let mut before_cancel = Coordinator::new(
+            FailOnceOnRejectStore { inner: InMemoryEventLogStore::new(), fail_once: true },
+            InMemoryPatternCatalog::new(),
+            DurableAckWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        before_cancel
+            .start_session(SessionId::const_new::<38>(), wf, Context::empty(), tag)
+            .ok()?;
+        assert_eq!(before_cancel.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(before_cancel.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        before_cancel.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+        assert_eq!(before_cancel.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        before_cancel.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged { job: j1 });
+        assert!(matches!(before_cancel.tick(), Err(RuntimeError::Store(_))));
+
+        let store_c = before_cancel.store().inner.clone();
+        let worker_c = before_cancel.worker().clone();
+        let ctx_c = before_cancel.contexts().clone();
+        drop(before_cancel);
+
+        let mut rec_cancel = Coordinator::recover(
+            store_c,
+            InMemoryPatternCatalog::new(),
+            worker_c,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            ctx_c,
+        )
+        .ok()?;
+        assert_eq!(rec_cancel.request_cancel(j1), Err(RuntimeError::PendingWorkerReport(j1)));
+        assert_eq!(rec_cancel.mark_in_doubt(j1), Err(RuntimeError::PendingWorkerReport(j1)));
+        assert_eq!(
+            rec_cancel.record_retry_evidence(j1, evidence),
+            Err(RuntimeError::PendingWorkerReport(j1))
+        );
+        assert_eq!(
+            rec_cancel.retry_job(j1, EventId::try_new(1, 1).ok()?),
+            Err(RuntimeError::PendingWorkerReport(j1))
+        );
+        assert_eq!(rec_cancel.worker().cancelled, Vec::new());
+
+        assert_eq!(rec_cancel.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+        assert!(rec_cancel.request_cancel(j1).is_ok());
+        rec_cancel.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job: j1,
+            outcome: tag,
+            context_delta: vec!["recovered-race-won".to_owned()],
+            expansion: None,
+        });
+        assert_eq!(rec_cancel.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(rec_cancel.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+/// Bound to `spec/features/runtime.feature` (`@RT-19`).
+#[test]
+fn rt_19_recovered_reconciled_report_blocks_retry_commands_before_first_tick() {
+    let checked = (|| -> Option<()> {
+        let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+        let tag = GuardTag::const_new::<1>();
+        let j1 = JobId::const_new::<1>();
+        let evidence = RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<19>());
+
+        // Crash after Reconciled fails to persist on InDoubt job, then recover with retained
+        // DurableAckWorker: retry_job and record_retry_evidence before first recovered tick
+        // must fail closed with PendingWorkerReport so reconciliation completes.
+        let mut before_retry = Coordinator::new(
+            FailOnceOnJobRunningStore { inner: InMemoryEventLogStore::new(), fail_once: true },
+            InMemoryPatternCatalog::new(),
+            DurableAckWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        before_retry.start_session(SessionId::const_new::<39>(), wf, Context::empty(), tag).ok()?;
+        assert_eq!(before_retry.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(before_retry.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        before_retry.mark_in_doubt(j1).ok()?;
+        let ev_acc = before_retry.record_retry_evidence(j1, evidence).ok()?;
+        before_retry.worker_mut().reports.push_back(WorkerReport::Reconciled { job: j1 });
+        before_retry.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job: j1,
+            outcome: tag,
+            context_delta: vec!["recovered-reconciled-ok".to_owned()],
+            expansion: None,
+        });
+        assert!(matches!(before_retry.tick(), Err(RuntimeError::Store(_))));
+
+        let store_r = before_retry.store().inner.clone();
+        let worker_r = before_retry.worker().clone();
+        let ctx_r = before_retry.contexts().clone();
+        drop(before_retry);
+
+        let mut rec_retry = Coordinator::recover(
+            store_r,
+            InMemoryPatternCatalog::new(),
+            worker_r,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            ctx_r,
+        )
+        .ok()?;
+        assert_eq!(
+            rec_retry.record_retry_evidence(j1, evidence),
+            Err(RuntimeError::PendingWorkerReport(j1))
+        );
+        assert_eq!(
+            rec_retry.retry_job(j1, ev_acc.id()),
+            Err(RuntimeError::PendingWorkerReport(j1))
+        );
+        assert_eq!(rec_retry.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(rec_retry.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+        assert_eq!(rec_retry.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(rec_retry.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
 /// Bound to `spec/features/runtime.feature` (`@RT-20`).
 #[test]
 fn rt_20_recovered_unowned_cancel_observed_finalizes_to_cancelled_without_in_doubt() {
@@ -2315,6 +2455,10 @@ impl WorkerPort<String> for QueuedCancelRetainingWorker {
         if self.unacked.as_ref().is_some_and(|r| r.job_id() == job) {
             self.unacked = None;
         }
+    }
+
+    fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+        self.unacked.clone()
     }
 
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {

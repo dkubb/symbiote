@@ -192,6 +192,17 @@ pub trait WorkerPort<Item> {
     /// Unknown or already-acknowledged `JobId`s must be treated as a safe no-op.
     fn acknowledge_report(&mut self, _job: JobId) {}
 
+    /// Return any already-delivered unacknowledged [`WorkerReport`] retained by
+    /// this worker without executing queued work or mutating internal state.
+    ///
+    /// Retaining durable workers return their buffered unacknowledged report so
+    /// `Coordinator::recover` and direct coordinator commands preserve report
+    /// ordering ahead of lifecycle mutations.
+    #[must_use]
+    fn unacknowledged_report(&self) -> Option<WorkerReport<Item>> {
+        None
+    }
+
     /// Report whether this worker currently holds in-flight execution state or an
     /// unacknowledged report for `job`.
     ///
@@ -428,6 +439,7 @@ mod tests {
             worker.reports.push_back(WorkerReport::Started { job });
 
             assert_eq!(worker.job_ownership(job), WorkerJobOwnership::Unknown);
+            assert_eq!(worker.unacknowledged_report(), None);
             assert_eq!(worker.session_binding(), None);
             let binding = SessionBinding::new(
                 symbiote_kernel::SessionId::const_new::<1>(),
@@ -571,8 +583,10 @@ mod proptests {
                     crate::domain::SessionOriginDigest::from_bytes(b"prop-worker"),
                 );
                 prop_assert_eq!(worker.session_binding(), None);
+                prop_assert_eq!(worker.unacknowledged_report(), None);
                 prop_assert_eq!(worker.bind_session(binding), Ok(()));
                 prop_assert_eq!(worker.session_binding(), None);
+                prop_assert_eq!(worker.unacknowledged_report(), None);
                 let mut expected = Vec::new();
                 for raw in raw_jobs {
                     if let Ok(job) = JobId::try_new(raw) {

@@ -227,6 +227,10 @@ impl<W: WorkerPort<String>> WorkerPort<String> for SharedPort<W> {
         self.0.borrow_mut().acknowledge_report(job);
     }
 
+    fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+        self.0.borrow().unacknowledged_report()
+    }
+
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
         self.0.borrow().job_ownership(job)
     }

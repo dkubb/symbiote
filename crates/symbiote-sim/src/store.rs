@@ -469,6 +469,10 @@ mod tests {
                 }
             }
 
+            fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+                self.injected.front().cloned().or_else(|| self.inner.unacknowledged_report())
+            }
+
             fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
                 if self.injected.iter().any(|rep| rep.job_id() == job) {
                     WorkerJobOwnership::Owned

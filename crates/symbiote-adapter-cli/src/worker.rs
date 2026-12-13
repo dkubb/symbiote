@@ -783,6 +783,10 @@ impl<R: ProcessRunner> WorkerPort<String> for CliWorkerPort<R> {
         }
     }
 
+    fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+        self.unacked_report.clone()
+    }
+
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
         if self.unacked_report.as_ref().is_some_and(|report| report.job_id() == job)
             || self.reports.iter().any(|report| report.job_id() == job)
@@ -1165,6 +1169,10 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
         if self.unacked_report.as_ref().is_some_and(|report| report.job_id() == job) {
             self.unacked_report = None;
         }
+    }
+
+    fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+        self.unacked_report.clone()
     }
 
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {

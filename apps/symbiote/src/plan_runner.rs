@@ -1081,6 +1081,7 @@ fn step_synthetic_in_doubt_recovery<S, C, W>(
 where
     S: EventLogStore,
     C: ContextStoreSink<String>,
+    W: symbiote_runtime::WorkerPort<String>,
 {
     let admitted = classify_admitted_jobs(coord.view(), compiled);
     let Some((job_id, existing_evidence)) = admitted.synthetic_in_doubt else {

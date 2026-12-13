@@ -548,6 +548,7 @@ where
         env.advance_past_state(&persisted.view());
         let recovered_jobs = collect_recovered_active_jobs(persisted.view());
         redeliver_outstanding_cancels(persisted.view(), &mut worker);
+        let pending_report = worker.unacknowledged_report().map(normalize_worker_report);
         Ok(Self {
             persisted,
             catalog,
@@ -556,7 +557,7 @@ where
             policy,
             contexts,
             context_sink,
-            pending_report: None,
+            pending_report,
             pending_dispatch_failure: None,
             recovered_jobs,
             session_binding,
@@ -604,8 +605,8 @@ where
         W: WorkerPort<Item>,
         C: ContextStoreSink<Item>,
     {
-        self.ensure_direct_command_ready()?;
         verify_or_bind_worker(&mut self.worker, self.session_binding)?;
+        self.ensure_direct_command_ready()?;
         self.persisted.ensure_empty_store_for_fresh_start()?;
         let accepted =
             self.intern_and_persist_context(initial_context).and_then(|initial_context_id| {
@@ -633,8 +634,8 @@ where
     where
         W: WorkerPort<Item>,
     {
-        self.ensure_direct_command_ready()?;
         verify_or_bind_worker(&mut self.worker, self.session_binding)?;
+        self.ensure_direct_command_ready()?;
         self.apply_coordinator_command(Command::RequestCancel { job })
             .inspect(|_| self.worker.send_cancel(job))
     }
@@ -656,8 +657,8 @@ where
     where
         W: WorkerPort<Item>,
     {
-        self.ensure_direct_command_ready()?;
         verify_or_bind_worker(&mut self.worker, self.session_binding)?;
+        self.ensure_direct_command_ready()?;
         if self.worker.job_ownership(job).is_owned() {
             return Err(RuntimeError::WorkerStillOwnsJob(job));
         }
@@ -676,13 +677,17 @@ where
     /// # Errors
     ///
     /// Returns [`RuntimeError`] if a pending dispatch failure awaits cleanup, `EventLog`
-    /// capacity is exhausted, a buffered [`WorkerReport`] awaits persistence, or ID
-    /// allocation, kernel admission, or persistence fails.
+    /// capacity is exhausted, a buffered [`WorkerReport`] awaits persistence, `worker` is
+    /// bound to another `Session`, or ID allocation, kernel admission, or persistence fails.
     pub fn record_retry_evidence(
         &mut self,
         job: JobId,
         evidence: RetrySafetyEvidence,
-    ) -> Result<Accepted<Fact>, RuntimeError> {
+    ) -> Result<Accepted<Fact>, RuntimeError>
+    where
+        W: WorkerPort<Item>,
+    {
+        verify_or_bind_worker(&mut self.worker, self.session_binding)?;
         self.ensure_direct_command_ready()?;
         self.apply_coordinator_command(Command::RecordRetryEvidence { job, evidence })
     }
@@ -693,13 +698,17 @@ where
     /// # Errors
     ///
     /// Returns [`RuntimeError`] if a pending dispatch failure awaits cleanup, `EventLog`
-    /// capacity is exhausted, a buffered [`WorkerReport`] awaits persistence, or ID
-    /// allocation, kernel admission, or persistence fails.
+    /// capacity is exhausted, a buffered [`WorkerReport`] awaits persistence, `worker` is
+    /// bound to another `Session`, or ID allocation, kernel admission, or persistence fails.
     pub fn retry_job(
         &mut self,
         superseded: JobId,
         evidence_event: EventId,
-    ) -> Result<Accepted<Fact>, RuntimeError> {
+    ) -> Result<Accepted<Fact>, RuntimeError>
+    where
+        W: WorkerPort<Item>,
+    {
+        verify_or_bind_worker(&mut self.worker, self.session_binding)?;
         self.ensure_direct_command_ready()?;
         self.env.next_job_id().map_err(RuntimeError::Env).and_then(|replacement| {
             self.apply_coordinator_command(Command::RetryJob {
@@ -710,7 +719,10 @@ where
         })
     }
 
-    fn ensure_direct_command_ready(&self) -> Result<(), RuntimeError> {
+    fn ensure_direct_command_ready(&self) -> Result<(), RuntimeError>
+    where
+        W: WorkerPort<Item>,
+    {
         self.ensure_no_pending_dispatch_failure()?;
         self.ensure_event_log_capacity()?;
         self.ensure_no_pending_report()?;
@@ -724,8 +736,14 @@ where
         Ok(())
     }
 
-    const fn ensure_no_pending_report(&self) -> Result<(), RuntimeError> {
+    fn ensure_no_pending_report(&self) -> Result<(), RuntimeError>
+    where
+        W: WorkerPort<Item>,
+    {
         if let Some(report) = self.pending_report.as_ref() {
+            return Err(RuntimeError::PendingWorkerReport(report.job_id()));
+        }
+        if let Some(report) = self.worker.unacknowledged_report() {
             return Err(RuntimeError::PendingWorkerReport(report.job_id()));
         }
         Ok(())
@@ -4279,6 +4297,10 @@ mod tests {
                 }
             }
 
+            fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+                self.unacked.clone()
+            }
+
             fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
                 if self.unacked.as_ref().is_some_and(|r| r.job_id() == job)
                     || self.in_flight.contains(&job)
@@ -5140,6 +5162,64 @@ mod tests {
                 assert_eq!(checked, Some(()));
             }
 
+            #[test]
+            fn recovers_unacknowledged_worker_report_into_direct_command_guard() {
+                let checked = (|| -> Option<()> {
+                    let j1 = JobId::const_new::<1>();
+                    let evidence =
+                        RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<21>());
+                    let mut coord =
+                        make_running_durable_session(SessionId::const_new::<62>(), "g")?;
+                    coord
+                        .worker_mut()
+                        .reports
+                        .push_back(WorkerReport::CancelAcknowledged { job: j1 });
+                    // Simulate poll_durable_report succeeded before crash/persist failure.
+                    assert_eq!(
+                        coord.worker_mut().poll_durable_report(),
+                        Some(WorkerReport::CancelAcknowledged { job: j1 })
+                    );
+
+                    // Direct command guard detects unacknowledged report even when pending_report is None.
+                    assert_eq!(
+                        coord.request_cancel(j1),
+                        Err(RuntimeError::PendingWorkerReport(j1))
+                    );
+
+                    // Recovering with the retained worker re-seeds pending_report and blocks
+                    // direct commands ahead of the first recovered tick.
+                    let mut recovered = Coordinator::recover(
+                        coord.store().clone(),
+                        InMemoryPatternCatalog::new(),
+                        coord.worker().clone(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        coord.contexts().clone(),
+                    )
+                    .ok()?;
+                    assert_eq!(
+                        recovered.request_cancel(j1),
+                        Err(RuntimeError::PendingWorkerReport(j1))
+                    );
+                    assert_eq!(
+                        recovered.mark_in_doubt(j1),
+                        Err(RuntimeError::PendingWorkerReport(j1))
+                    );
+                    assert_eq!(
+                        recovered.record_retry_evidence(j1, evidence),
+                        Err(RuntimeError::PendingWorkerReport(j1))
+                    );
+                    assert_eq!(
+                        recovered.retry_job(j1, EventId::try_new(1, 1).ok()?),
+                        Err(RuntimeError::PendingWorkerReport(j1))
+                    );
+                    assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                    assert!(recovered.request_cancel(j1).is_ok());
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
             type DurableCoord = Coordinator<
                 String,
                 InMemoryEventLogStore,
@@ -5605,6 +5685,10 @@ mod proptests {
             if self.unacked.as_ref().is_some_and(|r| r.job_id() == job) {
                 self.unacked = None;
             }
+        }
+
+        fn unacknowledged_report(&self) -> Option<WorkerReport<u16>> {
+            self.unacked.clone()
         }
 
         fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {

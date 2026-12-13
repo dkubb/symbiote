@@ -2287,6 +2287,10 @@ impl WorkerPort<String> for AdversarialLoopWorker {
         }
     }
 
+    fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+        self.unacked_report.clone()
+    }
+
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
         if self.unacked_report.as_ref().is_some_and(|report| report.job_id() == job)
             || self.ready_reports.iter().any(|report| report.job_id() == job)
