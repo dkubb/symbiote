@@ -346,50 +346,65 @@ fn has_library_crates(repo_root: &Path) -> bool {
     })
 }
 
-fn run_test(repo_root: &Path) -> Result<(), String> {
-    let unified_features = discover_unified_check_features(repo_root)?;
-    if unified_features.is_empty() {
-        run_status(repo_root, "cargo", &["test", "--workspace", "--all-targets"], &[])?;
-    } else {
+fn plan_test_invocations(
+    unified_features: &[String],
+    isolated_schemars_packages: &[String],
+    has_libs: bool,
+) -> Vec<Vec<String>> {
+    let mut commands =
+        vec![vec!["test".to_owned(), "--workspace".to_owned(), "--all-targets".to_owned()]];
+    if !unified_features.is_empty() {
         let joined = unified_features.join(",");
-        run_status(
-            repo_root,
-            "cargo",
-            &["test", "--workspace", "--all-targets", "--features", &joined],
-            &[],
-        )?;
+        commands.push(vec![
+            "test".to_owned(),
+            "--workspace".to_owned(),
+            "--all-targets".to_owned(),
+            "--features".to_owned(),
+            joined,
+        ]);
     }
-    for package in discover_isolated_schemars_test_packages(repo_root)? {
-        run_status(
-            repo_root,
-            "cargo",
-            &[
-                "test",
-                "-p",
-                &package,
-                "--no-default-features",
-                "--features",
-                "schemars",
-                "--test",
-                "schema_tests",
-            ],
-            &[],
-        )?;
+    for package in isolated_schemars_packages {
+        commands.push(vec![
+            "test".to_owned(),
+            "-p".to_owned(),
+            package.clone(),
+            "--no-default-features".to_owned(),
+            "--features".to_owned(),
+            "schemars".to_owned(),
+            "--test".to_owned(),
+            "schema_tests".to_owned(),
+        ]);
     }
-    if has_library_crates(repo_root) {
-        if unified_features.is_empty() {
-            run_status(repo_root, "cargo", &["test", "--workspace", "--doc"], &[])?;
-        } else {
+    if has_libs {
+        commands.push(vec!["test".to_owned(), "--workspace".to_owned(), "--doc".to_owned()]);
+        if !unified_features.is_empty() {
             let joined = unified_features.join(",");
-            run_status(
-                repo_root,
-                "cargo",
-                &["test", "--workspace", "--doc", "--features", &joined],
-                &[],
-            )?;
+            commands.push(vec![
+                "test".to_owned(),
+                "--workspace".to_owned(),
+                "--doc".to_owned(),
+                "--features".to_owned(),
+                joined,
+            ]);
         }
     }
-    run_status(repo_root, "cargo", &["test", "--manifest-path", "xtask/Cargo.toml"], &[])
+    commands.push(vec![
+        "test".to_owned(),
+        "--manifest-path".to_owned(),
+        "xtask/Cargo.toml".to_owned(),
+    ]);
+    commands
+}
+
+fn run_test(repo_root: &Path) -> Result<(), String> {
+    let unified_features = discover_unified_check_features(repo_root)?;
+    let isolated_schemars = discover_isolated_schemars_test_packages(repo_root)?;
+    let has_libs = has_library_crates(repo_root);
+    for args in plan_test_invocations(&unified_features, &isolated_schemars, has_libs) {
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_status(repo_root, "cargo", &arg_refs, &[])?;
+    }
+    Ok(())
 }
 
 fn run_docs(repo_root: &Path) -> Result<(), String> {
@@ -899,7 +914,7 @@ mod tests {
         collect_manifest_feature_flags, contains_identifier_word,
         discover_isolated_lib_feature_checks, discover_isolated_schemars_test_packages,
         discover_unified_check_features, find_forbidden_rust_pattern, has_manifest_feature,
-        parse_package_name, resolve_repo_root,
+        parse_package_name, plan_test_invocations, resolve_repo_root,
     };
 
     #[test]
@@ -1098,5 +1113,55 @@ TOTAL                                         600                70    88.33%   
             Ok(vec!["demo-app".to_owned()])
         );
         Ok(())
+    }
+
+    #[test]
+    fn plans_both_default_and_optional_feature_test_and_doctest_passes() {
+        let with_features = plan_test_invocations(
+            &["symbiote-petri/proptest".to_owned(), "symbiote-petri/serde".to_owned()],
+            &["symbiote-petri".to_owned()],
+            true,
+        );
+        assert_eq!(
+            with_features,
+            vec![
+                vec!["test", "--workspace", "--all-targets"],
+                vec![
+                    "test",
+                    "--workspace",
+                    "--all-targets",
+                    "--features",
+                    "symbiote-petri/proptest,symbiote-petri/serde",
+                ],
+                vec![
+                    "test",
+                    "-p",
+                    "symbiote-petri",
+                    "--no-default-features",
+                    "--features",
+                    "schemars",
+                    "--test",
+                    "schema_tests",
+                ],
+                vec!["test", "--workspace", "--doc"],
+                vec![
+                    "test",
+                    "--workspace",
+                    "--doc",
+                    "--features",
+                    "symbiote-petri/proptest,symbiote-petri/serde",
+                ],
+                vec!["test", "--manifest-path", "xtask/Cargo.toml"],
+            ]
+        );
+
+        let default_only_no_libs = plan_test_invocations(&[], &[], false);
+        assert_eq!(
+            default_only_no_libs,
+            vec![
+                vec!["test", "--workspace", "--all-targets"],
+                vec!["test", "--manifest-path", "xtask/Cargo.toml"],
+            ]
+        );
     }
 }
