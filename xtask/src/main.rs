@@ -961,9 +961,15 @@ fn scan_attr_tokens(stream: TokenStream, violations: &mut Vec<String>) {
                 let line = id.span().start().line;
                 match name.as_str() {
                     "coverage" => {
-                        violations
-                            .push(format!("line {line}: forbidden `coverage(...)` attribute"));
-                        rest = after;
+                        if let [TokenTree::Group(group), tail @ ..] = after
+                            && group.delimiter() == Delimiter::Parenthesis
+                        {
+                            violations
+                                .push(format!("line {line}: forbidden `coverage(...)` attribute"));
+                            rest = tail;
+                        } else {
+                            rest = after;
+                        }
                     }
                     "verifier" => match after {
                         [
@@ -2052,6 +2058,7 @@ TOTAL                                         600                70    88.33%   
                 "cfg_attr outer coverage(off)",
                 "#[cfg_attr(coverage_nightly, coverage(off))] fn f() {}",
             ),
+            ("cfg_attr coverage predicate + off", "#[cfg_attr(coverage, coverage(off))] fn f() {}"),
             ("cfg_attr inner coverage(off)", "#![cfg_attr(all(), core::coverage(off))]\nfn f() {}"),
             ("macro body coverage(off)", "verus! { #[coverage(off)] fn f() {} }"),
         ] {
@@ -2059,6 +2066,18 @@ TOTAL                                         600                70    88.33%   
             assert!(
                 violations.iter().any(|v| v.contains("`coverage(...)`")),
                 "case `{label}` expected coverage violation, got: {violations:?}"
+            );
+        }
+
+        for (label, allowed_snippet) in [
+            ("cfg(coverage)", "#[cfg(coverage)] fn f() {}"),
+            ("cfg(all(coverage, unix))", "#[cfg(all(coverage, unix))] fn f() {}"),
+            ("cfg_attr(coverage, derive(Debug))", "#[cfg_attr(coverage, derive(Debug))] struct S;"),
+        ] {
+            assert_eq!(
+                find_rust_hygiene_violations(allowed_snippet)?,
+                Vec::<String>::new(),
+                "case `{label}` must allow cfg(coverage) predicate"
             );
         }
 
