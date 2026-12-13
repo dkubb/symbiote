@@ -27,12 +27,13 @@ pub use crate::routing::{
 };
 pub use crate::runner::{
     CommandArgs, CommandArgsError, CommandSpec, CommandStdin, CommandStdinError, ExitCode,
-    FakeProcessRunner, MAX_COMMAND_ARGS, MAX_COMMAND_STDIN_BYTES, MAX_PROCESS_OUTPUT_BYTES,
-    ProcessError, ProcessExit, ProcessOutput, ProcessRunner, ProcessSpawner, ProgramName,
-    ProgramNameError, SpawnedProcess, StdProcessRunner, StdSpawnedProcess, ThreadedProcessHandle,
-    ThreadedProcessSpawner, WorkingDir,
+    FailedProcessExit, FakeProcessRunner, MAX_COMMAND_ARGS, MAX_COMMAND_STDIN_BYTES,
+    MAX_PROCESS_OUTPUT_BYTES, NonZeroExitCode, ProcessError, ProcessExit, ProcessOutput,
+    ProcessRunner, ProcessSpawner, ProgramName, ProgramNameError, SpawnedProcess, StdProcessRunner,
+    StdSpawnedProcess, ThreadedProcessHandle, ThreadedProcessSpawner, WorkingDir,
 };
 pub use crate::worker::{
-    CliFailureClass, CliFailureDiagnostic, CliFailureSummary, CliWorkerPort,
-    ConcurrentCliWorkerPort, MAX_FAILURE_SUMMARY_BYTES, SingleLineSummary, SingleLineSummaryError,
+    CliFailureClass, CliFailureDiagnostic, CliFailureDiagnosticError, CliFailureSummary,
+    CliWorkerPort, ConcurrentCliWorkerPort, MAX_FAILURE_SUMMARY_BYTES, SingleLineSummary,
+    SingleLineSummaryError,
 };

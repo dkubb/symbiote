@@ -18,8 +18,8 @@ use crate::routing::{
     CapabilityTaskRouter, SyntheticOutcome, TaskRoute, UnroutedJobPolicy, render_routed_job_prompt,
 };
 use crate::runner::{
-    CommandSpec, ProcessError, ProcessExit, ProcessOutput, ProcessRunner, ProcessSpawner,
-    SpawnedProcess, ThreadedProcessSpawner,
+    CommandSpec, FailedProcessExit, ProcessError, ProcessExit, ProcessOutput, ProcessRunner,
+    ProcessSpawner, SpawnedProcess, ThreadedProcessSpawner,
 };
 
 /// Maximum UTF-8 byte length permitted in [`CliFailureSummary`] (`1024`).
@@ -146,47 +146,166 @@ impl verin::Predicate<str> for SingleLineSummary {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CliFailureSummary(String);
 
+/// Typed error returned when constructing a [`CliFailureDiagnostic`] with an
+/// inconsistent `(CliFailureClass, Option<ProcessExit>)` combination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CliFailureDiagnosticError {
+    /// [`CliFailureClass::ProcessExit`] requires a non-success [`ProcessExit`].
+    MissingFailedProcessExit,
+    /// [`CliFailureClass::ProcessExit`] cannot carry [`ProcessExit::SUCCESS`].
+    SuccessfulProcessExit,
+    /// A non-`ProcessExit` [`CliFailureClass`] cannot carry a [`ProcessExit`].
+    UnexpectedProcessExit(CliFailureClass),
+}
+
+impl core::fmt::Display for CliFailureDiagnosticError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::MissingFailedProcessExit => {
+                f.write_str("process_exit failure diagnostic requires a failed process exit")
+            }
+            Self::SuccessfulProcessExit => {
+                f.write_str("process_exit failure diagnostic cannot carry exit code 0")
+            }
+            Self::UnexpectedProcessExit(class) => {
+                write!(f, "failure class `{class}` cannot carry a process exit status")
+            }
+        }
+    }
+}
+
+impl core::error::Error for CliFailureDiagnosticError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliFailureKind {
+    UnroutedJob,
+    PromptTooLarge,
+    SpawnFailed,
+    PollFailed,
+    ProcessExit(FailedProcessExit),
+    ProviderError,
+    EmptyOutput,
+    MalformedOutput,
+    MissingAssistantText,
+    ValidationRejected,
+    Cancelled,
+}
+
+impl CliFailureKind {
+    const fn class(self) -> CliFailureClass {
+        match self {
+            Self::UnroutedJob => CliFailureClass::UnroutedJob,
+            Self::PromptTooLarge => CliFailureClass::PromptTooLarge,
+            Self::SpawnFailed => CliFailureClass::SpawnFailed,
+            Self::PollFailed => CliFailureClass::PollFailed,
+            Self::ProcessExit(_) => CliFailureClass::ProcessExit,
+            Self::ProviderError => CliFailureClass::ProviderError,
+            Self::EmptyOutput => CliFailureClass::EmptyOutput,
+            Self::MalformedOutput => CliFailureClass::MalformedOutput,
+            Self::MissingAssistantText => CliFailureClass::MissingAssistantText,
+            Self::ValidationRejected => CliFailureClass::ValidationRejected,
+            Self::Cancelled => CliFailureClass::Cancelled,
+        }
+    }
+}
+
 /// Structured failure diagnostic recorded by [`CliWorkerPort`] or
 /// [`ConcurrentCliWorkerPort`] when a `Job` terminates with `WorkerReport::Failed`.
+///
+/// Carries a [`FailedProcessExit`] exclusively on the [`CliFailureClass::ProcessExit`]
+/// variant so contradictory `(class, exit)` pairs and successful zero exits are
+/// unrepresentable by construction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliFailureDiagnostic {
-    class: CliFailureClass,
-    exit: Option<ProcessExit>,
+    kind: CliFailureKind,
     detail: Option<CliFailureSummary>,
 }
 
 impl CliFailureDiagnostic {
-    /// Construct a [`CliFailureDiagnostic`] from a closed [`CliFailureClass`],
-    /// optional [`ProcessExit`], and optional bounded [`CliFailureSummary`].
+    const fn from_kind(kind: CliFailureKind, detail: Option<CliFailureSummary>) -> Self {
+        Self { kind, detail }
+    }
+
+    /// Construct a [`CliFailureDiagnostic`] for a non-zero or signaled child exit.
     #[inline]
     #[must_use]
-    pub const fn new(
+    pub const fn process_exit(exit: FailedProcessExit, detail: Option<CliFailureSummary>) -> Self {
+        Self { kind: CliFailureKind::ProcessExit(exit), detail }
+    }
+
+    /// Validate `(class, exit)` and construct a [`CliFailureDiagnostic`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliFailureDiagnosticError`] if:
+    /// - `class` is [`CliFailureClass::ProcessExit`] and `exit` is `None` or [`ProcessExit::SUCCESS`];
+    /// - `class` is not [`CliFailureClass::ProcessExit`] and `exit` is `Some(_)`.
+    pub fn try_new(
         class: CliFailureClass,
         exit: Option<ProcessExit>,
         detail: Option<CliFailureSummary>,
-    ) -> Self {
-        Self { class, exit, detail }
+    ) -> Result<Self, CliFailureDiagnosticError> {
+        let kind = match class {
+            CliFailureClass::ProcessExit => {
+                let raw_exit = exit.ok_or(CliFailureDiagnosticError::MissingFailedProcessExit)?;
+                let failed = raw_exit
+                    .into_failed()
+                    .ok_or(CliFailureDiagnosticError::SuccessfulProcessExit)?;
+                CliFailureKind::ProcessExit(failed)
+            }
+            non_exit => {
+                if exit.is_some() {
+                    return Err(CliFailureDiagnosticError::UnexpectedProcessExit(non_exit));
+                }
+                match non_exit {
+                    CliFailureClass::UnroutedJob => CliFailureKind::UnroutedJob,
+                    CliFailureClass::PromptTooLarge => CliFailureKind::PromptTooLarge,
+                    CliFailureClass::SpawnFailed => CliFailureKind::SpawnFailed,
+                    CliFailureClass::PollFailed => CliFailureKind::PollFailed,
+                    CliFailureClass::ProviderError => CliFailureKind::ProviderError,
+                    CliFailureClass::EmptyOutput => CliFailureKind::EmptyOutput,
+                    CliFailureClass::MalformedOutput => CliFailureKind::MalformedOutput,
+                    CliFailureClass::MissingAssistantText => CliFailureKind::MissingAssistantText,
+                    CliFailureClass::ValidationRejected => CliFailureKind::ValidationRejected,
+                    CliFailureClass::Cancelled => CliFailureKind::Cancelled,
+                    CliFailureClass::ProcessExit => {
+                        return Err(CliFailureDiagnosticError::MissingFailedProcessExit);
+                    }
+                }
+            }
+        };
+        Ok(Self { kind, detail })
     }
 
     /// Return the kernel [`FailureKind`] implied by this failure class.
     #[inline]
     #[must_use]
     pub const fn reason(&self) -> FailureKind {
-        self.class.failure_kind()
+        self.class().failure_kind()
     }
 
     /// Return the closed [`CliFailureClass`] naming the adapter failure mode.
     #[inline]
     #[must_use]
     pub const fn class(&self) -> CliFailureClass {
-        self.class
+        self.kind.class()
+    }
+
+    /// Return the failed child [`FailedProcessExit`] when failure came from a non-zero exit or signal.
+    #[inline]
+    #[must_use]
+    pub const fn failed_exit(&self) -> Option<FailedProcessExit> {
+        match self.kind {
+            CliFailureKind::ProcessExit(exit) => Some(exit),
+            _ => None,
+        }
     }
 
     /// Return the child [`ProcessExit`] when failure came from a non-zero exit or signal.
     #[inline]
     #[must_use]
-    pub const fn exit(&self) -> Option<ProcessExit> {
-        self.exit
+    pub fn exit(&self) -> Option<ProcessExit> {
+        self.failed_exit().map(FailedProcessExit::into_process_exit)
     }
 
     /// Return the optional bounded [`CliFailureSummary`] detail captured from the failure.
@@ -203,7 +322,7 @@ impl CliFailureDiagnostic {
     pub fn summary(&self) -> &str {
         match &self.detail {
             Some(detail) => detail.as_str(),
-            None => self.class.default_summary(),
+            None => self.class().default_summary(),
         }
     }
 }
@@ -233,19 +352,16 @@ fn make_summary_detail(raw: &str) -> Option<CliFailureSummary> {
     CliFailureSummary::try_new(sanitize_single_line(raw, MAX_FAILURE_SUMMARY_BYTES)).ok()
 }
 
-fn diagnostic_from_process_error(
-    class: CliFailureClass,
-    err: &ProcessError,
-) -> CliFailureDiagnostic {
-    CliFailureDiagnostic::new(class, None, make_summary_detail(&err.to_string()))
+fn diagnostic_from_process_error(kind: CliFailureKind, err: &ProcessError) -> CliFailureDiagnostic {
+    CliFailureDiagnostic::from_kind(kind, make_summary_detail(&err.to_string()))
 }
 
 fn diagnostic_from_poll_error(err: &ProcessError) -> CliFailureDiagnostic {
-    let class = match err {
-        ProcessError::SpawnFailed { .. } => CliFailureClass::SpawnFailed,
-        _ => CliFailureClass::PollFailed,
+    let kind = match err {
+        ProcessError::SpawnFailed { .. } => CliFailureKind::SpawnFailed,
+        _ => CliFailureKind::PollFailed,
     };
-    diagnostic_from_process_error(class, err)
+    diagnostic_from_process_error(kind, err)
 }
 
 #[derive(Debug, Default)]
@@ -294,7 +410,7 @@ fn prepare_cli_job(
         Some(TaskRoute::Cli(route)) => (route.instructions(), route.working_dir()),
         None => {
             if task_router.unrouted_policy() == UnroutedJobPolicy::FailClosed {
-                return Err(CliFailureDiagnostic::new(CliFailureClass::UnroutedJob, None, None));
+                return Err(CliFailureDiagnostic::from_kind(CliFailureKind::UnroutedJob, None));
             }
             (None, None)
         }
@@ -302,7 +418,7 @@ fn prepare_cli_job(
 
     let Ok(prompt) = PromptText::try_new(render_routed_job_prompt(job, catalog_ids, instructions))
     else {
-        return Err(CliFailureDiagnostic::new(CliFailureClass::PromptTooLarge, None, None));
+        return Err(CliFailureDiagnostic::from_kind(CliFailureKind::PromptTooLarge, None));
     };
 
     let mut spec = build_command_spec(config, &prompt);
@@ -326,45 +442,42 @@ fn translate_cli_output(
     job_id: JobId,
     output: &ProcessOutput,
 ) -> (WorkerReport<String>, Option<CliFailureDiagnostic>) {
-    if !output.exit.is_success() {
+    if let Some(failed_exit) = output.exit.into_failed() {
         let excerpt = sanitize_single_line(
             if output.stderr.trim().is_empty() { &output.stdout } else { &output.stderr },
             MAX_OUTPUT_EXCERPT_BYTES,
         );
         let detail = if excerpt.is_empty() {
-            make_summary_detail(&output.exit.to_string())
+            make_summary_detail(&failed_exit.to_string())
         } else {
-            make_summary_detail(&format!("{}: {excerpt}", output.exit))
+            make_summary_detail(&format!("{failed_exit}: {excerpt}"))
         };
-        let diag =
-            CliFailureDiagnostic::new(CliFailureClass::ProcessExit, Some(output.exit), detail);
+        let diag = CliFailureDiagnostic::process_exit(failed_exit, detail);
         return (WorkerReport::Failed { job: job_id, reason: diag.reason() }, Some(diag));
     }
 
     let assistant_text = match extract_cli_assistant_text(provider, &output.stdout) {
         Ok(text) => text,
         Err(CliGatewayError::ProviderReportedError(detail)) => {
-            let diag = CliFailureDiagnostic::new(
-                CliFailureClass::ProviderError,
-                None,
+            let diag = CliFailureDiagnostic::from_kind(
+                CliFailureKind::ProviderError,
                 make_summary_detail(&detail),
             );
             return (WorkerReport::Failed { job: job_id, reason: diag.reason() }, Some(diag));
         }
         Err(CliGatewayError::EmptyOutput) => {
-            let diag = CliFailureDiagnostic::new(CliFailureClass::EmptyOutput, None, None);
+            let diag = CliFailureDiagnostic::from_kind(CliFailureKind::EmptyOutput, None);
             return (WorkerReport::Failed { job: job_id, reason: diag.reason() }, Some(diag));
         }
         Err(CliGatewayError::MalformedProviderOutput(detail)) => {
-            let diag = CliFailureDiagnostic::new(
-                CliFailureClass::MalformedOutput,
-                None,
+            let diag = CliFailureDiagnostic::from_kind(
+                CliFailureKind::MalformedOutput,
                 make_summary_detail(&detail),
             );
             return (WorkerReport::Failed { job: job_id, reason: diag.reason() }, Some(diag));
         }
         Err(CliGatewayError::MissingAssistantText) => {
-            let diag = CliFailureDiagnostic::new(CliFailureClass::MissingAssistantText, None, None);
+            let diag = CliFailureDiagnostic::from_kind(CliFailureKind::MissingAssistantText, None);
             return (WorkerReport::Failed { job: job_id, reason: diag.reason() }, Some(diag));
         }
     };
@@ -381,7 +494,7 @@ fn translate_cli_output(
         ),
         Err(err) => {
             let detail = make_summary_detail(&err.redacted_summary());
-            let diag = CliFailureDiagnostic::new(CliFailureClass::ValidationRejected, None, detail);
+            let diag = CliFailureDiagnostic::from_kind(CliFailureKind::ValidationRejected, detail);
             (WorkerReport::Failed { job: job_id, reason: diag.reason() }, Some(diag))
         }
     }
@@ -511,7 +624,7 @@ impl<R: ProcessRunner> CliWorkerPort<R> {
         let output = match self.runner.run(&spec) {
             Ok(output) => output,
             Err(err) => {
-                let diag = diagnostic_from_process_error(CliFailureClass::SpawnFailed, &err);
+                let diag = diagnostic_from_process_error(CliFailureKind::SpawnFailed, &err);
                 let reason = diag.reason();
                 self.failure_diagnostics.record(job.job_id, diag);
                 return WorkerReport::Failed { job: job.job_id, reason };
@@ -549,7 +662,7 @@ impl<R: ProcessRunner> WorkerPort<String> for CliWorkerPort<R> {
         if self.cancelled.remove(&job.job_id) {
             self.failure_diagnostics.record(
                 job.job_id,
-                CliFailureDiagnostic::new(CliFailureClass::Cancelled, None, None),
+                CliFailureDiagnostic::from_kind(CliFailureKind::Cancelled, None),
             );
             self.reports.push_back(WorkerReport::Failed {
                 job: job.job_id,
@@ -761,7 +874,7 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
                         InFlightCliJob::Process { handle, cancel_state: CancelState::Active }
                     }
                     Err(err) => InFlightCliJob::ImmediateFailure(diagnostic_from_process_error(
-                        CliFailureClass::SpawnFailed,
+                        CliFailureKind::SpawnFailed,
                         &err,
                     )),
                 },
@@ -785,7 +898,7 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
         }
         drop(self.in_flight.remove(&job));
         self.failure_diagnostics
-            .record(job, CliFailureDiagnostic::new(CliFailureClass::Cancelled, None, None));
+            .record(job, CliFailureDiagnostic::from_kind(CliFailureKind::Cancelled, None));
         self.reports.push_back(WorkerReport::CancelAcknowledged { job });
         self.reports.push_back(WorkerReport::Failed { job, reason: FailureKind::Cancelled });
     }
@@ -829,9 +942,8 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
                                 job: job_id,
                                 reason: FailureKind::Cancelled,
                             }),
-                            diagnostic: Some(CliFailureDiagnostic::new(
-                                CliFailureClass::Cancelled,
-                                None,
+                            diagnostic: Some(CliFailureDiagnostic::from_kind(
+                                CliFailureKind::Cancelled,
                                 None,
                             )),
                         });
@@ -1005,13 +1117,66 @@ mod tests {
 
         #[test]
         fn exposes_accessors_and_falls_back_to_default_summary() {
-            let empty_diag = CliFailureDiagnostic::new(CliFailureClass::EmptyOutput, None, None);
-            assert_eq!(empty_diag.class(), CliFailureClass::EmptyOutput);
-            assert_eq!(empty_diag.reason(), FailureKind::ValidationRejected);
-            assert_eq!(empty_diag.exit(), None);
-            assert_eq!(empty_diag.detail(), None);
-            assert_eq!(empty_diag.summary(), CliFailureClass::EmptyOutput.default_summary());
+            let empty_diag =
+                CliFailureDiagnostic::try_new(CliFailureClass::EmptyOutput, None, None);
+            assert!(empty_diag.is_ok());
+            if let Ok(empty_diag) = empty_diag {
+                assert_eq!(empty_diag.class(), CliFailureClass::EmptyOutput);
+                assert_eq!(empty_diag.reason(), FailureKind::ValidationRejected);
+                assert_eq!(empty_diag.exit(), None);
+                assert_eq!(empty_diag.failed_exit(), None);
+                assert_eq!(empty_diag.detail(), None);
+                assert_eq!(empty_diag.summary(), CliFailureClass::EmptyOutput.default_summary());
+            }
 
+            // Contradictory (class, exit) states must be rejected by try_new.
+            assert_eq!(
+                CliFailureDiagnostic::try_new(CliFailureClass::ProcessExit, None, None),
+                Err(super::super::CliFailureDiagnosticError::MissingFailedProcessExit)
+            );
+            assert_eq!(
+                CliFailureDiagnostic::try_new(
+                    CliFailureClass::ProcessExit,
+                    Some(ProcessExit::SUCCESS),
+                    None,
+                ),
+                Err(super::super::CliFailureDiagnosticError::SuccessfulProcessExit)
+            );
+        }
+
+        #[test]
+        fn rejects_contradictory_class_exit_combinations_and_displays_errors() {
+            for class in CliFailureClass::members() {
+                if *class == CliFailureClass::ProcessExit {
+                    continue;
+                }
+                for exit in [
+                    ProcessExit::SUCCESS,
+                    ProcessExit::Exited(ExitCode::const_new::<1>()),
+                    ProcessExit::Signaled,
+                ] {
+                    assert_eq!(
+                        CliFailureDiagnostic::try_new(*class, Some(exit), None),
+                        Err(super::super::CliFailureDiagnosticError::UnexpectedProcessExit(*class))
+                    );
+                }
+                assert!(CliFailureDiagnostic::try_new(*class, None, None).is_ok());
+            }
+            for err in [
+                super::super::CliFailureDiagnosticError::MissingFailedProcessExit,
+                super::super::CliFailureDiagnosticError::SuccessfulProcessExit,
+                super::super::CliFailureDiagnosticError::UnexpectedProcessExit(
+                    CliFailureClass::Cancelled,
+                ),
+            ] {
+                assert_ne!(err.to_string(), "");
+                let dyn_err: &dyn core::error::Error = &err;
+                assert_eq!(dyn_err.to_string(), err.to_string());
+            }
+        }
+
+        #[test]
+        fn validates_summary_lines_and_process_exit_accessors() {
             let detail = CliFailureSummary::try_new("  exit code 2: unknown flag  ".to_owned());
             assert_eq!(
                 detail.as_ref().map(CliFailureSummary::as_str),
@@ -1046,16 +1211,35 @@ mod tests {
             let dyn_single_err: &dyn core::error::Error = &single_err;
             assert_eq!(dyn_single_err.to_string(), single_err.to_string());
             if let Ok(summary) = detail {
-                let diag = CliFailureDiagnostic::new(
+                let diag = CliFailureDiagnostic::try_new(
                     CliFailureClass::ProcessExit,
                     Some(ProcessExit::Exited(ExitCode::const_new::<2>())),
                     Some(summary.clone()),
                 );
-                assert_eq!(diag.class(), CliFailureClass::ProcessExit);
-                assert_eq!(diag.reason(), FailureKind::CapabilityError);
-                assert_eq!(diag.exit(), Some(ProcessExit::Exited(ExitCode::const_new::<2>())));
-                assert_eq!(diag.detail(), Some(&summary));
-                assert_eq!(diag.summary(), "exit code 2: unknown flag");
+                assert!(diag.is_ok());
+                if let Ok(diag) = diag {
+                    assert_eq!(diag.class(), CliFailureClass::ProcessExit);
+                    assert_eq!(diag.reason(), FailureKind::CapabilityError);
+                    assert_eq!(diag.exit(), Some(ProcessExit::Exited(ExitCode::const_new::<2>())));
+                    assert_eq!(
+                        diag.failed_exit(),
+                        Some(crate::runner::FailedProcessExit::Exited(
+                            crate::runner::NonZeroExitCode::const_new::<2>()
+                        ))
+                    );
+                    assert_eq!(diag.detail(), Some(&summary));
+                    assert_eq!(diag.summary(), "exit code 2: unknown flag");
+                }
+                let sig_diag = CliFailureDiagnostic::process_exit(
+                    crate::runner::FailedProcessExit::Signaled,
+                    None,
+                );
+                assert_eq!(sig_diag.class(), CliFailureClass::ProcessExit);
+                assert_eq!(sig_diag.exit(), Some(ProcessExit::Signaled));
+                assert_eq!(
+                    sig_diag.failed_exit(),
+                    Some(crate::runner::FailedProcessExit::Signaled)
+                );
             }
         }
     }
@@ -2463,10 +2647,15 @@ mod proptests {
                 prop_assert_eq!(CliFailureClass::verus_from_index(idx), Some(class));
                 prop_assert!(!class.default_summary().is_empty());
                 prop_assert!(!class.default_summary().contains('\n'));
-                let diag = CliFailureDiagnostic::new(class, None, None);
-                prop_assert_eq!(diag.class(), class);
-                prop_assert_eq!(diag.reason(), class.failure_kind());
-                prop_assert_eq!(diag.summary(), class.default_summary());
+                let exit = (class == CliFailureClass::ProcessExit)
+                    .then_some(ProcessExit::Signaled);
+                let diag = CliFailureDiagnostic::try_new(class, exit, None);
+                prop_assert!(diag.is_ok());
+                if let Ok(diag) = diag {
+                    prop_assert_eq!(diag.class(), class);
+                    prop_assert_eq!(diag.reason(), class.failure_kind());
+                    prop_assert_eq!(diag.summary(), class.default_summary());
+                }
             }
         }
     }
@@ -2476,22 +2665,29 @@ mod proptests {
 
         proptest! {
             #[test]
-            fn preserves_optional_detail_and_exit_for_any_class(
+            fn enforces_exit_invariant_and_preserves_valid_diagnostics(
                 idx in 0usize..CliFailureClass::members().len(),
-                raw_code in prop::option::of(1u8..=255),
+                raw_code in prop::option::of(0u8..=255),
                 raw_detail in prop::option::of("[a-zA-Z0-9 _.:/-]{1,64}"),
             ) {
                 let class = CliFailureClass::members()[idx];
                 let exit = raw_code.and_then(|c| ExitCode::try_new(c).ok()).map(ProcessExit::Exited);
                 let detail = raw_detail.and_then(|s| CliFailureSummary::try_new(s).ok());
-                let diag = CliFailureDiagnostic::new(class, exit, detail.clone());
-                prop_assert_eq!(diag.class(), class);
-                prop_assert_eq!(diag.reason(), class.failure_kind());
-                prop_assert_eq!(diag.exit(), exit);
-                prop_assert_eq!(diag.detail(), detail.as_ref());
-                let expected_summary =
-                    detail.as_ref().map_or(class.default_summary(), CliFailureSummary::as_str);
-                prop_assert_eq!(diag.summary(), expected_summary);
+                let res = CliFailureDiagnostic::try_new(class, exit, detail.clone());
+                let expected_ok = match class {
+                    CliFailureClass::ProcessExit => exit.is_some_and(|e| !e.is_success()),
+                    _ => exit.is_none(),
+                };
+                prop_assert_eq!(res.is_ok(), expected_ok);
+                if let Ok(diag) = res {
+                    prop_assert_eq!(diag.class(), class);
+                    prop_assert_eq!(diag.reason(), class.failure_kind());
+                    prop_assert_eq!(diag.exit(), exit);
+                    prop_assert_eq!(diag.detail(), detail.as_ref());
+                    let expected_summary =
+                        detail.as_ref().map_or(class.default_summary(), CliFailureSummary::as_str);
+                    prop_assert_eq!(diag.summary(), expected_summary);
+                }
             }
         }
     }

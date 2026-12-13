@@ -2030,11 +2030,12 @@ tasks:
                     )
                     .ok()?;
                 let detail = CliFailureSummary::try_new("exit code 2: bad flag".to_owned()).ok()?;
-                let exit_diag = CliFailureDiagnostic::new(
+                let exit_diag = CliFailureDiagnostic::try_new(
                     CliFailureClass::ProcessExit,
                     Some(ProcessExit::Exited(ExitCode::const_new::<2>())),
                     Some(detail),
-                );
+                )
+                .ok()?;
                 let exit_val: Value =
                     serde_json::from_str(&format_fact_progress_ndjson_with_diagnostic(
                         &failed,
@@ -2050,11 +2051,12 @@ tasks:
                 assert_eq!(exit_val["exit_code"], 2);
 
                 // Signaled process exit emits null exit_code with signaled summary.
-                let sig_diag = CliFailureDiagnostic::new(
+                let sig_diag = CliFailureDiagnostic::try_new(
                     CliFailureClass::ProcessExit,
                     Some(ProcessExit::Signaled),
                     None,
-                );
+                )
+                .ok()?;
                 let sig_val: Value =
                     serde_json::from_str(&format_fact_progress_ndjson_with_diagnostic(
                         &failed,
@@ -3388,15 +3390,22 @@ tasks:
                             load_and_compile_plan(&plan_path, PlanFilterMode::Runnable)
                     {
                         let reason = FailureKind::members()[reason_idx];
-                        let diag = class_idx.map(|idx| {
+                        let diag = class_idx.and_then(|idx| {
                             let class = CliFailureClass::members()[idx];
-                            let exit = exit_raw
-                                .and_then(|c| ExitCode::try_new(c).ok())
-                                .map(ProcessExit::Exited);
+                            let exit = if class == CliFailureClass::ProcessExit {
+                                Some(
+                                    exit_raw
+                                        .and_then(|c| ExitCode::try_new(c).ok())
+                                        .filter(|c| c.as_u8() != 0)
+                                        .map_or(ProcessExit::Signaled, ProcessExit::Exited),
+                                )
+                            } else {
+                                None
+                            };
                             let detail = detail_raw
                                 .as_ref()
                                 .and_then(|s| CliFailureSummary::try_new(s.clone()).ok());
-                            CliFailureDiagnostic::new(class, exit, detail)
+                            CliFailureDiagnostic::try_new(class, exit, detail).ok()
                         });
                         let mut log = symbiote_event_log::EventLog::new();
                         if let Ok(accepted) = log.restore_accepted(

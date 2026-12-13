@@ -404,6 +404,64 @@ impl ExitCode {
     }
 }
 
+/// Non-zero child-process exit status code (`1..=255`).
+#[verin::domain(1..=255)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NonZeroExitCode(u8);
+
+impl NonZeroExitCode {
+    /// Return the underlying non-zero `u8` exit code value (`1..=255`).
+    #[inline]
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        *self.as_inner()
+    }
+}
+
+impl From<NonZeroExitCode> for ExitCode {
+    #[inline]
+    fn from(code: NonZeroExitCode) -> Self {
+        Self::try_new(code.as_u8()).unwrap_or(Self::const_new::<1>())
+    }
+}
+
+/// Unsuccessful child-process termination outcome separating non-zero exit codes from signal termination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FailedProcessExit {
+    /// Process exited normally with a non-zero [`NonZeroExitCode`] (`1..=255`).
+    Exited(NonZeroExitCode),
+    /// Process was terminated by an OS signal and produced no exit code.
+    Signaled,
+}
+
+impl FailedProcessExit {
+    /// Widen this failed termination outcome into a [`ProcessExit`].
+    #[inline]
+    #[must_use]
+    pub fn into_process_exit(self) -> ProcessExit {
+        match self {
+            Self::Exited(code) => ProcessExit::Exited(code.into()),
+            Self::Signaled => ProcessExit::Signaled,
+        }
+    }
+
+    /// Return the bounded [`NonZeroExitCode`] when exited normally, or `None` if signaled.
+    #[inline]
+    #[must_use]
+    pub const fn exit_code(self) -> Option<NonZeroExitCode> {
+        match self {
+            Self::Exited(code) => Some(code),
+            Self::Signaled => None,
+        }
+    }
+}
+
+impl fmt::Display for FailedProcessExit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.into_process_exit().fmt(f)
+    }
+}
+
 /// Explicit child-process termination outcome separating normal exit codes from signal termination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProcessExit {
@@ -431,6 +489,19 @@ impl ProcessExit {
         match self {
             Self::Exited(code) => Some(code),
             Self::Signaled => None,
+        }
+    }
+
+    /// Narrow an unsuccessful [`ProcessExit`] into a [`FailedProcessExit`],
+    /// returning `None` for [`ProcessExit::SUCCESS`].
+    #[inline]
+    #[must_use]
+    pub fn into_failed(self) -> Option<FailedProcessExit> {
+        match self {
+            Self::Exited(code) => {
+                NonZeroExitCode::try_new(code.as_u8()).ok().map(FailedProcessExit::Exited)
+            }
+            Self::Signaled => Some(FailedProcessExit::Signaled),
         }
     }
 }
@@ -1194,10 +1265,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        CommandArgs, CommandSpec, CommandStdin, ExitCode, FakeProcessRunner, MAX_COMMAND_ARGS,
-        MAX_COMMAND_STDIN_BYTES, ProcessError, ProcessExit, ProcessOutput, ProcessRunner,
-        ProcessSpawner, ProgramName, SpawnedProcess, StdProcessRunner, ThreadedProcessSpawner,
-        WorkingDir,
+        CommandArgs, CommandSpec, CommandStdin, ExitCode, FailedProcessExit, FakeProcessRunner,
+        MAX_COMMAND_ARGS, MAX_COMMAND_STDIN_BYTES, NonZeroExitCode, ProcessError, ProcessExit,
+        ProcessOutput, ProcessRunner, ProcessSpawner, ProgramName, SpawnedProcess,
+        StdProcessRunner, ThreadedProcessSpawner, WorkingDir,
     };
 
     fn poll_until_done<H: SpawnedProcess>(
@@ -1336,15 +1407,30 @@ mod tests {
         fn distinguishes_success_nonzero_exit_and_signal_termination() {
             assert!(ProcessExit::SUCCESS.is_success());
             assert_eq!(ProcessExit::SUCCESS.exit_code(), Some(ExitCode::SUCCESS));
+            assert_eq!(ProcessExit::SUCCESS.into_failed(), None);
             assert_eq!(ProcessExit::SUCCESS.to_string(), "exit code 0");
+
+            assert!(NonZeroExitCode::try_new(0).is_err());
+            let nz7 = NonZeroExitCode::const_new::<7>();
+            assert_eq!(nz7.as_u8(), 7);
+            assert_eq!(ExitCode::from(nz7), ExitCode::const_new::<7>());
 
             let failed = ProcessExit::Exited(ExitCode::const_new::<7>());
             assert!(!failed.is_success());
             assert_eq!(failed.exit_code().map(ExitCode::as_u8), Some(7));
             assert_eq!(failed.to_string(), "exit code 7");
+            let failed_exit = FailedProcessExit::Exited(nz7);
+            assert_eq!(failed.into_failed(), Some(failed_exit));
+            assert_eq!(failed_exit.exit_code(), Some(nz7));
+            assert_eq!(failed_exit.into_process_exit(), failed);
+            assert_eq!(failed_exit.to_string(), "exit code 7");
 
             assert!(!ProcessExit::Signaled.is_success());
             assert_eq!(ProcessExit::Signaled.exit_code(), None);
+            assert_eq!(ProcessExit::Signaled.into_failed(), Some(FailedProcessExit::Signaled));
+            assert_eq!(FailedProcessExit::Signaled.exit_code(), None);
+            assert_eq!(FailedProcessExit::Signaled.into_process_exit(), ProcessExit::Signaled);
+            assert_eq!(FailedProcessExit::Signaled.to_string(), "terminated by signal");
             assert_eq!(ProcessExit::Signaled.to_string(), "terminated by signal");
         }
     }
