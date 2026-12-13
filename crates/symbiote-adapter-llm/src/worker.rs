@@ -307,30 +307,13 @@ impl HttpStopReason {
             },
         }
     }
-
-    const fn into_exhausted_completion(self, job_id: JobId) -> CompletedHttpJob {
-        match self {
-            // Never fabricate CancelAcknowledged when HTTP cancel could not be confirmed.
-            Self::Cancelled => CompletedHttpJob {
-                report: WorkerReport::Failed { job: job_id, reason: FailureKind::CapabilityError },
-                follow_up: None,
-            },
-            Self::TimedOut => CompletedHttpJob {
-                report: WorkerReport::Failed { job: job_id, reason: FailureKind::TimedOut },
-                follow_up: None,
-            },
-            Self::PollFailure(failure_reason) => CompletedHttpJob {
-                report: WorkerReport::Failed { job: job_id, reason: failure_reason },
-                follow_up: None,
-            },
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LiveExchangeState {
     Running,
     Stopping { reason: HttpStopReason, attempts_remaining: u16 },
+    UnconfirmedStop { reason: HttpStopReason },
 }
 
 #[derive(Debug)]
@@ -351,6 +334,7 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
         match self.state {
             LiveExchangeState::Running => self.poll_running(job_id, now),
             LiveExchangeState::Stopping { .. } => self.poll_stopping(job_id),
+            LiveExchangeState::UnconfirmedStop { .. } => self.poll_unconfirmed_stop(job_id),
         }
     }
 
@@ -407,21 +391,40 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
         }
 
         if let Ok(Some(response)) = self.handle.try_poll() {
-            match *reason {
-                HttpStopReason::Cancelled => Some(CompletedHttpJob {
-                    report: translate_http_response(job_id, &response),
-                    follow_up: None,
-                }),
-                HttpStopReason::TimedOut | HttpStopReason::PollFailure(_) => {
-                    Some(reason.into_confirmed_completion(job_id))
-                }
-            }
-        } else {
-            *attempts_remaining = attempts_remaining.saturating_sub(1);
-            if *attempts_remaining == 0 {
-                Some(reason.into_exhausted_completion(job_id))
-            } else {
-                None
+            return Some(Self::complete_after_confirmed_exit(job_id, *reason, &response));
+        }
+
+        *attempts_remaining = attempts_remaining.saturating_sub(1);
+        if *attempts_remaining == 0 {
+            let parked_reason = *reason;
+            self.state = LiveExchangeState::UnconfirmedStop { reason: parked_reason };
+        }
+        None
+    }
+
+    fn poll_unconfirmed_stop(&mut self, job_id: JobId) -> Option<CompletedHttpJob> {
+        let LiveExchangeState::UnconfirmedStop { reason } = self.state else {
+            return None;
+        };
+
+        if let Ok(Some(response)) = self.handle.try_poll() {
+            return Some(Self::complete_after_confirmed_exit(job_id, reason, &response));
+        }
+        None
+    }
+
+    fn complete_after_confirmed_exit(
+        job_id: JobId,
+        reason: HttpStopReason,
+        response: &HttpResponse,
+    ) -> CompletedHttpJob {
+        match reason {
+            HttpStopReason::Cancelled => CompletedHttpJob {
+                report: translate_http_response(job_id, response),
+                follow_up: None,
+            },
+            HttpStopReason::TimedOut | HttpStopReason::PollFailure(_) => {
+                reason.into_confirmed_completion(job_id)
             }
         }
     }
@@ -449,7 +452,9 @@ enum InFlightHttpJob<H> {
 /// `Failed(Cancelled)`, and when cancellation fails it keeps the job tracked
 /// in flight without fabricating cancellation reports and retries
 /// [`SpawnedHttpRequest::cancel`] up to a bounded retry ceiling on subsequent
-/// [`WorkerPort::poll_report`] calls.
+/// [`WorkerPort::poll_report`] calls. If cancellation still cannot be confirmed
+/// after the retry ceiling, the handle remains retained in flight so scheduler
+/// capacity is never released until exchange termination is confirmed.
 #[derive(Debug)]
 pub struct ConcurrentOpenResponsesWorkerPort<S: HttpTransportSpawner, C = SystemClock> {
     config: OpenResponsesConfig,
@@ -602,7 +607,8 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
                 LiveExchangeState::Stopping {
                     reason: HttpStopReason::PollFailure(_) | HttpStopReason::TimedOut,
                     ..
-                } => return,
+                }
+                | LiveExchangeState::UnconfirmedStop { .. } => return,
                 LiveExchangeState::Stopping { reason: HttpStopReason::Cancelled, .. } => {
                     if live.handle.cancel().is_err() {
                         return;
@@ -1960,16 +1966,45 @@ mod tests {
 
         #[test]
         fn stopping_state_cancel_retries_are_bounded_and_never_fabricate_cancel_ack() {
-            let checked = sample_config(false).map(|cfg| {
-                let cancelled = Arc::new(AtomicBool::new(false));
-                let mut handle = ScriptedHttpHandle::new(None, Arc::clone(&cancelled));
-                for _ in 0..usize::from(MAX_STOPPING_CANCEL_ATTEMPTS) + 4 {
-                    handle
-                        .cancel_results
-                        .push_back(Err(TransportError::IoFailed("refused".to_owned())));
+            #[derive(Clone)]
+            struct CountingRefuseCancelHandle {
+                cancel_calls: Arc<std::sync::atomic::AtomicUsize>,
+                released: Arc<AtomicBool>,
+            }
+            impl SpawnedHttpRequest for CountingRefuseCancelHandle {
+                fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+                    if self.released.load(AtomicOrdering::Acquire) {
+                        Ok(Some(HttpResponse {
+                            status_code: HttpStatusCode::const_new::<503>(),
+                            body: String::new(),
+                        }))
+                    } else {
+                        Ok(None)
+                    }
                 }
-                let mut spawner = ScriptedHttpSpawner::default();
-                spawner.next.push_back(Ok(handle));
+                fn cancel(&mut self) -> Result<(), TransportError> {
+                    let _ = self.cancel_calls.fetch_add(1, AtomicOrdering::AcqRel);
+                    Err(TransportError::IoFailed("refused".to_owned()))
+                }
+            }
+            struct CountingRefuseSpawner(Option<CountingRefuseCancelHandle>);
+            impl HttpTransportSpawner for CountingRefuseSpawner {
+                type Handle = CountingRefuseCancelHandle;
+                fn spawn_post_json(
+                    &mut self,
+                    _: &HttpRequest,
+                ) -> Result<Self::Handle, TransportError> {
+                    self.0.take().ok_or_else(|| TransportError::IoFailed("empty".to_owned()))
+                }
+            }
+
+            let checked = sample_config(false).map(|cfg| {
+                let cancel_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let released = Arc::new(AtomicBool::new(false));
+                let spawner = CountingRefuseSpawner(Some(CountingRefuseCancelHandle {
+                    cancel_calls: Arc::clone(&cancel_calls),
+                    released: Arc::clone(&released),
+                }));
                 let mut port = ConcurrentOpenResponsesWorkerPort::new(cfg, spawner, Vec::new());
 
                 let job = JobId::const_new::<1>();
@@ -1980,18 +2015,43 @@ mod tests {
                 assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
 
                 port.send_cancel(job);
-                for _ in 1..MAX_STOPPING_CANCEL_ATTEMPTS {
+                assert_eq!(cancel_calls.load(AtomicOrdering::Acquire), 1);
+
+                // Exhaust all MAX_STOPPING_CANCEL_ATTEMPTS retries plus extra polls:
+                // cancel() stops retrying and ownership/capacity stays held.
+                for _ in 0..usize::from(MAX_STOPPING_CANCEL_ATTEMPTS) + 8 {
                     assert_eq!(port.poll_report(), None);
                     assert_eq!(port.in_flight_count(), 1);
+                    assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
+                    assert_eq!(
+                        port.retention_state(),
+                        symbiote_runtime::WorkerRetentionState::RetainingWork
+                    );
                 }
-                // Repeated send_cancel while Stopping must not reset attempts_remaining.
+                assert_eq!(
+                    cancel_calls.load(AtomicOrdering::Acquire),
+                    1 + usize::from(MAX_STOPPING_CANCEL_ATTEMPTS)
+                );
+
+                // Once parked in UnconfirmedStop, send_cancel does not retry cancel().
                 port.send_cancel(job);
+                assert_eq!(
+                    cancel_calls.load(AtomicOrdering::Acquire),
+                    1 + usize::from(MAX_STOPPING_CANCEL_ATTEMPTS)
+                );
+                assert_eq!(port.in_flight_count(), 1);
+
+                // Once the exchange finally terminates, poll_report emits the confirmed
+                // terminal failure (never CancelAcknowledged) and releases capacity.
+                released.store(true, AtomicOrdering::Release);
                 assert_eq!(
                     port.poll_report(),
                     Some(WorkerReport::Failed { job, reason: FailureKind::CapabilityError })
                 );
                 assert_eq!(port.poll_report(), None);
                 assert_eq!(port.in_flight_count(), 0);
+                assert_eq!(port.job_ownership(job), WorkerJobOwnership::Unknown);
+                assert_eq!(port.retention_state(), symbiote_runtime::WorkerRetentionState::Clean);
             });
             assert_eq!(checked, Some(()));
         }

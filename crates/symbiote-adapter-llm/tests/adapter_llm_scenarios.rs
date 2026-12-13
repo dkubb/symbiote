@@ -1034,3 +1034,99 @@ fn recover_rejects_retained_llm_worker_from_another_session() {
     })();
     assert_eq!(checked, Some(()));
 }
+
+#[test]
+fn failed_cancel_and_failed_poll_do_not_admit_another_http_job() {
+    #[derive(Clone, Default)]
+    struct RefusesCancel {
+        live: Arc<AtomicUsize>,
+        stops: Arc<AtomicUsize>,
+        poll_error: bool,
+    }
+
+    impl HttpTransportSpawner for RefusesCancel {
+        type Handle = Self;
+
+        fn spawn_post_json(&mut self, request: &HttpRequest) -> Result<Self, TransportError> {
+            if request.body.as_str().contains("CapabilityId: 1\\n") {
+                return Ok(Self { live: Arc::new(AtomicUsize::new(0)), ..Self::default() });
+            }
+            let _ = self.live.fetch_add(1, Ordering::SeqCst);
+            Ok(self.clone())
+        }
+    }
+
+    impl SpawnedHttpRequest for RefusesCancel {
+        fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+            if self.live.load(Ordering::SeqCst) == 0 {
+                return Ok(Some(HttpResponse {
+                    status_code: HttpStatusCode::OK,
+                    body: completed_response_json(r#"{"outcome":1,"context_delta":[]}"#),
+                }));
+            }
+            if self.poll_error && self.stops.load(Ordering::SeqCst) > 0 {
+                return Err(TransportError::IoFailed("poll unavailable".to_owned()));
+            }
+            Ok(None)
+        }
+
+        fn cancel(&mut self) -> Result<(), TransportError> {
+            let _ = self.stops.fetch_add(1, Ordering::SeqCst);
+            Err(TransportError::IoFailed("cancel refused".to_owned()))
+        }
+    }
+
+    let fork = CapabilityId::const_new::<1>();
+    let guard = GuardTag::const_new::<1>();
+    let first = JobId::const_new::<2>();
+    let second = JobId::const_new::<3>();
+
+    for poll_error in [false, true] {
+        let stub = RefusesCancel { poll_error, ..RefusesCancel::default() };
+        let checked = default_config()
+            .zip(
+                fan_out_join(
+                    fork,
+                    vec![CapabilityId::const_new::<2>(), CapabilityId::const_new::<3>()],
+                    CapabilityId::const_new::<4>(),
+                )
+                .ok(),
+            )
+            .map(|(cfg, flow)| {
+                let worker = ConcurrentOpenResponsesWorkerPort::new(cfg, stub.clone(), Vec::new());
+                let mut coord = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::new(),
+                    worker,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::new(),
+                );
+                assert!(
+                    coord
+                        .start_session(SessionId::const_new::<1>(), flow, Context::empty(), guard)
+                        .is_ok()
+                );
+                for _ in 0..20 {
+                    if matches!(coord.tick(), Ok(TickOutcome::Blocked(_))) {
+                        break;
+                    }
+                }
+                assert_eq!(coord.view().job(first).map(|j| j.phase), Some(JobPhase::Running));
+                assert_eq!(coord.view().job(second).map(|j| j.phase), Some(JobPhase::Created));
+                assert_eq!(stub.live.load(Ordering::SeqCst), 1);
+
+                assert!(coord.request_cancel(first).is_ok());
+                for _ in 0..24 {
+                    assert!(matches!(coord.tick(), Ok(TickOutcome::Blocked(_))));
+                }
+                assert_eq!(stub.live.load(Ordering::SeqCst), 1, "capacity is one");
+                assert_eq!(coord.view().job(first).map(|j| j.phase), Some(JobPhase::Running));
+                assert_eq!(coord.view().job(second).map(|j| j.phase), Some(JobPhase::Created));
+                assert_eq!(coord.view().admission_count(), 1);
+                assert_eq!(coord.worker().in_flight_count(), 1);
+                assert_eq!(stub.stops.load(Ordering::SeqCst), 17);
+            });
+        assert_eq!(checked, Some(()));
+    }
+}
