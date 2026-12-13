@@ -433,6 +433,9 @@ pub fn arb_plan_filter() -> impl Strategy<Value = PlanFilter> {
     prop_oneof![Just(PlanFilter::All), Just(PlanFilter::Runnable), Just(PlanFilter::PendingOnly),]
 }
 
+#[cfg(any(test, feature = "proptest"))]
+const TASK_METADATA_FLAG_COMBINATIONS: u8 = 16;
+
 /// Reusable `proptest` strategy constructing valid acyclic [`TaskGraph`] DAGs
 /// with `1..=max_tasks` tasks (clamped to `1..=32`), randomized forward-only
 /// dependencies, statuses, and optional metadata fields.
@@ -444,7 +447,7 @@ pub fn arb_task_graph(max_tasks: usize) -> impl Strategy<Value = TaskGraph> {
         (
             prop::collection::vec(arb_task_status(), n),
             prop::collection::vec(any::<bool>(), edge_slots),
-            prop::collection::vec(0u8..8u8, n),
+            prop::collection::vec(0u8..TASK_METADATA_FLAG_COMBINATIONS, n),
             any::<bool>(),
         )
             .prop_filter_map(
@@ -491,13 +494,15 @@ fn build_proptest_task_graph(
         {
             task = task.with_git_branch(branch);
         }
-        if flags & 4 != 0 {
-            if let Ok(wt) = TaskWorktreePath::from_str(&format!("worktrees/task-{i:02}")) {
-                task = task.with_git_worktree_path(wt);
-            }
-            if let Ok(assignee) = TaskAssignee::from_str(&format!("agent-{i}")) {
-                task = task.with_assignee(assignee);
-            }
+        if flags & 4 != 0
+            && let Ok(wt) = TaskWorktreePath::from_str(&format!("worktrees/task-{i:02}"))
+        {
+            task = task.with_git_worktree_path(wt);
+        }
+        if flags & 8 != 0
+            && let Ok(assignee) = TaskAssignee::from_str(&format!("agent-{i}"))
+        {
+            task = task.with_assignee(assignee);
         }
         tasks.push(task);
     }
@@ -754,6 +759,76 @@ mod tests {
             let pending = g.filter(PlanFilter::PendingOnly);
             let pend_ids: Vec<&str> = pending.tasks().iter().map(|t| t.id().as_str()).collect();
             assert_eq!(pend_ids, vec!["T-PEND-OK"]);
+            Ok(())
+        }
+    }
+
+    mod arb_task_graph {
+        use alloc::collections::BTreeSet;
+        use proptest::strategy::{Strategy as _, ValueTree as _};
+        use proptest::test_runner::TestRunner;
+
+        use super::*;
+
+        fn metadata_mask(task: &PlanTask) -> u8 {
+            u8::from(task.description().is_some())
+                | (u8::from(task.git_branch().is_some()) << 1)
+                | (u8::from(task.git_worktree_path().is_some()) << 2)
+                | (u8::from(task.assignee().is_some()) << 3)
+        }
+
+        #[test]
+        fn reaches_all_sixteen_legal_one_task_metadata_combinations() -> TestResult {
+            let mut legal = BTreeSet::new();
+            for flag in 0..16u8 {
+                let mut task =
+                    PlanTask::new(id("T-00")?, TaskTitle::from_str("Test")?, TaskStatus::Pending);
+                if flag & 1 != 0 {
+                    task = task.with_description(TaskDescription::from_str("desc")?);
+                }
+                if flag & 2 != 0 {
+                    task = task.with_git_branch(TaskBranch::from_str("branch")?);
+                }
+                if flag & 4 != 0 {
+                    task = task.with_git_worktree_path(TaskWorktreePath::from_str("path")?);
+                }
+                if flag & 8 != 0 {
+                    task = task.with_assignee(TaskAssignee::from_str("worker")?);
+                }
+                let graph = TaskGraph::try_new(vec![task])?;
+                legal.insert(metadata_mask(&graph.tasks()[0]));
+            }
+            assert_eq!(legal.len(), 16);
+
+            let mut supported = BTreeSet::new();
+            for flag in 0..super::super::TASK_METADATA_FLAG_COMBINATIONS {
+                for reversed in [false, true] {
+                    let graph = super::super::build_proptest_task_graph(
+                        &[TaskStatus::Pending],
+                        &[],
+                        &[flag],
+                        reversed,
+                    )
+                    .ok_or("one-task generator must produce a valid TaskGraph")?;
+                    supported.insert(metadata_mask(&graph.tasks()[0]));
+                }
+            }
+            assert_eq!(supported, legal);
+
+            let strategy = super::super::arb_task_graph(1);
+            let mut runner = TestRunner::deterministic();
+            let mut sampled = BTreeSet::new();
+            for _ in 0..512 {
+                let graph = strategy
+                    .new_tree(&mut runner)
+                    .map_err(|reason| format!("failed to sample arb_task_graph: {reason}"))?
+                    .current();
+                sampled.insert(metadata_mask(&graph.tasks()[0]));
+                if sampled.len() == 16 {
+                    break;
+                }
+            }
+            assert_eq!(sampled, legal);
             Ok(())
         }
     }
