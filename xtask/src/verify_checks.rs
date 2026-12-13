@@ -2834,13 +2834,74 @@ fn split_yaml_comment(line: &str) -> (&str, Option<&str>) {
     (line, None)
 }
 
-fn strip_yaml_quotes(raw: &str) -> &str {
+fn parse_hex_escape(chars: &mut std::str::Chars<'_>, digits: usize) -> Option<char> {
+    let mut hex = String::with_capacity(digits);
+    for _ in 0..digits {
+        hex.push(chars.next()?);
+    }
+    u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
+}
+
+fn decode_yaml_double_quoted(inner: &str) -> String {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        let Some(esc) = chars.next() else {
+            out.push('\\');
+            break;
+        };
+        match esc {
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            '/' => out.push('/'),
+            '0' => out.push('\0'),
+            'a' => out.push('\u{0007}'),
+            'b' => out.push('\u{0008}'),
+            't' | '\t' => out.push('\t'),
+            'n' => out.push('\n'),
+            'v' => out.push('\u{000B}'),
+            'f' => out.push('\u{000C}'),
+            'r' => out.push('\r'),
+            'e' => out.push('\u{001B}'),
+            ' ' => out.push(' '),
+            'N' => out.push('\u{0085}'),
+            '_' => out.push('\u{00A0}'),
+            'L' => out.push('\u{2028}'),
+            'P' => out.push('\u{2029}'),
+            'x' => {
+                if let Some(decoded) = parse_hex_escape(&mut chars, 2) {
+                    out.push(decoded);
+                }
+            }
+            'u' => {
+                if let Some(decoded) = parse_hex_escape(&mut chars, 4) {
+                    out.push(decoded);
+                }
+            }
+            'U' => {
+                if let Some(decoded) = parse_hex_escape(&mut chars, 8) {
+                    out.push(decoded);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn decode_yaml_scalar(raw: &str) -> String {
     let trimmed = raw.trim();
-    trimmed
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-        .unwrap_or(trimmed)
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return decode_yaml_double_quoted(inner);
+    }
+    if let Some(inner) = trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return inner.replace("''", "'");
+    }
+    trimmed.to_owned()
 }
 
 fn strip_yaml_seq_dash_with_indent(raw: &str) -> (usize, &str) {
@@ -2858,7 +2919,7 @@ fn strip_yaml_seq_dash_with_indent(raw: &str) -> (usize, &str) {
     (col, cur.trim_end())
 }
 
-fn split_yaml_key_value(entry: &str) -> Option<(&str, &str)> {
+fn split_yaml_key_value(entry: &str) -> Option<(String, &str)> {
     let bytes = entry.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
@@ -2891,7 +2952,8 @@ fn split_yaml_key_value(entry: &str) -> Option<(&str, &str)> {
                 let is_mapping_colon =
                     next.is_none_or(|n| n.is_ascii_whitespace()) || key_was_quoted;
                 if is_mapping_colon {
-                    let key = strip_yaml_quotes(&entry[..idx]).trim();
+                    let key = decode_yaml_scalar(&entry[..idx]);
+                    let key = key.trim().to_owned();
                     let val = entry[idx + 1..].trim();
                     return (!key.is_empty()).then_some((key, val));
                 }
@@ -2992,7 +3054,8 @@ fn validate_uses_pin(
     raw_value: &str,
     comment_part: Option<&str>,
 ) -> Option<String> {
-    let value = strip_yaml_quotes(raw_value).trim();
+    let decoded = decode_yaml_scalar(raw_value);
+    let value = decoded.trim();
     if value.starts_with("./") {
         return None;
     }
@@ -3010,12 +3073,16 @@ fn validate_uses_pin(
     None
 }
 
-fn check_flow_value_uses(
+fn check_flow_value(
     line_no: usize,
     raw_value: &str,
     comment_part: Option<&str>,
+    skip_latest: bool,
 ) -> Option<String> {
     let trimmed = raw_value.trim().trim_end_matches(',').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
     if let Some(map_body) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
         for entry in split_yaml_flow_entries(map_body) {
             if let Some((key, val)) = split_yaml_key_value(entry.trim()) {
@@ -3024,17 +3091,25 @@ fn check_flow_value_uses(
                 {
                     return Some(err);
                 }
-                if let Some(err) = check_flow_value_uses(line_no, val, comment_part) {
+                let entry_skip_latest = skip_latest || matches!(key.as_str(), "name" | "run");
+                if let Some(err) = check_flow_value(line_no, val, comment_part, entry_skip_latest) {
                     return Some(err);
                 }
             }
         }
-    } else if let Some(seq_body) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return None;
+    }
+    if let Some(seq_body) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         for item in split_yaml_flow_entries(seq_body) {
-            if let Some(err) = check_flow_value_uses(line_no, item, comment_part) {
+            if let Some(err) = check_flow_value(line_no, item, comment_part, skip_latest) {
                 return Some(err);
             }
         }
+        return None;
+    }
+    if !skip_latest {
+        let decoded = decode_yaml_scalar(trimmed);
+        return find_latest_tag_violation(line_no, &decoded);
     }
     None
 }
@@ -3100,32 +3175,33 @@ fn find_workflow_pinning_violation(workflow_yaml: &str) -> Option<String> {
         }
 
         let (code_part, comment_part) = split_yaml_comment(raw_line);
-        let code_trimmed = code_part.trim();
         let (item_indent, item_trimmed) = strip_yaml_seq_dash_with_indent(code_part);
 
         if item_trimmed.starts_with('{') || item_trimmed.starts_with('[') {
-            if let Some(err) = check_flow_value_uses(line_no, item_trimmed, comment_part) {
+            if let Some(err) = check_flow_value(line_no, item_trimmed, comment_part, false) {
                 return Some(err);
             }
         } else if let Some((key, val)) = split_yaml_key_value(item_trimmed) {
+            let skip_latest = matches!(key.as_str(), "run" | "name");
             if is_yaml_block_scalar_indicator(val) {
                 let uses_capture =
                     (key == "uses").then(|| (line_no, comment_part.map(str::to_owned), Vec::new()));
                 block_scalar = Some(YamlBlockScalar {
                     parent_indent: item_indent,
-                    skip_body: key == "run",
+                    skip_body: skip_latest,
                     uses_capture,
                 });
             } else if key == "uses" {
                 if let Some(err) = validate_uses_pin(line_no, val, comment_part) {
                     return Some(err);
                 }
-            } else if let Some(err) = check_flow_value_uses(line_no, val, comment_part) {
+                if let Some(err) = check_flow_value(line_no, val, comment_part, false) {
+                    return Some(err);
+                }
+            } else if let Some(err) = check_flow_value(line_no, val, comment_part, skip_latest) {
                 return Some(err);
             }
-        }
-
-        if let Some(err) = find_latest_tag_violation(line_no, code_trimmed) {
+        } else if let Some(err) = check_flow_value(line_no, item_trimmed, comment_part, false) {
             return Some(err);
         }
     }
@@ -4691,5 +4767,58 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 ";
         assert_eq!(super::find_workflow_pinning_violation(folded_name_before_valid_uses), None);
+    }
+
+    #[test]
+    fn workflow_pinning_ratchet_decodes_yaml_escapes_and_allows_latest_in_name_fields() {
+        let allowed_name_mentions = "\
+name: Guard against rust:latest and ubuntu-latest
+jobs:
+  ci:
+    name: Reject rust:latest images
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify rust:latest is rejected
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: >-
+          Check rust:latest and ubuntu-latest rejection
+        run: echo \"rust:latest\"
+      - { name: \"Flow name mentioning rust:latest\", uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 } # v7.0.1
+";
+        assert_eq!(super::find_workflow_pinning_violation(allowed_name_mentions), None);
+
+        for (label, bad_yaml, expected) in [
+            (
+                "hex-escaped container latest",
+                "jobs:\n  ci:\n    runs-on: ubuntu-24.04\n    container: \"rust:\\x6catest\"\n",
+                "latest",
+            ),
+            (
+                "unicode-escaped runs-on latest",
+                "jobs:\n  ci:\n    runs-on: \"ubuntu-\\u006catest\"\n",
+                "latest",
+            ),
+            (
+                "hex-escaped flow container image",
+                "jobs:\n  ci:\n    runs-on: ubuntu-24.04\n    container: { image: \"rust:\\x6catest\" }\n",
+                "latest",
+            ),
+            (
+                "hex-escaped matrix runner list",
+                "jobs:\n  ci:\n    strategy:\n      matrix:\n        os: [ubuntu-24.04, \"macos-\\x6catest\"]\n    runs-on: ${{ matrix.os }}\n",
+                "latest",
+            ),
+            (
+                "hex-escaped uses key and value",
+                "jobs:\n  ci:\n    runs-on: ubuntu-24.04\n    steps:\n      - \"\\x75ses\": \"actions/checkout\\x40v4\"\n",
+                "40-character commit SHA",
+            ),
+        ] {
+            let violation = super::find_workflow_pinning_violation(bad_yaml);
+            assert!(
+                violation.as_ref().is_some_and(|msg| msg.contains(expected)),
+                "case `{label}` expected violation containing `{expected}`, got: {violation:?}"
+            );
+        }
     }
 }
