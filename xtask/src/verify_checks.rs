@@ -3168,15 +3168,31 @@ fn is_yaml_block_scalar_indicator(rhs: &str) -> bool {
     rest.bytes().all(|b| matches!(b, b'+' | b'-') || b.is_ascii_digit())
 }
 
-fn is_valid_semver_dotted_ids(part: &str) -> bool {
+fn is_valid_semver_numeric_id(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg.bytes().all(|b| b.is_ascii_digit())
+        && (seg.len() == 1 || !seg.starts_with('0'))
+}
+
+fn is_valid_semver_dotted_ids(part: &str, reject_numeric_leading_zeros: bool) -> bool {
     !part.is_empty()
         && part.split('.').all(|seg| {
             !seg.is_empty()
                 && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
                 && seg.bytes().any(|b| b.is_ascii_alphanumeric())
+                && (!reject_numeric_leading_zeros
+                    || !seg.bytes().all(|b| b.is_ascii_digit())
+                    || seg.len() == 1
+                    || !seg.starts_with('0'))
         })
 }
 
+/// Validates a trailing `# v<version>` comment on a pinned GitHub Action `uses:`.
+///
+/// Accepts strict `vX.Y.Z` `SemVer` (with optional prerelease and build metadata) as well
+/// as major-only `vX` and major.minor `vX.Y` tags used by upstream actions that do not
+/// publish patch tags (such as `dtolnay/rust-toolchain` `# v1`). Rejects leading zeros
+/// in core and numeric prerelease identifiers per `SemVer` 2.0.0.
 fn is_version_comment(comment: &str) -> bool {
     let Some(first) = comment.split_whitespace().next() else {
         return false;
@@ -3193,12 +3209,13 @@ fn is_version_comment(comment: &str) -> bool {
         None => (without_build, None),
     };
     let core_parts: Vec<&str> = core.split('.').collect();
-    let core_valid = (1..=3).contains(&core_parts.len())
-        && core_parts
-            .iter()
-            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
-    let prerelease_valid = prerelease.is_none_or(is_valid_semver_dotted_ids);
-    let build_valid = build.is_none_or(is_valid_semver_dotted_ids);
+    let has_suffix = prerelease.is_some() || build.is_some();
+    let core_len_valid =
+        if has_suffix { core_parts.len() == 3 } else { (1..=3).contains(&core_parts.len()) };
+    let core_valid =
+        core_len_valid && core_parts.iter().all(|part| is_valid_semver_numeric_id(part));
+    let prerelease_valid = prerelease.is_none_or(|p| is_valid_semver_dotted_ids(p, true));
+    let build_valid = build.is_none_or(|b| is_valid_semver_dotted_ids(b, false));
     core_valid && prerelease_valid && build_valid
 }
 
@@ -5200,9 +5217,32 @@ jobs:
 
     #[test]
     fn workflow_pinning_ratchet_tightens_version_comment_validation() {
-        for bad_comment in
-            ["v1.2.3.4", "v1.2.3-..", "v1.2.3-rc.", "v1.2.3+a+b", "v1.2.3---", "v1.2.3-"]
-        {
+        for ok_comment in ["v0.1.0", "v1", "v1.2", "v1.2.3-0a", "v1.2.3-rc.0+001"] {
+            let yaml = format!(
+                "jobs:\n  ci:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # {ok_comment}\n"
+            );
+            assert_eq!(
+                super::find_workflow_pinning_violation(&yaml),
+                None,
+                "expected valid version comment `{ok_comment}` to pass"
+            );
+        }
+
+        for bad_comment in [
+            "v1.2.3.4",
+            "v1.2.3-..",
+            "v1.2.3-rc.",
+            "v1.2.3+a+b",
+            "v1.2.3---",
+            "v1.2.3-",
+            "v01.2.3",
+            "v1.02.3",
+            "v1.2.03",
+            "v00",
+            "v1.2.3-rc.01",
+            "v1.2.3-01",
+            "v1-rc.1",
+        ] {
             let yaml = format!(
                 "jobs:\n  ci:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # {bad_comment}\n"
             );
