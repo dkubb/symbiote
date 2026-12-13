@@ -2579,22 +2579,73 @@ fn source_uses_verin_macros(source: &str) -> Result<bool, String> {
 /// identity.
 pub(crate) fn check_generic_json_schema_id(repo_root: &Path) -> Result<(), String> {
     for root in ["crates", "apps"] {
+        let root_dir = repo_root.join(root);
         let mut files = Vec::new();
-        collect_files(&repo_root.join(root), &mut files)?;
+        collect_files(&root_dir, &mut files)?;
         files.sort();
-        for file in files {
-            if file.extension().and_then(|e| e.to_str()) != Some("rs") {
+        let rs_files: Vec<PathBuf> = files
+            .into_iter()
+            .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("rs"))
+            .collect();
+
+        let mut ordered = Vec::new();
+        for file in &rs_files {
+            if matches!(file.file_name().and_then(|n| n.to_str()), Some("lib.rs" | "main.rs")) {
+                ordered.push(file.clone());
+            }
+        }
+        for file in rs_files {
+            if !ordered.contains(&file) {
+                ordered.push(file);
+            }
+        }
+
+        let mut visited_files = BTreeSet::new();
+        for entry_file in ordered {
+            let canonical = fs::canonicalize(&entry_file).unwrap_or_else(|_| entry_file.clone());
+            if !visited_files.insert(canonical) {
                 continue;
             }
-            let content = fs::read_to_string(&file)
-                .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
-            if let Some(line) = find_generic_json_schema_impl_missing_schema_id(&content)
-                .map_err(|err| format!("failed to parse `{}`: {err}", file.display()))?
-            {
+            let content = fs::read_to_string(&entry_file)
+                .map_err(|err| format!("failed to read `{}`: {err}", entry_file.display()))?;
+            let parsed = syn::parse_file(&content)
+                .map_err(|err| format!("failed to parse `{}`: {err}", entry_file.display()))?;
+            let mut graph = JsonSchemaScopeGraph {
+                nodes: vec![JsonSchemaModuleNode {
+                    parent: None,
+                    bindings: Vec::new(),
+                    scope: JsonSchemaNs::with_root_schemars(),
+                    exports: JsonSchemaNs::default(),
+                    inline_children: BTreeMap::new(),
+                }],
+            };
+            let (path_dir, submod_dir) = module_search_dirs(&entry_file, false);
+            let mut loaded = Vec::new();
+            load_json_schema_module_files(
+                &mut graph,
+                0,
+                &parsed.items,
+                &path_dir,
+                &submod_dir,
+                &mut visited_files,
+                &mut loaded,
+            )?;
+            graph.solve_fixpoint();
+            let root_env = JsonSchemaEnv { graph: &graph, mod_id: 0 };
+            if let Some(line) = find_missing_schema_id_in_items(&parsed.items, root_env) {
                 return Err(format!(
                     "generic `JsonSchema` impl missing unconditional `fn schema_id` in `{}:{line}`",
-                    file.display(),
+                    entry_file.display(),
                 ));
+            }
+            for (child_id, child_path, child_file) in &loaded {
+                let child_env = JsonSchemaEnv { graph: &graph, mod_id: *child_id };
+                if let Some(line) = find_missing_schema_id_in_items(&child_file.items, child_env) {
+                    return Err(format!(
+                        "generic `JsonSchema` impl missing unconditional `fn schema_id` in `{}:{line}`",
+                        child_path.display(),
+                    ));
+                }
             }
         }
     }
@@ -2654,6 +2705,7 @@ struct JsonSchemaScopeGraph {
 }
 
 impl JsonSchemaScopeGraph {
+    #[cfg(test)]
     fn from_items(items: &[syn::Item]) -> Self {
         let mut graph = Self {
             nodes: vec![JsonSchemaModuleNode {
@@ -2785,6 +2837,11 @@ impl JsonSchemaScopeGraph {
         if !binding.leading_colon {
             if let ["crate", rest @ ..] = segs.as_slice() {
                 self.eval_from_nodes(mod_id, BTreeSet::from([0]), rest, local_name, &mut delta);
+                if matches!(rest, [.., "JsonSchema"])
+                    && let Some(alias) = local_name
+                {
+                    delta.traits.insert(alias.to_owned());
+                }
                 return delta;
             }
             let super_count = segs.iter().take_while(|&&seg| seg == "super").count();
@@ -2798,12 +2855,22 @@ impl JsonSchemaScopeGraph {
                         &mut delta,
                     );
                 }
+                if matches!(&segs[super_count..], [.., "JsonSchema"])
+                    && let Some(alias) = local_name
+                {
+                    delta.traits.insert(alias.to_owned());
+                }
                 return delta;
             }
             if let [head, rest @ ..] = segs.as_slice()
                 && let Some(targets) = self.nodes[mod_id].scope.mod_edges.get(*head)
             {
                 self.eval_from_nodes(mod_id, targets.clone(), rest, local_name, &mut delta);
+                if matches!(rest, [.., "JsonSchema"])
+                    && let Some(alias) = local_name
+                {
+                    delta.traits.insert(alias.to_owned());
+                }
                 return delta;
             }
         }
@@ -3519,6 +3586,87 @@ fn find_missing_schema_id_in_block(
     None
 }
 
+fn load_json_schema_module_files(
+    graph: &mut JsonSchemaScopeGraph,
+    mod_id: usize,
+    items: &[syn::Item],
+    path_attr_dir: &Path,
+    submod_dir: &Path,
+    visited_files: &mut BTreeSet<PathBuf>,
+    loaded: &mut Vec<(usize, PathBuf, syn::File)>,
+) -> Result<(), String> {
+    let bindings = collect_item_use_bindings(items.iter());
+    graph.nodes[mod_id].bindings.extend(bindings);
+    for item in items {
+        let syn::Item::Mod(m) = item else {
+            continue;
+        };
+        let name = unraw_ident(&m.ident);
+        if let Some((_, mod_items)) = &m.content {
+            let child_id = graph.nodes.len();
+            graph.nodes.push(JsonSchemaModuleNode {
+                parent: Some(mod_id),
+                bindings: Vec::new(),
+                scope: JsonSchemaNs::with_root_schemars(),
+                exports: JsonSchemaNs::default(),
+                inline_children: BTreeMap::new(),
+            });
+            graph.nodes[mod_id].inline_children.insert(name.clone(), child_id);
+            graph.nodes[mod_id].scope.insert_mod_edge(&name, child_id);
+            if !matches!(m.vis, syn::Visibility::Inherited) {
+                graph.nodes[mod_id].exports.insert_mod_edge(&name, child_id);
+            }
+            let inner_dir = extract_mod_path_attr(&m.attrs)
+                .map_or_else(|| submod_dir.join(&name), |rel| path_attr_dir.join(rel));
+            load_json_schema_module_files(
+                graph,
+                child_id,
+                mod_items,
+                &inner_dir,
+                &inner_dir,
+                visited_files,
+                loaded,
+            )?;
+        } else if let Some((mod_file, is_path_attr)) =
+            resolve_out_of_line_mod_file(m, path_attr_dir, submod_dir)
+        {
+            let canonical = fs::canonicalize(&mod_file).unwrap_or_else(|_| mod_file.clone());
+            if !visited_files.insert(canonical) {
+                continue;
+            }
+            let content = fs::read_to_string(&mod_file)
+                .map_err(|err| format!("failed to read `{}`: {err}", mod_file.display()))?;
+            let parsed = syn::parse_file(&content)
+                .map_err(|err| format!("failed to parse `{}`: {err}", mod_file.display()))?;
+            let child_id = graph.nodes.len();
+            graph.nodes.push(JsonSchemaModuleNode {
+                parent: Some(mod_id),
+                bindings: Vec::new(),
+                scope: JsonSchemaNs::with_root_schemars(),
+                exports: JsonSchemaNs::default(),
+                inline_children: BTreeMap::new(),
+            });
+            graph.nodes[mod_id].scope.insert_mod_edge(&name, child_id);
+            if !matches!(m.vis, syn::Visibility::Inherited) {
+                graph.nodes[mod_id].exports.insert_mod_edge(&name, child_id);
+            }
+            let (child_path_dir, child_submod_dir) = module_search_dirs(&mod_file, is_path_attr);
+            load_json_schema_module_files(
+                graph,
+                child_id,
+                &parsed.items,
+                &child_path_dir,
+                &child_submod_dir,
+                visited_files,
+                loaded,
+            )?;
+            loaded.push((child_id, mod_file, parsed));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn find_generic_json_schema_impl_missing_schema_id(source: &str) -> Result<Option<usize>, String> {
     let parsed = syn::parse_file(source).map_err(|err| err.to_string())?;
     let graph = JsonSchemaScopeGraph::from_items(&parsed.items);
@@ -5783,6 +5931,33 @@ Ignore `[fake](missing.md)`.
             super::find_generic_json_schema_impl_missing_schema_id(&deep_chain),
             Ok(Some(42))
         );
+    }
+
+    #[test]
+    fn json_schema_scope_resolves_out_of_line_crate_path_aliases() -> Result<(), String> {
+        let single_file = "
+            mod defs;
+            use crate::defs::JsonSchema as JS;
+            impl<T> JS for Wrap<T> {}
+        ";
+        assert_eq!(
+            super::find_generic_json_schema_impl_missing_schema_id(single_file),
+            Ok(Some(4))
+        );
+
+        let dir = TempDir::new("json-schema-out-of-line-mod")?;
+        dir.write("crates/demo/src/defs.rs", "pub use schemars::JsonSchema as JS;\n")?;
+        dir.write(
+            "crates/demo/src/consumer.rs",
+            "use crate::defs::JS;\nimpl<T> JS for Wrap<T> {}\n",
+        )?;
+        dir.write("crates/demo/src/lib.rs", "mod defs;\nmod consumer;\n")?;
+        let err = super::check_generic_json_schema_id(&dir.path);
+        assert!(
+            err.as_ref().is_err_and(|msg| msg.contains("consumer.rs:2")),
+            "expected out-of-line crate::defs::JS missing schema_id in consumer.rs:2, got: {err:?}"
+        );
+        Ok(())
     }
 
     #[test]
