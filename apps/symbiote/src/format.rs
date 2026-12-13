@@ -646,26 +646,37 @@ mod tests {
         };
 
         fn sample_compiled_steps() -> Option<CompiledStepList> {
-            let t_id = TaskId::from_str("T-1").ok()?;
+            let t_id1 = TaskId::from_str("T-1").ok()?;
             let t_id2 = TaskId::from_str("T-2").ok()?;
-            let t_title = TaskTitle::from_str("Build feature").ok()?;
+            let t_title1 = TaskTitle::from_str("Build feature").ok()?;
+            let t_title2 = TaskTitle::from_str("Verify feature").ok()?;
             let t_branch = TaskBranch::from_str("dkubb/add/t1").ok()?;
             let wdir = WorkingDir::from_str(".").ok()?;
-            let join_deps = TaskDependencyList::try_new(vec![t_id.clone(), t_id2]).ok()?;
+            let join_deps = TaskDependencyList::try_new(vec![t_id1.clone(), t_id2.clone()]).ok()?;
             CompiledStepList::try_new(vec![
                 CompiledStepSummary::PlanFork { transition_id: TransitionId::const_new::<1>() },
                 CompiledStepSummary::Task {
                     capability_id: CapabilityId::const_new::<1001>(),
                     transition_id: TransitionId::const_new::<2>(),
-                    task_id: t_id,
-                    title: t_title,
+                    task_id: t_id1,
+                    title: t_title1,
                     status: TaskStatus::Pending,
                     depends_on: TaskDependencyList::default(),
                     git_branch: Some(t_branch),
+                    working_dir: wdir.clone(),
+                },
+                CompiledStepSummary::Task {
+                    capability_id: CapabilityId::const_new::<1002>(),
+                    transition_id: TransitionId::const_new::<3>(),
+                    task_id: t_id2,
+                    title: t_title2,
+                    status: TaskStatus::Pending,
+                    depends_on: TaskDependencyList::default(),
+                    git_branch: None,
                     working_dir: wdir,
                 },
                 CompiledStepSummary::PlanJoin {
-                    transition_id: TransitionId::const_new::<3>(),
+                    transition_id: TransitionId::const_new::<4>(),
                     depends_on: join_deps,
                 },
             ])
@@ -673,36 +684,43 @@ mod tests {
         }
 
         #[test]
-        fn formats_dry_run_and_executed_plan_outputs_in_text_and_json() {
+        fn formats_dry_run_plan_output_in_text_and_json() {
             let checked = (|| -> Option<()> {
                 let plan_path = PlanPath::from_str("plan.yaml").ok()?;
-                let state_dir = StateDirPath::from_str(".symbiote/s1").ok()?;
                 let steps = sample_compiled_steps()?;
 
                 let dry = PlanExecutionOutput::DryRun(PlanDryRunSummary {
-                    plan_path: plan_path.clone(),
+                    plan_path,
                     filter: PlanFilterMode::Runnable,
                     provider: CliProviderChoice::Agy,
                     worker_mode: CliExecutionMode::ReadOnly,
                     capacity: Capacity::const_new::<2>(),
-                    task_count: EventCount::const_new::<1>(),
-                    transition_count: EventCount::const_new::<2>(),
-                    place_count: EventCount::const_new::<3>(),
+                    task_count: EventCount::const_new::<2>(),
+                    transition_count: EventCount::const_new::<4>(),
+                    place_count: EventCount::const_new::<6>(),
                     has_plan_fork: SyntheticStepPresence::Present,
-                    has_plan_join: SyntheticStepPresence::Absent,
+                    has_plan_join: SyntheticStepPresence::Present,
                     steps,
                 });
 
                 let dry_text = super::super::format_plan_execution_output(&dry, OutputFormat::Text);
                 assert!(dry_text.contains("Symbiote Compiled Plan (Dry Run)"));
                 assert!(dry_text.contains("worker_mode: read-only"));
+                assert!(dry_text.contains("task_count: 2"));
+                assert!(dry_text.contains("transition_count: 4"));
+                assert!(dry_text.contains("place_count: 6"));
                 assert!(dry_text.contains("label=T-1"));
+                assert!(dry_text.contains("label=T-2"));
                 let dry_json = super::super::format_plan_execution_output(&dry, OutputFormat::Json);
                 let dry_val = serde_json::from_str::<Value>(&dry_json).ok()?;
                 assert_eq!(dry_val["mode"], "dry-run");
                 assert_eq!(dry_val["worker_mode"], "read-only");
+                assert_eq!(dry_val["task_count"], 2);
+                assert_eq!(dry_val["transition_count"], 4);
+                assert_eq!(dry_val["place_count"], 6);
                 assert_eq!(dry_val["has_plan_fork"], true);
-                assert_eq!(dry_val["steps"].as_array().map(Vec::len), Some(3));
+                assert_eq!(dry_val["has_plan_join"], true);
+                assert_eq!(dry_val["steps"].as_array().map(Vec::len), Some(4));
                 assert_eq!(
                     (&dry_val["steps"][0]["kind"], dry_val["steps"][0].get("task_id")),
                     (&Value::String("plan_fork".to_owned()), None)
@@ -712,10 +730,14 @@ mod tests {
                     (&Value::String("task".to_owned()), &Value::String("T-1".to_owned()))
                 );
                 assert_eq!(
+                    (&dry_val["steps"][2]["kind"], &dry_val["steps"][2]["task_id"]),
+                    (&Value::String("task".to_owned()), &Value::String("T-2".to_owned()))
+                );
+                assert_eq!(
                     (
-                        &dry_val["steps"][2]["kind"],
-                        dry_val["steps"][2].get("task_id"),
-                        &dry_val["steps"][2]["depends_on"]
+                        &dry_val["steps"][3]["kind"],
+                        dry_val["steps"][3].get("task_id"),
+                        &dry_val["steps"][3]["depends_on"]
                     ),
                     (
                         &Value::String("plan_join".to_owned()),
@@ -723,7 +745,16 @@ mod tests {
                         &serde_json::json!(["T-1", "T-2"])
                     )
                 );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
 
+        #[test]
+        fn formats_executed_plan_output_in_text_and_json() {
+            let checked = (|| -> Option<()> {
+                let plan_path = PlanPath::from_str("plan.yaml").ok()?;
+                let state_dir = StateDirPath::from_str(".symbiote/s1").ok()?;
                 let final_context = Context::try_new(vec!["done".to_owned()]).ok()?;
                 let scope_rollup = ScopeRollupList::try_new(vec![ScopeRollup {
                     scope_id: ROOT_SCOPE_ID,
