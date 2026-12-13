@@ -15,8 +15,8 @@ use crate::domain::{
     CapabilityId, CompositeEntryRejectionReason, EpochMillis, ExpansionState, FailureKind,
     INITIAL_REVISION_ID, JobId, JobPhase, KernelToken, LateNotificationCount,
     MAX_LATE_NOTIFICATIONS_PER_JOB, ROOT_SCOPE_ID, RetrySafetyEvidence, RevisionId,
-    ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId, SpliceAdmissibility,
-    SpliceRejectionReason,
+    ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId, SessionRunSalt,
+    SpliceAdmissibility, SpliceRejectionReason,
 };
 use crate::proofs::{
     DEFAULT_COMPOSITE_ENTRY_OUTCOME, ExpansionAction, LifecycleAction, ScopeAction, ScopeRole,
@@ -158,6 +158,7 @@ enum TransitionEffect {
         session: SessionId,
         workflow: WorkflowNet<CapabilityId, GuardTag>,
         entry_token: KernelToken,
+        run_salt: Option<SessionRunSalt>,
     },
     CreateJob(CreateJobEffect),
     EnterComposite(EnterCompositeEffect),
@@ -241,6 +242,7 @@ impl WitnessedTransition {
 pub struct ExecutionState {
     log: EventLog<Fact>,
     session: Option<SessionId>,
+    run_salt: Option<SessionRunSalt>,
     highest_revision: RevisionId,
     latest_revision_event: Option<EventId>,
     scopes: BTreeMap<ScopeInstanceId, ScopeState>,
@@ -262,6 +264,7 @@ impl ExecutionState {
         Self {
             log: EventLog::new(),
             session: None,
+            run_salt: None,
             highest_revision: INITIAL_REVISION_ID,
             latest_revision_event: None,
             scopes: BTreeMap::new(),
@@ -277,6 +280,7 @@ impl ExecutionState {
         Self {
             log: EventLog::with_max_events(max_events),
             session: None,
+            run_salt: None,
             highest_revision: INITIAL_REVISION_ID,
             latest_revision_event: None,
             scopes: BTreeMap::new(),
@@ -597,14 +601,20 @@ impl ExecutionState {
         command: Command,
     ) -> Result<WitnessedTransition, KernelError> {
         match command {
-            Command::StartSession { session, workflow, initial_context_id, entry_outcome } => self
-                .validate_start_session(
-                    event_id,
-                    session,
-                    workflow,
-                    initial_context_id,
-                    entry_outcome,
-                ),
+            Command::StartSession {
+                session,
+                workflow,
+                initial_context_id,
+                entry_outcome,
+                run_salt,
+            } => self.validate_start_session(
+                event_id,
+                session,
+                workflow,
+                initial_context_id,
+                entry_outcome,
+                run_salt,
+            ),
             _ if self.session.is_none() => Err(KernelError::SessionNotStarted),
             Command::CreateJob { scope, job, transition, selected_indices } => {
                 self.validate_create_job(event_id, scope, job, transition, &selected_indices)
@@ -688,6 +698,7 @@ impl ExecutionState {
         workflow: WorkflowNet<CapabilityId, GuardTag>,
         initial_context_id: ContextId,
         entry_outcome: GuardTag,
+        run_salt: Option<SessionRunSalt>,
     ) -> Result<WitnessedTransition, KernelError> {
         if self.session.is_some() {
             return Err(KernelError::SessionAlreadyStarted);
@@ -698,12 +709,13 @@ impl ExecutionState {
             workflow: workflow.clone(),
             initial_context_id,
             entry_outcome,
+            run_salt,
             causes: Vec::new(),
         };
         Ok(WitnessedTransition {
             event_id,
             fact,
-            effect: TransitionEffect::StartSession { session, workflow, entry_token },
+            effect: TransitionEffect::StartSession { session, workflow, entry_token, run_salt },
         })
     }
 
@@ -1433,26 +1445,38 @@ impl ExecutionState {
         Ok(Command::RejectCompositeEntry { parent_scope, transition, selected_indices, reason })
     }
 
+    fn job_created_command(
+        &self,
+        event_id: EventId,
+        scope: ScopeInstanceId,
+        job: JobId,
+        transition: TransitionId,
+        input_tokens: &[(PortKind, KernelToken)],
+    ) -> Result<Command, KernelError> {
+        let expected: Vec<KernelToken> = input_tokens.iter().map(|(_, t)| *t).collect();
+        let selected_indices =
+            self.find_replay_indices(event_id, scope, transition, &expected)?;
+        Ok(Command::CreateJob { scope, job, transition, selected_indices })
+    }
+
     fn command_from_fact(&self, event_id: EventId, fact: &Fact) -> Result<Command, KernelError> {
         match fact {
             Fact::SessionStarted {
-                session, workflow, initial_context_id, entry_outcome, ..
+                session,
+                workflow,
+                initial_context_id,
+                entry_outcome,
+                run_salt,
+                ..
             } => Ok(Command::StartSession {
                 session: *session,
                 workflow: workflow.clone(),
                 initial_context_id: *initial_context_id,
                 entry_outcome: *entry_outcome,
+                run_salt: *run_salt,
             }),
             Fact::JobCreated { scope, job, transition, input_tokens, .. } => {
-                let expected: Vec<KernelToken> = input_tokens.iter().map(|(_, t)| *t).collect();
-                let selected_indices =
-                    self.find_replay_indices(event_id, *scope, *transition, &expected)?;
-                Ok(Command::CreateJob {
-                    scope: *scope,
-                    job: *job,
-                    transition: *transition,
-                    selected_indices,
-                })
+                self.job_created_command(event_id, *scope, *job, *transition, input_tokens)
             }
             Fact::CompositeEntered {
                 parent_scope,
@@ -1589,8 +1613,8 @@ impl ExecutionState {
     fn apply_witnessed(&mut self, witnessed: WitnessedTransition, causal_depth: CausalDepth) {
         let event_id = witnessed.event_id();
         match witnessed.effect {
-            TransitionEffect::StartSession { session, workflow, entry_token } => {
-                self.apply_start_session(event_id, session, workflow, entry_token);
+            TransitionEffect::StartSession { session, workflow, entry_token, run_salt } => {
+                self.apply_start_session(event_id, session, workflow, entry_token, run_salt);
             }
             TransitionEffect::CreateJob(eff) => {
                 self.apply_create_job(event_id, eff, causal_depth);
@@ -1691,9 +1715,11 @@ impl ExecutionState {
         session: SessionId,
         workflow: WorkflowNet<CapabilityId, GuardTag>,
         entry_token: KernelToken,
+        run_salt: Option<SessionRunSalt>,
     ) {
         let marking = workflow.initial_marking(entry_token);
         self.session = Some(session);
+        self.run_salt = run_salt;
         self.highest_revision = INITIAL_REVISION_ID;
         self.latest_revision_event = None;
         drop(self.token_lineage.insert(
@@ -1962,6 +1988,13 @@ impl<'a> ExecutionView<'a> {
     #[must_use]
     pub const fn session_id(&self) -> Option<SessionId> {
         self.state.session
+    }
+
+    /// Return the persisted [`SessionRunSalt`] from `StartSession`, if any.
+    #[inline]
+    #[must_use]
+    pub const fn run_salt(&self) -> Option<SessionRunSalt> {
+        self.state.run_salt
     }
 
     /// Return the exact, replay-order-independent count of admitted `Job`s.
@@ -2767,7 +2800,7 @@ mod tests {
                             session: SessionId::const_new::<1>(),
                             workflow: wf,
                             initial_context_id: ctx,
-                            entry_outcome: g1,
+                            entry_outcome: g1, run_salt: None,
                         },
                     ))
                     .is_ok()
@@ -2841,7 +2874,7 @@ mod tests {
                 session: SessionId::const_new::<1>(),
                 workflow: wf,
                 initial_context_id: ContextId::const_new::<1>(),
-                entry_outcome: GuardTag::const_new::<1>(),
+                entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
             };
             let witnessed = state.validate_command(e1, cmd.clone()).ok();
             assert_eq!(witnessed.as_ref().map(super::WitnessedTransition::event_id), Some(e1));
@@ -2978,6 +3011,7 @@ mod tests {
                                     workflow: net,
                                     initial_context_id: ContextId::const_new::<1>(),
                                     entry_outcome: GuardTag::const_new::<1>(),
+                                    run_salt: None,
                                 },
                             ))
                             .ok()?,
@@ -3071,7 +3105,7 @@ mod tests {
                             session: SessionId::const_new::<1>(),
                             workflow: wf,
                             initial_context_id: ContextId::const_new::<1>(),
-                            entry_outcome: GuardTag::const_new::<1>(),
+                            entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
                         };
                         let before_start = state.clone();
                         assert_eq!(
@@ -3137,7 +3171,7 @@ mod tests {
                                     session: SessionId::const_new::<1>(),
                                     workflow: wf,
                                     initial_context_id: ContextId::const_new::<1>(),
-                                    entry_outcome: GuardTag::const_new::<1>(),
+                                    entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
                                 },
                             )
                             .is_ok()
@@ -3256,7 +3290,7 @@ mod tests {
                                     session: SessionId::const_new::<1>(),
                                     workflow: wf,
                                     initial_context_id: ContextId::const_new::<1>(),
-                                    entry_outcome: GuardTag::const_new::<1>(),
+                                    entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
                                 },
                             )
                             .is_ok()
@@ -3416,7 +3450,7 @@ mod tests {
                                     session: SessionId::const_new::<1>(),
                                     workflow: wf,
                                     initial_context_id: seed,
-                                    entry_outcome: GuardTag::const_new::<1>(),
+                                    entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
                                 },
                             ),
                             store,
@@ -3473,7 +3507,7 @@ mod tests {
                                     session: SessionId::const_new::<1>(),
                                     workflow: wf.clone(),
                                     initial_context_id: missing,
-                                    entry_outcome: tag,
+                                    entry_outcome: tag, run_salt: None,
                                 },
                             ),
                             &store,
@@ -3489,7 +3523,7 @@ mod tests {
                                         session: SessionId::const_new::<1>(),
                                         workflow: wf,
                                         initial_context_id: seed_id,
-                                        entry_outcome: tag,
+                                        entry_outcome: tag, run_salt: None,
                                     },
                                 ),
                                 &store,
@@ -3555,7 +3589,7 @@ mod tests {
                                 session: SessionId::const_new::<1>(),
                                 workflow: wf,
                                 initial_context_id: seed_id,
-                                entry_outcome: tag,
+                                entry_outcome: tag, run_salt: None,
                             },
                         ),
                         (
@@ -3795,7 +3829,7 @@ mod tests {
                                 session: SessionId::const_new::<1>(),
                                 workflow: wf,
                                 initial_context_id: seed,
-                                entry_outcome: tag,
+                                entry_outcome: tag, run_salt: None,
                             },
                             Command::CreateJob {
                                 scope: ROOT_SCOPE_ID,
@@ -3983,7 +4017,7 @@ mod tests {
                             session: SessionId::const_new::<1>(),
                             workflow: wf.clone(),
                             initial_context_id: missing,
-                            entry_outcome: GuardTag::const_new::<1>(),
+                            entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
                         };
                         let before = state.clone();
                         assert_eq!(
@@ -4016,7 +4050,7 @@ mod tests {
                             session: SessionId::const_new::<1>(),
                             workflow: wf,
                             initial_context_id: ctx,
-                            entry_outcome: GuardTag::const_new::<1>(),
+                            entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
                         };
                         let before_good = state.clone();
                         assert_eq!(
@@ -4091,7 +4125,7 @@ mod tests {
                             session: SessionId::const_new::<1>(),
                             workflow: wf,
                             initial_context_id: seed,
-                            entry_outcome: tag,
+                            entry_outcome: tag, run_salt: None,
                         };
                         let enter = |ctx| Command::EnterComposite {
                             parent_scope: ROOT_SCOPE_ID,
@@ -4205,7 +4239,7 @@ mod tests {
                                         session: SessionId::const_new::<1>(),
                                         workflow: wf,
                                         initial_context_id: seed,
-                                        entry_outcome: tag,
+                                        entry_outcome: tag, run_salt: None,
                                     },
                                 ))
                                 .ok()?,
@@ -4296,7 +4330,7 @@ mod tests {
                                 session: SessionId::const_new::<1>(),
                                 workflow: wf,
                                 initial_context_id: seed,
-                                entry_outcome: tag,
+                                entry_outcome: tag, run_salt: None,
                             },
                         ),
                         (
@@ -4365,7 +4399,7 @@ mod tests {
                                         session: SessionId::const_new::<1>(),
                                         workflow: wf,
                                         initial_context_id: ctx,
-                                        entry_outcome: GuardTag::const_new::<1>(),
+                                        entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
                                     },
                                 ),
                                 &store,
@@ -4446,7 +4480,7 @@ mod tests {
                                     session: SessionId::const_new::<1>(),
                                     workflow: wf,
                                     initial_context_id: ContextId::const_new::<1>(),
-                                    entry_outcome: GuardTag::const_new::<1>(),
+                                    entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
                                 },
                             ))
                             .is_ok()
@@ -4551,7 +4585,7 @@ mod tests {
                         session: SessionId::const_new::<1>(),
                         workflow: wf,
                         initial_context_id: ctx,
-                        entry_outcome,
+                        entry_outcome, run_salt: None,
                     },
                     Command::CreateJob {
                         scope: ROOT_SCOPE_ID,
@@ -4596,7 +4630,7 @@ mod tests {
                                         session: SessionId::const_new::<1>(),
                                         workflow: wf.clone(),
                                         initial_context_id: ctx1,
-                                        entry_outcome: g1,
+                                        entry_outcome: g1, run_salt: None,
                                     },
                                 ))
                                 .ok()?,
@@ -4828,7 +4862,7 @@ mod tests {
                                     session: SessionId::const_new::<1>(),
                                     workflow: wf,
                                     initial_context_id: ContextId::const_new::<1>(),
-                                    entry_outcome: GuardTag::const_new::<1>(),
+                                    entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
                                 },
                             ))
                             .is_ok()
@@ -4913,7 +4947,7 @@ mod tests {
                                     session: SessionId::const_new::<1>(),
                                     workflow: wf,
                                     initial_context_id: ContextId::const_new::<1>(),
-                                    entry_outcome: GuardTag::const_new::<1>(),
+                                    entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
                                 },
                             ))
                             .is_ok()
@@ -5000,7 +5034,7 @@ mod tests {
                                         session: SessionId::const_new::<1>(),
                                         workflow: parent_wf.clone(),
                                         initial_context_id: ContextId::const_new::<1>(),
-                                        entry_outcome: GuardTag::const_new::<1>(),
+                                        entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
                                     },
                                 ))
                                 .is_ok()
@@ -5079,7 +5113,7 @@ mod tests {
                                 session: SessionId::const_new::<1>(),
                                 workflow: root_wf,
                                 initial_context_id: ContextId::const_new::<1>(),
-                                entry_outcome: GuardTag::const_new::<1>(),
+                                entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
                             },
                         ))
                         .ok()?,
@@ -5239,7 +5273,7 @@ mod tests {
                                         session: SessionId::const_new::<1>(),
                                         workflow: wf,
                                         initial_context_id: ContextId::const_new::<1>(),
-                                        entry_outcome: GuardTag::const_new::<1>(),
+                                        entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
                                     },
                                 ))
                                 .is_ok()
@@ -5566,7 +5600,7 @@ mod tests {
                         session: SessionId::const_new::<1>(),
                         workflow: parent_wf,
                         initial_context_id: ctx,
-                        entry_outcome: tag,
+                        entry_outcome: tag, run_salt: None,
                     },
                 )?;
                 let enter_ev = apply_ev(
@@ -5762,7 +5796,7 @@ mod proptests {
                                 session,
                                 workflow: wf,
                                 initial_context_id: ctx,
-                                entry_outcome: tag,
+                                entry_outcome: tag, run_salt: None,
                             },
                         ))
                         .is_ok()
@@ -5862,7 +5896,7 @@ mod proptests {
                                 session,
                                 workflow: wf,
                                 initial_context_id: ContextId::const_new::<1>(),
-                                entry_outcome: GuardTag::const_new::<1>(),
+                                entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
                             }
                         } else {
                             Command::SubmitJob { job: JobId::const_new::<1>() , deadline_epoch_ms: None }
@@ -5993,7 +6027,7 @@ mod proptests {
                                         session: SessionId::const_new::<1>(),
                                         workflow: wf,
                                         initial_context_id: seed,
-                                        entry_outcome: tag,
+                                        entry_outcome: tag, run_salt: None,
                                     },
                                 ),
                                 &store,
@@ -6108,7 +6142,7 @@ mod proptests {
                             session,
                             workflow: wf,
                             initial_context_id: target_ctx,
-                            entry_outcome: GuardTag::const_new::<1>(),
+                            entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
                         };
                         let res = state.apply_with_contexts_and_persist(
                             Proposal::new(eid, cmd),
@@ -6190,7 +6224,7 @@ mod proptests {
                                 session: SessionId::const_new::<1>(),
                                 workflow: wf,
                                 initial_context_id: seed,
-                                entry_outcome: GuardTag::const_new::<1>(),
+                                entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
                             },
                         ));
                         let entry_id = if forge { seed } else { empty };
@@ -6254,7 +6288,7 @@ mod proptests {
                                 session: SessionId::const_new::<1>(),
                                 workflow: wf,
                                 initial_context_id: in_id,
-                                entry_outcome: tag,
+                                entry_outcome: tag, run_salt: None,
                             },
                             Command::CreateJob {
                                 scope: ROOT_SCOPE_ID,
@@ -6352,7 +6386,7 @@ mod proptests {
                                     session: SessionId::const_new::<1>(),
                                     workflow: wf,
                                     initial_context_id: ctx,
-                                    entry_outcome: GuardTag::const_new::<1>(),
+                                    entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
                                 },
                             ),
                             &store,
@@ -6425,7 +6459,7 @@ mod proptests {
                                 session: SessionId::const_new::<1>(),
                                 workflow: wf,
                                 initial_context_id: ContextId::const_new::<1>(),
-                                entry_outcome: GuardTag::const_new::<1>(),
+                                entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
                             },
                         ));
                         prop_assert!(started.is_ok());
@@ -6513,7 +6547,7 @@ mod proptests {
                                 session: SessionId::const_new::<1>(),
                                 workflow: wf.clone(),
                                 initial_context_id: ContextId::const_new::<1>(),
-                                entry_outcome: GuardTag::const_new::<1>(),
+                                entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
                             },
                         ));
                         prop_assert!(started.is_ok());
@@ -6575,7 +6609,7 @@ mod proptests {
                                 session: SessionId::const_new::<1>(),
                                 workflow: wf.clone(),
                                 initial_context_id: ctx,
-                                entry_outcome: tag,
+                                entry_outcome: tag, run_salt: None,
                             },
                         ));
                         let created = state.apply(Proposal::new(
@@ -6661,7 +6695,7 @@ mod proptests {
                                 session: SessionId::const_new::<1>(),
                                 workflow: wf,
                                 initial_context_id: ContextId::const_new::<1>(),
-                                entry_outcome: GuardTag::const_new::<1>(),
+                                entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
                             },
                         ));
                         let created = state.apply(Proposal::new(
@@ -6838,7 +6872,7 @@ mod proptests {
                             session,
                             workflow: wf,
                             initial_context_id: ContextId::const_new::<1>(),
-                            entry_outcome: GuardTag::const_new::<1>(),
+                            entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
                         },
                     ));
                     let s2 = state.apply(Proposal::new(
@@ -6937,7 +6971,7 @@ mod proptests {
                             session,
                             workflow: wf,
                             initial_context_id: ContextId::const_new::<1>(),
-                            entry_outcome: GuardTag::const_new::<1>(),
+                            entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
                         },
                     ));
                     let s2 = state.apply(Proposal::new(

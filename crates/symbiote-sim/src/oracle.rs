@@ -772,6 +772,7 @@ mod tests {
                         workflow: wf,
                         initial_context_id: ctx,
                         entry_outcome: tag,
+                        run_salt: None,
                     },
                 ),
                 (1, 2, create_cmd(ROOT_SCOPE_ID, j1, TransitionId::const_new::<1>(), vec![0])),
@@ -839,6 +840,7 @@ mod tests {
                     workflow: wf,
                     initial_context_id: ctx,
                     entry_outcome: tag,
+                    run_salt: None,
                 },
             ),
             (
@@ -949,6 +951,7 @@ mod tests {
                             workflow: wf,
                             initial_context_id: ContextId::const_new::<1>(),
                             entry_outcome: GuardTag::const_new::<1>(),
+                            run_salt: None,
                         },
                     ))
                     .ok()?,
@@ -1385,6 +1388,7 @@ mod tests {
                             workflow: wf,
                             initial_context_id: ctx,
                             entry_outcome: tag,
+                            run_salt: None,
                         },
                     ),
                     (
@@ -1624,6 +1628,7 @@ mod tests {
                                 workflow: wf,
                                 initial_context_id: ctx,
                                 entry_outcome: tag,
+                                run_salt: None,
                             },
                         ),
                         (
@@ -1689,6 +1694,7 @@ mod tests {
                                 workflow: wf,
                                 initial_context_id: ctx,
                                 entry_outcome: tag,
+                                run_salt: None,
                             },
                         ),
                         (
@@ -1766,6 +1772,7 @@ mod tests {
                                 workflow: wf,
                                 initial_context_id: ctx,
                                 entry_outcome: tag,
+                                run_salt: None,
                             },
                         ),
                         (
@@ -1839,6 +1846,7 @@ mod tests {
                                 workflow: wf,
                                 initial_context_id: ctx,
                                 entry_outcome: tag,
+                                run_salt: None,
                             },
                         ),
                         (
@@ -1944,6 +1952,7 @@ mod tests {
                                 workflow: wf,
                                 initial_context_id: ctx,
                                 entry_outcome: tag,
+                                run_salt: None,
                             },
                         ),
                         (
@@ -2044,6 +2053,7 @@ mod tests {
                                 workflow: wf,
                                 initial_context_id: ctx,
                                 entry_outcome: tag,
+                                run_salt: None,
                             },
                         ),
                         (
@@ -2135,6 +2145,7 @@ mod tests {
                                 workflow: wf,
                                 initial_context_id: ctx,
                                 entry_outcome: tag,
+                                run_salt: None,
                             },
                         ),
                         (
@@ -2217,6 +2228,7 @@ mod tests {
                                 workflow: wf,
                                 initial_context_id: ctx,
                                 entry_outcome: tag,
+                                run_salt: None,
                             },
                         ),
                         (
@@ -2388,6 +2400,7 @@ mod tests {
                                 workflow: wf,
                                 initial_context_id: ctx1,
                                 entry_outcome: tag1,
+                                run_salt: None,
                             },
                         ),
                         (
@@ -2469,6 +2482,7 @@ mod tests {
                                 workflow: wf,
                                 initial_context_id: ctx1,
                                 entry_outcome: tag1,
+                                run_salt: None,
                             },
                         ),
                         (
@@ -2552,6 +2566,7 @@ mod tests {
                                 workflow: wf,
                                 initial_context_id: ctx1,
                                 entry_outcome: tag1,
+                                run_salt: None,
                             },
                         ),
                         (
@@ -2632,6 +2647,7 @@ mod tests {
                                 workflow: wf,
                                 initial_context_id: ctx1,
                                 entry_outcome: entry_tag,
+                                run_salt: None,
                             },
                         ),
                         (
@@ -2779,6 +2795,7 @@ mod tests {
                 workflow: wf,
                 initial_context_id: ctx,
                 entry_outcome: tag,
+                run_salt: None,
             };
             let enter = Command::EnterComposite {
                 parent_scope: ROOT_SCOPE_ID,
@@ -2880,6 +2897,7 @@ mod tests {
                             workflow: wf,
                             initial_context_id: ContextId::const_new::<1>(),
                             entry_outcome: GuardTag::const_new::<1>(),
+                            run_salt: None,
                         },
                     ),
                     (
@@ -3056,7 +3074,7 @@ mod proptests {
                             session: SessionId::const_new::<1>(),
                             workflow,
                             initial_context_id: ctx,
-                            entry_outcome: tag,
+                            entry_outcome: tag, run_salt: None,
                         }),
                         (1, 2, Command::CreateJob {
                             scope: ROOT_SCOPE_ID,
@@ -3196,7 +3214,7 @@ mod proptests {
                                 session: SessionId::const_new::<1>(),
                                 workflow: wf,
                                 initial_context_id: ContextId::const_new::<1>(),
-                                entry_outcome: GuardTag::const_new::<1>(),
+                                entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
                             },
                         )));
                     }

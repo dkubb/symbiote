@@ -233,7 +233,7 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       And replacing Session B's WorkerPort via worker_mut with Session A's WorkerPort causes tick, request_cancel, and mark_in_doubt to fail closed with WorkerSessionMismatch
       And attaching Session A's WorkerPort to an unstarted Coordinator fails closed on start_session and tick without mutating Session A's WorkerPort
       And an unbound retaining WorkerPort that already holds dispatched, queued, in-flight, or buffered work fails closed with DirtyUnboundWorker before mutating EventLogStore
-      And identical independent runs configured with distinct SessionRunSalt values derive distinct SessionBindings while verify_worker_binding and try_recover_with_context_sink reject mismatches without dropping the foreign WorkerPort
+      And identical independent runs persist their optional SessionRunSalt in Fact::SessionStarted so verify_worker_binding, recover, and try_recover_with_context_sink derive the same SessionBinding, reject foreign or unsalted workers without dropping live workers, and forbid post-start with_run_salt changes
       And recovering Session A with its own retained WorkerPort still consumes and completes Session A with replay parity
 
   Rule: InMemoryEventLogStore enforces identical rejected-event count and reason-byte caps as FileEventLogStore

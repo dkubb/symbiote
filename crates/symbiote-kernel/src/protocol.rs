@@ -11,7 +11,7 @@ use symbiote_petri::{
 use crate::domain::{
     CapabilityId, CompositeEntryRejectionReason, EpochMillis, FailureKind, JobId, JobPhase,
     KernelToken, RetrySafetyEvidence, RevisionId, ScopeDrainState, ScopeInstanceId,
-    ScopeOutputState, SessionId, SpliceRejectionReason,
+    ScopeOutputState, SessionId, SessionRunSalt, SpliceRejectionReason,
 };
 
 /// Untrusted runtime or executor `Command` submitted to the kernel for validation.
@@ -29,6 +29,9 @@ pub enum Command {
         initial_context_id: ContextId,
         /// Initial outcome `GuardTag` carried by the entry `Token`.
         entry_outcome: GuardTag,
+        /// Optional explicit [`SessionRunSalt`] disambiguating identical independent runs.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+        run_salt: Option<SessionRunSalt>,
     },
     /// Materialize an atomic `Transition` as a `Created` `Job` by consuming enabled input tokens.
     CreateJob {
@@ -179,6 +182,9 @@ pub enum Fact {
         initial_context_id: ContextId,
         /// Initial entry outcome `GuardTag`.
         entry_outcome: GuardTag,
+        /// Optional explicit [`SessionRunSalt`] persisted to disambiguate independent runs.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+        run_salt: Option<SessionRunSalt>,
         /// Causal ancestor `EventId`s (empty for session start).
         causes: Vec<EventId>,
     },
@@ -828,7 +834,7 @@ mod tests {
     use crate::domain::{
         CapabilityId, CompositeEntryRejectionReason, FailureKind, INITIAL_REVISION_ID, JobId,
         JobPhase, KernelToken, ROOT_SCOPE_ID, RetrySafetyEvidence, RetryWitnessId, RevisionId,
-        SessionId, SpliceRejectionReason,
+        SessionId, SessionRunSalt, SpliceRejectionReason,
     };
 
     fn sample_facts_for_causes(
@@ -849,6 +855,7 @@ mod tests {
                 workflow: wf.clone(),
                 initial_context_id: ctx,
                 entry_outcome: tag,
+                run_salt: None,
                 causes: vec![],
             },
             Fact::JobCreated {
@@ -1110,6 +1117,43 @@ mod tests {
         let legacy_json = serde_json::to_string(&submitted_legacy)?;
         assert!(!legacy_json.contains("deadline_epoch_ms"));
         assert_eq!(serde_json::from_str::<Fact>(&legacy_json)?, submitted_legacy);
+        Ok(())
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn session_started_salt_serde_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+        let (p1, p2) = (PlaceId::const_new::<1>(), PlaceId::const_new::<2>());
+        let tr = Transition::try_atomic(
+            TransitionId::const_new::<1>(),
+            vec![InputPort::dependency(p1, None)],
+            vec![p2],
+            CapabilityId::const_new::<1>(),
+        )?;
+        let wf = WorkflowNet::try_new(PetriNet::try_new(vec![p1, p2], vec![tr])?, p1, p2, vec![])?;
+        let unsalted_fact = Fact::SessionStarted {
+            session: SessionId::const_new::<1>(),
+            workflow: wf.clone(),
+            initial_context_id: ContextId::const_new::<1>(),
+            entry_outcome: GuardTag::const_new::<1>(),
+            run_salt: None,
+            causes: Vec::new(),
+        };
+        let unsalted_json = serde_json::to_string(&unsalted_fact)?;
+        assert!(!unsalted_json.contains("run_salt"));
+        assert_eq!(serde_json::from_str::<Fact>(&unsalted_json)?, unsalted_fact);
+
+        let salted_fact = Fact::SessionStarted {
+            session: SessionId::const_new::<1>(),
+            workflow: wf,
+            initial_context_id: ContextId::const_new::<1>(),
+            entry_outcome: GuardTag::const_new::<1>(),
+            run_salt: Some(SessionRunSalt::const_new::<42>()),
+            causes: Vec::new(),
+        };
+        let salted_json = serde_json::to_string(&salted_fact)?;
+        assert!(salted_json.contains(r#""run_salt":42"#));
+        assert_eq!(serde_json::from_str::<Fact>(&salted_json)?, salted_fact);
         Ok(())
     }
 }

@@ -2905,7 +2905,8 @@ fn rt_22_run_salt_disambiguates_identical_restarts_and_try_recover_preserves_for
             SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
             ContextStore::new(),
         )
-        .with_run_salt(salt_a);
+        .with_run_salt(salt_a)
+        .ok()?;
         run_a.start_session(sid, wf.clone(), Context::empty(), tag).ok()?;
 
         let mut run_b = Coordinator::new(
@@ -2916,20 +2917,20 @@ fn rt_22_run_salt_disambiguates_identical_restarts_and_try_recover_preserves_for
             SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
             ContextStore::new(),
         )
-        .with_run_salt(salt_b);
+        .with_run_salt(salt_b)
+        .ok()?;
         run_b.start_session(sid, wf, Context::empty(), tag).ok()?;
 
         let binding_a = run_a.session_binding()?;
         let binding_b = run_b.session_binding()?;
         assert_ne!(binding_a, binding_b);
 
-        // Non-consuming pre-check rejects Run A's worker against Run B.
+        // Non-consuming pre-check rejects Run A's worker against Run B using persisted salt.
         assert_eq!(
             DurableAckCoordinator::verify_worker_binding(
                 run_b.store(),
                 run_b.contexts(),
                 run_a.worker(),
-                Some(salt_b),
             ),
             Err(RuntimeError::WorkerSessionMismatch {
                 expected: Some(binding_b),
@@ -2946,7 +2947,6 @@ fn rt_22_run_salt_disambiguates_identical_restarts_and_try_recover_preserves_for
             SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
             run_b.contexts().clone(),
             symbiote_runtime::NoopContextSink,
-            Some(salt_b),
         );
         let Err((returned_worker, err)) = mismatch else {
             return None;
@@ -2957,18 +2957,27 @@ fn rt_22_run_salt_disambiguates_identical_restarts_and_try_recover_preserves_for
         );
         assert_eq!(returned_worker.session_binding(), Some(binding_a));
 
-        // Returned worker still recovers cleanly onto Run A with salt_a.
-        let recovered_a = Coordinator::try_recover_with_context_sink(
+        // Pre-check followed by ordinary recover aligns on Run A's persisted salt.
+        assert_eq!(
+            DurableAckCoordinator::verify_worker_binding(
+                run_a.store(),
+                run_a.contexts(),
+                &returned_worker,
+            ),
+            Ok(Some(binding_a))
+        );
+        let recovered_a = Coordinator::recover(
             run_a.store().clone(),
             InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
             returned_worker,
             DeterministicEnv::new(),
             SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
             run_a.contexts().clone(),
-            symbiote_runtime::NoopContextSink,
-            Some(salt_a),
-        );
-        assert!(recovered_a.is_ok());
+        )
+        .ok()?;
+        assert_eq!(recovered_a.run_salt(), Some(salt_a));
+        assert_eq!(recovered_a.session_binding(), Some(binding_a));
+        assert!(recovered_a.with_run_salt(salt_b).is_err());
         Some(())
     })();
     assert_eq!(checked, Some(()));
@@ -4081,7 +4090,6 @@ mod durable_persistence_scenarios {
                 SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
                 in_memory_contexts,
                 empty_sink,
-                None,
             );
             assert!(matches!(err, Err((_, RuntimeError::Store(_)))));
             Some(())

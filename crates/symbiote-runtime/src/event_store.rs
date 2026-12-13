@@ -354,6 +354,7 @@ mod tests {
                         workflow,
                         initial_context_id: ContextId::const_new::<1>(),
                         entry_outcome: GuardTag::const_new::<1>(),
+                        run_salt: None,
                     },
                 ))
                 .ok()

@@ -61,7 +61,7 @@ impl Driver {
             session: SessionId::try_new(session)?,
             workflow,
             initial_context_id: ctx,
-            entry_outcome: outcome,
+            entry_outcome: outcome, run_salt: None,
         })
     }
 
@@ -279,7 +279,7 @@ fn kernel_01_start_session_and_lowered_atomic_lifecycle() -> TestResult {
             session: SessionId::const_new::<7>(),
             workflow: wf,
             initial_context_id: ctx1,
-            entry_outcome: ok_tag,
+            entry_outcome: ok_tag, run_salt: None,
         },
         DiagnosticTimestamp::new(12_345),
     ))?;
@@ -372,7 +372,7 @@ fn kernel_02_refusals_leave_state_unchanged_and_consume_event_ids() -> TestResul
                 session: SessionId::const_new::<1>(),
                 workflow: wf.clone(),
                 initial_context_id: ContextId::const_new::<1>(),
-                entry_outcome: GuardTag::const_new::<1>(),
+                entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
             },
         )),
         Err(Refusal::RepeatedRejectedId(ev(1, 1)?))
@@ -384,7 +384,7 @@ fn kernel_02_refusals_leave_state_unchanged_and_consume_event_ids() -> TestResul
             session: SessionId::const_new::<1>(),
             workflow: wf.clone(),
             initial_context_id: ContextId::const_new::<1>(),
-            entry_outcome: GuardTag::const_new::<2>(),
+            entry_outcome: GuardTag::const_new::<2>(), run_salt: None,
         },
     ))?;
     assert_eq!(
@@ -402,7 +402,7 @@ fn kernel_02_refusals_leave_state_unchanged_and_consume_event_ids() -> TestResul
                 session: SessionId::const_new::<2>(),
                 workflow: wf.clone(),
                 initial_context_id: ContextId::const_new::<1>(),
-                entry_outcome: GuardTag::const_new::<1>(),
+                entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
             },
         )),
         Err(Refusal::DomainRejected(KernelError::SessionAlreadyStarted))
@@ -415,7 +415,7 @@ fn kernel_02_refusals_leave_state_unchanged_and_consume_event_ids() -> TestResul
             session: SessionId::const_new::<1>(),
             workflow: wf,
             initial_context_id: ContextId::const_new::<1>(),
-            entry_outcome: GuardTag::const_new::<1>(),
+            entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
         },
     ))?;
     assert_eq!(
@@ -1894,7 +1894,7 @@ fn kernel_09_replay_handles_cancel_and_rejects_tampered_facts() -> TestResult {
                     session: SessionId::const_new::<1>(),
                     workflow: wf.clone(),
                     initial_context_id: ctx,
-                    entry_outcome: tag,
+                    entry_outcome: tag, run_salt: None,
                     causes: vec![],
                 },
             ),
@@ -2029,7 +2029,7 @@ fn forged_start_event(
                     session: SessionId::const_new::<1>(),
                     workflow: wf.clone(),
                     initial_context_id: ctx,
-                    entry_outcome: tag,
+                    entry_outcome: tag, run_salt: None,
                     causes: vec![],
                 },
             ),
@@ -3330,7 +3330,7 @@ fn kernel_14_reject_composite_entry_in_returned_child_scope_and_splice_confluenc
             session: SessionId::const_new::<15>(),
             workflow: parent_wf,
             initial_context_id: ctx,
-            entry_outcome: tag,
+            entry_outcome: tag, run_salt: None,
         },
     )?;
     let _ = apply_cmd(
@@ -3803,7 +3803,7 @@ fn prepare_two_branch_state<Item: Clone + Eq>(
         session: SessionId::const_new::<15>(),
         workflow: two_branch_composite_workflow()?,
         initial_context_id: seed_ctx,
-        entry_outcome: g1,
+        entry_outcome: g1, run_salt: None,
     })?;
     for (job_raw, tid_raw, out_ctx) in [(1, 1, seed_ctx), (2, 2, left_ctx), (3, 3, right_ctx)] {
         let job = JobId::try_new(job_raw)?;
@@ -4014,7 +4014,7 @@ fn prepare_two_branch_atomic_join_state(
         session: SessionId::const_new::<1>(),
         workflow: wf,
         initial_context_id: seed,
-        entry_outcome: tag,
+        entry_outcome: tag, run_salt: None,
     })?;
     for (job_raw, tid_raw, out_ctx) in [(1, 1, seed), (2, 2, left), (3, 3, right)] {
         let job = JobId::try_new(job_raw)?;
@@ -4212,7 +4212,7 @@ fn assert_overlapping_diamond_dedup() -> TestResult {
                 session: SessionId::const_new::<1>(),
                 workflow: build_overlapping_diamond_workflow()?,
                 initial_context_id: root_ctx,
-                entry_outcome: tag,
+                entry_outcome: tag, run_salt: None,
             },
         ),
         &store,

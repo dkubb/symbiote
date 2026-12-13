@@ -572,6 +572,7 @@ mod test_support {
                     workflow: wf,
                     initial_context_id: ctx,
                     entry_outcome: tag,
+                    run_salt: None,
                 },
                 Command::CreateJob {
                     scope: ROOT_SCOPE_ID,
@@ -670,47 +671,27 @@ mod test_support {
     pub(super) fn build_ready_work_state(mode: u8) -> Option<ExecutionState> {
         let ctx = ContextId::const_new::<1>();
         let tag = GuardTag::const_new::<1>();
+        let start = |workflow| Command::StartSession {
+            session: SessionId::const_new::<1>(),
+            workflow,
+            initial_context_id: ctx,
+            entry_outcome: tag,
+            run_salt: None,
+        };
         match mode {
             0 => Some(ExecutionState::new()),
             1 => single_atomic_workflow(
                 CapabilityId::const_new::<1>(),
                 Some(GuardTag::const_new::<2>()),
             )
-            .and_then(|workflow| {
-                apply_all(vec![Command::StartSession {
-                    session: SessionId::const_new::<1>(),
-                    workflow,
-                    initial_context_id: ctx,
-                    entry_outcome: tag,
-                }])
-            }),
-            2 => {
-                single_atomic_workflow(CapabilityId::const_new::<1>(), None).and_then(|workflow| {
-                    apply_all(vec![Command::StartSession {
-                        session: SessionId::const_new::<1>(),
-                        workflow,
-                        initial_context_id: ctx,
-                        entry_outcome: tag,
-                    }])
-                })
-            }
-            3 => single_composite_workflow().and_then(|workflow| {
-                apply_all(vec![Command::StartSession {
-                    session: SessionId::const_new::<1>(),
-                    workflow,
-                    initial_context_id: ctx,
-                    entry_outcome: tag,
-                }])
-            }),
+            .and_then(|workflow| apply_all(vec![start(workflow)])),
+            2 => single_atomic_workflow(CapabilityId::const_new::<1>(), None)
+                .and_then(|workflow| apply_all(vec![start(workflow)])),
+            3 => single_composite_workflow().and_then(|workflow| apply_all(vec![start(workflow)])),
             4 => single_composite_workflow().and_then(|workflow| {
                 let child_scope = ScopeInstanceId::const_new::<2>();
                 apply_all(vec![
-                    Command::StartSession {
-                        session: SessionId::const_new::<1>(),
-                        workflow,
-                        initial_context_id: ctx,
-                        entry_outcome: tag,
-                    },
+                    start(workflow),
                     Command::EnterComposite {
                         parent_scope: ROOT_SCOPE_ID,
                         child_scope,
@@ -738,12 +719,7 @@ mod test_support {
                 .zip(single_atomic_workflow(CapabilityId::const_new::<2>(), None))
                 .and_then(|(workflow, exp)| {
                     apply_all(vec![
-                        Command::StartSession {
-                            session: SessionId::const_new::<1>(),
-                            workflow,
-                            initial_context_id: ctx,
-                            entry_outcome: tag,
-                        },
+                        start(workflow),
                         Command::CreateJob {
                             scope: ROOT_SCOPE_ID,
                             job: JobId::const_new::<1>(),
@@ -820,6 +796,7 @@ mod test_support {
             workflow,
             initial_context_id: ctx,
             entry_outcome: tag,
+            run_salt: None,
         })?;
 
         let mut next_job_id: u64 = 1;
@@ -1264,6 +1241,7 @@ mod tests {
                         workflow,
                         initial_context_id: ctx,
                         entry_outcome: tag,
+                        run_salt: None,
                     },
                     Command::CreateJob {
                         scope: ROOT_SCOPE_ID,
@@ -1341,6 +1319,7 @@ mod tests {
                         workflow,
                         initial_context_id: ctx,
                         entry_outcome: tag,
+                        run_salt: None,
                     },
                     Command::CreateJob {
                         scope: ROOT_SCOPE_ID,

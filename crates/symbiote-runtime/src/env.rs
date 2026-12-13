@@ -304,6 +304,7 @@ mod tests {
                     workflow: wf,
                     initial_context_id: ctx,
                     entry_outcome: tag,
+                    run_salt: None,
                 },
             ),
             (

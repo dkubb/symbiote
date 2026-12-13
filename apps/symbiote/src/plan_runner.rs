@@ -3037,6 +3037,7 @@ tasks:
                     workflow: wf.clone(),
                     initial_context_id: ctx1,
                     entry_outcome: g1,
+                    run_salt: None,
                     causes: vec![],
                 },
                 Fact::JobCreated {

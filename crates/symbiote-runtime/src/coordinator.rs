@@ -468,17 +468,26 @@ impl<Item, S, P, W, E, R, C> Coordinator<Item, S, P, W, E, R, C> {
         }
     }
 
-    /// Configure an explicit [`SessionRunSalt`] mixed into the derived
+    /// Configure an explicit [`SessionRunSalt`] persisted in
+    /// [`Fact::SessionStarted`] and mixed into the derived
     /// [`SessionOriginDigest`] when [`Self::start_session`] runs.
     ///
     /// Keeps replay deterministic while allowing callers to disambiguate
     /// independent runs that share identical `SessionId`, `WorkflowNet`, and
     /// initial `Context`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Kernel`] wrapping
+    /// [`KernelError::SessionAlreadyStarted`] when called after
+    /// [`Self::start_session`] or after recovering a started `Session`.
     #[inline]
-    #[must_use]
-    pub const fn with_run_salt(mut self, run_salt: SessionRunSalt) -> Self {
+    pub fn with_run_salt(mut self, run_salt: SessionRunSalt) -> Result<Self, RuntimeError> {
+        if self.session_binding.is_some() || self.persisted.view().session_id().is_some() {
+            return Err(RuntimeError::Kernel(KernelError::SessionAlreadyStarted));
+        }
         self.run_salt = Some(run_salt);
-        self
+        Ok(self)
     }
 
     /// Return the configured [`SessionRunSalt`], if any.
@@ -611,9 +620,10 @@ where
     /// Verify that `worker` is compatible with the durable `Session` stored in
     /// `store` without consuming or mutating `worker`.
     ///
-    /// Callers owning live retained workers (such as subprocess-backed ports
-    /// whose `Drop` terminates active children) can run this non-destructive
-    /// pre-check before passing `worker` by value to [`Self::recover`].
+    /// Derives the expected [`SessionBinding`] from the persisted
+    /// [`Fact::SessionStarted`] (including any persisted [`SessionRunSalt`]),
+    /// matching [`Self::recover`] and [`Self::try_recover_with_context_sink`]
+    /// identically so a verified worker is never rejected and dropped.
     ///
     /// # Errors
     ///
@@ -624,32 +634,29 @@ where
         store: &S,
         contexts: &ContextStore<Item>,
         worker: &W,
-        run_salt: Option<SessionRunSalt>,
     ) -> Result<Option<SessionBinding>, RuntimeError>
     where
         Item: Hash,
         W: WorkerPort<Item>,
     {
         let state = PersistedState::replay_store(store, contexts)?;
-        let expected = derive_session_binding(state.view(), contexts, run_salt);
+        let expected = derive_session_binding(state.view(), contexts);
         check_worker_binding_compatible(worker, expected)?;
         Ok(expected)
     }
 
-    /// Recover a [`Coordinator`] wired with an explicit [`ContextStoreSink`]
-    /// and optional [`SessionRunSalt`], returning `worker` intact inside
-    /// `Err((worker, err))` whenever recovery or binding verification fails so
-    /// live foreign workers are never dropped on mismatch.
+    /// Recover a [`Coordinator`] wired with an explicit [`ContextStoreSink`],
+    /// deriving the durable [`SessionBinding`] from the persisted
+    /// [`Fact::SessionStarted`] (including any persisted [`SessionRunSalt`])
+    /// and returning `worker` intact inside `Err((worker, err))` whenever
+    /// recovery or binding verification fails so live foreign workers are never
+    /// dropped on mismatch.
     ///
     /// # Errors
     ///
     /// Returns `Err((worker, err))` when snapshot loading, replay validation,
     /// accepted/rejected disjointness checks, [`ContextStore`] completeness
     /// checks, or worker [`SessionBinding`] verification fail.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors recover_with_context_sink port injection with explicit optional SessionRunSalt"
-    )]
     pub fn try_recover_with_context_sink(
         store: S,
         catalog: P,
@@ -658,7 +665,6 @@ where
         policy: SchedulerPolicy<R>,
         contexts: ContextStore<Item>,
         mut context_sink: C,
-        run_salt: Option<SessionRunSalt>,
     ) -> Result<Self, (W, RuntimeError)>
     where
         Item: Hash,
@@ -675,10 +681,11 @@ where
         {
             return Err((worker, err));
         }
-        let session_binding = derive_session_binding(persisted.view(), &contexts, run_salt);
+        let session_binding = derive_session_binding(persisted.view(), &contexts);
         if let Err(err) = verify_or_bind_worker(&mut worker, session_binding) {
             return Err((worker, err));
         }
+        let run_salt = persisted.view().run_salt();
         env.advance_past_state(&persisted.view());
         let recovered_jobs = collect_recovered_active_jobs(persisted.view());
         redeliver_outstanding_cancels(persisted.view(), &mut worker);
@@ -706,9 +713,10 @@ where
 
     /// Recover a [`Coordinator`] wired with an explicit [`ContextStoreSink`].
     ///
-    /// Validates and binds the durable [`SessionBinding`] on `worker` before
-    /// idempotently redelivering [`WorkerPort::send_cancel`] for any recovered
-    /// `Job` with an outstanding [`Fact::CancelRequested`].
+    /// Validates and binds the durable [`SessionBinding`] (including any
+    /// persisted [`SessionRunSalt`] in [`Fact::SessionStarted`]) on `worker`
+    /// before idempotently redelivering [`WorkerPort::send_cancel`] for any
+    /// recovered `Job` with an outstanding [`Fact::CancelRequested`].
     ///
     /// # Errors
     ///
@@ -738,7 +746,6 @@ where
             policy,
             contexts,
             context_sink,
-            None,
         )
         .map_err(|(_worker, err)| err)
     }
@@ -786,6 +793,7 @@ where
         verify_or_bind_worker(&mut self.worker, self.session_binding)?;
         self.ensure_direct_command_ready()?;
         self.persisted.ensure_empty_store_for_fresh_start()?;
+        let run_salt = self.run_salt;
         let accepted =
             self.intern_and_persist_context(initial_context).and_then(|initial_context_id| {
                 self.apply_coordinator_command(Command::StartSession {
@@ -793,10 +801,10 @@ where
                     workflow,
                     initial_context_id,
                     entry_outcome,
+                    run_salt,
                 })
             })?;
-        self.session_binding =
-            derive_session_binding(self.persisted.view(), &self.contexts, self.run_salt);
+        self.session_binding = derive_session_binding(self.persisted.view(), &self.contexts);
         verify_or_bind_worker(&mut self.worker, self.session_binding)?;
         Ok(accepted)
     }
@@ -1754,11 +1762,10 @@ fn hash_workflow_net(hasher: &mut Fnv1a128Hasher, workflow: &WorkflowNet<Capabil
 fn derive_session_binding<Item: Hash>(
     view: ExecutionView<'_>,
     contexts: &ContextStore<Item>,
-    run_salt: Option<SessionRunSalt>,
 ) -> Option<SessionBinding> {
     for accepted in view.event_log().accepted() {
         if let Fact::SessionStarted {
-            session, workflow, initial_context_id, entry_outcome, ..
+            session, workflow, initial_context_id, entry_outcome, run_salt, ..
         } = accepted.payload()
         {
             let initial_context = contexts.get(*initial_context_id)?;
@@ -1778,7 +1785,7 @@ fn derive_session_binding<Item: Hash>(
             hash_workflow_net(&mut hasher, workflow);
             let base_digest = hasher.finish_digest();
             let digest = match run_salt {
-                Some(salt) => base_digest.with_run_salt(salt),
+                Some(salt) => base_digest.with_run_salt(*salt),
                 None => base_digest,
             };
             return Some(SessionBinding::new(*session, digest));
@@ -4660,6 +4667,7 @@ mod tests {
                     workflow: wf,
                     initial_context_id: ctx_id,
                     entry_outcome: tag,
+                    run_salt: None,
                 },
             )?);
             drop(step(
@@ -4839,6 +4847,7 @@ mod tests {
                             workflow: wf,
                             initial_context_id: seed_id,
                             entry_outcome: GuardTag::const_new::<1>(),
+                            run_salt: None,
                         },
                     ),
                     (
@@ -6457,21 +6466,11 @@ mod tests {
                     let binding_b = b.session_binding()?;
 
                     assert_eq!(
-                        DurableCoord::verify_worker_binding(
-                            a.store(),
-                            a.contexts(),
-                            a.worker(),
-                            None,
-                        ),
+                        DurableCoord::verify_worker_binding(a.store(), a.contexts(), a.worker()),
                         Ok(Some(binding_a))
                     );
                     assert_eq!(
-                        DurableCoord::verify_worker_binding(
-                            b.store(),
-                            b.contexts(),
-                            a.worker(),
-                            None,
-                        ),
+                        DurableCoord::verify_worker_binding(b.store(), b.contexts(), a.worker()),
                         Err(RuntimeError::WorkerSessionMismatch {
                             expected: Some(binding_b),
                             actual: binding_a,
@@ -6482,7 +6481,6 @@ mod tests {
                             &InMemoryEventLogStore::new(),
                             &ContextStore::new(),
                             &DurableMockWorker::default(),
-                            None,
                         ),
                         Ok(None)
                     );
@@ -6569,7 +6567,6 @@ mod tests {
                         SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
                         b.contexts().clone(),
                         crate::event_store::NoopContextSink,
-                        None,
                     );
                     let Err((returned_worker, err)) = mismatch else {
                         return None;
@@ -6592,7 +6589,6 @@ mod tests {
                         SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
                         a.contexts().clone(),
                         crate::event_store::NoopContextSink,
-                        None,
                     );
                     assert!(recovered_a.is_ok());
                     assert_eq!(drops.load(Ordering::SeqCst), 0);
@@ -6609,59 +6605,93 @@ mod tests {
                     let sid = SessionId::const_new::<1>();
                     let salt_1 = crate::domain::SessionRunSalt::const_new::<1>();
                     let salt_2 = crate::domain::SessionRunSalt::const_new::<2>();
+                    let start_run = |salt: Option<crate::domain::SessionRunSalt>| -> Option<DurableCoord> {
+                        let base = Coordinator::new(
+                            InMemoryEventLogStore::new(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            DurableMockWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::new(),
+                        );
+                        let mut coord = match salt {
+                            Some(s) => base.with_run_salt(s).ok()?,
+                            None => base,
+                        };
+                        assert_eq!(coord.run_salt(), salt);
+                        drop(coord.start_session(sid, wf.clone(), Context::empty(), tag).ok()?);
+                        Some(coord)
+                    };
 
-                    let mut run_1 = Coordinator::new(
-                        InMemoryEventLogStore::new(),
-                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
-                        DurableMockWorker::default(),
-                        DeterministicEnv::new(),
-                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
-                        ContextStore::new(),
-                    )
-                    .with_run_salt(salt_1);
-                    assert_eq!(run_1.run_salt(), Some(salt_1));
-                    drop(run_1.start_session(sid, wf.clone(), Context::empty(), tag).ok()?);
+                    let run_1 = start_run(Some(salt_1))?;
+                    let run_2 = start_run(Some(salt_2))?;
+                    let unsalted = start_run(None)?;
 
-                    let mut run_2 = Coordinator::new(
-                        InMemoryEventLogStore::new(),
-                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
-                        DurableMockWorker::default(),
-                        DeterministicEnv::new(),
-                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
-                        ContextStore::new(),
-                    )
-                    .with_run_salt(salt_2);
-                    assert_eq!(run_2.run_salt(), Some(salt_2));
-                    drop(run_2.start_session(sid, wf, Context::empty(), tag).ok()?);
-
-                    let b1 = run_1.session_binding()?;
-                    let b2 = run_2.session_binding()?;
+                    let (b1, b2, b0) =
+                        (run_1.session_binding()?, run_2.session_binding()?, unsalted.session_binding()?);
                     assert_ne!(b1, b2);
+                    assert_ne!(b1, b0);
+                    assert_ne!(b2, b0);
 
                     assert_eq!(
                         DurableCoord::verify_worker_binding(
                             run_2.store(),
                             run_2.contexts(),
                             run_1.worker(),
-                            Some(salt_2),
                         ),
                         Err(RuntimeError::WorkerSessionMismatch { expected: Some(b2), actual: b1 })
                     );
-                    let rec_1 = Coordinator::try_recover_with_context_sink(
+                    assert_eq!(
+                        Coordinator::recover(
+                            run_1.store().clone(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            unsalted.worker().clone(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            run_1.contexts().clone(),
+                        )
+                        .err(),
+                        Some(RuntimeError::WorkerSessionMismatch { expected: Some(b1), actual: b0 })
+                    );
+                    assert_eq!(
+                        Coordinator::recover(
+                            unsalted.store().clone(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            run_1.worker().clone(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            unsalted.contexts().clone(),
+                        )
+                        .err(),
+                        Some(RuntimeError::WorkerSessionMismatch { expected: Some(b0), actual: b1 })
+                    );
+                    assert_eq!(
+                        DurableCoord::verify_worker_binding(
+                            run_1.store(),
+                            run_1.contexts(),
+                            run_1.worker(),
+                        ),
+                        Ok(Some(b1))
+                    );
+                    let rec_1 = Coordinator::recover(
                         run_1.store().clone(),
                         InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
                         run_1.worker().clone(),
                         DeterministicEnv::new(),
                         SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
                         run_1.contexts().clone(),
-                        crate::event_store::NoopContextSink,
-                        Some(salt_1),
+                    )
+                    .ok()?;
+                    assert_eq!(rec_1.run_salt(), Some(salt_1));
+                    assert_eq!(rec_1.session_binding(), Some(b1));
+                    assert_eq!(
+                        rec_1.with_run_salt(salt_2).err(),
+                        Some(RuntimeError::Kernel(KernelError::SessionAlreadyStarted))
                     );
-                    assert!(rec_1.is_ok());
-                    if let Ok(rec) = rec_1 {
-                        assert_eq!(rec.run_salt(), Some(salt_1));
-                        assert_eq!(rec.session_binding(), Some(b1));
-                    }
+                    assert_eq!(
+                        run_1.with_run_salt(salt_2).err(),
+                        Some(RuntimeError::Kernel(KernelError::SessionAlreadyStarted))
+                    );
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));
@@ -8867,8 +8897,8 @@ mod proptests {
 
                 #[test]
                 fn distinct_run_salts_separate_identical_restarts_and_preserve_foreign_worker(
-                    salt_a_raw in 1u64..=10_000,
-                    salt_b_raw in 1u64..=10_000,
+                    salt_a_raw in 1u64..=9_223_372_036_854_775_807,
+                    salt_b_raw in 1u64..=9_223_372_036_854_775_807,
                 ) {
                     prop_assume!(salt_a_raw != salt_b_raw);
                     if let (Some(nz_a), Some(nz_b), Ok(wf)) = (
@@ -8881,7 +8911,7 @@ mod proptests {
                     ) {
                         let sid = SessionId::const_new::<1>();
                         let tag = GuardTag::const_new::<1>();
-                        let mut a = Coordinator::new(
+                        let Ok(mut a) = Coordinator::new(
                             InMemoryEventLogStore::new(),
                             InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
                             PropDurableWorker::default(),
@@ -8889,10 +8919,13 @@ mod proptests {
                             SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
                             ContextStore::<u16>::new(),
                         )
-                        .with_run_salt(salt_a);
+                        .with_run_salt(salt_a) else {
+                            prop_assert!(false, "fresh coordinator must accept run salt");
+                            return Ok(());
+                        };
                         prop_assert!(a.start_session(sid, wf.clone(), Context::empty(), tag).is_ok());
 
-                        let mut b = Coordinator::new(
+                        let Ok(mut b) = Coordinator::new(
                             InMemoryEventLogStore::new(),
                             InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
                             PropDurableWorker::default(),
@@ -8900,7 +8933,10 @@ mod proptests {
                             SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
                             ContextStore::<u16>::new(),
                         )
-                        .with_run_salt(salt_b);
+                        .with_run_salt(salt_b) else {
+                            prop_assert!(false, "fresh coordinator must accept run salt");
+                            return Ok(());
+                        };
                         prop_assert!(b.start_session(sid, wf, Context::empty(), tag).is_ok());
 
                         let binding_a = a.session_binding();
@@ -8915,7 +8951,6 @@ mod proptests {
                             SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
                             b.contexts().clone(),
                             crate::event_store::NoopContextSink,
-                            Some(salt_b),
                         );
                         let Err((returned, err)) = res else {
                             prop_assert!(false, "expected mismatch");

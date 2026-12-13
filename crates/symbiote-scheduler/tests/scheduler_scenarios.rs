@@ -47,7 +47,7 @@ impl Driver {
             session: SessionId::const_new::<1>(),
             workflow,
             initial_context_id: ContextId::const_new::<1>(),
-            entry_outcome: outcome,
+            entry_outcome: outcome, run_salt: None,
         })
     }
 }
