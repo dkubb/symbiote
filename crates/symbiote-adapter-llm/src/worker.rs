@@ -1,6 +1,6 @@
 //! Anti-Corruption Layer and `WorkerPort` implementation for `OpenResponses` `/responses`.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 use symbiote_adapter_cli::{PromptText, parse_provider_response, render_job_prompt};
 use symbiote_atlas::PatternId;
@@ -89,6 +89,12 @@ fn translate_http_response(job_id: JobId, response: &HttpResponse) -> WorkerRepo
     }
 }
 
+#[derive(Debug)]
+struct PendingHttpJob {
+    job: DispatchedJob<String>,
+    cancelled: bool,
+}
+
 /// [`WorkerPort`] adapter executing atomic `Job`s over an `OpenResponses` `/responses` endpoint.
 ///
 /// Defers HTTP execution until [`WorkerPort::poll_report`] drains the queued
@@ -100,10 +106,9 @@ pub struct OpenResponsesWorkerPort<T> {
     transport: T,
     catalog_ids: Vec<PatternId>,
     session: WorkerSessionSlot,
-    pending: VecDeque<DispatchedJob<String>>,
+    pending: VecDeque<PendingHttpJob>,
     reports: VecDeque<WorkerReport<String>>,
     unacked_report: Option<WorkerReport<String>>,
-    cancelled: BTreeSet<JobId>,
 }
 
 impl<T> OpenResponsesWorkerPort<T> {
@@ -122,7 +127,6 @@ impl<T> OpenResponsesWorkerPort<T> {
             pending: VecDeque::new(),
             reports: VecDeque::new(),
             unacked_report: None,
-            cancelled: BTreeSet::new(),
         }
     }
 
@@ -189,12 +193,16 @@ impl<T: HttpTransport> OpenResponsesWorkerPort<T> {
 impl<T: HttpTransport> WorkerPort<String> for OpenResponsesWorkerPort<T> {
     fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
         self.reports.push_back(WorkerReport::Started { job: job.job_id });
-        self.pending.push_back(job);
+        self.pending.push_back(PendingHttpJob { job, cancelled: false });
         Ok(())
     }
 
     fn send_cancel(&mut self, job: JobId) {
-        let _inserted = self.cancelled.insert(job);
+        for entry in &mut self.pending {
+            if entry.job.job_id == job {
+                entry.cancelled = true;
+            }
+        }
     }
 
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
@@ -205,16 +213,16 @@ impl<T: HttpTransport> WorkerPort<String> for OpenResponsesWorkerPort<T> {
             return Some(report);
         }
 
-        let job = self.pending.pop_front()?;
-        if self.cancelled.remove(&job.job_id) {
+        let entry = self.pending.pop_front()?;
+        if entry.cancelled {
             self.reports.push_back(WorkerReport::Failed {
-                job: job.job_id,
+                job: entry.job.job_id,
                 reason: FailureKind::Cancelled,
             });
-            return Some(WorkerReport::CancelAcknowledged { job: job.job_id });
+            return Some(WorkerReport::CancelAcknowledged { job: entry.job.job_id });
         }
 
-        Some(self.execute_job(&job))
+        Some(self.execute_job(&entry.job))
     }
 
     fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
@@ -239,7 +247,7 @@ impl<T: HttpTransport> WorkerPort<String> for OpenResponsesWorkerPort<T> {
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
         if self.unacked_report.as_ref().is_some_and(|report| report.job_id() == job)
             || self.reports.iter().any(|report| report.job_id() == job)
-            || self.pending.iter().any(|pending| pending.job_id == job)
+            || self.pending.iter().any(|entry| entry.job.job_id == job)
         {
             WorkerJobOwnership::Owned
         } else {
@@ -252,11 +260,7 @@ impl<T: HttpTransport> WorkerPort<String> for OpenResponsesWorkerPort<T> {
     }
 
     fn retention_state(&self) -> WorkerRetentionState {
-        if self.unacked_report.is_some()
-            || !self.reports.is_empty()
-            || !self.pending.is_empty()
-            || !self.cancelled.is_empty()
-        {
+        if self.unacked_report.is_some() || !self.reports.is_empty() || !self.pending.is_empty() {
             WorkerRetentionState::RetainingWork
         } else {
             WorkerRetentionState::Clean
@@ -1741,6 +1745,43 @@ mod tests {
                     Some(WorkerReport::Failed { job: job_cancel, reason: FailureKind::TimedOut })
                 );
                 assert_eq!(port_cancel.poll_report(), None);
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn unknown_and_post_drain_cancels_keep_sync_llm_port_clean() {
+            let checked = sample_config(false).map(|cfg| {
+                let mut transport = FakeHttpTransport::new();
+                transport.push_error(TransportError::IoFailed("boom".to_owned()));
+                let mut port = OpenResponsesWorkerPort::new(cfg, transport, Vec::new());
+
+                for raw in 1_000u64..1_050 {
+                    if let Ok(unknown) = JobId::try_new(raw) {
+                        port.send_cancel(unknown);
+                    }
+                }
+                assert_eq!(port.retention_state(), symbiote_runtime::WorkerRetentionState::Clean);
+
+                let j1 = JobId::const_new::<1>();
+                assert_eq!(
+                    port.dispatch(make_job(j1, CapabilityId::const_new::<1>(), vec![])),
+                    Ok(())
+                );
+                assert_eq!(
+                    port.retention_state(),
+                    symbiote_runtime::WorkerRetentionState::RetainingWork
+                );
+                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j1 }));
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Failed { job: j1, reason: FailureKind::CapabilityError })
+                );
+                assert_eq!(port.poll_report(), None);
+                assert_eq!(port.retention_state(), symbiote_runtime::WorkerRetentionState::Clean);
+
+                port.send_cancel(j1);
+                assert_eq!(port.retention_state(), symbiote_runtime::WorkerRetentionState::Clean);
             });
             assert_eq!(checked, Some(()));
         }
