@@ -929,7 +929,10 @@ fn rust_module_dirs(file: &Path) -> (PathBuf, Option<PathBuf>) {
 }
 
 fn eval_static_string_expr(stream: TokenStream) -> Option<String> {
-    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    let mut tokens: Vec<TokenTree> = stream.into_iter().collect();
+    if matches!(tokens.last(), Some(TokenTree::Punct(p)) if p.as_char() == ',') {
+        tokens.pop();
+    }
     match tokens.as_slice() {
         [TokenTree::Literal(_)] => {
             syn::parse2::<syn::LitStr>(tokens.into_iter().collect()).ok().map(|lit| lit.value())
@@ -2690,7 +2693,7 @@ TOTAL                                         600                70    88.33%   
         clean.write("crates/demo/src/helper.inc", "pub fn ok() {}\n")?;
         assert_eq!(check_rust_hygiene(&clean.path), Ok(()));
 
-        // 2. include!("...") carrying #[coverage(off)] in a .inc file is caught.
+        // 2. include!("...") and trailing-comma include!("...",) carrying #[coverage(off)] are caught.
         let cov_inc = TestTempDir::new("hygiene-inc-cov")?;
         cov_inc.write("crates/demo/src/lib.rs", "include!(\"hidden.inc\");\n")?;
         cov_inc.write("crates/demo/src/hidden.inc", "#[coverage(off)]\nfn f() {}\n")?;
@@ -2698,6 +2701,15 @@ TOTAL                                         600                70    88.33%   
         assert!(
             err.as_ref().is_err_and(|m| m.contains("hidden.inc") && m.contains("coverage(...)")),
             "expected coverage violation in hidden.inc, got: {err:?}"
+        );
+
+        let trailing_comma_inc = TestTempDir::new("hygiene-inc-trailing-comma")?;
+        trailing_comma_inc.write("crates/demo/src/lib.rs", "include!(\"hidden.inc\",);\n")?;
+        trailing_comma_inc.write("crates/demo/src/hidden.inc", "#[coverage(off)]\nfn f() {}\n")?;
+        let err = check_rust_hygiene(&trailing_comma_inc.path);
+        assert!(
+            err.as_ref().is_err_and(|m| m.contains("hidden.inc") && m.contains("coverage(...)")),
+            "expected trailing-comma include! violation in hidden.inc, got: {err:?}"
         );
 
         // 3. Expression/statement fragment via core::include!(concat!(...)) inherits Verus aliases.
