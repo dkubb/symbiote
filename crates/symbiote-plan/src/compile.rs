@@ -14,9 +14,9 @@ use symbiote_petri::{
 };
 
 use crate::domain::{
-    CAP_PLAN_FORK, CAP_PLAN_JOIN, FIRST_TASK_CAPABILITY_ID, MAX_DEPENDS_PER_TASK, PlanFilter,
-    PlanStepKind, PlanTask, TaskAssignee, TaskBranch, TaskDescription, TaskId, TaskStatus,
-    TaskTitle, TaskWorktreePath,
+    CAP_PLAN_FORK, CAP_PLAN_JOIN, FIRST_TASK_CAPABILITY_ID, LAST_TASK_CAPABILITY_ID,
+    MAX_DEPENDS_PER_TASK, PlanFilter, PlanStepKind, PlanTask, TaskAssignee, TaskBranch,
+    TaskDescription, TaskId, TaskStatus, TaskTitle, TaskWorktreePath,
 };
 use crate::graph::TaskGraph;
 use crate::proofs::{classify_dependency_ports, task_capability_raw};
@@ -117,6 +117,8 @@ pub enum TaskBindingError {
     },
     /// A `PlanStepKind::Task` binding carried a capability below [`FIRST_TASK_CAPABILITY_ID`].
     ReservedTaskCapability(CapabilityId),
+    /// A `PlanStepKind::Task` binding carried a capability above [`LAST_TASK_CAPABILITY_ID`].
+    TaskCapabilityOutOfRange(CapabilityId),
     /// A `PlanStepKind::Task` binding declared more than [`MAX_DEPENDS_PER_TASK`] prerequisites.
     TooManyDependencies {
         /// Identifier of the violating task.
@@ -157,6 +159,11 @@ impl fmt::Display for TaskBindingError {
             Self::ReservedTaskCapability(cap) => write!(
                 f,
                 "task binding capability {} is below minimum task capability {FIRST_TASK_CAPABILITY_ID}",
+                cap.as_u16()
+            ),
+            Self::TaskCapabilityOutOfRange(cap) => write!(
+                f,
+                "task binding capability {} exceeds maximum task capability {LAST_TASK_CAPABILITY_ID}",
                 cap.as_u16()
             ),
             Self::TooManyDependencies { task_id, count, max } => write!(
@@ -255,7 +262,8 @@ impl BoundTask {
     ///
     /// # Errors
     ///
-    /// Returns [`TaskBindingError`] when `capability_id` is reserved (`< FIRST_TASK_CAPABILITY_ID`)
+    /// Returns [`TaskBindingError`] when `capability_id` falls outside
+    /// `FIRST_TASK_CAPABILITY_ID..=LAST_TASK_CAPABILITY_ID` (`1001..=1256`)
     /// or `task.depends_on()` violates bound, self-dependency, or uniqueness invariants.
     pub fn try_from_plan_task(
         capability_id: CapabilityId,
@@ -263,6 +271,9 @@ impl BoundTask {
     ) -> Result<Self, TaskBindingError> {
         if capability_id.as_u16() < FIRST_TASK_CAPABILITY_ID {
             return Err(TaskBindingError::ReservedTaskCapability(capability_id));
+        }
+        if capability_id.as_u16() > LAST_TASK_CAPABILITY_ID {
+            return Err(TaskBindingError::TaskCapabilityOutOfRange(capability_id));
         }
         let deps = task.depends_on();
         if deps.len() > MAX_DEPENDS_PER_TASK {
@@ -308,7 +319,7 @@ impl BoundTask {
         }
     }
 
-    /// Return the deterministic task [`CapabilityId`] (`>= FIRST_TASK_CAPABILITY_ID`).
+    /// Return the deterministic task [`CapabilityId`] (`FIRST_TASK_CAPABILITY_ID..=LAST_TASK_CAPABILITY_ID`).
     #[inline]
     #[must_use]
     pub const fn capability_id(&self) -> CapabilityId {
@@ -1558,6 +1569,18 @@ mod tests {
                 BoundTask::try_from_plan_task(CAP_PLAN_FORK, &plan_task),
                 Err(TaskBindingError::ReservedTaskCapability(CAP_PLAN_FORK))
             );
+            assert_eq!(
+                BoundTask::try_from_plan_task(CapabilityId::const_new::<1000>(), &plan_task),
+                Err(TaskBindingError::ReservedTaskCapability(CapabilityId::const_new::<1000>()))
+            );
+            assert!(
+                BoundTask::try_from_plan_task(CapabilityId::const_new::<1256>(), &plan_task)
+                    .is_ok()
+            );
+            assert_eq!(
+                BoundTask::try_from_plan_task(CapabilityId::const_new::<1257>(), &plan_task),
+                Err(TaskBindingError::TaskCapabilityOutOfRange(CapabilityId::const_new::<1257>()))
+            );
             let self_dep =
                 PlanTask::new(t1.clone(), TaskTitle::from_str("Self")?, TaskStatus::Pending)
                     .with_depends_on(vec![t1.clone()]);
@@ -1595,6 +1618,7 @@ mod tests {
                     actual: CAP_PLAN_JOIN,
                 },
                 TaskBindingError::ReservedTaskCapability(CAP_PLAN_FORK),
+                TaskBindingError::TaskCapabilityOutOfRange(CapabilityId::const_new::<1257>()),
                 TaskBindingError::TooManyDependencies { task_id: t1.clone(), count: 65, max: 64 },
                 TaskBindingError::SelfDependency(t1),
                 TaskBindingError::DuplicateDependency(t2),
@@ -1632,6 +1656,8 @@ mod tests {
                 r#"{"kind":"task","capability_id":1001,"transition_id":2,"title":"A","status":"pending","depends_on":[]}"#,
                 r#"{"kind":"task","capability_id":1001,"transition_id":2,"task_id":null,"title":"A","status":"pending","depends_on":[]}"#,
                 r#"{"kind":"task","capability_id":1,"transition_id":1,"task_id":"T-1","title":"A","status":"pending","depends_on":[]}"#,
+                r#"{"kind":"task","capability_id":1000,"transition_id":1,"task_id":"T-1","title":"A","status":"pending","depends_on":[]}"#,
+                r#"{"kind":"task","capability_id":1257,"transition_id":1,"task_id":"T-1","title":"A","status":"pending","depends_on":[]}"#,
                 r#"{"kind":"plan_join","capability_id":2,"transition_id":4,"depends_on":[]}"#,
                 r#"{"kind":"plan_join","capability_id":2,"transition_id":4,"depends_on":["T-1"]}"#,
                 r#"{"kind":"plan_join","capability_id":2,"transition_id":4,"depends_on":["T-1","T-1"]}"#,
@@ -1795,6 +1821,42 @@ mod proptests {
                             let decoded = serde_json::from_str::<crate::TaskBinding>(&json).ok();
                             prop_assert_eq!(decoded.as_ref(), Some(binding));
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    mod bound_task {
+        use core::str::FromStr;
+
+        use proptest::prelude::*;
+        use symbiote_kernel::CapabilityId;
+
+        use crate::compile::{BoundTask, TaskBindingError};
+        use crate::domain::{
+            FIRST_TASK_CAPABILITY_ID, LAST_TASK_CAPABILITY_ID, PlanTask, TaskId, TaskStatus,
+            TaskTitle,
+        };
+
+        proptest! {
+            #[test]
+            fn try_from_plan_task_enforces_compiler_capability_range(
+                raw_cap in prop_oneof![1u16..=1005, 1250u16..=1270, 65_000u16..=u16::MAX]
+            ) {
+                if let (Ok(cap), Ok(tid), Ok(title)) = (
+                    CapabilityId::try_new(raw_cap),
+                    TaskId::from_str("T-1"),
+                    TaskTitle::from_str("Work"),
+                ) {
+                    let task = PlanTask::new(tid, title, TaskStatus::Pending);
+                    let res = BoundTask::try_from_plan_task(cap, &task);
+                    if raw_cap < FIRST_TASK_CAPABILITY_ID {
+                        prop_assert_eq!(res, Err(TaskBindingError::ReservedTaskCapability(cap)));
+                    } else if raw_cap > LAST_TASK_CAPABILITY_ID {
+                        prop_assert_eq!(res, Err(TaskBindingError::TaskCapabilityOutOfRange(cap)));
+                    } else {
+                        prop_assert!(res.is_ok_and(|b| b.capability_id() == cap));
                     }
                 }
             }

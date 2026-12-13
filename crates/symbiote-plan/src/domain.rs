@@ -23,6 +23,9 @@ pub const CAP_PLAN_JOIN: CapabilityId = CapabilityId::const_new::<2>();
 /// First `CapabilityId` value assigned to compiled `PlanTask` transitions (`1001`).
 pub const FIRST_TASK_CAPABILITY_ID: u16 = 1001;
 
+/// Last `CapabilityId` value assignable to compiled `PlanTask` transitions (`1256`).
+pub const LAST_TASK_CAPABILITY_ID: u16 = 1256;
+
 /// Bounded UTF-8 YAML document representing a `dag-chart` task plan (`1..=1_048_576` bytes).
 ///
 /// Leading whitespace is preserved so YAML indentation remains intact before parsing.
@@ -444,9 +447,10 @@ mod tests {
     use verin::ClosedSet;
 
     use super::{
-        CAP_PLAN_FORK, CAP_PLAN_JOIN, FIRST_TASK_CAPABILITY_ID, MAX_DEPENDS_PER_TASK,
-        MAX_PLAN_TASKS, MAX_PLAN_YAML_BYTES, PlanFilter, PlanStepKind, PlanTask, PlanYaml,
-        TaskAssignee, TaskBranch, TaskDescription, TaskId, TaskStatus, TaskTitle, TaskWorktreePath,
+        CAP_PLAN_FORK, CAP_PLAN_JOIN, FIRST_TASK_CAPABILITY_ID, LAST_TASK_CAPABILITY_ID,
+        MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, MAX_PLAN_YAML_BYTES, PlanFilter, PlanStepKind,
+        PlanTask, PlanYaml, TaskAssignee, TaskBranch, TaskDescription, TaskId, TaskStatus,
+        TaskTitle, TaskWorktreePath,
     };
 
     mod constants {
@@ -457,6 +461,7 @@ mod tests {
             assert_eq!(CAP_PLAN_FORK.as_u16(), 1);
             assert_eq!(CAP_PLAN_JOIN.as_u16(), 2);
             assert_eq!(FIRST_TASK_CAPABILITY_ID, 1001);
+            assert_eq!(LAST_TASK_CAPABILITY_ID, 1256);
             assert_eq!(MAX_PLAN_YAML_BYTES, 1_048_576);
             assert_eq!(MAX_PLAN_TASKS, 1024);
             assert_eq!(MAX_DEPENDS_PER_TASK, 64);

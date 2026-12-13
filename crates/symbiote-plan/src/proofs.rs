@@ -7,13 +7,19 @@ use vstd::prelude::{Seq, int};
 
 use symbiote_petri::{MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS, PortKind};
 
-use crate::domain::{CAP_PLAN_FORK, CAP_PLAN_JOIN, FIRST_TASK_CAPABILITY_ID};
+use crate::domain::{
+    CAP_PLAN_FORK, CAP_PLAN_JOIN, FIRST_TASK_CAPABILITY_ID, LAST_TASK_CAPABILITY_ID,
+};
 
 const _: () = assert!(PETRI_MAX_PLACES == MAX_PLACES);
 const _: () = assert!(PETRI_MAX_TRANSITIONS == MAX_TRANSITIONS);
 const _: () = assert!(PETRI_MAX_INPUT_PORTS == MAX_INPUT_PORTS);
 const _: () = assert!(PETRI_MAX_OUTPUT_PLACES == MAX_OUTPUT_PLACES);
 const _: () = assert!(PLAN_FIRST_TASK_CAP == FIRST_TASK_CAPABILITY_ID);
+const _: () = assert!(PLAN_LAST_TASK_CAP == LAST_TASK_CAPABILITY_ID);
+const _: () = assert!(
+    PLAN_LAST_TASK_CAP as usize == PLAN_FIRST_TASK_CAP as usize + PETRI_MAX_TRANSITIONS - 1
+);
 const _: () = assert!(PLAN_FORK_CAP_RAW == CAP_PLAN_FORK.as_u16());
 const _: () = assert!(PLAN_JOIN_CAP_RAW == CAP_PLAN_JOIN.as_u16());
 
@@ -98,6 +104,9 @@ verin::verus! {
 
     /// Local mirror of `FIRST_TASK_CAPABILITY_ID` (`1001`).
     pub const PLAN_FIRST_TASK_CAP: u16 = 1001;
+
+    /// Local mirror of `LAST_TASK_CAPABILITY_ID` (`1256`).
+    pub const PLAN_LAST_TASK_CAP: u16 = 1256;
 
     impl PlanTopology {
         /// Specification predicate enforcing finite simple DAG structural invariants:
@@ -438,6 +447,7 @@ verin::verus! {
                 task_index < PETRI_MAX_TRANSITIONS
                 && cap as usize == PLAN_FIRST_TASK_CAP as usize + task_index
                 && cap >= PLAN_FIRST_TASK_CAP
+                && cap <= PLAN_LAST_TASK_CAP
                 && cap != PLAN_FORK_CAP_RAW
                 && cap != PLAN_JOIN_CAP_RAW
             ),
