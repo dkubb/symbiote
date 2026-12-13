@@ -8,7 +8,7 @@ use core::fmt;
 use std::collections::BTreeSet;
 
 use serde_json::{Map, Value};
-use symbiote_adapter_cli::{PromptText, provider_response_json_schema};
+use symbiote_adapter_cli::{PromptText, provider_response_openai_strict_schema};
 
 use crate::config::OpenResponsesConfig;
 
@@ -78,7 +78,7 @@ pub enum TextFormatDto {
         name: String,
         /// Enforce strict schema conformance on the provider side.
         strict: bool,
-        /// Root JSON Schema object returned by [`provider_response_json_schema`].
+        /// Root JSON Schema object returned by [`provider_response_openai_strict_schema`].
         schema: Value,
     },
 }
@@ -508,7 +508,7 @@ impl core::error::Error for GatewayError {}
 
 /// Build a strict JSON-Schema [`ResponsesRequestDto`] for `config` and `input`.
 ///
-/// Embeds [`provider_response_json_schema`] under `text.format` with
+/// Embeds [`provider_response_openai_strict_schema`] under `text.format` with
 /// `type = "json_schema"` and `strict = true`.
 #[must_use]
 pub fn build_responses_request(
@@ -523,7 +523,7 @@ pub fn build_responses_request(
             format: TextFormatDto::JsonSchema {
                 name: PROVIDER_RESPONSE_SCHEMA_NAME.to_owned(),
                 strict: true,
-                schema: provider_response_json_schema(),
+                schema: provider_response_openai_strict_schema(),
             },
         }),
     }
@@ -703,6 +703,17 @@ mod tests {
                             .and_then(serde_json::Value::as_str),
                         Some("object")
                     );
+                    assert_eq!(
+                        wire.pointer("/text/format/schema/additionalProperties")
+                            .and_then(serde_json::Value::as_bool),
+                        Some(false)
+                    );
+                    assert_eq!(
+                        wire.pointer("/text/format/schema/required"),
+                        Some(&serde_json::json!(["context_delta", "expansion", "outcome"]))
+                    );
+                    assert!(wire.pointer("/text/format/schema/$defs/ExpansionDto/anyOf").is_some());
+                    assert!(wire.pointer("/text/format/schema/$defs/ExpansionDto/oneOf").is_none());
                     assert!(wire.pointer("/text/format/schema/$defs/WorkflowNet").is_some());
                 });
             assert_eq!(built, Some(()));

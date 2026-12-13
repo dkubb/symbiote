@@ -397,12 +397,11 @@ impl core::error::Error for ParseError {}
 /// `symbiote-atlas` `Pattern` and `WorkflowNet` schema definitions.
 ///
 /// The returned JSON object has `"type": "object"` at its root so callers can
-/// embed it in CLI instructions or pass it directly to `--json-schema` or
-/// `--output-schema`.
+/// embed it in CLI instructions or pass it directly to `--json-schema`.
 #[must_use]
 pub fn provider_response_json_schema() -> serde_json::Value {
     let mut root = schemars::schema_for!(ProviderResponseDto);
-    let pattern_schema = pattern_json_schema::<CapabilityId, GuardTag>().to_value();
+    let mut pattern_schema = pattern_json_schema::<CapabilityId, GuardTag>().to_value();
 
     let root_obj = root.ensure_object();
     let pattern_defs: Vec<(String, serde_json::Value)> = pattern_schema
@@ -412,6 +411,10 @@ pub fn provider_response_json_schema() -> serde_json::Value {
         .flatten()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    if let Some(pattern_obj) = pattern_schema.as_object_mut() {
+        drop(pattern_obj.remove("$defs"));
+        drop(pattern_obj.remove("$schema"));
+    }
     let _ = root_obj.get_mut("$defs").and_then(serde_json::Value::as_object_mut).map(|defs_obj| {
         for (name, def_schema) in &pattern_defs {
             let _entry = defs_obj.entry(name.clone()).or_insert(def_schema.clone());
@@ -420,6 +423,79 @@ pub fn provider_response_json_schema() -> serde_json::Value {
     });
 
     root.to_value()
+}
+
+fn normalize_openai_strict_node(value: &mut serde_json::Value, is_root: bool) {
+    const STRICT_FORBIDDEN_KEYWORDS: &[&str] = &[
+        "$schema",
+        "default",
+        "minLength",
+        "maxLength",
+        "minItems",
+        "maxItems",
+        "minimum",
+        "maximum",
+        "pattern",
+    ];
+
+    match value {
+        serde_json::Value::Object(map) => {
+            if !is_root {
+                drop(map.remove("$defs"));
+            }
+            for keyword in STRICT_FORBIDDEN_KEYWORDS {
+                drop(map.remove(*keyword));
+            }
+            if let Some(one_of) = map.remove("oneOf") {
+                drop(map.insert("anyOf".to_owned(), one_of));
+            }
+            if let Some(props) = map.get("properties").and_then(serde_json::Value::as_object) {
+                let required: Vec<serde_json::Value> =
+                    props.keys().cloned().map(serde_json::Value::String).collect();
+                drop(map.insert("additionalProperties".to_owned(), serde_json::Value::Bool(false)));
+                drop(map.insert("required".to_owned(), serde_json::Value::Array(required)));
+            }
+            for (key, child) in map.iter_mut() {
+                match key.as_str() {
+                    "$defs" | "properties" => {
+                        if let Some(child_map) = child.as_object_mut() {
+                            for nested in child_map.values_mut() {
+                                normalize_openai_strict_node(nested, false);
+                            }
+                        }
+                    }
+                    "anyOf" | "items" | "additionalProperties" => {
+                        normalize_openai_strict_node(child, false);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                normalize_openai_strict_node(item, false);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Export the `OpenAI` strict-mode JSON Schema derived from
+/// [`provider_response_json_schema`] for `codex exec --output-schema` and
+/// `OpenResponses` `text.format` (`strict: true`).
+///
+/// Guarantees that every object schema recursively declares
+/// `"additionalProperties": false` and lists every property key in `"required"`,
+/// replaces `"oneOf"` unions with `"anyOf"`, and omits keywords rejected by
+/// `OpenAI` strict Structured Outputs validation (`$schema`, `default`,
+/// `minLength`, `maxLength`, `minItems`, `maxItems`, `minimum`, `maximum`,
+/// `pattern`, and nested `$defs`). Symbiote enforces all domain value and
+/// length bounds fail-closed in [`parse_provider_response`].
+#[must_use]
+pub fn provider_response_openai_strict_schema() -> serde_json::Value {
+    let mut schema = provider_response_json_schema();
+    normalize_openai_strict_node(&mut schema, true);
+    schema
 }
 
 /// Extract, decode, and validate a provider response through the Anti-Corruption Layer.
@@ -601,7 +677,7 @@ mod tests {
     use super::{
         ExpansionDto, ParseError, ParsedProviderOutput, ProviderResponseDto,
         json_error_category_label, parse_provider_response, provider_response_json_schema,
-        render_job_prompt, serde_json_error_summary,
+        provider_response_openai_strict_schema, render_job_prompt, serde_json_error_summary,
     };
 
     mod parse_error {
@@ -1118,6 +1194,156 @@ mod tests {
             });
             assert!(!validate_against_schema(&schema, &empty_inputs_doc));
             assert!(parse_provider_response(&empty_inputs_doc.to_string()).is_err());
+        }
+
+        fn assert_openai_strict_node(
+            root_defs: &serde_json::Map<String, serde_json::Value>,
+            node: &serde_json::Value,
+            is_root: bool,
+            path: &str,
+        ) {
+            match node {
+                serde_json::Value::Object(map) => {
+                    if !is_root {
+                        assert!(!map.contains_key("$defs"), "nested $defs forbidden at {path}");
+                    }
+                    for forbidden in [
+                        "$schema",
+                        "oneOf",
+                        "default",
+                        "minLength",
+                        "maxLength",
+                        "minItems",
+                        "maxItems",
+                        "minimum",
+                        "maximum",
+                        "pattern",
+                    ] {
+                        assert!(
+                            !map.contains_key(forbidden),
+                            "`{forbidden}` forbidden in OpenAI strict schema at {path}"
+                        );
+                    }
+                    if let Some(ref_str) = map.get("$ref").and_then(serde_json::Value::as_str) {
+                        assert_eq!(map.len(), 1, "$ref must have no siblings at {path}");
+                        let target = ref_str.strip_prefix("#/$defs/");
+                        assert!(
+                            target.is_some_and(|name| root_defs.contains_key(name)),
+                            "unresolved $ref `{ref_str}` at {path}"
+                        );
+                    }
+                    if let Some(props) =
+                        map.get("properties").and_then(serde_json::Value::as_object)
+                    {
+                        assert_eq!(
+                            map.get("additionalProperties"),
+                            Some(&serde_json::Value::Bool(false)),
+                            "additionalProperties: false required at {path}"
+                        );
+                        let required: Vec<&str> = map
+                            .get("required")
+                            .and_then(serde_json::Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(serde_json::Value::as_str)
+                            .collect();
+                        let expected: Vec<&str> = props.keys().map(String::as_str).collect();
+                        assert_eq!(required, expected, "all properties must be required at {path}");
+                        for (prop_name, prop_schema) in props {
+                            assert_openai_strict_node(
+                                root_defs,
+                                prop_schema,
+                                false,
+                                &format!("{path}.properties.{prop_name}"),
+                            );
+                        }
+                    }
+                    if is_root
+                        && let Some(defs) = map.get("$defs").and_then(serde_json::Value::as_object)
+                    {
+                        for (def_name, def_schema) in defs {
+                            assert_openai_strict_node(
+                                root_defs,
+                                def_schema,
+                                false,
+                                &format!("$defs.{def_name}"),
+                            );
+                        }
+                    }
+                    if let Some(any_of) = map.get("anyOf").and_then(serde_json::Value::as_array) {
+                        for (idx, branch) in any_of.iter().enumerate() {
+                            assert_openai_strict_node(
+                                root_defs,
+                                branch,
+                                false,
+                                &format!("{path}.anyOf[{idx}]"),
+                            );
+                        }
+                    }
+                    if let Some(items) = map.get("items") {
+                        assert_openai_strict_node(
+                            root_defs,
+                            items,
+                            false,
+                            &format!("{path}.items"),
+                        );
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for (idx, item) in items.iter().enumerate() {
+                        assert_openai_strict_node(
+                            root_defs,
+                            item,
+                            false,
+                            &format!("{path}[{idx}]"),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        #[test]
+        fn openai_strict_schema_satisfies_all_strict_mode_structural_invariants() {
+            let strict = provider_response_openai_strict_schema();
+            assert_eq!(strict, provider_response_openai_strict_schema());
+            assert_eq!(strict.get("type").and_then(serde_json::Value::as_str), Some("object"));
+            let defs = strict.get("$defs").and_then(serde_json::Value::as_object);
+            assert!(defs.is_some());
+            if let Some(defs_map) = defs {
+                assert_openai_strict_node(defs_map, &strict, true, "root");
+            }
+
+            // Explicit nullable fields satisfy both the OpenAI strict schema and parser.
+            let strict_wf = serde_json::json!({
+                "net": {
+                    "places": [1, 2],
+                    "transitions": [{
+                        "id": 1,
+                        "inputs": [{"place": 1, "kind": "dependency", "guard": null}],
+                        "outputs": [2],
+                        "body": {"Atomic": 7}
+                    }]
+                },
+                "entry": 1,
+                "exit": 2,
+                "terminals": []
+            });
+            let strict_valid = [
+                serde_json::json!({"outcome": 1, "context_delta": [], "expansion": null}),
+                serde_json::json!({"outcome": 1, "context_delta": ["ok"], "expansion": {"PatternRef": {"id": "core/review", "version": null}}}),
+                serde_json::json!({"outcome": 1, "context_delta": [], "expansion": {"PatternRef": {"id": "core/review", "version": 2}}}),
+                serde_json::json!({"outcome": 1, "context_delta": [], "expansion": {"InlineWorkflow": strict_wf}}),
+            ];
+            for doc in strict_valid {
+                assert!(validate_against_schema(&strict, &doc), "strict rejected {doc}");
+                assert!(parse_provider_response(&doc.to_string()).is_ok());
+            }
+            // Strict schema requires explicit `expansion` key (null when absent).
+            assert!(!validate_against_schema(
+                &strict,
+                &serde_json::json!({"outcome": 1, "context_delta": []})
+            ));
         }
     }
 

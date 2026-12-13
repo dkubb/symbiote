@@ -14,7 +14,7 @@ mod worker;
 
 pub use crate::envelope::{
     ExpansionDto, ParseError, ParsedProviderOutput, ProviderResponseDto, parse_provider_response,
-    provider_response_json_schema, render_job_prompt,
+    provider_response_json_schema, provider_response_openai_strict_schema, render_job_prompt,
 };
 pub use crate::provider::{
     CliArg, CliExecutionMode, CliGatewayError, CliProviderConfig, CliProviderKind, ExtraCliArgs,
