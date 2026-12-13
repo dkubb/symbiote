@@ -323,7 +323,7 @@ impl EventLogStore for FileEventLogStore {
         let file = &mut self.file;
         let committed_len = &mut self.committed_len;
         let poisoned_reason = &mut self.poisoned_reason;
-        drop(self.causal_log.admit_with_persist(
+        match self.causal_log.admit_with_persist(
             Proposal::new(id, event.payload().clone()),
             |_, _| Ok::<(), core::convert::Infallible>(()),
             |decision| match decision {
@@ -343,8 +343,13 @@ impl EventLogStore for FileEventLogStore {
                     path.display(),
                 ))),
             },
-        )?);
-        Ok(())
+        )? {
+            Ok(_) => Ok(()),
+            Err(refusal) => Err(StoreError::Backend(format!(
+                "invalid causal event {id} in `{}`: {refusal}",
+                path.display(),
+            ))),
+        }
     }
 
     fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
@@ -2614,6 +2619,32 @@ mod tests {
 
                 drop(stop_guard);
                 assert!(spawner.join().is_ok());
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn persist_accepted_fails_closed_on_missing_cause_at_rejected_cap() {
+            let checked = (|| -> Option<()> {
+                let dir = TempSessionDir::new("event-log-rejected-cap-accepted").ok()?;
+                let (_ev1, ev2_missing_cause) = sample_two_accepted()?;
+                let rej_id = EventId::try_new(9, 1).ok()?;
+
+                let mut store = FileEventLogStore::open(dir.path()).ok()?;
+                store.causal_log = symbiote_event_log::EventLog::with_limits(
+                    symbiote_event_log::DEFAULT_MAX_EVENTS,
+                    1,
+                );
+                store.max_rejected_events = 1;
+                assert_eq!(store.persist_rejected(rej_id, "at cap"), Ok(()));
+
+                let res = store.persist_accepted(&ev2_missing_cause);
+                assert!(
+                    matches!(res, Err(StoreError::Backend(ref msg)) if msg.contains("invalid causal event")),
+                    "expected fail-closed Backend error at rejected cap, got {res:?}"
+                );
+                assert_eq!(store.accepted(), []);
                 Some(())
             })();
             assert_eq!(checked, Some(()));
