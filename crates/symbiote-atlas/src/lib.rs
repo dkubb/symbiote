@@ -14,6 +14,7 @@ mod catalog;
 mod combinators;
 mod id;
 mod pattern;
+mod routing;
 
 pub use crate::action::{
     CapabilityClass, LlmTransition, MAX_TOKEN_BUDGET, ModelName, NativeOperation, NativeTransition,
@@ -31,3 +32,7 @@ pub use crate::pattern::PatternSerializeError;
 #[cfg(feature = "schemars")]
 pub use crate::pattern::pattern_json_schema;
 pub use crate::pattern::{MAX_PATTERN_JSON_BYTES, Pattern, PatternJson};
+pub use crate::routing::{
+    ActionExecutionPlan, CostSummaryError, MAX_WORKFLOW_TOKEN_BUDGET, ModelRoute, RoutingPolicy,
+    WorkflowCostSummary, WorkflowCostSummaryError,
+};

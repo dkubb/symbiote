@@ -114,3 +114,20 @@ Feature: Externalized WorkflowNet Pattern Catalog and Combinators
       Given JSON payloads with an LLM field on a native variant, a raw model on an LLM variant, duplicate keys, or invalid StepLabel values
       When WorkflowAction deserialization runs on each payload
       Then deserialization fails for every invalid payload
+
+  Rule: RoutingPolicy maps every CapabilityClass deterministically and accounts for workflow token budgets
+
+    @ATLAS-16
+    Scenario: RoutingPolicy resolves every CapabilityClass totally and plans NativeTransition at zero tokens
+      Given a validated RoutingPolicy assigning a ModelRoute with positive TokenBudget to each CapabilityClass
+      When RoutingPolicy::resolve_action runs on NativeTransition and LlmTransition actions
+      Then every NativeTransition resolves to ActionExecutionPlan::Native with zero token cost
+      And every LlmTransition resolves to ActionExecutionPlan::Llm with the exact ModelRoute for its CapabilityClass
+
+    @ATLAS-17
+    Scenario: WorkflowCostSummary proves zero-token native workflows and monotonic budget reduction
+      Given a pure native WorkflowNet and a mixed WorkflowNet with native and LLM transitions
+      When RoutingPolicy::summarize_workflow evaluates each WorkflowNet
+      Then native_transitions plus llm_transitions equals total_transitions for both workflows
+      And the pure native WorkflowNet reports zero llm_transitions and zero max_llm_token_budget
+      And converting an LlmTransition to a NativeTransition strictly reduces max_llm_token_budget

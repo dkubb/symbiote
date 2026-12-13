@@ -8,7 +8,8 @@ use core::fmt;
 use serde::de::{self, DeserializeSeed, SeqAccess, Visitor};
 use serde::ser::{self, Serialize, SerializeMap, SerializeSeq, SerializeStruct, Serializer};
 use symbiote_atlas::{
-    CapabilityClass, LlmTransition, NativeOperation, NativeTransition, StepLabel,
+    CapabilityClass, LlmTransition, ModelName, ModelRoute, NativeOperation, NativeTransition,
+    ProviderFamily, RoutingPolicy, StepLabel, TokenBudget, WorkflowCostSummary,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -402,6 +403,63 @@ fn native_and_llm_transitions_round_trip_compact_serde() -> Result<(), Box<dyn s
     if let Value::Seq(mut extra) = encoded_llm {
         extra.push(Value::Str("trailing".to_owned()));
         assert!(from_value::<LlmTransition>(Value::Seq(extra), false).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn routing_models_round_trip_compact_serde() -> Result<(), Box<dyn std::error::Error>> {
+    let route = ModelRoute::new(
+        ProviderFamily::OpenAi,
+        ModelName::try_new("gpt-5.4".to_owned())?,
+        TokenBudget::const_new::<64_000>(),
+    );
+    let _hr_route = to_value(&route, true, None)?;
+    for fail_step in 0..=6 {
+        assert!(to_value(&route, true, Some(fail_step)).is_err());
+    }
+    for fail_step in 0..=3 {
+        assert!(to_value(&route, false, Some(fail_step)).is_err());
+    }
+    let encoded_route = to_value(&route, false, None)?;
+    assert_eq!(from_value::<ModelRoute>(encoded_route.clone(), false)?, route);
+    assert!(from_value::<ModelRoute>(encoded_route.clone(), true).is_err());
+    if let Value::Seq(mut extra) = encoded_route {
+        extra.push(Value::U32(1));
+        assert!(from_value::<ModelRoute>(Value::Seq(extra), false).is_err());
+    }
+
+    let policy =
+        RoutingPolicy::new(route.clone(), route.clone(), route.clone(), route.clone(), route);
+    let _hr_policy = to_value(&policy, true, None)?;
+    for fail_step in 0..=10 {
+        assert!(to_value(&policy, true, Some(fail_step)).is_err());
+    }
+    for fail_step in 0..=5 {
+        assert!(to_value(&policy, false, Some(fail_step)).is_err());
+    }
+    let encoded_policy = to_value(&policy, false, None)?;
+    assert_eq!(from_value::<RoutingPolicy>(encoded_policy.clone(), false)?, policy);
+    assert!(from_value::<RoutingPolicy>(encoded_policy.clone(), true).is_err());
+    if let Value::Seq(mut extra) = encoded_policy {
+        extra.push(Value::U32(1));
+        assert!(from_value::<RoutingPolicy>(Value::Seq(extra), false).is_err());
+    }
+
+    let summary = WorkflowCostSummary::try_new(3, 1, 4, 64_000)?;
+    let _hr_summary = to_value(&summary, true, None)?;
+    for fail_step in 0..=8 {
+        assert!(to_value(&summary, true, Some(fail_step)).is_err());
+    }
+    for fail_step in 0..=4 {
+        assert!(to_value(&summary, false, Some(fail_step)).is_err());
+    }
+    let encoded_summary = to_value(&summary, false, None)?;
+    assert_eq!(from_value::<WorkflowCostSummary>(encoded_summary.clone(), false)?, summary);
+    assert!(from_value::<WorkflowCostSummary>(encoded_summary.clone(), true).is_err());
+    if let Value::Seq(mut extra) = encoded_summary {
+        extra.push(Value::U64(1));
+        assert!(from_value::<WorkflowCostSummary>(Value::Seq(extra), false).is_err());
     }
     Ok(())
 }

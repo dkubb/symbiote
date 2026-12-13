@@ -11,9 +11,10 @@ use symbiote_atlas::PatternJson;
 #[cfg(feature = "schemars")]
 use symbiote_atlas::pattern_json_schema;
 use symbiote_atlas::{
-    CapabilityClass, CatalogError, CombinatorError, InMemoryPatternCatalog, JoinerMode,
-    MAX_FAN_OUT_BRANCHES, NativeOperation, Pattern, PatternCatalog, PatternId, PatternVersion,
-    StepLabel, WorkflowAction, composite_step, fan_out_join, fan_out_join_place_count,
+    ActionExecutionPlan, CapabilityClass, CatalogError, CombinatorError, InMemoryPatternCatalog,
+    JoinerMode, MAX_FAN_OUT_BRANCHES, ModelName, ModelRoute, NativeOperation, Pattern,
+    PatternCatalog, PatternId, PatternVersion, ProviderFamily, RoutingPolicy, StepLabel,
+    TokenBudget, WorkflowAction, composite_step, fan_out_join, fan_out_join_place_count,
     guarded_branch, guarded_branch_place_count, sequence, sequence_place_count,
     with_terminal_branch,
 };
@@ -463,4 +464,130 @@ fn atlas_15_workflow_action_rejects_invalid_json_payloads() {
             "expected invalid WorkflowAction payload to fail: {payload}"
         );
     }
+}
+
+fn sample_routing_policy() -> Result<RoutingPolicy, Box<dyn Error>> {
+    let plan = ModelRoute::new(
+        ProviderFamily::OpenAi,
+        ModelName::try_new("gpt-5.4".to_owned())?,
+        TokenBudget::const_new::<64_000>(),
+    );
+    let implement = ModelRoute::new(
+        ProviderFamily::CodexCli,
+        ModelName::try_new("gpt-5.4-codex".to_owned())?,
+        TokenBudget::const_new::<128_000>(),
+    );
+    let review = ModelRoute::new(
+        ProviderFamily::Gemini,
+        ModelName::try_new("gemini-2.5-pro".to_owned())?,
+        TokenBudget::const_new::<96_000>(),
+    );
+    let fixup = ModelRoute::new(
+        ProviderFamily::Anthropic,
+        ModelName::try_new("claude-sonnet-4-6".to_owned())?,
+        TokenBudget::const_new::<48_000>(),
+    );
+    let summarize = ModelRoute::new(
+        ProviderFamily::AntigravityCli,
+        ModelName::try_new("gemini-2.5-flash".to_owned())?,
+        TokenBudget::const_new::<16_000>(),
+    );
+    Ok(RoutingPolicy::new(plan, implement, review, fixup, summarize))
+}
+
+/// Scenario `@ATLAS-16`: `RoutingPolicy` resolves every `CapabilityClass` totally and plans `NativeTransition` at zero tokens.
+#[test]
+fn atlas_16_routing_policy_resolves_all_capabilities_and_zero_token_natives() -> TestResult {
+    let policy = sample_routing_policy()?;
+    let native = WorkflowAction::native(
+        StepLabel::try_new("verify-gate".to_owned())?,
+        NativeOperation::VerifyGate,
+    );
+    let native_plan = policy.resolve_action(&native);
+    assert_eq!(native_plan, ActionExecutionPlan::Native { operation: NativeOperation::VerifyGate });
+    assert_eq!(native_plan.token_cost_bound(), 0);
+
+    for cap in [
+        CapabilityClass::Plan,
+        CapabilityClass::Implement,
+        CapabilityClass::Review,
+        CapabilityClass::Fixup,
+        CapabilityClass::Summarize,
+    ] {
+        let action = WorkflowAction::llm(StepLabel::try_new("llm-step".to_owned())?, cap);
+        let plan = policy.resolve_action(&action);
+        let expected_route = policy.route_for(cap).clone();
+        assert_eq!(
+            plan,
+            ActionExecutionPlan::Llm { capability: cap, route: expected_route.clone() }
+        );
+        assert_eq!(plan.token_cost_bound(), expected_route.token_budget().as_u32());
+    }
+    Ok(())
+}
+
+/// Scenario `@ATLAS-17`: `WorkflowCostSummary` proves zero-token native workflows and monotonic budget reduction.
+#[test]
+fn atlas_17_workflow_cost_summary_proves_zero_native_cost_and_monotonic_reduction() -> TestResult {
+    let policy = sample_routing_policy()?;
+
+    let pure_native_wf = sequence(vec![
+        WorkflowAction::native(
+            StepLabel::try_new("format-check".to_owned())?,
+            NativeOperation::FormatCheck,
+        ),
+        WorkflowAction::native(
+            StepLabel::try_new("lint-check".to_owned())?,
+            NativeOperation::LintCheck,
+        ),
+        WorkflowAction::native(
+            StepLabel::try_new("verify-gate".to_owned())?,
+            NativeOperation::VerifyGate,
+        ),
+    ])?;
+    let pure_summary = policy.summarize_workflow(&pure_native_wf)?;
+    assert_eq!(
+        *pure_summary.native_transitions() + *pure_summary.llm_transitions(),
+        *pure_summary.total_transitions()
+    );
+    assert_eq!(*pure_summary.native_transitions(), 3);
+    assert_eq!(*pure_summary.llm_transitions(), 0);
+    assert_eq!(*pure_summary.max_llm_token_budget(), 0);
+
+    let mixed_wf = sequence(vec![
+        WorkflowAction::native(
+            StepLabel::try_new("worktree-setup".to_owned())?,
+            NativeOperation::WorktreeSetup,
+        ),
+        WorkflowAction::llm(
+            StepLabel::try_new("implement".to_owned())?,
+            CapabilityClass::Implement,
+        ),
+        WorkflowAction::llm(StepLabel::try_new("review".to_owned())?, CapabilityClass::Review),
+    ])?;
+    let reduced_wf = sequence(vec![
+        WorkflowAction::native(
+            StepLabel::try_new("worktree-setup".to_owned())?,
+            NativeOperation::WorktreeSetup,
+        ),
+        WorkflowAction::llm(
+            StepLabel::try_new("implement".to_owned())?,
+            CapabilityClass::Implement,
+        ),
+        WorkflowAction::native(
+            StepLabel::try_new("verify-gate".to_owned())?,
+            NativeOperation::VerifyGate,
+        ),
+    ])?;
+
+    let mixed_summary = policy.summarize_workflow(&mixed_wf)?;
+    let reduced_summary = policy.summarize_workflow(&reduced_wf)?;
+    assert_eq!(
+        *mixed_summary.native_transitions() + *mixed_summary.llm_transitions(),
+        *mixed_summary.total_transitions()
+    );
+    assert_eq!(*mixed_summary.max_llm_token_budget(), 128_000 + 96_000);
+    assert_eq!(*reduced_summary.max_llm_token_budget(), 128_000);
+    assert!(*reduced_summary.max_llm_token_budget() < *mixed_summary.max_llm_token_budget());
+    Ok(())
 }
