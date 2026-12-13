@@ -14,7 +14,9 @@ use core::fmt;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::View;
 
-pub use crate::log::{Accepted, DEFAULT_MAX_EVENTS, EventLog, EventLogIdSnapshot};
+pub use crate::log::{
+    Accepted, DEFAULT_MAX_EVENTS, DEFAULT_MAX_REJECTED, EventLog, EventLogIdSnapshot,
+};
 
 /// Unique identifier for one event producer in `1..=65535`.
 ///

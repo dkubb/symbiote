@@ -10,6 +10,9 @@ use crate::{CausalDepth, CausalRecord, EventId, Proposal, Refusal};
 /// Default maximum number of accepted events held in one [`EventLog`].
 pub const DEFAULT_MAX_EVENTS: usize = 65_536;
 
+/// Default maximum number of permanently rejected [`EventId`]s held in one [`EventLog`].
+pub const DEFAULT_MAX_REJECTED: usize = DEFAULT_MAX_EVENTS;
+
 /// Sealed fact wrapper minted only by [`EventLog::admit`].
 ///
 /// Wall-clock diagnostic metadata is stripped before construction.
@@ -178,6 +181,18 @@ verin::verus! {
 
         best.increment()
     }
+    /// Check whether one additional rejected [`EventId`] fits below `max_rejected`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn can_record_rejected(
+        rejected_len: usize,
+        max_rejected: usize,
+    ) -> (out: bool)
+        ensures
+            out <==> (rejected_len < max_rejected),
+    {
+        rejected_len < max_rejected
+    }
 }
 
 /// Append-only causal history of [`Accepted`] facts and permanently consumed
@@ -189,6 +204,7 @@ pub struct EventLog<E> {
     causal_clocks: Vec<BTreeMap<u16, EventId>>,
     rejected: BTreeSet<EventId>,
     max_events: usize,
+    max_rejected: usize,
 }
 
 impl<E> Default for EventLog<E> {
@@ -198,21 +214,31 @@ impl<E> Default for EventLog<E> {
 }
 
 impl<E> EventLog<E> {
-    /// Create an empty `EventLog` with [`DEFAULT_MAX_EVENTS`] capacity.
+    /// Create an empty `EventLog` with [`DEFAULT_MAX_EVENTS`] accepted and
+    /// [`DEFAULT_MAX_REJECTED`] rejected capacity.
     #[must_use]
     pub const fn new() -> Self {
-        Self::with_max_events(DEFAULT_MAX_EVENTS)
+        Self::with_limits(DEFAULT_MAX_EVENTS, DEFAULT_MAX_REJECTED)
     }
 
-    /// Create an empty `EventLog` with an explicit maximum event count.
+    /// Create an empty `EventLog` with an explicit maximum event count applied
+    /// symmetrically to both accepted events and rejected identifiers.
     #[must_use]
     pub const fn with_max_events(max_events: usize) -> Self {
+        Self::with_limits(max_events, max_events)
+    }
+
+    /// Create an empty `EventLog` with explicit maximum accepted-event and
+    /// rejected-identifier capacities.
+    #[must_use]
+    pub const fn with_limits(max_events: usize, max_rejected: usize) -> Self {
         Self {
             accepted: Vec::new(),
             accepted_index: BTreeMap::new(),
             causal_clocks: Vec::new(),
             rejected: BTreeSet::new(),
             max_events,
+            max_rejected,
         }
     }
 
@@ -270,6 +296,13 @@ impl<E> EventLog<E> {
     #[must_use]
     pub const fn max_events(&self) -> usize {
         self.max_events
+    }
+
+    /// Return the configured maximum number of permanently rejected [`EventId`]s.
+    #[inline]
+    #[must_use]
+    pub const fn max_rejected(&self) -> usize {
+        self.max_rejected
     }
 
     /// Return the view-independent [`CausalDepth`] of an accepted event.
@@ -361,6 +394,9 @@ impl<E> EventLog<E> {
         match self.check_causal(id, &payload) {
             Ok((cause_indices, depth)) => {
                 if let Err(domain_err) = domain_check(self, &payload) {
+                    if !can_record_rejected(self.rejected.len(), self.max_rejected) {
+                        return Ok(Err(Refusal::CapacityExceeded));
+                    }
                     let refusal = Refusal::DomainRejected(domain_err);
                     persist(Err((id, &refusal)))?;
                     self.rejected.insert(id);
@@ -374,6 +410,9 @@ impl<E> EventLog<E> {
             }
             Err(refusal) => {
                 if is_fresh_refusal(&refusal) {
+                    if !can_record_rejected(self.rejected.len(), self.max_rejected) {
+                        return Ok(Err(Refusal::CapacityExceeded));
+                    }
                     persist(Err((id, &refusal)))?;
                     self.rejected.insert(id);
                 }
@@ -405,6 +444,11 @@ impl<E> EventLog<E> {
                 Ok(accepted)
             }
             Err(refusal) => {
+                if is_fresh_refusal(&refusal)
+                    && !can_record_rejected(self.rejected.len(), self.max_rejected)
+                {
+                    return Err(Refusal::CapacityExceeded);
+                }
                 self.record_fresh_refusal(id, &refusal);
                 Err(refusal)
             }
@@ -418,13 +462,20 @@ impl<E> EventLog<E> {
     /// # Errors
     ///
     /// Returns [`Refusal::RepeatedAcceptedId`] if `id` already exists in the
-    /// accepted history, preserving accepted-rejected disjointness.
+    /// accepted history, preserving accepted-rejected disjointness, or
+    /// [`Refusal::CapacityExceeded`] when `rejected().len() >= max_rejected()`.
     pub fn record_rejected(
         &mut self,
         id: EventId,
     ) -> Result<(), Refusal<core::convert::Infallible>> {
         if self.accepted_index.contains_key(&id) {
             return Err(Refusal::RepeatedAcceptedId(id));
+        }
+        if self.rejected.contains(&id) {
+            return Ok(());
+        }
+        if !can_record_rejected(self.rejected.len(), self.max_rejected) {
+            return Err(Refusal::CapacityExceeded);
         }
         self.rejected.insert(id);
         Ok(())
@@ -529,8 +580,16 @@ fn merge_causal_clock(
 
 #[cfg(test)]
 mod tests {
-    use super::compute_next_depth;
+    use super::{can_record_rejected, compute_next_depth};
     use crate::CausalDepth;
+
+    #[test]
+    fn can_record_rejected_checks_strict_capacity_bound() {
+        assert!(can_record_rejected(0, 1));
+        assert!(!can_record_rejected(0, 0));
+        assert!(!can_record_rejected(1, 1));
+        assert!(!can_record_rejected(5, 4));
+    }
 
     #[test]
     fn compute_next_depth_handles_empty_ordered_and_max_slices() {

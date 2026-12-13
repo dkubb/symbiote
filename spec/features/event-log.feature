@@ -94,3 +94,12 @@ Feature: Causal EventLog admission
     When the caller calls EventLog::snapshot_ids
     Then the snapshot exposes accepted [1:1, 2:1] and rejected {3:1}
     And restoring into a fresh EventLog reproduces an identical EventLogIdSnapshot
+
+  @EL-13
+  Scenario: Bound rejected EventId set growth after rejected capacity is reached
+    Given an EventLog configured with maximum capacity 2 containing accepted EventIds 1:1 and 1:2
+    When a producer submits fresh Proposals with EventIds 2:1, 2:2, 2:3, and 2:4
+    Then EventLog::admit returns Refusal::CapacityExceeded for every overflow Proposal
+    And EventLog records only EventIds 2:1 and 2:2 in the rejected set up to max_rejected
+    And EventLog::admit_with_persist skips persistence once rejected capacity is reached
+    And EventLog::record_rejected returns Refusal::CapacityExceeded for fresh EventIds past max_rejected while remaining idempotent for existing rejected EventIds

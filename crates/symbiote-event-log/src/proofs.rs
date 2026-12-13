@@ -20,6 +20,8 @@ verus! {
     pub ghost struct SpecEventLog {
         pub accepted: Seq<SpecAccepted>,
         pub rejected: Set<SpecEventId>,
+        pub max_events: nat,
+        pub max_rejected: nat,
     }
 
     /// One valid transition step on `EventLog`.
@@ -124,6 +126,12 @@ verin::verus! {
                 anc.seq < accepted[i].id.seq
     }
 
+    /// Return `true` when accepted and rejected cardinalities stay within configured bounds.
+    pub open spec fn spec_bounded_capacities(log: SpecEventLog) -> bool {
+        log.accepted.len() <= log.max_events
+        && log.rejected.len() <= log.max_rejected
+    }
+
     /// Combined well-formedness invariant for an `EventLog`.
     pub open spec fn spec_log_wf(log: SpecEventLog) -> bool {
         spec_unique_accepted_ids(log.accepted)
@@ -131,19 +139,23 @@ verin::verus! {
         && spec_causally_closed(log.accepted)
         && spec_depths_exact(log.accepted)
         && spec_same_producer_monotonic(log.accepted)
+        && spec_bounded_capacities(log)
     }
 
-    /// Empty `EventLog` state.
-    pub open spec fn spec_empty_log() -> SpecEventLog {
+    /// Empty `EventLog` state with explicit accepted and rejected capacity bounds.
+    pub open spec fn spec_empty_log(max_events: nat, max_rejected: nat) -> SpecEventLog {
         SpecEventLog {
             accepted: Seq::empty(),
             rejected: Set::empty(),
+            max_events,
+            max_rejected,
         }
     }
 
     /// Precondition authorizing admission of `item` into `log`.
     pub open spec fn spec_can_accept(log: SpecEventLog, item: SpecAccepted) -> bool {
-        !spec_contains_accepted(log.accepted, item.id)
+        log.accepted.len() < log.max_events
+        && !spec_contains_accepted(log.accepted, item.id)
         && !log.rejected.contains(item.id)
         && (forall|k: int|
             0 <= k < item.causes.len() ==>
@@ -176,6 +188,8 @@ verin::verus! {
         SpecEventLog {
             accepted: log.accepted.push(item),
             rejected: log.rejected,
+            max_events: log.max_events,
+            max_rejected: log.max_rejected,
         }
     }
 
@@ -184,14 +198,22 @@ verin::verus! {
         SpecEventLog {
             accepted: log.accepted,
             rejected: log.rejected.insert(id),
+            max_events: log.max_events,
+            max_rejected: log.max_rejected,
         }
+    }
+
+    /// Return `true` when `id` may be recorded in `log.rejected` without exceeding capacity.
+    pub open spec fn spec_can_reject(log: SpecEventLog, id: SpecEventId) -> bool {
+        !spec_contains_accepted(log.accepted, id)
+        && (log.rejected.contains(id) || log.rejected.len() < log.max_rejected)
     }
 
     /// Return `true` when `step` is permitted from `log`.
     pub open spec fn spec_step_allowed(log: SpecEventLog, step: SpecStep) -> bool {
         match step {
             SpecStep::Accept(item) => spec_can_accept(log, item),
-            SpecStep::Reject(id) => !spec_contains_accepted(log.accepted, id),
+            SpecStep::Reject(id) => spec_can_reject(log, id),
         }
     }
 
@@ -245,11 +267,12 @@ verin::verus! {
         }
     }
 
-    /// Law: an empty `EventLog` satisfies all invariants.
-    pub proof fn lemma_empty_log_wf()
+    /// Law: an empty `EventLog` satisfies all invariants for any capacity bounds.
+    pub proof fn lemma_empty_log_wf(max_events: nat, max_rejected: nat)
         ensures
-            spec_log_wf(spec_empty_log()),
+            spec_log_wf(spec_empty_log(max_events, max_rejected)),
     {
+        assert(Set::<SpecEventId>::empty().len() == 0);
     }
 
     /// Law: accepted and rejected identifier sets are strictly disjoint.
@@ -404,18 +427,26 @@ verin::verus! {
         };
     }
 
-    /// Law: rejecting a non-accepted identifier preserves well-formedness,
-    /// leaves accepted facts unchanged, and permanently records the identifier.
+    /// Law: rejecting a non-accepted identifier within rejected capacity preserves
+    /// well-formedness, leaves accepted facts unchanged, and permanently records the identifier.
     pub proof fn lemma_reject_preserves_wf(log: SpecEventLog, id: SpecEventId)
         requires
             spec_log_wf(log),
-            !spec_contains_accepted(log.accepted, id),
+            spec_can_reject(log, id),
         ensures
             spec_log_wf(spec_reject(log, id)),
             spec_reject(log, id).accepted == log.accepted,
             spec_reject(log, id).rejected.contains(id),
+            spec_reject(log, id).rejected.len() <= log.max_rejected,
     {
         let next = spec_reject(log, id);
+        if log.rejected.contains(id) {
+            assert(next.rejected =~= log.rejected);
+            assert(next.rejected.len() == log.rejected.len());
+        } else {
+            vstd::set::lemma_set_insert_len(log.rejected, id);
+            assert(next.rejected.len() == log.rejected.len() + 1);
+        }
         assert(spec_accepted_rejected_disjoint(next)) by {
             assert forall|i: int| 0 <= i < next.accepted.len()
             implies !next.rejected.contains((#[trigger] next.accepted[i]).id)
@@ -425,6 +456,18 @@ verin::verus! {
                 }
             };
         };
+    }
+
+    /// Law: once `rejected` reaches `max_rejected`, recording any fresh rejected
+    /// identifier is forbidden.
+    pub proof fn lemma_reject_at_capacity_forbidden(log: SpecEventLog, id: SpecEventId)
+        requires
+            spec_log_wf(log),
+            log.rejected.len() >= log.max_rejected,
+            !log.rejected.contains(id),
+        ensures
+            !spec_step_allowed(log, SpecStep::Reject(id)),
+    {
     }
 
     /// Law: once an identifier is rejected, no valid transition can ever remove

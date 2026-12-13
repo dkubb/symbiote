@@ -604,7 +604,102 @@ fn wide_fan_in_admission_and_restore_succeed_without_stack_overflow()
     Ok(())
 }
 
+#[test]
+fn el13_bound_rejected_id_set_growth_at_capacity() -> Result<(), Box<dyn std::error::Error>> {
+    let mut log = EventLog::<TestFact>::with_max_events(2);
+    assert_eq!(log.max_events(), 2);
+    assert_eq!(log.max_rejected(), 2);
+
+    for seq in 1..=2 {
+        drop(
+            log.admit(
+                Proposal::new(EventId::try_new(1, seq)?, TestFact::root("ok")),
+                accept_all(),
+            )?,
+        );
+    }
+
+    let r1 = EventId::try_new(2, 1)?;
+    let r2 = EventId::try_new(2, 2)?;
+    let r3 = EventId::try_new(2, 3)?;
+    let r4 = EventId::try_new(2, 4)?;
+
+    let mut persist_calls = 0usize;
+    for id in [r1, r2, r3, r4] {
+        let outcome = log.admit_with_persist(
+            Proposal::new(id, TestFact::root("overflow")),
+            accept_all(),
+            |decision| {
+                if decision.is_err() {
+                    persist_calls += 1;
+                }
+                Ok::<(), &str>(())
+            },
+        );
+        assert_eq!(outcome, Ok(Err(Refusal::CapacityExceeded)));
+    }
+
+    assert_eq!(persist_calls, 2);
+    assert_eq!(log.rejected().len(), 2);
+    assert!(log.contains_rejected(r1));
+    assert!(log.contains_rejected(r2));
+    assert!(!log.contains_rejected(r3));
+    assert!(!log.contains_rejected(r4));
+    assert_eq!(log.snapshot_ids().rejected().len(), 2);
+
+    // Repeating an already-recorded rejected ID stays RepeatedRejectedId, while
+    // record_rejected remains idempotent for existing entries and rejects fresh IDs.
+    assert_eq!(
+        log.admit(Proposal::new(r1, TestFact::root("dup")), accept_all()),
+        Err(Refusal::RepeatedRejectedId(r1))
+    );
+    assert_eq!(log.record_rejected(r1), Ok(()));
+    assert_eq!(log.record_rejected(r3), Err(Refusal::CapacityExceeded));
+    assert_eq!(log.rejected().len(), 2);
+
+    // Asymmetric limits also cap domain and causal rejections before accepted capacity fills.
+    let mut asym = EventLog::<TestFact>::with_limits(8, 1);
+    assert_eq!(asym.max_events(), 8);
+    assert_eq!(asym.max_rejected(), 1);
+    assert_eq!(
+        asym.admit(Proposal::new(r1, TestFact::root("bad")), |_, _| Err("domain")),
+        Err(Refusal::DomainRejected("domain"))
+    );
+    assert_eq!(
+        asym.admit(Proposal::new(r2, TestFact::root("bad2")), |_, _| Err("domain")),
+        Err(Refusal::CapacityExceeded)
+    );
+    assert_eq!(
+        asym.restore_accepted(r3, TestFact::with_causes("missing", vec![r4])),
+        Err(Refusal::CapacityExceeded)
+    );
+    assert_eq!(asym.rejected().len(), 1);
+    assert!(asym.contains_rejected(r1));
+    assert!(!asym.contains_rejected(r2));
+    assert!(!asym.contains_rejected(r3));
+    Ok(())
+}
+
 proptest! {
+    #[test]
+    fn prop_rejected_set_never_exceeds_max_rejected(
+        max_events in 0usize..=6,
+        max_rejected in 0usize..=6,
+        ops in prop::collection::vec((1u16..=4, 1u64..=16, any::<bool>()), 1..40),
+    ) {
+        let mut log = EventLog::<TestFact>::with_limits(max_events, max_rejected);
+        for (producer, seq, allow_domain) in ops {
+            let Ok(id) = EventId::try_new(producer, seq) else {
+                continue;
+            };
+            drop(log.admit(Proposal::new(id, TestFact::root("p")), |_, _| {
+                if allow_domain { Ok(()) } else { Err("nope") }
+            }));
+            prop_assert!(log.len() <= max_events);
+            prop_assert!(log.rejected().len() <= max_rejected);
+        }
+    }
+
     #[test]
     fn prop_admit_preserves_disjointness_and_depth_stability(
         ops in prop::collection::vec((1u16..=4, 1u64..=8, prop::collection::vec(0usize..8, 0..=3), any::<bool>()), 1..30)
