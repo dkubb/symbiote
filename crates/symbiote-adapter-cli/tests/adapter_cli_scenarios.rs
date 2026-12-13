@@ -1669,3 +1669,101 @@ fn both_cli_worker_modes_require_delivered_stdin_and_bounded_output() {
         assert_eq!(concurrent, Some(expected), "concurrent mismatch on {case}");
     }
 }
+
+/// Regression test (`T-BUG-WORKER-POLL-AND-IO-PARITY`, Astra Deep Audit High #3):
+/// a failed `kill()` followed by a `try_wait()` I/O error MUST NEVER drop the
+/// live handle, emit a premature terminal report, or release scheduler capacity
+/// to admit a sibling job while the first physical process may still be alive.
+#[test]
+fn failed_stop_and_failed_wait_do_not_admit_another_physical_job() {
+    #[derive(Clone, Default)]
+    struct RefusesStop {
+        live: Arc<AtomicUsize>,
+        stops: Arc<AtomicUsize>,
+        poll_error: bool,
+    }
+
+    impl ProcessSpawner for RefusesStop {
+        type Handle = Self;
+
+        fn spawn(&mut self, _: &CommandSpec) -> Result<Self, ProcessError> {
+            let _ = self.live.fetch_add(1, Ordering::SeqCst);
+            Ok(self.clone())
+        }
+    }
+
+    impl SpawnedProcess for RefusesStop {
+        fn kill(&mut self) -> Result<(), ProcessError> {
+            let _ = self.stops.fetch_add(1, Ordering::SeqCst);
+            Err(ProcessError::IoFailed("stop refused".to_owned()))
+        }
+
+        fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+            if self.poll_error && self.stops.load(Ordering::SeqCst) > 0 {
+                return Err(ProcessError::IoFailed("wait unavailable".to_owned()));
+            }
+            Ok(None)
+        }
+    }
+
+    let fork = CapabilityId::const_new::<1>();
+    let guard = GuardTag::const_new::<1>();
+    let first = JobId::const_new::<2>();
+    let second = JobId::const_new::<3>();
+
+    for poll_error in [false, true] {
+        let stub = RefusesStop { poll_error, ..RefusesStop::default() };
+        let mut router = CapabilityTaskRouter::new();
+        assert_eq!(
+            router.insert(
+                TaskRouteKey::root(TransitionId::const_new::<1>(), fork),
+                TaskRoute::Synthetic(SyntheticOutcome::empty(guard)),
+            ),
+            Ok(None)
+        );
+        let worker =
+            ConcurrentCliWorkerPort::new(CliProviderConfig::codex(), stub.clone(), Vec::new())
+                .with_task_router(router);
+        let mut coord = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            worker,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        let checked = fan_out_join(
+            fork,
+            vec![CapabilityId::const_new::<2>(), CapabilityId::const_new::<3>()],
+            CapabilityId::const_new::<4>(),
+        )
+        .ok()
+        .map(|flow| {
+            assert!(
+                coord
+                    .start_session(SessionId::const_new::<1>(), flow, Context::empty(), guard)
+                    .is_ok()
+            );
+            for _ in 0..20 {
+                if matches!(coord.tick(), Ok(TickOutcome::Blocked(_))) {
+                    break;
+                }
+            }
+            assert_eq!(coord.view().job(first).map(|j| j.phase), Some(JobPhase::Running));
+            assert_eq!(coord.view().job(second).map(|j| j.phase), Some(JobPhase::Created));
+            assert_eq!(stub.live.load(Ordering::SeqCst), 1);
+
+            assert!(coord.request_cancel(first).is_ok());
+            for _ in 0..3 {
+                assert!(matches!(coord.tick(), Ok(TickOutcome::Blocked(_))));
+            }
+            assert_eq!(stub.live.load(Ordering::SeqCst), 1, "capacity is one");
+            assert_eq!(coord.view().job(first).map(|j| j.phase), Some(JobPhase::Running));
+            assert_eq!(coord.view().job(second).map(|j| j.phase), Some(JobPhase::Created));
+            assert_eq!(coord.view().admission_count(), 1);
+            assert_eq!(coord.worker().in_flight_count(), 1);
+            assert!(stub.stops.load(Ordering::SeqCst) >= 4);
+        });
+        assert_eq!(checked, Some(()));
+    }
+}

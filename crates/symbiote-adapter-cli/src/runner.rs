@@ -827,11 +827,20 @@ impl<C: ManagedChild> ManagedProcess<C> {
         let mut streams_ready = match self.streams.poll_all() {
             Ok(ready) => ready,
             Err(err) => {
-                if let ActiveChild::Running(child) = active {
-                    kill_and_reap(child);
+                match active {
+                    ActiveChild::Running(child) => {
+                        let terminated = try_kill_and_reap(child).is_ok()
+                            || matches!(child.try_wait_exit(), Ok(Some(_)));
+                        if terminated {
+                            self.lifecycle = None;
+                            self.streams.clear();
+                        }
+                    }
+                    ActiveChild::Exited(_) => {
+                        self.lifecycle = None;
+                        self.streams.clear();
+                    }
                 }
-                self.lifecycle = None;
-                self.streams.clear();
                 return Err(err);
             }
         };
@@ -875,12 +884,7 @@ impl<C: ManagedChild> ManagedProcess<C> {
 
     fn kill(&mut self) -> Result<(), ProcessError> {
         if let Some(ActiveChild::Running(child)) = self.lifecycle.as_mut() {
-            if let Err(err) = child.send_kill()
-                && err.kind() != io::ErrorKind::InvalidInput
-            {
-                return Err(ProcessError::IoFailed(err.to_string()));
-            }
-            drop(child.wait_reap());
+            try_kill_and_reap(child)?;
         }
         self.lifecycle = None;
         self.streams.clear();
@@ -888,13 +892,17 @@ impl<C: ManagedChild> ManagedProcess<C> {
     }
 }
 
-fn kill_and_reap<C: ManagedChild>(child: &mut C) {
+fn try_kill_and_reap<C: ManagedChild>(child: &mut C) -> Result<(), ProcessError> {
     if let Err(err) = child.send_kill()
         && err.kind() != io::ErrorKind::InvalidInput
     {
-        return;
+        return Err(ProcessError::IoFailed(err.to_string()));
     }
-    drop(child.wait_reap());
+    child.wait_reap().map_err(|err| ProcessError::IoFailed(err.to_string()))
+}
+
+fn kill_and_reap<C: ManagedChild>(child: &mut C) {
+    drop(try_kill_and_reap(child));
 }
 
 /// Production [`ProcessRunner`] and [`ProcessSpawner`] backed by [`std::process::Command`].
@@ -2043,6 +2051,128 @@ mod tests {
                 };
                 kill_and_reap(&mut unkillable);
                 assert_eq!(unkillable_waits.load(Ordering::Acquire), 0);
+            }
+
+            #[test]
+            fn stream_error_retains_running_child_when_cleanup_kill_fails() {
+                use std::collections::VecDeque;
+                use std::io;
+                use std::sync::atomic::{AtomicUsize, Ordering};
+
+                use super::super::super::{ActiveChild, ManagedProcess, StreamSlot, StreamSlots};
+
+                let wait_calls = Arc::new(AtomicUsize::new(0));
+                let child = FakeManagedChild {
+                    try_wait_outcomes: VecDeque::from([Ok(None)]),
+                    kill_outcomes: VecDeque::from([
+                        Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")),
+                        Ok(()),
+                    ]),
+                    wait_calls: Arc::clone(&wait_calls),
+                };
+                let mut managed = ManagedProcess {
+                    lifecycle: Some(ActiveChild::Running(child)),
+                    streams: StreamSlots {
+                        stdin: None,
+                        stdout: Some(StreamSlot::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "process output stream exceeded byte limit",
+                        )))),
+                        stderr: None,
+                    },
+                };
+
+                // Stream overflow triggers cleanup kill, which fails -> handle MUST stay active.
+                assert!(matches!(
+                    managed.try_wait(),
+                    Err(ProcessError::IoFailed(ref detail)) if detail.contains("byte limit")
+                ));
+                assert!(managed.is_active());
+                assert_eq!(wait_calls.load(Ordering::Acquire), 0);
+
+                // Retrying kill() succeeds, reaps child, and clears active state.
+                assert_eq!(managed.kill(), Ok(()));
+                assert_eq!(wait_calls.load(Ordering::Acquire), 1);
+                assert!(!managed.is_active());
+            }
+
+            #[test]
+            fn stream_error_unwedges_when_unkillable_child_exits_naturally() {
+                use std::collections::VecDeque;
+                use std::io;
+                use std::sync::atomic::{AtomicUsize, Ordering};
+
+                use super::super::super::{ActiveChild, ManagedProcess, StreamSlot, StreamSlots};
+
+                let wait_calls = Arc::new(AtomicUsize::new(0));
+                let child = FakeManagedChild {
+                    try_wait_outcomes: VecDeque::from([Ok(None), Ok(Some(ProcessExit::SUCCESS))]),
+                    kill_outcomes: VecDeque::from([
+                        Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")),
+                        Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")),
+                    ]),
+                    wait_calls: Arc::clone(&wait_calls),
+                };
+                let mut managed = ManagedProcess {
+                    lifecycle: Some(ActiveChild::Running(child)),
+                    streams: StreamSlots {
+                        stdin: None,
+                        stdout: Some(StreamSlot::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "process output stream exceeded byte limit",
+                        )))),
+                        stderr: None,
+                    },
+                };
+
+                // First try_wait fails stream + EPERM kill while child is still alive -> stays active.
+                assert!(managed.try_wait().is_err());
+                assert!(managed.is_active());
+
+                // Child has now exited naturally: next try_wait observes and reaps the exit,
+                // clearing active state so subsequent kill() confirms termination cleanly.
+                assert!(managed.try_wait().is_err());
+                assert!(!managed.is_active());
+                assert_eq!(managed.kill(), Ok(()));
+                assert_eq!(wait_calls.load(Ordering::Acquire), 0);
+            }
+
+            #[test]
+            fn kill_preserves_running_child_when_reap_wait_fails() {
+                use std::io;
+
+                use super::super::super::{ActiveChild, ManagedChild, ManagedProcess, StreamSlots};
+
+                struct ReapFailsOnce {
+                    reap_failed: bool,
+                }
+                impl ManagedChild for ReapFailsOnce {
+                    fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>> {
+                        Ok(None)
+                    }
+                    fn send_kill(&mut self) -> io::Result<()> {
+                        Ok(())
+                    }
+                    fn wait_reap(&mut self) -> io::Result<()> {
+                        if !self.reap_failed {
+                            self.reap_failed = true;
+                            return Err(io::Error::other("wait failed"));
+                        }
+                        Ok(())
+                    }
+                }
+
+                let mut managed = ManagedProcess {
+                    lifecycle: Some(ActiveChild::Running(ReapFailsOnce { reap_failed: false })),
+                    streams: StreamSlots { stdin: None, stdout: None, stderr: None },
+                };
+                assert!(matches!(
+                    managed.kill(),
+                    Err(ProcessError::IoFailed(ref detail)) if detail.contains("wait failed")
+                ));
+                assert!(managed.is_active());
+                assert_eq!(managed.kill(), Ok(()));
+                assert!(!managed.is_active());
             }
         }
     }

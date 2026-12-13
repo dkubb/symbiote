@@ -705,24 +705,119 @@ impl<R: ProcessRunner> WorkerPort<String> for CliWorkerPort<R> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CancelState {
-    Active,
-    CancelPending,
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StopReason {
+    Cancelled,
+    PollFailure(CliFailureDiagnostic),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LiveProcessState {
+    Running,
+    Stopping(StopReason),
 }
 
 #[derive(Debug)]
-enum InFlightCliJob<H> {
-    Process { handle: H, cancel_state: CancelState },
-    Synthetic(SyntheticOutcome),
-    ImmediateFailure(CliFailureDiagnostic),
-}
-
 struct CompletedCliJob {
     job_id: JobId,
     report: WorkerReport<String>,
     follow_up: Option<WorkerReport<String>>,
     diagnostic: Option<CliFailureDiagnostic>,
+}
+
+#[derive(Debug)]
+enum ProcessLifecycle<H> {
+    Live { handle: H, state: LiveProcessState },
+    Exited(Box<CompletedCliJob>),
+}
+
+impl<H: SpawnedProcess> ProcessLifecycle<H> {
+    fn poll_step(&mut self, job_id: JobId, provider: CliProviderKind) -> bool {
+        let completed = match self {
+            Self::Exited(_) => return true,
+            Self::Live { handle, state } => match state {
+                LiveProcessState::Running => match handle.try_wait() {
+                    Ok(Some(output)) => {
+                        let (report, diagnostic) = translate_cli_output(provider, job_id, &output);
+                        Some(CompletedCliJob { job_id, report, follow_up: None, diagnostic })
+                    }
+                    Ok(None) => None,
+                    Err(err) => {
+                        let diag = diagnostic_from_process_error(&err);
+                        if handle.kill().is_ok() {
+                            let reason = diag.reason();
+                            Some(CompletedCliJob {
+                                job_id,
+                                report: WorkerReport::Failed { job: job_id, reason },
+                                follow_up: None,
+                                diagnostic: Some(diag),
+                            })
+                        } else {
+                            *state = LiveProcessState::Stopping(StopReason::PollFailure(diag));
+                            None
+                        }
+                    }
+                },
+                LiveProcessState::Stopping(reason) => {
+                    if handle.kill().is_ok() {
+                        let done = match reason {
+                            StopReason::Cancelled => CompletedCliJob {
+                                job_id,
+                                report: WorkerReport::CancelAcknowledged { job: job_id },
+                                follow_up: Some(WorkerReport::Failed {
+                                    job: job_id,
+                                    reason: FailureKind::Cancelled,
+                                }),
+                                diagnostic: Some(CliFailureDiagnostic::from_kind(
+                                    CliFailureKind::Cancelled,
+                                    None,
+                                )),
+                            },
+                            StopReason::PollFailure(diag) => {
+                                let failure_reason = diag.reason();
+                                CompletedCliJob {
+                                    job_id,
+                                    report: WorkerReport::Failed {
+                                        job: job_id,
+                                        reason: failure_reason,
+                                    },
+                                    follow_up: None,
+                                    diagnostic: Some(diag.clone()),
+                                }
+                            }
+                        };
+                        Some(done)
+                    } else {
+                        match handle.try_wait() {
+                            Ok(Some(output)) => {
+                                let (report, diagnostic) =
+                                    translate_cli_output(provider, job_id, &output);
+                                Some(CompletedCliJob {
+                                    job_id,
+                                    report,
+                                    follow_up: None,
+                                    diagnostic,
+                                })
+                            }
+                            Ok(None) | Err(_) => None,
+                        }
+                    }
+                }
+            },
+        };
+        if let Some(done) = completed {
+            *self = Self::Exited(Box::new(done));
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Debug)]
+enum InFlightCliJob<H> {
+    Process(ProcessLifecycle<H>),
+    Synthetic(SyntheticOutcome),
+    ImmediateFailure(CliFailureDiagnostic),
 }
 
 /// Non-blocking [`WorkerPort`] adapter executing atomic `Job`s concurrently
@@ -866,9 +961,10 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
             match prepare_cli_job(&self.config, &self.catalog_ids, &self.task_router, &job) {
                 Ok(PreparedCliJob::Synthetic(outcome)) => InFlightCliJob::Synthetic(outcome),
                 Ok(PreparedCliJob::Command(spec)) => match self.spawner.spawn(&spec) {
-                    Ok(handle) => {
-                        InFlightCliJob::Process { handle, cancel_state: CancelState::Active }
-                    }
+                    Ok(handle) => InFlightCliJob::Process(ProcessLifecycle::Live {
+                        handle,
+                        state: LiveProcessState::Running,
+                    }),
                     Err(err) => {
                         InFlightCliJob::ImmediateFailure(diagnostic_from_process_error(&err))
                     }
@@ -885,11 +981,16 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
         let Some(in_flight_job) = self.in_flight.get_mut(&job) else {
             return;
         };
-        if let InFlightCliJob::Process { handle, cancel_state } = in_flight_job
-            && handle.kill().is_err()
-        {
-            *cancel_state = CancelState::CancelPending;
-            return;
+        if let InFlightCliJob::Process(lifecycle) = in_flight_job {
+            match lifecycle {
+                ProcessLifecycle::Live { handle, state } => {
+                    if handle.kill().is_err() {
+                        *state = LiveProcessState::Stopping(StopReason::Cancelled);
+                        return;
+                    }
+                }
+                ProcessLifecycle::Exited(_) => return,
+            }
         }
         drop(self.in_flight.remove(&job));
         self.failure_diagnostics
@@ -906,84 +1007,48 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
             return Some(report);
         }
 
-        let mut completed: Option<CompletedCliJob> = None;
+        let mut ready_job: Option<JobId> = None;
         for (&job_id, in_flight_job) in &mut self.in_flight {
-            match in_flight_job {
-                InFlightCliJob::Synthetic(outcome) => {
-                    completed = Some(CompletedCliJob {
-                        job_id,
-                        report: synthetic_report(job_id, outcome),
-                        follow_up: None,
-                        diagnostic: None,
-                    });
-                    break;
+            let exited = match in_flight_job {
+                InFlightCliJob::Synthetic(_) | InFlightCliJob::ImmediateFailure(_) => true,
+                InFlightCliJob::Process(lifecycle) => {
+                    lifecycle.poll_step(job_id, self.config.provider)
                 }
-                InFlightCliJob::ImmediateFailure(diag) => {
-                    let reason = diag.reason();
-                    completed = Some(CompletedCliJob {
-                        job_id,
-                        report: WorkerReport::Failed { job: job_id, reason },
-                        follow_up: None,
-                        diagnostic: Some(diag.clone()),
-                    });
-                    break;
-                }
-                InFlightCliJob::Process { handle, cancel_state } => {
-                    if *cancel_state == CancelState::CancelPending && handle.kill().is_ok() {
-                        completed = Some(CompletedCliJob {
-                            job_id,
-                            report: WorkerReport::CancelAcknowledged { job: job_id },
-                            follow_up: Some(WorkerReport::Failed {
-                                job: job_id,
-                                reason: FailureKind::Cancelled,
-                            }),
-                            diagnostic: Some(CliFailureDiagnostic::from_kind(
-                                CliFailureKind::Cancelled,
-                                None,
-                            )),
-                        });
-                        break;
-                    }
-                    match handle.try_wait() {
-                        Ok(Some(output)) => {
-                            let (report, diagnostic) =
-                                translate_cli_output(self.config.provider, job_id, &output);
-                            completed = Some(CompletedCliJob {
-                                job_id,
-                                report,
-                                follow_up: None,
-                                diagnostic,
-                            });
-                            break;
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            let diag = diagnostic_from_process_error(&err);
-                            let reason = diag.reason();
-                            completed = Some(CompletedCliJob {
-                                job_id,
-                                report: WorkerReport::Failed { job: job_id, reason },
-                                follow_up: None,
-                                diagnostic: Some(diag),
-                            });
-                            break;
-                        }
-                    }
-                }
+            };
+            if exited {
+                ready_job = Some(job_id);
+                break;
             }
         }
 
-        if let Some(done) = completed {
-            drop(self.in_flight.remove(&done.job_id));
-            if let Some(diag) = done.diagnostic {
-                self.failure_diagnostics.record(done.job_id, diag);
+        let job_id = ready_job?;
+        let done = match self.in_flight.remove(&job_id)? {
+            InFlightCliJob::Synthetic(outcome) => CompletedCliJob {
+                job_id,
+                report: synthetic_report(job_id, &outcome),
+                follow_up: None,
+                diagnostic: None,
+            },
+            InFlightCliJob::ImmediateFailure(diag) => {
+                let reason = diag.reason();
+                CompletedCliJob {
+                    job_id,
+                    report: WorkerReport::Failed { job: job_id, reason },
+                    follow_up: None,
+                    diagnostic: Some(diag),
+                }
             }
-            if let Some(next_report) = done.follow_up {
-                self.reports.push_back(next_report);
-            }
-            return Some(done.report);
+            InFlightCliJob::Process(ProcessLifecycle::Exited(done)) => *done,
+            InFlightCliJob::Process(ProcessLifecycle::Live { .. }) => return None,
+        };
+
+        if let Some(diag) = done.diagnostic {
+            self.failure_diagnostics.record(done.job_id, diag);
         }
-        None
+        if let Some(next_report) = done.follow_up {
+            self.reports.push_back(next_report);
+        }
+        Some(done.report)
     }
 
     fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
@@ -2571,6 +2636,100 @@ mod tests {
             assert_eq!(port.in_flight_count(), 0);
             assert_eq!(port.poll_report(), None);
             assert_eq!(port.failure_diagnostic(job_id), None);
+        }
+
+        #[test]
+        fn failed_kill_plus_poll_io_error_retains_handle_until_termination_confirmed() {
+            let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut spawner = ScriptedSpawner::default();
+            spawner.next.push_back(Ok(ScriptedHandle {
+                ready: Some(Err(ProcessError::IoFailed("wait unavailable".to_owned()))),
+                killed: Arc::clone(&killed),
+                kill_results: VecDeque::from([
+                    Err(ProcessError::IoFailed("stop refused".to_owned())),
+                    Err(ProcessError::IoFailed("stop refused again".to_owned())),
+                    Ok(()),
+                ]),
+            }));
+
+            let mut port =
+                ConcurrentCliWorkerPort::new(CliProviderConfig::codex(), spawner, Vec::new());
+            let job_id = JobId::const_new::<9>();
+            assert_eq!(
+                port.dispatch(make_job(job_id, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+
+            // First cancel fails kill(): handle enters Stopping(Cancelled).
+            port.send_cancel(job_id);
+            assert_eq!(port.in_flight_count(), 1);
+            assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Owned);
+
+            // First poll fails kill() AND try_wait() returns IoFailed: MUST NOT emit terminal Failed!
+            assert_eq!(port.poll_report(), None);
+            assert_eq!(port.in_flight_count(), 1);
+            assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Owned);
+            assert_eq!(port.failure_diagnostic(job_id), None);
+
+            // Second poll retries kill(), succeeds, and only then emits CancelAcknowledged + Failed.
+            assert_eq!(port.poll_report(), Some(WorkerReport::CancelAcknowledged { job: job_id }));
+            assert!(killed.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(port.in_flight_count(), 0);
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job: job_id, reason: FailureKind::Cancelled })
+            );
+            assert_eq!(port.poll_report(), None);
+            assert_eq!(
+                port.failure_diagnostic(job_id).map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::Cancelled)
+            );
+        }
+
+        #[test]
+        fn running_poll_io_error_with_failed_kill_retains_handle_until_stop_succeeds() {
+            let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut spawner = ScriptedSpawner::default();
+            spawner.next.push_back(Ok(ScriptedHandle {
+                ready: Some(Err(ProcessError::IoFailed("transient wait error".to_owned()))),
+                killed: Arc::clone(&killed),
+                kill_results: VecDeque::from([
+                    Err(ProcessError::IoFailed("EPERM".to_owned())),
+                    Err(ProcessError::IoFailed("EPERM".to_owned())),
+                    Ok(()),
+                ]),
+            }));
+
+            let mut port =
+                ConcurrentCliWorkerPort::new(CliProviderConfig::codex(), spawner, Vec::new());
+            let job_id = JobId::const_new::<10>();
+            assert_eq!(
+                port.dispatch(make_job(job_id, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+
+            // Running try_wait() errors AND cleanup kill() fails: transitions to Stopping(PollFailure).
+            assert_eq!(port.poll_report(), None);
+            assert_eq!(port.in_flight_count(), 1);
+            assert_eq!(port.failure_diagnostic(job_id), None);
+
+            // Next poll still fails kill(): stays in flight.
+            assert_eq!(port.poll_report(), None);
+            assert_eq!(port.in_flight_count(), 1);
+
+            // Third poll succeeds kill(): now confirms termination and emits Failed(PollFailed).
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job: job_id, reason: FailureKind::CapabilityError })
+            );
+            assert!(killed.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(port.in_flight_count(), 0);
+            assert_eq!(
+                port.failure_diagnostic(job_id).map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::PollFailed)
+            );
         }
 
         #[test]
