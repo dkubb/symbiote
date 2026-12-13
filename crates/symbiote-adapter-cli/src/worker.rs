@@ -940,60 +940,82 @@ struct CompletedCliJob {
 }
 
 #[derive(Debug)]
-enum ProcessLifecycle<H> {
-    Live {
-        handle: H,
-        state: LiveProcessState,
-        _schema_file: Option<Box<dyn core::any::Any + Send>>,
-    },
-    Exited(Box<CompletedCliJob>),
+struct LiveProcess<H> {
+    handle: H,
+    state: LiveProcessState,
+    _schema_file: Option<Box<dyn core::any::Any + Send>>,
 }
 
-impl<H: SpawnedProcess> ProcessLifecycle<H> {
-    fn poll_step(&mut self, job_id: JobId, provider: CliProviderKind) -> bool {
-        let completed = match self {
-            Self::Exited(_) => return true,
-            Self::Live { handle, state, .. } => match state {
-                LiveProcessState::Running => match handle.try_wait() {
-                    Ok(Some(output)) => {
-                        let (report, diagnostic) = translate_cli_output(provider, job_id, &output);
-                        Some(CompletedCliJob { job_id, report, follow_up: None, diagnostic })
+impl<H: SpawnedProcess> LiveProcess<H> {
+    fn poll_step(&mut self, job_id: JobId, provider: CliProviderKind) -> Option<CompletedCliJob> {
+        match &mut self.state {
+            LiveProcessState::Running => match self.handle.try_wait() {
+                Ok(Some(output)) => {
+                    let (report, diagnostic) = translate_cli_output(provider, job_id, &output);
+                    Some(CompletedCliJob { job_id, report, follow_up: None, diagnostic })
+                }
+                Ok(None) => None,
+                Err(err) => {
+                    let diag = diagnostic_from_process_error(&err);
+                    if self.handle.kill().is_ok() {
+                        let reason = diag.reason();
+                        Some(CompletedCliJob {
+                            job_id,
+                            report: WorkerReport::Failed { job: job_id, reason },
+                            follow_up: None,
+                            diagnostic: Some(diag),
+                        })
+                    } else {
+                        self.state = LiveProcessState::Stopping(StopReason::PollFailure(diag));
+                        None
                     }
-                    Ok(None) => None,
-                    Err(err) => {
-                        let diag = diagnostic_from_process_error(&err);
-                        if handle.kill().is_ok() {
-                            let reason = diag.reason();
-                            Some(CompletedCliJob {
+                }
+            },
+            LiveProcessState::Stopping(reason) => {
+                if self.handle.kill().is_ok() {
+                    let done = match reason {
+                        StopReason::Cancelled => CompletedCliJob {
+                            job_id,
+                            report: WorkerReport::CancelAcknowledged { job: job_id },
+                            follow_up: Some(WorkerReport::Failed {
+                                job: job_id,
+                                reason: FailureKind::Cancelled,
+                            }),
+                            diagnostic: Some(CliFailureDiagnostic::from_kind(
+                                CliFailureKind::Cancelled,
+                                None,
+                            )),
+                        },
+                        StopReason::PollFailure(diag) => {
+                            let failure_reason = diag.reason();
+                            CompletedCliJob {
                                 job_id,
-                                report: WorkerReport::Failed { job: job_id, reason },
-                                follow_up: None,
-                                diagnostic: Some(diag),
-                            })
-                        } else {
-                            *state = LiveProcessState::Stopping(StopReason::PollFailure(diag));
-                            None
-                        }
-                    }
-                },
-                LiveProcessState::Stopping(reason) => {
-                    if handle.kill().is_ok() {
-                        let done = match reason {
-                            StopReason::Cancelled => CompletedCliJob {
-                                job_id,
-                                report: WorkerReport::CancelAcknowledged { job: job_id },
-                                follow_up: Some(WorkerReport::Failed {
+                                report: WorkerReport::Failed {
                                     job: job_id,
-                                    reason: FailureKind::Cancelled,
-                                }),
-                                diagnostic: Some(CliFailureDiagnostic::from_kind(
-                                    CliFailureKind::Cancelled,
-                                    None,
-                                )),
-                            },
+                                    reason: failure_reason,
+                                },
+                                follow_up: None,
+                                diagnostic: Some(diag.clone()),
+                            }
+                        }
+                    };
+                    Some(done)
+                } else {
+                    match self.handle.try_wait() {
+                        Ok(Some(output)) => match reason {
+                            StopReason::Cancelled => {
+                                let (report, diagnostic) =
+                                    translate_cli_output(provider, job_id, &output);
+                                Some(CompletedCliJob {
+                                    job_id,
+                                    report,
+                                    follow_up: None,
+                                    diagnostic,
+                                })
+                            }
                             StopReason::PollFailure(diag) => {
                                 let failure_reason = diag.reason();
-                                CompletedCliJob {
+                                Some(CompletedCliJob {
                                     job_id,
                                     report: WorkerReport::Failed {
                                         job: job_id,
@@ -1001,53 +1023,20 @@ impl<H: SpawnedProcess> ProcessLifecycle<H> {
                                     },
                                     follow_up: None,
                                     diagnostic: Some(diag.clone()),
-                                }
+                                })
                             }
-                        };
-                        Some(done)
-                    } else {
-                        match handle.try_wait() {
-                            Ok(Some(output)) => match reason {
-                                StopReason::Cancelled => {
-                                    let (report, diagnostic) =
-                                        translate_cli_output(provider, job_id, &output);
-                                    Some(CompletedCliJob {
-                                        job_id,
-                                        report,
-                                        follow_up: None,
-                                        diagnostic,
-                                    })
-                                }
-                                StopReason::PollFailure(diag) => {
-                                    let failure_reason = diag.reason();
-                                    Some(CompletedCliJob {
-                                        job_id,
-                                        report: WorkerReport::Failed {
-                                            job: job_id,
-                                            reason: failure_reason,
-                                        },
-                                        follow_up: None,
-                                        diagnostic: Some(diag.clone()),
-                                    })
-                                }
-                            },
-                            Ok(None) | Err(_) => None,
-                        }
+                        },
+                        Ok(None) | Err(_) => None,
                     }
                 }
-            },
-        };
-        if let Some(done) = completed {
-            *self = Self::Exited(Box::new(done));
-            return true;
+            }
         }
-        false
     }
 }
 
 #[derive(Debug)]
 enum InFlightCliJob<H> {
-    Process(ProcessLifecycle<H>),
+    Process(LiveProcess<H>),
     Synthetic(SyntheticOutcome),
 }
 
@@ -1196,7 +1185,7 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
                         Ok(mut handle) => {
                             let retained_schema =
                                 schema_file.and_then(|file| handle.retain_resource(Box::new(file)));
-                            InFlightCliJob::Process(ProcessLifecycle::Live {
+                            InFlightCliJob::Process(LiveProcess {
                                 handle,
                                 state: LiveProcessState::Running,
                                 _schema_file: retained_schema,
@@ -1229,18 +1218,13 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
         let Some(in_flight_job) = self.in_flight.get_mut(&job) else {
             return;
         };
-        if let InFlightCliJob::Process(lifecycle) = in_flight_job {
-            match lifecycle {
-                ProcessLifecycle::Live { handle, state, .. } => {
-                    if matches!(state, LiveProcessState::Stopping(StopReason::PollFailure(_))) {
-                        return;
-                    }
-                    if handle.kill().is_err() {
-                        *state = LiveProcessState::Stopping(StopReason::Cancelled);
-                        return;
-                    }
-                }
-                ProcessLifecycle::Exited(_) => return,
+        if let InFlightCliJob::Process(live) = in_flight_job {
+            if matches!(live.state, LiveProcessState::Stopping(StopReason::PollFailure(_))) {
+                return;
+            }
+            if live.handle.kill().is_err() {
+                live.state = LiveProcessState::Stopping(StopReason::Cancelled);
+                return;
             }
         }
         drop(self.in_flight.remove(&job));
@@ -1258,31 +1242,25 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
             return Some(report);
         }
 
-        let mut ready_job: Option<JobId> = None;
+        let mut completed: Option<(JobId, CompletedCliJob)> = None;
         for (&job_id, in_flight_job) in &mut self.in_flight {
-            let exited = match in_flight_job {
-                InFlightCliJob::Synthetic(_) => true,
-                InFlightCliJob::Process(lifecycle) => {
-                    lifecycle.poll_step(job_id, self.config.provider)
-                }
+            let maybe_done = match in_flight_job {
+                InFlightCliJob::Synthetic(outcome) => Some(CompletedCliJob {
+                    job_id,
+                    report: synthetic_report(job_id, outcome),
+                    follow_up: None,
+                    diagnostic: None,
+                }),
+                InFlightCliJob::Process(live) => live.poll_step(job_id, self.config.provider),
             };
-            if exited {
-                ready_job = Some(job_id);
+            if let Some(done) = maybe_done {
+                completed = Some((job_id, done));
                 break;
             }
         }
 
-        let job_id = ready_job?;
-        let done = match self.in_flight.remove(&job_id)? {
-            InFlightCliJob::Synthetic(outcome) => CompletedCliJob {
-                job_id,
-                report: synthetic_report(job_id, &outcome),
-                follow_up: None,
-                diagnostic: None,
-            },
-            InFlightCliJob::Process(ProcessLifecycle::Exited(done)) => *done,
-            InFlightCliJob::Process(ProcessLifecycle::Live { .. }) => return None,
-        };
+        let (job_id, done) = completed?;
+        drop(self.in_flight.remove(&job_id));
 
         if let Some(diag) = done.diagnostic {
             self.failure_diagnostics.record(done.job_id, diag);
