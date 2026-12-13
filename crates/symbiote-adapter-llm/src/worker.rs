@@ -333,31 +333,29 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
     fn poll_step(&mut self, job_id: JobId, now: MonotonicInstant) -> Option<CompletedHttpJob> {
         match self.state {
             LiveExchangeState::Running => self.poll_running(job_id, now),
-            LiveExchangeState::Stopping { .. } => self.poll_stopping(job_id),
-            LiveExchangeState::UnconfirmedStop { .. } => self.poll_unconfirmed_stop(job_id),
+            LiveExchangeState::Stopping { .. } => self.poll_stopping(job_id, now),
+            LiveExchangeState::UnconfirmedStop { .. } => self.poll_unconfirmed_stop(job_id, now),
         }
     }
 
     fn poll_running(&mut self, job_id: JobId, now: MonotonicInstant) -> Option<CompletedHttpJob> {
+        if now.has_reached(self.deadline) {
+            if self.handle.cancel().is_ok() {
+                return Some(HttpStopReason::TimedOut.into_confirmed_completion(job_id));
+            }
+            self.state = LiveExchangeState::Stopping {
+                reason: HttpStopReason::TimedOut,
+                attempts_remaining: MAX_STOPPING_CANCEL_ATTEMPTS,
+            };
+            return None;
+        }
+
         match self.handle.try_poll() {
             Ok(Some(response)) => Some(CompletedHttpJob {
                 report: translate_http_response(job_id, &response),
                 follow_up: None,
             }),
-            Ok(None) => {
-                if !now.has_reached(self.deadline) {
-                    return None;
-                }
-                if self.handle.cancel().is_ok() {
-                    Some(HttpStopReason::TimedOut.into_confirmed_completion(job_id))
-                } else {
-                    self.state = LiveExchangeState::Stopping {
-                        reason: HttpStopReason::TimedOut,
-                        attempts_remaining: MAX_STOPPING_CANCEL_ATTEMPTS,
-                    };
-                    None
-                }
-            }
+            Ok(None) => None,
             Err(err) => {
                 let reason = map_transport_error(&err);
                 if self.handle.cancel().is_ok() {
@@ -381,7 +379,7 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
         }
     }
 
-    fn poll_stopping(&mut self, job_id: JobId) -> Option<CompletedHttpJob> {
+    fn poll_stopping(&mut self, job_id: JobId, now: MonotonicInstant) -> Option<CompletedHttpJob> {
         let LiveExchangeState::Stopping { reason, attempts_remaining } = &mut self.state else {
             return None;
         };
@@ -391,7 +389,13 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
         }
 
         if let Ok(Some(response)) = self.handle.try_poll() {
-            return Some(Self::complete_after_confirmed_exit(job_id, *reason, &response));
+            return Some(Self::complete_after_confirmed_exit(
+                job_id,
+                *reason,
+                &response,
+                now,
+                self.deadline,
+            ));
         }
 
         *attempts_remaining = attempts_remaining.saturating_sub(1);
@@ -402,13 +406,23 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
         None
     }
 
-    fn poll_unconfirmed_stop(&mut self, job_id: JobId) -> Option<CompletedHttpJob> {
+    fn poll_unconfirmed_stop(
+        &mut self,
+        job_id: JobId,
+        now: MonotonicInstant,
+    ) -> Option<CompletedHttpJob> {
         let LiveExchangeState::UnconfirmedStop { reason } = self.state else {
             return None;
         };
 
         if let Ok(Some(response)) = self.handle.try_poll() {
-            return Some(Self::complete_after_confirmed_exit(job_id, reason, &response));
+            return Some(Self::complete_after_confirmed_exit(
+                job_id,
+                reason,
+                &response,
+                now,
+                self.deadline,
+            ));
         }
         None
     }
@@ -417,12 +431,20 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
         job_id: JobId,
         reason: HttpStopReason,
         response: &HttpResponse,
+        now: MonotonicInstant,
+        deadline: MonotonicInstant,
     ) -> CompletedHttpJob {
         match reason {
-            HttpStopReason::Cancelled => CompletedHttpJob {
-                report: translate_http_response(job_id, response),
-                follow_up: None,
-            },
+            HttpStopReason::Cancelled => {
+                if now.has_reached(deadline) {
+                    HttpStopReason::TimedOut.into_confirmed_completion(job_id)
+                } else {
+                    CompletedHttpJob {
+                        report: translate_http_response(job_id, response),
+                        follow_up: None,
+                    }
+                }
+            }
             HttpStopReason::TimedOut | HttpStopReason::PollFailure(_) => {
                 reason.into_confirmed_completion(job_id)
             }
@@ -2212,6 +2234,43 @@ mod tests {
                 );
                 assert_eq!(port.in_flight_count(), 1);
                 assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn late_poll_after_deadline_rejects_succeeding_http_response() {
+            let checked = sample_config(false).map(|cfg| {
+                let cfg = cfg.with_timeout_secs(TimeoutSecs::const_new::<2>());
+                let clock = Arc::new(ManualClock::new());
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let ready = HttpResponse {
+                    status_code: HttpStatusCode::OK,
+                    body: completed_envelope(r#"{"outcome":1,"context_delta":["late"]}"#),
+                };
+                let mut spawner = ScriptedHttpSpawner::default();
+                spawner.next.push_back(Ok(ScriptedHttpHandle::new(
+                    Some(Ok(ready)),
+                    Arc::clone(&cancelled),
+                )));
+
+                let mut port = ConcurrentOpenResponsesWorkerPort::new(cfg, spawner, Vec::new())
+                    .with_clock(Arc::clone(&clock));
+
+                let job = JobId::const_new::<1>();
+                assert_eq!(
+                    port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
+                    Ok(())
+                );
+                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+
+                assert_eq!(clock.advance_millis(2_500), MonotonicInstant::from_millis(2_500));
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Failed { job, reason: FailureKind::TimedOut })
+                );
+                assert!(cancelled.load(AtomicOrdering::Acquire));
+                assert_eq!(port.in_flight_count(), 0);
             });
             assert_eq!(checked, Some(()));
         }
