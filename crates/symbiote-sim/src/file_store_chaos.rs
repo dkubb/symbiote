@@ -822,7 +822,7 @@ fn run_file_store_chaos_in(
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use symbiote_runtime::SessionPersistence;
 
@@ -919,7 +919,8 @@ mod tests {
             assert_eq!(fs::read_to_string(&marker_err).ok().as_deref(), Some("early error owner"));
 
             // 4. Non-AlreadyExists creation error (base path is an ordinary file):
-            //    fails closed without arming Drop or deleting the blocking file.
+            //    fails closed on attempt 1 without exhausting retries, arming Drop,
+            //    or deleting the blocking file.
             let not_a_dir = sandbox.path().join("not-a-dir");
             assert!(fs::write(&not_a_dir, b"file-marker").is_ok());
             let counter_bad_base = AtomicU64::new(0);
@@ -931,6 +932,11 @@ mod tests {
                 MAX_TEMP_DIR_ATTEMPTS,
             );
             assert!(res_bad_base.is_err(), "non-directory base must fail closed");
+            assert_eq!(
+                counter_bad_base.load(Ordering::Relaxed),
+                1,
+                "non-AlreadyExists base error must fail on attempt 1 rather than exhausting retries"
+            );
             assert_eq!(fs::read_to_string(&not_a_dir).ok().as_deref(), Some("file-marker"));
         }
 
@@ -965,7 +971,7 @@ mod tests {
 #[cfg(test)]
 mod proptests {
     use std::fs;
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use proptest::prelude::*;
 
@@ -1030,14 +1036,16 @@ mod proptests {
 
                     let file_base = sandbox.path().join("blocker");
                     prop_assert!(fs::write(&file_base, b"x").is_ok());
+                    let bad_base_counter = AtomicU64::new(0);
                     let bad_base = run_file_store_chaos_in(
                         &file_base,
                         seed,
                         FaultProfile::chaos(),
-                        &AtomicU64::new(0),
+                        &bad_base_counter,
                         MAX_TEMP_DIR_ATTEMPTS,
                     );
                     prop_assert!(bad_base.is_err());
+                    prop_assert_eq!(bad_base_counter.load(Ordering::Relaxed), 1);
                     prop_assert!(file_base.exists());
                 }
             }
