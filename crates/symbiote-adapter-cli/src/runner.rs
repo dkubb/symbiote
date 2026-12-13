@@ -682,7 +682,37 @@ fn build_std_command(spec: &CommandSpec) -> Command {
     if let Some(dir) = &spec.working_dir {
         let _ = command.current_dir(dir.as_str());
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        let _ = command.process_group(0);
+    }
     command
+}
+
+#[cfg(unix)]
+fn kill_process_group(pgid: u32) -> io::Result<()> {
+    let target = format!("-{pgid}");
+    let status = Command::new("/bin/kill")
+        .args(["-s", "KILL", "--", &target])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::new(io::ErrorKind::InvalidInput, "process group kill exited unsuccessfully"))
+    }
+}
+
+fn terminate_process_group_best_effort(pgid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(id) = pgid {
+        drop(kill_process_group(id));
+    }
+    #[cfg(not(unix))]
+    let _ = pgid;
 }
 
 fn status_to_process_exit(status: ExitStatus) -> ProcessExit {
@@ -804,6 +834,10 @@ trait ManagedChild {
     fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>>;
     fn send_kill(&mut self) -> io::Result<()>;
     fn wait_reap(&mut self) -> io::Result<()>;
+
+    fn process_group_id(&self) -> Option<u32> {
+        None
+    }
 }
 
 impl ManagedChild for Child {
@@ -812,17 +846,32 @@ impl ManagedChild for Child {
     }
 
     fn send_kill(&mut self) -> io::Result<()> {
+        #[cfg(unix)]
+        if kill_process_group(self.id()).is_ok() {
+            return Ok(());
+        }
         self.kill()
     }
 
     fn wait_reap(&mut self) -> io::Result<()> {
         self.wait().map(|_| ())
     }
+
+    fn process_group_id(&self) -> Option<u32> {
+        #[cfg(unix)]
+        {
+            Some(self.id())
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
 }
 
 enum ActiveChild<C> {
     Running(C),
-    Exited(ProcessExit),
+    Exited { exit: ProcessExit, pgid: Option<u32> },
 }
 
 struct ManagedProcess<C> {
@@ -854,7 +903,8 @@ impl<C: ManagedChild> ManagedProcess<C> {
                             self.streams.clear();
                         }
                     }
-                    ActiveChild::Exited(_) => {
+                    ActiveChild::Exited { pgid, .. } => {
+                        terminate_process_group_best_effort(*pgid);
                         self.lifecycle = None;
                         self.streams.clear();
                     }
@@ -870,11 +920,13 @@ impl<C: ManagedChild> ManagedProcess<C> {
                 else {
                     return Ok(None);
                 };
-                *active = ActiveChild::Exited(exit);
+                let pgid = child.process_group_id();
+                *active = ActiveChild::Exited { exit, pgid };
                 if !streams_ready {
                     streams_ready = match self.streams.poll_all() {
                         Ok(ready) => ready,
                         Err(err) => {
+                            terminate_process_group_best_effort(pgid);
                             self.lifecycle = None;
                             self.streams.clear();
                             return Err(err);
@@ -883,7 +935,7 @@ impl<C: ManagedChild> ManagedProcess<C> {
                 }
                 exit
             }
-            ActiveChild::Exited(exit) => *exit,
+            ActiveChild::Exited { exit, .. } => *exit,
         };
 
         if !streams_ready {
@@ -901,8 +953,10 @@ impl<C: ManagedChild> ManagedProcess<C> {
     }
 
     fn kill(&mut self) -> Result<(), ProcessError> {
-        if let Some(ActiveChild::Running(child)) = self.lifecycle.as_mut() {
-            try_kill_and_reap(child)?;
+        match self.lifecycle.as_mut() {
+            Some(ActiveChild::Running(child)) => try_kill_and_reap(child)?,
+            Some(ActiveChild::Exited { pgid, .. }) => terminate_process_group_best_effort(*pgid),
+            None => {}
         }
         self.lifecycle = None;
         self.streams.clear();
@@ -1811,6 +1865,71 @@ mod tests {
                     }
                 });
                 assert_eq!(checked, Some(()));
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn kill_terminates_isolated_process_group_descendants() {
+                use std::fs;
+                use std::sync::atomic::{AtomicU64, Ordering};
+                use std::time::{SystemTime, UNIX_EPOCH};
+
+                static SEQ: AtomicU64 = AtomicU64::new(1);
+
+                let unique = format!(
+                    "symbiote-pgid-test-{}-{}-{}",
+                    std::process::id(),
+                    SEQ.fetch_add(1, Ordering::Relaxed),
+                    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+                );
+                let dir = std::env::temp_dir().join(unique);
+                assert!(fs::create_dir(&dir).is_ok());
+
+                let ready_file = dir.join("ready");
+                let sentinel_file = dir.join("sentinel");
+                let script = format!(
+                    "(printf ready > '{}'; sleep 0.35; printf leaked > '{}') & wait",
+                    ready_file.display(),
+                    sentinel_file.display()
+                );
+
+                let mut runner = StdProcessRunner::new();
+                let checked = sample_spec("/bin/sh", &["-c", &script], "").map(|spec| {
+                    let child_handle = runner.spawn(&spec);
+                    assert!(child_handle.is_ok());
+                    if let Ok(mut handle) = child_handle {
+                        let ready_deadline = Instant::now() + Duration::from_secs(5);
+                        while !ready_file.exists() {
+                            assert!(
+                                Instant::now() < ready_deadline,
+                                "timed out waiting for descendant to start"
+                            );
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        assert_eq!(handle.kill(), Ok(()));
+                        thread::sleep(Duration::from_millis(500));
+                        assert!(
+                            !sentinel_file.exists(),
+                            "descendant survived process-group kill and wrote sentinel file"
+                        );
+                    }
+                });
+                assert_eq!(checked, Some(()));
+
+                // Also verify kill_process_group reports an error for a nonexistent group ID.
+                assert!(super::super::super::kill_process_group(999_999_999).is_err());
+
+                // Killing a child that already exited before try_wait falls back cleanly to Child::kill.
+                if let Some(done_spec) = sample_spec("/bin/sh", &["-c", "exit 0"], "")
+                    && let Ok(mut done_handle) = runner.spawn(&done_spec)
+                {
+                    thread::sleep(Duration::from_millis(50));
+                    assert_eq!(done_handle.kill(), Ok(()));
+                }
+
+                drop(fs::remove_file(&ready_file));
+                drop(fs::remove_file(&sentinel_file));
+                drop(fs::remove_dir(&dir));
             }
 
             #[test]
