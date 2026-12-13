@@ -701,7 +701,10 @@ impl WorkerPort<String> for SimWorker {
                         CancelRaceMode::Randomized => isolated && self.rng.chance_percent(50),
                     };
                     entry.phase = InFlightPhase::CancelRace { ack_first };
-                } else if entry.phase == (InFlightPhase::InDoubt { will_retry: true }) {
+                } else if matches!(
+                    entry.phase,
+                    InFlightPhase::InDoubt { will_retry: true } | InFlightPhase::AwaitingRetry
+                ) {
                     entry.phase = InFlightPhase::InDoubt { will_retry: false };
                 }
             }
@@ -1583,6 +1586,39 @@ mod tests {
                     Some(())
                 });
                 assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn send_cancel_transitions_awaiting_retry_to_reconciled_cancel_race() {
+                let cap = CapabilityId::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                let mut worker = SimWorker::new(SimSeed(1), FaultProfile::clean())
+                    .with_cancel_race_mode(CancelRaceMode::AlwaysAckFirst);
+                worker.register_capability(cap, CapabilityBehavior::ok("r").isolated());
+                let dispatched = DispatchedJob {
+                    job_id: j1,
+                    scope: symbiote_kernel::ROOT_SCOPE_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    input: EffectiveInput::new(cap, Context::empty()),
+                };
+                assert_eq!(worker.dispatch(dispatched), Ok(()));
+                worker.in_flight[0].phase = crate::worker::InFlightPhase::AwaitingRetry;
+                assert_eq!(worker.step_delivery(), 0);
+
+                // Cancelling an AwaitingRetry job must reconcile and finish cancel instead of stranding.
+                worker.send_cancel(j1);
+                assert_eq!(worker.step_delivery(), 1);
+                assert_eq!(worker.poll_report(), Some(WorkerReport::Reconciled { job: j1 }));
+                assert_eq!(worker.step_delivery(), 3);
+                assert_eq!(
+                    worker.poll_report(),
+                    Some(WorkerReport::CancelAcknowledged { job: j1 })
+                );
+                let _stale_success = worker.poll_report();
+                assert_eq!(
+                    worker.poll_report(),
+                    Some(WorkerReport::Failed { job: j1, reason: FailureKind::Cancelled })
+                );
             }
 
             #[test]
