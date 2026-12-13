@@ -1094,6 +1094,30 @@ mod tests {
             let min_items_schema = serde_json::json!({"type": "array", "minItems": 1});
             assert!(!validate_against_schema(&min_items_schema, &serde_json::json!([])));
             assert!(validate_against_schema(&min_items_schema, &serde_json::json!([1])));
+
+            // Empty transition inputs must fail both provider_response_json_schema and parser.
+            let empty_inputs_doc = serde_json::json!({
+                "outcome": 1,
+                "context_delta": [],
+                "expansion": {
+                    "InlineWorkflow": {
+                        "net": {
+                            "places": [1, 2],
+                            "transitions": [{
+                                "id": 1,
+                                "inputs": [],
+                                "outputs": [2],
+                                "body": {"Atomic": 7}
+                            }]
+                        },
+                        "entry": 1,
+                        "exit": 2,
+                        "terminals": []
+                    }
+                }
+            });
+            assert!(!validate_against_schema(&schema, &empty_inputs_doc));
+            assert!(parse_provider_response(&empty_inputs_doc.to_string()).is_err());
         }
     }
 

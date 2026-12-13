@@ -5,7 +5,10 @@
 
 use schemars::JsonSchema;
 use serde_json::{Map, Value, json};
-use symbiote_petri::{ColoredToken, GuardTag, InputPort, PetriNet, Transition, WorkflowNet};
+use symbiote_petri::{
+    ColoredToken, GuardTag, InputPort, MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, MAX_PLACES,
+    MAX_TRANSITIONS, PetriNet, Transition, WorkflowNet,
+};
 
 fn resolve_def<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
     let name = reference.strip_prefix("#/$defs/")?;
@@ -426,4 +429,106 @@ fn all_petri_object_schemas_close_additional_properties_without_serde() {
             "expected additionalProperties: false on $defs/{def_name}"
         );
     }
+}
+
+#[test]
+fn transition_and_petri_net_schemas_enforce_constructor_array_bounds() {
+    let tr_schema = schemars::schema_for!(Transition<String, GuardTag>);
+    let tr_val = tr_schema.as_value();
+    assert_eq!(tr_val.pointer("/properties/inputs/minItems").and_then(Value::as_u64), Some(1));
+    assert_eq!(
+        tr_val.pointer("/properties/inputs/maxItems").and_then(Value::as_u64),
+        Some(MAX_INPUT_PORTS as u64)
+    );
+    assert_eq!(tr_val.pointer("/properties/outputs/minItems"), None);
+    assert_eq!(
+        tr_val.pointer("/properties/outputs/maxItems").and_then(Value::as_u64),
+        Some(MAX_OUTPUT_PLACES as u64)
+    );
+
+    let empty_inputs = json!({
+        "id": 1,
+        "inputs": [],
+        "outputs": [2],
+        "body": {"Atomic": "work"}
+    });
+    assert!(!validate_schema(&tr_schema, &empty_inputs));
+    #[cfg(feature = "serde")]
+    assert!(serde_json::from_value::<Transition<String, GuardTag>>(empty_inputs).is_err());
+
+    let empty_outputs = json!({
+        "id": 1,
+        "inputs": [{"place": 1, "kind": "dependency", "guard": null}],
+        "outputs": [],
+        "body": {"Atomic": "sink"}
+    });
+    assert!(validate_schema(&tr_schema, &empty_outputs));
+    #[cfg(feature = "serde")]
+    assert!(serde_json::from_value::<Transition<String, GuardTag>>(empty_outputs).is_ok());
+
+    let too_many_inputs = json!({
+        "id": 1,
+        "inputs": vec![json!({"place": 1, "kind": "dependency", "guard": null}); MAX_INPUT_PORTS + 1],
+        "outputs": [2],
+        "body": {"Atomic": "work"}
+    });
+    assert!(!validate_schema(&tr_schema, &too_many_inputs));
+    #[cfg(feature = "serde")]
+    assert!(serde_json::from_value::<Transition<String, GuardTag>>(too_many_inputs).is_err());
+
+    let too_many_outputs = json!({
+        "id": 1,
+        "inputs": [{"place": 1, "kind": "dependency", "guard": null}],
+        "outputs": vec![2u16; MAX_OUTPUT_PLACES + 1],
+        "body": {"Atomic": "work"}
+    });
+    assert!(!validate_schema(&tr_schema, &too_many_outputs));
+    #[cfg(feature = "serde")]
+    assert!(serde_json::from_value::<Transition<String, GuardTag>>(too_many_outputs).is_err());
+
+    let net_schema = schemars::schema_for!(PetriNet<String, GuardTag>);
+    let net_val = net_schema.as_value();
+    assert_eq!(net_val.pointer("/properties/places/minItems").and_then(Value::as_u64), Some(1));
+    assert_eq!(
+        net_val.pointer("/properties/places/maxItems").and_then(Value::as_u64),
+        Some(MAX_PLACES as u64)
+    );
+    assert_eq!(net_val.pointer("/properties/transitions/minItems"), None);
+    assert_eq!(
+        net_val.pointer("/properties/transitions/maxItems").and_then(Value::as_u64),
+        Some(MAX_TRANSITIONS as u64)
+    );
+
+    let empty_places = json!({"places": [], "transitions": []});
+    assert!(!validate_schema(&net_schema, &empty_places));
+    #[cfg(feature = "serde")]
+    assert!(serde_json::from_value::<PetriNet<String, GuardTag>>(empty_places).is_err());
+
+    let single_place_no_tr = json!({"places": [1], "transitions": []});
+    assert!(validate_schema(&net_schema, &single_place_no_tr));
+    #[cfg(feature = "serde")]
+    assert!(serde_json::from_value::<PetriNet<String, GuardTag>>(single_place_no_tr).is_ok());
+
+    let too_many_places = json!({
+        "places": (1..=u16::try_from(MAX_PLACES + 1).unwrap_or(257)).collect::<Vec<u16>>(),
+        "transitions": []
+    });
+    assert!(!validate_schema(&net_schema, &too_many_places));
+    #[cfg(feature = "serde")]
+    assert!(serde_json::from_value::<PetriNet<String, GuardTag>>(too_many_places).is_err());
+
+    let too_many_transitions = json!({
+        "places": [1, 2],
+        "transitions": (1..=u16::try_from(MAX_TRANSITIONS + 1).unwrap_or(257))
+            .map(|id| json!({
+                "id": id,
+                "inputs": [{"place": 1, "kind": "dependency", "guard": id}],
+                "outputs": [2],
+                "body": {"Atomic": "work"}
+            }))
+            .collect::<Vec<Value>>()
+    });
+    assert!(!validate_schema(&net_schema, &too_many_transitions));
+    #[cfg(feature = "serde")]
+    assert!(serde_json::from_value::<PetriNet<String, GuardTag>>(too_many_transitions).is_err());
 }

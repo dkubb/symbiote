@@ -478,6 +478,13 @@ fn validate_conflicts_resolved<A, G: Eq>(
     Ok(())
 }
 
+const _: () = {
+    assert!(MAX_INPUT_PORTS == 64);
+    assert!(MAX_OUTPUT_PLACES == 64);
+    assert!(MAX_PLACES == 256);
+    assert!(MAX_TRANSITIONS == 256);
+};
+
 #[cfg(any(feature = "serde", feature = "schemars"))]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize))]
 #[cfg_attr(
@@ -495,7 +502,9 @@ fn validate_conflicts_resolved<A, G: Eq>(
 )]
 struct RawTransition<A, G = GuardTag> {
     id: TransitionId,
+    #[cfg_attr(feature = "schemars", schemars(length(min = 1, max = 64)))]
     inputs: Vec<InputPort<G>>,
+    #[cfg_attr(feature = "schemars", schemars(length(max = 64)))]
     outputs: Vec<PlaceId>,
     body: TransitionBody<A, G>,
 }
@@ -550,7 +559,9 @@ where
     expect(dead_code, reason = "fields exist to derive JsonSchema when serde is disabled")
 )]
 struct RawPetriNet<A, G = GuardTag> {
+    #[cfg_attr(feature = "schemars", schemars(length(min = 1, max = 256)))]
     places: Vec<PlaceId>,
+    #[cfg_attr(feature = "schemars", schemars(length(max = 256)))]
     transitions: Vec<Transition<A, G>>,
 }
 
