@@ -147,21 +147,10 @@ impl<A, G> Pattern<A, G> {
     }
 }
 
-#[cfg(any(feature = "serde", feature = "schemars"))]
-#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
-#[cfg_attr(
-    feature = "serde",
-    serde(
-        deny_unknown_fields,
-        bound(deserialize = "A: serde::Deserialize<'de>, G: serde::Deserialize<'de> + Eq")
-    )
-)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "schemars", schemars(deny_unknown_fields))]
-#[cfg_attr(
-    not(feature = "serde"),
-    expect(dead_code, reason = "fields exist to derive JsonSchema when serde is disabled")
-)]
+#[cfg(feature = "schemars")]
+#[derive(schemars::JsonSchema)]
+#[schemars(deny_unknown_fields)]
+#[expect(dead_code, reason = "fields exist to derive JsonSchema")]
 struct RawPattern<A, G = GuardTag> {
     id: PatternId,
     version: PatternVersion,
@@ -178,8 +167,61 @@ where
     where
         D: serde::Deserializer<'de>,
     {
-        let raw = RawPattern::<A, G>::deserialize(deserializer)?;
-        Ok(Self::new(raw.id, raw.version, raw.workflow))
+        struct PatternVisitor<A, G>(core::marker::PhantomData<fn() -> (A, G)>);
+
+        impl<'de, A, G> serde::de::Visitor<'de> for PatternVisitor<A, G>
+        where
+            A: serde::Deserialize<'de>,
+            G: serde::Deserialize<'de> + Eq,
+        {
+            type Value = Pattern<A, G>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a Pattern JSON object")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                const FIELDS: &[&str] = &["id", "version", "workflow"];
+                let mut id: Option<PatternId> = None;
+                let mut version: Option<PatternVersion> = None;
+                let mut workflow: Option<WorkflowNet<A, G>> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "id" => {
+                            if id.is_some() {
+                                return Err(serde::de::Error::duplicate_field("id"));
+                            }
+                            id = Some(map.next_value()?);
+                        }
+                        "version" => {
+                            if version.is_some() {
+                                return Err(serde::de::Error::duplicate_field("version"));
+                            }
+                            version = Some(map.next_value()?);
+                        }
+                        "workflow" => {
+                            if workflow.is_some() {
+                                return Err(serde::de::Error::duplicate_field("workflow"));
+                            }
+                            workflow = Some(map.next_value()?);
+                        }
+                        other => return Err(serde::de::Error::unknown_field(other, FIELDS)),
+                    }
+                }
+
+                let id = id.ok_or_else(|| serde::de::Error::missing_field("id"))?;
+                let version = version.ok_or_else(|| serde::de::Error::missing_field("version"))?;
+                let workflow =
+                    workflow.ok_or_else(|| serde::de::Error::missing_field("workflow"))?;
+                Ok(Pattern::new(id, version, workflow))
+            }
+        }
+
+        deserializer.deserialize_map(PatternVisitor(core::marker::PhantomData))
     }
 }
 
@@ -539,6 +581,29 @@ mod tests {
                 PatternJson::from_str(invalid_version)
                     .is_ok_and(|pj| Pattern::<String>::from_json(&pj).is_err())
             );
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn json_deserialization_rejects_positional_arrays_duplicates_and_missing_fields() {
+            let wf_json = r#"{"net":{"places":[1,2],"transitions":[{"id":1,"inputs":[{"place":1,"kind":"dependency"}],"outputs":[2],"body":{"Atomic":"review"}}]},"entry":1,"exit":2,"terminals":[]}"#;
+            for bad in [
+                alloc::format!(r#"["demo",1,{wf_json}]"#),
+                alloc::format!(r#"{{"id":"a","id":"b","version":1,"workflow":{wf_json}}}"#),
+                alloc::format!(r#"{{"id":"a","version":1,"version":2,"workflow":{wf_json}}}"#),
+                alloc::format!(
+                    r#"{{"id":"a","version":1,"workflow":{wf_json},"workflow":{wf_json}}}"#
+                ),
+                alloc::format!(r#"{{"version":1,"workflow":{wf_json}}}"#),
+                alloc::format!(r#"{{"id":"a","workflow":{wf_json}}}"#),
+                r#"{"id":"a","version":1}"#.to_owned(),
+            ] {
+                assert!(
+                    PatternJson::from_str(&bad)
+                        .is_ok_and(|pj| Pattern::<String>::from_json(&pj).is_err()),
+                    "expected error decoding {bad}"
+                );
+            }
         }
     }
 
