@@ -4317,6 +4317,170 @@ fn kernel_17_provenance_aware_context_join_deduplicates_shared_ancestors_and_pre
     // enter cleanly with [root, same, same] (rejecting [root, same]) and reject 257-item overflow.
     assert_equal_text_sibling_composite_entry_and_overflow()?;
 
+    // Part 5: Guarded feedback loop consuming two dependency tokens across 1,000 iterations
+    // replays and joins linearly without cubic ancestor re-traversal.
+    assert_guarded_feedback_loop_joins_linearly()?;
+
+    Ok(())
+}
+
+fn build_guarded_feedback_loop_workflow(
+    g_loop: GuardTag,
+    g_done: GuardTag,
+) -> TestResult<WorkflowNet<CapabilityId, GuardTag>> {
+    let p_entry = PlaceId::const_new::<1>();
+    let p_left = PlaceId::const_new::<2>();
+    let p_right = PlaceId::const_new::<3>();
+    let p_exit = PlaceId::const_new::<4>();
+    let t_seed = Transition::try_atomic(
+        TransitionId::const_new::<1>(),
+        vec![InputPort::dependency(p_entry, None)],
+        vec![p_left, p_right],
+        CapabilityId::const_new::<1>(),
+    )?;
+    let t_loop = Transition::try_atomic(
+        TransitionId::const_new::<2>(),
+        vec![
+            InputPort::dependency(p_left, Some(g_loop)),
+            InputPort::dependency(p_right, Some(g_loop)),
+        ],
+        vec![p_left, p_right],
+        CapabilityId::const_new::<2>(),
+    )?;
+    let t_exit = Transition::try_atomic(
+        TransitionId::const_new::<3>(),
+        vec![
+            InputPort::dependency(p_left, Some(g_done)),
+            InputPort::dependency(p_right, Some(g_done)),
+        ],
+        vec![p_exit],
+        CapabilityId::const_new::<3>(),
+    )?;
+    let net =
+        PetriNet::try_new(vec![p_entry, p_left, p_right, p_exit], vec![t_seed, t_loop, t_exit])?;
+    Ok(WorkflowNet::try_new(net, p_entry, p_exit, Vec::new())?)
+}
+
+struct AtomicCycleStep {
+    job: JobId,
+    transition: TransitionId,
+    selected_indices: Vec<usize>,
+    outcome: GuardTag,
+    output_context_id: ContextId,
+}
+
+fn apply_atomic_cycle(
+    state: &mut ExecutionState,
+    store: &ContextStore<&'static str>,
+    seq: &mut u64,
+    step: AtomicCycleStep,
+) -> TestResult {
+    for cmd in [
+        Command::CreateJob {
+            scope: ROOT_SCOPE_ID,
+            job: step.job,
+            transition: step.transition,
+            selected_indices: step.selected_indices,
+        },
+        Command::SubmitJob { job: step.job, deadline_epoch_ms: None },
+        Command::MarkRunning { job: step.job },
+        Command::ReportSuccess {
+            job: step.job,
+            outcome: step.outcome,
+            output_context_id: step.output_context_id,
+            proposed_expansion: None,
+        },
+    ] {
+        state.apply_with_contexts(Proposal::new(EventId::try_new(1, *seq)?, cmd), store)?;
+        *seq += 1;
+    }
+    Ok(())
+}
+
+fn assert_guarded_feedback_loop_joins_linearly() -> TestResult {
+    const ITERATIONS: usize = 1_000;
+    let g_loop = GuardTag::const_new::<1>();
+    let g_done = GuardTag::const_new::<2>();
+    let wf = build_guarded_feedback_loop_workflow(g_loop, g_done)?;
+
+    let mut store = ContextStore::<&'static str>::new();
+    let root_ctx = store.intern(Context::try_new(vec!["root"])?)?;
+    let final_ctx = store.intern(Context::try_new(vec!["root", "done"])?)?;
+
+    let mut state = ExecutionState::new();
+    let mut seq = 1u64;
+    let mut job_raw = 1u64;
+
+    state.apply_with_contexts(
+        Proposal::new(
+            EventId::try_new(1, seq)?,
+            Command::StartSession {
+                session: SessionId::const_new::<17>(),
+                workflow: wf,
+                initial_context_id: root_ctx,
+                entry_outcome: g_loop,
+                run_salt: None,
+            },
+        ),
+        &store,
+    )?;
+    seq += 1;
+
+    apply_atomic_cycle(
+        &mut state,
+        &store,
+        &mut seq,
+        AtomicCycleStep {
+            job: JobId::try_new(job_raw)?,
+            transition: TransitionId::const_new::<1>(),
+            selected_indices: vec![0],
+            outcome: g_loop,
+            output_context_id: root_ctx,
+        },
+    )?;
+    job_raw += 1;
+
+    for iter in 0..ITERATIONS {
+        let outcome = if iter + 1 == ITERATIONS { g_done } else { g_loop };
+        apply_atomic_cycle(
+            &mut state,
+            &store,
+            &mut seq,
+            AtomicCycleStep {
+                job: JobId::try_new(job_raw)?,
+                transition: TransitionId::const_new::<2>(),
+                selected_indices: vec![0, 0],
+                outcome,
+                output_context_id: root_ctx,
+            },
+        )?;
+        job_raw += 1;
+    }
+
+    let exit_job = JobId::try_new(job_raw)?;
+    apply_atomic_cycle(
+        &mut state,
+        &store,
+        &mut seq,
+        AtomicCycleStep {
+            job: exit_job,
+            transition: TransitionId::const_new::<3>(),
+            selected_indices: vec![0, 0],
+            outcome: g_done,
+            output_context_id: final_ctx,
+        },
+    )?;
+
+    assert_eq!(state.derive_effective_input(exit_job, &store)?.context().items(), &["root"]);
+    let replayed_checked =
+        ExecutionState::replay_with_contexts(state.event_log().accepted(), &store)?;
+    assert_eq!(replayed_checked, state);
+    let replayed_unchecked = ExecutionState::replay(state.event_log().accepted())?;
+    assert_eq!(replayed_unchecked, state);
+    assert_eq!(
+        replayed_unchecked.derive_effective_input(exit_job, &store)?.context().items(),
+        &["root"]
+    );
     Ok(())
 }
 

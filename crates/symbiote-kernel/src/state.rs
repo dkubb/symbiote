@@ -1,6 +1,7 @@
 //! Witnessed transition authority, replay-derived `ExecutionState`, and read-only `ExecutionView`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use symbiote_context::{Context, ContextError, ContextId, ContextStore, EffectiveInput};
 use symbiote_event_log::{
@@ -106,10 +107,30 @@ struct PendingExpansion {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct VerifiedContribution {
+    event_id: EventId,
+    context_id: ContextId,
+    delta_start: usize,
+    delta_end: usize,
+}
+
+type VerifiedContributions = Arc<[VerifiedContribution]>;
+type ValidatedTransition = (WitnessedTransition, Option<VerifiedContributions>);
+
+#[derive(Debug, Clone, Eq)]
 struct TokenLineage {
     context_id: ContextId,
     dep_origins: Vec<EventId>,
     is_passthrough: bool,
+    verified_contributions: Option<VerifiedContributions>,
+}
+
+impl PartialEq for TokenLineage {
+    fn eq(&self, other: &Self) -> bool {
+        self.context_id == other.context_id
+            && self.dep_origins == other.dep_origins
+            && self.is_passthrough == other.is_passthrough
+    }
 }
 
 #[derive(Debug)]
@@ -361,7 +382,7 @@ impl ExecutionState {
         if let Some(refusal) = self.check_repeat_event_id(event_id) {
             return Ok(Err(refusal));
         }
-        let validated = self.validate_command(event_id, command);
+        let validated = self.validate_command(event_id, command).map(|witnessed| (witnessed, None));
         self.apply_validated_with_persist(event_id, validated, persist)
     }
 
@@ -419,8 +440,8 @@ impl ExecutionState {
             return Ok(Err(refusal));
         }
         let validated = self.validate_command(event_id, command).and_then(|witnessed| {
-            self.verify_witnessed_contexts(&witnessed, contexts)?;
-            Ok(witnessed)
+            let verified_contributions = self.verify_witnessed_contexts(&witnessed, contexts)?;
+            Ok((witnessed, verified_contributions))
         });
         self.apply_validated_with_persist(event_id, validated, persist)
     }
@@ -438,13 +459,13 @@ impl ExecutionState {
     fn apply_validated_with_persist<PErr>(
         &mut self,
         event_id: EventId,
-        validated: Result<WitnessedTransition, KernelError>,
+        validated: Result<ValidatedTransition, KernelError>,
         persist: impl FnOnce(
             Result<&Accepted<Fact>, (EventId, &Refusal<KernelError>)>,
         ) -> Result<(), PErr>,
     ) -> Result<Result<Accepted<Fact>, Refusal<KernelError>>, PErr> {
-        let witnessed = match validated {
-            Ok(witnessed) => witnessed,
+        let (witnessed, verified_contributions) = match validated {
+            Ok(pair) => pair,
             Err(err) => {
                 if self.log.rejected().len() >= self.log.max_rejected() {
                     return Ok(Err(Refusal::CapacityExceeded));
@@ -459,7 +480,7 @@ impl ExecutionState {
         let fact_proposal = Proposal::new(event_id, witnessed.fact().clone());
         match self.log.admit_with_persist(fact_proposal, |_, _| Ok(()), persist)? {
             Ok(accepted) => {
-                self.apply_witnessed(witnessed, accepted.depth());
+                self.apply_witnessed(witnessed, accepted.depth(), verified_contributions);
                 Ok(Ok(accepted))
             }
             Err(refusal) => Ok(Err(refusal)),
@@ -493,7 +514,7 @@ impl ExecutionState {
             let event_id = event.id();
             let command = state.command_from_fact(event_id, event.payload())?;
             let witnessed = state.validate_command(event_id, command)?;
-            state.replay_step(event, witnessed)?;
+            state.replay_step(event, witnessed, None)?;
         }
         Ok(state)
     }
@@ -532,8 +553,8 @@ impl ExecutionState {
             let event_id = event.id();
             let command = state.command_from_fact(event_id, event.payload())?;
             let witnessed = state.validate_command(event_id, command)?;
-            state.verify_witnessed_contexts(&witnessed, contexts)?;
-            state.replay_step(event, witnessed)?;
+            let verified_contributions = state.verify_witnessed_contexts(&witnessed, contexts)?;
+            state.replay_step(event, witnessed, verified_contributions)?;
         }
         Ok(state)
     }
@@ -542,6 +563,7 @@ impl ExecutionState {
         &mut self,
         event: &Accepted<Fact>,
         witnessed: WitnessedTransition,
+        verified_contributions: Option<VerifiedContributions>,
     ) -> Result<(), KernelError> {
         let event_id = event.id();
         let fact = event.payload();
@@ -555,7 +577,7 @@ impl ExecutionState {
         if restored != *event {
             return Err(KernelError::ReplayLogMismatch(event_id));
         }
-        self.apply_witnessed(witnessed, restored.depth());
+        self.apply_witnessed(witnessed, restored.depth(), verified_contributions);
         Ok(())
     }
 
@@ -1653,16 +1675,30 @@ impl ExecutionState {
             .ok_or(KernelError::ReplayLogMismatch(event_id))
     }
 
-    fn apply_witnessed(&mut self, witnessed: WitnessedTransition, causal_depth: CausalDepth) {
+    fn apply_witnessed(
+        &mut self,
+        witnessed: WitnessedTransition,
+        causal_depth: CausalDepth,
+        verified_contributions: Option<VerifiedContributions>,
+    ) {
         let event_id = witnessed.event_id();
         match witnessed.effect {
             TransitionEffect::StartSession { session, workflow, entry_token, run_salt } => {
-                self.apply_start_session(event_id, session, workflow, entry_token, run_salt);
+                self.apply_start_session(
+                    event_id,
+                    session,
+                    workflow,
+                    entry_token,
+                    run_salt,
+                    verified_contributions,
+                );
             }
             TransitionEffect::CreateJob(eff) => {
                 self.apply_create_job(event_id, eff, causal_depth);
             }
-            TransitionEffect::EnterComposite(eff) => self.apply_enter_composite(event_id, eff),
+            TransitionEffect::EnterComposite(eff) => {
+                self.apply_enter_composite(event_id, eff, verified_contributions);
+            }
             TransitionEffect::RejectCompositeEntry {
                 parent_scope, next_parent_marking, ..
             } => {
@@ -1678,23 +1714,18 @@ impl ExecutionState {
                 parent_output_token,
                 next_output_state,
             } => {
-                let _ = self.scopes.entry(child_scope).and_modify(|child_state| {
-                    let _ = child_state.marking.remove_at(exit_place, exit_token_index);
-                    child_state.output_state = next_output_state;
-                });
-                let _ = self.scopes.entry(parent_scope).and_modify(|parent_state| {
-                    for out_place in parent_outputs {
-                        parent_state.marking.push(out_place, parent_output_token);
-                    }
-                });
-                drop(self.token_lineage.insert(
+                self.apply_exit_composite(
                     event_id,
-                    TokenLineage {
-                        context_id: *parent_output_token.data(),
-                        dep_origins: vec![exit_token_origin],
-                        is_passthrough: true,
-                    },
-                ));
+                    parent_scope,
+                    child_scope,
+                    parent_outputs,
+                    exit_place,
+                    exit_token_index,
+                    exit_token_origin,
+                    parent_output_token,
+                    next_output_state,
+                    verified_contributions,
+                );
             }
             TransitionEffect::UpdatePhase {
                 job,
@@ -1703,19 +1734,14 @@ impl ExecutionState {
                 mark_in_doubt,
                 mark_cancel_acknowledged,
             } => {
-                let _ = self.jobs.entry(job).and_modify(|job_state| {
-                    job_state.record.phase = next_phase;
-                    if next_phase == JobPhase::Submitted {
-                        job_state.record.deadline_epoch_ms = deadline_epoch_ms;
-                    }
-                    job_state.latest_event = event_id;
-                    if mark_in_doubt {
-                        job_state.in_doubt_event = Some(event_id);
-                    }
-                    if mark_cancel_acknowledged {
-                        job_state.cancel_acknowledged_event = Some(event_id);
-                    }
-                });
+                self.apply_update_phase(
+                    event_id,
+                    job,
+                    next_phase,
+                    deadline_epoch_ms,
+                    mark_in_doubt,
+                    mark_cancel_acknowledged,
+                );
             }
             TransitionEffect::RecordRetryEvidence { job, evidence, next_count } => {
                 let _ = self.jobs.entry(job).and_modify(|job_state| {
@@ -1739,7 +1765,9 @@ impl ExecutionState {
                     job_state.latest_event = event_id;
                 });
             }
-            TransitionEffect::SucceedJob(eff) => self.apply_succeed_job(event_id, eff),
+            TransitionEffect::SucceedJob(eff) => {
+                self.apply_succeed_job(event_id, eff, verified_contributions);
+            }
             TransitionEffect::RecordLateNotification { job, next_count, next_session_count } => {
                 let _ = self.jobs.entry(job).and_modify(|job_state| {
                     job_state.late_notifications.insert(event_id);
@@ -1754,6 +1782,67 @@ impl ExecutionState {
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "unpacks TransitionEffect::ExitComposite fields directly"
+    )]
+    fn apply_exit_composite(
+        &mut self,
+        event_id: EventId,
+        parent_scope: ScopeInstanceId,
+        child_scope: ScopeInstanceId,
+        parent_outputs: Vec<PlaceId>,
+        exit_place: PlaceId,
+        exit_token_index: usize,
+        exit_token_origin: EventId,
+        parent_output_token: KernelToken,
+        next_output_state: ScopeOutputState,
+        verified_contributions: Option<VerifiedContributions>,
+    ) {
+        let _ = self.scopes.entry(child_scope).and_modify(|child_state| {
+            let _ = child_state.marking.remove_at(exit_place, exit_token_index);
+            child_state.output_state = next_output_state;
+        });
+        let _ = self.scopes.entry(parent_scope).and_modify(|parent_state| {
+            for out_place in parent_outputs {
+                parent_state.marking.push(out_place, parent_output_token);
+            }
+        });
+        drop(self.token_lineage.insert(
+            event_id,
+            TokenLineage {
+                context_id: *parent_output_token.data(),
+                dep_origins: vec![exit_token_origin],
+                is_passthrough: true,
+                verified_contributions,
+            },
+        ));
+    }
+
+    fn apply_update_phase(
+        &mut self,
+        event_id: EventId,
+        job: JobId,
+        next_phase: JobPhase,
+        deadline_epoch_ms: Option<EpochMillis>,
+        mark_in_doubt: bool,
+        mark_cancel_acknowledged: bool,
+    ) {
+        let _ = self.jobs.entry(job).and_modify(|job_state| {
+            job_state.record.phase = next_phase;
+            if next_phase == JobPhase::Submitted {
+                job_state.record.deadline_epoch_ms = deadline_epoch_ms;
+            }
+            job_state.latest_event = event_id;
+            if mark_in_doubt {
+                job_state.in_doubt_event = Some(event_id);
+            }
+            if mark_cancel_acknowledged {
+                job_state.cancel_acknowledged_event = Some(event_id);
+            }
+        });
+    }
+
     fn apply_start_session(
         &mut self,
         event_id: EventId,
@@ -1761,6 +1850,7 @@ impl ExecutionState {
         workflow: WorkflowNet<CapabilityId, GuardTag>,
         entry_token: KernelToken,
         run_salt: Option<SessionRunSalt>,
+        verified_contributions: Option<VerifiedContributions>,
     ) {
         let marking = workflow.initial_marking(entry_token);
         self.session = Some(session);
@@ -1773,6 +1863,7 @@ impl ExecutionState {
                 context_id: *entry_token.data(),
                 dep_origins: Vec::new(),
                 is_passthrough: false,
+                verified_contributions,
             },
         ));
         drop(self.scopes.insert(
@@ -1817,7 +1908,12 @@ impl ExecutionState {
         );
     }
 
-    fn apply_enter_composite(&mut self, event_id: EventId, eff: EnterCompositeEffect) {
+    fn apply_enter_composite(
+        &mut self,
+        event_id: EventId,
+        eff: EnterCompositeEffect,
+        verified_contributions: Option<VerifiedContributions>,
+    ) {
         let dep_origins: Vec<EventId> = eff
             .consumed_pairs
             .iter()
@@ -1826,7 +1922,12 @@ impl ExecutionState {
             .collect();
         drop(self.token_lineage.insert(
             event_id,
-            TokenLineage { context_id: *eff.entry_token.data(), dep_origins, is_passthrough: true },
+            TokenLineage {
+                context_id: *eff.entry_token.data(),
+                dep_origins,
+                is_passthrough: true,
+                verified_contributions,
+            },
         ));
         let _ = self.scopes.entry(eff.parent_scope).and_modify(|parent_state| {
             parent_state.marking = eff.next_parent_marking;
@@ -1883,7 +1984,12 @@ impl ExecutionState {
         ));
     }
 
-    fn apply_succeed_job(&mut self, event_id: EventId, eff: SucceedJobEffect) {
+    fn apply_succeed_job(
+        &mut self,
+        event_id: EventId,
+        eff: SucceedJobEffect,
+        verified_contributions: Option<VerifiedContributions>,
+    ) {
         let mut dep_origins = Vec::new();
         let _ = self.jobs.entry(eff.job).and_modify(|job_state| {
             job_state.record.phase = JobPhase::Succeeded;
@@ -1898,7 +2004,12 @@ impl ExecutionState {
         });
         drop(self.token_lineage.insert(
             event_id,
-            TokenLineage { context_id: eff.output_context_id, dep_origins, is_passthrough: false },
+            TokenLineage {
+                context_id: eff.output_context_id,
+                dep_origins,
+                is_passthrough: false,
+                verified_contributions,
+            },
         ));
         if let Some(child_workflow) = eff.proposed_expansion {
             drop(self.pending_expansions.insert(
@@ -1954,25 +2065,39 @@ impl ExecutionState {
         &self,
         witnessed: &WitnessedTransition,
         contexts: &ContextStore<Item>,
-    ) -> Result<(), KernelError> {
+    ) -> Result<Option<VerifiedContributions>, KernelError> {
         match &witnessed.effect {
             TransitionEffect::StartSession { entry_token, .. } => {
                 let ctx_id = *entry_token.data();
-                contexts.get(ctx_id).map(|_| ()).ok_or(KernelError::MissingContext(ctx_id))
+                let Some(ctx) = contexts.get(ctx_id) else {
+                    return Err(KernelError::MissingContext(ctx_id));
+                };
+                let contribs = if ctx.is_empty() {
+                    Arc::from([])
+                } else {
+                    Arc::from([VerifiedContribution {
+                        event_id: witnessed.event_id,
+                        context_id: ctx_id,
+                        delta_start: 0,
+                        delta_end: ctx.len(),
+                    }])
+                };
+                Ok(Some(contribs))
             }
             TransitionEffect::EnterComposite(eff) => {
                 let supplied_id = *eff.entry_token.data();
                 let Some(supplied_ctx) = contexts.get(supplied_id) else {
                     return Err(KernelError::MissingContext(supplied_id));
                 };
-                let expected_ctx = self.join_dependency_contexts(&eff.consumed_pairs, contexts)?;
+                let (expected_ctx, contribs) = self
+                    .join_dependency_contexts_with_contributions(&eff.consumed_pairs, contexts)?;
                 if *supplied_ctx != expected_ctx {
                     return Err(KernelError::CompositeEntryContextMismatch {
                         expected: contexts.find_id(&expected_ctx),
                         supplied: supplied_id,
                     });
                 }
-                Ok(())
+                Ok(contribs)
             }
             TransitionEffect::RejectCompositeEntry {
                 parent_scope,
@@ -1983,7 +2108,7 @@ impl ExecutionState {
             } => match reason {
                 CompositeEntryRejectionReason::ContextLimitExceeded => {
                     match self.join_dependency_contexts(consumed_pairs, contexts) {
-                        Err(KernelError::Context(ContextError::LimitExceeded)) => Ok(()),
+                        Err(KernelError::Context(ContextError::LimitExceeded)) => Ok(None),
                         Err(err) => Err(err),
                         Ok(_) => Err(KernelError::CompositeEntryStillAdmissible {
                             scope: *parent_scope,
@@ -1993,32 +2118,65 @@ impl ExecutionState {
                 }
                 CompositeEntryRejectionReason::RecordTooLarge
                 | CompositeEntryRejectionReason::InvalidRecord => {
-                    self.join_dependency_contexts(consumed_pairs, contexts).map(|_| ())
+                    self.join_dependency_contexts(consumed_pairs, contexts).map(|_| None)
                 }
             },
+            TransitionEffect::ExitComposite { exit_token_origin, .. } => Ok(self
+                .token_lineage
+                .get(exit_token_origin)
+                .and_then(|lineage| lineage.verified_contributions.as_ref())
+                .map(Arc::clone)),
             TransitionEffect::SucceedJob(eff) => {
-                let Some(output_ctx) = contexts.get(eff.output_context_id) else {
-                    return Err(KernelError::MissingContext(eff.output_context_id));
-                };
-                let derived_input = self.derive_effective_input(eff.job, contexts)?;
-                if !output_ctx.items().starts_with(derived_input.context().items()) {
-                    return Err(KernelError::JobOutputNotMonotonic {
-                        job: eff.job,
-                        output_context_id: eff.output_context_id,
-                    });
-                }
-                Ok(())
+                self.verify_succeed_job_contexts(witnessed.event_id, eff, contexts)
             }
             TransitionEffect::CreateJob(_)
-            | TransitionEffect::ExitComposite { .. }
             | TransitionEffect::UpdatePhase { .. }
             | TransitionEffect::RecordRetryEvidence { .. }
             | TransitionEffect::RetryJob { .. }
             | TransitionEffect::RequestCancel { .. }
             | TransitionEffect::RecordLateNotification { .. }
             | TransitionEffect::AdmitSplice(_)
-            | TransitionEffect::RejectSplice { .. } => Ok(()),
+            | TransitionEffect::RejectSplice { .. } => Ok(None),
         }
+    }
+
+    fn verify_succeed_job_contexts<Item: Clone + Eq>(
+        &self,
+        event_id: EventId,
+        eff: &SucceedJobEffect,
+        contexts: &ContextStore<Item>,
+    ) -> Result<Option<VerifiedContributions>, KernelError> {
+        let Some(output_ctx) = contexts.get(eff.output_context_id) else {
+            return Err(KernelError::MissingContext(eff.output_context_id));
+        };
+        let Some(job_state) = self.jobs.get(&eff.job) else {
+            return Err(KernelError::UnknownJob(eff.job));
+        };
+        let (derived_ctx, parent_contribs) = self.join_dependency_contexts_with_contributions(
+            &job_state.record.input_tokens,
+            contexts,
+        )?;
+        if !output_ctx.items().starts_with(derived_ctx.items()) {
+            return Err(KernelError::JobOutputNotMonotonic {
+                job: eff.job,
+                output_context_id: eff.output_context_id,
+            });
+        }
+        let next_contribs = parent_contribs.map(|parent| {
+            if output_ctx.len() == derived_ctx.len() {
+                parent
+            } else {
+                let mut next = parent.to_vec();
+                next.push(VerifiedContribution {
+                    event_id,
+                    context_id: eff.output_context_id,
+                    delta_start: derived_ctx.len(),
+                    delta_end: output_ctx.len(),
+                });
+                Arc::from(next)
+            }
+        });
+        Ok(next_contribs)
     }
 }
 
@@ -2469,6 +2627,14 @@ impl ExecutionState {
         tokens: &[(PortKind, KernelToken)],
         store: &ContextStore<Item>,
     ) -> Result<Context<Item>, KernelError> {
+        self.join_dependency_contexts_with_contributions(tokens, store).map(|(ctx, _)| ctx)
+    }
+
+    fn join_dependency_contexts_with_contributions<Item: Clone + Eq>(
+        &self,
+        tokens: &[(PortKind, KernelToken)],
+        store: &ContextStore<Item>,
+    ) -> Result<(Context<Item>, Option<VerifiedContributions>), KernelError> {
         let mut dep_origins = Vec::new();
         let mut dep_contexts = Vec::new();
         for (kind, token) in tokens {
@@ -2482,16 +2648,70 @@ impl ExecutionState {
             }
         }
         if dep_contexts.is_empty() {
-            return Ok(Context::empty());
+            return Ok((Context::empty(), Some(Arc::from([]))));
         }
         if dep_contexts.len() == 1 {
-            return Ok(dep_contexts[0].clone());
+            let contribs = self
+                .token_lineage
+                .get(&dep_origins[0])
+                .and_then(|lineage| lineage.verified_contributions.as_ref())
+                .map(Arc::clone);
+            return Ok((dep_contexts[0].clone(), contribs));
+        }
+        if let Some((joined, contribs)) =
+            join_with_verified_contributions(&dep_origins, &self.token_lineage, store)?
+        {
+            return Ok((joined, Some(contribs)));
         }
         if let Some(joined) = try_provenance_join(&dep_origins, &self.token_lineage, store)? {
-            return Ok(joined);
+            return Ok((joined, None));
         }
-        Context::join(&dep_contexts).map_err(KernelError::Context)
+        Context::join(&dep_contexts).map(|ctx| (ctx, None)).map_err(KernelError::Context)
     }
+}
+
+fn join_with_verified_contributions<Item: Clone + Eq>(
+    roots: &[EventId],
+    lineage: &BTreeMap<EventId, TokenLineage>,
+    store: &ContextStore<Item>,
+) -> Result<Option<(Context<Item>, VerifiedContributions)>, KernelError> {
+    let mut root_contribs: Vec<&[VerifiedContribution]> = Vec::with_capacity(roots.len());
+    for root in roots {
+        let Some(contribs) =
+            lineage.get(root).and_then(|node| node.verified_contributions.as_deref())
+        else {
+            return Ok(None);
+        };
+        root_contribs.push(contribs);
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut merged = Vec::new();
+    let mut delta_lens = Vec::new();
+    for contribs in root_contribs {
+        for contrib in contribs {
+            if seen.insert(contrib.event_id) {
+                delta_lens.push(contrib.delta_end - contrib.delta_start);
+                merged.push(contrib.clone());
+            }
+        }
+    }
+
+    let Some(total_len) = checked_provenance_join_len(&delta_lens) else {
+        return Err(KernelError::Context(ContextError::LimitExceeded));
+    };
+    let mut joined = Vec::with_capacity(total_len);
+    for contrib in &merged {
+        let Some(ctx) = store.get(contrib.context_id) else {
+            return Err(KernelError::MissingContext(contrib.context_id));
+        };
+        let Some(slice) = ctx.items().get(contrib.delta_start..contrib.delta_end) else {
+            return Ok(None);
+        };
+        joined.extend_from_slice(slice);
+    }
+    let context = Context::try_new(joined).map_err(KernelError::Context)?;
+    Ok(Some((context, Arc::from(merged))))
 }
 
 struct IndexedLineageNode {
@@ -2543,34 +2763,6 @@ fn collect_indexed_lineage(
     Some(nodes)
 }
 
-fn collect_ancestor_post_order(roots: &[usize], nodes: &[IndexedLineageNode]) -> Vec<usize> {
-    let mut visited = vec![false; nodes.len()];
-    let mut order = Vec::new();
-    let mut stack: Vec<(usize, bool)> = Vec::new();
-
-    for &root in roots.iter().rev() {
-        stack.push((root, false));
-    }
-
-    while let Some((idx, expanded)) = stack.pop() {
-        if expanded {
-            order.push(idx);
-            continue;
-        }
-        if visited[idx] {
-            continue;
-        }
-        visited[idx] = true;
-        stack.push((idx, true));
-        for &parent in nodes[idx].parent_indices.iter().rev() {
-            if !visited[parent] {
-                stack.push((parent, false));
-            }
-        }
-    }
-    order
-}
-
 fn try_provenance_join<Item: Clone + Eq>(
     roots: &[EventId],
     lineage: &BTreeMap<EventId, TokenLineage>,
@@ -2581,24 +2773,34 @@ fn try_provenance_join<Item: Clone + Eq>(
     };
     let mut deltas: Vec<&[Item]> = Vec::with_capacity(nodes.len());
     let mut delta_lens: Vec<usize> = Vec::with_capacity(nodes.len());
+    let mut node_contribs: Vec<Vec<usize>> = Vec::with_capacity(nodes.len());
+    let mut seen_stamp: Vec<usize> = vec![0; nodes.len()];
 
-    for node in &nodes {
+    for (idx, node) in nodes.iter().enumerate() {
         let Some(ctx) = store.get(node.context_id) else {
             return Err(KernelError::MissingContext(node.context_id));
         };
         let items = ctx.items();
+        let stamp = idx + 1;
+        let mut my_contribs = Vec::new();
 
         let prefix_len = if node.parent_indices.is_empty() {
             0
         } else {
-            let sub_order = collect_ancestor_post_order(&node.parent_indices, &nodes);
             let mut pos = 0usize;
-            for anc_idx in sub_order {
-                let anc_delta = deltas[anc_idx];
-                if !items.get(pos..).is_some_and(|rest| rest.starts_with(anc_delta)) {
-                    return Ok(None);
+            for &parent_idx in &node.parent_indices {
+                for &anc_idx in &node_contribs[parent_idx] {
+                    if seen_stamp[anc_idx] == stamp {
+                        continue;
+                    }
+                    seen_stamp[anc_idx] = stamp;
+                    let anc_delta = deltas[anc_idx];
+                    if !items.get(pos..).is_some_and(|rest| rest.starts_with(anc_delta)) {
+                        return Ok(None);
+                    }
+                    pos += anc_delta.len();
+                    my_contribs.push(anc_idx);
                 }
-                pos += anc_delta.len();
             }
             pos
         };
@@ -2608,8 +2810,12 @@ fn try_provenance_join<Item: Clone + Eq>(
         }
 
         let delta = &items[prefix_len..];
+        if !delta.is_empty() {
+            my_contribs.push(idx);
+        }
         deltas.push(delta);
         delta_lens.push(delta.len());
+        node_contribs.push(my_contribs);
     }
 
     let Some(total_len) = checked_provenance_join_len(&delta_lens) else {
@@ -4833,6 +5039,7 @@ mod tests {
                             context_id: c_root,
                             dep_origins: Vec::new(),
                             is_passthrough: false,
+                            verified_contributions: None,
                         },
                     ));
                     assert_eq!(
@@ -4847,6 +5054,7 @@ mod tests {
                             context_id: c_ext,
                             dep_origins: vec![e1, e1],
                             is_passthrough: false,
+                            verified_contributions: None,
                         },
                     ));
                     drop(lin.insert(
@@ -4855,6 +5063,7 @@ mod tests {
                             context_id: c_ext,
                             dep_origins: vec![e2, e1],
                             is_passthrough: true,
+                            verified_contributions: None,
                         },
                     ));
                     assert_eq!(
@@ -4870,6 +5079,7 @@ mod tests {
                             context_id: c_ext,
                             dep_origins: vec![e1],
                             is_passthrough: true,
+                            verified_contributions: None,
                         },
                     ));
                     assert_eq!(try_provenance_join(&[e4], &bad_pass, &store), Ok(None));
@@ -4882,6 +5092,7 @@ mod tests {
                             context_id: c_short,
                             dep_origins: vec![e2],
                             is_passthrough: false,
+                            verified_contributions: None,
                         },
                     ));
                     assert_eq!(try_provenance_join(&[e4], &short_lin, &store), Ok(None));
@@ -4893,6 +5104,7 @@ mod tests {
                             context_id: c_diff,
                             dep_origins: vec![e1],
                             is_passthrough: false,
+                            verified_contributions: None,
                         },
                     ));
                     assert_eq!(try_provenance_join(&[e4], &diff_lin, &store), Ok(None));
@@ -4906,6 +5118,7 @@ mod tests {
                             context_id: missing_id,
                             dep_origins: vec![e1],
                             is_passthrough: false,
+                            verified_contributions: None,
                         },
                     ));
                     assert_eq!(
