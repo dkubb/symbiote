@@ -794,13 +794,11 @@ fn build_curl_command_spec(program: &ProgramName, request: &HttpRequest) -> Comm
 
 fn interpret_curl_output(output: &ProcessOutput) -> Result<HttpResponse, TransportError> {
     if output.exit == ProcessExit::Exited(CURL_EXIT_TIMED_OUT) {
-        let detail = stderr_detail(&output.stderr, "curl operation timed out");
-        return Err(TransportError::TimedOut(detail));
+        return Err(TransportError::TimedOut("curl operation timed out".to_owned()));
     }
 
     if !output.exit.is_success() {
-        let detail = stderr_detail(&output.stderr, "curl exited with non-zero status");
-        return Err(TransportError::IoFailed(format!("curl {}: {detail}", output.exit)));
+        return Err(TransportError::IoFailed(format!("curl {}", output.exit)));
     }
 
     parse_curl_stdout(&output.stdout)
@@ -1053,23 +1051,16 @@ fn build_curl_stdin_config(request: &HttpRequest) -> String {
     cfg
 }
 
-fn stderr_detail(stderr: &str, fallback: &str) -> String {
-    let trimmed = stderr.trim();
-    if trimmed.is_empty() { fallback.to_owned() } else { trimmed.to_owned() }
-}
-
 fn parse_curl_stdout(stdout: &str) -> Result<HttpResponse, TransportError> {
     let Some((body, status_line)) = stdout.rsplit_once('\n') else {
         return Err(TransportError::InvalidResponse(
             "curl output missing trailing HTTP status line".to_owned(),
         ));
     };
-    let raw_code = status_line.trim().parse::<u16>().map_err(|_| {
-        TransportError::InvalidResponse(format!(
-            "unparseable HTTP status code `{}`",
-            status_line.trim()
-        ))
-    })?;
+    let raw_code = status_line
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| TransportError::InvalidResponse("unparseable HTTP status code".to_owned()))?;
     let status_code = HttpStatusCode::try_new(raw_code).map_err(|_| {
         TransportError::InvalidResponse(format!("HTTP status code {raw_code} outside 100..=599"))
     })?;
@@ -1549,7 +1540,8 @@ mod tests {
                     runner.push_output(ProcessOutput {
                         exit: ProcessExit::Exited(ExitCode::const_new::<28>()),
                         stdout: String::new(),
-                        stderr: "Operation timed out".to_owned(),
+                        stderr: "Operation timed out Authorization: Bearer sk-stderr-leak"
+                            .to_owned(),
                     });
                     runner.push_output(ProcessOutput {
                         exit: ProcessExit::Exited(ExitCode::const_new::<28>()),
@@ -1559,7 +1551,7 @@ mod tests {
                     runner.push_output(ProcessOutput {
                         exit: ProcessExit::Exited(ExitCode::const_new::<7>()),
                         stdout: String::new(),
-                        stderr: "Failed to connect".to_owned(),
+                        stderr: "Failed to connect sk-connect-leak".to_owned(),
                     });
                     runner.push_output(ProcessOutput {
                         exit: ProcessExit::Exited(ExitCode::const_new::<56>()),
@@ -1567,7 +1559,7 @@ mod tests {
                         stderr: String::new(),
                     });
                     runner.push_stdout("no-newline-status");
-                    runner.push_stdout("body\nnot-a-number");
+                    runner.push_stdout("body\nnot-a-number sk-stdout-leak");
                     runner.push_stdout("body\n000");
 
                     let mut transport = CurlHttpTransport::new(runner);
@@ -1579,7 +1571,7 @@ mod tests {
                         ));
                         assert_eq!(
                             transport.post_json(&ok_req),
-                            Err(TransportError::TimedOut("Operation timed out".to_owned()))
+                            Err(TransportError::TimedOut("curl operation timed out".to_owned()))
                         );
                         assert_eq!(
                             transport.post_json(&ok_req),
@@ -1587,11 +1579,14 @@ mod tests {
                         );
                         assert!(matches!(
                             transport.post_json(&ok_req),
-                            Err(TransportError::IoFailed(ref detail)) if detail.contains("exit code 7")
+                            Err(TransportError::IoFailed(ref detail))
+                                if detail == "curl exit code 7"
+                                    && !detail.contains("sk-connect-leak")
                         ));
                         assert!(matches!(
                             transport.post_json(&ok_req),
-                            Err(TransportError::IoFailed(ref detail)) if detail.contains("exit code 56")
+                            Err(TransportError::IoFailed(ref detail))
+                                if detail == "curl exit code 56"
                         ));
                         assert!(matches!(
                             transport.post_json(&ok_req),
@@ -1599,7 +1594,8 @@ mod tests {
                         ));
                         assert!(matches!(
                             transport.post_json(&ok_req),
-                            Err(TransportError::InvalidResponse(_))
+                            Err(TransportError::InvalidResponse(ref detail))
+                                if !detail.contains("sk-stdout-leak")
                         ));
                         assert!(matches!(
                             transport.post_json(&ok_req),
