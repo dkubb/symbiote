@@ -6,8 +6,9 @@ use symbiote_adapter_cli::{PromptText, parse_provider_response, render_job_promp
 use symbiote_atlas::PatternId;
 use symbiote_kernel::{FailureKind, JobId};
 use symbiote_runtime::{
-    DispatchedJob, SessionBinding, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
-    WorkerRetentionState, WorkerSessionError, WorkerSessionSlot,
+    ClockPort, DispatchedJob, MonotonicInstant, SessionBinding, SystemClock, WorkerError,
+    WorkerJobOwnership, WorkerPort, WorkerReport, WorkerRetentionState, WorkerSessionError,
+    WorkerSessionSlot,
 };
 
 use crate::config::OpenResponsesConfig;
@@ -271,16 +272,59 @@ impl<T: HttpTransport> WorkerPort<String> for OpenResponsesWorkerPort<T> {
     }
 }
 
+const MAX_STOPPING_CANCEL_ATTEMPTS: u16 = 16;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HttpStopReason {
     Cancelled,
+    TimedOut,
     PollFailure(FailureKind),
+}
+
+impl HttpStopReason {
+    const fn into_confirmed_completion(self, job_id: JobId) -> CompletedHttpJob {
+        match self {
+            Self::Cancelled => CompletedHttpJob {
+                report: WorkerReport::CancelAcknowledged { job: job_id },
+                follow_up: Some(WorkerReport::Failed {
+                    job: job_id,
+                    reason: FailureKind::Cancelled,
+                }),
+            },
+            Self::TimedOut => CompletedHttpJob {
+                report: WorkerReport::Failed { job: job_id, reason: FailureKind::TimedOut },
+                follow_up: None,
+            },
+            Self::PollFailure(failure_reason) => CompletedHttpJob {
+                report: WorkerReport::Failed { job: job_id, reason: failure_reason },
+                follow_up: None,
+            },
+        }
+    }
+
+    const fn into_exhausted_completion(self, job_id: JobId) -> CompletedHttpJob {
+        match self {
+            // Never fabricate CancelAcknowledged when HTTP cancel could not be confirmed.
+            Self::Cancelled => CompletedHttpJob {
+                report: WorkerReport::Failed { job: job_id, reason: FailureKind::CapabilityError },
+                follow_up: None,
+            },
+            Self::TimedOut => CompletedHttpJob {
+                report: WorkerReport::Failed { job: job_id, reason: FailureKind::TimedOut },
+                follow_up: None,
+            },
+            Self::PollFailure(failure_reason) => CompletedHttpJob {
+                report: WorkerReport::Failed { job: job_id, reason: failure_reason },
+                follow_up: None,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LiveExchangeState {
     Running,
-    Stopping(HttpStopReason),
+    Stopping { reason: HttpStopReason, attempts_remaining: u16 },
 }
 
 #[derive(Debug)]
@@ -293,65 +337,85 @@ struct CompletedHttpJob {
 struct LiveExchange<H> {
     handle: H,
     state: LiveExchangeState,
+    deadline: MonotonicInstant,
 }
 
 impl<H: SpawnedHttpRequest> LiveExchange<H> {
-    fn poll_step(&mut self, job_id: JobId) -> Option<CompletedHttpJob> {
+    fn poll_step(&mut self, job_id: JobId, now: MonotonicInstant) -> Option<CompletedHttpJob> {
         match self.state {
-            LiveExchangeState::Running => match self.handle.try_poll() {
-                Ok(Some(response)) => Some(CompletedHttpJob {
+            LiveExchangeState::Running => self.poll_running(job_id, now),
+            LiveExchangeState::Stopping { .. } => self.poll_stopping(job_id),
+        }
+    }
+
+    fn poll_running(&mut self, job_id: JobId, now: MonotonicInstant) -> Option<CompletedHttpJob> {
+        match self.handle.try_poll() {
+            Ok(Some(response)) => Some(CompletedHttpJob {
+                report: translate_http_response(job_id, &response),
+                follow_up: None,
+            }),
+            Ok(None) => {
+                if !now.has_reached(self.deadline) {
+                    return None;
+                }
+                if self.handle.cancel().is_ok() {
+                    Some(HttpStopReason::TimedOut.into_confirmed_completion(job_id))
+                } else {
+                    self.state = LiveExchangeState::Stopping {
+                        reason: HttpStopReason::TimedOut,
+                        attempts_remaining: MAX_STOPPING_CANCEL_ATTEMPTS,
+                    };
+                    None
+                }
+            }
+            Err(err) => {
+                let reason = map_transport_error(&err);
+                if self.handle.cancel().is_ok() {
+                    Some(CompletedHttpJob {
+                        report: WorkerReport::Failed { job: job_id, reason },
+                        follow_up: None,
+                    })
+                } else {
+                    let stop_reason = if reason == FailureKind::TimedOut {
+                        HttpStopReason::TimedOut
+                    } else {
+                        HttpStopReason::PollFailure(reason)
+                    };
+                    self.state = LiveExchangeState::Stopping {
+                        reason: stop_reason,
+                        attempts_remaining: MAX_STOPPING_CANCEL_ATTEMPTS,
+                    };
+                    None
+                }
+            }
+        }
+    }
+
+    fn poll_stopping(&mut self, job_id: JobId) -> Option<CompletedHttpJob> {
+        let LiveExchangeState::Stopping { reason, attempts_remaining } = &mut self.state else {
+            return None;
+        };
+
+        if self.handle.cancel().is_ok() {
+            return Some(reason.into_confirmed_completion(job_id));
+        }
+
+        if let Ok(Some(response)) = self.handle.try_poll() {
+            match *reason {
+                HttpStopReason::Cancelled => Some(CompletedHttpJob {
                     report: translate_http_response(job_id, &response),
                     follow_up: None,
                 }),
-                Ok(None) => None,
-                Err(err) => {
-                    let reason = map_transport_error(&err);
-                    if self.handle.cancel().is_ok() {
-                        Some(CompletedHttpJob {
-                            report: WorkerReport::Failed { job: job_id, reason },
-                            follow_up: None,
-                        })
-                    } else {
-                        self.state =
-                            LiveExchangeState::Stopping(HttpStopReason::PollFailure(reason));
-                        None
-                    }
+                HttpStopReason::TimedOut | HttpStopReason::PollFailure(_) => {
+                    Some(reason.into_confirmed_completion(job_id))
                 }
-            },
-            LiveExchangeState::Stopping(reason) => {
-                if self.handle.cancel().is_ok() {
-                    let done = match reason {
-                        HttpStopReason::Cancelled => CompletedHttpJob {
-                            report: WorkerReport::CancelAcknowledged { job: job_id },
-                            follow_up: Some(WorkerReport::Failed {
-                                job: job_id,
-                                reason: FailureKind::Cancelled,
-                            }),
-                        },
-                        HttpStopReason::PollFailure(failure_reason) => CompletedHttpJob {
-                            report: WorkerReport::Failed { job: job_id, reason: failure_reason },
-                            follow_up: None,
-                        },
-                    };
-                    Some(done)
-                } else {
-                    match self.handle.try_poll() {
-                        Ok(Some(response)) => match reason {
-                            HttpStopReason::Cancelled => Some(CompletedHttpJob {
-                                report: translate_http_response(job_id, &response),
-                                follow_up: None,
-                            }),
-                            HttpStopReason::PollFailure(failure_reason) => Some(CompletedHttpJob {
-                                report: WorkerReport::Failed {
-                                    job: job_id,
-                                    reason: failure_reason,
-                                },
-                                follow_up: None,
-                            }),
-                        },
-                        Ok(None) | Err(_) => None,
-                    }
-                }
+            }
+        } else {
+            *attempts_remaining = attempts_remaining.saturating_sub(1);
+            if *attempts_remaining == 0 {
+                Some(reason.into_exhausted_completion(job_id))
+            } else {
+                None
             }
         }
     }
@@ -365,24 +429,26 @@ enum InFlightHttpJob<H> {
 
 /// Non-blocking [`WorkerPort`] adapter executing atomic `Job`s concurrently
 /// over an `OpenResponses` `/responses` endpoint via an injectable
-/// [`HttpTransportSpawner`].
+/// [`HttpTransportSpawner`] and monotonic [`ClockPort`].
 ///
 /// [`WorkerPort::dispatch`] queues `Started` and starts the HTTP exchange in
 /// the background without blocking. [`WorkerPort::poll_report`] drains queued
-/// lifecycle reports and polls active handles via [`SpawnedHttpRequest::try_poll`]
-/// without blocking, returning `None` while all active exchanges remain in
-/// flight so `Coordinator` can admit parallel work up to `Capacity(N)` or
-/// report `TickOutcome::Blocked`. [`WorkerPort::send_cancel`] cancels the
-/// active handle via [`SpawnedHttpRequest::cancel`]; when cancellation
-/// succeeds it removes the job and emits `CancelAcknowledged` followed by
+/// lifecycle reports, enforces per-job wall-clock deadlines via [`ClockPort`],
+/// and polls active handles via [`SpawnedHttpRequest::try_poll`] without
+/// blocking, returning `None` while all active exchanges remain in flight so
+/// `Coordinator` can admit parallel work up to `Capacity(N)` or report
+/// `TickOutcome::Blocked`. [`WorkerPort::send_cancel`] cancels the active
+/// handle via [`SpawnedHttpRequest::cancel`]; when cancellation succeeds it
+/// removes the job and emits `CancelAcknowledged` followed by
 /// `Failed(Cancelled)`, and when cancellation fails it keeps the job tracked
 /// in flight without fabricating cancellation reports and retries
-/// [`SpawnedHttpRequest::cancel`] on subsequent [`WorkerPort::poll_report`]
-/// calls until cancellation succeeds or the exchange finishes naturally.
+/// [`SpawnedHttpRequest::cancel`] up to a bounded retry ceiling on subsequent
+/// [`WorkerPort::poll_report`] calls.
 #[derive(Debug)]
-pub struct ConcurrentOpenResponsesWorkerPort<S: HttpTransportSpawner> {
+pub struct ConcurrentOpenResponsesWorkerPort<S: HttpTransportSpawner, C = SystemClock> {
     config: OpenResponsesConfig,
     spawner: S,
+    clock: C,
     catalog_ids: Vec<PatternId>,
     session: WorkerSessionSlot,
     in_flight: BTreeMap<JobId, InFlightHttpJob<S::Handle>>,
@@ -390,19 +456,45 @@ pub struct ConcurrentOpenResponsesWorkerPort<S: HttpTransportSpawner> {
     unacked_report: Option<WorkerReport<String>>,
 }
 
-impl<S: HttpTransportSpawner> ConcurrentOpenResponsesWorkerPort<S> {
-    /// Construct a [`ConcurrentOpenResponsesWorkerPort`] with validated config, spawner, and catalog IDs.
+impl<S: HttpTransportSpawner> ConcurrentOpenResponsesWorkerPort<S, SystemClock> {
+    /// Construct a [`ConcurrentOpenResponsesWorkerPort`] with validated config,
+    /// spawner, catalog IDs, and the real-OS [`SystemClock`].
     #[must_use]
     pub const fn new(config: OpenResponsesConfig, spawner: S, catalog_ids: Vec<PatternId>) -> Self {
         Self {
             config,
             spawner,
+            clock: SystemClock::new(),
             catalog_ids,
             session: WorkerSessionSlot::new(),
             in_flight: BTreeMap::new(),
             reports: VecDeque::new(),
             unacked_report: None,
         }
+    }
+}
+
+impl<S: HttpTransportSpawner, C> ConcurrentOpenResponsesWorkerPort<S, C> {
+    /// Replace the [`ClockPort`] driving per-job wall-clock deadlines.
+    #[must_use]
+    pub fn with_clock<C2: ClockPort>(self, clock: C2) -> ConcurrentOpenResponsesWorkerPort<S, C2> {
+        ConcurrentOpenResponsesWorkerPort {
+            config: self.config,
+            spawner: self.spawner,
+            clock,
+            catalog_ids: self.catalog_ids,
+            session: self.session,
+            in_flight: self.in_flight,
+            reports: self.reports,
+            unacked_report: self.unacked_report,
+        }
+    }
+
+    /// Borrow the active [`ClockPort`].
+    #[inline]
+    #[must_use]
+    pub const fn clock(&self) -> &C {
+        &self.clock
     }
 
     /// Borrow the active [`OpenResponsesConfig`].
@@ -447,7 +539,7 @@ impl<S: HttpTransportSpawner> ConcurrentOpenResponsesWorkerPort<S> {
 }
 
 impl<T: HttpTransport + Clone + Send + 'static>
-    ConcurrentOpenResponsesWorkerPort<ThreadedHttpTransportSpawner<T>>
+    ConcurrentOpenResponsesWorkerPort<ThreadedHttpTransportSpawner<T>, SystemClock>
 {
     /// Construct a [`ConcurrentOpenResponsesWorkerPort`] wrapping a cloneable
     /// [`HttpTransport`] in a [`ThreadedHttpTransportSpawner`].
@@ -461,7 +553,9 @@ impl<T: HttpTransport + Clone + Send + 'static>
     }
 }
 
-impl<S: HttpTransportSpawner> WorkerPort<String> for ConcurrentOpenResponsesWorkerPort<S> {
+impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
+    for ConcurrentOpenResponsesWorkerPort<S, C>
+{
     fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
         if self.in_flight.contains_key(&job.job_id) {
             return Err(WorkerError::DispatchRejected(format!(
@@ -473,10 +567,16 @@ impl<S: HttpTransportSpawner> WorkerPort<String> for ConcurrentOpenResponsesWork
         let in_flight_job =
             match build_open_responses_http_request(&self.config, &self.catalog_ids, &job) {
                 Ok(request) => match self.spawner.spawn_post_json(&request) {
-                    Ok(handle) => InFlightHttpJob::Exchange(LiveExchange {
-                        handle,
-                        state: LiveExchangeState::Running,
-                    }),
+                    Ok(handle) => {
+                        let deadline = self.clock.now().saturating_add_millis(
+                            u64::from(self.config.timeout_secs.into_inner()) * 1_000,
+                        );
+                        InFlightHttpJob::Exchange(LiveExchange {
+                            handle,
+                            state: LiveExchangeState::Running,
+                            deadline,
+                        })
+                    }
                     Err(err) => InFlightHttpJob::ImmediateFailure(map_transport_error(&err)),
                 },
                 Err(reason) => InFlightHttpJob::ImmediateFailure(reason),
@@ -492,12 +592,25 @@ impl<S: HttpTransportSpawner> WorkerPort<String> for ConcurrentOpenResponsesWork
             return;
         };
         if let InFlightHttpJob::Exchange(live) = in_flight_job {
-            if matches!(live.state, LiveExchangeState::Stopping(HttpStopReason::PollFailure(_))) {
-                return;
-            }
-            if live.handle.cancel().is_err() {
-                live.state = LiveExchangeState::Stopping(HttpStopReason::Cancelled);
-                return;
+            match live.state {
+                LiveExchangeState::Stopping {
+                    reason: HttpStopReason::PollFailure(_) | HttpStopReason::TimedOut,
+                    ..
+                } => return,
+                LiveExchangeState::Stopping { reason: HttpStopReason::Cancelled, .. } => {
+                    if live.handle.cancel().is_err() {
+                        return;
+                    }
+                }
+                LiveExchangeState::Running => {
+                    if live.handle.cancel().is_err() {
+                        live.state = LiveExchangeState::Stopping {
+                            reason: HttpStopReason::Cancelled,
+                            attempts_remaining: MAX_STOPPING_CANCEL_ATTEMPTS,
+                        };
+                        return;
+                    }
+                }
             }
         }
         drop(self.in_flight.remove(&job));
@@ -513,6 +626,7 @@ impl<S: HttpTransportSpawner> WorkerPort<String> for ConcurrentOpenResponsesWork
             return Some(report);
         }
 
+        let now = self.clock.now();
         let mut completed: Option<(JobId, CompletedHttpJob)> = None;
         for (&job_id, in_flight_job) in &mut self.in_flight {
             let maybe_done = match in_flight_job {
@@ -520,7 +634,7 @@ impl<S: HttpTransportSpawner> WorkerPort<String> for ConcurrentOpenResponsesWork
                     report: WorkerReport::Failed { job: job_id, reason: *reason },
                     follow_up: None,
                 }),
-                InFlightHttpJob::Exchange(live) => live.poll_step(job_id),
+                InFlightHttpJob::Exchange(live) => live.poll_step(job_id, now),
             };
             if let Some(done) = maybe_done {
                 completed = Some((job_id, done));
@@ -600,11 +714,14 @@ mod tests {
     use symbiote_kernel::{CapabilityId, FailureKind, JobId, ROOT_SCOPE_ID};
     use symbiote_petri::{GuardTag, TransitionId};
     use symbiote_runtime::{
-        DispatchedJob, ExpansionProposal, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
+        ClockPort, DispatchedJob, ExpansionProposal, ManualClock, MonotonicInstant, WorkerError,
+        WorkerJobOwnership, WorkerPort, WorkerReport,
     };
 
-    use super::{ConcurrentOpenResponsesWorkerPort, OpenResponsesWorkerPort};
-    use crate::config::{BearerToken, EndpointUrl, ModelName, OpenResponsesConfig};
+    use super::{
+        ConcurrentOpenResponsesWorkerPort, MAX_STOPPING_CANCEL_ATTEMPTS, OpenResponsesWorkerPort,
+    };
+    use crate::config::{BearerToken, EndpointUrl, ModelName, OpenResponsesConfig, TimeoutSecs};
     use crate::transport::{
         FakeHttpTransport, HttpHeaderName, HttpHeaderValue, HttpRequest, HttpResponse,
         HttpStatusCode, HttpTransport, HttpTransportSpawner, SpawnedHttpRequest, TransportError,
@@ -1757,6 +1874,118 @@ mod tests {
 
                 port.send_cancel(j1);
                 assert_eq!(port.retention_state(), symbiote_runtime::WorkerRetentionState::Clean);
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn concurrent_llm_port_enforces_wall_clock_deadline_via_manual_clock() {
+            let checked = sample_config(false).map(|cfg| {
+                let cfg = cfg.with_timeout_secs(TimeoutSecs::const_new::<2>());
+                let clock = Arc::new(ManualClock::new());
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let mut spawner = ScriptedHttpSpawner::default();
+                spawner.next.push_back(Ok(ScriptedHttpHandle::new(None, Arc::clone(&cancelled))));
+
+                let mut port = ConcurrentOpenResponsesWorkerPort::new(cfg, spawner, Vec::new())
+                    .with_clock(Arc::clone(&clock));
+                assert_eq!(port.clock().now(), MonotonicInstant::ZERO);
+
+                let job = JobId::const_new::<1>();
+                assert_eq!(
+                    port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
+                    Ok(())
+                );
+                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+
+                assert_eq!(clock.advance_millis(1_999), MonotonicInstant::from_millis(1_999));
+                assert_eq!(port.poll_report(), None);
+                assert!(!cancelled.load(AtomicOrdering::Acquire));
+                assert_eq!(port.in_flight_count(), 1);
+
+                assert_eq!(clock.advance_millis(1), MonotonicInstant::from_millis(2_000));
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Failed { job, reason: FailureKind::TimedOut })
+                );
+                assert!(cancelled.load(AtomicOrdering::Acquire));
+                assert_eq!(port.in_flight_count(), 0);
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn send_cancel_does_not_overwrite_stopping_timed_out_state() {
+            let checked = sample_config(false).map(|cfg| {
+                let cfg = cfg.with_timeout_secs(TimeoutSecs::const_new::<1>());
+                let clock = Arc::new(ManualClock::new());
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let mut handle = ScriptedHttpHandle::new(None, Arc::clone(&cancelled));
+                handle.cancel_results.push_back(Err(TransportError::IoFailed("busy".to_owned())));
+                handle.cancel_results.push_back(Ok(()));
+
+                let mut spawner = ScriptedHttpSpawner::default();
+                spawner.next.push_back(Ok(handle));
+                let mut port = ConcurrentOpenResponsesWorkerPort::new(cfg, spawner, Vec::new())
+                    .with_clock(Arc::clone(&clock));
+
+                let job = JobId::const_new::<1>();
+                assert_eq!(
+                    port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
+                    Ok(())
+                );
+                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+
+                assert_eq!(clock.advance_millis(1_000), MonotonicInstant::from_millis(1_000));
+                assert_eq!(port.poll_report(), None);
+                assert_eq!(port.in_flight_count(), 1);
+
+                // Late cancel must preserve Stopping(TimedOut).
+                port.send_cancel(job);
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Failed { job, reason: FailureKind::TimedOut })
+                );
+                assert_eq!(port.poll_report(), None);
+                assert!(cancelled.load(AtomicOrdering::Acquire));
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn stopping_state_cancel_retries_are_bounded_and_never_fabricate_cancel_ack() {
+            let checked = sample_config(false).map(|cfg| {
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let mut handle = ScriptedHttpHandle::new(None, Arc::clone(&cancelled));
+                for _ in 0..usize::from(MAX_STOPPING_CANCEL_ATTEMPTS) + 4 {
+                    handle
+                        .cancel_results
+                        .push_back(Err(TransportError::IoFailed("refused".to_owned())));
+                }
+                let mut spawner = ScriptedHttpSpawner::default();
+                spawner.next.push_back(Ok(handle));
+                let mut port = ConcurrentOpenResponsesWorkerPort::new(cfg, spawner, Vec::new());
+
+                let job = JobId::const_new::<1>();
+                assert_eq!(
+                    port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
+                    Ok(())
+                );
+                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+
+                port.send_cancel(job);
+                for _ in 1..MAX_STOPPING_CANCEL_ATTEMPTS {
+                    assert_eq!(port.poll_report(), None);
+                    assert_eq!(port.in_flight_count(), 1);
+                }
+                // Repeated send_cancel while Stopping must not reset attempts_remaining.
+                port.send_cancel(job);
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Failed { job, reason: FailureKind::CapabilityError })
+                );
+                assert_eq!(port.poll_report(), None);
+                assert_eq!(port.in_flight_count(), 0);
             });
             assert_eq!(checked, Some(()));
         }

@@ -9,6 +9,7 @@ use core::cmp::Ordering;
 use core::fmt;
 use core::fmt::Write as _;
 use core::hash::{Hash, Hasher};
+use core::num::NonZeroU16;
 use core::ops::Deref;
 use core::str::FromStr;
 use std::collections::VecDeque;
@@ -18,8 +19,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use symbiote_adapter_cli::{
-    CommandArgs, CommandSpec, CommandStdin, ExitCode, MAX_COMMAND_STDIN_BYTES, ProcessExit,
-    ProcessOutput, ProcessRunner, ProcessSpawner, ProgramName, SpawnedProcess,
+    CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ExitCode, MAX_CLI_TIMEOUT_SECS,
+    MAX_COMMAND_STDIN_BYTES, ProcessError, ProcessExit, ProcessOutput, ProcessRunner,
+    ProcessSpawner, ProgramName, SpawnedProcess,
 };
 
 use crate::config::{BearerToken, EndpointUrl, TimeoutSecs};
@@ -868,11 +870,36 @@ fn interpret_curl_output(output: &ProcessOutput) -> Result<HttpResponse, Transpo
     parse_curl_stdout(&output.stdout)
 }
 
+const CURL_PROCESS_TIMEOUT_GRACE_SECS: u16 = 5;
+
+fn curl_process_timeout(request: &HttpRequest) -> CliTimeoutSecs {
+    let raw = request
+        .timeout_secs
+        .into_inner()
+        .saturating_add(CURL_PROCESS_TIMEOUT_GRACE_SECS)
+        .min(MAX_CLI_TIMEOUT_SECS);
+    NonZeroU16::new(raw)
+        .and_then(|nz| CliTimeoutSecs::try_new(nz).ok())
+        .unwrap_or(CliTimeoutSecs::MAX)
+}
+
+fn map_process_error(err: &ProcessError) -> TransportError {
+    match err {
+        ProcessError::TimedOut { .. } => {
+            TransportError::TimedOut("curl process exceeded wall-clock timeout".to_owned())
+        }
+        ProcessError::SpawnFailed { .. }
+        | ProcessError::IoFailed(_)
+        | ProcessError::NoScriptedResponse => TransportError::IoFailed(err.to_string()),
+    }
+}
+
 impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
     fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
         let spec = build_curl_command_spec(&self.program, request)?;
+        let timeout = curl_process_timeout(request);
         let output =
-            self.runner.run(&spec).map_err(|err| TransportError::IoFailed(err.to_string()))?;
+            self.runner.run_with_timeout(&spec, timeout).map_err(|err| map_process_error(&err))?;
         interpret_curl_output(&output)
     }
 
@@ -901,10 +928,11 @@ impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
             return Ok(None);
         }
         let spec = build_curl_command_spec(&self.program, request)?;
+        let timeout = curl_process_timeout(request);
         let Some(output) = self
             .runner
-            .run_cancellable(&spec, cancelled)
-            .map_err(|err| TransportError::IoFailed(err.to_string()))?
+            .run_cancellable_with_timeout(&spec, timeout, cancelled)
+            .map_err(|err| map_process_error(&err))?
         else {
             return Ok(None);
         };
@@ -920,16 +948,14 @@ pub struct CurlSpawnedRequest<H> {
 
 impl<H: SpawnedProcess> SpawnedHttpRequest for CurlSpawnedRequest<H> {
     fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
-        let Some(output) =
-            self.handle.try_wait().map_err(|err| TransportError::IoFailed(err.to_string()))?
-        else {
+        let Some(output) = self.handle.try_wait().map_err(|err| map_process_error(&err))? else {
             return Ok(None);
         };
         interpret_curl_output(&output).map(Some)
     }
 
     fn cancel(&mut self) -> Result<(), TransportError> {
-        self.handle.kill().map_err(|err| TransportError::IoFailed(err.to_string()))
+        self.handle.kill().map_err(|err| map_process_error(&err))
     }
 }
 
@@ -938,8 +964,11 @@ impl<S: ProcessSpawner> HttpTransportSpawner for CurlHttpTransport<S> {
 
     fn spawn_post_json(&mut self, request: &HttpRequest) -> Result<Self::Handle, TransportError> {
         let spec = build_curl_command_spec(&self.program, request)?;
-        let handle =
-            self.runner.spawn(&spec).map_err(|err| TransportError::IoFailed(err.to_string()))?;
+        let timeout = curl_process_timeout(request);
+        let handle = self
+            .runner
+            .spawn_with_timeout(&spec, timeout)
+            .map_err(|err| map_process_error(&err))?;
         Ok(CurlSpawnedRequest { handle })
     }
 }
@@ -2307,6 +2336,56 @@ mod tests {
                 }
                 assert_eq!(spawner.transport().runner().recorded().len(), 2);
                 assert_eq!(spawner.transport().runner().remaining(), 0);
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn curl_transport_maps_process_timeout_to_transport_timed_out() {
+            use symbiote_adapter_cli::CliTimeoutSecs;
+
+            struct TimeoutSpawner;
+            struct TimeoutHandle;
+            impl SpawnedProcess for TimeoutHandle {
+                fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                    Err(ProcessError::TimedOut { timeout: CliTimeoutSecs::const_new::<1>() })
+                }
+                fn kill(&mut self) -> Result<(), ProcessError> {
+                    Ok(())
+                }
+            }
+            impl ProcessSpawner for TimeoutSpawner {
+                type Handle = TimeoutHandle;
+                fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                    Ok(TimeoutHandle)
+                }
+            }
+
+            let checked = sample_request(Vec::new(), r#"{"ok":true}"#).map(|request| {
+                let timeout = CliTimeoutSecs::const_new::<1>();
+                let mut runner = FakeProcessRunner::new();
+                runner.push_error(ProcessError::TimedOut { timeout });
+                runner.push_error(ProcessError::TimedOut { timeout });
+                let mut transport = CurlHttpTransport::new(runner);
+
+                assert!(matches!(
+                    transport.post_json(&request),
+                    Err(TransportError::TimedOut(detail)) if detail.contains("timeout")
+                ));
+                assert!(matches!(
+                    transport.post_json_cancellable(&request, &AtomicBool::new(false)),
+                    Err(TransportError::TimedOut(detail)) if detail.contains("timeout")
+                ));
+
+                let mut spawn_transport = CurlHttpTransport::new(TimeoutSpawner);
+                let spawned = spawn_transport.spawn_post_json(&request);
+                assert!(spawned.is_ok());
+                if let Ok(mut handle) = spawned {
+                    assert!(matches!(
+                        handle.try_poll(),
+                        Err(TransportError::TimedOut(detail)) if detail.contains("timeout")
+                    ));
+                }
             });
             assert_eq!(checked, Some(()));
         }
