@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use syn::ext::IdentExt as _;
+use yaml_rust2::parser::{Event, MarkedEventReceiver, Parser};
+use yaml_rust2::scanner::Marker;
 
 use crate::collect_files;
 
@@ -3911,187 +3913,6 @@ fn split_yaml_comment(line: &str) -> (&str, Option<&str>) {
     (line, None)
 }
 
-fn parse_hex_escape(chars: &mut std::str::Chars<'_>, digits: usize) -> Option<char> {
-    let mut hex = String::with_capacity(digits);
-    for _ in 0..digits {
-        hex.push(chars.next()?);
-    }
-    u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
-}
-
-fn decode_yaml_double_quoted(inner: &str) -> String {
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '\\' {
-            out.push(ch);
-            continue;
-        }
-        let Some(esc) = chars.next() else {
-            out.push('\\');
-            break;
-        };
-        match esc {
-            '"' => out.push('"'),
-            '\\' => out.push('\\'),
-            '/' => out.push('/'),
-            '0' => out.push('\0'),
-            'a' => out.push('\u{0007}'),
-            'b' => out.push('\u{0008}'),
-            't' | '\t' => out.push('\t'),
-            'n' => out.push('\n'),
-            'v' => out.push('\u{000B}'),
-            'f' => out.push('\u{000C}'),
-            'r' => out.push('\r'),
-            'e' => out.push('\u{001B}'),
-            ' ' => out.push(' '),
-            'N' => out.push('\u{0085}'),
-            '_' => out.push('\u{00A0}'),
-            'L' => out.push('\u{2028}'),
-            'P' => out.push('\u{2029}'),
-            'x' => {
-                if let Some(decoded) = parse_hex_escape(&mut chars, 2) {
-                    out.push(decoded);
-                }
-            }
-            'u' => {
-                if let Some(decoded) = parse_hex_escape(&mut chars, 4) {
-                    out.push(decoded);
-                }
-            }
-            'U' => {
-                if let Some(decoded) = parse_hex_escape(&mut chars, 8) {
-                    out.push(decoded);
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-fn decode_yaml_scalar(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        return decode_yaml_double_quoted(inner);
-    }
-    if let Some(inner) = trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
-        return inner.replace("''", "'");
-    }
-    trimmed.to_owned()
-}
-
-fn strip_yaml_seq_dash_with_indent(raw: &str) -> (usize, &str) {
-    let mut col = raw.bytes().take_while(|&b| b == b' ').count();
-    let mut cur = &raw[col..];
-    while let Some(rest) = cur.strip_prefix('-') {
-        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-            let spaces = rest.bytes().take_while(|&b| b == b' ').count();
-            col += 1 + spaces;
-            cur = &rest[spaces..];
-        } else {
-            break;
-        }
-    }
-    (col, cur.trim_end())
-}
-
-fn split_yaml_key_value(entry: &str) -> Option<(String, &str)> {
-    let bytes = entry.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut key_was_quoted = false;
-    for (idx, &b) in bytes.iter().enumerate() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_double = false;
-                key_was_quoted = true;
-            }
-            continue;
-        }
-        if in_single {
-            if b == b'\'' {
-                in_single = false;
-                key_was_quoted = true;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_double = true,
-            b'\'' => in_single = true,
-            b':' => {
-                let next = bytes.get(idx + 1).copied();
-                let is_mapping_colon =
-                    next.is_none_or(|n| n.is_ascii_whitespace()) || key_was_quoted;
-                if is_mapping_colon {
-                    let key = decode_yaml_scalar(&entry[..idx]);
-                    let key = key.trim().to_owned();
-                    let val = entry[idx + 1..].trim();
-                    return (!key.is_empty()).then_some((key, val));
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn split_yaml_flow_entries(flow_body: &str) -> Vec<&str> {
-    let mut entries = Vec::new();
-    let mut start = 0;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut brace_depth = 0usize;
-    let mut bracket_depth = 0usize;
-    for (idx, b) in flow_body.bytes().enumerate() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_double = false;
-            }
-            continue;
-        }
-        if in_single {
-            if b == b'\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_double = true,
-            b'\'' => in_single = true,
-            b'{' => brace_depth += 1,
-            b'}' => brace_depth = brace_depth.saturating_sub(1),
-            b'[' => bracket_depth += 1,
-            b']' => bracket_depth = bracket_depth.saturating_sub(1),
-            b',' if brace_depth == 0 && bracket_depth == 0 => {
-                entries.push(&flow_body[start..idx]);
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    entries.push(&flow_body[start..]);
-    entries
-}
-
-fn is_yaml_block_scalar_indicator(rhs: &str) -> bool {
-    let trimmed = rhs.trim();
-    let Some(rest) = trimmed.strip_prefix('|').or_else(|| trimmed.strip_prefix('>')) else {
-        return false;
-    };
-    rest.bytes().all(|b| matches!(b, b'+' | b'-') || b.is_ascii_digit())
-}
-
 fn is_valid_semver_numeric_id(seg: &str) -> bool {
     !seg.is_empty()
         && seg.bytes().all(|b| b.is_ascii_digit())
@@ -4143,13 +3964,8 @@ fn is_version_comment(comment: &str) -> bool {
     core_valid && prerelease_valid && build_valid
 }
 
-fn validate_uses_pin(
-    line_no: usize,
-    raw_value: &str,
-    comment_part: Option<&str>,
-) -> Option<String> {
-    let decoded = decode_yaml_scalar(raw_value);
-    let value = decoded.trim();
+fn validate_uses_pin(line_no: usize, value: &str, comment_part: Option<&str>) -> Option<String> {
+    let value = value.trim();
     if value.starts_with("./") {
         return None;
     }
@@ -4163,47 +3979,6 @@ fn validate_uses_pin(
         return Some(format!(
             "line {line_no}: `uses: {value}` must include a trailing `# v<version>` comment"
         ));
-    }
-    None
-}
-
-fn check_flow_value(
-    line_no: usize,
-    raw_value: &str,
-    comment_part: Option<&str>,
-    skip_latest: bool,
-) -> Option<String> {
-    let trimmed = raw_value.trim().trim_end_matches(',').trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some(map_body) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-        for entry in split_yaml_flow_entries(map_body) {
-            if let Some((key, val)) = split_yaml_key_value(entry.trim()) {
-                if key == "uses"
-                    && let Some(err) = validate_uses_pin(line_no, val, comment_part)
-                {
-                    return Some(err);
-                }
-                let entry_skip_latest = skip_latest || matches!(key.as_str(), "name" | "run");
-                if let Some(err) = check_flow_value(line_no, val, comment_part, entry_skip_latest) {
-                    return Some(err);
-                }
-            }
-        }
-        return None;
-    }
-    if let Some(seq_body) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        for item in split_yaml_flow_entries(seq_body) {
-            if let Some(err) = check_flow_value(line_no, item, comment_part, skip_latest) {
-                return Some(err);
-            }
-        }
-        return None;
-    }
-    if !skip_latest {
-        let decoded = decode_yaml_scalar(trimmed);
-        return find_latest_tag_violation(line_no, &decoded);
     }
     None
 }
@@ -4226,90 +4001,169 @@ fn find_latest_tag_violation(line_no: usize, text: &str) -> Option<String> {
     None
 }
 
-struct YamlBlockScalar {
-    parent_indent: usize,
-    skip_body: bool,
-    uses_capture: Option<(usize, Option<String>, Vec<String>)>,
+#[derive(Debug)]
+enum YamlFrame {
+    Sequence,
+    Mapping { expecting_key: bool, current_key: Option<(String, usize)> },
+}
+
+fn is_mapping_key(frame: &YamlFrame, expected: &str) -> bool {
+    matches!(
+        frame,
+        YamlFrame::Mapping { current_key: Some((key, _)), .. } if key == expected
+    )
+}
+
+fn is_any_mapping_key(frame: &YamlFrame) -> bool {
+    matches!(frame, YamlFrame::Mapping { current_key: Some(_), .. })
+}
+
+fn is_exempt_display_or_run_path(frames: &[YamlFrame]) -> bool {
+    match frames {
+        // Workflow display name: `name: ...`
+        [f0] => is_mapping_key(f0, "name"),
+        // Job display name: `jobs.<job_id>.name: ...`
+        [f0, f1, f2] => {
+            is_mapping_key(f0, "jobs") && is_any_mapping_key(f1) && is_mapping_key(f2, "name")
+        }
+        // Composite action step display name or script: `runs.steps[*].(name|run): ...`
+        [f0, f1, YamlFrame::Sequence, f3] => {
+            is_mapping_key(f0, "runs")
+                && is_mapping_key(f1, "steps")
+                && (is_mapping_key(f3, "name") || is_mapping_key(f3, "run"))
+        }
+        // Workflow job step display name or script: `jobs.<job_id>.steps[*].(name|run): ...`
+        [f0, f1, f2, YamlFrame::Sequence, f4] => {
+            is_mapping_key(f0, "jobs")
+                && is_any_mapping_key(f1)
+                && is_mapping_key(f2, "steps")
+                && (is_mapping_key(f4, "name") || is_mapping_key(f4, "run"))
+        }
+        _ => false,
+    }
+}
+
+struct WorkflowPinningVisitor<'a> {
+    lines: Vec<&'a str>,
+    frames: Vec<YamlFrame>,
+    scalar_anchors: BTreeMap<usize, String>,
+    violation: Option<String>,
+}
+
+impl<'a> WorkflowPinningVisitor<'a> {
+    fn new(workflow_yaml: &'a str) -> Self {
+        Self {
+            lines: workflow_yaml.lines().collect(),
+            frames: Vec::new(),
+            scalar_anchors: BTreeMap::new(),
+            violation: None,
+        }
+    }
+
+    fn comment_on_line(&self, line_no: usize) -> Option<&'a str> {
+        let line = self.lines.get(line_no.checked_sub(1)?)?;
+        split_yaml_comment(line).1
+    }
+
+    fn current_mapping_key(&self) -> Option<(&str, usize)> {
+        match self.frames.last() {
+            Some(YamlFrame::Mapping {
+                expecting_key: false,
+                current_key: Some((key, key_line)),
+            }) => Some((key.as_str(), *key_line)),
+            _ => None,
+        }
+    }
+
+    fn finish_parent_entry(&mut self) {
+        if let Some(YamlFrame::Mapping { expecting_key, current_key }) = self.frames.last_mut() {
+            *expecting_key = !*expecting_key;
+            *current_key = None;
+        }
+    }
+
+    fn inspect_scalar_value(&mut self, value: &str, line_no: usize) {
+        if let Some((key, key_line)) = self.current_mapping_key()
+            && key == "uses"
+        {
+            let comment = self.comment_on_line(line_no).or_else(|| self.comment_on_line(key_line));
+            if let Some(err) = validate_uses_pin(line_no, value, comment) {
+                self.violation = Some(err);
+                return;
+            }
+        }
+        if !is_exempt_display_or_run_path(&self.frames)
+            && let Some(err) = find_latest_tag_violation(line_no, value)
+        {
+            self.violation = Some(err);
+        }
+    }
+
+    fn handle_scalar_or_alias(&mut self, value: Option<String>, line_no: usize) {
+        if let Some(YamlFrame::Mapping { expecting_key, current_key }) = self.frames.last_mut()
+            && *expecting_key
+        {
+            *current_key = value.map(|key| (key, line_no));
+            *expecting_key = false;
+            return;
+        }
+        if let Some(val) = value {
+            self.inspect_scalar_value(&val, line_no);
+        }
+        if let Some(YamlFrame::Mapping { expecting_key, current_key }) = self.frames.last_mut() {
+            *expecting_key = true;
+            *current_key = None;
+        }
+    }
+}
+
+impl MarkedEventReceiver for WorkflowPinningVisitor<'_> {
+    fn on_event(&mut self, ev: Event, mark: Marker) {
+        if self.violation.is_some() {
+            return;
+        }
+        let line_no = mark.line().max(1);
+        match ev {
+            Event::DocumentStart => {
+                self.frames.clear();
+                self.scalar_anchors.clear();
+            }
+            Event::MappingStart(_, _) => {
+                self.frames.push(YamlFrame::Mapping { expecting_key: true, current_key: None });
+            }
+            Event::SequenceStart(_, _) => {
+                self.frames.push(YamlFrame::Sequence);
+            }
+            Event::MappingEnd | Event::SequenceEnd => {
+                self.frames.pop();
+                self.finish_parent_entry();
+            }
+            Event::Scalar(value, _, anchor_id, _) => {
+                if anchor_id != 0 {
+                    self.scalar_anchors.insert(anchor_id, value.clone());
+                }
+                self.handle_scalar_or_alias(Some(value), line_no);
+            }
+            Event::Alias(anchor_id) => {
+                let value = self.scalar_anchors.get(&anchor_id).cloned();
+                self.handle_scalar_or_alias(value, line_no);
+            }
+            Event::Nothing | Event::StreamStart | Event::StreamEnd | Event::DocumentEnd => {}
+        }
+    }
 }
 
 fn find_workflow_pinning_violation(workflow_yaml: &str) -> Option<String> {
-    let mut block_scalar: Option<YamlBlockScalar> = None;
-
-    for (line_idx, raw_line) in workflow_yaml.lines().enumerate() {
-        let line_no = line_idx + 1;
-        let indent = raw_line.bytes().take_while(|&b| b == b' ').count();
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            continue;
+    let mut visitor = WorkflowPinningVisitor::new(workflow_yaml);
+    let mut parser = Parser::new_from_str(workflow_yaml);
+    if let Err(err) = parser.load(&mut visitor, true) {
+        if let Some(violation) = visitor.violation {
+            return Some(violation);
         }
-        if let Some(ref mut scalar) = block_scalar {
-            if indent > scalar.parent_indent {
-                if let Some((_, _, lines)) = &mut scalar.uses_capture {
-                    lines.push(trimmed.to_owned());
-                } else if !scalar.skip_body
-                    && let Some(err) = find_latest_tag_violation(line_no, trimmed)
-                {
-                    return Some(err);
-                }
-                continue;
-            }
-            if let Some(YamlBlockScalar {
-                uses_capture: Some((uses_line, uses_comment, lines)),
-                ..
-            }) = block_scalar.take()
-            {
-                let folded = lines.join(" ");
-                if let Some(err) = validate_uses_pin(uses_line, &folded, uses_comment.as_deref()) {
-                    return Some(err);
-                }
-            }
-        }
-        if trimmed.starts_with('#') {
-            continue;
-        }
-
-        let (code_part, comment_part) = split_yaml_comment(raw_line);
-        let (item_indent, item_trimmed) = strip_yaml_seq_dash_with_indent(code_part);
-
-        if item_trimmed.starts_with('{') || item_trimmed.starts_with('[') {
-            if let Some(err) = check_flow_value(line_no, item_trimmed, comment_part, false) {
-                return Some(err);
-            }
-        } else if let Some((key, val)) = split_yaml_key_value(item_trimmed) {
-            let skip_latest = matches!(key.as_str(), "run" | "name");
-            if is_yaml_block_scalar_indicator(val) {
-                let uses_capture =
-                    (key == "uses").then(|| (line_no, comment_part.map(str::to_owned), Vec::new()));
-                block_scalar = Some(YamlBlockScalar {
-                    parent_indent: item_indent,
-                    skip_body: skip_latest,
-                    uses_capture,
-                });
-            } else if key == "uses" {
-                if let Some(err) = validate_uses_pin(line_no, val, comment_part) {
-                    return Some(err);
-                }
-                if let Some(err) = check_flow_value(line_no, val, comment_part, false) {
-                    return Some(err);
-                }
-            } else if let Some(err) = check_flow_value(line_no, val, comment_part, skip_latest) {
-                return Some(err);
-            }
-        } else if let Some(err) = check_flow_value(line_no, item_trimmed, comment_part, false) {
-            return Some(err);
-        }
+        let line_no = err.marker().line().max(1);
+        return Some(format!("line {line_no}: invalid workflow YAML: {}", err.info()));
     }
-
-    if let Some(YamlBlockScalar { uses_capture: Some((uses_line, uses_comment, lines)), .. }) =
-        block_scalar
-    {
-        let folded = lines.join(" ");
-        if let Some(err) = validate_uses_pin(uses_line, &folded, uses_comment.as_deref()) {
-            return Some(err);
-        }
-    }
-
-    None
+    visitor.violation
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -6566,5 +6420,90 @@ jobs:
         assert!(check_gherkin_scenario_tag_parity_with_allowlist(&dir.path, &[]).is_err());
 
         Ok(())
+    }
+
+    #[test]
+    fn workflow_pinning_ratchet_handles_structural_yaml_and_scopes_name_exemption() {
+        let valid_composite = "\
+name: Guard against ubuntu-latest
+runs:
+  using: composite
+  steps:
+    - name: Verify ubuntu-latest is blocked
+      run: echo rust:latest
+    - uses: >- # v7.0.1
+        actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+";
+        assert_eq!(super::find_workflow_pinning_violation(valid_composite), None);
+
+        for (label, bad_yaml, expected) in [
+            (
+                "flow-sequence single-entry mapping uses",
+                "jobs:\n  ci:\n    runs-on: ubuntu-24.04\n    steps: [uses: actions/checkout@v4]\n",
+                "40-character commit SHA",
+            ),
+            (
+                "multiline flow sequence sharing opening bracket line",
+                "jobs:\n  ci:\n    runs-on: ubuntu-24.04\n    steps: [{ uses: actions/checkout@v4 },\n    ]\n",
+                "40-character commit SHA",
+            ),
+            (
+                "multiline flow-sequence single-entry mapping",
+                "jobs:\n  ci:\n    runs-on: ubuntu-24.04\n    steps: [uses: actions/checkout@v4,\n      { uses: ./.github/actions/local }]\n",
+                "40-character commit SHA",
+            ),
+            (
+                "double-quoted line continuation container latest",
+                "jobs:\n  ci:\n    runs-on: ubuntu-24.04\n    container: \"rust:la\\\n      test\"\n",
+                "latest",
+            ),
+            (
+                "double-quoted line continuation uses",
+                "jobs:\n  ci:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: \"actions/checkout@\\\n          v4\"\n",
+                "40-character commit SHA",
+            ),
+            (
+                "strategy matrix name list with ubuntu-latest",
+                "jobs:\n  ci:\n    strategy:\n      matrix:\n        name: [ubuntu-latest]\n    runs-on: ${{ matrix.name }}\n",
+                "latest",
+            ),
+            (
+                "strategy matrix include name with ubuntu-latest",
+                "jobs:\n  ci:\n    strategy:\n      matrix:\n        include:\n          - name: ubuntu-latest\n    runs-on: ${{ matrix.name }}\n",
+                "latest",
+            ),
+            (
+                "env name field with rust:latest",
+                "jobs:\n  ci:\n    runs-on: ubuntu-24.04\n    env:\n      name: rust:latest\n",
+                "latest",
+            ),
+            (
+                "top-level name sequence with ubuntu-latest",
+                "name: [ubuntu-latest]\njobs:\n  ci:\n    runs-on: ubuntu-24.04\n",
+                "latest",
+            ),
+            (
+                "yaml alias from exempt display name to runs-on",
+                "jobs:\n  ci:\n    name: &runner ubuntu-latest\n    runs-on: *runner\n",
+                "latest",
+            ),
+            (
+                "yaml alias from exempt display name to uses",
+                "jobs:\n  ci:\n    name: &act actions/checkout@v4\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: *act\n",
+                "40-character commit SHA",
+            ),
+            (
+                "yaml alias for uses key",
+                "jobs:\n  ci:\n    name: &k uses\n    runs-on: ubuntu-24.04\n    steps:\n      - *k : actions/checkout@v4\n",
+                "40-character commit SHA",
+            ),
+            ("malformed yaml fails closed", "jobs: [unclosed\n", "invalid workflow YAML"),
+        ] {
+            let violation = super::find_workflow_pinning_violation(bad_yaml);
+            assert!(
+                violation.as_ref().is_some_and(|msg| msg.contains(expected)),
+                "case `{label}` expected violation containing `{expected}`, got: {violation:?}"
+            );
+        }
     }
 }
