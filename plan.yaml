@@ -1041,11 +1041,13 @@ tasks:
 - id: T-EFF-ATLAS-DETERMINISTIC-WORKFLOWS
   title: Add zero-token native workflow transitions and per-capability model routing in Atlas
   description: 'Wave 3 Self-Hosting Efficiency: introduce zero-token deterministic Rust transitions (worktree setup, cargo xtask gates, rebase/ff merge, dag-chart updates) alongside LLM transitions in reusable symbiote-atlas workflow nets (Implement -> Gate -> Review -> Fixup -> Integrate), plus per-capability provider/model routing so mechanical steps cost zero tokens and heavy models run only where needed.'
-  status: pending
+  status: active
   assignee: https://github.com/dkubb
   depends_on:
   - T-EFF-CONTEXT-JOIN-SCALE
   - T-BUG-COORD-CMD-ORDER-AND-CANCEL
+  git_branch: dkubb/add/atlas-deterministic-workflows
+  git_base_revision: 45b54182e178f65fe83fcf73bcbc379c19c95fc3
 - id: T-MODEL-STATE-SPACE-CODEX
   title: Align provider prompt/strict schemas, length-prefix schema_id, and tighten plan/scheduler invariants
   description: 'Codex Trailing Review Pass 23 follow-up on T-MODEL-STATE-SPACE-MINIMIZE: (1) P1: render provider_response_openai_strict_schema() in prompts for Codex and OpenResponses (matching --output-schema / text.format) and provider_response_json_schema() for Agy so prompts never contradict enforced schemas on InputPort.guard; (2) length-prefix generic parameter IDs in schema_id() across all 6 multi-parameter types (Pattern, WorkflowNet, PetriNet, Transition, TransitionBody, ColoredToken) so comma-bearing IDs cannot collide; (3) align ColoredToken Deserialize and JsonSchema required-field semantics for Option<T> fields; (4) cap TaskBinding capability to 1001..=1256, preserve JoinedLeaves/validated task payload in CompiledStepSummary, and tighten CompiledBudget/PlanTopology consistency (1-task -> 2 places); (5) eliminate Blocked/Waiting silent fallback on SelectedBatch/UnmatchedTokenBatch construction in symbiote-scheduler/src/plan.rs; (6) fix port.rs proptest PlaceId range (1..=4096), petri_scenarios.rs positional InputPort test [1,"dependency",1], and format.rs dry-run fixture consistency.'
