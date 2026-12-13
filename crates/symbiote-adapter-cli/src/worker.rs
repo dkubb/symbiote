@@ -425,8 +425,18 @@ impl CodexSchemaTempFile {
             let dir = base.join(format!("symbiote-codex-schema-{pid}-{seq}-{nanos}"));
             match fs::create_dir(&dir) {
                 Ok(()) => {
-                    let file = dir.join("provider-response.schema.json");
-                    return Self::write_exclusive(dir, file, schema_json);
+                    let canonical_dir = match fs::canonicalize(&dir) {
+                        Ok(path) => path,
+                        Err(err) => {
+                            drop(fs::remove_dir(&dir));
+                            return Err(err);
+                        }
+                    };
+                    let file = canonical_dir.join("provider-response.schema.json");
+                    return Self::write_exclusive(canonical_dir.clone(), file, schema_json)
+                        .inspect_err(|_| {
+                            drop(fs::remove_dir(&canonical_dir));
+                        });
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(err) => return Err(err),
@@ -439,8 +449,10 @@ impl CodexSchemaTempFile {
     }
 
     fn write_exclusive(dir: PathBuf, file: PathBuf, schema_json: &str) -> io::Result<Self> {
+        let mut file_created = false;
         let write_result = (|| -> io::Result<CliArg> {
             let mut handle = OpenOptions::new().write(true).create_new(true).open(&file)?;
+            file_created = true;
             handle.write_all(schema_json.as_bytes())?;
             handle.flush()?;
             let raw_path = file.to_str().ok_or_else(|| {
@@ -456,10 +468,9 @@ impl CodexSchemaTempFile {
         match write_result {
             Ok(arg) => Ok(Self { dir, file, arg }),
             Err(err) => {
-                if err.kind() != io::ErrorKind::AlreadyExists {
+                if file_created {
                     drop(fs::remove_file(&file));
                 }
-                drop(fs::remove_dir(&dir));
                 Err(err)
             }
         }
@@ -3017,6 +3028,64 @@ mod tests {
                 assert!(existing_file.is_file(), "pre-existing file must not be deleted");
                 assert_eq!(std::fs::read_to_string(&existing_file).ok(), original);
             }
+        }
+
+        #[test]
+        fn codex_schema_temp_file_canonicalizes_relative_base_and_guards_cleanup() {
+            use std::path::{Component, Path, PathBuf};
+
+            // Build a genuinely relative path pointing at std::env::temp_dir() so
+            // no temporary directory is created inside the repository worktree.
+            let checked = std::env::current_dir()
+                .ok()
+                .zip(std::fs::canonicalize(std::env::temp_dir()).ok())
+                .map(|(cwd, abs_tmp)| {
+                    let mut rel_base = PathBuf::new();
+                    for comp in cwd.components() {
+                        if matches!(comp, Component::Normal(_)) {
+                            rel_base.push("..");
+                        }
+                    }
+                    for comp in abs_tmp.components() {
+                        if let Component::Normal(seg) = comp {
+                            rel_base.push(seg);
+                        }
+                    }
+                    assert!(!rel_base.is_absolute());
+
+                    let created = super::super::CodexSchemaTempFile::create_in(
+                        &rel_base,
+                        r#"{"type":"object"}"#,
+                    );
+                    assert!(created.is_ok());
+                    if let Ok(guard) = created {
+                        let arg_path = Path::new(guard.arg().as_str());
+                        assert!(arg_path.is_absolute(), "schema arg path must be absolute");
+                        assert!(arg_path.is_file());
+                        let owned_dir = guard.dir.clone();
+                        let owned_file = guard.file.clone();
+                        drop(guard);
+                        assert!(!owned_file.exists());
+                        assert!(!owned_dir.exists());
+                    }
+
+                    // If write_exclusive fails AFTER exclusive file creation (e.g. newline
+                    // rejected by CliArg), it cleans up the newly created file.
+                    let scratch = super::super::CodexSchemaTempFile::create();
+                    assert!(scratch.is_ok());
+                    if let Ok(holder) = scratch {
+                        let bad_name = holder.dir.join("bad\nschema.json");
+                        let err = super::super::CodexSchemaTempFile::write_exclusive(
+                            holder.dir.clone(),
+                            bad_name.clone(),
+                            "{}",
+                        );
+                        assert!(err.is_err());
+                        assert!(!bad_name.exists(), "exclusively created file must be cleaned up");
+                        assert!(holder.file.is_file(), "sibling file must remain untouched");
+                    }
+                });
+            assert_eq!(checked, Some(()));
         }
 
         #[test]
