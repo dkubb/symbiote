@@ -7,7 +7,7 @@ use vstd::prelude::{Seq, SpecNeg, View, int};
 
 use crate::domain::{
     ExpansionState, FailureKind, JobPhase, LateNotificationCount, RetryEvidenceCount, RevisionId,
-    ScopeOutputState, SpliceAdmissibility,
+    ScopeOutputState, SessionLateNotificationCount, SpliceAdmissibility,
 };
 
 const _: () = assert!(KERNEL_MAX_CONTEXT_ITEMS == MAX_CONTEXT_ITEMS);
@@ -516,6 +516,57 @@ verin::verus! {
             !recorded_count.spec_can_record(),
         ensures
             !spec_valid_late_notification(phase, recorded_count),
+    {
+    }
+
+    /// Canonical specification of bounded per-job and session-wide late notification admission.
+    pub open spec fn spec_valid_session_late_notification(
+        phase: JobPhase,
+        job_count: LateNotificationCount,
+        session_count: SessionLateNotificationCount,
+    ) -> bool {
+        spec_valid_late_notification(phase, job_count) && session_count.spec_can_record()
+    }
+
+    /// Check whether a `Job` in `phase` with `job_count` per-job and `session_count`
+    /// session-wide late notifications may record one more durable late notification.
+    #[inline]
+    #[must_use]
+    pub fn check_session_late_notification_allowed(
+        phase: JobPhase,
+        job_count: LateNotificationCount,
+        session_count: SessionLateNotificationCount,
+    ) -> (out: Option<(LateNotificationCount, SessionLateNotificationCount)>)
+        ensures
+            spec_valid_session_late_notification(phase, job_count, session_count) <==> out is Some,
+            out matches Some((next_job, next_session)) ==> (
+                spec_accepts_late_notification_phase(phase)
+                    && next_job@ == job_count@ + 1
+                    && next_job@ <= 64
+                    && next_session@ == session_count@ + 1
+                    && next_session@ <= 512
+            ),
+            !spec_accepts_late_notification_phase(phase) ==> out is None,
+            !job_count.spec_can_record() ==> out is None,
+            !session_count.spec_can_record() ==> out is None,
+    {
+        match (check_late_notification_allowed(phase, job_count), session_count.increment()) {
+            (Some(next_job), Some(next_session)) => Some((next_job, next_session)),
+            _ => None,
+        }
+    }
+
+    /// Prove that reaching `SessionLateNotificationCount::MAX` (`512`) forbids additional
+    /// late notifications across the entire session regardless of per-job count.
+    pub proof fn late_notification_respects_session_bound(
+        phase: JobPhase,
+        job_count: LateNotificationCount,
+        session_count: SessionLateNotificationCount,
+    )
+        requires
+            !session_count.spec_can_record(),
+        ensures
+            !spec_valid_session_late_notification(phase, job_count, session_count),
     {
     }
 
@@ -1607,6 +1658,59 @@ mod tests {
             }
         }
     }
+
+    mod check_session_late_notification_allowed {
+        use super::super::check_session_late_notification_allowed;
+        use crate::domain::{JobPhase, LateNotificationCount, SessionLateNotificationCount};
+
+        #[test]
+        fn enforces_phase_per_job_and_session_caps() {
+            for phase in [JobPhase::Retried, JobPhase::Failed, JobPhase::Cancelled] {
+                assert_eq!(
+                    check_session_late_notification_allowed(
+                        phase,
+                        LateNotificationCount::ZERO,
+                        SessionLateNotificationCount::ZERO,
+                    )
+                    .map(|(j, s)| (j.as_u8(), s.as_u16())),
+                    Some((1, 1))
+                );
+                assert_eq!(
+                    check_session_late_notification_allowed(
+                        phase,
+                        LateNotificationCount::MAX,
+                        SessionLateNotificationCount::ZERO,
+                    ),
+                    None
+                );
+                assert_eq!(
+                    check_session_late_notification_allowed(
+                        phase,
+                        LateNotificationCount::ZERO,
+                        SessionLateNotificationCount::MAX,
+                    ),
+                    None
+                );
+            }
+            for phase in [
+                JobPhase::Created,
+                JobPhase::Submitted,
+                JobPhase::Running,
+                JobPhase::InDoubt,
+                JobPhase::CancelObserved,
+                JobPhase::Succeeded,
+            ] {
+                assert_eq!(
+                    check_session_late_notification_allowed(
+                        phase,
+                        LateNotificationCount::ZERO,
+                        SessionLateNotificationCount::ZERO,
+                    ),
+                    None
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1828,6 +1932,44 @@ mod proptests {
                     prop_assert_eq!(res.is_some(), expected_ok);
                     if let Some(next) = res {
                         prop_assert_eq!(next.as_u8(), count_raw + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    mod check_session_late_notification_allowed {
+        use proptest::prelude::*;
+
+        use super::super::check_session_late_notification_allowed;
+        use crate::domain::{JobPhase, LateNotificationCount, SessionLateNotificationCount};
+
+        proptest! {
+            #[test]
+            fn matches_phase_per_job_and_session_bounds(
+                phase_idx in 0usize..9,
+                job_raw in 0u8..=64,
+                session_raw in 0u16..=512,
+            ) {
+                let phase = JobPhase::members()[phase_idx];
+                if let (Ok(job_count), Ok(session_count)) = (
+                    LateNotificationCount::try_new(job_raw),
+                    SessionLateNotificationCount::try_new(session_raw),
+                ) {
+                    let res = check_session_late_notification_allowed(
+                        phase,
+                        job_count,
+                        session_count,
+                    );
+                    let terminal_non_success = matches!(
+                        phase,
+                        JobPhase::Retried | JobPhase::Failed | JobPhase::Cancelled
+                    );
+                    let expected_ok = terminal_non_success && job_raw < 64 && session_raw < 512;
+                    prop_assert_eq!(res.is_some(), expected_ok);
+                    if let Some((next_job, next_session)) = res {
+                        prop_assert_eq!(next_job.as_u8(), job_raw + 1);
+                        prop_assert_eq!(next_session.as_u16(), session_raw + 1);
                     }
                 }
             }

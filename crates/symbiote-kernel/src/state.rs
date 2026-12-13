@@ -14,16 +14,17 @@ use symbiote_petri::{
 use crate::domain::{
     CapabilityId, CompositeEntryRejectionReason, EpochMillis, ExpansionState, FailureKind,
     INITIAL_REVISION_ID, JobId, JobPhase, KernelToken, LateNotificationCount,
-    MAX_LATE_NOTIFICATIONS_PER_JOB, MAX_RETRY_EVIDENCE_PER_JOB, ROOT_SCOPE_ID, RetryEvidenceCount,
-    RetrySafetyEvidence, RevisionId,
-    ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId, SessionRunSalt,
+    MAX_LATE_NOTIFICATIONS_PER_JOB, MAX_LATE_NOTIFICATIONS_PER_SESSION, MAX_RETRY_EVIDENCE_PER_JOB,
+    ROOT_SCOPE_ID, RetryEvidenceCount, RetrySafetyEvidence, RevisionId, ScopeDrainState,
+    ScopeInstanceId, ScopeOutputState, SessionId, SessionLateNotificationCount, SessionRunSalt,
     SpliceAdmissibility, SpliceRejectionReason,
 };
 use crate::proofs::{
     DEFAULT_COMPOSITE_ENTRY_OUTCOME, ExpansionAction, LifecycleAction, ScopeAction, ScopeRole,
-    check_composite_entry_outcome, check_expansion_resolution, check_late_notification_allowed,
-    check_phase_transition, check_retry_evidence_allowed, check_revision_strictly_increasing,
-    check_scope_action, check_splice_admissibility, checked_provenance_join_len,
+    check_composite_entry_outcome, check_expansion_resolution, check_phase_transition,
+    check_retry_evidence_allowed, check_revision_strictly_increasing, check_scope_action,
+    check_session_late_notification_allowed, check_splice_admissibility,
+    checked_provenance_join_len,
 };
 use crate::protocol::{
     Command, CompositeEntryInput, CreatedJobSummary, Fact, JobRecord, KernelError, ReadyTransition,
@@ -204,6 +205,7 @@ enum TransitionEffect {
     RecordLateNotification {
         job: JobId,
         next_count: LateNotificationCount,
+        next_session_count: SessionLateNotificationCount,
     },
     AdmitSplice(AdmitSpliceEffect),
     RejectSplice {
@@ -250,6 +252,7 @@ pub struct ExecutionState {
     latest_revision_event: Option<EventId>,
     scopes: BTreeMap<ScopeInstanceId, ScopeState>,
     jobs: BTreeMap<JobId, JobState>,
+    session_late_notification_count: SessionLateNotificationCount,
     pending_expansions: BTreeMap<EventId, PendingExpansion>,
     token_lineage: BTreeMap<EventId, TokenLineage>,
 }
@@ -272,6 +275,7 @@ impl ExecutionState {
             latest_revision_event: None,
             scopes: BTreeMap::new(),
             jobs: BTreeMap::new(),
+            session_late_notification_count: SessionLateNotificationCount::ZERO,
             pending_expansions: BTreeMap::new(),
             token_lineage: BTreeMap::new(),
         }
@@ -288,6 +292,7 @@ impl ExecutionState {
             latest_revision_event: None,
             scopes: BTreeMap::new(),
             jobs: BTreeMap::new(),
+            session_late_notification_count: SessionLateNotificationCount::ZERO,
             pending_expansions: BTreeMap::new(),
             token_lineage: BTreeMap::new(),
         }
@@ -1283,9 +1288,10 @@ impl ExecutionState {
         let Some(job_state) = self.jobs.get(&job) else {
             return Err(KernelError::UnknownJob(job));
         };
-        let Some(next_count) = check_late_notification_allowed(
+        let Some((next_count, next_session_count)) = check_session_late_notification_allowed(
             job_state.record.phase,
             job_state.late_notification_count,
+            self.session_late_notification_count,
         ) else {
             if !matches!(
                 job_state.record.phase,
@@ -1296,9 +1302,14 @@ impl ExecutionState {
                     phase: job_state.record.phase,
                 });
             }
-            return Err(KernelError::LateNotificationLimitExceeded {
-                job,
-                max: MAX_LATE_NOTIFICATIONS_PER_JOB,
+            if !job_state.late_notification_count.can_record() {
+                return Err(KernelError::LateNotificationLimitExceeded {
+                    job,
+                    max: MAX_LATE_NOTIFICATIONS_PER_JOB,
+                });
+            }
+            return Err(KernelError::SessionLateNotificationLimitExceeded {
+                max: MAX_LATE_NOTIFICATIONS_PER_SESSION,
             });
         };
         let fact =
@@ -1306,7 +1317,11 @@ impl ExecutionState {
         Ok(WitnessedTransition {
             event_id,
             fact,
-            effect: TransitionEffect::RecordLateNotification { job, next_count },
+            effect: TransitionEffect::RecordLateNotification {
+                job,
+                next_count,
+                next_session_count,
+            },
         })
     }
 
@@ -1712,11 +1727,12 @@ impl ExecutionState {
                 });
             }
             TransitionEffect::SucceedJob(eff) => self.apply_succeed_job(event_id, eff),
-            TransitionEffect::RecordLateNotification { job, next_count } => {
+            TransitionEffect::RecordLateNotification { job, next_count, next_session_count } => {
                 let _ = self.jobs.entry(job).and_modify(|job_state| {
                     job_state.late_notifications.insert(event_id);
                     job_state.late_notification_count = next_count;
                 });
+                self.session_late_notification_count = next_session_count;
             }
             TransitionEffect::AdmitSplice(eff) => self.apply_admit_splice(event_id, eff),
             TransitionEffect::RejectSplice { scope, source_result_event } => {
@@ -2272,6 +2288,13 @@ impl<'a> ExecutionView<'a> {
     #[must_use]
     pub fn late_notification_count(&self, job: JobId) -> Option<LateNotificationCount> {
         self.state.jobs.get(&job).map(|j| j.late_notification_count)
+    }
+
+    /// Return the bounded [`SessionLateNotificationCount`] recorded across the entire `Session`.
+    #[inline]
+    #[must_use]
+    pub const fn session_late_notification_count(&self) -> SessionLateNotificationCount {
+        self.state.session_late_notification_count
     }
 
     /// Return the bounded [`RetryEvidenceCount`] recorded for `job`, or `None` if unknown.
@@ -5128,6 +5151,141 @@ mod tests {
                     );
                     let mut replayed = ExecutionState::replay(state.event_log().accepted()).ok()?;
                     replayed.restore_rejected(EventId::try_new(1, 100).ok()?).ok()?;
+                    assert_eq!(replayed, state);
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod session_late_notification_count {
+            use super::*;
+            use crate::{
+                KernelError, MAX_LATE_NOTIFICATIONS_PER_JOB, MAX_LATE_NOTIFICATIONS_PER_SESSION,
+                SessionLateNotificationCount,
+            };
+
+            fn setup_nine_retired_jobs() -> Option<(ExecutionState, Vec<JobId>, u64)> {
+                let (p1, p2, t1) = (
+                    PlaceId::const_new::<1>(),
+                    PlaceId::const_new::<2>(),
+                    TransitionId::const_new::<1>(),
+                );
+                let tr = Transition::try_atomic(
+                    t1,
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2],
+                    CapabilityId::const_new::<1>(),
+                )
+                .ok()?;
+                let wf = WorkflowNet::try_new(
+                    PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?,
+                    p1,
+                    p2,
+                    Vec::new(),
+                )
+                .ok()?;
+                let mut state = ExecutionState::new();
+                let mut seq = 1u64;
+                let mut apply_next = |st: &mut ExecutionState, cmd: Command| -> Option<EventId> {
+                    let id = EventId::try_new(1, seq).ok()?;
+                    seq += 1;
+                    Some(st.apply(Proposal::new(id, cmd)).ok()?.id())
+                };
+                assert_eq!(
+                    state.view().session_late_notification_count(),
+                    SessionLateNotificationCount::ZERO
+                );
+                let _ = apply_next(
+                    &mut state,
+                    Command::StartSession {
+                        session: SessionId::const_new::<1>(),
+                        workflow: wf,
+                        initial_context_id: ContextId::const_new::<1>(),
+                        entry_outcome: GuardTag::const_new::<1>(),
+                        run_salt: None,
+                    },
+                )?;
+                let mut current = JobId::const_new::<1>();
+                let _ = apply_next(
+                    &mut state,
+                    Command::CreateJob {
+                        scope: ROOT_SCOPE_ID,
+                        job: current,
+                        transition: t1,
+                        selected_indices: vec![0],
+                    },
+                )?;
+                let mut retired = Vec::new();
+                for step in 1u64..=9 {
+                    let _ = apply_next(
+                        &mut state,
+                        Command::SubmitJob { job: current, deadline_epoch_ms: None },
+                    )?;
+                    let _ = apply_next(&mut state, Command::MarkInDoubt { job: current })?;
+                    let ev =
+                        RetrySafetyEvidence::typed_semantics(RetryWitnessId::try_new(step).ok()?);
+                    let ev_id = apply_next(
+                        &mut state,
+                        Command::RecordRetryEvidence { job: current, evidence: ev },
+                    )?;
+                    let replacement = JobId::try_new(step + 1).ok()?;
+                    let _ = apply_next(
+                        &mut state,
+                        Command::RetryJob {
+                            superseded: current,
+                            replacement,
+                            evidence_event: ev_id,
+                        },
+                    )?;
+                    retired.push(current);
+                    current = replacement;
+                }
+                Some((state, retired, seq))
+            }
+
+            #[test]
+            fn bounds_total_late_notifications_across_multiple_retried_jobs() {
+                let checked = (|| -> Option<()> {
+                    let (mut state, retired, mut seq) = setup_nine_retired_jobs()?;
+                    for &job in &retired[..8] {
+                        for n in 0..MAX_LATE_NOTIFICATIONS_PER_JOB {
+                            let id = EventId::try_new(1, seq).ok()?;
+                            seq += 1;
+                            drop(
+                                state
+                                    .apply(Proposal::new(
+                                        id,
+                                        Command::RecordLateNotification {
+                                            job,
+                                            detail: format!("late-{n}"),
+                                        },
+                                    ))
+                                    .ok()?,
+                            );
+                        }
+                    }
+                    assert_eq!(
+                        state.view().session_late_notification_count(),
+                        SessionLateNotificationCount::MAX
+                    );
+                    let overflow_id = EventId::try_new(1, seq).ok()?;
+                    assert_eq!(
+                        state.apply(Proposal::new(
+                            overflow_id,
+                            Command::RecordLateNotification {
+                                job: retired[8],
+                                detail: "session-overflow".to_owned(),
+                            },
+                        )),
+                        Err(Refusal::DomainRejected(
+                            KernelError::SessionLateNotificationLimitExceeded {
+                                max: MAX_LATE_NOTIFICATIONS_PER_SESSION,
+                            }
+                        ))
+                    );
+                    let mut replayed = ExecutionState::replay(state.event_log().accepted()).ok()?;
+                    replayed.restore_rejected(overflow_id).ok()?;
                     assert_eq!(replayed, state);
                     Some(())
                 })();

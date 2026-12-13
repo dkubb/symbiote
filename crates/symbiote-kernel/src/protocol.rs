@@ -489,6 +489,11 @@ pub enum KernelError {
         /// Maximum permitted accepted late notifications for one terminal `Job`.
         max: usize,
     },
+    /// `RecordLateNotification` exceeded the bounded session-wide cap (`MAX_LATE_NOTIFICATIONS_PER_SESSION`).
+    SessionLateNotificationLimitExceeded {
+        /// Maximum permitted accepted late notifications across one `Session`.
+        max: usize,
+    },
     /// `AdmitSplice` cited a `source_result_event` with no pending expansion in `scope`.
     PendingExpansionNotFound {
         /// Target `ScopeInstanceId`.
@@ -588,6 +593,9 @@ impl fmt::Display for KernelError {
             }
             Self::LateNotificationLimitExceeded { job, max } => {
                 write!(f, "late notification limit ({max}) exceeded for job {}", job.as_u64())
+            }
+            Self::SessionLateNotificationLimitExceeded { max } => {
+                write!(f, "session late notification limit ({max}) exceeded")
             }
             Self::PendingExpansionNotFound { scope, source_result_event } => {
                 fmt_pending_expansion_not_found(f, *scope, *source_result_event)
@@ -1016,6 +1024,9 @@ mod tests {
                 KernelError::LateNotificationLimitExceeded {
                     job,
                     max: crate::domain::MAX_LATE_NOTIFICATIONS_PER_JOB,
+                },
+                KernelError::SessionLateNotificationLimitExceeded {
+                    max: crate::domain::MAX_LATE_NOTIFICATIONS_PER_SESSION,
                 },
                 KernelError::PendingExpansionNotFound { scope, source_result_event: e1 },
                 KernelError::RevisionNotStrictlyIncreasing {

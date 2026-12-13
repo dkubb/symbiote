@@ -64,6 +64,22 @@ impl LateNotificationCount {
     pub const MAX: Self = Self::const_new::<64>();
 }
 
+/// Maximum accepted `Fact::LateNotificationRecorded` facts retained across an entire `Session`.
+pub const MAX_LATE_NOTIFICATIONS_PER_SESSION: usize = 512;
+
+/// Bounded count of accepted late notifications recorded across one `Session` in `0..=512`.
+#[verin::domain(0..=512)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SessionLateNotificationCount(u16);
+
+impl SessionLateNotificationCount {
+    /// Zero recorded session-wide late notifications.
+    pub const ZERO: Self = Self::const_new::<0>();
+
+    /// Maximum permitted late notifications across one `Session` (`512`).
+    pub const MAX: Self = Self::const_new::<512>();
+}
+
 /// Maximum accepted `Fact::RetryEvidenceRecorded` facts retained per `InDoubt` `Job`.
 pub const MAX_RETRY_EVIDENCE_PER_JOB: usize = 16;
 
@@ -614,6 +630,62 @@ verin::verus! {
         {
             let raw = self.as_u8();
             if raw < 64 {
+                Self::try_new(raw + 1).ok()
+            } else {
+                None
+            }
+        }
+    }
+
+    impl SessionLateNotificationCount {
+        /// Return the underlying raw `u16` count in `0..=512`.
+        #[inline]
+        #[must_use]
+        pub const fn as_u16(self) -> (out: u16)
+            ensures
+                out == self@,
+                out <= 512,
+        {
+            *self.as_inner()
+        }
+
+        /// Return the count as a `usize` in `0..=512`.
+        #[inline]
+        #[must_use]
+        pub const fn as_usize(self) -> (out: usize)
+            ensures
+                out as int == self@,
+                out <= 512,
+        {
+            *self.as_inner() as usize
+        }
+
+        /// Specification predicate: `true` when another late notification fits below the session cap (`512`).
+        pub open spec fn spec_can_record(self) -> bool {
+            self@ < 512
+        }
+
+        /// Return `true` when another late notification fits below the session cap (`512`).
+        #[inline]
+        #[must_use]
+        pub const fn can_record(self) -> (out: bool)
+            ensures
+                out == self.spec_can_record(),
+        {
+            self.as_u16() < 512
+        }
+
+        /// Increment the session-wide late notification count by `1`, or return `None` at [`Self::MAX`].
+        #[inline]
+        #[must_use]
+        pub fn increment(self) -> (out: Option<Self>)
+            ensures
+                self.spec_can_record() <==> out is Some,
+                out matches Some(next) ==> (next@ == self@ + 1 && next@ <= 512),
+                out is None ==> self@ == 512,
+        {
+            let raw = self.as_u16();
+            if raw < 512 {
                 Self::try_new(raw + 1).ok()
             } else {
                 None
@@ -1423,6 +1495,35 @@ mod tests {
             assert_eq!(cur.increment(), None);
         }
     }
+
+    mod session_late_notification_count {
+        use super::super::{MAX_LATE_NOTIFICATIONS_PER_SESSION, SessionLateNotificationCount};
+
+        #[test]
+        fn enforces_zero_to_max_bound_and_increment() {
+            assert_eq!(SessionLateNotificationCount::ZERO.as_u16(), 0);
+            assert_eq!(SessionLateNotificationCount::ZERO.as_usize(), 0);
+            assert!(SessionLateNotificationCount::ZERO.can_record());
+            assert_eq!(
+                SessionLateNotificationCount::MAX.as_usize(),
+                MAX_LATE_NOTIFICATIONS_PER_SESSION
+            );
+            assert!(!SessionLateNotificationCount::MAX.can_record());
+            assert_eq!(SessionLateNotificationCount::MAX.increment(), None);
+            assert!(SessionLateNotificationCount::try_new(513).is_err());
+
+            let mut cur = SessionLateNotificationCount::ZERO;
+            for expected in 1..=512u16 {
+                let next = cur.increment();
+                assert_eq!(next.map(SessionLateNotificationCount::as_u16), Some(expected));
+                if let Some(updated) = next {
+                    cur = updated;
+                }
+            }
+            assert_eq!(cur, SessionLateNotificationCount::MAX);
+            assert_eq!(cur.increment(), None);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1601,6 +1702,29 @@ mod proptests {
                     prop_assert_eq!(
                         count.increment().map(RetryEvidenceCount::as_u8),
                         (raw < 16).then_some(raw + 1)
+                    );
+                }
+            }
+        }
+    }
+
+    mod session_late_notification_count {
+        use proptest::prelude::*;
+
+        use super::super::SessionLateNotificationCount;
+
+        proptest! {
+            #[test]
+            fn try_new_and_increment_match_bound(raw in 0u16..=600) {
+                let parsed = SessionLateNotificationCount::try_new(raw);
+                prop_assert_eq!(parsed.is_ok(), raw <= 512);
+                if let Ok(count) = parsed {
+                    prop_assert_eq!(count.as_u16(), raw);
+                    prop_assert_eq!(count.as_usize(), usize::from(raw));
+                    prop_assert_eq!(count.can_record(), raw < 512);
+                    prop_assert_eq!(
+                        count.increment().map(SessionLateNotificationCount::as_u16),
+                        (raw < 512).then_some(raw + 1)
                     );
                 }
             }

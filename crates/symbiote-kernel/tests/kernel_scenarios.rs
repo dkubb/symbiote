@@ -4783,3 +4783,60 @@ fn kernel_retry_evidence_per_job_cap_bounds_event_log_growth() -> TestResult {
     assert_eq!(replayed, d.state);
     Ok(())
 }
+
+#[test]
+fn kernel_late_notifications_enforce_session_wide_cap_across_jobs() -> TestResult {
+    let mut d = Driver::new();
+    let ctx1 = ContextId::const_new::<1>();
+    let tag = GuardTag::const_new::<1>();
+    let wf = single_atomic_workflow(CapabilityId::const_new::<1>(), None)?;
+    d.start(1, wf, ctx1, tag)?;
+
+    let mut current = JobId::const_new::<1>();
+    d.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: current,
+        transition: TransitionId::const_new::<1>(),
+        selected_indices: vec![0],
+    })?;
+    let mut retired = Vec::new();
+    for step in 1u64..=9 {
+        d.ok(Command::SubmitJob { job: current, deadline_epoch_ms: None })?;
+        d.ok(Command::MarkInDoubt { job: current })?;
+        let ev = RetrySafetyEvidence::typed_semantics(RetryWitnessId::try_new(step)?);
+        let ev_id = d.ok(Command::RecordRetryEvidence { job: current, evidence: ev })?.id();
+        let next_job = JobId::try_new(step + 1)?;
+        d.ok(Command::RetryJob {
+            superseded: current,
+            replacement: next_job,
+            evidence_event: ev_id,
+        })?;
+        retired.push(current);
+        current = next_job;
+    }
+
+    for &job in &retired[..8] {
+        for idx in 0..symbiote_kernel::MAX_LATE_NOTIFICATIONS_PER_JOB {
+            d.ok(Command::RecordLateNotification { job, detail: format!("late-{idx}") })?;
+        }
+    }
+    assert_eq!(
+        d.state.view().session_late_notification_count(),
+        symbiote_kernel::SessionLateNotificationCount::MAX
+    );
+    assert_eq!(
+        d.reject(Command::RecordLateNotification {
+            job: retired[8],
+            detail: "beyond-session-cap".to_owned(),
+        })?,
+        Refusal::DomainRejected(KernelError::SessionLateNotificationLimitExceeded {
+            max: symbiote_kernel::MAX_LATE_NOTIFICATIONS_PER_SESSION,
+        })
+    );
+    let mut replayed = ExecutionState::replay(d.state.event_log().accepted())?;
+    for &id in d.state.event_log().rejected() {
+        replayed.restore_rejected(id)?;
+    }
+    assert_eq!(replayed, d.state);
+    Ok(())
+}
