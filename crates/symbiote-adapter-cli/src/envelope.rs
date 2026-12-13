@@ -448,6 +448,9 @@ pub fn parse_provider_response(raw_text: &str) -> Result<ParsedProviderOutput, P
     let expansion = match dto.expansion {
         None => None,
         Some(ExpansionDto::PatternRef { id, version }) => {
+            if id.trim_ascii() != id {
+                return Err(ParseError::InvalidPatternId(id));
+            }
             let pattern_id =
                 PatternId::try_new(id.clone()).map_err(|_| ParseError::InvalidPatternId(id))?;
             let pattern_version = match version {
@@ -678,12 +681,87 @@ mod tests {
         validate_node(root, root, doc)
     }
 
+    fn is_json_integer(value: &serde_json::Value) -> bool {
+        value.is_i64()
+            || value.is_u64()
+            || value.as_f64().is_some_and(|n| n.is_finite() && n.fract() == 0.0)
+    }
+
+    fn compare_i128_with_f64(int_val: i128, float_val: f64) -> Option<core::cmp::Ordering> {
+        if float_val.is_nan() {
+            return None;
+        }
+        if float_val == 0.0 {
+            return Some(int_val.cmp(&0));
+        }
+        let bits = float_val.to_bits();
+        let neg = (bits >> 63) != 0;
+        let exp_bits = i32::from(u16::try_from((bits >> 52) & 0x7ff).unwrap_or(0));
+        let frac_bits = bits & 0x000f_ffff_ffff_ffff;
+        if exp_bits == 0x7ff {
+            return Some(if neg {
+                core::cmp::Ordering::Greater
+            } else {
+                core::cmp::Ordering::Less
+            });
+        }
+        if neg && int_val >= 0 {
+            return Some(core::cmp::Ordering::Greater);
+        }
+        if !neg && int_val <= 0 {
+            return Some(core::cmp::Ordering::Less);
+        }
+        let abs_int = int_val.unsigned_abs();
+        if exp_bits == 0 {
+            return Some(if neg {
+                core::cmp::Ordering::Less
+            } else {
+                core::cmp::Ordering::Greater
+            });
+        }
+        let mantissa = u128::from(frac_bits | (1u64 << 52));
+        let exp = exp_bits - 1023 - 52;
+        let mag_ord = if exp >= 0 {
+            let shift = u32::try_from(exp).ok()?;
+            if shift >= 75 { core::cmp::Ordering::Less } else { abs_int.cmp(&(mantissa << shift)) }
+        } else {
+            let rshift = u32::try_from(-exp).ok()?;
+            if rshift > 52 {
+                core::cmp::Ordering::Greater
+            } else {
+                let whole = mantissa >> rshift;
+                let has_frac = (mantissa & ((1u128 << rshift) - 1)) != 0;
+                match abs_int.cmp(&whole) {
+                    core::cmp::Ordering::Equal if has_frac => core::cmp::Ordering::Less,
+                    ord => ord,
+                }
+            }
+        };
+        Some(if neg { mag_ord.reverse() } else { mag_ord })
+    }
+
+    fn compare_json_numbers(
+        lhs: &serde_json::Number,
+        rhs: &serde_json::Number,
+    ) -> Option<core::cmp::Ordering> {
+        let lhs_int = lhs.as_i64().map(i128::from).or_else(|| lhs.as_u64().map(i128::from));
+        let rhs_int = rhs.as_i64().map(i128::from).or_else(|| rhs.as_u64().map(i128::from));
+        match (lhs_int, rhs_int) {
+            (Some(a), Some(b)) => Some(a.cmp(&b)),
+            (Some(a), None) => compare_i128_with_f64(a, rhs.as_f64()?),
+            (None, Some(b)) => {
+                compare_i128_with_f64(b, lhs.as_f64()?).map(core::cmp::Ordering::reverse)
+            }
+            (None, None) => lhs.as_f64()?.partial_cmp(&rhs.as_f64()?),
+        }
+    }
+
     fn matches_json_type(type_name: &str, value: &serde_json::Value) -> bool {
         match type_name {
             "object" => value.is_object(),
             "array" => value.is_array(),
             "string" => value.is_string(),
-            "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+            "integer" => is_json_integer(value),
             "null" => value.is_null(),
             _ => false,
         }
@@ -720,33 +798,46 @@ mod tests {
                     .as_array()
                     .is_some_and(|allowed| allowed.iter().any(|candidate| candidate == value)),
             ),
-            "minimum" => {
-                Some(value.as_i64().zip(constraint.as_i64()).is_none_or(|(num, min)| num >= min))
-            }
-            "maximum" => {
-                Some(value.as_i64().zip(constraint.as_i64()).is_none_or(|(num, max)| num <= max))
-            }
-            "minLength" => Some(
-                value
-                    .as_str()
-                    .zip(constraint.as_u64())
-                    .is_none_or(|(text, min)| (text.chars().count() as u64) >= min),
-            ),
-            "maxLength" => Some(
-                value
-                    .as_str()
-                    .zip(constraint.as_u64())
-                    .is_none_or(|(text, max)| (text.chars().count() as u64) <= max),
-            ),
-            "pattern" => Some(value.as_str().is_none_or(|text| {
-                constraint.as_str().is_some_and(|pat| matches_pattern_id_regex(pat, text))
-            })),
-            "maxItems" => Some(
-                value
-                    .as_array()
-                    .zip(constraint.as_u64())
-                    .is_none_or(|(items, max)| (items.len() as u64) <= max),
-            ),
+            "minimum" => Some(match value.as_number() {
+                None => true,
+                Some(num) => constraint
+                    .as_number()
+                    .and_then(|min| compare_json_numbers(num, min))
+                    .is_some_and(core::cmp::Ordering::is_ge),
+            }),
+            "maximum" => Some(match value.as_number() {
+                None => true,
+                Some(num) => constraint
+                    .as_number()
+                    .and_then(|max| compare_json_numbers(num, max))
+                    .is_some_and(core::cmp::Ordering::is_le),
+            }),
+            "minLength" => Some(match value.as_str() {
+                None => true,
+                Some(text) => {
+                    constraint.as_u64().is_some_and(|min| (text.chars().count() as u64) >= min)
+                }
+            }),
+            "maxLength" => Some(match value.as_str() {
+                None => true,
+                Some(text) => {
+                    constraint.as_u64().is_some_and(|max| (text.chars().count() as u64) <= max)
+                }
+            }),
+            "pattern" => Some(match value.as_str() {
+                None => true,
+                Some(text) => {
+                    constraint.as_str().is_some_and(|pat| matches_pattern_id_regex(pat, text))
+                }
+            }),
+            "minItems" => Some(match value.as_array() {
+                None => true,
+                Some(items) => constraint.as_u64().is_some_and(|min| (items.len() as u64) >= min),
+            }),
+            "maxItems" => Some(match value.as_array() {
+                None => true,
+                Some(items) => constraint.as_u64().is_some_and(|max| (items.len() as u64) <= max),
+            }),
             _ => None,
         }
     }
@@ -932,6 +1023,21 @@ mod tests {
                         false,
                     ),
                     (
+                        "pattern-id-64",
+                        serde_json::json!({"outcome": 1, "context_delta": [], "expansion": {"PatternRef": {"id": "a".repeat(64)}}}),
+                        true,
+                    ),
+                    (
+                        "pattern-id-65",
+                        serde_json::json!({"outcome": 1, "context_delta": [], "expansion": {"PatternRef": {"id": "a".repeat(65)}}}),
+                        false,
+                    ),
+                    (
+                        "pattern-id-padded",
+                        serde_json::json!({"outcome": 1, "context_delta": [], "expansion": {"PatternRef": {"id": "  core/review  "}}}),
+                        false,
+                    ),
+                    (
                         "version-zero",
                         serde_json::json!({"outcome": 1, "context_delta": [], "expansion": {"PatternRef": {"id": "one", "version": 0}}}),
                         false,
@@ -956,6 +1062,39 @@ mod tests {
                 }
             }
         }
+
+        #[test]
+        fn validator_handles_large_u64_json_schema_integer_floats_and_min_items() {
+            let schema = provider_response_json_schema();
+            // Per JSON Schema Draft 2020-12 section 6.1.1, floats with zero fractional
+            // part satisfy type "integer", whereas Rust u16 wire parsing rejects float syntax.
+            for valid_int_float in [1.0, 1024.0] {
+                let doc = serde_json::json!({"outcome": valid_int_float, "context_delta": []});
+                assert!(validate_against_schema(&schema, &doc));
+                assert!(matches!(
+                    parse_provider_response(&doc.to_string()),
+                    Err(ParseError::InvalidJson(_))
+                ));
+            }
+            for invalid_num in [
+                serde_json::json!(0.0),
+                serde_json::json!(-1.0),
+                serde_json::json!(1.5),
+                serde_json::json!(1025.0),
+                serde_json::json!(1.0e30),
+                serde_json::json!(-1.0e30),
+                serde_json::json!(1u64 << 63),
+                serde_json::json!(u64::MAX),
+            ] {
+                let doc = serde_json::json!({"outcome": invalid_num, "context_delta": []});
+                assert!(!validate_against_schema(&schema, &doc), "should reject {invalid_num}");
+                assert!(parse_provider_response(&doc.to_string()).is_err());
+            }
+
+            let min_items_schema = serde_json::json!({"type": "array", "minItems": 1});
+            assert!(!validate_against_schema(&min_items_schema, &serde_json::json!([])));
+            assert!(validate_against_schema(&min_items_schema, &serde_json::json!([1])));
+        }
     }
 
     mod parse_provider_response {
@@ -975,7 +1114,7 @@ mod tests {
                 })
             );
 
-            let fenced_json = "Here is the structured output:\n```json\n{\"outcome\":2,\"context_delta\":[],\"expansion\":{\"PatternRef\":{\"id\":\"  core/review  \",\"version\":3}}}\n```\n";
+            let fenced_json = "Here is the structured output:\n```json\n{\"outcome\":2,\"context_delta\":[],\"expansion\":{\"PatternRef\":{\"id\":\"core/review\",\"version\":3}}}\n```\n";
             let parsed = parse_provider_response(fenced_json);
             assert_eq!(
                 parsed.ok(),
@@ -987,6 +1126,12 @@ mod tests {
                         version: Some(PatternVersion::const_new::<3>()),
                     }),
                 })
+            );
+
+            let padded_id = r#"{"outcome":2,"context_delta":[],"expansion":{"PatternRef":{"id":"  core/review  ","version":3}}}"#;
+            assert_eq!(
+                parse_provider_response(padded_id),
+                Err(ParseError::InvalidPatternId("  core/review  ".to_owned()))
             );
 
             let bare_fence = "```\n{\"outcome\":4,\"context_delta\":[\"x\"],\"expansion\":{\"PatternRef\":{\"id\":\"core/latest\"}}}\n```";
@@ -1286,6 +1431,8 @@ mod proptests {
             Null,
             ValidPatternRef { id: String, version: Option<u16> },
             EmptyPatternId,
+            OversizedPatternId(String),
+            PaddedPatternId(String),
             InvalidPatternChars(String),
             ZeroPatternVersion { id: String },
             ValidInlineWorkflow(u16),
@@ -1297,9 +1444,14 @@ mod proptests {
             prop_oneof![
                 Just(GeneratedExpansion::Omitted),
                 Just(GeneratedExpansion::Null),
-                ("[a-z0-9_/-]{1,24}", prop::option::of(1u16..=u16::MAX))
+                (
+                    prop_oneof!["[a-z0-9_/-]{1,24}", "[a-z0-9_/-]{64}"],
+                    prop::option::of(1u16..=u16::MAX),
+                )
                     .prop_map(|(id, version)| GeneratedExpansion::ValidPatternRef { id, version }),
                 Just(GeneratedExpansion::EmptyPatternId),
+                "[a-z0-9_/-]{65,72}".prop_map(GeneratedExpansion::OversizedPatternId),
+                " [a-z0-9_/-]{1,16} ".prop_map(GeneratedExpansion::PaddedPatternId),
                 "[A-Z!@#]{1,8}".prop_map(GeneratedExpansion::InvalidPatternChars),
                 "[a-z0-9_/-]{1,16}".prop_map(|id| GeneratedExpansion::ZeroPatternVersion { id }),
                 (1u16..=u16::MAX).prop_map(GeneratedExpansion::ValidInlineWorkflow),
@@ -1308,8 +1460,14 @@ mod proptests {
             ]
         }
 
-        fn outcome_strategy() -> impl Strategy<Value = u16> {
-            prop_oneof![Just(0u16), 1u16..=1024, 1025u16..=u16::MAX]
+        fn outcome_strategy() -> impl Strategy<Value = u64> {
+            prop_oneof![
+                Just(0u64),
+                1u64..=1024,
+                1025u64..=u64::from(u16::MAX),
+                Just(1u64 << 63),
+                Just(u64::MAX),
+            ]
         }
 
         fn delta_len_strategy() -> impl Strategy<Value = usize> {
@@ -1358,7 +1516,9 @@ mod proptests {
                         ));
                         false
                     }
-                    GeneratedExpansion::InvalidPatternChars(bad_id) => {
+                    GeneratedExpansion::OversizedPatternId(bad_id)
+                    | GeneratedExpansion::PaddedPatternId(bad_id)
+                    | GeneratedExpansion::InvalidPatternChars(bad_id) => {
                         drop(obj.insert(
                             "expansion".to_owned(),
                             serde_json::json!({ "PatternRef": { "id": bad_id } }),
