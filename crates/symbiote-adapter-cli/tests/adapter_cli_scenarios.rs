@@ -1570,3 +1570,102 @@ fn recover_rejects_retained_cli_worker_from_another_session_without_consuming_re
     })();
     assert_eq!(checked, Some(()));
 }
+
+/// Regression test (`T-BUG-WORKER-POLL-AND-IO-PARITY`, Astra Finding #7):
+/// synchronous `CliWorkerPort` and concurrent `ConcurrentCliWorkerPort` must
+/// agree on exact `MAX_PROCESS_OUTPUT_BYTES` (4 MiB), `MAX_PROCESS_OUTPUT_BYTES + 1`
+/// overflow, and broken-pipe unread `stdin` delivery failure.
+#[test]
+fn both_cli_worker_modes_require_delivered_stdin_and_bounded_output() {
+    use symbiote_adapter_cli::MAX_PROCESS_OUTPUT_BYTES;
+    use symbiote_runtime::WorkerReport;
+
+    struct LocalShell(&'static str);
+    impl LocalShell {
+        fn command(&self, spec: &CommandSpec) -> Result<CommandSpec, ProcessError> {
+            assert!(spec.stdin.len() > 65_536);
+            let script = format!(r#"{}; printf '%s' '{{"outcome":1,"context_delta":[]}}'"#, self.0);
+            let program = ProgramName::try_new("/bin/sh")
+                .map_err(|err| ProcessError::IoFailed(err.to_string()))?;
+            let args = CommandArgs::try_new(vec!["-c".to_owned(), script])
+                .map_err(|err| ProcessError::IoFailed(err.to_string()))?;
+            Ok(CommandSpec { program, args, stdin: spec.stdin.clone(), working_dir: None })
+        }
+    }
+    impl ProcessRunner for LocalShell {
+        fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+            let cmd = self.command(spec)?;
+            StdProcessRunner::new().run(&cmd)
+        }
+    }
+    impl ProcessSpawner for LocalShell {
+        type Handle = StdSpawnedProcess;
+
+        fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+            let cmd = self.command(spec)?;
+            StdProcessRunner::new().spawn(&cmd)
+        }
+    }
+
+    fn run_one(
+        mut worker: impl symbiote_runtime::WorkerPort<String>,
+    ) -> Option<WorkerReport<String>> {
+        let job = JobId::const_new::<1>();
+        let ctx = Context::try_new(vec!["x".repeat(98_304)]).ok()?;
+        let input = EffectiveInput::new(CapabilityId::const_new::<1>(), ctx);
+        worker
+            .dispatch(DispatchedJob {
+                job_id: job,
+                scope: ROOT_SCOPE_ID,
+                transition: TransitionId::const_new::<1>(),
+                input,
+            })
+            .ok()?;
+        assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job }));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(report) = worker.poll_report() {
+                assert_eq!(worker.poll_report(), None);
+                return Some(report);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    assert_eq!(MAX_PROCESS_OUTPUT_BYTES, 4_194_304);
+    let job = JobId::const_new::<1>();
+    let success = WorkerReport::Succeeded {
+        job,
+        outcome: GuardTag::const_new::<1>(),
+        context_delta: Vec::new(),
+        expansion: None,
+    };
+    let failure = WorkerReport::Failed { job, reason: FailureKind::CapabilityError };
+
+    for (case, script, expected) in [
+        (
+            "exact limit",
+            "cat >/dev/null; dd if=/dev/zero bs=65536 count=64 >&2 2>/dev/null",
+            success,
+        ),
+        (
+            "overflow",
+            "cat >/dev/null; dd if=/dev/zero bs=65536 count=64 >&2 2>/dev/null; printf x >&2",
+            failure.clone(),
+        ),
+        ("closed stdin", "exec 0<&-", failure),
+    ] {
+        let sync =
+            run_one(CliWorkerPort::new(CliProviderConfig::codex(), LocalShell(script), Vec::new()));
+        let concurrent = run_one(ConcurrentCliWorkerPort::new(
+            CliProviderConfig::codex(),
+            LocalShell(script),
+            Vec::new(),
+        ));
+        assert_eq!(sync, Some(expected.clone()), "sync mismatch on {case}");
+        assert_eq!(concurrent, Some(expected), "concurrent mismatch on {case}");
+    }
+}

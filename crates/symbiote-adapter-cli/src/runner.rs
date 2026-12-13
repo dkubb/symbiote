@@ -9,8 +9,9 @@ use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::ops::Deref;
 use core::str::FromStr;
+use core::time::Duration;
 use std::collections::VecDeque;
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read as _};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, TryRecvError};
@@ -758,9 +759,7 @@ impl StreamSlots {
 
     fn poll_all(&mut self) -> Result<bool, ProcessError> {
         let stdin_ready = poll_stream_slot(&mut self.stdin, "stdin")?;
-        if let Some(StreamSlot::Ready(Err(err))) = &self.stdin
-            && err.kind() != io::ErrorKind::BrokenPipe
-        {
+        if let Some(StreamSlot::Ready(Err(err))) = &self.stdin {
             return Err(ProcessError::IoFailed(err.to_string()));
         }
 
@@ -916,28 +915,19 @@ impl StdProcessRunner {
 
 impl ProcessRunner for StdProcessRunner {
     fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
-        let mut command = build_std_command(spec);
-        let mut child = command.spawn().map_err(|err| ProcessError::SpawnFailed {
-            program: spec.program.as_str().to_owned(),
-            detail: err.to_string(),
-        })?;
-
-        if let Some(mut stdin_pipe) = child.stdin.take()
-            && !spec.stdin.is_empty()
-        {
-            stdin_pipe
-                .write_all(spec.stdin.as_bytes())
-                .map_err(|err| ProcessError::IoFailed(err.to_string()))?;
+        let mut handle = self.spawn(spec)?;
+        let mut yields = 0u8;
+        loop {
+            if let Some(output) = handle.try_wait()? {
+                return Ok(output);
+            }
+            if yields < 8 {
+                yields += 1;
+                thread::yield_now();
+            } else {
+                thread::sleep(Duration::from_millis(1));
+            }
         }
-
-        let output =
-            child.wait_with_output().map_err(|err| ProcessError::IoFailed(err.to_string()))?;
-
-        Ok(ProcessOutput {
-            exit: status_to_process_exit(output.status),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
     }
 }
 
@@ -1266,9 +1256,9 @@ mod tests {
 
     use super::{
         CommandArgs, CommandSpec, CommandStdin, ExitCode, FailedProcessExit, FakeProcessRunner,
-        MAX_COMMAND_ARGS, MAX_COMMAND_STDIN_BYTES, NonZeroExitCode, ProcessError, ProcessExit,
-        ProcessOutput, ProcessRunner, ProcessSpawner, ProgramName, SpawnedProcess,
-        StdProcessRunner, ThreadedProcessSpawner, WorkingDir,
+        MAX_COMMAND_ARGS, MAX_COMMAND_STDIN_BYTES, MAX_PROCESS_OUTPUT_BYTES, NonZeroExitCode,
+        ProcessError, ProcessExit, ProcessOutput, ProcessRunner, ProcessSpawner, ProgramName,
+        SpawnedProcess, StdProcessRunner, ThreadedProcessSpawner, WorkingDir,
     };
 
     fn poll_until_done<H: SpawnedProcess>(
@@ -1544,6 +1534,80 @@ mod tests {
                                 ));
                             },
                         );
+                    assert_eq!(checked, Some(()));
+                }
+
+                #[test]
+                fn enforces_exact_output_limit_and_broken_pipe_stdin_parity_with_spawn() {
+                    let mut runner = StdProcessRunner::new();
+                    let big_stdin = "x".repeat(98_304);
+                    let setup = sample_spec(
+                        "/bin/sh",
+                        &[
+                            "-c",
+                            "cat >/dev/null; dd if=/dev/zero bs=65536 count=64 >&2 2>/dev/null; printf ok",
+                        ],
+                        &big_stdin,
+                    )
+                    .zip(sample_spec(
+                        "/bin/sh",
+                        &[
+                            "-c",
+                            "cat >/dev/null; dd if=/dev/zero bs=65536 count=64 >&2 2>/dev/null; printf x >&2",
+                        ],
+                        &big_stdin,
+                    ))
+                    .zip(sample_spec(
+                        "/bin/sh",
+                        &[
+                            "-c",
+                            "cat >/dev/null; dd if=/dev/zero bs=65536 count=64 2>/dev/null; printf x",
+                        ],
+                        &big_stdin,
+                    ))
+                    .zip(sample_spec(
+                        "/bin/sh",
+                        &["-c", "exec 0<&-; printf ok"],
+                        &big_stdin,
+                    ));
+
+                    let checked =
+                        setup.map(|(((exact_spec, stderr_over), stdout_over), closed_stdin)| {
+                            let sync_exact = runner.run(&exact_spec);
+                            assert!(sync_exact.as_ref().is_ok_and(|o| {
+                                o.exit.is_success()
+                                    && o.stdout == "ok"
+                                    && o.stderr.len() == MAX_PROCESS_OUTPUT_BYTES
+                            }));
+                            let conc_exact = runner
+                                .spawn(&exact_spec)
+                                .and_then(|mut h| poll_until_done(&mut h, Duration::from_secs(10)));
+                            assert_eq!(conc_exact, sync_exact);
+
+                            for over_spec in [&stderr_over, &stdout_over] {
+                                let sync_over = runner.run(over_spec);
+                                assert!(matches!(
+                                    sync_over,
+                                    Err(ProcessError::IoFailed(ref detail))
+                                        if detail.contains("byte limit")
+                                ));
+                                let conc_over = runner.spawn(over_spec).and_then(|mut h| {
+                                    poll_until_done(&mut h, Duration::from_secs(10))
+                                });
+                                assert!(matches!(
+                                    conc_over,
+                                    Err(ProcessError::IoFailed(ref detail))
+                                        if detail.contains("byte limit")
+                                ));
+                            }
+
+                            let sync_broken = runner.run(&closed_stdin);
+                            assert!(matches!(sync_broken, Err(ProcessError::IoFailed(_))));
+                            let conc_broken = runner
+                                .spawn(&closed_stdin)
+                                .and_then(|mut h| poll_until_done(&mut h, Duration::from_secs(10)));
+                            assert!(matches!(conc_broken, Err(ProcessError::IoFailed(_))));
+                        });
                     assert_eq!(checked, Some(()));
                 }
             }
