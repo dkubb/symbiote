@@ -972,39 +972,13 @@ impl StopReason {
             }
         }
     }
-
-    fn into_exhausted_completion(self, job_id: JobId) -> CompletedCliJob {
-        match self {
-            // Never fabricate CancelAcknowledged when process termination could not be confirmed.
-            Self::Cancelled => CompletedCliJob {
-                job_id,
-                report: WorkerReport::Failed { job: job_id, reason: FailureKind::CapabilityError },
-                follow_up: None,
-                diagnostic: Some(CliFailureDiagnostic::from_kind(CliFailureKind::PollFailed, None)),
-            },
-            Self::TimedOut => CompletedCliJob {
-                job_id,
-                report: WorkerReport::Failed { job: job_id, reason: FailureKind::TimedOut },
-                follow_up: None,
-                diagnostic: Some(CliFailureDiagnostic::from_kind(CliFailureKind::TimedOut, None)),
-            },
-            Self::PollFailure(diag) => {
-                let failure_reason = diag.reason();
-                CompletedCliJob {
-                    job_id,
-                    report: WorkerReport::Failed { job: job_id, reason: failure_reason },
-                    follow_up: None,
-                    diagnostic: Some(diag),
-                }
-            }
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LiveProcessState {
     Running,
     Stopping { reason: StopReason, attempts_remaining: u16 },
+    UnconfirmedStop { reason: StopReason },
 }
 
 #[derive(Debug)]
@@ -1030,9 +1004,12 @@ impl<H: SpawnedProcess> LiveProcess<H> {
         provider: CliProviderKind,
         now: MonotonicInstant,
     ) -> Option<CompletedCliJob> {
-        match &mut self.state {
+        match &self.state {
             LiveProcessState::Running => self.poll_running(job_id, provider, now),
             LiveProcessState::Stopping { .. } => self.poll_stopping(job_id, provider),
+            LiveProcessState::UnconfirmedStop { .. } => {
+                self.poll_unconfirmed_stop(job_id, provider)
+            }
         }
     }
 
@@ -1102,21 +1079,45 @@ impl<H: SpawnedProcess> LiveProcess<H> {
         }
 
         if let Ok(Some(output)) = self.handle.try_wait() {
-            match reason {
-                StopReason::Cancelled => {
-                    let (report, diagnostic) = translate_cli_output(provider, job_id, &output);
-                    Some(CompletedCliJob { job_id, report, follow_up: None, diagnostic })
-                }
-                StopReason::TimedOut | StopReason::PollFailure(_) => {
-                    Some(reason.clone().into_confirmed_completion(job_id))
-                }
+            return Some(Self::complete_after_confirmed_exit(job_id, provider, reason, &output));
+        }
+
+        *attempts_remaining = attempts_remaining.saturating_sub(1);
+        if *attempts_remaining == 0 {
+            let parked_reason = reason.clone();
+            self.state = LiveProcessState::UnconfirmedStop { reason: parked_reason };
+        }
+        None
+    }
+
+    fn poll_unconfirmed_stop(
+        &mut self,
+        job_id: JobId,
+        provider: CliProviderKind,
+    ) -> Option<CompletedCliJob> {
+        let LiveProcessState::UnconfirmedStop { reason } = &self.state else {
+            return None;
+        };
+
+        if let Ok(Some(output)) = self.handle.try_wait() {
+            return Some(Self::complete_after_confirmed_exit(job_id, provider, reason, &output));
+        }
+        None
+    }
+
+    fn complete_after_confirmed_exit(
+        job_id: JobId,
+        provider: CliProviderKind,
+        reason: &StopReason,
+        output: &ProcessOutput,
+    ) -> CompletedCliJob {
+        match reason {
+            StopReason::Cancelled => {
+                let (report, diagnostic) = translate_cli_output(provider, job_id, output);
+                CompletedCliJob { job_id, report, follow_up: None, diagnostic }
             }
-        } else {
-            *attempts_remaining = attempts_remaining.saturating_sub(1);
-            if *attempts_remaining == 0 {
-                Some(reason.clone().into_exhausted_completion(job_id))
-            } else {
-                None
+            StopReason::TimedOut | StopReason::PollFailure(_) => {
+                reason.clone().into_confirmed_completion(job_id)
             }
         }
     }
@@ -1142,7 +1143,10 @@ enum InFlightCliJob<H> {
 /// the job and queues `CancelAcknowledged` followed by `Failed(Cancelled)`.
 /// When termination returns an error it keeps the job tracked in flight without
 /// fabricating cancellation reports and retries [`SpawnedProcess::kill`] up to
-/// a bounded retry ceiling on subsequent [`WorkerPort::poll_report`] calls.
+/// a bounded retry ceiling on subsequent [`WorkerPort::poll_report`] calls. If
+/// termination still cannot be confirmed after the retry ceiling, the handle
+/// remains retained in flight so scheduler capacity is never released until
+/// process exit is actually confirmed.
 #[derive(Debug)]
 pub struct ConcurrentCliWorkerPort<S: ProcessSpawner, C = SystemClock> {
     config: CliProviderConfig,
@@ -1346,7 +1350,8 @@ impl<S: ProcessSpawner, C: ClockPort> WorkerPort<String> for ConcurrentCliWorker
                 LiveProcessState::Stopping {
                     reason: StopReason::PollFailure(_) | StopReason::TimedOut,
                     ..
-                } => return,
+                }
+                | LiveProcessState::UnconfirmedStop { .. } => return,
                 LiveProcessState::Stopping { reason: StopReason::Cancelled, .. } => {
                     if live.handle.kill().is_err() {
                         return;
@@ -3990,15 +3995,45 @@ mod tests {
 
         #[test]
         fn stopping_state_kill_retries_are_bounded_and_never_fabricate_cancel_ack() {
-            // Persistent kill failure on cancel retires after MAX_STOPPING_KILL_ATTEMPTS
-            // without ever emitting CancelAcknowledged.
-            let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let mut handle = ScriptedHandle::new(None, Arc::clone(&killed));
-            for _ in 0..usize::from(MAX_STOPPING_KILL_ATTEMPTS) + 4 {
-                handle.kill_results.push_back(Err(ProcessError::IoFailed("EPERM".to_owned())));
+            // Persistent kill failure on cancel stops retrying kill() after
+            // MAX_STOPPING_KILL_ATTEMPTS while retaining ownership and capacity
+            // until the underlying process actually exits.
+            #[derive(Clone)]
+            struct CountingRefuseStopHandle {
+                kill_calls: Arc<std::sync::atomic::AtomicUsize>,
+                released: Arc<std::sync::atomic::AtomicBool>,
             }
-            let mut spawner = ScriptedSpawner::default();
-            spawner.next.push_back(Ok(handle));
+            impl SpawnedProcess for CountingRefuseStopHandle {
+                fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                    if self.released.load(std::sync::atomic::Ordering::Acquire) {
+                        Ok(Some(ProcessOutput {
+                            exit: ProcessExit::Signaled,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                        }))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                fn kill(&mut self) -> Result<(), ProcessError> {
+                    let _ = self.kill_calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    Err(ProcessError::IoFailed("EPERM".to_owned()))
+                }
+            }
+            struct CountingRefuseSpawner(Option<CountingRefuseStopHandle>);
+            impl ProcessSpawner for CountingRefuseSpawner {
+                type Handle = CountingRefuseStopHandle;
+                fn spawn(&mut self, _: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                    self.0.take().ok_or(ProcessError::NoScriptedResponse)
+                }
+            }
+
+            let kill_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let spawner = CountingRefuseSpawner(Some(CountingRefuseStopHandle {
+                kill_calls: Arc::clone(&kill_calls),
+                released: Arc::clone(&released),
+            }));
             let mut port =
                 ConcurrentCliWorkerPort::new(CliProviderConfig::agy(), spawner, Vec::new());
 
@@ -4009,23 +4044,46 @@ mod tests {
             );
             assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
 
+            // Initial send_cancel fails kill() and enters Stopping.
             port.send_cancel(job);
-            for _ in 1..MAX_STOPPING_KILL_ATTEMPTS {
+            assert_eq!(kill_calls.load(std::sync::atomic::Ordering::Acquire), 1);
+
+            // Exhaust all MAX_STOPPING_KILL_ATTEMPTS poll retries plus extra polls:
+            // kill() stops retrying at 1 + MAX_STOPPING_KILL_ATTEMPTS, and ownership
+            // stays held without emitting a premature failure or CancelAcknowledged.
+            for _ in 0..usize::from(MAX_STOPPING_KILL_ATTEMPTS) + 8 {
                 assert_eq!(port.poll_report(), None);
                 assert_eq!(port.in_flight_count(), 1);
+                assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
+                assert_eq!(
+                    port.retention_state(),
+                    symbiote_runtime::WorkerRetentionState::RetainingWork
+                );
             }
-            // Repeated send_cancel while Stopping must not reset attempts_remaining.
+            assert_eq!(
+                kill_calls.load(std::sync::atomic::Ordering::Acquire),
+                1 + usize::from(MAX_STOPPING_KILL_ATTEMPTS)
+            );
+
+            // Once parked in UnconfirmedStop, send_cancel does not retry kill().
             port.send_cancel(job);
+            assert_eq!(
+                kill_calls.load(std::sync::atomic::Ordering::Acquire),
+                1 + usize::from(MAX_STOPPING_KILL_ATTEMPTS)
+            );
+            assert_eq!(port.in_flight_count(), 1);
+
+            // Once the process actually exits, poll_report emits the confirmed terminal
+            // report (never CancelAcknowledged) and releases capacity.
+            released.store(true, std::sync::atomic::Ordering::Release);
             assert_eq!(
                 port.poll_report(),
                 Some(WorkerReport::Failed { job, reason: FailureKind::CapabilityError })
             );
             assert_eq!(port.poll_report(), None);
             assert_eq!(port.in_flight_count(), 0);
-            assert_eq!(
-                port.failure_diagnostic(job).map(CliFailureDiagnostic::class),
-                Some(CliFailureClass::PollFailed)
-            );
+            assert_eq!(port.job_ownership(job), WorkerJobOwnership::Unknown);
+            assert_eq!(port.retention_state(), symbiote_runtime::WorkerRetentionState::Clean);
         }
 
         #[test]

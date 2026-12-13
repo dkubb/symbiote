@@ -1768,7 +1768,7 @@ fn failed_stop_and_failed_wait_do_not_admit_another_physical_job() {
             assert_eq!(stub.live.load(Ordering::SeqCst), 1);
 
             assert!(coord.request_cancel(first).is_ok());
-            for _ in 0..3 {
+            for _ in 0..24 {
                 assert!(matches!(coord.tick(), Ok(TickOutcome::Blocked(_))));
             }
             assert_eq!(stub.live.load(Ordering::SeqCst), 1, "capacity is one");
@@ -1776,7 +1776,7 @@ fn failed_stop_and_failed_wait_do_not_admit_another_physical_job() {
             assert_eq!(coord.view().job(second).map(|j| j.phase), Some(JobPhase::Created));
             assert_eq!(coord.view().admission_count(), 1);
             assert_eq!(coord.worker().in_flight_count(), 1);
-            assert!(stub.stops.load(Ordering::SeqCst) >= 4);
+            assert_eq!(stub.stops.load(Ordering::SeqCst), 17);
         });
         assert_eq!(checked, Some(()));
     }
