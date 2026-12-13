@@ -1331,6 +1331,7 @@ struct VerinModuleNode {
 #[derive(Debug, Clone)]
 struct VerinScopeGraph {
     nodes: Vec<VerinModuleNode>,
+    macro_forwards: BTreeMap<String, bool>,
 }
 
 impl VerinScopeGraph {
@@ -1344,6 +1345,7 @@ impl VerinScopeGraph {
                 exports: VerinNs::default(),
                 inline_children: BTreeMap::new(),
             }],
+            macro_forwards: BTreeMap::new(),
         };
         let item_refs: Vec<&syn::Item> = items.iter().collect();
         graph.register_module_items(0, &item_refs);
@@ -1351,10 +1353,69 @@ impl VerinScopeGraph {
         graph
     }
 
+    fn record_macro_rules(&mut self, name: &str, body: TokenStream) {
+        let forwards = macro_rules_forwards_verin_attrs(body);
+        self.macro_forwards
+            .entry(name.to_owned())
+            .and_modify(|existing| *existing |= forwards)
+            .or_insert(forwards);
+    }
+
+    fn record_macro_rules_in_tokens(&mut self, stream: TokenStream) {
+        let tokens: Vec<TokenTree> = stream.into_iter().collect();
+        let mut idx = 0;
+        while idx < tokens.len() {
+            match &tokens[idx..] {
+                [
+                    TokenTree::Ident(kw),
+                    TokenTree::Punct(bang),
+                    TokenTree::Ident(name),
+                    TokenTree::Group(rules_group),
+                    ..,
+                ] if unraw_ident(kw) == "macro_rules" && bang.as_char() == '!' => {
+                    self.record_macro_rules(&unraw_ident(name), rules_group.stream());
+                    idx += 4;
+                    continue;
+                }
+                [TokenTree::Group(group), ..] => {
+                    self.record_macro_rules_in_tokens(group.stream());
+                }
+                _ => {}
+            }
+            idx += 1;
+        }
+    }
+
+    fn record_item_macro_rules(&mut self, item: &syn::Item) {
+        if let syn::Item::Macro(m) = item {
+            if is_macro_rules_path(&m.mac.path)
+                && let Some(ident) = &m.ident
+            {
+                self.record_macro_rules(&unraw_ident(ident), m.mac.tokens.clone());
+            } else if !is_inert_macro_path(&m.mac.path) {
+                self.record_macro_rules_in_tokens(m.mac.tokens.clone());
+            }
+        }
+    }
+
+    fn is_non_forwarding_macro_path(&self, path: &syn::Path) -> bool {
+        path.leading_colon.is_none()
+            && path.segments.len() == 1
+            && self
+                .macro_forwards
+                .get(&unraw_ident(&path.segments[0].ident))
+                .is_some_and(|&forwards| !forwards)
+    }
+
+    fn is_non_forwarding_macro_name(&self, name: &str) -> bool {
+        self.macro_forwards.get(name).is_some_and(|&forwards| !forwards)
+    }
+
     fn register_module_items(&mut self, mod_id: usize, items: &[&syn::Item]) {
         let bindings = collect_item_use_bindings(items.iter().copied());
         self.nodes[mod_id].bindings.extend(bindings);
         for &item in items {
+            self.record_item_macro_rules(item);
             if let syn::Item::Mod(m) = item
                 && let Some((_, mod_items)) = &m.content
             {
@@ -1839,20 +1900,20 @@ fn is_macro_rules_path(path: &syn::Path) -> bool {
     path.is_ident("macro_rules")
 }
 
-fn extract_macro_rules_expansion_bodies(stream: TokenStream) -> Vec<TokenStream> {
+fn extract_macro_rules_arms(stream: TokenStream) -> Vec<(TokenStream, TokenStream)> {
     let tokens: Vec<TokenTree> = stream.into_iter().collect();
-    let mut bodies = Vec::new();
+    let mut arms = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
         match &tokens[i..] {
             [
-                TokenTree::Group(_matcher),
+                TokenTree::Group(matcher),
                 TokenTree::Punct(eq),
                 TokenTree::Punct(gt),
                 TokenTree::Group(transcriber),
                 ..,
             ] if eq.as_char() == '=' && gt.as_char() == '>' => {
-                bodies.push(transcriber.stream());
+                arms.push((matcher.stream(), transcriber.stream()));
                 i += 4;
                 if matches!(tokens.get(i), Some(TokenTree::Punct(semi)) if semi.as_char() == ';') {
                     i += 1;
@@ -1863,7 +1924,104 @@ fn extract_macro_rules_expansion_bodies(stream: TokenStream) -> Vec<TokenStream>
             }
         }
     }
-    bodies
+    arms
+}
+
+fn extract_macro_rules_expansion_bodies(stream: TokenStream) -> Vec<TokenStream> {
+    extract_macro_rules_arms(stream).into_iter().map(|(_, body)| body).collect()
+}
+
+fn collect_matcher_metavars(
+    stream: TokenStream,
+    bindings: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        match &tokens[i..] {
+            [
+                TokenTree::Punct(dollar),
+                TokenTree::Ident(var),
+                TokenTree::Punct(colon),
+                TokenTree::Ident(kind),
+                ..,
+            ] if dollar.as_char() == '$' && colon.as_char() == ':' => {
+                bindings.entry(unraw_ident(var)).or_default().insert(unraw_ident(kind));
+                i += 4;
+                continue;
+            }
+            [TokenTree::Group(group), ..] => {
+                collect_matcher_metavars(group.stream(), bindings);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+fn body_forwards_verin_metavar(
+    stream: TokenStream,
+    in_attr: bool,
+    bindings: &BTreeMap<String, BTreeSet<String>>,
+) -> bool {
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        match &tokens[i..] {
+            [TokenTree::Punct(p), TokenTree::Group(group), ..]
+                if p.as_char() == '#' && group.delimiter() == Delimiter::Bracket =>
+            {
+                if body_forwards_verin_metavar(group.stream(), true, bindings) {
+                    return true;
+                }
+                i += 2;
+                continue;
+            }
+            [TokenTree::Punct(p), TokenTree::Punct(bang), TokenTree::Group(group), ..]
+                if p.as_char() == '#'
+                    && bang.as_char() == '!'
+                    && group.delimiter() == Delimiter::Bracket =>
+            {
+                if body_forwards_verin_metavar(group.stream(), true, bindings) {
+                    return true;
+                }
+                i += 3;
+                continue;
+            }
+            [TokenTree::Punct(dollar), TokenTree::Ident(var), ..] if dollar.as_char() == '$' => {
+                let var_name = unraw_ident(var);
+                if let Some(kinds) = bindings.get(&var_name)
+                    && (in_attr
+                        || kinds.iter().any(|k| {
+                            matches!(
+                                k.as_str(),
+                                "tt" | "item" | "meta" | "stmt" | "block" | "expr" | "expr_2021"
+                            )
+                        }))
+                {
+                    return true;
+                }
+                i += 2;
+                continue;
+            }
+            [TokenTree::Group(group), ..]
+                if body_forwards_verin_metavar(group.stream(), in_attr, bindings) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn macro_rules_forwards_verin_attrs(stream: TokenStream) -> bool {
+    extract_macro_rules_arms(stream).into_iter().any(|(matcher, body)| {
+        let mut bindings = BTreeMap::new();
+        collect_matcher_metavars(matcher, &mut bindings);
+        body_forwards_verin_metavar(body, false, &bindings)
+    })
 }
 
 fn collect_token_use_bindings(tokens: &[TokenTree]) -> Vec<SynUseBinding> {
@@ -2001,7 +2159,14 @@ fn tokens_use_verin(stream: TokenStream, enclosing: VerinEnv<'_>) -> bool {
             }
             [TokenTree::Ident(id), TokenTree::Punct(bang), TokenTree::Group(_), ..]
                 if bang.as_char() == '!'
-                    && matches!(unraw_ident(id).as_str(), "stringify" | "concat") =>
+                    && (matches!(unraw_ident(id).as_str(), "stringify" | "concat")
+                        || ((idx < 2
+                            || !matches!(
+                                &tokens[idx - 2..idx],
+                                [TokenTree::Punct(p1), TokenTree::Punct(p2)]
+                                    if p1.as_char() == ':' && p2.as_char() == ':'
+                            ))
+                            && env.graph.is_non_forwarding_macro_name(&unraw_ident(id)))) =>
             {
                 idx += 3;
                 continue;
@@ -2044,6 +2209,9 @@ fn macro_uses_verin(mac: &syn::Macro, enclosing: VerinEnv<'_>) -> bool {
         return extract_macro_rules_expansion_bodies(mac.tokens.clone())
             .into_iter()
             .any(|body| tokens_use_verin(body, enclosing));
+    }
+    if enclosing.graph.is_non_forwarding_macro_path(&mac.path) {
+        return false;
     }
     tokens_use_verin(mac.tokens.clone(), enclosing)
 }
@@ -2261,6 +2429,7 @@ fn load_verin_module_files(
     let bindings = collect_item_use_bindings(items.iter());
     graph.nodes[mod_id].bindings.extend(bindings);
     for item in items {
+        graph.record_item_macro_rules(item);
         let syn::Item::Mod(m) = item else {
             continue;
         };
@@ -2369,6 +2538,7 @@ fn crate_src_uses_verin_macros(src_dir: &Path) -> Result<bool, String> {
                 exports: VerinNs::default(),
                 inline_children: BTreeMap::new(),
             }],
+            macro_forwards: BTreeMap::new(),
         };
         let (path_dir, submod_dir) = module_search_dirs(&entry_file, false);
         let mut loaded = Vec::new();
@@ -5521,15 +5691,25 @@ Ignore `[fake](missing.md)`.
                     pub struct $name(u8);
                 };
             }
+            strip_verin!(#[verin::domain(1..=7)] Count);
             cfg_if! {
                 if #[cfg(all())] {
                     macro_rules! nested_strip {
                         [#[verin::model] $name:ident] => (pub struct $name;);
                     }
+                    nested_strip!(#[verin::model] Nested);
                 }
             }
         ";
         assert_eq!(super::source_uses_verin_macros(matcher_only_verin), Ok(false));
+
+        let forwarding_verin = "
+            macro_rules! passthrough {
+                ($($tt:tt)*) => { $($tt)* };
+            }
+            passthrough!(#[verin::domain(1..=7)] pub struct Count(u8););
+        ";
+        assert_eq!(super::source_uses_verin_macros(forwarding_verin), Ok(true));
 
         let matcher_only_schema = "
             macro_rules! describe_impl {
