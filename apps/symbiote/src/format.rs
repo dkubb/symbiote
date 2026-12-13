@@ -11,6 +11,7 @@ use crate::cli::OutputFormat;
 use crate::plan_runner::{
     CompiledStepSummary, PlanDryRunSummary, PlanExecutionOutput, PlanRunSummary,
 };
+use crate::reconcile::{ReconcileSummary, ReconciledJobEntry};
 use crate::session::SessionSummary;
 use crate::status::{JobStatusSummary, SessionStatusSummary};
 
@@ -413,6 +414,54 @@ pub fn format_session_status(status: &SessionStatusSummary, format: OutputFormat
     } else {
         let _ = write!(out, "final_context: <unavailable>");
     }
+    out
+}
+
+fn reconciled_jobs_json(entries: &[ReconciledJobEntry]) -> Vec<Value> {
+    entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "original_job": entry.original_job.as_u64(),
+                "replacement_job": entry.replacement_job.as_u64(),
+                "evidence_event": entry.evidence_event.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Format a [`ReconcileSummary`] according to [`OutputFormat`].
+#[must_use]
+pub fn format_reconcile_summary(summary: &ReconcileSummary, format: OutputFormat) -> String {
+    if format == OutputFormat::Json {
+        let value = json!({
+            "state_dir": summary.state_dir.as_str(),
+            "session_id": summary.session_id.as_u64(),
+            "evidence": summary.evidence.as_str(),
+            "reconciled_jobs": reconciled_jobs_json(summary.reconciled_jobs.as_slice()),
+            "remaining_in_doubt": summary.remaining_in_doubt.into_inner(),
+            "disposition": summary.disposition.as_str(),
+        });
+        return format!("{value:#}");
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Symbiote Session Reconciliation Summary");
+    let _ = writeln!(out, "state_dir: {}", summary.state_dir.as_str());
+    let _ = writeln!(out, "session_id: {}", summary.session_id.as_u64());
+    let _ = writeln!(out, "evidence: {}", summary.evidence.as_str());
+    let _ = writeln!(out, "reconciled_jobs:");
+    for entry in summary.reconciled_jobs.as_slice() {
+        let _ = writeln!(
+            out,
+            "  - original_job={} replacement_job={} evidence_event={}",
+            entry.original_job.as_u64(),
+            entry.replacement_job.as_u64(),
+            entry.evidence_event,
+        );
+    }
+    let _ = writeln!(out, "remaining_in_doubt: {}", summary.remaining_in_doubt.into_inner());
+    let _ = write!(out, "disposition: {}", summary.disposition.as_str());
     out
 }
 

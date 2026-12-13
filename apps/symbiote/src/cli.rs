@@ -12,6 +12,7 @@ use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{ArgAction, Args, Parser, Subcommand};
 use symbiote_adapter_cli::{CliExecutionMode, CliProviderKind};
 use symbiote_adapter_llm::{EndpointUrl, ModelName};
+use symbiote_kernel::JobId;
 use symbiote_plan::PlanFilter;
 use symbiote_scheduler::Capacity;
 use symbiote_sim::SimSeed;
@@ -69,6 +70,9 @@ pub enum AppCommand {
     /// Inspect a durable `Session` state directory read-only.
     #[verin(wire = "status")]
     Status,
+    /// Reconcile stranded `InDoubt` `Job`s with explicit operator retry evidence.
+    #[verin(wire = "reconcile")]
+    Reconcile,
 }
 
 /// Closed set of supported provider backends for the `run` subcommand.
@@ -196,6 +200,20 @@ pub struct MaxBlockedPolls(usize);
 #[verin::domain(bytes(1..=16_384))]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CliInfoText(String);
+
+/// Validated non-empty operator rationale supplied to `reconcile --evidence` (`1..=1024` printable bytes).
+#[verin::domain(normalize(trim_ascii), bytes(1..=1024), printable_line)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ReconcileEvidence(String);
+
+/// Explicit reconciliation target selection (`--job <ID>` or `--all`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReconcileTarget {
+    /// Reconcile one explicitly named `JobId`.
+    Job(JobId),
+    /// Reconcile every `InDoubt` or orphaned active `Job` in ascending `JobId` order.
+    All,
+}
 
 /// Bounded count of consecutive seeds executed by `dst` (`1..=100_000`).
 #[verin::domain(1..=100_000)]
@@ -335,6 +353,19 @@ pub struct StatusOptions {
     pub format: OutputFormat,
 }
 
+/// Validated options for the `reconcile` subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconcileOptions {
+    /// Durable `Session` state directory to reconcile.
+    pub state_dir: StateDirPath,
+    /// Targeted `Job` or `--all` reconcilable `Job`s.
+    pub target: ReconcileTarget,
+    /// Explicit operator rationale authorizing retry safety evidence.
+    pub evidence: ReconcileEvidence,
+    /// Output formatting mode (`Text` or `Json`).
+    pub format: OutputFormat,
+}
+
 /// Fully parsed, validated CLI invocation ready for dispatch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
@@ -354,6 +385,8 @@ pub enum CliCommand {
     RunPlan(RunPlanOptions),
     /// Inspect a durable `Session` state directory read-only.
     Status(StatusOptions),
+    /// Reconcile stranded `InDoubt` `Job`s with explicit operator retry evidence.
+    Reconcile(ReconcileOptions),
 }
 
 /// Typed fail-closed error returned when CLI arguments violate grammar or bounds.
@@ -460,7 +493,8 @@ pub const fn usage_text() -> &'static str {
         "  schema\n",
         "  run      --provider <agy|codex|openresponses> --goal <TEXT> [--model <NAME>] [--base-url <URL>] [--worker-mode <read-only|workspace-write>] [--max-ticks <1..=10000>] [--json]\n",
         "  run-plan <plan.yaml> [--provider <agy|codex>] [--worker-mode <read-only|workspace-write>] [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=172800>] [--json]\n",
-        "  status   <state-dir> [--json]",
+        "  status    <state-dir> [--json]\n",
+        "  reconcile --state-dir <DIR> (--job <ID> | --all) --evidence <REASON> [--json]",
     )
 }
 
@@ -492,6 +526,8 @@ enum ClapCommand {
     RunPlan(ClapRunPlanArgs),
     /// Inspect a durable `Session` state directory read-only.
     Status(ClapStatusArgs),
+    /// Reconcile stranded `InDoubt` `Job`s with explicit operator retry evidence.
+    Reconcile(ClapReconcileArgs),
 }
 
 #[derive(Args, Debug)]
@@ -590,9 +626,28 @@ struct ClapRunPlanArgs {
 
 #[derive(Args, Debug)]
 struct ClapStatusArgs {
-    /// Durable Session state directory to inspect read-only.
+    /// Durable `Session` state directory to inspect read-only.
     #[arg(value_name = "state-dir", value_parser = parse_state_dir_value)]
     state_dir: StateDirPath,
+    /// Emit pretty-printed JSON output.
+    #[arg(long, action = ArgAction::SetTrue)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct ClapReconcileArgs {
+    /// Durable `Session` state directory to reconcile.
+    #[arg(long = "state-dir", required = true, value_parser = parse_state_dir_value)]
+    state_dir: StateDirPath,
+    /// Reconcile one specific `JobId` (`1..=u64::MAX`).
+    #[arg(long, value_parser = parse_job_id_value)]
+    job: Option<JobId>,
+    /// Reconcile every `InDoubt` or orphaned active `Job` in ascending `JobId` order.
+    #[arg(long, action = ArgAction::SetTrue)]
+    all: bool,
+    /// Explicit operator rationale confirming external worker non-ownership.
+    #[arg(long, required = true, value_parser = parse_reconcile_evidence_value)]
+    evidence: ReconcileEvidence,
     /// Emit pretty-printed JSON output.
     #[arg(long, action = ArgAction::SetTrue)]
     json: bool,
@@ -667,6 +722,15 @@ fn parse_max_blocked_polls_clap(raw: &str) -> Result<MaxBlockedPolls, String> {
     MaxBlockedPolls::try_new(parsed).map_err(|err| err.to_string())
 }
 
+fn parse_job_id_value(raw: &str) -> Result<JobId, String> {
+    let parsed = raw.parse::<u64>().map_err(|err| err.to_string())?;
+    JobId::try_new(parsed).map_err(|err| err.to_string())
+}
+
+fn parse_reconcile_evidence_value(raw: &str) -> Result<ReconcileEvidence, String> {
+    ReconcileEvidence::try_new(raw.to_owned()).map_err(|err| err.to_string())
+}
+
 fn matched_secret_flag_bytes(arg: &[u8]) -> Option<&'static str> {
     const SECRET_FLAGS: [(&[u8], &str); 4] = [
         (b"--api-key", "--api-key"),
@@ -705,6 +769,9 @@ fn canonical_flag_name(raw: &str) -> &'static str {
         "--dry-run" => "--dry-run",
         "--poll-ms" => "--poll-ms",
         "--max-blocked-polls" => "--max-blocked-polls",
+        "--job" => "--job",
+        "--all" => "--all",
+        "--evidence" => "--evidence",
         "<plan.yaml>" => "<plan.yaml>",
         "<state-dir>" => "<state-dir>",
         _ => "<argument>",
@@ -739,6 +806,8 @@ fn value_taking_flag_name(token: &str) -> Option<&'static str> {
         "--state-dir" => Some("--state-dir"),
         "--poll-ms" => Some("--poll-ms"),
         "--max-blocked-polls" => Some("--max-blocked-polls"),
+        "--job" => Some("--job"),
+        "--evidence" => Some("--evidence"),
         _ => None,
     }
 }
@@ -932,52 +1001,61 @@ where
                 format: if args.json { OutputFormat::Json } else { OutputFormat::Text },
             }))
         }
-        ClapCommand::RunPlan(args) => {
-            let resume = if args.resume { ResumeMode::Resume } else { ResumeMode::Fresh };
-            let execution_mode =
-                if args.dry_run { ExecutionMode::DryRun } else { ExecutionMode::Execute };
-            if resume == ResumeMode::Resume && execution_mode == ExecutionMode::DryRun {
-                return Err(CliParseError::ConflictingFlags {
-                    first: "--resume",
-                    second: "--dry-run",
-                });
-            }
-            if execution_mode == ExecutionMode::DryRun && args.state_dir.is_some() {
-                return Err(CliParseError::ConflictingFlags {
-                    first: "--dry-run",
-                    second: "--state-dir",
-                });
-            }
-            if resume == ResumeMode::Resume && args.state_dir.is_none() {
-                return Err(CliParseError::MissingRequiredFlag("--state-dir"));
-            }
-            Ok(CliCommand::RunPlan(RunPlanOptions {
-                plan_path: args.plan_path,
-                provider: args.provider.unwrap_or(CliProviderChoice::Agy),
-                worker_mode: args.worker_mode.unwrap_or(CliExecutionMode::ReadOnly),
-                model: args.model,
-                capacity: args.capacity.unwrap_or(Capacity::const_new::<DEFAULT_PLAN_CAPACITY>()),
-                filter: args.filter.unwrap_or(PlanFilterMode::Runnable),
-                state_dir: args.state_dir,
-                resume,
-                execution_mode,
-                max_ticks: args
-                    .max_ticks
-                    .unwrap_or(MaxTicks::const_new::<DEFAULT_PLAN_MAX_TICKS>()),
-                poll_ms: args
-                    .poll_ms
-                    .unwrap_or(PollIntervalMs::const_new::<DEFAULT_POLL_INTERVAL_MS>()),
-                max_blocked_polls: args
-                    .max_blocked_polls
-                    .unwrap_or(MaxBlockedPolls::const_new::<DEFAULT_MAX_BLOCKED_POLLS>()),
-                format: if args.json { OutputFormat::Json } else { OutputFormat::Text },
-            }))
-        }
+        ClapCommand::RunPlan(args) => build_run_plan_options(args).map(CliCommand::RunPlan),
         ClapCommand::Status(args) => Ok(CliCommand::Status(StatusOptions {
             state_dir: args.state_dir,
             format: if args.json { OutputFormat::Json } else { OutputFormat::Text },
         })),
+        ClapCommand::Reconcile(args) => build_reconcile_options(args).map(CliCommand::Reconcile),
     }
+}
+
+fn build_run_plan_options(args: ClapRunPlanArgs) -> Result<RunPlanOptions, CliParseError> {
+    let resume = if args.resume { ResumeMode::Resume } else { ResumeMode::Fresh };
+    let execution_mode = if args.dry_run { ExecutionMode::DryRun } else { ExecutionMode::Execute };
+    if resume == ResumeMode::Resume && execution_mode == ExecutionMode::DryRun {
+        return Err(CliParseError::ConflictingFlags { first: "--resume", second: "--dry-run" });
+    }
+    if execution_mode == ExecutionMode::DryRun && args.state_dir.is_some() {
+        return Err(CliParseError::ConflictingFlags { first: "--dry-run", second: "--state-dir" });
+    }
+    if resume == ResumeMode::Resume && args.state_dir.is_none() {
+        return Err(CliParseError::MissingRequiredFlag("--state-dir"));
+    }
+    Ok(RunPlanOptions {
+        plan_path: args.plan_path,
+        provider: args.provider.unwrap_or(CliProviderChoice::Agy),
+        worker_mode: args.worker_mode.unwrap_or(CliExecutionMode::ReadOnly),
+        model: args.model,
+        capacity: args.capacity.unwrap_or(Capacity::const_new::<DEFAULT_PLAN_CAPACITY>()),
+        filter: args.filter.unwrap_or(PlanFilterMode::Runnable),
+        state_dir: args.state_dir,
+        resume,
+        execution_mode,
+        max_ticks: args.max_ticks.unwrap_or(MaxTicks::const_new::<DEFAULT_PLAN_MAX_TICKS>()),
+        poll_ms: args.poll_ms.unwrap_or(PollIntervalMs::const_new::<DEFAULT_POLL_INTERVAL_MS>()),
+        max_blocked_polls: args
+            .max_blocked_polls
+            .unwrap_or(MaxBlockedPolls::const_new::<DEFAULT_MAX_BLOCKED_POLLS>()),
+        format: if args.json { OutputFormat::Json } else { OutputFormat::Text },
+    })
+}
+
+fn build_reconcile_options(args: ClapReconcileArgs) -> Result<ReconcileOptions, CliParseError> {
+    let target = match (args.job, args.all) {
+        (Some(job_id), false) => ReconcileTarget::Job(job_id),
+        (None, true) => ReconcileTarget::All,
+        (None, false) => return Err(CliParseError::MissingRequiredFlag("--job or --all")),
+        (Some(_), true) => {
+            return Err(CliParseError::ConflictingFlags { first: "--job", second: "--all" });
+        }
+    };
+    Ok(ReconcileOptions {
+        state_dir: args.state_dir,
+        target,
+        evidence: args.evidence,
+        format: if args.json { OutputFormat::Json } else { OutputFormat::Text },
+    })
 }
 
 /// Parse UTF-8 command-line arguments (excluding `argv[0]`) into a validated [`CliCommand`].
@@ -1011,9 +1089,9 @@ mod tests {
         DEFAULT_MAX_BLOCKED_POLLS, DEFAULT_MAX_TICKS, DEFAULT_PLAN_CAPACITY,
         DEFAULT_PLAN_MAX_TICKS, DEFAULT_POLL_INTERVAL_MS, DEFAULT_SEED, DemoMode, DemoOptions,
         DstOptions, ExecutionMode, GoalText, MAX_BLOCKED_POLLS, MaxBlockedPolls, MaxTicks,
-        OutputFormat, PlanFilterMode, PlanPath, PollIntervalMs, ProviderChoice, ResumeMode,
-        RunOptions, RunPlanOptions, SeedCount, StateDirPath, StatusOptions, parse_cli_args,
-        parse_cli_args_os, usage_text,
+        OutputFormat, PlanFilterMode, PlanPath, PollIntervalMs, ProviderChoice, ReconcileEvidence,
+        ReconcileOptions, ReconcileTarget, ResumeMode, RunOptions, RunPlanOptions, SeedCount,
+        StateDirPath, StatusOptions, parse_cli_args, parse_cli_args_os, usage_text,
     };
 
     mod output_format_and_demo_mode {
@@ -1055,6 +1133,7 @@ mod tests {
                     AppCommand::Run,
                     AppCommand::RunPlan,
                     AppCommand::Status,
+                    AppCommand::Reconcile,
                 ]
             );
             for (idx, &cmd) in AppCommand::members().iter().enumerate() {
@@ -1066,7 +1145,7 @@ mod tests {
                 assert_eq!(AppCommand::from_str(cmd.as_str()), Ok(cmd));
                 assert_eq!(cmd.to_string(), cmd.as_str());
             }
-            assert_eq!(AppCommand::verus_from_index(6), None);
+            assert_eq!(AppCommand::verus_from_index(7), None);
             assert_eq!(AppCommand::verus_parse_bytes(b"unknown"), None);
             assert!(AppCommand::parse("unknown").is_err());
             assert!(AppCommand::from_str("unknown").is_err());
@@ -1935,6 +2014,79 @@ mod tests {
                 let res_utf8 = parse_cli_args_os([OsString::from("status"), bad_non_secret]);
                 assert_eq!(res_utf8, Err(CliParseError::InvalidUtf8Argument));
             }
+        }
+
+        #[test]
+        fn parses_and_validates_reconcile_args() {
+            let checked = StateDirPath::from_str(".symbiote/s1")
+                .ok()
+                .zip(ReconcileEvidence::from_str("worker process dead").ok())
+                .map(|(dir, ev)| {
+                    assert_eq!(
+                        parse_cli_args([
+                            "reconcile",
+                            "--state-dir",
+                            ".symbiote/s1",
+                            "--all",
+                            "--evidence",
+                            "worker process dead",
+                            "--json",
+                        ]),
+                        Ok(CliCommand::Reconcile(ReconcileOptions {
+                            state_dir: dir.clone(),
+                            target: ReconcileTarget::All,
+                            evidence: ev.clone(),
+                            format: OutputFormat::Json,
+                        }))
+                    );
+                    assert_eq!(
+                        parse_cli_args([
+                            "reconcile",
+                            "--state-dir",
+                            ".symbiote/s1",
+                            "--job",
+                            "7",
+                            "--evidence",
+                            "worker process dead",
+                        ]),
+                        Ok(CliCommand::Reconcile(ReconcileOptions {
+                            state_dir: dir,
+                            target: ReconcileTarget::Job(symbiote_kernel::JobId::const_new::<7>()),
+                            evidence: ev,
+                            format: OutputFormat::Text,
+                        }))
+                    );
+                });
+            assert_eq!(checked, Some(()));
+            assert_eq!(
+                parse_cli_args([
+                    "reconcile",
+                    "--state-dir",
+                    ".symbiote/s1",
+                    "--job",
+                    "1",
+                    "--all",
+                    "--evidence",
+                    "dead",
+                ]),
+                Err(CliParseError::ConflictingFlags { first: "--job", second: "--all" })
+            );
+            assert_eq!(
+                parse_cli_args(["reconcile", "--state-dir", ".symbiote/s1", "--evidence", "dead",]),
+                Err(CliParseError::MissingRequiredFlag("--job or --all"))
+            );
+            assert!(matches!(
+                parse_cli_args([
+                    "reconcile",
+                    "--state-dir",
+                    ".symbiote/s1",
+                    "--job",
+                    "0",
+                    "--evidence",
+                    "dead",
+                ]),
+                Err(CliParseError::InvalidFlagValue { flag: "--job", .. })
+            ));
         }
     }
 }

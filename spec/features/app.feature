@@ -139,3 +139,12 @@ Feature: Symbiote thin composition root CLI binary
       When a PlanTask fails with a non-zero exit code or schema validation rejection
       Then the live job_failed NDJSON line includes reason, failure_class, diagnostic, and exit_code
       And operators can identify the exact failure cause without inspecting raw EventLog files
+
+  Rule: The reconcile subcommand unstrands in-doubt Sessions with explicit operator evidence
+
+    @APP-16
+    Scenario: Reconciling a mid-flight budget-interrupted Session with torn log tail unstrands InDoubt Jobs and resumes cleanly
+      Given a durable run-plan Session interrupted mid-flight so --resume halts with JobsInDoubt and status reports in_doubt
+      When a crash also leaves an incomplete trailing line in event_log.jsonl and the operator runs symbiote reconcile --state-dir <DIR> --all --evidence <REASON>
+      Then symbiote reconcile auto-truncates the torn trailing line, records explicit RetrySafetyEvidence, and queues replacement Jobs
+      And symbiote status transitions from in_doubt to active and run-plan --resume completes the Session to Completed

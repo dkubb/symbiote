@@ -1,0 +1,643 @@
+//! Explicit operator reconciliation for stranded `InDoubt` `Job`s (`symbiote reconcile`).
+//!
+//! Pre-validates the durable state directory strictly read-only before opening
+//! writable logs or acquiring exclusive locks, verifies that no live worker
+//! owns the targeted `Job`s, marks orphaned `Submitted`/`Running` `Job`s
+//! `InDoubt` if needed, records explicit-policy [`RetrySafetyEvidence`], and
+//! issues [`Coordinator::retry_job`] so the `Session` can resume cleanly.
+
+use core::ops::Deref;
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use symbiote_atlas::InMemoryPatternCatalog;
+use symbiote_event_log::{Accepted, EventId};
+use symbiote_kernel::{
+    ExecutionState, ExecutionView, Fact, JobId, JobPhase, RetrySafetyEvidence, RetryWitnessId,
+    SessionId,
+};
+use symbiote_runtime::{
+    Coordinator, DeterministicEnv, DispatchedJob, FileContextLog, RuntimeError, SessionBinding,
+    SessionPersistence, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
+    WorkerSessionError,
+};
+use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
+
+use crate::cli::{ReconcileEvidence, ReconcileOptions, ReconcileTarget, StateDirPath};
+use crate::plan_runner::BoundedListError;
+use crate::session::{AppError, EventCount, checked_event_count};
+use crate::status::{MAX_STATUS_JOBS, StatusDisposition, inspect_session_status};
+
+/// One reconciled `Job` transition emitted by [`reconcile_session_jobs`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ReconciledJobEntry {
+    /// Original `InDoubt` (or orphaned `Submitted`/`Running`) `JobId`.
+    pub original_job: JobId,
+    /// Newly queued replacement `JobId` admitted via `Fact::JobRetried`.
+    pub replacement_job: JobId,
+    /// Durable `EventId` of the authorizing `Fact::RetryEvidenceRecorded`.
+    pub evidence_event: EventId,
+}
+
+/// Bounded ascending collection of [`ReconciledJobEntry`] records (`0..=MAX_STATUS_JOBS`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReconciledJobList {
+    items: Vec<ReconciledJobEntry>,
+}
+
+impl ReconciledJobList {
+    /// Validate and wrap reconciled job entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BoundedListError`] if `items.len() > MAX_STATUS_JOBS`.
+    pub fn try_new(items: Vec<ReconciledJobEntry>) -> Result<Self, BoundedListError> {
+        if items.len() > MAX_STATUS_JOBS {
+            return Err(BoundedListError::new(items.len(), MAX_STATUS_JOBS));
+        }
+        Ok(Self { items })
+    }
+
+    /// Borrow the validated [`ReconciledJobEntry`] slice.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[ReconciledJobEntry] {
+        &self.items
+    }
+}
+
+impl Deref for ReconciledJobList {
+    type Target = [ReconciledJobEntry];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
+/// Observable summary returned by [`reconcile_session_jobs`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconcileSummary {
+    /// Reconciled durable `Session` state directory.
+    pub state_dir: StateDirPath,
+    /// Reconciled `SessionId`.
+    pub session_id: SessionId,
+    /// Operator-supplied reconciliation rationale.
+    pub evidence: ReconcileEvidence,
+    /// Ordered list of reconciled `Job` replacements admitted to the log.
+    pub reconciled_jobs: ReconciledJobList,
+    /// Remaining `InDoubt` `Job` count after reconciliation.
+    pub remaining_in_doubt: EventCount,
+    /// Resulting post-reconciliation [`StatusDisposition`].
+    pub disposition: StatusDisposition,
+}
+
+#[derive(Default)]
+struct ReconcileWorker {
+    binding: Option<SessionBinding>,
+}
+
+impl WorkerPort<String> for ReconcileWorker {
+    fn dispatch(&mut self, _job: DispatchedJob<String>) -> Result<(), WorkerError> {
+        Err(WorkerError::DispatchRejected(
+            "reconcile worker never dispatches live subprocesses".to_owned(),
+        ))
+    }
+
+    fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+        None
+    }
+
+    fn send_cancel(&mut self, _job: JobId) {}
+
+    fn job_ownership(&self, _job: JobId) -> WorkerJobOwnership {
+        WorkerJobOwnership::Unknown
+    }
+
+    fn session_binding(&self) -> Option<SessionBinding> {
+        self.binding
+    }
+
+    fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
+        if let Some(existing) = self.binding
+            && existing != binding
+        {
+            return Err(WorkerSessionError::AlreadyBound(existing));
+        }
+        self.binding = Some(binding);
+        Ok(())
+    }
+}
+
+const fn is_reconcilable_phase(phase: JobPhase) -> bool {
+    matches!(phase, JobPhase::InDoubt | JobPhase::Submitted | JobPhase::Running)
+}
+
+fn collect_all_job_ids(accepted: &[Accepted<Fact>]) -> BTreeSet<JobId> {
+    let mut ids = BTreeSet::new();
+    for event in accepted {
+        match event.payload() {
+            Fact::JobCreated { job, .. } => {
+                let _ = ids.insert(*job);
+            }
+            Fact::JobRetried { replacement, .. } => {
+                let _ = ids.insert(*replacement);
+            }
+            _ => {}
+        }
+    }
+    ids
+}
+
+fn select_target_jobs(
+    view: ExecutionView<'_>,
+    target: ReconcileTarget,
+) -> Result<Vec<JobId>, AppError> {
+    match target {
+        ReconcileTarget::Job(job_id) => {
+            let Some(record) = view.job(job_id) else {
+                return Err(AppError::InvalidConfig {
+                    field: "job",
+                    detail: format!("job {} does not exist in this session", job_id.as_u64()),
+                });
+            };
+            if !is_reconcilable_phase(record.phase) {
+                return Err(AppError::InvalidConfig {
+                    field: "job",
+                    detail: format!(
+                        "job {} is in phase `{}` and cannot be reconciled (expected in_doubt, submitted, or running)",
+                        job_id.as_u64(),
+                        record.phase.as_str()
+                    ),
+                });
+            }
+            Ok(vec![job_id])
+        }
+        ReconcileTarget::All => {
+            let ids: Vec<JobId> = collect_all_job_ids(view.event_log().accepted())
+                .into_iter()
+                .filter(|&job_id| {
+                    view.job(job_id).is_some_and(|record| is_reconcilable_phase(record.phase))
+                })
+                .collect();
+            if ids.is_empty() {
+                return Err(AppError::InvalidConfig {
+                    field: "state_dir",
+                    detail: "no in-doubt or orphaned active jobs require reconciliation".to_owned(),
+                });
+            }
+            Ok(ids)
+        }
+    }
+}
+
+fn derive_retry_witness_id(
+    session_id: SessionId,
+    job_id: JobId,
+    evidence: &ReconcileEvidence,
+) -> RetryWitnessId {
+    // Deterministic 64-bit FNV-1a digest over (session_id, job_id, evidence),
+    // mapped into 1..=u64::MAX so RetryWitnessId is always valid and non-zero.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in session_id.as_u64().to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    for byte in job_id.as_u64().to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    for &byte in evidence.as_str().as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let raw = if hash == 0 { 1 } else { hash };
+    RetryWitnessId::try_new(raw).unwrap_or(RetryWitnessId::const_new::<1>())
+}
+
+fn find_recorded_evidence_event(view: ExecutionView<'_>, job_id: JobId) -> Option<EventId> {
+    view.event_log().accepted().iter().find_map(|event| {
+        if let Fact::RetryEvidenceRecorded { job, .. } = event.payload()
+            && *job == job_id
+        {
+            Some(event.id())
+        } else {
+            None
+        }
+    })
+}
+
+fn validate_reconcile_readonly(options: &ReconcileOptions) -> Result<(), AppError> {
+    let dir = Path::new(options.state_dir.as_str());
+    if !dir.is_dir() {
+        return Err(AppError::InvalidConfig {
+            field: "state_dir",
+            detail: format!(
+                "cannot reconcile missing state directory `{}`",
+                options.state_dir.as_str()
+            ),
+        });
+    }
+    let readonly = SessionPersistence::open_readonly(dir).map_err(RuntimeError::Store)?;
+    if !readonly.event_log_path().is_file() {
+        return Err(AppError::InvalidConfig {
+            field: "state_dir",
+            detail: format!(
+                "cannot reconcile empty state directory `{}` with zero persisted events",
+                options.state_dir.as_str()
+            ),
+        });
+    }
+    let snapshot = readonly.load_readonly_event_log_snapshot().map_err(RuntimeError::Store)?;
+    if snapshot.is_empty() {
+        return Err(AppError::InvalidConfig {
+            field: "state_dir",
+            detail: format!(
+                "cannot reconcile empty state directory `{}` with zero persisted events",
+                options.state_dir.as_str()
+            ),
+        });
+    }
+    let mut state = ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel)?;
+    for &rejected_id in &snapshot.rejected {
+        if state.restore_rejected(rejected_id).is_err() {
+            return Err(AppError::Runtime(RuntimeError::SnapshotConflict(rejected_id)));
+        }
+    }
+    if state.view().session_id().is_none() {
+        return Err(AppError::InvalidConfig {
+            field: "state_dir",
+            detail: "cannot reconcile unstarted session without SessionStarted fact".to_owned(),
+        });
+    }
+    let contexts = FileContextLog::<String>::load_readonly(dir).map_err(RuntimeError::Store)?;
+    drop(
+        ExecutionState::replay_with_contexts(&snapshot.accepted, &contexts)
+            .map_err(RuntimeError::Kernel)?,
+    );
+    drop(select_target_jobs(state.view(), options.target)?);
+    Ok(())
+}
+
+/// Reconcile targeted `InDoubt` (or orphaned `Submitted`/`Running`) `Job`s in
+/// a durable `Session` state directory by recording explicit-policy retry
+/// evidence and admitting replacement `Job`s via [`Coordinator::retry_job`].
+///
+/// Pre-validates read-only before opening any writable file so refused calls
+/// leave `state_dir` byte-for-byte unchanged.
+///
+/// # Errors
+///
+/// Returns [`AppError`] if `state_dir` is missing, empty, unstarted, corrupt,
+/// locked by an active writer, or has no matching reconcilable `Job`s.
+pub fn reconcile_session_jobs(options: &ReconcileOptions) -> Result<ReconcileSummary, AppError> {
+    validate_reconcile_readonly(options)?;
+
+    let persistence =
+        SessionPersistence::open(options.state_dir.as_str()).map_err(RuntimeError::Store)?;
+    let store = persistence.open_event_log().map_err(RuntimeError::Store)?;
+    let (context_log, contexts) =
+        persistence.open_context_log::<String>().map_err(RuntimeError::Store)?;
+    let mut coord = Coordinator::recover_with_context_sink(
+        store,
+        InMemoryPatternCatalog::<symbiote_kernel::CapabilityId, symbiote_petri::GuardTag>::new(),
+        ReconcileWorker::default(),
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+        contexts,
+        context_log,
+    )?;
+
+    let Some(session_id) = coord.view().session_id() else {
+        return Err(AppError::InvalidConfig {
+            field: "state_dir",
+            detail: "cannot reconcile unstarted session without SessionStarted fact".to_owned(),
+        });
+    };
+    let targets = select_target_jobs(coord.view(), options.target)?;
+    let mut reconciled = Vec::with_capacity(targets.len());
+
+    for job_id in targets {
+        if coord.worker().job_ownership(job_id).is_owned() {
+            return Err(AppError::Runtime(RuntimeError::WorkerStillOwnsJob(job_id)));
+        }
+        if coord
+            .view()
+            .job(job_id)
+            .is_some_and(|rec| matches!(rec.phase, JobPhase::Submitted | JobPhase::Running))
+        {
+            drop(coord.mark_in_doubt(job_id)?);
+        }
+        let evidence_event =
+            if let Some(existing_id) = find_recorded_evidence_event(coord.view(), job_id) {
+                existing_id
+            } else {
+                let witness = derive_retry_witness_id(session_id, job_id, &options.evidence);
+                let safety = RetrySafetyEvidence::explicit_policy(witness);
+                coord.record_retry_evidence(job_id, safety)?.id()
+            };
+        let retried = coord.retry_job(job_id, evidence_event)?;
+        let replacement_job = match retried.payload() {
+            Fact::JobRetried { replacement, .. } => *replacement,
+            _ => {
+                return Err(AppError::InvalidConfig {
+                    field: "job",
+                    detail: format!(
+                        "unexpected fact admitted when retrying job {}",
+                        job_id.as_u64()
+                    ),
+                });
+            }
+        };
+        reconciled.push(ReconciledJobEntry {
+            original_job: job_id,
+            replacement_job,
+            evidence_event,
+        });
+    }
+
+    drop(coord);
+
+    let post_status = inspect_session_status(&options.state_dir)?;
+    let remaining_count =
+        post_status.jobs.iter().filter(|job| job.phase == JobPhase::InDoubt).count();
+    let reconciled_jobs = ReconciledJobList::try_new(reconciled).map_err(|err| {
+        AppError::InvalidConfig { field: "reconciled_jobs", detail: err.to_string() }
+    })?;
+    Ok(ReconcileSummary {
+        state_dir: options.state_dir.clone(),
+        session_id,
+        evidence: options.evidence.clone(),
+        reconciled_jobs,
+        remaining_in_doubt: checked_event_count("remaining_in_doubt", remaining_count)?,
+        disposition: post_status.disposition,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use core::str::FromStr;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use symbiote_atlas::InMemoryPatternCatalog;
+    use symbiote_context::Context;
+    use symbiote_kernel::{CapabilityId, JobId, SessionId};
+    use symbiote_petri::{
+        GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
+    };
+    use symbiote_runtime::{Coordinator, DeterministicEnv, SessionPersistence, WorkerPort as _};
+    use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
+
+    use super::{
+        ReconcileWorker, ReconciledJobList, derive_retry_witness_id, reconcile_session_jobs,
+    };
+    use crate::cli::{
+        OutputFormat, ReconcileEvidence, ReconcileOptions, ReconcileTarget, StateDirPath,
+    };
+    use crate::session::AppError;
+    use crate::status::{StatusDisposition, inspect_session_status};
+
+    static RECONCILE_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempReconcileDir {
+        path: PathBuf,
+    }
+
+    impl TempReconcileDir {
+        fn new(label: &str) -> io::Result<Self> {
+            let base = std::env::temp_dir();
+            let pid = std::process::id();
+            for _ in 0..64 {
+                let seq = RECONCILE_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let path = base.join(format!("symbiote-reconcile-{label}-{pid}-{seq}"));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Ok(Self { path }),
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(io::Error::new(io::ErrorKind::AlreadyExists, "failed to allocate temp dir"))
+        }
+
+        fn state_dir(&self) -> Option<StateDirPath> {
+            StateDirPath::try_new(self.path.to_str()?.to_owned()).ok()
+        }
+    }
+
+    impl Drop for TempReconcileDir {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.path));
+        }
+    }
+
+    fn snapshot_dir(dir: &Path) -> Option<BTreeMap<String, Vec<u8>>> {
+        let mut out = BTreeMap::new();
+        for entry in fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let bytes = fs::read(entry.path()).ok()?;
+            out.insert(name, bytes);
+        }
+        Some(out)
+    }
+
+    fn two_parallel_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+        let p1 = PlaceId::const_new::<1>();
+        let p2 = PlaceId::const_new::<2>();
+        let p3 = PlaceId::const_new::<3>();
+        let p4 = PlaceId::const_new::<4>();
+        let p5 = PlaceId::const_new::<5>();
+        let t_fork = Transition::try_atomic(
+            TransitionId::const_new::<1>(),
+            vec![InputPort::dependency(p1, None)],
+            vec![p2, p3],
+            CapabilityId::const_new::<1>(),
+        )
+        .ok()?;
+        let t_a = Transition::try_atomic(
+            TransitionId::const_new::<2>(),
+            vec![InputPort::dependency(p2, None)],
+            vec![p4],
+            CapabilityId::const_new::<2>(),
+        )
+        .ok()?;
+        let t_b = Transition::try_atomic(
+            TransitionId::const_new::<3>(),
+            vec![InputPort::dependency(p3, None)],
+            vec![p5],
+            CapabilityId::const_new::<3>(),
+        )
+        .ok()?;
+        let t_join = Transition::try_atomic(
+            TransitionId::const_new::<4>(),
+            vec![InputPort::dependency(p4, None), InputPort::dependency(p5, None)],
+            vec![PlaceId::const_new::<6>()],
+            CapabilityId::const_new::<4>(),
+        )
+        .ok()?;
+        let p6 = PlaceId::const_new::<6>();
+        WorkflowNet::try_new(
+            PetriNet::try_new(vec![p1, p2, p3, p4, p5, p6], vec![t_fork, t_a, t_b, t_join]).ok()?,
+            p1,
+            p6,
+            Vec::new(),
+        )
+        .ok()
+    }
+
+    #[derive(Default)]
+    struct ScriptedWorker {
+        reports: std::collections::VecDeque<symbiote_runtime::WorkerReport<String>>,
+        binding: Option<symbiote_runtime::SessionBinding>,
+    }
+
+    impl symbiote_runtime::WorkerPort<String> for ScriptedWorker {
+        fn dispatch(
+            &mut self,
+            _job: symbiote_runtime::DispatchedJob<String>,
+        ) -> Result<(), symbiote_runtime::WorkerError> {
+            Ok(())
+        }
+
+        fn poll_report(&mut self) -> Option<symbiote_runtime::WorkerReport<String>> {
+            self.reports.pop_front()
+        }
+
+        fn send_cancel(&mut self, _job: JobId) {}
+
+        fn session_binding(&self) -> Option<symbiote_runtime::SessionBinding> {
+            self.binding
+        }
+
+        fn bind_session(
+            &mut self,
+            binding: symbiote_runtime::SessionBinding,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            self.binding = Some(binding);
+            Ok(())
+        }
+    }
+
+    fn seed_two_in_doubt_jobs(state_dir: &StateDirPath) -> Option<()> {
+        let persistence = SessionPersistence::open(state_dir.as_str()).ok()?;
+        let store = persistence.open_event_log().ok()?;
+        let (context_log, contexts) = persistence.open_context_log::<String>().ok()?;
+        let wf = two_parallel_workflow()?;
+        let tag = GuardTag::const_new::<1>();
+
+        let mut coord = Coordinator::with_context_sink(
+            store,
+            InMemoryPatternCatalog::new(),
+            ScriptedWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+            contexts,
+            context_log,
+        );
+        drop(
+            coord
+                .start_session(
+                    SessionId::const_new::<1>(),
+                    wf,
+                    Context::try_new(vec!["root".to_owned()]).ok()?,
+                    tag,
+                )
+                .ok()?,
+        );
+        drop(coord.tick().ok()?);
+        drop(coord.tick().ok()?);
+        let j1 = JobId::const_new::<1>();
+        coord.worker_mut().reports.push_back(symbiote_runtime::WorkerReport::Started { job: j1 });
+        coord.worker_mut().reports.push_back(symbiote_runtime::WorkerReport::Succeeded {
+            job: j1,
+            outcome: tag,
+            context_delta: vec!["forked".to_owned()],
+            expansion: None,
+        });
+        for _ in 0..6 {
+            drop(coord.tick().ok()?);
+        }
+        drop(coord.mark_in_doubt(JobId::const_new::<2>()).ok()?);
+        drop(coord.mark_in_doubt(JobId::const_new::<3>()).ok()?);
+        Some(())
+    }
+
+    #[test]
+    fn reconciles_single_job_and_all_jobs_and_rejects_unreconcilable_without_mutation() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempReconcileDir::new("single-and-all").ok()?;
+            let state_dir = tmp.state_dir()?;
+            seed_two_in_doubt_jobs(&state_dir)?;
+            let j1 = JobId::const_new::<1>();
+
+            assert_eq!(
+                inspect_session_status(&state_dir).ok()?.disposition,
+                StatusDisposition::InDoubt
+            );
+
+            // Refusing reconcile on already-succeeded job 1 leaves state_dir byte-for-byte unchanged.
+            let before_refusal = snapshot_dir(&tmp.path)?;
+            let ev = ReconcileEvidence::from_str("verified worker exited").ok()?;
+            let bad_job = reconcile_session_jobs(&ReconcileOptions {
+                state_dir: state_dir.clone(),
+                target: ReconcileTarget::Job(j1),
+                evidence: ev.clone(),
+                format: OutputFormat::Json,
+            });
+            assert!(matches!(bad_job, Err(AppError::InvalidConfig { field: "job", .. })));
+            assert_eq!(snapshot_dir(&tmp.path)?, before_refusal);
+
+            // Reconcile only job 2: replacement job queued, job 3 still InDoubt.
+            let one = reconcile_session_jobs(&ReconcileOptions {
+                state_dir: state_dir.clone(),
+                target: ReconcileTarget::Job(JobId::const_new::<2>()),
+                evidence: ev.clone(),
+                format: OutputFormat::Json,
+            })
+            .ok()?;
+            assert_eq!(one.reconciled_jobs.len(), 1);
+            assert_eq!(one.reconciled_jobs[0].original_job, JobId::const_new::<2>());
+            assert_eq!(one.remaining_in_doubt.into_inner(), 1);
+
+            // Reconcile --all clears remaining job 3.
+            let rest = reconcile_session_jobs(&ReconcileOptions {
+                state_dir: state_dir.clone(),
+                target: ReconcileTarget::All,
+                evidence: ev.clone(),
+                format: OutputFormat::Text,
+            })
+            .ok()?;
+            assert_eq!(rest.reconciled_jobs.len(), 1);
+            assert_eq!(rest.reconciled_jobs[0].original_job, JobId::const_new::<3>());
+            assert_eq!(rest.remaining_in_doubt.into_inner(), 0);
+            assert_eq!(rest.disposition, StatusDisposition::Active);
+
+            // Calling --all again with zero in-doubt jobs fails closed without mutating files.
+            let after_all = snapshot_dir(&tmp.path)?;
+            assert!(matches!(
+                reconcile_session_jobs(&ReconcileOptions {
+                    state_dir,
+                    target: ReconcileTarget::All,
+                    evidence: ev.clone(),
+                    format: OutputFormat::Text,
+                }),
+                Err(AppError::InvalidConfig { field: "state_dir", .. })
+            ));
+            assert_eq!(snapshot_dir(&tmp.path)?, after_all);
+
+            // Witness derivation is deterministic and non-zero; list bounds enforced.
+            let w1 = derive_retry_witness_id(SessionId::const_new::<1>(), j1, &ev);
+            let w2 = derive_retry_witness_id(SessionId::const_new::<1>(), j1, &ev);
+            assert_eq!(w1, w2);
+            assert!(ReconciledJobList::try_new(Vec::new()).is_ok());
+            let mut rw = ReconcileWorker::default();
+            assert!(rw.poll_report().is_none());
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}

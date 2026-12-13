@@ -1778,3 +1778,144 @@ fn app_15_run_plan_progress_ndjson_surfaces_job_failed_diagnostics() {
     })();
     assert_eq!(checked, Some(()));
 }
+
+struct NeverCompletingHandle;
+
+impl symbiote_adapter_cli::SpawnedProcess for NeverCompletingHandle {
+    fn try_wait(&mut self) -> Result<Option<ProcessOutput>, symbiote_adapter_cli::ProcessError> {
+        Ok(None)
+    }
+
+    fn kill(&mut self) -> Result<(), symbiote_adapter_cli::ProcessError> {
+        Ok(())
+    }
+}
+
+struct NeverCompletingSpawner;
+
+impl symbiote_adapter_cli::ProcessSpawner for NeverCompletingSpawner {
+    type Handle = NeverCompletingHandle;
+
+    fn spawn(
+        &mut self,
+        _spec: &symbiote_adapter_cli::CommandSpec,
+    ) -> Result<Self::Handle, symbiote_adapter_cli::ProcessError> {
+        Ok(NeverCompletingHandle)
+    }
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-16`, BUG-014, BUG-015, BUG-027).
+#[test]
+fn app_16_reconcile_unstrands_in_doubt_session_and_resumes_to_completion() {
+    use std::io::Write as _;
+
+    let checked = (|| -> Option<()> {
+        let tmp = ScenarioTempDir::new("app-16-reconcile").ok()?;
+        let plan_file = tmp.0.join("plan.yaml");
+        let state_path = tmp.0.join("state");
+        fs::write(
+            &plan_file,
+            "tasks:\n- id: T-ONLY\n  title: Reconcile target\n  status: pending\n",
+        )
+        .ok()?;
+        let plan_path = PlanPath::from_str(plan_file.to_str()?).ok()?;
+        let state_dir = StateDirPath::from_str(state_path.to_str()?).ok()?;
+
+        // 1. Interrupt run-plan mid-flight with a slow spawner + tiny max_ticks = 2.
+        let mut opts = RunPlanOptions {
+            plan_path,
+            provider: CliProviderChoice::Agy,
+            worker_mode: CliExecutionMode::ReadOnly,
+            model: None,
+            capacity: Capacity::const_new::<1>(),
+            filter: PlanFilterMode::Runnable,
+            state_dir: Some(state_dir.clone()),
+            resume: ResumeMode::Fresh,
+            execution_mode: ExecutionMode::Execute,
+            max_ticks: MaxTicks::const_new::<2>(),
+            poll_ms: PollIntervalMs::const_new::<1>(),
+            max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
+            format: OutputFormat::Json,
+        };
+        assert_eq!(
+            execute_plan_with_spawner(&opts, NeverCompletingSpawner, |_| {}, |_| {}),
+            Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<2>() })
+        );
+
+        // 2. Resuming before reconcile marks the orphaned job InDoubt and halts with JobsInDoubt (exit code 4).
+        opts.resume = ResumeMode::Resume;
+        opts.max_ticks = MaxTicks::const_new::<32>();
+        let resumed_err = execute_plan_with_spawner(
+            &opts,
+            ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+            |_| {},
+            |_| {},
+        );
+        assert!(matches!(resumed_err, Err(AppError::JobsInDoubt(_))));
+        if let Err(ref err) = resumed_err {
+            assert_eq!(err.exit_code(), symbiote::EXIT_CODE_IN_DOUBT);
+        }
+
+        // Live binary `symbiote run-plan --resume` also exits with code 4 on stranded InDoubt state.
+        let bin = env!("CARGO_BIN_EXE_symbiote");
+        let bin_resume = Command::new(bin)
+            .args(["run-plan", plan_file.to_str()?, "--state-dir", state_dir.as_str(), "--resume"])
+            .output()
+            .ok()?;
+        assert_eq!(bin_resume.status.code(), Some(4));
+
+        // 3. `symbiote status` accurately reports `in_doubt` (BUG-015) and detects a torn trailing line (BUG-027).
+        let mut ev_file =
+            fs::OpenOptions::new().append(true).open(state_path.join("event_log.jsonl")).ok()?;
+        ev_file.write_all(b"{\"kind\":\"accepted\",\"truncated_tail").ok()?;
+        drop(ev_file);
+
+        let before_reconcile = inspect_session_status(&state_dir).ok()?;
+        assert_eq!(before_reconcile.disposition, StatusDisposition::InDoubt);
+        assert_eq!(
+            before_reconcile.event_log_tail_health,
+            symbiote::LogTailHealth::TornTrailingLine
+        );
+
+        // 4. `symbiote reconcile --state-dir <DIR> --all --evidence "..." --json` via live binary
+        //    auto-truncates the torn line, records RetrySafetyEvidence, and queues a replacement Job!
+        let rec_out = Command::new(bin)
+            .args([
+                "reconcile",
+                "--state-dir",
+                state_dir.as_str(),
+                "--all",
+                "--evidence",
+                "verified worker process terminated",
+                "--json",
+            ])
+            .output()
+            .ok()?;
+        assert_eq!(rec_out.status.code(), Some(0));
+        let rec_json: Value = serde_json::from_slice(&rec_out.stdout).ok()?;
+        assert_eq!(rec_json["remaining_in_doubt"], 0);
+        assert_eq!(rec_json["disposition"], "active");
+        assert_eq!(rec_json["reconciled_jobs"].as_array().map(Vec::len), Some(1));
+
+        let after_reconcile = inspect_session_status(&state_dir).ok()?;
+        assert_eq!(after_reconcile.disposition, StatusDisposition::Active);
+        assert_eq!(after_reconcile.event_log_tail_health, symbiote::LogTailHealth::Clean);
+
+        // 5. Resuming the reconciled state directory completes the Session to Completed!
+        let mut ok_runner = FakeProcessRunner::new();
+        ok_runner.push_stdout(agy_success_stdout("reconciled-complete"));
+        let completed = execute_plan_with_spawner(
+            &opts,
+            ThreadedProcessSpawner::new(ok_runner),
+            std::thread::sleep,
+            |_| {},
+        );
+        assert!(matches!(completed, Ok(PlanExecutionOutput::Executed(_))));
+        assert_eq!(
+            inspect_session_status(&state_dir).ok()?.disposition,
+            StatusDisposition::Completed
+        );
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
