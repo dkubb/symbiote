@@ -954,7 +954,6 @@ impl<H: SpawnedProcess> ProcessLifecycle<H> {
 enum InFlightCliJob<H> {
     Process(ProcessLifecycle<H>),
     Synthetic(SyntheticOutcome),
-    ImmediateFailure(CliFailureDiagnostic),
 }
 
 /// Non-blocking [`WorkerPort`] adapter executing atomic `Job`s concurrently
@@ -1109,11 +1108,21 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
                             })
                         }
                         Err(err) => {
-                            InFlightCliJob::ImmediateFailure(diagnostic_from_process_error(&err))
+                            let diag = diagnostic_from_process_error(&err);
+                            let reason = diag.reason();
+                            self.failure_diagnostics.record(job.job_id, diag);
+                            self.reports
+                                .push_back(WorkerReport::Failed { job: job.job_id, reason });
+                            return Ok(());
                         }
                     }
                 }
-                Err(diag) => InFlightCliJob::ImmediateFailure(diag),
+                Err(diag) => {
+                    let reason = diag.reason();
+                    self.failure_diagnostics.record(job.job_id, diag);
+                    self.reports.push_back(WorkerReport::Failed { job: job.job_id, reason });
+                    return Ok(());
+                }
             };
 
         self.reports.push_back(WorkerReport::Started { job: job.job_id });
@@ -1154,7 +1163,7 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
         let mut ready_job: Option<JobId> = None;
         for (&job_id, in_flight_job) in &mut self.in_flight {
             let exited = match in_flight_job {
-                InFlightCliJob::Synthetic(_) | InFlightCliJob::ImmediateFailure(_) => true,
+                InFlightCliJob::Synthetic(_) => true,
                 InFlightCliJob::Process(lifecycle) => {
                     lifecycle.poll_step(job_id, self.config.provider)
                 }
@@ -1173,15 +1182,6 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
                 follow_up: None,
                 diagnostic: None,
             },
-            InFlightCliJob::ImmediateFailure(diag) => {
-                let reason = diag.reason();
-                CompletedCliJob {
-                    job_id,
-                    report: WorkerReport::Failed { job: job_id, reason },
-                    follow_up: None,
-                    diagnostic: Some(diag),
-                }
-            }
             InFlightCliJob::Process(ProcessLifecycle::Exited(done)) => *done,
             InFlightCliJob::Process(ProcessLifecycle::Live { .. }) => return None,
         };
@@ -1864,10 +1864,6 @@ mod tests {
                 assert_eq!(conc_port.dispatch(job), Ok(()));
                 assert_eq!(
                     conc_port.poll_report(),
-                    Some(WorkerReport::Started { job: JobId::const_new::<41>() })
-                );
-                assert_eq!(
-                    conc_port.poll_report(),
                     Some(WorkerReport::Failed {
                         job: JobId::const_new::<41>(),
                         reason: FailureKind::ValidationRejected,
@@ -2509,14 +2505,15 @@ mod tests {
                 ConcurrentCliWorkerPort::new(CliProviderConfig::agy(), spawner, Vec::new())
                     .with_task_router(router);
 
-            for (job_id, cap_id) in [
-                (JobId::const_new::<3>(), CapabilityId::const_new::<1>()),
-                (JobId::const_new::<4>(), CapabilityId::const_new::<1>()),
-                (JobId::const_new::<5>(), CapabilityId::const_new::<50>()),
-            ] {
-                assert_eq!(port.dispatch(make_job(job_id, cap_id, vec![])), Ok(()));
-                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
-            }
+            // Job 3 fails during spawn: emits Failed directly without a spurious Started report.
+            assert_eq!(
+                port.dispatch(make_job(
+                    JobId::const_new::<3>(),
+                    CapabilityId::const_new::<1>(),
+                    vec![]
+                )),
+                Ok(())
+            );
             assert_eq!(
                 port.poll_report(),
                 Some(WorkerReport::Failed {
@@ -2524,6 +2521,13 @@ mod tests {
                     reason: FailureKind::CapabilityError,
                 })
             );
+            for (job_id, cap_id) in [
+                (JobId::const_new::<4>(), CapabilityId::const_new::<1>()),
+                (JobId::const_new::<5>(), CapabilityId::const_new::<50>()),
+            ] {
+                assert_eq!(port.dispatch(make_job(job_id, cap_id, vec![])), Ok(()));
+                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+            }
             assert_eq!(
                 port.poll_report(),
                 Some(WorkerReport::Failed {
@@ -2624,10 +2628,6 @@ mod tests {
                 );
 
                 assert_eq!(spawner_port.dispatch(job), Ok(()));
-                assert_eq!(
-                    spawner_port.poll_report(),
-                    Some(WorkerReport::Started { job: *job_id })
-                );
                 assert_eq!(
                     spawner_port.poll_report(),
                     Some(WorkerReport::Failed {
@@ -3248,14 +3248,14 @@ mod tests {
             let schema_path = captured.lock().ok().and_then(|g| g.clone());
             assert!(schema_path.as_ref().is_some_and(|p| p.is_file()));
 
-            // Release the worker thread and wait briefly for drop cleanup on thread exit.
+            // Release the worker thread and wait for both file and directory cleanup on exit.
             let _ = release.wait();
             if let Some(path) = schema_path {
                 let deadline = Instant::now() + Duration::from_secs(5);
-                while path.exists() {
+                while path.exists() || path.parent().is_some_and(std::path::Path::exists) {
                     assert!(
                         Instant::now() < deadline,
-                        "schema file was not cleaned up after worker thread exited"
+                        "schema file or directory was not cleaned up after worker thread exited"
                     );
                     thread::sleep(Duration::from_millis(5));
                 }
