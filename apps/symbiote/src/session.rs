@@ -175,7 +175,7 @@ pub enum HaltKind {
     /// Unmatched guarded `Token`s exist with zero ready `Transition`s or open `Job`s.
     #[verin(wire = "stuck")]
     Stuck,
-    /// Quiescent `Session` has zero ready `Transition`s or open `Job`s without reaching root `exit`.
+    /// Quiescent `Session` has zero ready `Transition`s or open `Job`s without completing.
     #[verin(wire = "idle")]
     Idle,
 }
@@ -198,11 +198,11 @@ pub enum AppError {
         /// Validation failure detail.
         detail: String,
     },
-    /// `Session` halted in a non-completing [`HaltKind`] before reaching root `exit`.
+    /// `Session` halted in a non-completing [`HaltKind`] without completing.
     SessionHalted(HaltKind),
     /// `Session` halted because only unowned external `InDoubt` `Job`s remain admitted.
     JobsInDoubt(InDoubtJobList),
-    /// `Session` exhausted its [`MaxTicks`] budget before reaching root `exit`.
+    /// `Session` exhausted its [`MaxTicks`] budget without completing.
     TickBudgetExceeded {
         /// Configured tick limit.
         limit: MaxTicks,
@@ -235,8 +235,17 @@ impl fmt::Display for AppError {
             Self::InvalidConfig { field, detail } => {
                 write!(f, "invalid configuration for `{field}`: {detail}")
             }
-            Self::SessionHalted(kind) => {
-                write!(f, "session halted without root exit in halt kind `{kind}`")
+            Self::SessionHalted(HaltKind::Stuck) => {
+                write!(
+                    f,
+                    "session halted without completing (`stuck`: unmatched guarded tokens remain)"
+                )
+            }
+            Self::SessionHalted(HaltKind::Idle) => {
+                write!(
+                    f,
+                    "session halted without completing (`idle`: no ready transitions or open jobs remain)"
+                )
             }
             Self::JobsInDoubt(jobs) => {
                 write!(
@@ -743,6 +752,12 @@ mod tests {
                     assert!(rendered.contains("job=2 (scope=2, transition=2)"));
                 }
             }
+            let stuck_msg = AppError::SessionHalted(HaltKind::Stuck).to_string();
+            assert!(!stuck_msg.contains("without root exit"));
+            assert!(stuck_msg.contains("stuck") && stuck_msg.contains("unmatched guarded tokens"));
+            let idle_msg = AppError::SessionHalted(HaltKind::Idle).to_string();
+            assert!(!idle_msg.contains("without root exit"));
+            assert!(idle_msg.contains("idle"));
         }
     }
 

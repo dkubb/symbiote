@@ -584,25 +584,99 @@ fn app_09_async_worker_polls_through_blocked_ticks_and_fails_closed_on_budget_st
         );
 
         // 3. Terminal Stuck and Idle still halt immediately with narrow HaltKind.
-        assert_eq!(
-            execute_session_with_worker(
-                ProviderChoice::Codex,
-                &g,
-                MaxTicks::const_new::<32>(),
-                AsyncScenarioWorker::new(AsyncWorkerMode::EmitUnmatchedGuard),
-            ),
-            Err(AppError::SessionHalted(HaltKind::Stuck))
+        let stuck_err = execute_session_with_worker(
+            ProviderChoice::Codex,
+            &g,
+            MaxTicks::const_new::<32>(),
+            AsyncScenarioWorker::new(AsyncWorkerMode::EmitUnmatchedGuard),
         );
-        assert_eq!(
-            execute_session_with_worker(
-                ProviderChoice::Codex,
-                &g,
-                MaxTicks::const_new::<32>(),
-                AsyncScenarioWorker::new(AsyncWorkerMode::FailJob),
-            ),
-            Err(AppError::SessionHalted(HaltKind::Idle))
+        assert_eq!(stuck_err, Err(AppError::SessionHalted(HaltKind::Stuck)));
+        if let Err(err) = stuck_err {
+            let msg = err.to_string();
+            assert!(!msg.contains("without root exit"));
+            assert!(msg.contains("unmatched guarded tokens"));
+        }
+        let idle_err = execute_session_with_worker(
+            ProviderChoice::Codex,
+            &g,
+            MaxTicks::const_new::<32>(),
+            AsyncScenarioWorker::new(AsyncWorkerMode::FailJob),
         );
+        assert_eq!(idle_err, Err(AppError::SessionHalted(HaltKind::Idle)));
+        if let Err(err) = idle_err {
+            assert!(!err.to_string().contains("without root exit"));
+        }
     }
+}
+
+/// Regression test: when `symbiote run` has already returned a root exit token
+/// while an active side branch holds an unmatched guarded token, the CLI reports
+/// `AppError::SessionHalted(HaltKind::Stuck)` with accurate non-misleading text.
+#[test]
+fn run_stuck_with_returned_root_exit_and_unmatched_side_branch_reports_accurate_diagnostic() {
+    let checked = (|| -> Option<()> {
+        let cmd = parse_cli_args(["run", "--provider", "agy", "--goal", "check", "--json"]).ok()?;
+        let entry = PlaceId::const_new::<1>();
+        let side = PlaceId::const_new::<2>();
+        let exit = PlaceId::const_new::<3>();
+        let fork = Transition::try_atomic(
+            TransitionId::const_new::<1>(),
+            vec![InputPort::dependency(entry, None)],
+            vec![exit, side],
+            CapabilityId::const_new::<20>(),
+        )
+        .ok()?;
+        let guarded = Transition::try_atomic(
+            TransitionId::const_new::<2>(),
+            vec![InputPort::dependency(side, Some(GuardTag::const_new::<2>()))],
+            vec![exit],
+            CapabilityId::const_new::<21>(),
+        )
+        .ok()?;
+        let net = PetriNet::try_new(vec![entry, side, exit], vec![fork, guarded]).ok()?;
+        let wf = WorkflowNet::try_new(net, entry, exit, Vec::new()).ok()?;
+
+        // Tag 1 sends one token directly to root exit while leaving an unmatched token on `side`.
+        let mut stuck_runner = FakeProcessRunner::new();
+        for payload in [
+            json!({"outcome": 1, "context_delta": ["planned"]}),
+            json!({"outcome": 1, "context_delta": ["verified"], "expansion": {"InlineWorkflow": wf.clone()}}),
+            json!({"outcome": 1, "context_delta": ["returned"]}),
+        ] {
+            stuck_runner.push_stdout(
+                json!({"status": "SUCCESS", "structured_output": payload}).to_string(),
+            );
+        }
+        let stuck = execute_command_with(&cmd, stuck_runner, |_| None);
+        assert_eq!(stuck, Err(AppError::SessionHalted(HaltKind::Stuck)));
+        if let Err(err) = stuck {
+            let msg = err.to_string();
+            assert!(!msg.contains("without root exit"));
+            assert!(msg.contains("stuck"));
+            assert!(msg.contains("unmatched guarded tokens"));
+        }
+
+        // Control: tag 2 matches the side guard and completes cleanly with both exit tokens.
+        let mut ok_runner = FakeProcessRunner::new();
+        for payload in [
+            json!({"outcome": 1, "context_delta": ["planned"]}),
+            json!({"outcome": 1, "context_delta": ["verified"], "expansion": {"InlineWorkflow": wf}}),
+            json!({"outcome": 2, "context_delta": ["returned"]}),
+            json!({"outcome": 1, "context_delta": ["drained"]}),
+        ] {
+            ok_runner.push_stdout(
+                json!({"status": "SUCCESS", "structured_output": payload}).to_string(),
+            );
+        }
+        let ok_res = execute_command_with(&cmd, ok_runner, |_| None).ok()?;
+        let summary: Value = serde_json::from_str(&ok_res).ok()?;
+        assert_eq!(
+            summary["final_context"],
+            json!(["check", "planned", "verified", "returned", "drained"])
+        );
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
 }
 
 /// Bound to `spec/features/app.feature` (`@APP-10`).
