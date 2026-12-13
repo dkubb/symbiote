@@ -1121,6 +1121,79 @@ fn transition_enforces_max_composite_depth() -> TestResult {
     Ok(())
 }
 
+/// Bound to `spec/features/petri.feature` (`@PETRI-13`).
+#[test]
+fn petri_13_splice_isolated_preserves_target_outputs_and_isolates_repeated_splices() -> TestResult {
+    let parent_net = PetriNet::try_new(
+        vec![p(1), p(2), p(3)],
+        vec![
+            Transition::try_atomic(t(1), vec![dep_un(p(1))], vec![p(2)], "target")?,
+            Transition::try_atomic(t(2), vec![dep_un(p(2))], vec![p(3)], "downstream")?,
+        ],
+    )?;
+    let parent = WorkflowNet::try_new(parent_net, p(1), p(3), vec![])?;
+
+    let c1 = WorkflowNet::try_new(
+        PetriNet::try_new(
+            vec![p(1), p(2)],
+            vec![Transition::try_atomic(t(1), vec![dep_un(p(1))], vec![p(2)], "c1")?],
+        )?,
+        p(1),
+        p(2),
+        vec![],
+    )?;
+    let c2 = WorkflowNet::try_new(
+        PetriNet::try_new(
+            vec![p(1), p(2)],
+            vec![Transition::try_atomic(t(1), vec![dep_un(p(1))], vec![p(2)], "c2")?],
+        )?,
+        p(1),
+        p(2),
+        vec![],
+    )?;
+
+    let first = parent.splice_isolated(t(1), &c1)?;
+    assert_eq!(first.workflow().net().transition(t(1)).map(Transition::outputs), Some(&[p(2)][..]));
+    let c1_tr = first.transition_map()[&t(1)];
+    assert_eq!(
+        first.workflow().net().transition(c1_tr).map(Transition::outputs),
+        Some(&[p(2)][..])
+    );
+    assert_ne!(first.spliced_entry(), p(2));
+
+    let second = first.workflow().splice_isolated(t(1), &c2)?;
+    assert_eq!(
+        second.workflow().net().transition(t(1)).map(Transition::outputs),
+        Some(&[p(2)][..])
+    );
+    let c2_tr = second.transition_map()[&t(1)];
+    assert_ne!(c1_tr, c2_tr);
+    assert_ne!(first.spliced_entry(), second.spliced_entry());
+    // Neither C1 nor C2 routes into the other's spliced_entry; both exit directly to P2.
+    assert_eq!(
+        second.workflow().net().transition(c1_tr).map(Transition::outputs),
+        Some(&[p(2)][..])
+    );
+    assert_eq!(
+        second.workflow().net().transition(c2_tr).map(Transition::outputs),
+        Some(&[p(2)][..])
+    );
+
+    // Resulting PetriNet remains structurally valid under PetriNet::try_new.
+    let revalidated = PetriNet::try_new(
+        second.workflow().net().places().to_vec(),
+        second.workflow().net().transitions().to_vec(),
+    );
+    assert!(revalidated.is_ok());
+
+    // Invalid target still fails closed with matching SpliceError.
+    assert_eq!(
+        parent.splice_isolated(t(99), &c1),
+        Err(SpliceError::UnknownTargetTransition(t(99)))
+    );
+    Ok(())
+}
+
 proptest! {
     #[test]
     fn prop_splice_preserves_validity_and_disjoint_ids(
@@ -1163,6 +1236,60 @@ proptest! {
                 if let Ok(rn) = re_net {
                     let re_wf = WorkflowNet::try_new(rn, wf.entry(), wf.exit(), wf.terminals().to_vec());
                     prop_assert!(re_wf.is_ok());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prop_splice_isolated_preserves_target_outputs_and_disjoint_ids(
+        parent_base in 1u16..=500,
+        child_base in 1u16..=500,
+    ) {
+        let p_in = p(parent_base);
+        let p_mid = p(parent_base + 1);
+        let p_out = p(parent_base + 2);
+        let pt1 = Transition::try_atomic(t(parent_base), vec![dep_un(p_in)], vec![p_mid], "a");
+        let pt2 = Transition::try_atomic(t(parent_base + 1), vec![dep_un(p_mid)], vec![p_out], "b");
+
+        let c_in = p(child_base);
+        let c_out = p(child_base + 1);
+        let ct1 = Transition::try_atomic(t(child_base), vec![dep_un(c_in)], vec![c_out], "c1");
+
+        if let (Ok(pt1), Ok(pt2), Ok(ct1)) = (pt1, pt2, ct1)
+            && let Ok(pnet) = PetriNet::try_new(vec![p_in, p_mid, p_out], vec![pt1, pt2])
+            && let Ok(cnet) = PetriNet::try_new(vec![c_in, c_out], vec![ct1])
+            && let Ok(pwf) = WorkflowNet::try_new(pnet, p_in, p_out, vec![])
+            && let Ok(cwf) = WorkflowNet::try_new(cnet, c_in, c_out, vec![])
+        {
+            let first = pwf.splice_isolated(t(parent_base), &cwf);
+            prop_assert!(first.is_ok());
+            if let Ok(s1) = first {
+                let second = s1.workflow().splice_isolated(t(parent_base), &cwf);
+                prop_assert!(second.is_ok());
+                if let Ok(s2) = second {
+                    let wf2 = s2.workflow();
+                    prop_assert_eq!(
+                        wf2.net().transition(t(parent_base)).map(Transition::outputs),
+                        Some(&[p_mid][..])
+                    );
+                    prop_assert_ne!(s1.spliced_entry(), s2.spliced_entry());
+                    let c1_tr = s1.transition_map()[&t(child_base)];
+                    let c2_tr = s2.transition_map()[&t(child_base)];
+                    prop_assert_ne!(c1_tr, c2_tr);
+                    prop_assert_eq!(
+                        wf2.net().transition(c1_tr).map(Transition::outputs),
+                        Some(&[p_mid][..])
+                    );
+                    prop_assert_eq!(
+                        wf2.net().transition(c2_tr).map(Transition::outputs),
+                        Some(&[p_mid][..])
+                    );
+                    let re_net = PetriNet::try_new(
+                        wf2.net().places().to_vec(),
+                        wf2.net().transitions().to_vec(),
+                    );
+                    prop_assert!(re_net.is_ok());
                 }
             }
         }

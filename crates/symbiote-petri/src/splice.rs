@@ -198,7 +198,7 @@ fn validate_splice_preconditions<'a, A, G>(
 impl<A, G> WorkflowNet<A, G> {
     /// Immutably splice `child` into `target`'s outgoing continuation with fresh identifiers.
     ///
-    /// Keeps `target` feeding `child`'s remapped `entry` place, wires every child
+    /// Rewrites `target` to feed `child`'s remapped `entry` place, wires every child
     /// output arc targeting `child.exit()` onto `target`'s original output places,
     /// leaves all other existing transitions untouched, and preserves
     /// `ConflictsResolved` and `WorkflowNet` validity.
@@ -212,6 +212,45 @@ impl<A, G> WorkflowNet<A, G> {
         &self,
         target: TransitionId,
         child: &Self,
+    ) -> Result<SplicedWorkflowNet<A, G>, SpliceError>
+    where
+        A: Clone,
+        G: Clone,
+    {
+        self.splice_impl(target, child, true)
+    }
+
+    /// Immutably splice `child` as an isolated per-firing continuation for `target`.
+    ///
+    /// Allocates fresh non-colliding `PlaceId`s and `TransitionId`s for `child`,
+    /// wires every child output arc targeting `child.exit()` onto `target`'s
+    /// declared output places, and leaves `target` (and all other parent transitions)
+    /// untouched so sibling firings of `target` never chain into `child`'s
+    /// `spliced_entry`. Callers inject the expanding firing's forwarded token
+    /// directly into [`SplicedWorkflowNet::spliced_entry`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpliceError`] when `target` is absent, combined place/transition
+    /// or rewritten output counts exceed bounds, or wiring `child.exit()` onto a
+    /// parent `Terminal` would violate `child_exit_in_degree == 1`.
+    pub fn splice_isolated(
+        &self,
+        target: TransitionId,
+        child: &Self,
+    ) -> Result<SplicedWorkflowNet<A, G>, SpliceError>
+    where
+        A: Clone,
+        G: Clone,
+    {
+        self.splice_impl(target, child, false)
+    }
+
+    fn splice_impl(
+        &self,
+        target: TransitionId,
+        child: &Self,
+        rewire_target: bool,
     ) -> Result<SplicedWorkflowNet<A, G>, SpliceError>
     where
         A: Clone,
@@ -248,7 +287,7 @@ impl<A, G> WorkflowNet<A, G> {
 
         let mut new_transitions = Vec::with_capacity(total_transitions);
         for parent_tr in self.net().transitions() {
-            if parent_tr.id() == target {
+            if rewire_target && parent_tr.id() == target {
                 new_transitions.push(Transition::from_spliced_parts(
                     parent_tr.id(),
                     parent_tr.inputs().to_vec(),

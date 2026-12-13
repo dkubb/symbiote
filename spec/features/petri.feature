@@ -102,4 +102,13 @@ Feature: Constrained Colored PetriNet and Hierarchical WorkflowNet
       When Splice runs on each invalid case
       Then Splice returns the matching SpliceError
 
+    @PETRI-13
+    Scenario: Isolated continuation splice preserves target outputs across repeated same-transition splices
+      Given a validated parent WorkflowNet with target Transition T outputting to P_out and two child WorkflowNets C1 and C2
+      When WorkflowNet::splice_isolated inserts C1 for target T and then inserts C2 for target T on the resulting net
+      Then T retains its original output P_out untouched after both splices
+      And C1 and C2 receive disjoint fresh PlaceIds and TransitionIds whose remapped exits both feed P_out
+      And C1 and C2 never chain through each other's spliced entry places
+      And the resulting PetriNet satisfies PetriNet::try_new and ConflictsResolved while invalid bounds return the same SpliceError variants as splice
+
 
