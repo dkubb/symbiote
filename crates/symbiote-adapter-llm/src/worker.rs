@@ -488,32 +488,32 @@ impl<S: HttpTransportSpawner> ConcurrentOpenResponsesWorkerPort<S, SystemClock> 
     /// spawner, catalog IDs, and the real-OS [`SystemClock`].
     #[must_use]
     pub const fn new(config: OpenResponsesConfig, spawner: S, catalog_ids: Vec<PatternId>) -> Self {
+        Self::with_clock(config, spawner, SystemClock::new(), catalog_ids)
+    }
+}
+
+impl<S: HttpTransportSpawner, C> ConcurrentOpenResponsesWorkerPort<S, C> {
+    /// Construct a [`ConcurrentOpenResponsesWorkerPort`] with an explicit
+    /// [`ClockPort`] driving per-job wall-clock deadlines.
+    ///
+    /// Clock injection is construction-only so active in-flight deadlines can
+    /// never be shifted across unrelated clock origins.
+    #[must_use]
+    pub const fn with_clock(
+        config: OpenResponsesConfig,
+        spawner: S,
+        clock: C,
+        catalog_ids: Vec<PatternId>,
+    ) -> Self {
         Self {
             config,
             spawner,
-            clock: SystemClock::new(),
+            clock,
             catalog_ids,
             session: WorkerSessionSlot::new(),
             in_flight: BTreeMap::new(),
             reports: VecDeque::new(),
             unacked_report: None,
-        }
-    }
-}
-
-impl<S: HttpTransportSpawner, C> ConcurrentOpenResponsesWorkerPort<S, C> {
-    /// Replace the [`ClockPort`] driving per-job wall-clock deadlines.
-    #[must_use]
-    pub fn with_clock<C2: ClockPort>(self, clock: C2) -> ConcurrentOpenResponsesWorkerPort<S, C2> {
-        ConcurrentOpenResponsesWorkerPort {
-            config: self.config,
-            spawner: self.spawner,
-            clock,
-            catalog_ids: self.catalog_ids,
-            session: self.session,
-            in_flight: self.in_flight,
-            reports: self.reports,
-            unacked_report: self.unacked_report,
         }
     }
 
@@ -1926,8 +1926,12 @@ mod tests {
                 let mut spawner = ScriptedHttpSpawner::default();
                 spawner.next.push_back(Ok(ScriptedHttpHandle::new(None, Arc::clone(&cancelled))));
 
-                let mut port = ConcurrentOpenResponsesWorkerPort::new(cfg, spawner, Vec::new())
-                    .with_clock(Arc::clone(&clock));
+                let mut port = ConcurrentOpenResponsesWorkerPort::with_clock(
+                    cfg,
+                    spawner,
+                    Arc::clone(&clock),
+                    Vec::new(),
+                );
                 assert_eq!(port.clock().now(), MonotonicInstant::ZERO);
 
                 let job = JobId::const_new::<1>();
@@ -1965,8 +1969,12 @@ mod tests {
 
                 let mut spawner = ScriptedHttpSpawner::default();
                 spawner.next.push_back(Ok(handle));
-                let mut port = ConcurrentOpenResponsesWorkerPort::new(cfg, spawner, Vec::new())
-                    .with_clock(Arc::clone(&clock));
+                let mut port = ConcurrentOpenResponsesWorkerPort::with_clock(
+                    cfg,
+                    spawner,
+                    Arc::clone(&clock),
+                    Vec::new(),
+                );
 
                 let job = JobId::const_new::<1>();
                 assert_eq!(
@@ -2250,8 +2258,12 @@ mod tests {
                     Arc::clone(&cancelled),
                 )));
 
-                let mut port = ConcurrentOpenResponsesWorkerPort::new(cfg, spawner, Vec::new())
-                    .with_clock(Arc::clone(&clock));
+                let mut port = ConcurrentOpenResponsesWorkerPort::with_clock(
+                    cfg,
+                    spawner,
+                    Arc::clone(&clock),
+                    Vec::new(),
+                );
 
                 let job = JobId::const_new::<1>();
                 assert_eq!(
