@@ -1451,19 +1451,24 @@ impl<C, Clk> ManagedProcess<C, Clk> {
 }
 
 impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
-    fn try_abort_active(&mut self) -> bool {
-        let terminated = match self.lifecycle.as_mut() {
+    fn try_abort_active(&mut self) -> Result<(), ProcessError> {
+        match self.lifecycle.as_mut() {
             Some(
                 ActiveChild::Running(child)
                 | ActiveChild::Draining { child, reaped_exit: None, .. },
-            ) => try_kill_and_reap(child, &self.clock).is_ok(),
-            Some(ActiveChild::Draining { reaped_exit: Some(_), .. }) | None => true,
-        };
-        if terminated {
-            self.lifecycle = None;
-            self.streams.clear();
+            ) => try_kill_and_reap(child, &self.clock)?,
+            Some(ActiveChild::Draining { reaped_exit: Some(_), .. }) | None => {}
         }
-        terminated
+        self.lifecycle = None;
+        self.streams.clear();
+        Ok(())
+    }
+
+    fn abort_on_timeout(&mut self) -> ProcessError {
+        match self.try_abort_active() {
+            Ok(()) => ProcessError::TimedOut { timeout: self.timeout },
+            Err(kill_err) => kill_err,
+        }
     }
 
     fn advance_running_leader(
@@ -1490,8 +1495,7 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
         match leader_state {
             LeaderPoll::Running => {
                 if self.clock.now().has_reached(self.deadline) {
-                    let _ = self.try_abort_active();
-                    return Err(ProcessError::TimedOut { timeout: self.timeout });
+                    return Err(self.abort_on_timeout());
                 }
                 return Ok(false);
             }
@@ -1516,7 +1520,7 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
             *stream_status = match self.streams.poll_all() {
                 Ok(status) => status,
                 Err(err) => {
-                    let _ = self.try_abort_active();
+                    drop(self.try_abort_active());
                     return Err(err);
                 }
             };
@@ -1530,14 +1534,13 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
         }
 
         if self.clock.now().has_reached(self.deadline) {
-            let _ = self.try_abort_active();
-            return Err(ProcessError::TimedOut { timeout: self.timeout });
+            return Err(self.abort_on_timeout());
         }
 
         let mut stream_status = match self.streams.poll_all() {
             Ok(status) => status,
             Err(err) => {
-                let _ = self.try_abort_active();
+                drop(self.try_abort_active());
                 return Err(err);
             }
         };
@@ -1549,8 +1552,7 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
         }
 
         if self.clock.now().has_reached(self.deadline) {
-            let _ = self.try_abort_active();
-            return Err(ProcessError::TimedOut { timeout: self.timeout });
+            return Err(self.abort_on_timeout());
         }
 
         let Some(ActiveChild::Draining { child, exited_at, reaped_exit }) = self.lifecycle.as_mut()
@@ -3692,7 +3694,9 @@ mod tests {
                 assert!(!managed.is_active());
                 assert_eq!(reap_calls.load(Ordering::Acquire), 1);
 
-                // When timeout cleanup kill fails, handle remains active so caller can retry kill.
+                // When timeout cleanup kill fails, try_wait propagates the termination
+                // error (never TimedOut while still active) and preserves the handle so
+                // callers never discard a failed group kill.
                 let clock2 = Arc::new(ManualClock::new());
                 let reap_calls2 = Arc::new(AtomicUsize::new(0));
                 let child2 = FakeManagedChild::new(
@@ -3715,7 +3719,10 @@ mod tests {
                     clock2.advance_millis(timeout.as_millis()),
                     MonotonicInstant::from_millis(timeout.as_millis())
                 );
-                assert_eq!(managed2.try_wait(), Err(ProcessError::TimedOut { timeout }));
+                assert!(matches!(
+                    managed2.try_wait(),
+                    Err(ProcessError::IoFailed(ref detail)) if detail.contains("EPERM")
+                ));
                 assert!(managed2.is_active());
                 assert_eq!(managed2.kill(), Ok(()));
                 assert!(!managed2.is_active());
