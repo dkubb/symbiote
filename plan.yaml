@@ -725,6 +725,13 @@ tasks:
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-COORD-CMD-ORDER-AND-CANCEL
+- id: T-BUG-KERNEL-CANCEL-RETRY-AND-SPLICE
+  title: Preserve pending cancel across job retry, isolate sibling splices, and bound rejected IDs
+  description: 'Opus Audit High #2, Medium #12 + Low kernel/runtime invariants: (1) refuse RetryJob (or preserve cancel_requested cleanly with a Verus proof lemma in symbiote-kernel/src/proofs.rs) whenever a job has cancel_requested == true so plan_runner auto-retry cannot silently erase an operator cancel; (2) enforce revision-isolated splice semantics when two concurrent jobs on the same transition both propose splices (state.rs:1221); (3) check WorkerPort::job_ownership on retry_job and record_retry_evidence (matching mark_in_doubt); (4) bound rejected-ID set growth in symbiote-event-log after log capacity is reached.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-BUG-COORD-RECOVERY-CODEX
 - id: T-BUG-SCHEMA-IDENTITY-AND-FEATURES
   title: Fix generic schemars schema_id collisions and isolated schemars-only Atlas build
   description: 'Astra Verin-Comparison Ledger (/private/tmp/symbiote-verin-ledger.5jVGLcFX): (1) delegate JsonSchema::schema_id() on all four generic manual impls (Pattern, WorkflowNet, PetriNet, Transition) to their parameterized raw types so (Pattern<String>, Pattern<u16>) never collide; (2) fix symbiote-atlas library compilation with --features schemars (without serde) and restore additionalProperties: false across all five schema object types under schemars-only; (3) ratchet isolated optional-feature library build checks (schemars-only, serde-only) into cargo xtask verify.'
@@ -807,6 +814,15 @@ tasks:
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-resume-base-path
   git_base_revision: 1e5302096273e7dddc043548fc0e1d20d4cb0449
   git_head_revision: 1e5302096273e7dddc043548fc0e1d20d4cb0449
+- id: T-BUG-RECOVERY-RECONCILE-AND-TRUNCATION
+  title: Add symbiote reconcile, auto-truncate torn crash lines, handle context RecordTooLarge, and polish CLI UX
+  description: 'Opus Audit High #3, Medium #5, #6 + Low CLI/storage durability: (1) prevent --max-ticks/--max-blocked-polls budget exits from stranding in-flight jobs unresumably, raise default --max-ticks from 256 to support 100+ task plans, and add a real symbiote reconcile CLI subcommand for in-doubt jobs; (2) safely truncate an incomplete unacknowledged trailing JSONL line on FileEventLogStore/FileContextLog open after a mid-write crash and fsync parent dir when creating a new session directory; (3) ensure oversized contexts.jsonl lines and rejected-event records return permanent StoreError::RecordTooLarge and retire cleanly without wedging Coordinator; (4) add --help, distinct exit codes, resume provider/model parity checks, stranded-session status classification, repeated-flag rejection, and UTF-8 BOM handling.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-BUG-RESUME-BASE-PATH
+  - T-BUG-STORAGE-OWNERSHIP-AND-SIZE
+  - T-BUG-COORD-RECOVERY-CODEX
 - id: T-BUG-WORKER-POLL-AND-IO-PARITY
   title: Preserve live process ownership across poll I/O errors and align sync vs concurrent runner bounds
   description: 'Astra Deep Audit High #3 + Finding #7 + Codex Pass 13 + Codex --output-schema: (1) separate uncertain try_wait I/O failures from confirmed process exit in ConcurrentCliWorkerPort (Running/Stopping/Exited) so failed kill() followed by a poll I/O error never drops the live handle or releases scheduler capacity; (2) align synchronous StdProcessRunner::run and concurrent StdSpawnedProcess on exact MAX_PROCESS_OUTPUT_BYTES (4 MiB), broken-pipe stdin errors, and consistent ProcessError::IoFailed failure classification (not spawn_failed vs poll_failed); (3) fix CurlHttpTransport prepare_threaded delegation; (4) wire codex exec --output-schema <FILE> using an exclusively owned RAII temp JSON schema file (from provider_response_json_schema(), compatible with OpenAI strict schema rules) and reserve --json-schema, --json-schema=*, --output-schema, and --output-schema=* in ExtraCliArgs; (5) tighten CliFailureDiagnostic so contradictory (class, exit) states are unrepresentable, reject embedded newlines in CliFailureSummary, and evict oldest recorded diagnostics (FIFO) rather than lowest JobId.'
@@ -818,6 +834,13 @@ tasks:
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-worker-poll-io
   git_base_revision: 9bf34305302bf04caf8849db5fe73dda4615b214
   git_head_revision: 9bf34305302bf04caf8849db5fe73dda4615b214
+- id: T-BUG-PROCESS-GROUP-AND-ENV
+  title: Isolate CLI child process groups, allowlist child env, fix pipe-hang, and harden provider receipts
+  description: 'Opus Audit High #1, Medium #9, #10, #13 + Low security hygiene: (1) spawn CLI children with safe std CommandExt::process_group(0) and terminate the entire process group (via safe /bin/kill -- -pgid under forbid(unsafe_code)) on cancel/timeout so descendant tool processes cannot keep editing worktrees; (2) clear child process environment (env_clear) and forward only an explicit safe allowlist so OPENAI_API_KEY/OPENRESPONSES_API_KEY/unrelated secrets never leak to CLI agents; (3) stop hanging on background descendants holding stdout/stderr open once the child exits; (4) decide codex JSONL pass/fail from turn.completed/turn.failed rather than treating transient stream-retry type:error notices as fatal; (5) reject non-string status/unknown objects in agy receipt parsing, redact curl config secrets in CommandStdin Debug/Display, and reject BearerToken over plain http:// (except explicit loopback).'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-BUG-WORKER-POLL-AND-IO-PARITY
 - id: T-EFF-NATIVE-PROVIDERS
   title: Build native OpenAI OpenResponses and Gemini streaming tool-calling adapters
   description: 'Wave 3 Self-Hosting Efficiency: replace the CLI-delegation stopgap with native OpenAI (OpenResponses) and Gemini HTTP/streaming tool-calling adapters supporting prompt caching, structured JSON schema outputs, fine-grained token/cost accounting, and direct cancellation without spawning external CLI binaries per step.'
@@ -868,6 +891,13 @@ tasks:
     revision: 443bf5a1239b9840be9aa1148d8b371e4773e7b6
     first_consumer: d209b107c2cd87153c6a2ef3d8c6b538fbda8839
   evidence: 'HEAD 995252d: 5 atomic commits in canonical order, cargo xtask ci PASS, cargo xtask deny PASS (advisories/bans/licenses/sources ok), 4 new verify ratchets + 12 unit tests.'
+- id: T-VERIFY-SYN-ESCAPES-AND-BRANCH-COV
+  title: Harden xtask verify with syn Verus-escape scanning, Tier 0/Python checks, branch coverage, and CI workflow
+  description: 'Opus Audit High #4, Medium #7 + Low verification hygiene: (1) parse Rust AST with syn in xtask verify to catch path-qualified vstd::prelude::admit()/verus_builtin::assume(), uninterp, fndecl, verus_verify, axiom fn, #[verifier::external], #![coverage(off)], and scan xtask/ itself; (2) enable true 4-axis branch coverage (--branch via pinned nightly toolchain or explicit mode) in xtask coverage so branch misses actually fail the gate; (3) harden Tier 0 isolation check against [dependencies.symbiote-*], renamed packages, and CamelCase harness vocabulary, harden no-Python check for python shebangs, enable clippy::allow_attributes_without_reason, and add SHA-pinned .github/workflows/ci.yml.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-VERIFY-AST-AND-MUTATION-GAPS
 - id: T-VERUS-POSTCONDITIONS-AND-PROVENANCE
   title: Strengthen Verus postconditions, string provenance accessors, and CompiledBudget model check
   description: 'Astra Verus/Verin audit (/private/tmp/symbiote-verus-audit.3vita26O): (1) strengthen postconditions on all 7 Verus proof functions (compiled_net_budget exact iff, find_conflict_in_range/find_conflict_arc_pair i<j, collect_fresh_u16_in_range prefix & lo-bound, allocate_fresh_u16_ids/place_ids/transition_ids exact min(requested, free_slots) cardinality); (2) strengthen whole-string UTF-8 & alphabet provenance contracts on PatternId, TaskId, and ArtifactDigest; (3) add fork + join < transitions cross-field check to CompiledBudget verin::model.'
@@ -903,3 +933,11 @@ tasks:
   depends_on:
   - T-EFF-CONTEXT-JOIN-SCALE
   - T-BUG-COORD-CMD-ORDER-AND-CANCEL
+- id: T-VERUS-PROD-PROOF-LINKAGE
+  title: Link Verus proofs directly to production Context, EventLog, PetriNet, and Scheduler implementations
+  description: 'Opus Audit Medium #11: close proof-to-production gaps so Verus verifies the actual executing code rather than parallel abstract copies: (1) prove generic Context::join/extend/common_prefix_len directly in symbiote-context instead of u64-only copies; (2) link symbiote-event-log vector-clock admission directly to its Verus invariants; (3) either add a real Verus ConflictsResolved type invariant on PetriNet or align docs/verification.md honestly with what is proven; (4) use the Verus-verified TieBreakKey directly in symbiote-scheduler production ordering.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-MODEL-STATE-SPACE-MINIMIZE
+  - T-MODEL-NONZERO-DOMAINS
