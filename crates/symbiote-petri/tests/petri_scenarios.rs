@@ -1300,7 +1300,8 @@ proptest! {
 #[test]
 fn petri_serde_decoders_reject_positional_arrays_duplicates_and_unknown_fields() {
     // Positional JSON arrays must fail closed on every Petri struct type.
-    assert!(serde_json::from_str::<InputPort<GuardTag>>(r#"[1,"dependency",null]"#).is_err());
+    assert!(serde_json::from_str::<InputPort<GuardTag>>(r#"[1,"dependency",1]"#).is_err());
+    assert!(serde_json::from_str::<InputPort<Option<u8>>>(r#"[1,"dependency",null]"#).is_err());
     assert!(serde_json::from_str::<ColoredToken<u64, String, GuardTag>>(r#"[1,"ctx",1]"#).is_err());
     assert!(
         serde_json::from_str::<Transition<String, GuardTag>>(
