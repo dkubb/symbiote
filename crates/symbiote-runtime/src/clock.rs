@@ -8,7 +8,9 @@ use core::time::Duration;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use symbiote_kernel::EpochMillis;
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::int;
@@ -155,6 +157,17 @@ pub trait ClockPort: Send + Sync {
     #[must_use]
     fn now(&self) -> MonotonicInstant;
 
+    /// Return the current wall-clock timestamp in milliseconds for durable
+    /// cross-restart `Job` deadlines.
+    ///
+    /// Defaults to projecting [`Self::now`] from origin `0` for test doubles
+    /// that only supply monotonic timestamps. [`SystemClock`] reads the OS wall
+    /// clock; [`ManualClock`] adds its configurable wall-clock origin.
+    #[must_use]
+    fn now_epoch_millis(&self) -> EpochMillis {
+        EpochMillis::from_millis(self.now().as_millis())
+    }
+
     /// Sleep or advance virtual time by `duration`.
     fn sleep(&self, duration: Duration);
 }
@@ -163,6 +176,11 @@ impl<C: ClockPort + ?Sized> ClockPort for &C {
     #[inline]
     fn now(&self) -> MonotonicInstant {
         (**self).now()
+    }
+
+    #[inline]
+    fn now_epoch_millis(&self) -> EpochMillis {
+        (**self).now_epoch_millis()
     }
 
     #[inline]
@@ -175,6 +193,11 @@ impl<C: ClockPort + ?Sized> ClockPort for Arc<C> {
     #[inline]
     fn now(&self) -> MonotonicInstant {
         (**self).now()
+    }
+
+    #[inline]
+    fn now_epoch_millis(&self) -> EpochMillis {
+        (**self).now_epoch_millis()
     }
 
     #[inline]
@@ -207,6 +230,14 @@ impl ClockPort for SystemClock {
     }
 
     #[inline]
+    fn now_epoch_millis(&self) -> EpochMillis {
+        let millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+        EpochMillis::from_millis(millis)
+    }
+
+    #[inline]
     fn sleep(&self, duration: Duration) {
         thread::sleep(duration);
     }
@@ -220,6 +251,7 @@ impl ClockPort for SystemClock {
 #[derive(Debug)]
 pub struct ManualClock {
     now_ms: AtomicU64,
+    epoch_origin_ms: u64,
     sleep_calls: AtomicU64,
     advance_on_sleep: bool,
 }
@@ -245,8 +277,18 @@ impl ManualClock {
     #[inline]
     #[must_use]
     pub const fn at(initial: MonotonicInstant) -> Self {
+        Self::at_epoch(initial, EpochMillis::ZERO)
+    }
+
+    /// Construct a [`ManualClock`] starting at monotonic `initial` anchored at
+    /// wall-clock `origin` so [`ClockPort::now_epoch_millis`] returns
+    /// `origin + now`.
+    #[inline]
+    #[must_use]
+    pub const fn at_epoch(initial: MonotonicInstant, origin: EpochMillis) -> Self {
         Self {
             now_ms: AtomicU64::new(initial.as_millis()),
+            epoch_origin_ms: origin.as_millis(),
             sleep_calls: AtomicU64::new(0),
             advance_on_sleep: true,
         }
@@ -260,6 +302,7 @@ impl ManualClock {
     pub const fn frozen(initial: MonotonicInstant) -> Self {
         Self {
             now_ms: AtomicU64::new(initial.as_millis()),
+            epoch_origin_ms: 0,
             sleep_calls: AtomicU64::new(0),
             advance_on_sleep: false,
         }
@@ -303,6 +346,11 @@ impl ClockPort for ManualClock {
     #[inline]
     fn now(&self) -> MonotonicInstant {
         MonotonicInstant::from_millis(self.now_ms.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    fn now_epoch_millis(&self) -> EpochMillis {
+        EpochMillis::from_millis(self.epoch_origin_ms).saturating_add_millis(self.now().as_millis())
     }
 
     #[inline]
@@ -390,6 +438,25 @@ mod tests {
                 frozen.advance(Duration::from_secs(2)),
                 MonotonicInstant::from_millis(2_042)
             );
+
+            let anchored = Arc::new(ManualClock::at_epoch(
+                MonotonicInstant::from_millis(100),
+                symbiote_kernel::EpochMillis::from_millis(1_700_000_000_000),
+            ));
+            assert_eq!(
+                anchored.now_epoch_millis(),
+                symbiote_kernel::EpochMillis::from_millis(1_700_000_000_100)
+            );
+            let _ = anchored.advance_millis(400);
+            assert_eq!(
+                ClockPort::now_epoch_millis(&anchored),
+                symbiote_kernel::EpochMillis::from_millis(1_700_000_000_500)
+            );
+            let anchored_ref = &*anchored;
+            assert_eq!(
+                ClockPort::now_epoch_millis(&anchored_ref),
+                symbiote_kernel::EpochMillis::from_millis(1_700_000_000_500)
+            );
         }
     }
 
@@ -401,9 +468,11 @@ mod tests {
             let clock = SystemClock::new();
             assert_eq!(clock, SystemClock);
             let before = clock.now();
+            let epoch_before = clock.now_epoch_millis();
             clock.sleep(Duration::from_millis(2));
             let after = clock.now();
             assert!(after >= before);
+            assert!(epoch_before.as_millis() > 0);
         }
     }
 }

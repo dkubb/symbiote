@@ -19,6 +19,7 @@ mod file_store;
 mod worker;
 
 pub use symbiote_atlas::PatternCatalog;
+pub use symbiote_kernel::EpochMillis;
 pub use symbiote_scheduler::BlockedCounts;
 
 pub use crate::artifact_store::{
