@@ -19,6 +19,8 @@ use symbiote_scheduler::{
 use crate::domain::{SessionBinding, SessionOriginDigest, TickKind};
 use crate::env::{EnvError, RuntimeEnv};
 use crate::event_store::{ContextStoreSink, EventLogStore, NoopContextSink, StoreError};
+#[cfg(feature = "serde")]
+use crate::file_store::{DurableContextStore, FileContextLog};
 use crate::worker::{DispatchedJob, WorkerError, WorkerPort, WorkerReport};
 
 mod persisted {
@@ -321,6 +323,48 @@ impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R, NoopContextSink> {
         contexts: ContextStore<Item>,
     ) -> Self {
         Self::with_context_sink(store, catalog, worker, env, policy, contexts, NoopContextSink)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R, FileContextLog<Item>> {
+    /// Construct a fresh [`Coordinator`] wired with a single owning [`DurableContextStore`].
+    #[inline]
+    #[must_use]
+    pub fn with_durable_contexts(
+        store: S,
+        catalog: P,
+        worker: W,
+        env: E,
+        policy: SchedulerPolicy<R>,
+        durable_contexts: DurableContextStore<Item>,
+    ) -> Self {
+        let (context_log, contexts) = durable_contexts.into_parts();
+        Self::with_context_sink(store, catalog, worker, env, policy, contexts, context_log)
+    }
+
+    /// Recover a [`Coordinator`] wired with a single owning [`DurableContextStore`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when snapshot loading, replay validation,
+    /// accepted/rejected disjointness checks, or [`ContextStore`] completeness checks fail.
+    pub fn recover_with_durable_contexts(
+        store: S,
+        catalog: P,
+        worker: W,
+        env: E,
+        policy: SchedulerPolicy<R>,
+        durable_contexts: DurableContextStore<Item>,
+    ) -> Result<Self, RuntimeError>
+    where
+        Item: Clone + Eq + Hash,
+        S: EventLogStore,
+        W: WorkerPort<Item>,
+        E: RuntimeEnv,
+    {
+        let (context_log, contexts) = durable_contexts.into_parts();
+        Self::recover_with_context_sink(store, catalog, worker, env, policy, contexts, context_log)
     }
 }
 

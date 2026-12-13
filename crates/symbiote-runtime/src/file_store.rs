@@ -6,7 +6,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use symbiote_context::{Context, ContextId, ContextStore};
+use symbiote_context::{Context, ContextError, ContextId, ContextStore};
 use symbiote_event_log::{Accepted, CausalDepth, DEFAULT_MAX_EVENTS, EventId, EventLog, Proposal};
 use symbiote_kernel::Fact;
 
@@ -1331,6 +1331,113 @@ fn parse_context_log_reader_with_policy<
     Ok(ReplayedContextLog { store, persisted_entries, committed_len, line_count: line_num })
 }
 
+/// Single durable owner coupling a typed [`ContextStore<Item>`] with its
+/// append-only [`FileContextLog<Item>`].
+///
+/// Exposes read-only lookup and a single durable [`Self::intern`] operation so
+/// callers cannot intern unlogged [`Context`] values ahead of durable
+/// persistence.
+#[derive(Debug)]
+pub struct DurableContextStore<Item = String> {
+    log: FileContextLog<Item>,
+    store: ContextStore<Item>,
+}
+
+impl<Item: Clone + Eq + serde::de::DeserializeOwned> DurableContextStore<Item> {
+    /// Open or initialize `<dir>/contexts.jsonl` and construct a coupled
+    /// [`DurableContextStore`] owning both the replayed [`ContextStore`] and
+    /// its exclusive-locked [`FileContextLog`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the context log cannot be opened, locked, or
+    /// validated.
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let (log, store) = FileContextLog::<Item>::open(dir)?;
+        Ok(Self { log, store })
+    }
+}
+
+impl<Item: Clone + Eq + serde::Serialize + serde::de::DeserializeOwned> DurableContextStore<Item> {
+    /// Intern `context`, persisting any newly allocated binding to
+    /// `contexts.jsonl` before committing it to the local [`ContextStore`].
+    ///
+    /// Existing equal [`Context`] values reuse their first [`ContextId`] without
+    /// appending duplicate lines.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when durable persistence fails. Returns
+    /// `Ok(Err(ContextError))` when [`ContextId`] space is exhausted.
+    pub fn intern(
+        &mut self,
+        context: Context<Item>,
+    ) -> Result<Result<ContextId, ContextError>, StoreError> {
+        let log = &mut self.log;
+        self.store.intern_with_persist(context, |id, ctx| log.persist_context(id, ctx))
+    }
+}
+
+impl<Item: Eq> DurableContextStore<Item> {
+    /// Look up the [`ContextId`] of an already-persisted [`Context`] by value equality.
+    #[inline]
+    #[must_use]
+    pub fn find_id(&self, context: &Context<Item>) -> Option<ContextId> {
+        self.store.find_id(context)
+    }
+}
+
+impl<Item> DurableContextStore<Item> {
+    /// Look up an interned [`Context`] by [`ContextId`].
+    #[inline]
+    #[must_use]
+    pub fn get(&self, id: ContextId) -> Option<&Context<Item>> {
+        self.store.get(id)
+    }
+
+    /// Return the number of durably interned [`Context`] entries.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.store.len()
+    }
+
+    /// Return `true` when zero [`Context`] entries have been interned.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.store.is_empty()
+    }
+
+    /// Return the next [`ContextId`] that will be allocated on a fresh [`Self::intern`].
+    #[inline]
+    #[must_use]
+    pub const fn next_id(&self) -> Option<ContextId> {
+        self.store.next_id()
+    }
+
+    /// Borrow the underlying [`ContextStore`] read-only.
+    #[inline]
+    #[must_use]
+    pub const fn contexts(&self) -> &ContextStore<Item> {
+        &self.store
+    }
+
+    /// Borrow the underlying [`FileContextLog`] read-only.
+    #[inline]
+    #[must_use]
+    pub const fn log(&self) -> &FileContextLog<Item> {
+        &self.log
+    }
+
+    /// Decompose into the owned `(FileContextLog, ContextStore)` pair.
+    #[inline]
+    #[must_use]
+    pub fn into_parts(self) -> (FileContextLog<Item>, ContextStore<Item>) {
+        (self.log, self.store)
+    }
+}
+
 /// Durable on-disk persistence bundle for one `Session` directory.
 ///
 /// Manages `<dir>/event_log.jsonl` (via [`FileEventLogStore`]),
@@ -1412,6 +1519,18 @@ impl SessionPersistence {
         &self,
     ) -> Result<(FileContextLog<Item>, ContextStore<Item>), StoreError> {
         FileContextLog::<Item>::open(&self.dir)
+    }
+
+    /// Open and replay the session's coupled [`DurableContextStore`] owning both
+    /// the typed [`ContextStore`] and its exclusive-locked [`FileContextLog`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the context log cannot be opened, locked, or validated.
+    pub fn open_durable_context_store<Item: Clone + Eq + serde::de::DeserializeOwned>(
+        &self,
+    ) -> Result<DurableContextStore<Item>, StoreError> {
+        DurableContextStore::<Item>::open(&self.dir)
     }
 
     /// Atomically persist `contexts` to `<dir>/contexts.json`.
@@ -1523,11 +1642,12 @@ mod tests {
     };
 
     use super::{
-        CONTEXT_LOG_FILE_NAME, CONTEXTS_FILE_NAME, EVENT_LOG_FILE_NAME, EventLogReplayLimits,
-        FileContextLog, FileEventLogStore, LockedFile, SessionPersistence, encode_context_snapshot,
-        encode_jsonl_line, load_context_store, load_context_store_with_limit,
-        parse_context_log_reader, parse_event_log_reader, resolve_context_target,
-        save_context_store, sync_dir, write_sync_and_rename, write_temp_and_rename,
+        CONTEXT_LOG_FILE_NAME, CONTEXTS_FILE_NAME, DurableContextStore, EVENT_LOG_FILE_NAME,
+        EventLogReplayLimits, FileContextLog, FileEventLogStore, LockedFile, SessionPersistence,
+        encode_context_snapshot, encode_jsonl_line, load_context_store,
+        load_context_store_with_limit, parse_context_log_reader, parse_event_log_reader,
+        resolve_context_target, save_context_store, sync_dir, write_sync_and_rename,
+        write_temp_and_rename,
     };
     use crate::event_store::{ContextStoreSink, EventLogSnapshot, EventLogStore, StoreError};
 
@@ -3002,6 +3122,43 @@ mod tests {
                     String::from_utf8_lossy(line),
                 );
             }
+        }
+
+        #[test]
+        fn durable_context_store_couples_interning_lookup_and_reopen_parity() {
+            let checked = (|| -> Option<()> {
+                let dir = TempSessionDir::new("durable-context-store").ok()?;
+                let persistence = SessionPersistence::open(dir.path()).ok()?;
+                let mut durable = persistence.open_durable_context_store::<String>().ok()?;
+                assert!(durable.is_empty());
+                assert_eq!(durable.len(), 0);
+                assert_eq!(durable.next_id(), Some(ContextId::const_new::<1>()));
+
+                let c1 = Context::try_new(vec!["seed".to_owned()]).ok()?;
+                let c2 = Context::try_new(vec!["seed".to_owned(), "next".to_owned()]).ok()?;
+                let id1 = durable.intern(c1.clone()).ok()?.ok()?;
+                assert_eq!(durable.intern(c1.clone()).ok()?.ok()?, id1);
+                let id2 = durable.intern(c2.clone()).ok()?.ok()?;
+                assert_ne!(id1, id2);
+                assert_eq!(durable.len(), 2);
+                assert!(!durable.is_empty());
+                assert_eq!(durable.get(id1), Some(&c1));
+                assert_eq!(durable.find_id(&c2), Some(id2));
+                assert_eq!(durable.contexts().len(), 2);
+                assert_eq!(durable.log().len(), 2);
+                assert_eq!(durable.next_id(), Some(ContextId::const_new::<3>()));
+                drop(durable);
+
+                let reopened = DurableContextStore::<String>::open(dir.path()).ok()?;
+                assert_eq!(reopened.get(id1), Some(&c1));
+                assert_eq!(reopened.get(id2), Some(&c2));
+                assert_eq!(reopened.next_id(), Some(ContextId::const_new::<3>()));
+                let (log, store) = reopened.into_parts();
+                assert_eq!(log.len(), 2);
+                assert_eq!(store.len(), 2);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
         }
 
         #[cfg(unix)]

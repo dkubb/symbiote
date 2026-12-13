@@ -3270,6 +3270,56 @@ mod durable_persistence_scenarios {
     }
 
     #[test]
+    fn durable_context_store_runs_and_recovers_coordinator_end_to_end() {
+        let checked = (|| -> Option<()> {
+            let dir = TempSessionDir::new("durable-ctx-coordinator").ok()?;
+            let persistence = SessionPersistence::open(dir.path()).ok()?;
+            let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+            let seed = Context::try_new(vec!["seed".to_owned()]).ok()?;
+            let tag = GuardTag::const_new::<1>();
+            let j1 = JobId::const_new::<1>();
+
+            let mut before = Coordinator::with_durable_contexts(
+                persistence.open_event_log().ok()?,
+                InMemoryPatternCatalog::new(),
+                ScriptedWorker::default(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                persistence.open_durable_context_store::<String>().ok()?,
+            );
+            drop(before.start_session(SessionId::const_new::<1>(), wf, seed, tag).ok()?);
+            assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            before.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+            assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            before.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                job: j1,
+                outcome: tag,
+                context_delta: vec!["done".to_owned()],
+                expansion: None,
+            });
+            assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+            let live_accepted = before.view().event_log().accepted().to_vec();
+            drop(before);
+
+            let mut after = Coordinator::recover_with_durable_contexts(
+                persistence.open_event_log().ok()?,
+                InMemoryPatternCatalog::new(),
+                ScriptedWorker::default(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                persistence.open_durable_context_store::<String>().ok()?,
+            )
+            .ok()?;
+            assert_eq!(after.view().event_log().accepted(), live_accepted.as_slice());
+            assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
     fn scenario_temp_session_dir_preserves_preexisting_marker_on_collision_and_early_error() {
         let checked = (|| -> Option<()> {
             let sandbox = TempSessionDir::new("collision-sandbox").ok()?;
