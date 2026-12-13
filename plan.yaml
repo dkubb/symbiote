@@ -877,7 +877,7 @@ tasks:
   - T-BUG-WORKER-POLL-AND-IO-PARITY
 - id: T-EFF-LIVENESS-AND-STEERING
   title: Add liveness timeouts, shared build caching, streaming telemetry, and mid-flight steering
-  description: 'Wave 3 Self-Hosting Efficiency: replace fixed wall-clock poll caps with liveness-based worker timeouts, support shared Rust build caching (sccache / warm target dir) across isolated worktrees, emit streaming per-worker progress/token/cost telemetry, and expose pause/inject-guidance/resume coordinator steering for operator monitoring.'
+  description: 'Wave 3 Self-Hosting Efficiency: replace fixed wall-clock poll caps with liveness-based worker timeouts, support shared Rust build caching (sccache / warm target dir) across isolated worktrees, emit streaming per-worker progress/token/cost telemetry, and expose pause/inject-guidance/resume coordinator steering for operator monitoring. Also install a safe (zero-unsafe) SIGINT/SIGTERM interrupt handler in apps/symbiote so Ctrl-C terminates child process_group(0) workspace-writing agents cleanly instead of bypassing Drop cleanup (Codex Pass 25 High).'
   status: pending
   assignee: https://github.com/dkubb
   depends_on:
