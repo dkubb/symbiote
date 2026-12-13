@@ -937,7 +937,17 @@ fn check_tier0_isolation(repo_root: &Path) -> Result<(), String> {
     const TIER0_CRATES: &[(&str, &[&str])] = &[
         (
             "symbiote-petri",
-            &["session", "revision", "context", "capability", "executor", "scheduler", "llm"],
+            &[
+                "session",
+                "revision",
+                "context",
+                "capability",
+                "executor",
+                "scheduler",
+                "coordinator",
+                "job",
+                "llm",
+            ],
         ),
         (
             "symbiote-event-log",
@@ -950,6 +960,8 @@ fn check_tier0_isolation(repo_root: &Path) -> Result<(), String> {
                 "capability",
                 "executor",
                 "scheduler",
+                "coordinator",
+                "job",
                 "llm",
             ],
         ),
@@ -962,6 +974,8 @@ fn check_tier0_isolation(repo_root: &Path) -> Result<(), String> {
                 "revision",
                 "executor",
                 "scheduler",
+                "coordinator",
+                "job",
                 "event_log",
                 "llm",
             ],
@@ -987,9 +1001,8 @@ fn check_tier0_isolation(repo_root: &Path) -> Result<(), String> {
             }
             let content = fs::read_to_string(&file)
                 .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
-            let lower = content.to_ascii_lowercase();
             for word in *banned_words {
-                if contains_identifier_word(&lower, word) {
+                if contains_identifier_word(&content, word) {
                     return Err(format!(
                         "Tier 0 vocabulary leak: `{word}` found in `{}`",
                         file.display()
@@ -1001,14 +1014,51 @@ fn check_tier0_isolation(repo_root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn split_identifier_words(ident: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    for part in ident.split('_') {
+        if part.is_empty() {
+            continue;
+        }
+        let bytes = part.as_bytes();
+        let mut start = 0usize;
+        for i in 1..bytes.len() {
+            let prev = bytes[i - 1];
+            let curr = bytes[i];
+            let next = bytes.get(i + 1).copied();
+            let lower_or_digit_to_upper =
+                (prev.is_ascii_lowercase() || prev.is_ascii_digit()) && curr.is_ascii_uppercase();
+            let acronym_end = prev.is_ascii_uppercase()
+                && curr.is_ascii_uppercase()
+                && next.is_some_and(|n| n.is_ascii_lowercase());
+            if lower_or_digit_to_upper || acronym_end {
+                words.push(part[start..i].to_ascii_lowercase());
+                start = i;
+            }
+        }
+        words.push(part[start..].to_ascii_lowercase());
+    }
+    words
+}
+
 fn contains_identifier_word(haystack: &str, needle: &str) -> bool {
+    let needle_words = split_identifier_words(needle);
+    if needle_words.is_empty() {
+        return false;
+    }
     let bytes = haystack.as_bytes();
-    let nlen = needle.len();
-    for (idx, _) in haystack.match_indices(needle) {
-        let prev_ok = idx == 0 || !is_ident_char(bytes[idx - 1]);
-        let next_idx = idx + nlen;
-        let next_ok = next_idx == bytes.len() || !is_ident_char(bytes[next_idx]);
-        if prev_ok && next_ok {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_ident_char(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_ident_char(bytes[i]) {
+            i += 1;
+        }
+        let words = split_identifier_words(&haystack[start..i]);
+        if words.windows(needle_words.len()).any(|window| window == needle_words.as_slice()) {
             return true;
         }
     }
@@ -1193,8 +1243,16 @@ mod tests {
     #[test]
     fn identifier_word_boundary_matching() {
         assert!(contains_identifier_word("let session_id = 1;", "session_id"));
+        assert!(contains_identifier_word("let session_id = 1;", "session"));
         assert!(contains_identifier_word("fn run(session: u64)", "session"));
+        assert!(contains_identifier_word("pub struct SessionId(u64);", "session"));
+        assert!(contains_identifier_word("pub struct JobId(u64);", "job"));
+        assert!(contains_identifier_word("struct Coordinator;", "coordinator"));
+        assert!(contains_identifier_word("struct FileEventLogStore;", "event_log"));
+        assert!(contains_identifier_word("struct LLMSession;", "llm"));
+        assert!(contains_identifier_word("struct LLMSession;", "session"));
         assert!(!contains_identifier_word("let obsession = 1;", "session"));
+        assert!(!contains_identifier_word("struct ObsessionState;", "session"));
     }
 
     #[test]
