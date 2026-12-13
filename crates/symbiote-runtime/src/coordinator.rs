@@ -520,10 +520,15 @@ where
         C: ContextStoreSink<Item>,
     {
         let sink = &mut self.context_sink;
-        self.contexts
+        let id = self
+            .contexts
             .intern_with_persist(context, |id, ctx| sink.persist_context(id, ctx))
             .map_err(RuntimeError::Store)?
-            .map_err(RuntimeError::Context)
+            .map_err(RuntimeError::Context)?;
+        if let Some(stored) = self.contexts.get(id) {
+            self.context_sink.ensure_persisted(id, stored).map_err(RuntimeError::Store)?;
+        }
+        Ok(id)
     }
 
     /// Start a new `Session`, interning `initial_context`, persisting [`Fact::SessionStarted`],
@@ -1307,6 +1312,11 @@ where
                 }
                 Err(err) => return Err(RuntimeError::Store(err)),
             };
+            if let Some(stored) = contexts.get(output_context_id) {
+                context_sink
+                    .ensure_persisted(output_context_id, stored)
+                    .map_err(RuntimeError::Store)?;
+            }
 
             Ok(Command::ReportSuccess {
                 job: *job,

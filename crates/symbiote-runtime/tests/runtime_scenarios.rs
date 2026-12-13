@@ -3232,6 +3232,44 @@ mod durable_persistence_scenarios {
     }
 
     #[test]
+    fn detached_pre_interned_context_store_fails_closed_before_event_log_write() {
+        let checked = (|| -> Option<()> {
+            let dir = TempSessionDir::new("pre-interned-context").ok()?;
+            let persistence = SessionPersistence::open(dir.path()).ok()?;
+            let event_store = persistence.open_event_log().ok()?;
+            let (ctx_log, mut contexts) = persistence.open_context_log::<String>().ok()?;
+            let seed = Context::try_new(vec!["seed".to_owned()]).ok()?;
+            let _ = contexts.intern(seed.clone()).ok()?;
+
+            let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+            let mut coord = Coordinator::with_context_sink(
+                event_store,
+                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                ScriptedWorker::default(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                contexts,
+                ctx_log,
+            );
+            let res = coord.start_session(
+                SessionId::const_new::<1>(),
+                wf,
+                seed,
+                GuardTag::const_new::<1>(),
+            );
+            assert!(matches!(
+                res,
+                Err(RuntimeError::Store(StoreError::Backend(msg)))
+                    if msg.contains("is not durably persisted")
+            ));
+            assert!(coord.store().is_empty());
+            assert!(coord.context_sink().is_empty());
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
     fn scenario_temp_session_dir_preserves_preexisting_marker_on_collision_and_early_error() {
         let checked = (|| -> Option<()> {
             let sandbox = TempSessionDir::new("collision-sandbox").ok()?;

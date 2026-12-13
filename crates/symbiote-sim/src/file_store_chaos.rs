@@ -462,7 +462,7 @@ fn probe_context_and_snapshot_corruptions(base_dir: &Path, good_ctx_log: &Path) 
         let target = ctrl_dir.join(symbiote_runtime::CONTEXT_LOG_FILE_NAME);
         drop(fs::copy(good_ctx_log, &target));
         if !append_raw_bytes(&target, format!("{valid_entry}{valid_wm}").as_bytes())
-            || FileContextLog::open::<String>(&ctrl_dir).is_err()
+            || FileContextLog::<String>::open(&ctrl_dir).is_err()
         {
             return 0;
         }
@@ -494,7 +494,7 @@ fn probe_context_and_snapshot_corruptions(base_dir: &Path, good_ctx_log: &Path) 
             let target = dir.join(symbiote_runtime::CONTEXT_LOG_FILE_NAME);
             drop(fs::copy(good_ctx_log, &target));
             if append_raw_bytes(&target, suffix.as_bytes())
-                && err_contains(&FileContextLog::open::<String>(&dir), expected_err)
+                && err_contains(&FileContextLog::<String>::open(&dir), expected_err)
             {
                 rejected += 1;
             }
@@ -548,8 +548,8 @@ fn probe_disk_corruptions(base_dir: &Path, good_event_log: &Path, good_ctx_log: 
         }
         drop(held_ev);
     }
-    if let Ok((mut held_ctx, _)) = FileContextLog::open::<String>(base_dir) {
-        if err_contains(&FileContextLog::open::<String>(base_dir), "exclusive lock") {
+    if let Ok((mut held_ctx, _)) = FileContextLog::<String>::open(base_dir) {
+        if err_contains(&FileContextLog::<String>::open(base_dir), "exclusive lock") {
             rejected += 1;
         }
         // Valid watermark persistence round-trip on live FileContextLog.
@@ -575,7 +575,7 @@ fn probe_readonly_and_context_bijection(base_dir: &Path, good_ctx_log: &Path) ->
         verified += 1;
     }
     let ctx_torn_dir = base_dir.join("ctx-torn");
-    if FileContextLog::load_readonly::<String>(&ctx_torn_dir).is_ok() {
+    if FileContextLog::<String>::load_readonly(&ctx_torn_dir).is_ok() {
         verified += 1;
     }
     if SessionPersistence::open_readonly(base_dir.join("missing-dir-does-not-exist")).is_err() {
@@ -589,7 +589,7 @@ fn probe_readonly_and_context_bijection(base_dir: &Path, good_ctx_log: &Path) ->
         drop(fs::copy(good_ctx_log, &target));
         let suffix = b"{\"kind\":\"entry\",\"id\":9200,\"context\":[\"wm-x\"]}\n{\"kind\":\"watermark\",\"next_id\":1}\n";
         if append_raw_bytes(&target, suffix)
-            && let Ok((log, store)) = FileContextLog::open::<String>(&wm_dir)
+            && let Ok((log, store)) = FileContextLog::<String>::open(&wm_dir)
             && store.next_id() == Some(ContextId::const_new::<9201>())
             && log.dir() == wm_dir
             && log.path() == target
@@ -606,7 +606,7 @@ fn probe_readonly_and_context_bijection(base_dir: &Path, good_ctx_log: &Path) ->
     if fs::create_dir_all(&bio_dir).is_ok() {
         let target = bio_dir.join(symbiote_runtime::CONTEXT_LOG_FILE_NAME);
         drop(fs::copy(good_ctx_log, &target));
-        if let Ok((mut log, store)) = FileContextLog::open::<String>(&bio_dir)
+        if let Ok((mut log, store)) = FileContextLog::<String>::open(&bio_dir)
             && let Some((existing_id, existing_ctx)) = store.entries().first().cloned()
             && let Ok(fresh_ctx) = Context::try_new(vec!["fresh-unique-val".to_owned()])
         {
@@ -633,7 +633,7 @@ fn probe_event_log_tamper_and_duplicates(base_dir: &Path, good_event_log: &Path)
     if err_contains(&FileEventLogStore::open(empty_path), "must not be empty") {
         rejected += 1;
     }
-    if err_contains(&FileContextLog::open::<String>(empty_path), "must not be empty") {
+    if err_contains(&FileContextLog::<String>::open(empty_path), "must not be empty") {
         rejected += 1;
     }
     if err_contains(&SessionPersistence::open(empty_path), "must not be empty") {

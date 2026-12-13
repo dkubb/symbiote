@@ -96,6 +96,25 @@ pub trait ContextStoreSink<Item> {
     /// Returns [`StoreError`] when durable context persistence fails.
     fn persist_context(&mut self, id: ContextId, context: &Context<Item>)
     -> Result<(), StoreError>;
+
+    /// Verify that an already-interned `(id, context)` binding is durably
+    /// recorded in this sink before any referencing [`Fact`] is persisted.
+    ///
+    /// Pure in-memory sinks such as [`NoopContextSink`] accept all bindings by
+    /// default; durable sinks such as [`crate::FileContextLog`] fail closed if
+    /// an in-memory entry was pre-interned without durable persistence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when `(id, context)` is missing from or conflicts
+    /// with durable storage.
+    fn ensure_persisted(
+        &mut self,
+        _id: ContextId,
+        _context: &Context<Item>,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
 }
 
 /// Pure no-op [`ContextStoreSink`] used by default for in-memory [`crate::Coordinator`] sessions.
