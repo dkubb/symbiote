@@ -2834,16 +2834,194 @@ fn split_yaml_comment(line: &str) -> (&str, Option<&str>) {
     (line, None)
 }
 
-fn starts_yaml_block_scalar(code_part: &str) -> bool {
-    let Some((_, rhs)) = code_part.split_once(':') else {
+fn strip_yaml_quotes(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(trimmed)
+}
+
+fn strip_yaml_seq_dash(raw: &str) -> &str {
+    let mut cur = raw.trim_start();
+    while let Some(rest) = cur.strip_prefix('-') {
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            cur = rest.trim_start();
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+fn split_yaml_key_value(entry: &str) -> Option<(&str, &str)> {
+    let bytes = entry.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut key_was_quoted = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+                key_was_quoted = true;
+            }
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+                key_was_quoted = true;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_double = true,
+            b'\'' => in_single = true,
+            b':' => {
+                let next = bytes.get(idx + 1).copied();
+                let is_mapping_colon =
+                    next.is_none_or(|n| n.is_ascii_whitespace()) || key_was_quoted;
+                if is_mapping_colon {
+                    let key = strip_yaml_quotes(&entry[..idx]).trim();
+                    let val = entry[idx + 1..].trim();
+                    return (!key.is_empty()).then_some((key, val));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_yaml_flow_entries(flow_body: &str) -> Vec<&str> {
+    let mut entries = Vec::new();
+    let mut start = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    for (idx, b) in flow_body.bytes().enumerate() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_double = true,
+            b'\'' => in_single = true,
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b',' if brace_depth == 0 && bracket_depth == 0 => {
+                entries.push(&flow_body[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    entries.push(&flow_body[start..]);
+    entries
+}
+
+fn is_yaml_block_scalar_indicator(rhs: &str) -> bool {
+    let trimmed = rhs.trim();
+    let Some(rest) = trimmed.strip_prefix('|').or_else(|| trimmed.strip_prefix('>')) else {
         return false;
     };
-    let trimmed = rhs.trim();
-    matches!(trimmed, "|" | "|-" | "|+" | ">" | ">-" | ">+")
+    rest.bytes().all(|b| matches!(b, b'+' | b'-') || b.is_ascii_digit())
+}
+
+fn is_version_comment(comment: &str) -> bool {
+    let Some(first) = comment.split_whitespace().next() else {
+        return false;
+    };
+    let Some(after_v) = first.strip_prefix('v') else {
+        return false;
+    };
+    let (core, suffix) = match after_v.find(['-', '+']) {
+        Some(idx) => (&after_v[..idx], Some(&after_v[idx + 1..])),
+        None => (after_v, None),
+    };
+    let core_valid = !core.is_empty()
+        && core.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    let suffix_valid = suffix.is_none_or(|s| {
+        !s.is_empty()
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+    });
+    core_valid && suffix_valid
+}
+
+fn validate_uses_pin(
+    line_no: usize,
+    raw_value: &str,
+    comment_part: Option<&str>,
+) -> Option<String> {
+    let value = strip_yaml_quotes(raw_value).trim();
+    if value.starts_with("./") {
+        return None;
+    }
+    let Some((action, git_ref)) = value.rsplit_once('@') else {
+        return Some(format!("line {line_no}: `uses: {value}` is missing `@<40-char-sha>` pin"));
+    };
+    if action.is_empty() || git_ref.len() != 40 || !git_ref.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(format!("line {line_no}: `uses: {value}` must pin a 40-character commit SHA"));
+    }
+    if !comment_part.is_some_and(is_version_comment) {
+        return Some(format!(
+            "line {line_no}: `uses: {value}` must include a trailing `# v<version>` comment"
+        ));
+    }
+    None
+}
+
+fn check_flow_mapping_uses(
+    line_no: usize,
+    flow_body: &str,
+    comment_part: Option<&str>,
+) -> Option<String> {
+    for entry in split_yaml_flow_entries(flow_body) {
+        if let Some((key, val)) = split_yaml_key_value(entry.trim()) {
+            if key == "uses"
+                && let Some(err) = validate_uses_pin(line_no, val, comment_part)
+            {
+                return Some(err);
+            }
+            if let Some(nested) = val.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
+                && let Some(err) = check_flow_mapping_uses(line_no, nested, comment_part)
+            {
+                return Some(err);
+            }
+        }
+    }
+    None
+}
+
+struct YamlBlockScalar {
+    parent_indent: usize,
+    uses_capture: Option<(usize, Option<String>, Vec<String>)>,
 }
 
 fn find_workflow_pinning_violation(workflow_yaml: &str) -> Option<String> {
-    let mut block_scalar_indent: Option<usize> = None;
+    let mut block_scalar: Option<YamlBlockScalar> = None;
 
     for (line_idx, raw_line) in workflow_yaml.lines().enumerate() {
         let line_no = line_idx + 1;
@@ -2852,11 +3030,23 @@ fn find_workflow_pinning_violation(workflow_yaml: &str) -> Option<String> {
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(parent_indent) = block_scalar_indent {
-            if indent > parent_indent {
+        if let Some(ref mut scalar) = block_scalar {
+            if indent > scalar.parent_indent {
+                if let Some((_, _, lines)) = &mut scalar.uses_capture {
+                    lines.push(trimmed.to_owned());
+                }
                 continue;
             }
-            block_scalar_indent = None;
+            if let Some(YamlBlockScalar {
+                uses_capture: Some((uses_line, uses_comment, lines)),
+                ..
+            }) = block_scalar.take()
+            {
+                let folded = lines.join(" ");
+                if let Some(err) = validate_uses_pin(uses_line, &folded, uses_comment.as_deref()) {
+                    return Some(err);
+                }
+            }
         }
         if trimmed.starts_with('#') {
             continue;
@@ -2864,30 +3054,25 @@ fn find_workflow_pinning_violation(workflow_yaml: &str) -> Option<String> {
 
         let (code_part, comment_part) = split_yaml_comment(raw_line);
         let code_trimmed = code_part.trim();
+        let item_trimmed = strip_yaml_seq_dash(code_trimmed);
 
-        if let Some(uses_rhs) =
-            code_trimmed.strip_prefix("- uses:").or_else(|| code_trimmed.strip_prefix("uses:"))
-        {
-            let value = uses_rhs.trim().trim_matches('"').trim_matches('\'').trim();
-            if !value.starts_with("./") {
-                let Some((action, git_ref)) = value.rsplit_once('@') else {
-                    return Some(format!(
-                        "line {line_no}: `uses: {value}` is missing `@<40-char-sha>` pin"
-                    ));
-                };
-                if action.is_empty()
-                    || git_ref.len() != 40
-                    || !git_ref.bytes().all(|b| b.is_ascii_hexdigit())
-                {
-                    return Some(format!(
-                        "line {line_no}: `uses: {value}` must pin a 40-character commit SHA"
-                    ));
+        if let Some(flow_body) = item_trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+            if let Some(err) = check_flow_mapping_uses(line_no, flow_body, comment_part) {
+                return Some(err);
+            }
+        } else if let Some((key, val)) = split_yaml_key_value(item_trimmed) {
+            if is_yaml_block_scalar_indicator(val) {
+                let uses_capture =
+                    (key == "uses").then(|| (line_no, comment_part.map(str::to_owned), Vec::new()));
+                block_scalar = Some(YamlBlockScalar { parent_indent: indent, uses_capture });
+            } else if key == "uses" {
+                if let Some(err) = validate_uses_pin(line_no, val, comment_part) {
+                    return Some(err);
                 }
-                if comment_part.is_none_or(|c| c.trim().is_empty()) {
-                    return Some(format!(
-                        "line {line_no}: `uses: {value}` must include a trailing `# <version>` comment"
-                    ));
-                }
+            } else if let Some(flow_body) = val.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
+                && let Some(err) = check_flow_mapping_uses(line_no, flow_body, comment_part)
+            {
+                return Some(err);
             }
         }
 
@@ -2900,9 +3085,14 @@ fn find_workflow_pinning_violation(workflow_yaml: &str) -> Option<String> {
                 ));
             }
         }
+    }
 
-        if starts_yaml_block_scalar(code_trimmed) {
-            block_scalar_indent = Some(indent);
+    if let Some(YamlBlockScalar { uses_capture: Some((uses_line, uses_comment, lines)), .. }) =
+        block_scalar
+    {
+        let folded = lines.join(" ");
+        if let Some(err) = validate_uses_pin(uses_line, &folded, uses_comment.as_deref()) {
+            return Some(err);
         }
     }
 
@@ -4271,6 +4461,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - { name: Flow pin, uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 } # v7.0.1
       - uses: ./.github/actions/local-helper
       - name: Script block
         run: |
@@ -4299,6 +4490,26 @@ jobs:
                 "missing version comment",
                 "jobs:\n  ci:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n",
                 "version",
+            ),
+            (
+                "non-version TODO comment",
+                "jobs:\n  ci:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # TODO\n",
+                "version",
+            ),
+            (
+                "multi-space dash uses",
+                "jobs:\n  ci:\n    runs-on: ubuntu-24.04\n    steps:\n      -   uses: actions/checkout@v4\n",
+                "40-character commit SHA",
+            ),
+            (
+                "inline flow mapping uses",
+                "jobs:\n  ci:\n    runs-on: ubuntu-24.04\n    steps:\n      - { uses: actions/checkout@main }\n",
+                "40-character commit SHA",
+            ),
+            (
+                "folded scalar uses",
+                "jobs:\n  ci:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: >-\n          actions/checkout@v4\n",
+                "40-character commit SHA",
             ),
             ("ubuntu-latest runner", "jobs:\n  ci:\n    runs-on: ubuntu-latest\n", "-latest"),
             (
