@@ -444,6 +444,92 @@ fn delimiter_free_concatenation_pairs_have_distinct_petri_defs_and_validate() {
     ));
 }
 
+struct CommaActionLeft;
+impl JsonSchema for CommaActionLeft {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("CommaActionLeft")
+    }
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("X, Y")
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        String::json_schema(generator)
+    }
+}
+
+struct CommaGuardRight;
+impl JsonSchema for CommaGuardRight {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("CommaGuardRight")
+    }
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("Y, Z")
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        bool::json_schema(generator)
+    }
+}
+
+struct PlainX;
+impl JsonSchema for PlainX {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("PlainX")
+    }
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("X")
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        u16::json_schema(generator)
+    }
+}
+
+struct PlainZ;
+impl JsonSchema for PlainZ {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("PlainZ")
+    }
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("Z")
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        u16::json_schema(generator)
+    }
+}
+
+#[test]
+fn comma_bearing_parameter_schema_ids_stay_disjoint_across_all_petri_types() {
+    assert_ne!(
+        <TransitionBody<CommaActionLeft, PlainZ> as JsonSchema>::schema_id(),
+        <TransitionBody<PlainX, CommaGuardRight> as JsonSchema>::schema_id()
+    );
+    assert_ne!(
+        <Transition<CommaActionLeft, PlainZ> as JsonSchema>::schema_id(),
+        <Transition<PlainX, CommaGuardRight> as JsonSchema>::schema_id()
+    );
+    assert_ne!(
+        <PetriNet<CommaActionLeft, PlainZ> as JsonSchema>::schema_id(),
+        <PetriNet<PlainX, CommaGuardRight> as JsonSchema>::schema_id()
+    );
+    assert_ne!(
+        <WorkflowNet<CommaActionLeft, PlainZ> as JsonSchema>::schema_id(),
+        <WorkflowNet<PlainX, CommaGuardRight> as JsonSchema>::schema_id()
+    );
+    assert_ne!(
+        <ColoredToken<CommaActionLeft, PlainZ, bool> as JsonSchema>::schema_id(),
+        <ColoredToken<PlainX, CommaGuardRight, bool> as JsonSchema>::schema_id()
+    );
+
+    let wf_pair = schemars::schema_for!((
+        WorkflowNet<CommaActionLeft, PlainZ>,
+        WorkflowNet<PlainX, CommaGuardRight>
+    ));
+    let first_wf = sample_workflow_json(&json!("alpha"), Some(&json!(1)));
+    let second_wf = sample_workflow_json(&json!(7), Some(&json!(true)));
+    assert!(validate_schema(&wf_pair, &json!([first_wf, second_wf])));
+    assert!(!validate_schema(&wf_pair, &json!([first_wf, first_wf])));
+    assert!(!validate_schema(&wf_pair, &json!([second_wf, second_wf])));
+}
+
 #[test]
 fn recursive_root_ref_validates_one_level_composite_workflow_schema() {
     let wf_schema = schemars::schema_for!(WorkflowNet<String, GuardTag>);

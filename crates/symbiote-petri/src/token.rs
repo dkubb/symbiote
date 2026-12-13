@@ -136,12 +136,18 @@ where
     }
 
     fn schema_id() -> alloc::borrow::Cow<'static, str> {
+        let r_id = R::schema_id();
+        let d_id = D::schema_id();
+        let g_id = G::schema_id();
         alloc::borrow::Cow::Owned(alloc::format!(
-            "{}::ColoredToken<{}, {}, {}>",
+            "{}::ColoredToken<{}:{}, {}:{}, {}:{}>",
             module_path!(),
-            R::schema_id(),
-            D::schema_id(),
-            G::schema_id()
+            r_id.len(),
+            r_id,
+            d_id.len(),
+            d_id,
+            g_id.len(),
+            g_id
         ))
     }
 
@@ -244,21 +250,88 @@ mod tests {
                     }
                 }
 
+                struct CommaLeft;
+                impl JsonSchema for CommaLeft {
+                    fn schema_name() -> Cow<'static, str> {
+                        Cow::Borrowed("CommaLeft")
+                    }
+                    fn schema_id() -> Cow<'static, str> {
+                        Cow::Borrowed("A, B")
+                    }
+                    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                        String::json_schema(generator)
+                    }
+                }
+
+                struct CommaRight;
+                impl JsonSchema for CommaRight {
+                    fn schema_name() -> Cow<'static, str> {
+                        Cow::Borrowed("CommaRight")
+                    }
+                    fn schema_id() -> Cow<'static, str> {
+                        Cow::Borrowed("B, C")
+                    }
+                    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                        u16::json_schema(generator)
+                    }
+                }
+
+                struct FramedLeft;
+                impl JsonSchema for FramedLeft {
+                    fn schema_name() -> Cow<'static, str> {
+                        Cow::Borrowed("FramedLeft")
+                    }
+                    fn schema_id() -> Cow<'static, str> {
+                        Cow::Borrowed("1:A, 1:B")
+                    }
+                    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                        String::json_schema(generator)
+                    }
+                }
+
+                struct FramedRight;
+                impl JsonSchema for FramedRight {
+                    fn schema_name() -> Cow<'static, str> {
+                        Cow::Borrowed("FramedRight")
+                    }
+                    fn schema_id() -> Cow<'static, str> {
+                        Cow::Borrowed("1:B, 1:C")
+                    }
+                    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                        u16::json_schema(generator)
+                    }
+                }
+
                 #[test]
                 fn delimits_origin_data_and_guard_parameters_unambiguously() {
+                    let r_id = u64::schema_id();
+                    let d_id = String::schema_id();
+                    let g_id = GuardTag::schema_id();
                     let id = <ColoredToken<u64, String, GuardTag> as JsonSchema>::schema_id();
                     assert_eq!(
                         id.as_ref(),
                         alloc::format!(
-                            "symbiote_petri::token::ColoredToken<{}, {}, {}>",
-                            u64::schema_id(),
-                            String::schema_id(),
-                            GuardTag::schema_id()
+                            "symbiote_petri::token::ColoredToken<{}:{r_id}, {}:{d_id}, {}:{g_id}>",
+                            r_id.len(),
+                            d_id.len(),
+                            g_id.len()
                         )
                     );
                     assert_ne!(
                         <ColoredToken<PartA, PartBc, bool> as JsonSchema>::schema_id(),
                         <ColoredToken<PartAb, PartC, bool> as JsonSchema>::schema_id()
+                    );
+                    assert_ne!(
+                        <ColoredToken<CommaLeft, PartC, bool> as JsonSchema>::schema_id(),
+                        <ColoredToken<PartA, CommaRight, bool> as JsonSchema>::schema_id()
+                    );
+                    assert_ne!(
+                        <ColoredToken<bool, CommaLeft, PartC> as JsonSchema>::schema_id(),
+                        <ColoredToken<bool, PartA, CommaRight> as JsonSchema>::schema_id()
+                    );
+                    assert_ne!(
+                        <ColoredToken<FramedLeft, PartC, bool> as JsonSchema>::schema_id(),
+                        <ColoredToken<PartA, FramedRight, bool> as JsonSchema>::schema_id()
                     );
                 }
             }

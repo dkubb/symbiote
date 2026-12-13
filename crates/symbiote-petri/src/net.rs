@@ -583,11 +583,15 @@ where
     }
 
     fn schema_id() -> alloc::borrow::Cow<'static, str> {
+        let a_id = A::schema_id();
+        let g_id = G::schema_id();
         alloc::borrow::Cow::Owned(alloc::format!(
-            "{}::Transition<{}, {}>",
+            "{}::Transition<{}:{}, {}:{}>",
             module_path!(),
-            A::schema_id(),
-            G::schema_id()
+            a_id.len(),
+            a_id,
+            g_id.len(),
+            g_id
         ))
     }
 
@@ -678,11 +682,15 @@ where
     }
 
     fn schema_id() -> alloc::borrow::Cow<'static, str> {
+        let a_id = A::schema_id();
+        let g_id = G::schema_id();
         alloc::borrow::Cow::Owned(alloc::format!(
-            "{}::PetriNet<{}, {}>",
+            "{}::PetriNet<{}:{}, {}:{}>",
             module_path!(),
-            A::schema_id(),
-            G::schema_id()
+            a_id.len(),
+            a_id,
+            g_id.len(),
+            g_id
         ))
     }
 
@@ -710,11 +718,15 @@ where
     }
 
     fn schema_id() -> alloc::borrow::Cow<'static, str> {
+        let a_id = A::schema_id();
+        let g_id = G::schema_id();
         alloc::borrow::Cow::Owned(alloc::format!(
-            "{}::TransitionBody<{}, {}>",
+            "{}::TransitionBody<{}:{}, {}:{}>",
             module_path!(),
-            A::schema_id(),
-            G::schema_id()
+            a_id.len(),
+            a_id,
+            g_id.len(),
+            g_id
         ))
     }
 
@@ -784,6 +796,58 @@ mod tests {
         }
     }
 
+    struct CommaLeft;
+    impl JsonSchema for CommaLeft {
+        fn schema_name() -> Cow<'static, str> {
+            Cow::Borrowed("CommaLeft")
+        }
+        fn schema_id() -> Cow<'static, str> {
+            Cow::Borrowed("A, B")
+        }
+        fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+            String::json_schema(generator)
+        }
+    }
+
+    struct CommaRight;
+    impl JsonSchema for CommaRight {
+        fn schema_name() -> Cow<'static, str> {
+            Cow::Borrowed("CommaRight")
+        }
+        fn schema_id() -> Cow<'static, str> {
+            Cow::Borrowed("B, C")
+        }
+        fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+            u16::json_schema(generator)
+        }
+    }
+
+    struct FramedLeft;
+    impl JsonSchema for FramedLeft {
+        fn schema_name() -> Cow<'static, str> {
+            Cow::Borrowed("FramedLeft")
+        }
+        fn schema_id() -> Cow<'static, str> {
+            Cow::Borrowed("1:A, 1:B")
+        }
+        fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+            String::json_schema(generator)
+        }
+    }
+
+    struct FramedRight;
+    impl JsonSchema for FramedRight {
+        fn schema_name() -> Cow<'static, str> {
+            Cow::Borrowed("FramedRight")
+        }
+        fn schema_id() -> Cow<'static, str> {
+            Cow::Borrowed("1:B, 1:C")
+        }
+        fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+            u16::json_schema(generator)
+        }
+    }
+
     mod transition_body {
         mod json_schema {
             mod schema_id {
@@ -791,18 +855,28 @@ mod tests {
 
                 #[test]
                 fn delimits_action_and_guard_parameters_unambiguously() {
+                    let s_id = String::schema_id();
+                    let g_id = GuardTag::schema_id();
                     let id = <TransitionBody<String, GuardTag> as JsonSchema>::schema_id();
                     assert_eq!(
                         id.as_ref(),
                         alloc::format!(
-                            "symbiote_petri::net::TransitionBody<{}, {}>",
-                            String::schema_id(),
-                            GuardTag::schema_id()
+                            "symbiote_petri::net::TransitionBody<{}:{s_id}, {}:{g_id}>",
+                            s_id.len(),
+                            g_id.len()
                         )
                     );
                     assert_ne!(
                         <TransitionBody<PartA, PartBc> as JsonSchema>::schema_id(),
                         <TransitionBody<PartAb, PartC> as JsonSchema>::schema_id()
+                    );
+                    assert_ne!(
+                        <TransitionBody<CommaLeft, PartC> as JsonSchema>::schema_id(),
+                        <TransitionBody<PartA, CommaRight> as JsonSchema>::schema_id()
+                    );
+                    assert_ne!(
+                        <TransitionBody<FramedLeft, PartC> as JsonSchema>::schema_id(),
+                        <TransitionBody<PartA, FramedRight> as JsonSchema>::schema_id()
                     );
                 }
             }
@@ -816,18 +890,28 @@ mod tests {
 
                 #[test]
                 fn delimits_action_and_guard_parameters_unambiguously() {
+                    let s_id = String::schema_id();
+                    let g_id = GuardTag::schema_id();
                     let id = <Transition<String, GuardTag> as JsonSchema>::schema_id();
                     assert_eq!(
                         id.as_ref(),
                         alloc::format!(
-                            "symbiote_petri::net::Transition<{}, {}>",
-                            String::schema_id(),
-                            GuardTag::schema_id()
+                            "symbiote_petri::net::Transition<{}:{s_id}, {}:{g_id}>",
+                            s_id.len(),
+                            g_id.len()
                         )
                     );
                     assert_ne!(
                         <Transition<PartA, PartBc> as JsonSchema>::schema_id(),
                         <Transition<PartAb, PartC> as JsonSchema>::schema_id()
+                    );
+                    assert_ne!(
+                        <Transition<CommaLeft, PartC> as JsonSchema>::schema_id(),
+                        <Transition<PartA, CommaRight> as JsonSchema>::schema_id()
+                    );
+                    assert_ne!(
+                        <Transition<FramedLeft, PartC> as JsonSchema>::schema_id(),
+                        <Transition<PartA, FramedRight> as JsonSchema>::schema_id()
                     );
                 }
             }
@@ -841,18 +925,28 @@ mod tests {
 
                 #[test]
                 fn delimits_action_and_guard_parameters_unambiguously() {
+                    let s_id = String::schema_id();
+                    let g_id = GuardTag::schema_id();
                     let id = <PetriNet<String, GuardTag> as JsonSchema>::schema_id();
                     assert_eq!(
                         id.as_ref(),
                         alloc::format!(
-                            "symbiote_petri::net::PetriNet<{}, {}>",
-                            String::schema_id(),
-                            GuardTag::schema_id()
+                            "symbiote_petri::net::PetriNet<{}:{s_id}, {}:{g_id}>",
+                            s_id.len(),
+                            g_id.len()
                         )
                     );
                     assert_ne!(
                         <PetriNet<PartA, PartBc> as JsonSchema>::schema_id(),
                         <PetriNet<PartAb, PartC> as JsonSchema>::schema_id()
+                    );
+                    assert_ne!(
+                        <PetriNet<CommaLeft, PartC> as JsonSchema>::schema_id(),
+                        <PetriNet<PartA, CommaRight> as JsonSchema>::schema_id()
+                    );
+                    assert_ne!(
+                        <PetriNet<FramedLeft, PartC> as JsonSchema>::schema_id(),
+                        <PetriNet<PartA, FramedRight> as JsonSchema>::schema_id()
                     );
                 }
             }
