@@ -9,6 +9,9 @@ use symbiote_atlas::{Pattern, pattern_json_schema};
 use symbiote_petri::GuardTag;
 
 fn resolve_def<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
+    if reference == "#" {
+        return Some(root);
+    }
     let name = reference.strip_prefix("#/$defs/")?;
     root.get("$defs")?.get(name)
 }
@@ -268,6 +271,38 @@ fn mixed_pattern_pairs_generate_distinct_defs_and_validate_both_orders() {
         assert!(serde_json::from_value::<GuardMix>(json!([tag_pat, bool_pat])).is_ok());
         assert!(serde_json::from_value::<GuardMix>(json!([tag_pat, tag_pat])).is_err());
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, schemars::JsonSchema)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[allow(dead_code, reason = "tuple fields exist for JsonSchema schema_id collision tests")]
+struct Men(String);
+
+#[derive(Debug, Clone, PartialEq, Eq, schemars::JsonSchema)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[allow(dead_code, reason = "tuple fields exist for JsonSchema schema_id collision tests")]
+struct Menu(u16);
+
+#[test]
+fn delimiter_free_concatenation_pattern_pair_has_distinct_defs_and_validates() {
+    assert_ne!(
+        <Pattern<Men, u16> as JsonSchema>::schema_id(),
+        <Pattern<Menu, i16> as JsonSchema>::schema_id()
+    );
+
+    let pair = schemars::schema_for!((Pattern<Men, u16>, Pattern<Menu, i16>));
+    let prefix = pair.as_value().get("prefixItems").and_then(Value::as_array);
+    assert_eq!(prefix.map(Vec::len), Some(2));
+    assert_ne!(
+        prefix.and_then(|p| p.first()).and_then(|s| s.get("$ref")),
+        prefix.and_then(|p| p.get(1)).and_then(|s| s.get("$ref")),
+    );
+
+    let first_pat = sample_pattern_json(&json!("alpha"), &json!(42));
+    let second_pat = sample_pattern_json(&json!(7), &json!(-3));
+    assert!(validate_schema(&pair, &json!([first_pat, second_pat])));
+    assert!(!validate_schema(&pair, &json!([first_pat, first_pat])));
+    assert!(!validate_schema(&pair, &json!([second_pat, second_pat])));
 }
 
 #[test]

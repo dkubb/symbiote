@@ -236,7 +236,12 @@ where
     }
 
     fn schema_id() -> alloc::borrow::Cow<'static, str> {
-        RawPattern::<A, G>::schema_id()
+        alloc::borrow::Cow::Owned(alloc::format!(
+            "{}::Pattern<{}, {}>",
+            module_path!(),
+            A::schema_id(),
+            G::schema_id()
+        ))
     }
 
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
@@ -605,6 +610,87 @@ mod tests {
                 );
             }
         }
+
+        #[cfg(feature = "schemars")]
+        mod json_schema {
+            mod schema_id {
+                use alloc::borrow::Cow;
+                use alloc::string::String;
+                use schemars::JsonSchema;
+                use symbiote_petri::GuardTag;
+
+                use crate::pattern::Pattern;
+
+                struct PartA;
+                impl JsonSchema for PartA {
+                    fn schema_name() -> Cow<'static, str> {
+                        Cow::Borrowed("PartA")
+                    }
+                    fn schema_id() -> Cow<'static, str> {
+                        Cow::Borrowed("A")
+                    }
+                    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                        String::json_schema(generator)
+                    }
+                }
+
+                struct PartBc;
+                impl JsonSchema for PartBc {
+                    fn schema_name() -> Cow<'static, str> {
+                        Cow::Borrowed("PartBc")
+                    }
+                    fn schema_id() -> Cow<'static, str> {
+                        Cow::Borrowed("BC")
+                    }
+                    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                        u16::json_schema(generator)
+                    }
+                }
+
+                struct PartAb;
+                impl JsonSchema for PartAb {
+                    fn schema_name() -> Cow<'static, str> {
+                        Cow::Borrowed("PartAb")
+                    }
+                    fn schema_id() -> Cow<'static, str> {
+                        Cow::Borrowed("AB")
+                    }
+                    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                        u16::json_schema(generator)
+                    }
+                }
+
+                struct PartC;
+                impl JsonSchema for PartC {
+                    fn schema_name() -> Cow<'static, str> {
+                        Cow::Borrowed("PartC")
+                    }
+                    fn schema_id() -> Cow<'static, str> {
+                        Cow::Borrowed("C")
+                    }
+                    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                        String::json_schema(generator)
+                    }
+                }
+
+                #[test]
+                fn delimits_action_and_guard_parameters_unambiguously() {
+                    let id = <Pattern<String, GuardTag> as JsonSchema>::schema_id();
+                    assert_eq!(
+                        id.as_ref(),
+                        alloc::format!(
+                            "symbiote_atlas::pattern::Pattern<{}, {}>",
+                            String::schema_id(),
+                            GuardTag::schema_id()
+                        )
+                    );
+                    assert_ne!(
+                        <Pattern<PartA, PartBc> as JsonSchema>::schema_id(),
+                        <Pattern<PartAb, PartC> as JsonSchema>::schema_id()
+                    );
+                }
+            }
+        }
     }
 
     #[cfg(feature = "schemars")]
@@ -655,17 +741,24 @@ mod proptests {
         }
     }
 
-    #[cfg(feature = "serde")]
+    #[cfg(any(feature = "serde", feature = "schemars"))]
     mod pattern {
+        #[cfg(feature = "serde")]
         use alloc::string::String;
+        #[cfg(feature = "serde")]
         use alloc::vec;
 
+        #[cfg(feature = "serde")]
         use symbiote_petri::{InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet};
 
+        #[cfg(feature = "serde")]
         use super::*;
+        #[cfg(feature = "serde")]
         use crate::id::{PatternId, PatternVersion};
+        #[cfg(feature = "serde")]
         use crate::pattern::Pattern;
 
+        #[cfg(feature = "serde")]
         proptest! {
             #[test]
             fn json_round_trip_preserves_pattern(
@@ -693,6 +786,50 @@ mod proptests {
                     if let Ok(pj) = encoded {
                         let decoded = Pattern::<String>::from_json(&pj);
                         prop_assert_eq!(decoded.ok(), Some(pattern));
+                    }
+                }
+            }
+        }
+
+        #[cfg(feature = "schemars")]
+        mod json_schema {
+            mod schema_id {
+                use alloc::borrow::Cow;
+                use alloc::string::String;
+                use proptest::prelude::*;
+                use schemars::JsonSchema;
+                use symbiote_petri::GuardTag;
+
+                use crate::pattern::Pattern;
+
+                fn pick_pattern_id(action: u8, guard: u8) -> Cow<'static, str> {
+                    match (action % 3, guard % 3) {
+                        (0, 0) => <Pattern<String, GuardTag> as JsonSchema>::schema_id(),
+                        (0, 1) => <Pattern<String, u16> as JsonSchema>::schema_id(),
+                        (0, _) => <Pattern<String, bool> as JsonSchema>::schema_id(),
+                        (1, 0) => <Pattern<u16, GuardTag> as JsonSchema>::schema_id(),
+                        (1, 1) => <Pattern<u16, u16> as JsonSchema>::schema_id(),
+                        (1, _) => <Pattern<u16, bool> as JsonSchema>::schema_id(),
+                        (_, 0) => <Pattern<bool, GuardTag> as JsonSchema>::schema_id(),
+                        (_, 1) => <Pattern<bool, u16> as JsonSchema>::schema_id(),
+                        (_, _) => <Pattern<bool, bool> as JsonSchema>::schema_id(),
+                    }
+                }
+
+                proptest! {
+                    #[test]
+                    fn injective_across_parameter_pairs(
+                        a1 in 0u8..3,
+                        g1 in 0u8..3,
+                        a2 in 0u8..3,
+                        g2 in 0u8..3,
+                    ) {
+                        let id1 = pick_pattern_id(a1, g1);
+                        let id2 = pick_pattern_id(a2, g2);
+                        prop_assert_eq!(id1 == id2, (a1, g1) == (a2, g2));
+                        prop_assert!(id1.starts_with("symbiote_atlas::pattern::Pattern<"));
+                        prop_assert!(id1.contains(", "));
+                        prop_assert!(id1.ends_with('>'));
                     }
                 }
             }
