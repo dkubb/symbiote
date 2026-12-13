@@ -1,5 +1,6 @@
 //! Verus-verified lifecycle transition laws and revision ordering proofs for `symbiote-kernel`.
 
+use symbiote_context::MAX_CONTEXT_ITEMS;
 use symbiote_petri::GuardTag;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{Seq, SpecNeg, View, int};
@@ -7,6 +8,8 @@ use vstd::prelude::{Seq, SpecNeg, View, int};
 use crate::domain::{
     ExpansionState, FailureKind, JobPhase, RevisionId, ScopeOutputState, SpliceAdmissibility,
 };
+
+const _: () = assert!(KERNEL_MAX_CONTEXT_ITEMS == MAX_CONTEXT_ITEMS);
 
 /// Default outcome `GuardTag` (`1`) derived when entering a zero-port composite `Transition`.
 pub const DEFAULT_COMPOSITE_ENTRY_OUTCOME: GuardTag = GuardTag::const_new::<1>();
@@ -881,6 +884,74 @@ verin::verus! {
             consumed_tags.len() == 0 ==> claimed_outcome != default_outcome,
     {
     }
+
+    /// Local mirror of `symbiote_context::MAX_CONTEXT_ITEMS` verified at compile time.
+    pub const KERNEL_MAX_CONTEXT_ITEMS: usize = 256;
+
+    /// Mathematical sum of the first `count` delta lengths in `lens`.
+    pub open spec fn spec_sum_upto(lens: Seq<usize>, count: int) -> int
+        decreases count,
+    {
+        if count <= 0 || lens.len() == 0 {
+            0
+        } else {
+            spec_sum_upto(lens, count - 1) + lens[count - 1] as int
+        }
+    }
+
+    /// Mathematical sum of all delta lengths in `lens`.
+    pub open spec fn spec_sum(lens: Seq<usize>) -> int {
+        spec_sum_upto(lens, lens.len() as int)
+    }
+
+    /// Prove that partial sums of non-negative `usize` lengths are monotonically non-decreasing.
+    proof fn lemma_sum_upto_mono(lens: Seq<usize>, lo: int, hi: int)
+        requires
+            0 <= lo && lo <= hi && hi <= lens.len(),
+        ensures
+            spec_sum_upto(lens, lo) <= spec_sum_upto(lens, hi),
+        decreases hi - lo,
+    {
+        if lo < hi {
+            lemma_sum_upto_mono(lens, lo, hi - 1);
+            assert(lens[hi - 1] as int >= 0);
+        }
+    }
+
+    /// Compute the exact bounded sum of provenance-deduplicated ancestor delta
+    /// lengths, returning `None` when the mathematical total exceeds
+    /// [`KERNEL_MAX_CONTEXT_ITEMS`] (`256`).
+    #[must_use]
+    pub fn checked_provenance_join_len(delta_lens: &[usize]) -> (out: Option<usize>)
+        ensures
+            out matches Some(total) ==> (
+                total as int == spec_sum(delta_lens@)
+                && total <= KERNEL_MAX_CONTEXT_ITEMS
+            ),
+            out is None ==> spec_sum(delta_lens@) > KERNEL_MAX_CONTEXT_ITEMS,
+    {
+        let mut total: usize = 0;
+        let mut idx: usize = 0;
+        while idx < delta_lens.len()
+            invariant
+                idx <= delta_lens@.len(),
+                total <= KERNEL_MAX_CONTEXT_ITEMS,
+                total as int == spec_sum_upto(delta_lens@, idx as int),
+            decreases delta_lens@.len() - idx,
+        {
+            let delta = delta_lens[idx];
+            if delta > KERNEL_MAX_CONTEXT_ITEMS - total {
+                proof {
+                    assert(spec_sum_upto(delta_lens@, (idx + 1) as int) == total as int + delta as int);
+                    lemma_sum_upto_mono(delta_lens@, (idx + 1) as int, delta_lens@.len() as int);
+                }
+                return None;
+            }
+            total += delta;
+            idx += 1;
+        }
+        Some(total)
+    }
 }
 
 #[cfg(test)]
@@ -888,10 +959,10 @@ mod tests {
     use symbiote_petri::GuardTag;
 
     use super::{
-        DEFAULT_COMPOSITE_ENTRY_OUTCOME, ExpansionAction, LifecycleAction, ScopeAction, ScopeRole,
-        TransitionOutcome, check_composite_entry_outcome, check_expansion_resolution,
-        check_phase_transition, check_revision_strictly_increasing, check_scope_action,
-        check_splice_admissibility,
+        DEFAULT_COMPOSITE_ENTRY_OUTCOME, ExpansionAction, KERNEL_MAX_CONTEXT_ITEMS,
+        LifecycleAction, ScopeAction, ScopeRole, TransitionOutcome, check_composite_entry_outcome,
+        check_expansion_resolution, check_phase_transition, check_revision_strictly_increasing,
+        check_scope_action, check_splice_admissibility, checked_provenance_join_len,
     };
     use crate::domain::{
         ExpansionState, FailureKind, JobPhase, RevisionId, ScopeOutputState, SpliceAdmissibility,
@@ -1287,6 +1358,27 @@ mod tests {
         assert_eq!(check_composite_entry_outcome(None, DEFAULT_COMPOSITE_ENTRY_OUTCOME), g1);
         assert_eq!(check_composite_entry_outcome(None, g7), g7);
     }
+
+    mod checked_provenance_join_len {
+        use super::*;
+
+        #[test]
+        fn sums_in_bound_deltas_and_rejects_overflow_fail_closed() {
+            assert_eq!(checked_provenance_join_len(&[]), Some(0));
+            assert_eq!(checked_provenance_join_len(&[0, 1, 2, 3]), Some(6));
+            assert_eq!(
+                checked_provenance_join_len(&[KERNEL_MAX_CONTEXT_ITEMS]),
+                Some(KERNEL_MAX_CONTEXT_ITEMS)
+            );
+            assert_eq!(
+                checked_provenance_join_len(&[100, 100, 56]),
+                Some(KERNEL_MAX_CONTEXT_ITEMS)
+            );
+            assert_eq!(checked_provenance_join_len(&[KERNEL_MAX_CONTEXT_ITEMS + 1]), None);
+            assert_eq!(checked_provenance_join_len(&[100, 100, 57]), None);
+            assert_eq!(checked_provenance_join_len(&[1, usize::MAX]), None);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1295,9 +1387,10 @@ mod proptests {
     use symbiote_petri::GuardTag;
 
     use super::{
-        ExpansionAction, LifecycleAction, ScopeAction, ScopeRole, check_composite_entry_outcome,
-        check_expansion_resolution, check_phase_transition, check_revision_strictly_increasing,
-        check_scope_action, check_splice_admissibility,
+        ExpansionAction, KERNEL_MAX_CONTEXT_ITEMS, LifecycleAction, ScopeAction, ScopeRole,
+        check_composite_entry_outcome, check_expansion_resolution, check_phase_transition,
+        check_revision_strictly_increasing, check_scope_action, check_splice_admissibility,
+        checked_provenance_join_len,
     };
     use crate::domain::{
         ExpansionState, FailureKind, JobPhase, RevisionId, ScopeOutputState, SpliceAdmissibility,
@@ -1443,6 +1536,25 @@ mod proptests {
                 let first_tag = tags.first().and_then(|&raw| GuardTag::try_new(raw).ok());
                 let derived = check_composite_entry_outcome(first_tag, default_outcome);
                 prop_assert_eq!(derived, first_tag.unwrap_or(default_outcome));
+            }
+        }
+    }
+
+    mod checked_provenance_join_len {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn agrees_with_exact_u128_sum_against_max_context_items(
+                lens in prop::collection::vec(0usize..=140, 0..=12),
+            ) {
+                let exact: u128 = lens.iter().map(|&n| n as u128).sum();
+                let res = checked_provenance_join_len(&lens);
+                if exact <= KERNEL_MAX_CONTEXT_ITEMS as u128 {
+                    prop_assert_eq!(res.map(|v| v as u128), Some(exact));
+                } else {
+                    prop_assert_eq!(res, None);
+                }
             }
         }
     }

@@ -4024,3 +4024,194 @@ fn kernel_16_apply_and_replay_with_contexts_enforce_monotonic_job_output_context
     }
     Ok(())
 }
+
+fn build_overlapping_diamond_workflow()
+-> Result<WorkflowNet<CapabilityId, GuardTag>, Box<dyn Error>> {
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let p3 = PlaceId::const_new::<3>();
+    let p4 = PlaceId::const_new::<4>();
+    let p5 = PlaceId::const_new::<5>();
+    let p6 = PlaceId::const_new::<6>();
+    let p7 = PlaceId::const_new::<7>();
+    let p8 = PlaceId::const_new::<8>();
+    let p9 = PlaceId::const_new::<9>();
+
+    let tr_a = Transition::try_atomic(
+        TransitionId::const_new::<1>(),
+        vec![InputPort::dependency(p1, None)],
+        vec![p2, p3],
+        CapabilityId::const_new::<101>(),
+    )?;
+    let tr_b = Transition::try_atomic(
+        TransitionId::const_new::<2>(),
+        vec![InputPort::dependency(p2, None)],
+        vec![p4],
+        CapabilityId::const_new::<102>(),
+    )?;
+    let tr_c = Transition::try_atomic(
+        TransitionId::const_new::<3>(),
+        vec![InputPort::dependency(p3, None)],
+        vec![p5, p6],
+        CapabilityId::const_new::<103>(),
+    )?;
+    let tr_d = Transition::try_atomic(
+        TransitionId::const_new::<4>(),
+        vec![InputPort::dependency(p4, None), InputPort::dependency(p5, None)],
+        vec![p7],
+        CapabilityId::const_new::<104>(),
+    )?;
+    let tr_e = Transition::try_atomic(
+        TransitionId::const_new::<5>(),
+        vec![InputPort::dependency(p6, None)],
+        vec![p8],
+        CapabilityId::const_new::<105>(),
+    )?;
+    let tr_f = Transition::try_atomic(
+        TransitionId::const_new::<6>(),
+        vec![InputPort::dependency(p7, None), InputPort::dependency(p8, None)],
+        vec![p9],
+        CapabilityId::const_new::<106>(),
+    )?;
+    let net = PetriNet::try_new(
+        vec![p1, p2, p3, p4, p5, p6, p7, p8, p9],
+        vec![tr_a, tr_b, tr_c, tr_d, tr_e, tr_f],
+    )?;
+    Ok(WorkflowNet::try_new(net, p1, p9, Vec::new())?)
+}
+
+fn run_atomic_step<Item: Clone + Eq>(
+    state: &mut ExecutionState,
+    store: &mut ContextStore<Item>,
+    seq: &mut u64,
+    job: JobId,
+    transition: TransitionId,
+    selected_indices: Vec<usize>,
+    delta: &[Item],
+) -> Result<ContextId, Box<dyn Error>> {
+    let tag = GuardTag::const_new::<1>();
+    for cmd in [
+        Command::CreateJob { scope: ROOT_SCOPE_ID, job, transition, selected_indices },
+        Command::SubmitJob { job },
+        Command::MarkRunning { job },
+    ] {
+        let eid = EventId::try_new(1, *seq)?;
+        *seq += 1;
+        state.apply_with_contexts(Proposal::new(eid, cmd), store)?;
+    }
+    let derived = state.derive_effective_input(job, store)?;
+    let output_ctx = derived.context().extend(delta)?;
+    let out_id = store.intern(output_ctx)?;
+    let eid = EventId::try_new(1, *seq)?;
+    *seq += 1;
+    state.apply_with_contexts(
+        Proposal::new(
+            eid,
+            Command::ReportSuccess {
+                job,
+                outcome: tag,
+                output_context_id: out_id,
+                proposed_expansion: None,
+            },
+        ),
+        store,
+    )?;
+    Ok(out_id)
+}
+
+fn assert_overlapping_diamond_dedup() -> TestResult {
+    let tag = GuardTag::const_new::<1>();
+    let mut store = ContextStore::<&'static str>::new();
+    let root_ctx = store.intern(Context::try_new(vec!["root"])?)?;
+    let mut state = ExecutionState::new();
+    let mut seq = 1u64;
+    state.apply_with_contexts(
+        Proposal::new(
+            EventId::try_new(1, seq)?,
+            Command::StartSession {
+                session: SessionId::const_new::<1>(),
+                workflow: build_overlapping_diamond_workflow()?,
+                initial_context_id: root_ctx,
+                entry_outcome: tag,
+            },
+        ),
+        &store,
+    )?;
+    seq += 1;
+
+    let steps: [(u64, u16, &[usize], &[&str]); 5] = [
+        (1, 1, &[0], &["a"]),
+        (2, 2, &[0], &["b"]),
+        (3, 3, &[0], &["c"]),
+        (4, 4, &[0, 0], &["d"]),
+        (5, 5, &[0], &["e"]),
+    ];
+    for (jid, tid, picks, delta) in steps {
+        let _ = run_atomic_step(
+            &mut state,
+            &mut store,
+            &mut seq,
+            JobId::try_new(jid)?,
+            TransitionId::try_new(tid)?,
+            picks.to_vec(),
+            delta,
+        )?;
+    }
+
+    let job_f = JobId::const_new::<6>();
+    state.apply_with_contexts(
+        Proposal::new(
+            EventId::try_new(1, seq)?,
+            Command::CreateJob {
+                scope: ROOT_SCOPE_ID,
+                job: job_f,
+                transition: TransitionId::const_new::<6>(),
+                selected_indices: vec![0, 0],
+            },
+        ),
+        &store,
+    )?;
+    let eff_f = state.derive_effective_input(job_f, &store)?;
+    assert_eq!(eff_f.context().items(), &["root", "a", "b", "c", "d", "e"]);
+    let replayed = ExecutionState::replay_with_contexts(state.event_log().accepted(), &store)?;
+    assert_eq!(replayed, state);
+    assert_eq!(replayed.derive_effective_input(job_f, &store)?, eff_f);
+    Ok(())
+}
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-17`).
+#[test]
+fn kernel_17_provenance_aware_context_join_deduplicates_shared_ancestors_and_preserves_siblings()
+-> TestResult {
+    // Part 1: Overlapping non-transitive diamond (A->B, A->C, B->D, C->D, C->E, D->F, E->F).
+    assert_overlapping_diamond_dedup()?;
+
+    // Part 2: Parallel independent sibling Jobs emitting equal text retain both copies
+    // because each originates from a distinct EventId.
+    let mut sib_store = ContextStore::<&'static str>::new();
+    let sib_root = sib_store.intern(Context::try_new(vec!["root"])?)?;
+    let sib_left = sib_store.intern(Context::try_new(vec!["root", "same"])?)?;
+    let sib_right = sib_store.intern(Context::try_new(vec!["root", "same"])?)?;
+    let (sib_state, _) =
+        prepare_two_branch_atomic_join_state(&sib_store, sib_root, sib_left, sib_right)?;
+    let sib_eff = sib_state.derive_effective_input(JobId::const_new::<4>(), &sib_store)?;
+    assert_eq!(sib_eff.context().items(), &["root", "same", "same"]);
+
+    // Part 3: Overflowing provenance-deduplicated join still fails closed with LimitExceeded.
+    let mut big_store = ContextStore::<&'static str>::new();
+    let big_root = big_store.intern(Context::try_new(vec!["root"])?)?;
+    let mut left_items = vec!["root"];
+    left_items.resize(151, "l");
+    let big_left = big_store.intern(Context::try_new(left_items)?)?;
+    let mut right_items = vec!["root"];
+    right_items.resize(151, "r");
+    let big_right = big_store.intern(Context::try_new(right_items)?)?;
+    let (big_state, _) =
+        prepare_two_branch_atomic_join_state(&big_store, big_root, big_left, big_right)?;
+    assert_eq!(
+        big_state.derive_effective_input(JobId::const_new::<4>(), &big_store),
+        Err(KernelError::Context(ContextError::LimitExceeded))
+    );
+
+    Ok(())
+}

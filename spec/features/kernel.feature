@@ -207,3 +207,14 @@ Feature: Lowered Petri execution authority and replayable kernel state
       And ExecutionState::replay_with_contexts rejects a tampered Fact::JobSucceeded carrying a non-monotonic output_context_id with KernelError::JobOutputNotMonotonic
       When Command::ReportSuccess supplies an output_context_id equal to or appending items after the derived EffectiveInput Context
       Then ExecutionState::apply_with_contexts accepts the Proposal and ExecutionState::replay_with_contexts reproduces an identical ExecutionState
+
+  Rule: Provenance-aware context join deduplicates shared ancestor events across overlapping paths
+
+    @KERNEL-17
+    Scenario: Overlapping diamonds emit shared ancestor Context items once while preserving sibling events
+      Given a WorkflowNet with an overlapping non-transitive diamond where an ancestor Job feeds two merging branches
+      And a second WorkflowNet with two parallel independent Jobs emitting identical text items
+      When ExecutionState::derive_effective_input joins each converging Transition in declared port order
+      Then the overlapping diamond emits the shared ancestor Job's Context items once in declared port order without duplicating them
+      And the parallel independent Jobs retain both equal text items because each originates from a distinct EventId
+      And overflowing provenance-deduplicated Context joins still fail closed with ContextError::LimitExceeded

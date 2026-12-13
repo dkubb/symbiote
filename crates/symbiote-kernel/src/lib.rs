@@ -18,10 +18,10 @@ pub use crate::domain::{
     ScopeOutputState, SessionId, SpliceAdmissibility, SpliceRejectionReason,
 };
 pub use crate::proofs::{
-    DEFAULT_COMPOSITE_ENTRY_OUTCOME, ExpansionAction, LifecycleAction, ScopeAction, ScopeRole,
-    TransitionOutcome, check_composite_entry_outcome, check_expansion_resolution,
-    check_phase_transition, check_revision_strictly_increasing, check_scope_action,
-    check_splice_admissibility,
+    DEFAULT_COMPOSITE_ENTRY_OUTCOME, ExpansionAction, KERNEL_MAX_CONTEXT_ITEMS, LifecycleAction,
+    ScopeAction, ScopeRole, TransitionOutcome, check_composite_entry_outcome,
+    check_expansion_resolution, check_phase_transition, check_revision_strictly_increasing,
+    check_scope_action, check_splice_admissibility, checked_provenance_join_len,
 };
 pub use crate::protocol::{
     Command, CompositeEntryInput, CreatedJobSummary, Fact, JobRecord, KernelError, ReadyTransition,

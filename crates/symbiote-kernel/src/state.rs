@@ -20,6 +20,7 @@ use crate::proofs::{
     DEFAULT_COMPOSITE_ENTRY_OUTCOME, ExpansionAction, LifecycleAction, ScopeAction, ScopeRole,
     check_composite_entry_outcome, check_expansion_resolution, check_phase_transition,
     check_revision_strictly_increasing, check_scope_action, check_splice_admissibility,
+    checked_provenance_join_len,
 };
 use crate::protocol::{
     Command, CompositeEntryInput, CreatedJobSummary, Fact, JobRecord, KernelError, ReadyTransition,
@@ -98,6 +99,13 @@ struct PendingExpansion {
     child_workflow: WorkflowNet<CapabilityId, GuardTag>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TokenLineage {
+    context_id: ContextId,
+    dep_origins: Vec<EventId>,
+    is_passthrough: bool,
+}
+
 #[derive(Debug)]
 struct CreateJobEffect {
     scope: ScopeInstanceId,
@@ -162,6 +170,7 @@ enum TransitionEffect {
         parent_outputs: Vec<PlaceId>,
         exit_place: PlaceId,
         exit_token_index: usize,
+        exit_token_origin: EventId,
         parent_output_token: KernelToken,
         next_output_state: ScopeOutputState,
     },
@@ -231,6 +240,7 @@ pub struct ExecutionState {
     scopes: BTreeMap<ScopeInstanceId, ScopeState>,
     jobs: BTreeMap<JobId, JobState>,
     pending_expansions: BTreeMap<EventId, PendingExpansion>,
+    token_lineage: BTreeMap<EventId, TokenLineage>,
 }
 
 impl Default for ExecutionState {
@@ -251,6 +261,7 @@ impl ExecutionState {
             scopes: BTreeMap::new(),
             jobs: BTreeMap::new(),
             pending_expansions: BTreeMap::new(),
+            token_lineage: BTreeMap::new(),
         }
     }
 
@@ -265,6 +276,7 @@ impl ExecutionState {
             scopes: BTreeMap::new(),
             jobs: BTreeMap::new(),
             pending_expansions: BTreeMap::new(),
+            token_lineage: BTreeMap::new(),
         }
     }
 
@@ -555,7 +567,7 @@ impl ExecutionState {
         let Some(job_state) = self.jobs.get(&job) else {
             return Err(KernelError::UnknownJob(job));
         };
-        let context = join_dependency_contexts(&job_state.record.input_tokens, store)?;
+        let context = self.join_dependency_contexts(&job_state.record.input_tokens, store)?;
         Ok(EffectiveInput::new(job_state.record.capability, context))
     }
 
@@ -897,6 +909,7 @@ impl ExecutionState {
                 parent_outputs,
                 exit_place,
                 exit_token_index,
+                exit_token_origin: *exit_token.origin(),
                 parent_output_token,
                 next_output_state,
             },
@@ -1510,6 +1523,7 @@ impl ExecutionState {
                 parent_outputs,
                 exit_place,
                 exit_token_index,
+                exit_token_origin,
                 parent_output_token,
                 next_output_state,
             } => {
@@ -1522,6 +1536,14 @@ impl ExecutionState {
                         parent_state.marking.push(out_place, parent_output_token);
                     }
                 });
+                drop(self.token_lineage.insert(
+                    event_id,
+                    TokenLineage {
+                        context_id: *parent_output_token.data(),
+                        dep_origins: vec![exit_token_origin],
+                        is_passthrough: true,
+                    },
+                ));
             }
             TransitionEffect::UpdatePhase {
                 job,
@@ -1585,6 +1607,14 @@ impl ExecutionState {
         self.session = Some(session);
         self.highest_revision = INITIAL_REVISION_ID;
         self.latest_revision_event = None;
+        drop(self.token_lineage.insert(
+            event_id,
+            TokenLineage {
+                context_id: *entry_token.data(),
+                dep_origins: Vec::new(),
+                is_passthrough: false,
+            },
+        ));
         drop(self.scopes.insert(
             ROOT_SCOPE_ID,
             ScopeState {
@@ -1627,6 +1657,16 @@ impl ExecutionState {
     }
 
     fn apply_enter_composite(&mut self, event_id: EventId, eff: EnterCompositeEffect) {
+        let dep_origins: Vec<EventId> = eff
+            .consumed_pairs
+            .iter()
+            .filter(|(kind, _)| *kind == PortKind::Dependency)
+            .map(|(_, token)| *token.origin())
+            .collect();
+        drop(self.token_lineage.insert(
+            event_id,
+            TokenLineage { context_id: *eff.entry_token.data(), dep_origins, is_passthrough: true },
+        ));
         let _ = self.scopes.entry(eff.parent_scope).and_modify(|parent_state| {
             parent_state.marking = eff.next_parent_marking;
             let _ = parent_state.structural_readers_at_current_revision.insert(event_id);
@@ -1681,10 +1721,22 @@ impl ExecutionState {
     }
 
     fn apply_succeed_job(&mut self, event_id: EventId, eff: SucceedJobEffect) {
+        let mut dep_origins = Vec::new();
         let _ = self.jobs.entry(eff.job).and_modify(|job_state| {
             job_state.record.phase = JobPhase::Succeeded;
             job_state.latest_event = event_id;
+            dep_origins = job_state
+                .record
+                .input_tokens
+                .iter()
+                .filter(|(kind, _)| *kind == PortKind::Dependency)
+                .map(|(_, token)| *token.origin())
+                .collect();
         });
+        drop(self.token_lineage.insert(
+            event_id,
+            TokenLineage { context_id: eff.output_context_id, dep_origins, is_passthrough: false },
+        ));
         if let Some(child_workflow) = eff.proposed_expansion {
             drop(self.pending_expansions.insert(
                 event_id,
@@ -1750,7 +1802,7 @@ impl ExecutionState {
                 let Some(supplied_ctx) = contexts.get(supplied_id) else {
                     return Err(KernelError::MissingContext(supplied_id));
                 };
-                let expected_ctx = join_dependency_contexts(&eff.consumed_pairs, contexts)?;
+                let expected_ctx = self.join_dependency_contexts(&eff.consumed_pairs, contexts)?;
                 if *supplied_ctx != expected_ctx {
                     return Err(KernelError::CompositeEntryContextMismatch {
                         expected: contexts.find_id(&expected_ctx),
@@ -1764,7 +1816,7 @@ impl ExecutionState {
                 transition,
                 consumed_pairs,
                 ..
-            } => match join_dependency_contexts(consumed_pairs, contexts) {
+            } => match self.join_dependency_contexts(consumed_pairs, contexts) {
                 Err(KernelError::Context(ContextError::LimitExceeded)) => Ok(()),
                 Err(err) => Err(err),
                 Ok(_) => Err(KernelError::CompositeEntryStillAdmissible {
@@ -2108,7 +2160,7 @@ impl<'a> ExecutionView<'a> {
         if transition.is_atomic() {
             return Err(KernelError::ExpectedCompositeTransition(ready.transition));
         }
-        let context = join_dependency_contexts(&consumed_pairs, contexts)?;
+        let context = self.state.join_dependency_contexts(&consumed_pairs, contexts)?;
         let outcome = derive_composite_entry_outcome(&consumed_pairs);
         Ok(CompositeEntryInput { context, outcome })
     }
@@ -2202,25 +2254,159 @@ fn has_distinct_dependency_contexts(consumed_pairs: &[(PortKind, KernelToken)]) 
     dep_ids.any(|id| id != first)
 }
 
-fn join_dependency_contexts<Item: Clone + Eq>(
-    tokens: &[(PortKind, KernelToken)],
-    store: &ContextStore<Item>,
-) -> Result<Context<Item>, KernelError> {
-    let mut dep_contexts = Vec::new();
-    for (kind, token) in tokens {
-        if *kind == PortKind::Dependency {
-            let ctx_id = *token.data();
-            let Some(ctx) = store.get(ctx_id) else {
-                return Err(KernelError::MissingContext(ctx_id));
-            };
-            dep_contexts.push(ctx);
+impl ExecutionState {
+    fn join_dependency_contexts<Item: Clone + Eq>(
+        &self,
+        tokens: &[(PortKind, KernelToken)],
+        store: &ContextStore<Item>,
+    ) -> Result<Context<Item>, KernelError> {
+        let mut dep_origins = Vec::new();
+        let mut dep_contexts = Vec::new();
+        for (kind, token) in tokens {
+            if *kind == PortKind::Dependency {
+                let ctx_id = *token.data();
+                let Some(ctx) = store.get(ctx_id) else {
+                    return Err(KernelError::MissingContext(ctx_id));
+                };
+                dep_origins.push(*token.origin());
+                dep_contexts.push(ctx);
+            }
         }
-    }
-    if dep_contexts.is_empty() {
-        Ok(Context::empty())
-    } else {
+        if dep_contexts.is_empty() {
+            return Ok(Context::empty());
+        }
+        if dep_contexts.len() == 1 {
+            return Ok(dep_contexts[0].clone());
+        }
+        if let Some(result) = try_provenance_join(&dep_origins, &self.token_lineage, store) {
+            return result;
+        }
         Context::join(&dep_contexts).map_err(KernelError::Context)
     }
+}
+
+struct IndexedLineageNode {
+    context_id: ContextId,
+    parent_indices: Vec<usize>,
+    is_passthrough: bool,
+}
+
+fn collect_indexed_lineage(
+    roots: &[EventId],
+    lineage: &BTreeMap<EventId, TokenLineage>,
+) -> Option<Vec<IndexedLineageNode>> {
+    let mut visited = BTreeSet::new();
+    let mut idx_by_event: BTreeMap<EventId, usize> = BTreeMap::new();
+    let mut nodes: Vec<IndexedLineageNode> = Vec::new();
+    let mut stack: Vec<(EventId, Option<&TokenLineage>)> = Vec::new();
+
+    for &root in roots.iter().rev() {
+        stack.push((root, None));
+    }
+
+    while let Some((event_id, expanded_node)) = stack.pop() {
+        if let Some(node) = expanded_node {
+            let parent_indices: Vec<usize> = node
+                .dep_origins
+                .iter()
+                .filter_map(|parent| idx_by_event.get(parent).copied())
+                .collect();
+            let idx = nodes.len();
+            let _ = idx_by_event.insert(event_id, idx);
+            nodes.push(IndexedLineageNode {
+                context_id: node.context_id,
+                parent_indices,
+                is_passthrough: node.is_passthrough,
+            });
+            continue;
+        }
+        if !visited.insert(event_id) {
+            continue;
+        }
+        let node = lineage.get(&event_id)?;
+        stack.push((event_id, Some(node)));
+        for &parent in node.dep_origins.iter().rev() {
+            if !visited.contains(&parent) {
+                stack.push((parent, None));
+            }
+        }
+    }
+    Some(nodes)
+}
+
+fn collect_ancestor_post_order(roots: &[usize], nodes: &[IndexedLineageNode]) -> Vec<usize> {
+    let mut visited = vec![false; nodes.len()];
+    let mut order = Vec::new();
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+
+    for &root in roots.iter().rev() {
+        stack.push((root, false));
+    }
+
+    while let Some((idx, expanded)) = stack.pop() {
+        if expanded {
+            order.push(idx);
+            continue;
+        }
+        if visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        stack.push((idx, true));
+        for &parent in nodes[idx].parent_indices.iter().rev() {
+            if !visited[parent] {
+                stack.push((parent, false));
+            }
+        }
+    }
+    order
+}
+
+fn try_provenance_join<Item: Clone + Eq>(
+    roots: &[EventId],
+    lineage: &BTreeMap<EventId, TokenLineage>,
+    store: &ContextStore<Item>,
+) -> Option<Result<Context<Item>, KernelError>> {
+    let nodes = collect_indexed_lineage(roots, lineage)?;
+    let mut deltas: Vec<&[Item]> = Vec::with_capacity(nodes.len());
+    let mut delta_lens: Vec<usize> = Vec::with_capacity(nodes.len());
+
+    for node in &nodes {
+        let ctx = store.get(node.context_id)?;
+        let items = ctx.items();
+
+        let prefix_len = if node.parent_indices.is_empty() {
+            0
+        } else {
+            let sub_order = collect_ancestor_post_order(&node.parent_indices, &nodes);
+            let mut pos = 0usize;
+            for anc_idx in sub_order {
+                let anc_delta = deltas[anc_idx];
+                if !items.get(pos..)?.starts_with(anc_delta) {
+                    return None;
+                }
+                pos += anc_delta.len();
+            }
+            pos
+        };
+
+        if node.is_passthrough && items.len() != prefix_len {
+            return None;
+        }
+
+        let delta = &items[prefix_len..];
+        deltas.push(delta);
+        delta_lens.push(delta.len());
+    }
+
+    let Some(total_len) = checked_provenance_join_len(&delta_lens) else {
+        return Some(Err(KernelError::Context(ContextError::LimitExceeded)));
+    };
+    let mut joined = Vec::with_capacity(total_len);
+    for delta in deltas {
+        joined.extend_from_slice(delta);
+    }
+    Some(Context::try_new(joined).map_err(KernelError::Context))
 }
 
 fn dedup_causes(ids: &[EventId]) -> Vec<EventId> {
@@ -4062,7 +4248,6 @@ mod tests {
 
             use super::*;
             use crate::protocol::{CompositeEntryInput, KernelError, ReadyTransition};
-            use crate::state::join_dependency_contexts;
 
             fn composite_join_workflow(
                 control_only: bool,
@@ -4245,11 +4430,116 @@ mod tests {
                                 (PortKind::Dependency, KernelToken::new(e1, l, g1)),
                                 (PortKind::Dependency, KernelToken::new(e1, r, g1)),
                             ];
-                            join_dependency_contexts(&tokens, &store)
+                            ExecutionState::new().join_dependency_contexts(&tokens, &store)
                         })
                     }),
                     Some(Err(KernelError::Context(ContextError::LimitExceeded)))
                 );
+            }
+
+            #[test]
+            fn provenance_join_handles_duplicate_roots_and_falls_back_on_inconsistent_lineage() {
+                use std::collections::BTreeMap;
+
+                use crate::state::{TokenLineage, try_provenance_join};
+
+                let checked = (|| -> Option<()> {
+                    let e1 = EventId::try_new(1, 1).ok()?;
+                    let e2 = EventId::try_new(1, 2).ok()?;
+                    let e3 = EventId::try_new(1, 3).ok()?;
+                    let e4 = EventId::try_new(1, 4).ok()?;
+                    let mut store = ContextStore::<u8>::new();
+                    let c_root = store.intern(Context::try_new(vec![1, 2]).ok()?).ok()?;
+                    let c_short = store.intern(Context::try_new(vec![1]).ok()?).ok()?;
+                    let c_diff = store.intern(Context::try_new(vec![9, 9]).ok()?).ok()?;
+                    let c_ext = store.intern(Context::try_new(vec![1, 2, 3]).ok()?).ok()?;
+
+                    // Duplicate roots [e1, e1] emit e1 once.
+                    let mut lin = BTreeMap::new();
+                    drop(lin.insert(
+                        e1,
+                        TokenLineage {
+                            context_id: c_root,
+                            dep_origins: Vec::new(),
+                            is_passthrough: false,
+                        },
+                    ));
+                    assert_eq!(
+                        try_provenance_join(&[e1, e1], &lin, &store).and_then(Result::ok),
+                        Context::try_new(vec![1, 2]).ok()
+                    );
+
+                    // Shared ancestor diamond with repeated parent references in sub_order.
+                    drop(lin.insert(
+                        e2,
+                        TokenLineage {
+                            context_id: c_ext,
+                            dep_origins: vec![e1, e1],
+                            is_passthrough: false,
+                        },
+                    ));
+                    drop(lin.insert(
+                        e3,
+                        TokenLineage {
+                            context_id: c_ext,
+                            dep_origins: vec![e2, e1],
+                            is_passthrough: true,
+                        },
+                    ));
+                    assert_eq!(
+                        try_provenance_join(&[e3], &lin, &store).and_then(Result::ok),
+                        Context::try_new(vec![1, 2, 3]).ok()
+                    );
+
+                    // Non-empty passthrough returns None (falls back to Context::join).
+                    let mut bad_pass = lin.clone();
+                    drop(bad_pass.insert(
+                        e4,
+                        TokenLineage {
+                            context_id: c_ext,
+                            dep_origins: vec![e1],
+                            is_passthrough: true,
+                        },
+                    ));
+                    assert_eq!(try_provenance_join(&[e4], &bad_pass, &store), None);
+
+                    // Shorter-than-prefix child and mismatched-prefix child return None.
+                    let mut short_lin = lin.clone();
+                    drop(short_lin.insert(
+                        e4,
+                        TokenLineage {
+                            context_id: c_short,
+                            dep_origins: vec![e2],
+                            is_passthrough: false,
+                        },
+                    ));
+                    assert_eq!(try_provenance_join(&[e4], &short_lin, &store), None);
+
+                    let mut diff_lin = lin.clone();
+                    drop(diff_lin.insert(
+                        e4,
+                        TokenLineage {
+                            context_id: c_diff,
+                            dep_origins: vec![e1],
+                            is_passthrough: false,
+                        },
+                    ));
+                    assert_eq!(try_provenance_join(&[e4], &diff_lin, &store), None);
+
+                    // Missing ancestor ContextId in store returns None.
+                    let mut missing_lin = lin;
+                    drop(missing_lin.insert(
+                        e4,
+                        TokenLineage {
+                            context_id: ContextId::const_new::<999>(),
+                            dep_origins: vec![e1],
+                            is_passthrough: false,
+                        },
+                    ));
+                    assert_eq!(try_provenance_join(&[e4], &missing_lin, &store), None);
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
             }
         }
 
