@@ -25,9 +25,9 @@ use symbiote_kernel::{
 };
 use symbiote_petri::{GuardTag, TransitionId};
 use symbiote_plan::{
-    BoundTask, CAP_PLAN_FORK, CAP_PLAN_JOIN, CompiledPlan, JoinedLeaves, MAX_DEPENDS_PER_TASK,
-    MAX_PLAN_TASKS, MAX_PLAN_YAML_BYTES, PlanStepKind, PlanYaml, TaskBinding, TaskBindingBody,
-    TaskBranch, TaskId, TaskStatus, TaskTitle, parse_plan_yaml,
+    BoundTask, CAP_PLAN_FORK, CAP_PLAN_JOIN, CompiledPlan, JoinedLeaves, MAX_PLAN_TASKS,
+    MAX_PLAN_YAML_BYTES, PlanStepKind, PlanYaml, TaskBinding, TaskBindingBody, TaskBranch, TaskId,
+    TaskStatus, TaskTitle, parse_plan_yaml,
 };
 use symbiote_runtime::{
     ContextStoreSink, Coordinator, DeterministicEnv, EventLogStore, FileContextLog,
@@ -169,42 +169,6 @@ impl fmt::Display for BoundedListError {
 }
 
 impl core::error::Error for BoundedListError {}
-
-/// Bounded prerequisite [`TaskId`] list (`0..=MAX_DEPENDS_PER_TASK`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TaskDependencyList {
-    items: Vec<TaskId>,
-}
-
-impl TaskDependencyList {
-    /// Validate and wrap a list of prerequisite [`TaskId`] entries.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BoundedListError`] if `items.len() > MAX_DEPENDS_PER_TASK`.
-    pub fn try_new(items: Vec<TaskId>) -> Result<Self, BoundedListError> {
-        if items.len() > MAX_DEPENDS_PER_TASK {
-            return Err(BoundedListError { actual: items.len(), max: MAX_DEPENDS_PER_TASK });
-        }
-        Ok(Self { items })
-    }
-
-    /// Borrow the validated [`TaskId`] slice.
-    #[inline]
-    #[must_use]
-    pub fn as_slice(&self) -> &[TaskId] {
-        &self.items
-    }
-}
-
-impl Deref for TaskDependencyList {
-    type Target = [TaskId];
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.items
-    }
-}
 
 /// Observable summary of one compiled `Transition` binding inside a `CompiledPlan`.
 ///
@@ -1917,7 +1881,7 @@ mod tests {
     use super::{
         BlockedPollCount, BoundedListError, CompiledStepList, InDoubtJobList, InDoubtJobSummary,
         MAX_COMPILED_STEPS, MAX_TOTAL_BLOCKED_POLLS, PlanExecutionOutput, PlanLoopParams,
-        SyntheticStepPresence, TaskDependencyList, build_plan_router, compiled_binding_for_job,
+        SyntheticStepPresence, build_plan_router, compiled_binding_for_job,
         execute_plan_with_spawner, finalize_plan_summary, format_fact_progress_ndjson,
         format_fact_progress_ndjson_with_diagnostic, load_and_compile_plan,
     };
@@ -2130,15 +2094,6 @@ tasks:
             assert_eq!(err.actual(), 65);
             assert_eq!(err.max(), 64);
             assert!(err.to_string().contains("65"));
-
-            assert!(TaskDependencyList::default().is_empty());
-            let mut too_many_deps = Vec::new();
-            for i in 0..=symbiote_plan::MAX_DEPENDS_PER_TASK {
-                if let Ok(id) = symbiote_plan::TaskId::try_new(format!("T-{i}")) {
-                    too_many_deps.push(id);
-                }
-            }
-            assert!(TaskDependencyList::try_new(too_many_deps).is_err());
 
             assert!(CompiledStepList::default().is_empty());
             let dummy = super::super::CompiledStepSummary::PlanFork {

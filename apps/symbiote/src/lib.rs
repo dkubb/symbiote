@@ -207,8 +207,8 @@ pub use crate::format::{
 pub use crate::plan_runner::{
     BlockedPollCount, BoundedListError, CompiledStepList, CompiledStepSummary, InDoubtJobList,
     InDoubtJobSummary, MAX_COMPILED_STEPS, MAX_TOTAL_BLOCKED_POLLS, PlanDryRunSummary,
-    PlanExecutionOutput, PlanRunSummary, SyntheticStepPresence, TaskDependencyList,
-    build_plan_router, execute_plan_with_spawner, format_fact_progress_ndjson,
+    PlanExecutionOutput, PlanRunSummary, SyntheticStepPresence, build_plan_router,
+    execute_plan_with_spawner, format_fact_progress_ndjson,
     format_fact_progress_ndjson_with_diagnostic, load_and_compile_plan,
 };
 pub use crate::reconcile::{
