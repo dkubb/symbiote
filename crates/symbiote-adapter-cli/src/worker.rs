@@ -5,7 +5,6 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use symbiote_atlas::PatternId;
 use symbiote_kernel::{FailureKind, JobId};
@@ -394,9 +393,107 @@ impl FailureDiagnosticCache {
 
 static NEXT_CODEX_SCHEMA_ID: AtomicU64 = AtomicU64::new(1);
 
+const CODEX_SCHEMA_DIR_PREFIX: &str = "symbiote-codex-schema-";
+const CODEX_SCHEMA_FILE_NAME: &str = "provider-response.schema.json";
+const MAX_STALE_SCHEMA_SWEEP_ENTRIES: usize = 256;
+
+fn parse_codex_schema_dir_pid(dir_name: &str) -> Option<u32> {
+    let rest = dir_name.strip_prefix(CODEX_SCHEMA_DIR_PREFIX)?;
+    let mut parts = rest.split('-');
+    let pid_str = parts.next()?;
+    let seq_str = parts.next()?;
+    let legacy_nanos = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    if pid_str.is_empty()
+        || !pid_str.bytes().all(|b| b.is_ascii_digit())
+        || seq_str.is_empty()
+        || !seq_str.bytes().all(|b| b.is_ascii_digit())
+        || legacy_nanos
+            .is_some_and(|nanos| nanos.is_empty() || !nanos.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    pid_str.parse::<u32>().ok().filter(|&pid| pid > 0)
+}
+
+fn is_process_dead(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        use std::process::{Command, Stdio};
+
+        let pid_str = pid.to_string();
+        let Ok(output) = Command::new("/bin/kill")
+            .env_clear()
+            .args(["-0", &pid_str])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+        else {
+            return false;
+        };
+        if output.status.success() {
+            return false;
+        }
+        String::from_utf8_lossy(&output.stderr).contains("No such process")
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+fn sweep_stale_schema_dirs(base: &Path, current_pid: u32) {
+    let Ok(entries) = fs::read_dir(base) else {
+        return;
+    };
+    let mut pid_dead_cache = BTreeMap::<u32, bool>::new();
+    let mut matched = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(entry_pid) = parse_codex_schema_dir_pid(name_str) else {
+            continue;
+        };
+        if matched >= MAX_STALE_SCHEMA_SWEEP_ENTRIES {
+            break;
+        }
+        matched += 1;
+        if entry_pid == current_pid {
+            continue;
+        }
+        let dead = *pid_dead_cache.entry(entry_pid).or_insert_with(|| is_process_dead(entry_pid));
+        if !dead {
+            continue;
+        }
+        let dir_path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&dir_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let schema_path = dir_path.join(CODEX_SCHEMA_FILE_NAME);
+        if let Ok(file_meta) = fs::symlink_metadata(&schema_path)
+            && !file_meta.file_type().is_symlink()
+            && file_meta.is_file()
+        {
+            drop(fs::remove_file(&schema_path));
+        }
+        drop(fs::remove_dir(&dir_path));
+    }
+}
+
 /// Exclusively created RAII JSON Schema file passed to `codex exec --output-schema`.
 ///
-/// Allocates a fresh directory via atomic `fs::create_dir` and creates the
+/// Allocates a fresh directory via atomic `fs::create_dir` using a monotonic
+/// process-scoped counter (zero wall-clock dependency), sweeps stale schema
+/// directories left behind by dead PIDs after abnormal exits, and creates the
 /// schema file via `OpenOptions::create_new(true)` so pre-existing files are
 /// never overwritten or removed. Removes only its own file and directory on drop.
 #[derive(Debug)]
@@ -414,11 +511,10 @@ impl CodexSchemaTempFile {
 
     fn create_in(base: &Path, schema_json: &str) -> io::Result<Self> {
         let pid = std::process::id();
+        sweep_stale_schema_dirs(base, pid);
         for _ in 0..64 {
             let seq = NEXT_CODEX_SCHEMA_ID.fetch_add(1, AtomicOrdering::Relaxed);
-            let nanos =
-                SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |dur| dur.as_nanos());
-            let dir = base.join(format!("symbiote-codex-schema-{pid}-{seq}-{nanos}"));
+            let dir = base.join(format!("{CODEX_SCHEMA_DIR_PREFIX}{pid}-{seq}"));
             match fs::create_dir(&dir) {
                 Ok(()) => {
                     let canonical_dir = match fs::canonicalize(&dir) {
@@ -428,7 +524,7 @@ impl CodexSchemaTempFile {
                             return Err(err);
                         }
                     };
-                    let file = canonical_dir.join("provider-response.schema.json");
+                    let file = canonical_dir.join(CODEX_SCHEMA_FILE_NAME);
                     return Self::write_exclusive(canonical_dir.clone(), file, schema_json)
                         .inspect_err(|_| {
                             drop(fs::remove_dir(&canonical_dir));
@@ -3278,6 +3374,74 @@ mod tests {
                     }
                 });
             assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn codex_schema_temp_file_sweeps_stale_dead_pid_dirs_and_preserves_live_or_unrelated_dirs()
+        {
+            use std::process::Command;
+
+            // Obtain a guaranteed-dead PID by spawning and reaping a trivial child.
+            let dead_pid = Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().ok().and_then(
+                |mut child| {
+                    let pid = child.id();
+                    child.wait().ok().map(|_| pid)
+                },
+            );
+            assert!(dead_pid.is_some());
+            if let Some(dead_pid) = dead_pid {
+                let sandbox = std::env::temp_dir().join(format!(
+                    "symbiote-schema-sweep-test-{}-{}",
+                    std::process::id(),
+                    super::super::NEXT_CODEX_SCHEMA_ID
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                ));
+                assert!(std::fs::create_dir(&sandbox).is_ok());
+
+                let stale_new = sandbox.join(format!("symbiote-codex-schema-{dead_pid}-1"));
+                let stale_legacy = sandbox.join(format!("symbiote-codex-schema-{dead_pid}-2-999"));
+                let stale_extra = sandbox.join(format!("symbiote-codex-schema-{dead_pid}-3"));
+                let live_dir =
+                    sandbox.join(format!("symbiote-codex-schema-{}-999999", std::process::id()));
+                let unrelated_dir = sandbox.join("other-dir");
+
+                for dir in [&stale_new, &stale_legacy, &stale_extra, &live_dir, &unrelated_dir] {
+                    assert!(std::fs::create_dir(dir).is_ok());
+                }
+                assert!(
+                    std::fs::write(stale_new.join("provider-response.schema.json"), "{}").is_ok()
+                );
+                assert!(
+                    std::fs::write(stale_legacy.join("provider-response.schema.json"), "{}")
+                        .is_ok()
+                );
+                assert!(
+                    std::fs::write(stale_extra.join("provider-response.schema.json"), "{}").is_ok()
+                );
+                assert!(std::fs::write(stale_extra.join("keep-me.txt"), "keep").is_ok());
+                assert!(
+                    std::fs::write(live_dir.join("provider-response.schema.json"), "{}").is_ok()
+                );
+
+                let created =
+                    super::super::CodexSchemaTempFile::create_in(&sandbox, r#"{"type":"object"}"#);
+                assert!(created.is_ok());
+                assert!(!stale_new.exists(), "dead-PID schema dir must be swept");
+                assert!(!stale_legacy.exists(), "legacy dead-PID schema dir must be swept");
+                assert!(
+                    stale_extra.join("keep-me.txt").is_file(),
+                    "unexpected file inside stale dir must never be deleted"
+                );
+                assert!(
+                    live_dir.join("provider-response.schema.json").is_file(),
+                    "live current-PID schema dir must never be swept"
+                );
+                assert!(unrelated_dir.is_dir(), "unrelated dir must never be swept");
+
+                drop(created);
+                drop(std::fs::remove_dir_all(&sandbox));
+            }
         }
 
         #[test]
