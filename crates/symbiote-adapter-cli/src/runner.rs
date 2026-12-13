@@ -45,25 +45,37 @@ impl CliTimeoutSecs {
     /// Maximum bounded wall-clock timeout (`3_600s`).
     pub const MAX: Self = Self::const_new::<MAX_CLI_TIMEOUT_SECS>();
 
-    /// Return the underlying timeout duration in seconds (`1..=3_600`).
-    #[inline]
-    #[must_use]
-    pub const fn as_u16(self) -> u16 {
-        self.as_inner().get()
-    }
-
-    /// Return the timeout duration in milliseconds (`1_000..=3_600_000`).
-    #[inline]
-    #[must_use]
-    pub const fn as_millis(self) -> u64 {
-        (self.as_u16() as u64) * 1_000
-    }
-
     /// Return the timeout as a [`Duration`].
     #[inline]
     #[must_use]
     pub const fn as_duration(self) -> Duration {
         Duration::from_secs(self.as_u16() as u64)
+    }
+}
+
+verin::verus! {
+    impl CliTimeoutSecs {
+        /// Return the underlying timeout duration in seconds (`1..=3_600`).
+        #[inline]
+        #[must_use]
+        pub const fn as_u16(self) -> (out: u16)
+            ensures
+                out == self@,
+                1 <= out && out <= 3_600,
+        {
+            self.as_inner().get()
+        }
+
+        /// Return the timeout duration in milliseconds (`1_000..=3_600_000`).
+        #[inline]
+        #[must_use]
+        pub const fn as_millis(self) -> (out: u64)
+            ensures
+                out == (self@ as u64) * 1_000,
+                1_000 <= out && out <= 3_600_000,
+        {
+            (self.as_u16() as u64) * 1_000
+        }
     }
 }
 
