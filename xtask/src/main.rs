@@ -8,6 +8,7 @@ mod verify_checks;
 
 use std::env;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
@@ -591,12 +592,79 @@ pub(crate) fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), St
     Ok(())
 }
 
+fn is_python_extension(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("py")
+            || ext.eq_ignore_ascii_case("pyw")
+            || ext.eq_ignore_ascii_case("pyi")
+    })
+}
+
+fn is_python_program(token: &str) -> bool {
+    let base = token.rsplit(['/', '\\']).next().unwrap_or(token).to_ascii_lowercase();
+    if let Some(suffix) = base.strip_prefix("python") {
+        return suffix.is_empty() || suffix.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    }
+    if let Some(suffix) = base.strip_prefix("pypy") {
+        return suffix.is_empty() || suffix.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    }
+    false
+}
+
+fn has_python_shebang(prefix: &[u8]) -> bool {
+    if !prefix.starts_with(b"#!") || prefix.starts_with(b"#![") {
+        return false;
+    }
+    let first_line_end =
+        prefix.iter().position(|&b| b == b'\n' || b == b'\r').unwrap_or(prefix.len());
+    let first_line = String::from_utf8_lossy(&prefix[2..first_line_end]);
+    let mut parts = first_line.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if is_python_program(first) {
+        return true;
+    }
+    let first_base = first.rsplit(['/', '\\']).next().unwrap_or(first);
+    if !first_base.eq_ignore_ascii_case("env") {
+        return false;
+    }
+    let mut skip_next = false;
+    for token in parts {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(token, "-u" | "--unset" | "-C" | "--chdir") {
+            skip_next = true;
+            continue;
+        }
+        if token.starts_with('-') || token.contains('=') {
+            continue;
+        }
+        return is_python_program(token);
+    }
+    false
+}
+
+fn file_has_python_shebang(path: &Path) -> Result<bool, String> {
+    let mut file = fs::File::open(path)
+        .map_err(|err| format!("failed to open `{}`: {err}", path.display()))?;
+    let mut buf = [0u8; 256];
+    let n =
+        file.read(&mut buf).map_err(|err| format!("failed to read `{}`: {err}", path.display()))?;
+    Ok(has_python_shebang(&buf[..n]))
+}
+
 fn check_no_python(repo_root: &Path) -> Result<(), String> {
     let mut files = Vec::new();
     collect_files(repo_root, &mut files)?;
     for file in files {
-        if file.extension().and_then(|e| e.to_str()) == Some("py") {
+        if is_python_extension(&file) {
             return Err(format!("Python script forbidden: `{}`", file.display()));
+        }
+        if file_has_python_shebang(&file)? {
+            return Err(format!("Python shebang script forbidden: `{}`", file.display()));
         }
     }
     Ok(())
@@ -910,11 +978,11 @@ fn run_verus_for_features(
 mod tests {
     use super::{
         CovCounts, ISOLATED_LIB_CHECK_FEATURES, TaskCommand, UNIFIED_CHECK_FEATURES,
-        aggregate_dst_coverage_by_crate, collect_isolated_manifest_features,
+        aggregate_dst_coverage_by_crate, check_no_python, collect_isolated_manifest_features,
         collect_manifest_feature_flags, contains_identifier_word,
         discover_isolated_lib_feature_checks, discover_isolated_schemars_test_packages,
         discover_unified_check_features, find_forbidden_rust_pattern, has_manifest_feature,
-        parse_package_name, plan_test_invocations, resolve_repo_root,
+        has_python_shebang, parse_package_name, plan_test_invocations, resolve_repo_root,
     };
 
     #[test]
@@ -1163,5 +1231,77 @@ TOTAL                                         600                70    88.33%   
                 vec!["test", "--manifest-path", "xtask/Cargo.toml"],
             ]
         );
+    }
+
+    #[test]
+    fn no_python_check_rejects_extensions_and_shebangs_while_allowing_shell_and_rust()
+    -> Result<(), String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                drop(std::fs::remove_dir_all(&self.0));
+            }
+        }
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        for bad in [
+            b"#!/usr/bin/env python\nprint(1)\n".as_slice(),
+            b"#!/usr/bin/env python3\n".as_slice(),
+            b"#!/usr/bin/env -S python3.12 -u\n".as_slice(),
+            b"#!/usr/bin/env -u PYTHONPATH FOO=1 python3\n".as_slice(),
+            b"#!/usr/bin/python\n".as_slice(),
+            b"#!/usr/bin/python3\n".as_slice(),
+            b"#!/usr/local/bin/python3.11\r\n".as_slice(),
+            b"#! /bin/pypy3\n".as_slice(),
+        ] {
+            assert!(
+                has_python_shebang(bad),
+                "expected python shebang detection for {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+
+        for ok in [
+            b"#!/usr/bin/env bash\necho hi\n".as_slice(),
+            b"#!/bin/sh\necho python3\n".as_slice(),
+            b"#![forbid(unsafe_code)]\n".as_slice(),
+            b"#!/usr/bin/env pythonic-tool\n".as_slice(),
+            b"\x00\xFF\xFEnot a shebang".as_slice(),
+        ] {
+            assert!(
+                !has_python_shebang(ok),
+                "unexpected python shebang detection for {:?}",
+                String::from_utf8_lossy(ok)
+            );
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "symbiote-xtask-nopy-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        let _guard = Guard(root.clone());
+
+        std::fs::write(root.join("ok.sh"), "#!/usr/bin/env bash\necho ok\n")
+            .map_err(|e| e.to_string())?;
+        std::fs::write(root.join("lib.rs"), "#![forbid(unsafe_code)]\n")
+            .map_err(|e| e.to_string())?;
+        assert_eq!(check_no_python(&root), Ok(()));
+
+        let shebang_script = root.join("helper");
+        std::fs::write(&shebang_script, "#!/usr/bin/env python3\nprint('hi')\n")
+            .map_err(|e| e.to_string())?;
+        let err = check_no_python(&root);
+        assert!(err.as_ref().is_err_and(|m| m.contains("Python shebang")));
+        std::fs::remove_file(&shebang_script).map_err(|e| e.to_string())?;
+
+        let pyi_file = root.join("stubs.PYI");
+        std::fs::write(&pyi_file, "x: int\n").map_err(|e| e.to_string())?;
+        let err = check_no_python(&root);
+        assert!(err.as_ref().is_err_and(|m| m.contains("Python script")));
+        Ok(())
     }
 }
