@@ -11,12 +11,13 @@ use core::ops::Deref;
 use core::str::FromStr;
 use core::time::Duration;
 use std::collections::VecDeque;
-use std::io::{self, Read as _};
+use std::io;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Instant;
 
 /// Maximum number of command-line arguments permitted in [`CommandArgs`].
 pub const MAX_COMMAND_ARGS: usize = 128;
@@ -759,28 +760,57 @@ fn status_to_process_exit(status: ExitStatus) -> ProcessExit {
         .map_or(ProcessExit::Signaled, ProcessExit::Exited)
 }
 
-fn read_bounded_stream<R: io::Read>(mut pipe: R, max_bytes: usize) -> io::Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX).saturating_add(1);
-    let _ = pipe.by_ref().take(limit).read_to_end(&mut buf)?;
-    if buf.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("process output stream exceeded {max_bytes} byte limit"),
-        ));
-    }
-    Ok(buf)
+/// Bounded grace period waited after the direct child exits when a background
+/// descendant still holds `stdout` or `stderr` pipes open.
+const POST_EXIT_STREAM_DRAIN_GRACE: Duration = Duration::from_millis(750);
+
+enum StreamChunk {
+    Data(Vec<u8>),
+    Eof,
+    Err(io::Error),
 }
 
-fn spawn_pipe_reader<R: io::Read + Send + 'static>(
-    pipe: R,
-) -> io::Result<mpsc::Receiver<io::Result<Vec<u8>>>> {
-    let (tx, rx) = mpsc::sync_channel::<io::Result<Vec<u8>>>(1);
+fn read_bounded_stream_chunks<R: io::Read>(
+    mut pipe: R,
+    max_bytes: usize,
+    tx: &mpsc::Sender<StreamChunk>,
+) {
+    let mut total = 0usize;
+    let mut buf = [0u8; 8192];
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => {
+                drop(tx.send(StreamChunk::Eof));
+                return;
+            }
+            Ok(n) => {
+                total = total.saturating_add(n);
+                if total > max_bytes {
+                    drop(tx.send(StreamChunk::Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("process output stream exceeded {max_bytes} byte limit"),
+                    ))));
+                    return;
+                }
+                if tx.send(StreamChunk::Data(buf[..n].to_vec())).is_err() {
+                    return;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => {
+                drop(tx.send(StreamChunk::Err(err)));
+                return;
+            }
+        }
+    }
+}
+
+fn spawn_pipe_reader<R: io::Read + Send + 'static>(pipe: R) -> io::Result<OutputStreamSlot> {
+    let (tx, rx) = mpsc::channel::<StreamChunk>();
     let _handle = thread::Builder::new().spawn(move || {
-        let result = read_bounded_stream(pipe, MAX_PROCESS_OUTPUT_BYTES);
-        drop(tx.send(result));
+        read_bounded_stream_chunks(pipe, MAX_PROCESS_OUTPUT_BYTES, &tx);
     })?;
-    Ok(rx)
+    Ok(OutputStreamSlot::pending(rx))
 }
 
 fn spawn_stdin_writer<W: io::Write + Send + 'static>(
@@ -821,17 +851,68 @@ fn poll_stream_slot<T>(
     }
 }
 
-fn take_ready_bytes(slot: &mut Option<StreamSlot<Vec<u8>>>) -> Vec<u8> {
-    match slot.take() {
-        Some(StreamSlot::Ready(Ok(bytes))) => bytes,
-        _ => Vec::new(),
+struct OutputStreamSlot {
+    rx: Option<mpsc::Receiver<StreamChunk>>,
+    bytes: Vec<u8>,
+    error: Option<String>,
+}
+
+impl OutputStreamSlot {
+    const fn pending(rx: mpsc::Receiver<StreamChunk>) -> Self {
+        Self { rx: Some(rx), bytes: Vec::new(), error: None }
+    }
+
+    #[cfg(test)]
+    const fn ready_ok(bytes: Vec<u8>) -> Self {
+        Self { rx: None, bytes, error: None }
+    }
+
+    #[cfg(test)]
+    const fn ready_err(detail: String) -> Self {
+        Self { rx: None, bytes: Vec::new(), error: Some(detail) }
+    }
+
+    fn poll(&mut self, stream_name: &str) -> Result<bool, ProcessError> {
+        if let Some(detail) = &self.error {
+            return Err(ProcessError::IoFailed(detail.clone()));
+        }
+        let Some(rx) = self.rx.as_ref() else {
+            return Ok(true);
+        };
+        loop {
+            match rx.try_recv() {
+                Ok(StreamChunk::Data(chunk)) => self.bytes.extend_from_slice(&chunk),
+                Ok(StreamChunk::Eof) => {
+                    self.rx = None;
+                    return Ok(true);
+                }
+                Ok(StreamChunk::Err(err)) => {
+                    let detail = err.to_string();
+                    self.rx = None;
+                    self.error = Some(detail.clone());
+                    return Err(ProcessError::IoFailed(detail));
+                }
+                Err(TryRecvError::Empty) => return Ok(false),
+                Err(TryRecvError::Disconnected) => {
+                    self.rx = None;
+                    let detail = format!("{stream_name} stream thread disconnected");
+                    self.error = Some(detail.clone());
+                    return Err(ProcessError::IoFailed(detail));
+                }
+            }
+        }
+    }
+
+    fn take_bytes(&mut self) -> Vec<u8> {
+        self.rx = None;
+        core::mem::take(&mut self.bytes)
     }
 }
 
 struct StreamSlots {
     stdin: Option<StreamSlot<()>>,
-    stdout: Option<StreamSlot<Vec<u8>>>,
-    stderr: Option<StreamSlot<Vec<u8>>>,
+    stdout: Option<OutputStreamSlot>,
+    stderr: Option<OutputStreamSlot>,
 }
 
 impl StreamSlots {
@@ -847,22 +928,23 @@ impl StreamSlots {
             return Err(ProcessError::IoFailed(err.to_string()));
         }
 
-        let stdout_ready = poll_stream_slot(&mut self.stdout, "stdout")?;
-        if let Some(StreamSlot::Ready(Err(err))) = &self.stdout {
-            return Err(ProcessError::IoFailed(err.to_string()));
-        }
-
-        let stderr_ready = poll_stream_slot(&mut self.stderr, "stderr")?;
-        if let Some(StreamSlot::Ready(Err(err))) = &self.stderr {
-            return Err(ProcessError::IoFailed(err.to_string()));
-        }
+        let stdout_ready = match self.stdout.as_mut() {
+            Some(slot) => slot.poll("stdout")?,
+            None => true,
+        };
+        let stderr_ready = match self.stderr.as_mut() {
+            Some(slot) => slot.poll("stderr")?,
+            None => true,
+        };
 
         Ok(stdin_ready && stdout_ready && stderr_ready)
     }
 
     fn take_ready_outputs(&mut self) -> (Vec<u8>, Vec<u8>) {
         self.stdin = None;
-        (take_ready_bytes(&mut self.stdout), take_ready_bytes(&mut self.stderr))
+        let stdout = self.stdout.take().map_or_else(Vec::new, |mut slot| slot.take_bytes());
+        let stderr = self.stderr.take().map_or_else(Vec::new, |mut slot| slot.take_bytes());
+        (stdout, stderr)
     }
 }
 
@@ -907,12 +989,13 @@ impl ManagedChild for Child {
 
 enum ActiveChild<C> {
     Running(C),
-    Exited { exit: ProcessExit, pgid: Option<u32> },
+    Exited { exit: ProcessExit, pgid: Option<u32>, exited_at: Instant },
 }
 
 struct ManagedProcess<C> {
     lifecycle: Option<ActiveChild<C>>,
     streams: StreamSlots,
+    post_exit_grace: Duration,
 }
 
 impl<C> ManagedProcess<C> {
@@ -949,7 +1032,7 @@ impl<C: ManagedChild> ManagedProcess<C> {
             }
         };
 
-        let exit = match active {
+        let (exit, pgid, exited_at) = match active {
             ActiveChild::Running(child) => {
                 let Some(exit) =
                     child.try_wait_exit().map_err(|err| ProcessError::IoFailed(err.to_string()))?
@@ -957,7 +1040,8 @@ impl<C: ManagedChild> ManagedProcess<C> {
                     return Ok(None);
                 };
                 let pgid = child.process_group_id();
-                *active = ActiveChild::Exited { exit, pgid };
+                let exited_at = Instant::now();
+                *active = ActiveChild::Exited { exit, pgid, exited_at };
                 if !streams_ready {
                     streams_ready = match self.streams.poll_all() {
                         Ok(ready) => ready,
@@ -969,13 +1053,16 @@ impl<C: ManagedChild> ManagedProcess<C> {
                         }
                     };
                 }
-                exit
+                (exit, pgid, exited_at)
             }
-            ActiveChild::Exited { exit, .. } => *exit,
+            ActiveChild::Exited { exit, pgid, exited_at } => (*exit, *pgid, *exited_at),
         };
 
         if !streams_ready {
-            return Ok(None);
+            if exited_at.elapsed() < self.post_exit_grace {
+                return Ok(None);
+            }
+            terminate_process_group_best_effort(pgid);
         }
 
         self.lifecycle = None;
@@ -1109,18 +1196,18 @@ impl ProcessSpawner for StdProcessRunner {
         };
 
         let stdout_state = match child.stdout.take() {
-            Some(pipe) => Some(StreamSlot::Pending(spawn_pipe_reader(pipe).map_err(|err| {
+            Some(pipe) => Some(spawn_pipe_reader(pipe).map_err(|err| {
                 kill_and_reap(&mut child);
                 ProcessError::IoFailed(err.to_string())
-            })?)),
+            })?),
             None => None,
         };
 
         let stderr_state = match child.stderr.take() {
-            Some(pipe) => Some(StreamSlot::Pending(spawn_pipe_reader(pipe).map_err(|err| {
+            Some(pipe) => Some(spawn_pipe_reader(pipe).map_err(|err| {
                 kill_and_reap(&mut child);
                 ProcessError::IoFailed(err.to_string())
-            })?)),
+            })?),
             None => None,
         };
 
@@ -1132,6 +1219,7 @@ impl ProcessSpawner for StdProcessRunner {
                     stdout: stdout_state,
                     stderr: stderr_state,
                 },
+                post_exit_grace: POST_EXIT_STREAM_DRAIN_GRACE,
             },
         })
     }
@@ -2208,7 +2296,10 @@ mod tests {
                 use std::io;
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
-                use super::super::super::{ActiveChild, ManagedProcess, StreamSlot, StreamSlots};
+                use super::super::super::{
+                    ActiveChild, ManagedProcess, OutputStreamSlot, POST_EXIT_STREAM_DRAIN_GRACE,
+                    StreamSlots,
+                };
 
                 let wait_calls = Arc::new(AtomicUsize::new(0));
                 let child = FakeManagedChild {
@@ -2223,9 +2314,10 @@ mod tests {
                     lifecycle: Some(ActiveChild::Running(child)),
                     streams: StreamSlots {
                         stdin: None,
-                        stdout: Some(StreamSlot::Ready(Ok(b"preserved-stdout".to_vec()))),
-                        stderr: Some(StreamSlot::Ready(Ok(b"preserved-stderr".to_vec()))),
+                        stdout: Some(OutputStreamSlot::ready_ok(b"preserved-stdout".to_vec())),
+                        stderr: Some(OutputStreamSlot::ready_ok(b"preserved-stderr".to_vec())),
                     },
+                    post_exit_grace: POST_EXIT_STREAM_DRAIN_GRACE,
                 };
 
                 assert!(matches!(
@@ -2252,7 +2344,10 @@ mod tests {
                 use std::io;
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
-                use super::super::super::{ActiveChild, ManagedProcess, StreamSlot, StreamSlots};
+                use super::super::super::{
+                    ActiveChild, ManagedProcess, OutputStreamSlot, POST_EXIT_STREAM_DRAIN_GRACE,
+                    StreamSlots,
+                };
 
                 let wait_calls = Arc::new(AtomicUsize::new(0));
                 let child = FakeManagedChild {
@@ -2267,9 +2362,10 @@ mod tests {
                     lifecycle: Some(ActiveChild::Running(child)),
                     streams: StreamSlots {
                         stdin: None,
-                        stdout: Some(StreamSlot::Ready(Ok(b"real-stdout".to_vec()))),
-                        stderr: Some(StreamSlot::Ready(Ok(b"real-stderr".to_vec()))),
+                        stdout: Some(OutputStreamSlot::ready_ok(b"real-stdout".to_vec())),
+                        stderr: Some(OutputStreamSlot::ready_ok(b"real-stderr".to_vec())),
                     },
+                    post_exit_grace: POST_EXIT_STREAM_DRAIN_GRACE,
                 };
 
                 assert!(matches!(
@@ -2296,7 +2392,8 @@ mod tests {
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
                 use super::super::super::{
-                    ActiveChild, ManagedProcess, StreamSlots, kill_and_reap,
+                    ActiveChild, ManagedProcess, POST_EXIT_STREAM_DRAIN_GRACE, StreamSlots,
+                    kill_and_reap,
                 };
 
                 let wait_calls = Arc::new(AtomicUsize::new(0));
@@ -2311,6 +2408,7 @@ mod tests {
                 let mut managed = ManagedProcess {
                     lifecycle: Some(ActiveChild::Running(child)),
                     streams: StreamSlots { stdin: None, stdout: None, stderr: None },
+                    post_exit_grace: POST_EXIT_STREAM_DRAIN_GRACE,
                 };
 
                 assert_eq!(managed.kill(), Ok(()));
@@ -2336,7 +2434,10 @@ mod tests {
                 use std::io;
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
-                use super::super::super::{ActiveChild, ManagedProcess, StreamSlot, StreamSlots};
+                use super::super::super::{
+                    ActiveChild, ManagedProcess, OutputStreamSlot, POST_EXIT_STREAM_DRAIN_GRACE,
+                    StreamSlots,
+                };
 
                 let wait_calls = Arc::new(AtomicUsize::new(0));
                 let child = FakeManagedChild {
@@ -2351,12 +2452,12 @@ mod tests {
                     lifecycle: Some(ActiveChild::Running(child)),
                     streams: StreamSlots {
                         stdin: None,
-                        stdout: Some(StreamSlot::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "process output stream exceeded byte limit",
-                        )))),
+                        stdout: Some(OutputStreamSlot::ready_err(
+                            "process output stream exceeded byte limit".to_owned(),
+                        )),
                         stderr: None,
                     },
+                    post_exit_grace: POST_EXIT_STREAM_DRAIN_GRACE,
                 };
 
                 // Stream overflow triggers cleanup kill, which fails -> handle MUST stay active.
@@ -2379,7 +2480,10 @@ mod tests {
                 use std::io;
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
-                use super::super::super::{ActiveChild, ManagedProcess, StreamSlot, StreamSlots};
+                use super::super::super::{
+                    ActiveChild, ManagedProcess, OutputStreamSlot, POST_EXIT_STREAM_DRAIN_GRACE,
+                    StreamSlots,
+                };
 
                 let wait_calls = Arc::new(AtomicUsize::new(0));
                 let child = FakeManagedChild {
@@ -2394,12 +2498,12 @@ mod tests {
                     lifecycle: Some(ActiveChild::Running(child)),
                     streams: StreamSlots {
                         stdin: None,
-                        stdout: Some(StreamSlot::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "process output stream exceeded byte limit",
-                        )))),
+                        stdout: Some(OutputStreamSlot::ready_err(
+                            "process output stream exceeded byte limit".to_owned(),
+                        )),
                         stderr: None,
                     },
+                    post_exit_grace: POST_EXIT_STREAM_DRAIN_GRACE,
                 };
 
                 // First try_wait fails stream + EPERM kill while child is still alive -> stays active.
@@ -2418,7 +2522,10 @@ mod tests {
             fn kill_preserves_running_child_when_reap_wait_fails() {
                 use std::io;
 
-                use super::super::super::{ActiveChild, ManagedChild, ManagedProcess, StreamSlots};
+                use super::super::super::{
+                    ActiveChild, ManagedChild, ManagedProcess, POST_EXIT_STREAM_DRAIN_GRACE,
+                    StreamSlots,
+                };
 
                 struct ReapFailsOnce {
                     reap_failed: bool,
@@ -2442,6 +2549,7 @@ mod tests {
                 let mut managed = ManagedProcess {
                     lifecycle: Some(ActiveChild::Running(ReapFailsOnce { reap_failed: false })),
                     streams: StreamSlots { stdin: None, stdout: None, stderr: None },
+                    post_exit_grace: POST_EXIT_STREAM_DRAIN_GRACE,
                 };
                 assert!(matches!(
                     managed.kill(),
@@ -2450,6 +2558,117 @@ mod tests {
                 assert!(managed.is_active());
                 assert_eq!(managed.kill(), Ok(()));
                 assert!(!managed.is_active());
+            }
+
+            #[test]
+            fn does_not_hang_when_background_descendant_holds_stdout_and_stderr_open() {
+                let mut runner = StdProcessRunner::new();
+                let checked =
+                    sample_spec("/bin/sh", &["-c", "echo ok; (sleep 30) &"], "").map(|spec| {
+                        let run_started = Instant::now();
+                        let run_out = runner.run(&spec);
+                        assert!(
+                            run_started.elapsed() < Duration::from_secs(5),
+                            "StdProcessRunner::run hung waiting for background pipe holder"
+                        );
+                        assert_eq!(
+                            run_out,
+                            Ok(ProcessOutput {
+                                exit: ProcessExit::SUCCESS,
+                                stdout: "ok\n".to_owned(),
+                                stderr: String::new(),
+                            })
+                        );
+
+                        let spawn_started = Instant::now();
+                        let spawned = runner.spawn(&spec);
+                        assert!(spawned.is_ok());
+                        if let Ok(mut handle) = spawned {
+                            let wait_out = poll_until_done(&mut handle, Duration::from_secs(5));
+                            assert!(
+                                spawn_started.elapsed() < Duration::from_secs(5),
+                                "StdSpawnedProcess::try_wait hung waiting for background pipe holder"
+                            );
+                            assert_eq!(
+                                wait_out,
+                                Ok(ProcessOutput {
+                                    exit: ProcessExit::SUCCESS,
+                                    stdout: "ok\n".to_owned(),
+                                    stderr: String::new(),
+                                })
+                            );
+                        }
+                    });
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn stream_reader_handles_interrupts_errors_disconnects_and_dropped_receiver() {
+                use std::io;
+                use std::sync::mpsc;
+
+                use super::super::super::{
+                    OutputStreamSlot, StreamChunk, read_bounded_stream_chunks,
+                };
+
+                struct ScriptedReader {
+                    steps: std::collections::VecDeque<io::Result<Vec<u8>>>,
+                }
+                impl io::Read for ScriptedReader {
+                    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                        match self.steps.pop_front() {
+                            Some(Ok(bytes)) => {
+                                let n = bytes.len().min(buf.len());
+                                buf[..n].copy_from_slice(&bytes[..n]);
+                                Ok(n)
+                            }
+                            Some(Err(err)) => Err(err),
+                            None => Ok(0),
+                        }
+                    }
+                }
+
+                // Interrupted read retries and captures subsequent bytes until EOF.
+                let (tx, rx) = mpsc::channel::<StreamChunk>();
+                let reader = ScriptedReader {
+                    steps: std::collections::VecDeque::from([
+                        Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR")),
+                        Ok(b"hi".to_vec()),
+                    ]),
+                };
+                read_bounded_stream_chunks(reader, 16, &tx);
+                let mut slot = OutputStreamSlot::pending(rx);
+                assert_eq!(slot.poll("stdout"), Ok(true));
+                assert_eq!(slot.take_bytes(), b"hi");
+
+                // Non-interrupted I/O error surfaces through OutputStreamSlot::poll.
+                let (tx_err, rx_err) = mpsc::channel::<StreamChunk>();
+                let err_reader = ScriptedReader {
+                    steps: std::collections::VecDeque::from([Err(io::Error::other("read boom"))]),
+                };
+                read_bounded_stream_chunks(err_reader, 16, &tx_err);
+                let mut err_slot = OutputStreamSlot::pending(rx_err);
+                assert!(matches!(
+                    err_slot.poll("stderr"),
+                    Err(ProcessError::IoFailed(ref detail)) if detail.contains("read boom")
+                ));
+
+                // Dropping receiver causes reader to exit cleanly without panicking.
+                let (tx_drop, rx_drop) = mpsc::channel::<StreamChunk>();
+                drop(rx_drop);
+                let drop_reader = ScriptedReader {
+                    steps: std::collections::VecDeque::from([Ok(b"ignored".to_vec())]),
+                };
+                read_bounded_stream_chunks(drop_reader, 16, &tx_drop);
+
+                // Disconnected sender without Eof reports stream thread disconnected.
+                let (tx_disc, rx_disc) = mpsc::channel::<StreamChunk>();
+                drop(tx_disc);
+                let mut disc_slot = OutputStreamSlot::pending(rx_disc);
+                assert!(matches!(
+                    disc_slot.poll("stdout"),
+                    Err(ProcessError::IoFailed(ref detail)) if detail.contains("disconnected")
+                ));
             }
         }
     }
