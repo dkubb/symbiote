@@ -9,7 +9,9 @@ use core::ops::Deref;
 
 use serde_json::Value;
 
-use crate::envelope::{parse_strict_json_value, provider_response_json_schema};
+use crate::envelope::{
+    parse_strict_json_value, provider_response_json_schema, serde_json_error_summary,
+};
 use crate::runner::{CommandArgs, CommandSpec, CommandStdin, ProgramName, WorkingDir};
 
 /// Maximum number of additional provider-specific CLI arguments permitted in [`ExtraCliArgs`].
@@ -397,8 +399,9 @@ fn extract_agy_receipt(map: &serde_json::Map<String, Value>) -> Result<String, C
 fn extract_agy_ndjson(trimmed: &str) -> Result<String, CliGatewayError> {
     let mut last_event: Option<serde_json::Map<String, Value>> = None;
     for line in trimmed.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        let value = parse_strict_json_value(line)
-            .map_err(|err| CliGatewayError::MalformedProviderOutput(err.to_string()))?;
+        let value = parse_strict_json_value(line).map_err(|err| {
+            CliGatewayError::MalformedProviderOutput(serde_json_error_summary(&err))
+        })?;
         let Some(obj) = value.as_object() else {
             return Err(CliGatewayError::MalformedProviderOutput(
                 "expected JSON object in agy stream-json".to_owned(),
@@ -436,8 +439,9 @@ fn extract_codex_stdout(trimmed: &str) -> Result<String, CliGatewayError> {
 
     let mut last_text: Option<String> = None;
     for line in trimmed.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        let value = parse_strict_json_value(line)
-            .map_err(|err| CliGatewayError::MalformedProviderOutput(err.to_string()))?;
+        let value = parse_strict_json_value(line).map_err(|err| {
+            CliGatewayError::MalformedProviderOutput(serde_json_error_summary(&err))
+        })?;
         let Some(obj) = value.as_object() else {
             return Err(CliGatewayError::MalformedProviderOutput(
                 "expected JSON object in codex JSONL stream".to_owned(),

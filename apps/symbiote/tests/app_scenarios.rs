@@ -1553,12 +1553,12 @@ fn app_15_run_plan_progress_ndjson_surfaces_job_failed_diagnostics() {
                 .is_some_and(|s| s.contains("exit code 2") && s.contains("unknown flag --bad"))
         );
 
-        // 2. Prose response violating ProviderResponseDto surfaces validation_rejected + output excerpt.
+        // 2. Prose response violating ProviderResponseDto surfaces structured parse error without leaking raw payload.
         let mut val_runner = FakeProcessRunner::new();
         val_runner.push_stdout(
             json!({
                 "status": "SUCCESS",
-                "response": "All tasks completed successfully without JSON."
+                "response": "All tasks completed successfully without JSON. TOKEN=super-secret-value"
             })
             .to_string(),
         );
@@ -1579,7 +1579,9 @@ fn app_15_run_plan_progress_ndjson_surfaces_job_failed_diagnostics() {
         assert_eq!(val_failed["exit_code"], Value::Null);
         assert!(val_failed["diagnostic"].as_str().is_some_and(|s| {
             s.contains("invalid provider response json")
-                && s.contains("All tasks completed successfully without JSON.")
+                && s.contains("json syntax error at line 1 column 1")
+                && !s.contains("TOKEN=super-secret-value")
+                && !s.contains("All tasks completed successfully")
         }));
         Some(())
     })();

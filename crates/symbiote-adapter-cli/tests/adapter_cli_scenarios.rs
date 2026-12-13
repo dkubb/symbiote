@@ -1386,11 +1386,11 @@ fn acli_13_cli_workers_record_structured_failure_diagnostics() {
         Some(ProcessExit::Exited(ExitCode::const_new::<2>()))
     );
     assert!(j1.is_some_and(|d| d.summary().contains("bad flag see --help")));
-    assert!(
-        sync_port
-            .failure_diagnostic(JobId::const_new::<7>())
-            .is_some_and(|d| d.summary().contains("plain prose instead of json"))
-    );
+    assert!(sync_port.failure_diagnostic(JobId::const_new::<7>()).is_some_and(|d| {
+        d.summary().contains("invalid provider response json")
+            && d.summary().contains("json syntax error at line 1 column 1")
+            && !d.summary().contains("plain prose instead of json")
+    }));
 
     let cancel_job = DispatchedJob {
         job_id: JobId::const_new::<8>(),

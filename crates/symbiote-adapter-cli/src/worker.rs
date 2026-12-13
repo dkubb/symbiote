@@ -317,8 +317,7 @@ fn translate_cli_output(
             None,
         ),
         Err(err) => {
-            let excerpt = sanitize_single_line(&assistant_text, MAX_OUTPUT_EXCERPT_BYTES);
-            let detail = make_summary_detail(&format!("{err} (output: {excerpt})"));
+            let detail = make_summary_detail(&err.redacted_summary());
             let diag = CliFailureDiagnostic::new(CliFailureClass::ValidationRejected, None, detail);
             (WorkerReport::Failed { job: job_id, reason: diag.reason() }, Some(diag))
         }
@@ -1198,8 +1197,9 @@ mod tests {
                 runner.push_stdout("{not-json");
                 // Job 4: missing assistant text.
                 runner.push_stdout(r#"{"status":"SUCCESS","response":"   "}"#);
-                // Job 5: prose response exceeding excerpt limit truncates cleanly to single line.
-                let long_prose = format!("line1\nline2\t{}", "z".repeat(400));
+                // Job 5: rejected payload containing sensitive text reports structured error without echoing raw payload.
+                let secret_marker = "TOKEN=super-secret-payload-value";
+                let long_prose = format!("line1\n{secret_marker}\t{}", "z".repeat(400));
                 runner.push_stdout(
                     serde_json::json!({ "status": "SUCCESS", "response": long_prose }).to_string(),
                 );
@@ -1224,6 +1224,11 @@ mod tests {
                     assert_eq!(diag.map(CliFailureDiagnostic::class), Some(expected_class));
                     assert!(diag.is_some_and(|d| !d.summary().contains('\n')));
                 }
+                assert!(port.failure_diagnostic(JobId::const_new::<5>()).is_some_and(|d| {
+                    d.summary().contains("json syntax error at line 1 column 1")
+                        && !d.summary().contains(secret_marker)
+                        && !d.summary().contains("TOKEN=")
+                }));
                 assert!(
                     port.failure_diagnostic(JobId::const_new::<1>())
                         .is_some_and(|d| d.summary().contains("killed by signal"))
@@ -1271,6 +1276,56 @@ mod tests {
                         .map(CliFailureDiagnostic::class),
                     Some(CliFailureClass::PromptTooLarge)
                 );
+            }
+
+            #[test]
+            fn validation_diagnostics_redact_raw_json_values_and_pattern_ids() {
+                let secret = "TOKEN=super-secret-payload-value";
+                let mut runner = FakeProcessRunner::new();
+                runner.push_stdout(
+                    serde_json::json!({
+                        "status": "SUCCESS",
+                        "response": format!(r#"{{"outcome":"{secret}","context_delta":[]}}"#)
+                    })
+                    .to_string(),
+                );
+                runner.push_stdout(
+                    serde_json::json!({
+                        "status": "SUCCESS",
+                        "response": format!(
+                            r#"{{"outcome":1,"context_delta":[],"expansion":{{"PatternRef":{{"id":"{secret}"}}}}}}"#
+                        )
+                    })
+                    .to_string(),
+                );
+                let mut port = CliWorkerPort::new(CliProviderConfig::agy(), runner, Vec::new());
+                for (job_id, expected_fragment) in [
+                    (JobId::const_new::<1>(), "json data error at line 1 column"),
+                    (JobId::const_new::<2>(), "invalid pattern identifier"),
+                ] {
+                    assert_eq!(
+                        port.dispatch(make_job(job_id, CapabilityId::const_new::<1>(), vec![])),
+                        Ok(())
+                    );
+                    drop(port.poll_report());
+                    assert_eq!(
+                        port.poll_report(),
+                        Some(WorkerReport::Failed {
+                            job: job_id,
+                            reason: FailureKind::ValidationRejected,
+                        })
+                    );
+                    let diag = port.failure_diagnostic(job_id);
+                    assert_eq!(
+                        diag.map(CliFailureDiagnostic::class),
+                        Some(CliFailureClass::ValidationRejected)
+                    );
+                    assert!(diag.is_some_and(|d| {
+                        d.summary().contains(expected_fragment)
+                            && !d.summary().contains(secret)
+                            && !d.summary().contains("TOKEN=")
+                    }));
+                }
             }
 
             #[test]

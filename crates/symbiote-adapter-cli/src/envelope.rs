@@ -351,6 +351,46 @@ impl fmt::Display for ParseError {
     }
 }
 
+impl ParseError {
+    /// Return a structured diagnostic summary without echoing raw untrusted payload text.
+    #[must_use]
+    pub fn redacted_summary(&self) -> String {
+        match self {
+            Self::EmptyResponse
+            | Self::MalformedCodeFence
+            | Self::InvalidJson(_)
+            | Self::InvalidOutcome(_)
+            | Self::ContextDeltaTooLarge { .. }
+            | Self::InvalidPatternVersion(_)
+            | Self::InvalidInlineWorkflow(_) => self.to_string(),
+            Self::InvalidPatternId(_) => {
+                "provider response contains an invalid pattern identifier".to_owned()
+            }
+        }
+    }
+}
+
+const fn json_error_category_label(category: serde_json::error::Category) -> &'static str {
+    match category {
+        serde_json::error::Category::Io => "io",
+        serde_json::error::Category::Syntax => "syntax",
+        serde_json::error::Category::Data => "data",
+        serde_json::error::Category::Eof => "eof",
+    }
+}
+
+/// Format a `serde_json::Error` using only its error category and optional line/column
+/// location so untrusted raw payload strings and field names are never echoed.
+#[must_use]
+pub(crate) fn serde_json_error_summary(err: &serde_json::Error) -> String {
+    let class = json_error_category_label(err.classify());
+    if err.line() == 0 && err.column() == 0 {
+        format!("json {class} error")
+    } else {
+        format!("json {class} error at line {} column {}", err.line(), err.column())
+    }
+}
+
 impl core::error::Error for ParseError {}
 
 /// Export the closed JSON Schema for [`ProviderResponseDto`] including the
@@ -394,8 +434,8 @@ pub fn provider_response_json_schema() -> serde_json::Value {
 /// fails strict JSON decoding, or violates any domain invariant.
 pub fn parse_provider_response(raw_text: &str) -> Result<ParsedProviderOutput, ParseError> {
     let json_slice = extract_json_payload(raw_text)?;
-    let dto: ProviderResponseDto =
-        serde_json::from_str(json_slice).map_err(|err| ParseError::InvalidJson(err.to_string()))?;
+    let dto: ProviderResponseDto = serde_json::from_str(json_slice)
+        .map_err(|err| ParseError::InvalidJson(serde_json_error_summary(&err)))?;
 
     let outcome =
         GuardTag::try_new(dto.outcome).map_err(|_| ParseError::InvalidOutcome(dto.outcome))?;
@@ -422,8 +462,9 @@ pub fn parse_provider_response(raw_text: &str) -> Result<ParsedProviderOutput, P
         Some(ExpansionDto::InlineWorkflow(raw_workflow)) => {
             validate_workflow_net_object_shapes(&raw_workflow)?;
             let workflow: WorkflowNet<CapabilityId, GuardTag> =
-                serde_json::from_value(raw_workflow)
-                    .map_err(|err| ParseError::InvalidInlineWorkflow(err.to_string()))?;
+                serde_json::from_value(raw_workflow).map_err(|err| {
+                    ParseError::InvalidInlineWorkflow(serde_json_error_summary(&err))
+                })?;
             Some(ExpansionProposal::Inline(workflow))
         }
     };
@@ -556,7 +597,8 @@ mod tests {
 
     use super::{
         ExpansionDto, ParseError, ParsedProviderOutput, ProviderResponseDto,
-        parse_provider_response, provider_response_json_schema, render_job_prompt,
+        json_error_category_label, parse_provider_response, provider_response_json_schema,
+        render_job_prompt, serde_json_error_summary,
     };
 
     mod parse_error {
@@ -576,9 +618,56 @@ mod tests {
             ];
             for err in variants {
                 assert_ne!(err.to_string(), "");
+                assert_ne!(err.redacted_summary(), "");
                 let as_dyn: &dyn core::error::Error = &err;
                 assert_eq!(as_dyn.to_string(), err.to_string());
             }
+            assert!(
+                !ParseError::InvalidPatternId("TOKEN=secret".to_owned())
+                    .redacted_summary()
+                    .contains("TOKEN=secret")
+            );
+        }
+
+        #[test]
+        fn serde_json_error_summary_classifies_all_categories_without_leaking_payloads() {
+            assert_eq!(json_error_category_label(serde_json::error::Category::Io), "io");
+            assert_eq!(json_error_category_label(serde_json::error::Category::Syntax), "syntax");
+            assert_eq!(json_error_category_label(serde_json::error::Category::Data), "data");
+            assert_eq!(json_error_category_label(serde_json::error::Category::Eof), "eof");
+
+            let secret = "TOKEN=super-secret-value";
+            let syntax_err = serde_json::from_str::<serde_json::Value>(secret);
+            assert!(matches!(
+                syntax_err,
+                Err(ref err)
+                    if serde_json_error_summary(err) == "json syntax error at line 1 column 1"
+            ));
+
+            let data_input = format!(r#"{{"outcome":"{secret}","context_delta":[]}}"#);
+            let data_err = serde_json::from_str::<ProviderResponseDto>(&data_input);
+            assert!(matches!(
+                data_err,
+                Err(ref err)
+                    if serde_json_error_summary(err).starts_with("json data error at line 1 column ")
+                        && !serde_json_error_summary(err).contains(secret)
+            ));
+
+            let eof_err = serde_json::from_str::<serde_json::Value>("{\"a\":");
+            assert!(matches!(
+                eof_err,
+                Err(ref err) if serde_json_error_summary(err).starts_with("json eof error")
+            ));
+
+            let value_err = serde_json::from_value::<ProviderResponseDto>(
+                serde_json::json!({"outcome": secret}),
+            );
+            assert!(matches!(
+                value_err,
+                Err(ref err)
+                    if serde_json_error_summary(err) == "json data error"
+                        && !serde_json_error_summary(err).contains(secret)
+            ));
         }
     }
 
@@ -1072,9 +1161,10 @@ mod tests {
                         matches!(
                             parse_provider_response(&wire),
                             Err(ParseError::InvalidJson(ref detail))
-                                if detail.contains("duplicate field `Atomic`")
+                                if detail.starts_with("json data error")
+                                    && !detail.contains("Atomic")
                         ),
-                        "expected duplicate-key rejection for [{first},{last}]"
+                        "expected redacted duplicate-key rejection for [{first},{last}]"
                     );
                 }
             }
