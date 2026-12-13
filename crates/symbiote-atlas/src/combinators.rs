@@ -897,6 +897,43 @@ mod tests {
                 })
             );
         }
+
+        #[test]
+        fn accepts_253_and_254_branches_with_joiner_and_rejects_255() {
+            let make_branches = |count: usize| -> Vec<(GuardTag, usize)> {
+                (1..=count)
+                    .filter_map(|n| u16::try_from(n).ok().and_then(|v| GuardTag::try_new(v).ok()))
+                    .enumerate()
+                    .map(|(idx, tag)| (tag, idx))
+                    .collect()
+            };
+
+            let wf_253 = guarded_branch(0usize, make_branches(MAX_TRANSITIONS - 3), Some(999usize));
+            assert_eq!(
+                wf_253.map(|wf| (wf.net().places().len(), wf.net().transitions().len())),
+                Ok((4, MAX_TRANSITIONS - 1))
+            );
+
+            let wf_254 = guarded_branch(0usize, make_branches(MAX_TRANSITIONS - 2), Some(999usize));
+            assert_eq!(
+                wf_254.map(|wf| (wf.net().places().len(), wf.net().transitions().len())),
+                Ok((4, MAX_TRANSITIONS))
+            );
+
+            assert_eq!(
+                guarded_branch(0usize, make_branches(MAX_TRANSITIONS - 1), Some(999usize)),
+                Err(CombinatorError::BranchLimitExceeded {
+                    count: MAX_TRANSITIONS - 1,
+                    max: MAX_TRANSITIONS - 2,
+                })
+            );
+
+            let wf_255_direct = guarded_branch(0usize, make_branches(MAX_TRANSITIONS - 1), None);
+            assert_eq!(
+                wf_255_direct.map(|wf| (wf.net().places().len(), wf.net().transitions().len())),
+                Ok((3, MAX_TRANSITIONS))
+            );
+        }
     }
 
     mod composite_step {
@@ -1118,7 +1155,14 @@ mod proptests {
         proptest! {
             #[test]
             fn accepts_distinct_guards_and_rejects_empty_or_overflow(
-                len in prop_oneof![Just(0usize), 1usize..=20usize, (MAX_TRANSITIONS - 1)..=260usize],
+                len in prop_oneof![
+                    Just(0usize),
+                    1usize..=20usize,
+                    Just(MAX_TRANSITIONS - 3),
+                    Just(MAX_TRANSITIONS - 2),
+                    Just(MAX_TRANSITIONS - 1),
+                    MAX_TRANSITIONS..=260usize,
+                ],
                 has_joiner in any::<bool>(),
             ) {
                 let branches: Vec<(GuardTag, usize)> = (1..=len)
