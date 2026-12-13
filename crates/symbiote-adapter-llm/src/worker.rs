@@ -703,6 +703,11 @@ mod tests {
                     // Job 9: HTTP 200 invalid GuardTag (0) -> ValidationRejected.
                     transport
                         .push_json_ok(completed_envelope(r#"{"outcome":0,"context_delta":[]}"#));
+                    // Job 10: HTTP 100 informational -> CapabilityError (not TimedOut).
+                    transport.push_response(HttpResponse {
+                        status_code: HttpStatusCode::const_new::<100>(),
+                        body: "continue".to_owned(),
+                    });
 
                     let mut port = OpenResponsesWorkerPort::new(cfg, transport, Vec::new());
                     let expected = [
@@ -715,6 +720,7 @@ mod tests {
                         (JobId::const_new::<7>(), FailureKind::CapabilityError),
                         (JobId::const_new::<8>(), FailureKind::ValidationRejected),
                         (JobId::const_new::<9>(), FailureKind::ValidationRejected),
+                        (JobId::const_new::<10>(), FailureKind::CapabilityError),
                     ];
 
                     for (job_id, reason) in expected {
@@ -729,7 +735,7 @@ mod tests {
                         );
                     }
                     assert_eq!(port.poll_report(), None);
-                    assert_eq!(port.transport().recorded().len(), 9);
+                    assert_eq!(port.transport().recorded().len(), 10);
                 });
                 assert_eq!(checked, Some(()));
             }
@@ -1415,13 +1421,20 @@ mod proptests {
 
             #[test]
             fn non_2xx_http_status_maps_to_timed_out_for_408_and_capability_error_otherwise(
-                raw_status in prop_oneof![300u16..=599],
+                raw_status in prop_oneof![
+                    Just(100u16),
+                    100u16..=199,
+                    Just(408u16),
+                    300u16..=599,
+                ],
             ) {
-                if let (Ok(url), Ok(model), Ok(status_code)) = (
-                    EndpointUrl::try_new("https://api.example.com/v1".to_owned()),
-                    ModelName::try_new("gpt-5.4".to_owned()),
-                    HttpStatusCode::try_new(raw_status),
-                ) {
+                let url = EndpointUrl::try_new("https://api.example.com/v1".to_owned());
+                let model = ModelName::try_new("gpt-5.4".to_owned());
+                let status_code = HttpStatusCode::try_new(raw_status);
+                prop_assert!(url.is_ok());
+                prop_assert!(model.is_ok());
+                prop_assert!(status_code.is_ok());
+                if let (Ok(url), Ok(model), Ok(status_code)) = (url, model, status_code) {
                     let mut transport = FakeHttpTransport::new();
                     transport.push_response(HttpResponse {
                         status_code,
@@ -1444,7 +1457,7 @@ mod proptests {
                     };
                     prop_assert_eq!(port.dispatch(job), Ok(()));
                     prop_assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
-                    let expected_reason = if status_code.is_timeout() {
+                    let expected_reason = if raw_status == 408 {
                         FailureKind::TimedOut
                     } else {
                         FailureKind::CapabilityError
