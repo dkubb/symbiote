@@ -109,3 +109,6 @@ Verus gates over time.
 - **Use `clap` for CLI binaries:** Parse CLI arguments, subcommands, `--help`,
     and flag validation in `apps/symbiote` with `clap` (`derive`) paired with
     `verin` typed value parsers instead of hand-rolled argument loops.
+- **Install CLI binary as `sym`:** Expose the `apps/symbiote` executable as
+    `sym` (`[[bin]] name = "sym"` and `#[command(name = "sym")]`) while keeping
+    the Cargo package name `symbiote`.
