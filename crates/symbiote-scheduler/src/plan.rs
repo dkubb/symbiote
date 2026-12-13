@@ -7,12 +7,9 @@ use std::ops::Deref;
 
 use symbiote_kernel::{CreatedJobSummary, ExecutionView, JobId, UnmatchedDataToken};
 
-use crate::domain::{
-    AdmissionCount, AvailableCapacity, BlockedCounts, CreatedJobCount, CreatedQueueState,
-    DispositionKind, ReadyWorkState, UnmatchedTokenState,
-};
+use crate::domain::{AdmissionCount, BlockedCounts, Capacity, CreatedJobCount, DispositionKind};
 use crate::policy::{Ranker, SchedulerPolicy};
-use crate::proofs::{classify_disposition, remaining_capacity, selected_count};
+use crate::proofs::{selected_batch_limit, selected_count};
 
 /// Maximum number of `JobId`s permitted in one [`SelectedBatch`] (`1024`, matching `Capacity`).
 pub const MAX_SELECTED_BATCH: usize = 1024;
@@ -80,6 +77,20 @@ impl SelectedBatch {
             }
         }
         Ok(Self { items: jobs })
+    }
+
+    /// Construct a [`SelectedBatch`] totally from a non-empty ranked sequence of
+    /// distinct `JobId`s bounded by a Verus-verified [`Capacity`] (`1..=1024`).
+    fn from_non_empty_unique_ranked(
+        first: JobId,
+        rest: impl IntoIterator<Item = JobId>,
+        limit: Capacity,
+    ) -> Self {
+        let cap = limit.as_usize();
+        let mut items = Vec::with_capacity(cap);
+        items.push(first);
+        items.extend(rest.into_iter().take(cap - 1));
+        Self { items }
     }
 
     /// Borrow the validated non-empty [`JobId`] slice in ranked order.
@@ -200,6 +211,17 @@ impl UnmatchedTokenBatch {
         Ok(Self { items: tokens })
     }
 
+    /// Construct an [`UnmatchedTokenBatch`] totally from a non-empty sequence of
+    /// distinct `(scope, place, token_index)` slots returned by [`ExecutionView`].
+    fn from_non_empty_unique(
+        first: UnmatchedDataToken,
+        rest: impl IntoIterator<Item = UnmatchedDataToken>,
+    ) -> Self {
+        let mut items = vec![first];
+        items.extend(rest);
+        Self { items }
+    }
+
     /// Borrow the validated non-empty [`UnmatchedDataToken`] slice.
     #[inline]
     #[must_use]
@@ -293,6 +315,36 @@ impl SessionDisposition {
     }
 }
 
+fn cmp_ranked_jobs<K: Ord>(
+    lhs: &(K, &CreatedJobSummary),
+    rhs: &(K, &CreatedJobSummary),
+) -> std::cmp::Ordering {
+    lhs.0
+        .cmp(&rhs.0)
+        .then_with(|| lhs.1.causal_depth.cmp(&rhs.1.causal_depth))
+        .then_with(|| lhs.1.job_id.cmp(&rhs.1.job_id))
+}
+
+fn rank_non_empty_created_jobs<R: Ranker>(
+    first: &CreatedJobSummary,
+    rest: &[CreatedJobSummary],
+    ranker: &R,
+) -> (JobId, Vec<JobId>) {
+    let mut best = (ranker.rank(first), first);
+    let mut others: Vec<(R::Key, &CreatedJobSummary)> = Vec::with_capacity(rest.len());
+    for job in rest {
+        let candidate = (ranker.rank(job), job);
+        if cmp_ranked_jobs(&candidate, &best).is_lt() {
+            others.push(best);
+            best = candidate;
+        } else {
+            others.push(candidate);
+        }
+    }
+    others.sort_by(cmp_ranked_jobs);
+    (best.1.job_id, others.into_iter().map(|(_, job)| job.job_id).collect())
+}
+
 /// Rank `Created` `Job` summaries into a deterministic total submission order.
 ///
 /// Orders entries by ascending `(ranker.rank(job), job.causal_depth, job.job_id)`.
@@ -302,12 +354,7 @@ impl SessionDisposition {
 pub fn rank_created_jobs<R: Ranker>(jobs: &[CreatedJobSummary], ranker: &R) -> Vec<JobId> {
     let mut keyed: Vec<(R::Key, &CreatedJobSummary)> =
         jobs.iter().map(|job| (ranker.rank(job), job)).collect();
-    keyed.sort_by(|(lhs_key, lhs_job), (rhs_key, rhs_job)| {
-        lhs_key
-            .cmp(rhs_key)
-            .then_with(|| lhs_job.causal_depth.cmp(&rhs_job.causal_depth))
-            .then_with(|| lhs_job.job_id.cmp(&rhs_job.job_id))
-    });
+    keyed.sort_by(cmp_ranked_jobs);
     keyed.into_iter().map(|(_, job)| job.job_id).collect()
 }
 
@@ -326,44 +373,40 @@ pub fn plan_submissions<R: Ranker>(
     policy: &SchedulerPolicy<R>,
 ) -> SessionDisposition {
     let created = view.created_jobs();
-    let admitted_raw = view.admission_count();
-    let admitted = AdmissionCount::try_new(admitted_raw)
+    let admitted = AdmissionCount::try_new(view.admission_count())
         .unwrap_or(AdmissionCount::const_new::<2_147_483_647>());
     let created_count = CreatedJobCount::try_new(created.len())
         .unwrap_or(CreatedJobCount::const_new::<2_147_483_647>());
-    let available_raw = remaining_capacity(policy.capacity(), admitted);
-    let available =
-        AvailableCapacity::try_new(available_raw).unwrap_or(AvailableCapacity::const_new::<0>());
-    let unmatched = view.unmatched_guarded_tokens();
-    let has_ready_work = !view.ready_atomic_transitions().is_empty()
-        || !view.ready_composite_entries().is_empty()
-        || !view.ready_composite_exits().is_empty()
-        || !view.pending_expansions().is_empty();
-
-    let created_queue =
-        if created.is_empty() { CreatedQueueState::Empty } else { CreatedQueueState::NonEmpty };
-    let unmatched_tokens =
-        if unmatched.is_empty() { UnmatchedTokenState::None } else { UnmatchedTokenState::Present };
-    let ready_work = if has_ready_work { ReadyWorkState::Available } else { ReadyWorkState::None };
 
     if let Ok(counts) = BlockedCounts::try_new(admitted, created_count) {
-        match classify_disposition(created_queue, available, admitted, unmatched_tokens, ready_work)
+        if let Some((first, rest)) = created.split_first()
+            && let Some(batch_limit) =
+                selected_batch_limit(policy.capacity(), admitted, created_count)
         {
-            DispositionKind::Selected => {
-                let count = selected_count(policy.capacity(), admitted, created_count);
-                let mut ranked = rank_created_jobs(&created, policy.ranker());
-                ranked.truncate(count);
-                SelectedBatch::try_new(ranked)
-                    .map_or(SessionDisposition::Blocked(counts), SessionDisposition::Selected)
-            }
-            _ => SessionDisposition::Blocked(counts),
+            let (top_job, rest_jobs) = rank_non_empty_created_jobs(first, rest, policy.ranker());
+            SessionDisposition::Selected(SelectedBatch::from_non_empty_unique_ranked(
+                top_job,
+                rest_jobs,
+                batch_limit,
+            ))
+        } else {
+            SessionDisposition::Blocked(counts)
         }
+    } else if !view.ready_atomic_transitions().is_empty()
+        || !view.ready_composite_entries().is_empty()
+        || !view.ready_composite_exits().is_empty()
+        || !view.pending_expansions().is_empty()
+    {
+        SessionDisposition::Waiting
     } else {
-        match classify_disposition(created_queue, available, admitted, unmatched_tokens, ready_work)
-        {
-            DispositionKind::Stuck => UnmatchedTokenBatch::try_new(unmatched)
-                .map_or(SessionDisposition::Waiting, SessionDisposition::Stuck),
-            _ => SessionDisposition::Waiting,
+        let mut unmatched_iter = view.unmatched_guarded_tokens().into_iter();
+        if let Some(first) = unmatched_iter.next() {
+            SessionDisposition::Stuck(UnmatchedTokenBatch::from_non_empty_unique(
+                first,
+                unmatched_iter,
+            ))
+        } else {
+            SessionDisposition::Waiting
         }
     }
 }

@@ -81,6 +81,8 @@ verin::verus! {
             ),
             out <= spec_remaining_capacity(capacity@ as int, admitted@ as int),
             out <= created@,
+            out <= capacity@,
+            out <= 1024,
             admitted@ <= capacity@ ==> out + admitted@ <= capacity@,
     {
         let available = remaining_capacity(capacity, admitted);
@@ -89,6 +91,38 @@ verin::verus! {
             created_raw
         } else {
             available
+        }
+    }
+
+    /// Compute the verified non-zero [`Capacity`] batch size for selecting `Created` `Job`s,
+    /// or `None` when either `created` is zero or remaining capacity is zero.
+    #[inline]
+    #[must_use]
+    pub fn selected_batch_limit(
+        capacity: Capacity,
+        admitted: AdmissionCount,
+        created: CreatedJobCount,
+    ) -> (out: Option<Capacity>)
+        ensures
+            out.is_some() <==> (
+                created@ > 0
+                && spec_remaining_capacity(capacity@ as int, admitted@ as int) > 0
+            ),
+            out matches Some(limit) ==> (
+                limit@ == spec_selected_count(
+                    capacity@ as int,
+                    admitted@ as int,
+                    created@ as int,
+                )
+                && 1 <= limit@ && limit@ <= 1024
+                && limit@ <= created@
+            ),
+    {
+        let count = selected_count(capacity, admitted, created);
+        if count == 0 {
+            None
+        } else {
+            Capacity::try_new(count).ok()
         }
     }
 
@@ -351,7 +385,10 @@ verin::verus! {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_disposition, compare_tie_break, remaining_capacity, selected_count};
+    use super::{
+        classify_disposition, compare_tie_break, remaining_capacity, selected_batch_limit,
+        selected_count,
+    };
     use crate::domain::{
         AdmissionCount, AvailableCapacity, Capacity, CreatedJobCount, CreatedQueueState,
         DispositionKind, ReadyWorkState, TieBreakKey, UnmatchedTokenState,
@@ -434,6 +471,47 @@ mod tests {
                     CreatedJobCount::const_new::<5>()
                 ),
                 0
+            );
+        }
+    }
+
+    mod selected_batch_limit {
+        use super::*;
+
+        #[test]
+        fn returns_verified_capacity_iff_created_and_remaining_capacity_are_positive() {
+            let cap = Capacity::const_new::<4>();
+            assert_eq!(
+                selected_batch_limit(
+                    cap,
+                    AdmissionCount::const_new::<0>(),
+                    CreatedJobCount::const_new::<0>()
+                ),
+                None
+            );
+            assert_eq!(
+                selected_batch_limit(
+                    cap,
+                    AdmissionCount::const_new::<4>(),
+                    CreatedJobCount::const_new::<3>()
+                ),
+                None
+            );
+            assert_eq!(
+                selected_batch_limit(
+                    cap,
+                    AdmissionCount::const_new::<0>(),
+                    CreatedJobCount::const_new::<2>()
+                ),
+                Some(Capacity::const_new::<2>())
+            );
+            assert_eq!(
+                selected_batch_limit(
+                    cap,
+                    AdmissionCount::const_new::<1>(),
+                    CreatedJobCount::const_new::<9>()
+                ),
+                Some(Capacity::const_new::<3>())
             );
         }
     }
@@ -567,7 +645,10 @@ mod tests {
 mod proptests {
     use proptest::prelude::*;
 
-    use super::{classify_disposition, compare_tie_break, remaining_capacity, selected_count};
+    use super::{
+        classify_disposition, compare_tie_break, remaining_capacity, selected_batch_limit,
+        selected_count,
+    };
     use crate::domain::{
         AdmissionCount, AvailableCapacity, Capacity, CreatedJobCount, CreatedQueueState,
         DispositionKind, ReadyWorkState, TieBreakKey, UnmatchedTokenState,
@@ -621,6 +702,29 @@ mod proptests {
                     if admitted_raw <= cap_raw {
                         prop_assert!(chosen + admitted_raw <= cap_raw);
                     }
+                }
+            }
+        }
+    }
+
+    mod selected_batch_limit {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_positive_selected_count_exact_value(
+                cap_raw in 1usize..=1024,
+                admitted_raw in 0usize..=2048,
+                created_raw in 0usize..=2048,
+            ) {
+                if let (Ok(cap), Ok(admitted), Ok(created)) = (
+                    Capacity::try_new(cap_raw),
+                    AdmissionCount::try_new(admitted_raw),
+                    CreatedJobCount::try_new(created_raw),
+                ) {
+                    let count = selected_count(cap, admitted, created);
+                    let limit = selected_batch_limit(cap, admitted, created);
+                    prop_assert_eq!(limit.map(Capacity::as_usize), (count > 0).then_some(count));
                 }
             }
         }
