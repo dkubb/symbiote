@@ -740,10 +740,11 @@ tasks:
 - id: T-BUG-KERNEL-CANCEL-RETRY-AND-SPLICE
   title: Preserve pending cancel across job retry, isolate sibling splices, and bound rejected IDs
   description: 'Opus Audit High #2, Medium #12 + DST Ledger BUG-001, BUG-003, BUG-004, BUG-018, BUG-023, BUG-031 + DST-WEAKNESS-030: (1) BUG-001: refuse RetryJob (or preserve cancel_requested cleanly with a Verus proof lemma in symbiote-kernel/src/proofs.rs and explicit @KERNEL spec in spec/features/kernel.feature) whenever a job has cancel_requested == true so plan_runner auto-retry cannot silently erase an operator cancel; (2) BUG-003: enforce revision-isolated splice semantics when concurrent sibling jobs on the same transition propose splices (state.rs:1222,1267,1893) and specify same-transition sibling behavior in spec/features/kernel.feature; (3) BUG-004: bound accepted late notifications per terminal job in symbiote-kernel and symbiote-runtime so a misbehaving worker flood cannot exhaust the 65,536-event log and wedge a session; (4) BUG-018: check WorkerPort::job_ownership on Coordinator::retry_job and record_retry_evidence (matching mark_in_doubt), and fix SimWorker retry-parked ownership semantics (DST-WEAKNESS-030); (5) BUG-023 + BUG-031: bound rejected-ID set growth in symbiote-event-log after log capacity is reached, and enforce matching rejection count and byte caps in InMemoryEventLogStore matching FileEventLogStore.'
-  status: active
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-COORD-RECOVERY-CODEX
+  git_head_revision: 6d6b86ff78c59e5edde7b46dd22b120135cc4d73
 - id: T-BUG-SCHEMA-IDENTITY-AND-FEATURES
   title: Fix generic schemars schema_id collisions and isolated schemars-only Atlas build
   description: 'Astra Verin-Comparison Ledger (/private/tmp/symbiote-verin-ledger.5jVGLcFX): (1) delegate JsonSchema::schema_id() on all four generic manual impls (Pattern, WorkflowNet, PetriNet, Transition) to their parameterized raw types so (Pattern<String>, Pattern<u16>) never collide; (2) fix symbiote-atlas library compilation with --features schemars (without serde) and restore additionalProperties: false across all five schema object types under schemars-only; (3) ratchet isolated optional-feature library build checks (schemars-only, serde-only) into cargo xtask verify.'
