@@ -1,4 +1,4 @@
-//! Explicit operator reconciliation for stranded `InDoubt` `Job`s (`symbiote reconcile`).
+//! Explicit operator reconciliation for stranded `InDoubt` `Job`s (`sym reconcile`).
 //!
 //! Pre-validates the durable state directory strictly read-only before opening
 //! writable logs or acquiring exclusive locks, verifies that no live worker

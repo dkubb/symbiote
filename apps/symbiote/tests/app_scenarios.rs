@@ -397,7 +397,7 @@ fn app_07_invalid_flags_domain_violations_and_secret_cli_flags_fail_closed() {
 /// Bound to `spec/features/app.feature` (`@APP-08`).
 #[test]
 fn app_08_live_symbiote_binary_executes_demo_dst_schema_and_rejects_invalid_flags() {
-    let bin = env!("CARGO_BIN_EXE_symbiote");
+    let bin = env!("CARGO_BIN_EXE_sym");
 
     let demo = Command::new(bin).arg("demo").output();
     assert!(demo.is_ok());
@@ -472,7 +472,7 @@ fn app_08_live_symbiote_binary_executes_demo_dst_schema_and_rejects_invalid_flag
         if let Ok(out) = ver {
             assert_eq!(out.status.code(), Some(0));
             let stdout = String::from_utf8_lossy(&out.stdout);
-            assert!(stdout.contains("symbiote"));
+            assert!(stdout.starts_with("sym "));
         }
     }
 
@@ -508,7 +508,7 @@ fn symbiote_binary_handles_broken_stdout_and_stderr_pipes_without_panicking() {
     use std::io;
     use std::process::Stdio;
 
-    let bin = env!("CARGO_BIN_EXE_symbiote");
+    let bin = env!("CARGO_BIN_EXE_sym");
 
     let checked = (|| -> Option<()> {
         // 1. Broken stdout pipe on `symbiote schema` exits 0 with empty stderr (no panic).
@@ -887,7 +887,7 @@ fn app_11_run_plan_dry_run_compiles_live_plan_yaml_in_text_and_json() {
         }
 
         // 2. Compiled binary symbiote run-plan --dry-run --json exits 0 with valid JSON stdout.
-        let bin = env!("CARGO_BIN_EXE_symbiote");
+        let bin = env!("CARGO_BIN_EXE_sym");
         let out = Command::new(bin)
             .args([
                 "run-plan",
@@ -998,7 +998,7 @@ impl ProcessRunner for DiamondParallelScenarioRunner {
 
 /// Bound to `spec/features/app.feature` (`@APP-12`).
 fn assert_binary_status_completed(state_str: &str) {
-    let bin = env!("CARGO_BIN_EXE_symbiote");
+    let bin = env!("CARGO_BIN_EXE_sym");
     let status_text = Command::new(bin).args(["status", state_str]).output();
     assert!(status_text.is_ok());
     if let Ok(out) = status_text {
@@ -1857,7 +1857,7 @@ fn app_16_reconcile_unstrands_in_doubt_session_and_resumes_to_completion() {
         }
 
         // Live binary `symbiote run-plan --resume` also exits with code 4 on stranded InDoubt state.
-        let bin = env!("CARGO_BIN_EXE_symbiote");
+        let bin = env!("CARGO_BIN_EXE_sym");
         let bin_resume = Command::new(bin)
             .args(["run-plan", plan_file.to_str()?, "--state-dir", state_dir.as_str(), "--resume"])
             .output()

@@ -486,7 +486,7 @@ impl core::error::Error for CliParseError {}
 #[must_use]
 pub const fn usage_text() -> &'static str {
     concat!(
-        "Usage: symbiote <command> [options]\n",
+        "Usage: sym <command> [options]\n",
         "Commands:\n",
         "  demo     [--seed <u64>] [--chaos] [--json]\n",
         "  dst      [--start-seed <u64>] [--seeds <1..=100000>] [--json]\n",
@@ -500,7 +500,7 @@ pub const fn usage_text() -> &'static str {
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "symbiote",
+    name = "sym",
     version = env!("CARGO_PKG_VERSION"),
     about = "Symbiote Petri-net agentic workflow harness",
     subcommand_required = true,
@@ -955,7 +955,7 @@ where
     }
 
     let mut tokens = Vec::with_capacity(raw_args.len() + 1);
-    tokens.push("symbiote".to_owned());
+    tokens.push("sym".to_owned());
     for raw in raw_args {
         let utf8 = raw.into_string().map_err(|_| CliParseError::InvalidUtf8Argument)?;
         tokens.push(utf8);
@@ -1265,6 +1265,7 @@ mod tests {
         #[test]
         fn mentions_all_subcommands() {
             let text = usage_text();
+            assert!(text.starts_with("Usage: sym "));
             assert!(text.contains("demo"));
             assert!(text.contains("dst"));
             assert!(text.contains("schema"));
@@ -1953,7 +1954,7 @@ mod tests {
             }
             for ver_args in [vec!["--version"], vec!["-V"]] {
                 assert!(
-                    matches!(parse_cli_args(&ver_args), Ok(CliCommand::Version(ref t)) if t.as_str().contains("symbiote"))
+                    matches!(parse_cli_args(&ver_args), Ok(CliCommand::Version(ref t)) if t.as_str().starts_with("sym "))
                 );
             }
 

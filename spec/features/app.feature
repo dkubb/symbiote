@@ -67,11 +67,11 @@ Feature: Symbiote thin composition root CLI binary
       When parse_cli_args validates each invocation
       Then parse_cli_args returns the matching typed CliParseError without starting any Session
 
-  Rule: The compiled symbiote binary executes CLI subcommands end-to-end
+  Rule: The compiled sym binary executes CLI subcommands end-to-end
 
     @APP-08
-    Scenario: Live symbiote executable completes demo, chaos JSON demo, dst, schema, help, and version with distinct exit codes
-      Given the compiled symbiote executable binary
+    Scenario: Live sym executable completes demo, chaos JSON demo, dst, schema, help, and version with distinct exit codes
+      Given the compiled sym executable binary
       When the test process runs demo, demo --chaos --json, dst --seeds 3, schema, --help, --version, an unknown flag, a non-UTF-8 secret flag, and status on a missing directory
       Then valid subcommands, --help, and --version exit with code 0 and emit valid output
       And CLI usage, unknown flag, and secret flag errors exit with code 2 while permanent errors exit with code 1, resumable budget stops exit with code 3, and in-doubt halts exit with code 4
@@ -98,8 +98,8 @@ Feature: Symbiote thin composition root CLI binary
 
     @APP-11
     Scenario: Dry-run compiles live plan.yaml and emits validated TaskBinding summaries in text and JSON
-      Given the workspace plan.yaml file passed to symbiote run-plan --dry-run
-      When run_cli and the compiled symbiote executable compile the filtered TaskGraph into a CompiledPlan
+      Given the workspace plan.yaml file passed to sym run-plan --dry-run
+      When run_cli and the compiled sym executable compile the filtered TaskGraph into a CompiledPlan
       Then both text and JSON outputs report the compiled WorkflowNet counts and ordered TaskBinding entries
       And zero child processes are spawned and zero Session state files are created
 
@@ -110,7 +110,7 @@ Feature: Symbiote thin composition root CLI binary
       Given a diamond plan.yaml with two parallel PlanTasks joining into a downstream PlanTask and a durable state directory
       When execute_plan_with_spawner drives ConcurrentCliWorkerPort with synthetic PlanFork routing, interrupts mid-plan, and resumes with --resume
       Then the parallel PlanTasks execute concurrently, synthetic PlanFork spawns zero subprocesses, and live NDJSON Fact lines record every transition
-      And symbiote status inspects the durable state directory read-only in text and JSON with SessionId, StatusDisposition, ScopeRollup, per-Job summaries, and final Context
+      And sym status inspects the durable state directory read-only in text and JSON with SessionId, StatusDisposition, ScopeRollup, per-Job summaries, and final Context
 
   Rule: Local CLI workers default to read-only sandbox mode with explicit workspace-write opt-in
 
@@ -145,6 +145,6 @@ Feature: Symbiote thin composition root CLI binary
     @APP-16
     Scenario: Reconciling a mid-flight budget-interrupted Session with torn log tail unstrands InDoubt Jobs and resumes cleanly
       Given a durable run-plan Session interrupted mid-flight so --resume halts with JobsInDoubt and status reports in_doubt
-      When a crash also leaves an incomplete trailing line in event_log.jsonl and the operator runs symbiote reconcile --state-dir <DIR> --all --evidence <REASON>
-      Then symbiote reconcile auto-truncates the torn trailing line, records explicit RetrySafetyEvidence, and queues replacement Jobs
-      And symbiote status transitions from in_doubt to active and run-plan --resume completes the Session to Completed
+      When a crash also leaves an incomplete trailing line in event_log.jsonl and the operator runs sym reconcile --state-dir <DIR> --all --evidence <REASON>
+      Then sym reconcile auto-truncates the torn trailing line, records explicit RetrySafetyEvidence, and queues replacement Jobs
+      And sym status transitions from in_doubt to active and run-plan --resume completes the Session to Completed

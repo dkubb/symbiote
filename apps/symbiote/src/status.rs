@@ -1,4 +1,4 @@
-//! Lock-free read-only `Session` inspection for `symbiote status`.
+//! Lock-free read-only `Session` inspection for `sym status`.
 
 use core::ops::Deref;
 use std::collections::BTreeSet;
@@ -33,7 +33,7 @@ pub enum StatusDisposition {
     /// `Session` has admitted live `Job`s, queued `Created` `Job`s, ready transitions, or pending `Splice`s.
     #[verin(wire = "active")]
     Active,
-    /// `Session` is stranded on `InDoubt` `Job`s with zero live admitted `Job`s or ready work and requires `symbiote reconcile`.
+    /// `Session` is stranded on `InDoubt` `Job`s with zero live admitted `Job`s or ready work and requires `sym reconcile`.
     #[verin(wire = "in_doubt")]
     InDoubt,
     /// Root `WorkflowNet` returned exit output with all scopes drained and zero pending work or unmatched guarded `Token`s.

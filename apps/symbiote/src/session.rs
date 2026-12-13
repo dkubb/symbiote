@@ -237,7 +237,7 @@ pub const EXIT_CODE_USAGE: u8 = 2;
 /// Process exit code returned on resumable budget exhaustion (`3`).
 pub const EXIT_CODE_RESUMABLE_STOP: u8 = 3;
 
-/// Process exit code returned when stranded `InDoubt` jobs require `symbiote reconcile` (`4`).
+/// Process exit code returned when stranded `InDoubt` jobs require `sym reconcile` (`4`).
 pub const EXIT_CODE_IN_DOUBT: u8 = 4;
 
 impl AppError {
@@ -245,7 +245,7 @@ impl AppError {
     ///
     /// - `2`: CLI usage / parse error (`AppError::Parse`)
     /// - `3`: resumable budget stop (`TickBudgetExceeded`, `BlockedPollBudgetExceeded`)
-    /// - `4`: stranded in-doubt session requiring `symbiote reconcile` (`JobsInDoubt`)
+    /// - `4`: stranded in-doubt session requiring `sym reconcile` (`JobsInDoubt`)
     /// - `1`: permanent failure (all other variants)
     #[inline]
     #[must_use]
