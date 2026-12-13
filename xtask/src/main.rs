@@ -250,8 +250,10 @@ fn discover_isolated_schemars_test_packages(repo_root: &Path) -> Result<Vec<Stri
             }
             let content = fs::read_to_string(&manifest_path)
                 .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
-            if has_manifest_feature(&content, "schemars") {
-                let name = parse_package_name(&content).ok_or_else(|| {
+            let table = parse_manifest_table(&content)
+                .map_err(|err| format!("failed to parse `{}`: {err}", manifest_path.display()))?;
+            if table_has_feature(&table, "schemars") {
+                let name = table_package_name(&table).ok_or_else(|| {
                     format!("missing package name in `{}`", manifest_path.display())
                 })?;
                 packages.push(name);
@@ -266,15 +268,16 @@ fn collect_isolated_manifest_features(
     cargo_toml: &str,
     feature_names: &[&'static str],
 ) -> Result<Vec<(String, &'static str)>, String> {
+    let table = parse_manifest_table(cargo_toml)?;
     let matching: Vec<&'static str> = feature_names
         .iter()
         .copied()
-        .filter(|&feature| has_manifest_feature(cargo_toml, feature))
+        .filter(|&feature| table_has_feature(&table, feature))
         .collect();
     if matching.is_empty() {
         return Ok(Vec::new());
     }
-    let name = parse_package_name(cargo_toml)
+    let name = table_package_name(&table)
         .ok_or_else(|| "missing package name in workspace manifest".to_owned())?;
     Ok(matching.into_iter().map(|feature| (name.clone(), feature)).collect())
 }
@@ -307,15 +310,16 @@ fn collect_manifest_feature_flags(
     cargo_toml: &str,
     feature_names: &[&str],
 ) -> Result<Vec<String>, String> {
+    let table = parse_manifest_table(cargo_toml)?;
     let matching: Vec<&str> = feature_names
         .iter()
         .copied()
-        .filter(|&feature| has_manifest_feature(cargo_toml, feature))
+        .filter(|&feature| table_has_feature(&table, feature))
         .collect();
     if matching.is_empty() {
         return Ok(Vec::new());
     }
-    let name = parse_package_name(cargo_toml)
+    let name = table_package_name(&table)
         .ok_or_else(|| "missing package name in workspace manifest".to_owned())?;
     Ok(matching.into_iter().map(|feature| format!("{name}/{feature}")).collect())
 }
@@ -2176,6 +2180,40 @@ struct VerusPackage {
     has_serde: bool,
 }
 
+fn parse_manifest_table(cargo_toml: &str) -> Result<toml::Table, String> {
+    toml::from_str(cargo_toml).map_err(|err| format!("invalid Cargo.toml: {err}"))
+}
+
+fn table_package_name(table: &toml::Table) -> Option<String> {
+    table
+        .get("package")
+        .and_then(toml::Value::as_table)
+        .and_then(|pkg| pkg.get("name"))
+        .and_then(toml::Value::as_str)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+}
+
+fn table_has_feature(table: &toml::Table, feature_name: &str) -> bool {
+    table
+        .get("features")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|features| features.contains_key(feature_name))
+}
+
+fn table_has_verus_verify(table: &toml::Table) -> bool {
+    table
+        .get("package")
+        .and_then(toml::Value::as_table)
+        .and_then(|pkg| pkg.get("metadata"))
+        .and_then(toml::Value::as_table)
+        .and_then(|meta| meta.get("verus"))
+        .and_then(toml::Value::as_table)
+        .and_then(|verus| verus.get("verify"))
+        .and_then(toml::Value::as_bool)
+        == Some(true)
+}
+
 fn discover_verus_packages(repo_root: &Path) -> Result<Vec<VerusPackage>, String> {
     let crates_dir = repo_root.join("crates");
     if !crates_dir.is_dir() {
@@ -2192,10 +2230,12 @@ fn discover_verus_packages(repo_root: &Path) -> Result<Vec<VerusPackage>, String
         }
         let content = fs::read_to_string(&manifest_path)
             .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
-        if content.contains("[package.metadata.verus]") && content.contains("verify = true") {
-            let name = parse_package_name(&content)
+        let table = parse_manifest_table(&content)
+            .map_err(|err| format!("failed to parse `{}`: {err}", manifest_path.display()))?;
+        if table_has_verus_verify(&table) {
+            let name = table_package_name(&table)
                 .ok_or_else(|| format!("missing package name in `{}`", manifest_path.display()))?;
-            let has_serde = has_manifest_feature(&content, "serde");
+            let has_serde = table_has_feature(&table, "serde");
             packages.push(VerusPackage { name, has_serde });
         }
     }
@@ -2203,44 +2243,14 @@ fn discover_verus_packages(repo_root: &Path) -> Result<Vec<VerusPackage>, String
     Ok(packages)
 }
 
+#[cfg(test)]
 fn has_manifest_feature(cargo_toml: &str, feature_name: &str) -> bool {
-    let mut in_features = false;
-    for line in cargo_toml.lines() {
-        let stripped = line.split('#').next().unwrap_or("").trim();
-        if stripped.is_empty() {
-            continue;
-        }
-        if stripped.starts_with('[') {
-            in_features = stripped == "[features]";
-            continue;
-        }
-        if in_features && let Some((raw_key, _)) = stripped.split_once('=') {
-            let key = raw_key.trim().trim_matches('"').trim_matches('\'');
-            if key == feature_name {
-                return true;
-            }
-        }
-    }
-    false
+    parse_manifest_table(cargo_toml).is_ok_and(|table| table_has_feature(&table, feature_name))
 }
 
+#[cfg(test)]
 fn parse_package_name(cargo_toml: &str) -> Option<String> {
-    let mut in_package = false;
-    for line in cargo_toml.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            in_package = trimmed == "[package]";
-            continue;
-        }
-        if in_package && trimmed.starts_with("name") {
-            let (_, rhs) = trimmed.split_once('=')?;
-            let value = rhs.trim().trim_matches('"');
-            if !value.is_empty() {
-                return Some(value.to_owned());
-            }
-        }
-    }
-    None
+    parse_manifest_table(cargo_toml).ok().and_then(|table| table_package_name(&table))
 }
 
 fn run_verus(repo_root: &Path) -> Result<(), String> {
@@ -2316,13 +2326,13 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        CovCounts, ISOLATED_LIB_CHECK_FEATURES, TaskCommand, UNIFIED_CHECK_FEATURES,
+        CovCounts, ISOLATED_LIB_CHECK_FEATURES, TaskCommand, UNIFIED_CHECK_FEATURES, VerusPackage,
         aggregate_dst_coverage_by_crate, check_no_python, check_rust_hygiene,
         check_tier0_isolation, collect_isolated_manifest_features, collect_manifest_feature_flags,
         contains_identifier_word, discover_isolated_lib_feature_checks,
         discover_isolated_schemars_test_packages, discover_unified_check_features,
-        find_forbidden_tier0_manifest_dep, find_rust_hygiene_violations, has_manifest_feature,
-        has_python_shebang, parse_package_name, parse_workspace_dependencies,
+        discover_verus_packages, find_forbidden_tier0_manifest_dep, find_rust_hygiene_violations,
+        has_manifest_feature, has_python_shebang, parse_package_name, parse_workspace_dependencies,
         plan_test_invocations, resolve_repo_root,
     };
 
@@ -2430,6 +2440,10 @@ mod tests {
     fn parses_package_name_from_manifest() {
         let toml = "[package]\nname = \"symbiote-petri\"\nversion = \"0.0.0\"\n";
         assert_eq!(parse_package_name(toml).as_deref(), Some("symbiote-petri"));
+        assert_eq!(
+            parse_package_name("package.name = 'symbiote-dotted'\n").as_deref(),
+            Some("symbiote-dotted")
+        );
     }
 
     #[test]
@@ -2442,6 +2456,34 @@ mod tests {
         let dep_only = "[package]\nname = \"b\"\n[features]\n# serde = []\nverus = []\n[dependencies]\nserde = \"1.0\"\n";
         assert!(!has_manifest_feature(dep_only, "serde"));
         assert!(has_manifest_feature(dep_only, "verus"));
+
+        let dotted = "package.name = \"c\"\nfeatures.serde = []\n";
+        assert!(has_manifest_feature(dotted, "serde"));
+    }
+
+    #[test]
+    fn discovers_verus_packages_via_structured_toml_metadata() -> Result<(), String> {
+        let dir = TestTempDir::new("discover-verus-toml")?;
+        dir.write(
+            "crates/dotted/Cargo.toml",
+            "package.name = \"symbiote-dotted\"\npackage.metadata.verus.verify = true\nfeatures.serde = []\n",
+        )?;
+        dir.write(
+            "crates/commented/Cargo.toml",
+            "[package]\nname = \"symbiote-commented\"\n# [package.metadata.verus]\n# verify = true\n",
+        )?;
+        dir.write(
+            "crates/disabled/Cargo.toml",
+            "[package]\nname = \"symbiote-disabled\"\n[package.metadata.verus]\nverify = false\n[package.metadata.other]\nverify = true\n",
+        )?;
+        assert_eq!(
+            discover_verus_packages(&dir.path),
+            Ok(vec![VerusPackage { name: "symbiote-dotted".to_owned(), has_serde: true }])
+        );
+
+        dir.write("crates/broken/Cargo.toml", "[package\nname = \"oops\"\n")?;
+        assert!(discover_verus_packages(&dir.path).is_err());
+        Ok(())
     }
 
     #[test]
