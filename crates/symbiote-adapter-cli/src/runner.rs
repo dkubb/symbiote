@@ -1008,7 +1008,15 @@ where
 }
 
 #[cfg(unix)]
-fn kill_process_group(pgid: u32) -> io::Result<()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupKillOutcome {
+    Signaled,
+    NoSuchProcessGroup,
+    PermissionDenied,
+}
+
+#[cfg(unix)]
+fn kill_process_group(pgid: u32) -> io::Result<GroupKillOutcome> {
     let target = format!("-{pgid}");
     let output = Command::new("/bin/kill")
         .env_clear()
@@ -1018,17 +1026,14 @@ fn kill_process_group(pgid: u32) -> io::Result<()> {
         .stderr(Stdio::piped())
         .output()?;
     if output.status.success() {
-        return Ok(());
+        return Ok(GroupKillOutcome::Signaled);
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     if stderr.contains("No such process") {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "process group already exited"));
+        return Ok(GroupKillOutcome::NoSuchProcessGroup);
     }
     if stderr.contains("Operation not permitted") {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "process group kill not permitted",
-        ));
+        return Ok(GroupKillOutcome::PermissionDenied);
     }
     Err(io::Error::other("process group kill exited unsuccessfully"))
 }
@@ -1258,7 +1263,6 @@ impl StreamSlots {
 trait ManagedChild {
     fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>>;
     fn send_kill(&mut self) -> io::Result<()>;
-    fn wait_reap(&mut self) -> io::Result<()>;
 }
 
 impl ManagedChild for Child {
@@ -1269,31 +1273,34 @@ impl ManagedChild for Child {
     fn send_kill(&mut self) -> io::Result<()> {
         #[cfg(unix)]
         {
-            match kill_process_group(self.id()) {
-                Ok(()) => Ok(()),
-                Err(err) if err.kind() == io::ErrorKind::InvalidInput => Err(err),
-                Err(err)
-                    if cfg!(target_os = "macos")
-                        && err.kind() == io::ErrorKind::PermissionDenied =>
-                {
-                    // On macOS/XNU, kill(-pgid, SIGKILL) returns EPERM when the
-                    // unreaped leader is already a zombie and zero living
-                    // descendants remain in the group. If the leader is still
-                    // alive, propagate EPERM instead of falling back to
-                    // leader-only kill.
-                    if self.try_wait()?.is_some() { Ok(()) } else { Err(err) }
+            match kill_process_group(self.id())? {
+                GroupKillOutcome::Signaled => {
+                    // Also signal the direct child in case it joined another process group
+                    // after spawning descendants in the original group.
+                    self.kill()
                 }
-                Err(err) => Err(err),
+                GroupKillOutcome::NoSuchProcessGroup => {
+                    // ESRCH on the original group can occur when the child moved to another
+                    // process group via setpgid while still alive; kill the direct child
+                    // instead of treating ESRCH as proof of exit.
+                    self.kill()
+                }
+                GroupKillOutcome::PermissionDenied => {
+                    if cfg!(target_os = "macos") && self.try_wait()?.is_some() {
+                        Ok(())
+                    } else {
+                        Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "process group kill not permitted",
+                        ))
+                    }
+                }
             }
         }
         #[cfg(not(unix))]
         {
             self.kill()
         }
-    }
-
-    fn wait_reap(&mut self) -> io::Result<()> {
-        self.wait().map(|_| ())
     }
 }
 
@@ -1328,7 +1335,7 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
             Err(err) => {
                 match active {
                     ActiveChild::Running(child) => {
-                        let terminated = try_kill_and_reap(child).is_ok()
+                        let terminated = try_kill_and_reap(child, &self.clock).is_ok()
                             || matches!(child.try_wait_exit(), Ok(Some(_)));
                         if terminated {
                             self.lifecycle = None;
@@ -1350,7 +1357,7 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
                     child.try_wait_exit().map_err(|err| ProcessError::IoFailed(err.to_string()))?
                 else {
                     if self.clock.now().has_reached(self.deadline) {
-                        let terminated = try_kill_and_reap(child).is_ok()
+                        let terminated = try_kill_and_reap(child, &self.clock).is_ok()
                             || matches!(child.try_wait_exit(), Ok(Some(_)));
                         if terminated {
                             self.lifecycle = None;
@@ -1402,7 +1409,7 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
 
     fn kill(&mut self) -> Result<(), ProcessError> {
         match self.lifecycle.as_mut() {
-            Some(ActiveChild::Running(child)) => try_kill_and_reap(child)?,
+            Some(ActiveChild::Running(child)) => try_kill_and_reap(child, &self.clock)?,
             Some(ActiveChild::Exited { .. }) => {
                 return Err(ProcessError::IoFailed(
                     "cannot terminate process group after leader exit".to_owned(),
@@ -1416,17 +1423,35 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
     }
 }
 
-fn try_kill_and_reap<C: ManagedChild>(child: &mut C) -> Result<(), ProcessError> {
-    if let Err(err) = child.send_kill()
-        && err.kind() != io::ErrorKind::InvalidInput
-    {
-        return Err(ProcessError::IoFailed(err.to_string()));
+const BOUNDED_REAP_ATTEMPTS: usize = 50;
+const BOUNDED_REAP_YIELD_ATTEMPTS: usize = 4;
+const BOUNDED_REAP_SLEEP_MS: u64 = 5;
+
+fn try_kill_and_reap<C: ManagedChild, Clk: ClockPort>(
+    child: &mut C,
+    clock: &Clk,
+) -> Result<(), ProcessError> {
+    child.send_kill().map_err(|err| ProcessError::IoFailed(err.to_string()))?;
+    for attempt in 0..BOUNDED_REAP_ATTEMPTS {
+        match child.try_wait_exit() {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {
+                if attempt < BOUNDED_REAP_YIELD_ATTEMPTS {
+                    thread::yield_now();
+                } else {
+                    clock.sleep(Duration::from_millis(BOUNDED_REAP_SLEEP_MS));
+                }
+            }
+            Err(err) => return Err(ProcessError::IoFailed(err.to_string())),
+        }
     }
-    child.wait_reap().map_err(|err| ProcessError::IoFailed(err.to_string()))
+    Err(ProcessError::IoFailed(
+        "child process did not exit within bounded reap window after termination signal".to_owned(),
+    ))
 }
 
-fn kill_and_reap<C: ManagedChild>(child: &mut C) {
-    drop(try_kill_and_reap(child));
+fn kill_and_reap<C: ManagedChild, Clk: ClockPort>(child: &mut C, clock: &Clk) {
+    drop(try_kill_and_reap(child, clock));
 }
 
 /// Production [`ProcessRunner`] and [`ProcessSpawner`] backed by [`std::process::Command`].
@@ -1580,7 +1605,7 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessSpawner for StdProcessRunner<
             Some(stdin_pipe) if !spec.stdin.is_empty() => {
                 let payload = spec.stdin.as_bytes().to_vec();
                 let rx = spawn_stdin_writer(stdin_pipe, payload).map_err(|err| {
-                    kill_and_reap(&mut child);
+                    kill_and_reap(&mut child, &self.clock);
                     ProcessError::IoFailed(err.to_string())
                 })?;
                 Some(StreamSlot::Pending(rx))
@@ -1593,7 +1618,7 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessSpawner for StdProcessRunner<
 
         let stdout_state = match child.stdout.take() {
             Some(pipe) => Some(spawn_pipe_reader(pipe).map_err(|err| {
-                kill_and_reap(&mut child);
+                kill_and_reap(&mut child, &self.clock);
                 ProcessError::IoFailed(err.to_string())
             })?),
             None => None,
@@ -1601,7 +1626,7 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessSpawner for StdProcessRunner<
 
         let stderr_state = match child.stderr.take() {
             Some(pipe) => Some(spawn_pipe_reader(pipe).map_err(|err| {
-                kill_and_reap(&mut child);
+                kill_and_reap(&mut child, &self.clock);
                 ProcessError::IoFailed(err.to_string())
             })?),
             None => None,
@@ -2815,8 +2840,11 @@ mod tests {
                     );
                 }
 
-                // Also verify kill_process_group reports an error for a nonexistent group ID.
-                assert!(super::super::super::kill_process_group(999_999_999).is_err());
+                // Also verify kill_process_group classifies a nonexistent group ID as ESRCH.
+                assert_eq!(
+                    super::super::super::kill_process_group(999_999_999).ok(),
+                    Some(super::super::super::GroupKillOutcome::NoSuchProcessGroup)
+                );
 
                 // Killing a child that already exited before try_wait succeeds cleanly once
                 // the unreaped zombie leader is reaped with zero living descendants.
@@ -2950,21 +2978,20 @@ mod tests {
             struct FakeManagedChild {
                 try_wait_outcomes: std::collections::VecDeque<std::io::Result<Option<ProcessExit>>>,
                 kill_outcomes: std::collections::VecDeque<std::io::Result<()>>,
-                wait_calls: Arc<std::sync::atomic::AtomicUsize>,
+                reap_calls: Arc<std::sync::atomic::AtomicUsize>,
             }
 
             impl super::super::super::ManagedChild for FakeManagedChild {
                 fn try_wait_exit(&mut self) -> std::io::Result<Option<ProcessExit>> {
-                    self.try_wait_outcomes.pop_front().unwrap_or(Ok(None))
+                    let out = self.try_wait_outcomes.pop_front().unwrap_or(Ok(None));
+                    if matches!(out, Ok(Some(_))) {
+                        let _ = self.reap_calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    }
+                    out
                 }
 
                 fn send_kill(&mut self) -> std::io::Result<()> {
                     self.kill_outcomes.pop_front().unwrap_or(Ok(()))
-                }
-
-                fn wait_reap(&mut self) -> std::io::Result<()> {
-                    let _ = self.wait_calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                    Ok(())
                 }
             }
 
@@ -2979,14 +3006,14 @@ mod tests {
                     StreamSlots,
                 };
 
-                let wait_calls = Arc::new(AtomicUsize::new(0));
+                let reap_calls = Arc::new(AtomicUsize::new(0));
                 let child = FakeManagedChild {
-                    try_wait_outcomes: VecDeque::from([Ok(None)]),
+                    try_wait_outcomes: VecDeque::from([Ok(None), Ok(Some(ProcessExit::Signaled))]),
                     kill_outcomes: VecDeque::from([
                         Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")),
                         Ok(()),
                     ]),
-                    wait_calls: Arc::clone(&wait_calls),
+                    reap_calls: Arc::clone(&reap_calls),
                 };
                 let mut managed = ManagedProcess {
                     lifecycle: Some(ActiveChild::Running(child)),
@@ -3008,11 +3035,11 @@ mod tests {
                 assert!(managed.is_active());
                 assert!(managed.streams.stdout.is_some());
                 assert!(managed.streams.stderr.is_some());
-                assert_eq!(wait_calls.load(Ordering::Acquire), 0);
+                assert_eq!(reap_calls.load(Ordering::Acquire), 0);
                 assert_eq!(managed.try_wait(), Ok(None));
 
                 assert_eq!(managed.kill(), Ok(()));
-                assert_eq!(wait_calls.load(Ordering::Acquire), 1);
+                assert_eq!(reap_calls.load(Ordering::Acquire), 1);
                 assert!(!managed.is_active());
                 assert!(managed.streams.stdout.is_none());
                 assert!(managed.streams.stderr.is_none());
@@ -3030,14 +3057,14 @@ mod tests {
                     StreamSlots,
                 };
 
-                let wait_calls = Arc::new(AtomicUsize::new(0));
+                let reap_calls = Arc::new(AtomicUsize::new(0));
                 let child = FakeManagedChild {
                     try_wait_outcomes: VecDeque::from([Ok(None), Ok(Some(ProcessExit::SUCCESS))]),
                     kill_outcomes: VecDeque::from([Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "EPERM",
                     ))]),
-                    wait_calls: Arc::clone(&wait_calls),
+                    reap_calls: Arc::clone(&reap_calls),
                 };
                 let mut managed = ManagedProcess {
                     lifecycle: Some(ActiveChild::Running(child)),
@@ -3056,7 +3083,7 @@ mod tests {
                     managed.kill(),
                     Err(ProcessError::IoFailed(ref detail)) if detail.contains("EPERM")
                 ));
-                assert_eq!(wait_calls.load(Ordering::Acquire), 0);
+                assert_eq!(reap_calls.load(Ordering::Acquire), 0);
                 assert_eq!(managed.try_wait(), Ok(None));
                 assert_eq!(
                     managed.try_wait(),
@@ -3070,7 +3097,7 @@ mod tests {
             }
 
             #[test]
-            fn kill_reaps_already_exited_child_on_invalid_input() {
+            fn kill_fails_closed_on_invalid_input_and_bounded_reap_without_blocking() {
                 use std::collections::VecDeque;
                 use std::io;
                 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3080,14 +3107,15 @@ mod tests {
                     kill_and_reap,
                 };
 
-                let wait_calls = Arc::new(AtomicUsize::new(0));
+                // InvalidInput from send_kill MUST NOT bypass error handling or enter blocking wait.
+                let reap_calls = Arc::new(AtomicUsize::new(0));
                 let child = FakeManagedChild {
                     try_wait_outcomes: VecDeque::new(),
                     kill_outcomes: VecDeque::from([Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "already exited",
+                        "missing process group",
                     ))]),
-                    wait_calls: Arc::clone(&wait_calls),
+                    reap_calls: Arc::clone(&reap_calls),
                 };
                 let mut managed = ManagedProcess {
                     lifecycle: Some(ActiveChild::Running(child)),
@@ -3098,21 +3126,48 @@ mod tests {
                     post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
                 };
 
-                assert_eq!(managed.kill(), Ok(()));
-                assert_eq!(wait_calls.load(Ordering::Acquire), 1);
-                assert!(!managed.is_active());
+                assert!(matches!(
+                    managed.kill(),
+                    Err(ProcessError::IoFailed(ref detail)) if detail.contains("missing process group")
+                ));
+                assert_eq!(reap_calls.load(Ordering::Acquire), 0);
+                assert!(managed.is_active());
 
-                let unkillable_waits = Arc::new(AtomicUsize::new(0));
+                // Bounded reap returns an error without blocking indefinitely if the child
+                // never exits after send_kill succeeds.
+                let stuck_clock = Arc::new(ManualClock::new());
+                let stuck_reaps = Arc::new(AtomicUsize::new(0));
+                let stuck_child = FakeManagedChild {
+                    try_wait_outcomes: VecDeque::new(),
+                    kill_outcomes: VecDeque::from([Ok(())]),
+                    reap_calls: Arc::clone(&stuck_reaps),
+                };
+                let mut stuck_managed = ManagedProcess {
+                    lifecycle: Some(ActiveChild::Running(stuck_child)),
+                    streams: StreamSlots { stdin: None, stdout: None, stderr: None },
+                    clock: Arc::clone(&stuck_clock),
+                    deadline: MonotonicInstant::from_millis(60_000),
+                    timeout: CliTimeoutSecs::DEFAULT,
+                    post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                };
+                assert!(matches!(
+                    stuck_managed.kill(),
+                    Err(ProcessError::IoFailed(ref detail)) if detail.contains("bounded reap window")
+                ));
+                assert!(stuck_managed.is_active());
+                assert_eq!(stuck_reaps.load(Ordering::Acquire), 0);
+
+                let unkillable_reaps = Arc::new(AtomicUsize::new(0));
                 let mut unkillable = FakeManagedChild {
                     try_wait_outcomes: VecDeque::new(),
                     kill_outcomes: VecDeque::from([Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "EPERM",
                     ))]),
-                    wait_calls: Arc::clone(&unkillable_waits),
+                    reap_calls: Arc::clone(&unkillable_reaps),
                 };
-                kill_and_reap(&mut unkillable);
-                assert_eq!(unkillable_waits.load(Ordering::Acquire), 0);
+                kill_and_reap(&mut unkillable, &ManualClock::new());
+                assert_eq!(unkillable_reaps.load(Ordering::Acquire), 0);
             }
 
             #[test]
@@ -3126,14 +3181,14 @@ mod tests {
                     StreamSlots,
                 };
 
-                let wait_calls = Arc::new(AtomicUsize::new(0));
+                let reap_calls = Arc::new(AtomicUsize::new(0));
                 let child = FakeManagedChild {
-                    try_wait_outcomes: VecDeque::from([Ok(None)]),
+                    try_wait_outcomes: VecDeque::from([Ok(None), Ok(Some(ProcessExit::Signaled))]),
                     kill_outcomes: VecDeque::from([
                         Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")),
                         Ok(()),
                     ]),
-                    wait_calls: Arc::clone(&wait_calls),
+                    reap_calls: Arc::clone(&reap_calls),
                 };
                 let mut managed = ManagedProcess {
                     lifecycle: Some(ActiveChild::Running(child)),
@@ -3156,11 +3211,11 @@ mod tests {
                     Err(ProcessError::IoFailed(ref detail)) if detail.contains("byte limit")
                 ));
                 assert!(managed.is_active());
-                assert_eq!(wait_calls.load(Ordering::Acquire), 0);
+                assert_eq!(reap_calls.load(Ordering::Acquire), 0);
 
                 // Retrying kill() succeeds, reaps child, and clears active state.
                 assert_eq!(managed.kill(), Ok(()));
-                assert_eq!(wait_calls.load(Ordering::Acquire), 1);
+                assert_eq!(reap_calls.load(Ordering::Acquire), 1);
                 assert!(!managed.is_active());
             }
 
@@ -3180,7 +3235,7 @@ mod tests {
                 let child_err = FakeManagedChild {
                     try_wait_outcomes: VecDeque::from([Ok(Some(ProcessExit::SUCCESS))]),
                     kill_outcomes: VecDeque::from([Ok(())]),
-                    wait_calls: Arc::new(AtomicUsize::new(0)),
+                    reap_calls: Arc::new(AtomicUsize::new(0)),
                 };
                 let mut managed_err = ManagedProcess {
                     lifecycle: Some(ActiveChild::Running(child_err)),
@@ -3209,7 +3264,7 @@ mod tests {
                 let child_pending = FakeManagedChild {
                     try_wait_outcomes: VecDeque::from([Ok(Some(ProcessExit::SUCCESS))]),
                     kill_outcomes: VecDeque::from([Ok(())]),
-                    wait_calls: Arc::new(AtomicUsize::new(0)),
+                    reap_calls: Arc::new(AtomicUsize::new(0)),
                 };
                 let mut managed_pending = ManagedProcess {
                     lifecycle: Some(ActiveChild::Running(child_pending)),
@@ -3242,14 +3297,14 @@ mod tests {
                     StreamSlots,
                 };
 
-                let wait_calls = Arc::new(AtomicUsize::new(0));
+                let reap_calls = Arc::new(AtomicUsize::new(0));
                 let child = FakeManagedChild {
                     try_wait_outcomes: VecDeque::from([Ok(None), Ok(Some(ProcessExit::SUCCESS))]),
                     kill_outcomes: VecDeque::from([
                         Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")),
                         Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")),
                     ]),
-                    wait_calls: Arc::clone(&wait_calls),
+                    reap_calls: Arc::clone(&reap_calls),
                 };
                 let mut managed = ManagedProcess {
                     lifecycle: Some(ActiveChild::Running(child)),
@@ -3275,7 +3330,7 @@ mod tests {
                 assert!(managed.try_wait().is_err());
                 assert!(!managed.is_active());
                 assert_eq!(managed.kill(), Ok(()));
-                assert_eq!(wait_calls.load(Ordering::Acquire), 0);
+                assert_eq!(reap_calls.load(Ordering::Acquire), 1);
             }
 
             #[test]
@@ -3292,16 +3347,13 @@ mod tests {
                 }
                 impl ManagedChild for ReapFailsOnce {
                     fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>> {
-                        Ok(None)
-                    }
-                    fn send_kill(&mut self) -> io::Result<()> {
-                        Ok(())
-                    }
-                    fn wait_reap(&mut self) -> io::Result<()> {
                         if !self.reap_failed {
                             self.reap_failed = true;
                             return Err(io::Error::other("wait failed"));
                         }
+                        Ok(Some(ProcessExit::Signaled))
+                    }
+                    fn send_kill(&mut self) -> io::Result<()> {
                         Ok(())
                     }
                 }
@@ -3334,12 +3386,16 @@ mod tests {
                 };
 
                 let clock = Arc::new(ManualClock::new());
-                let wait_calls = Arc::new(AtomicUsize::new(0));
+                let reap_calls = Arc::new(AtomicUsize::new(0));
                 let timeout = CliTimeoutSecs::const_new::<2>();
                 let child = FakeManagedChild {
-                    try_wait_outcomes: VecDeque::from([Ok(None), Ok(None)]),
+                    try_wait_outcomes: VecDeque::from([
+                        Ok(None),
+                        Ok(None),
+                        Ok(Some(ProcessExit::Signaled)),
+                    ]),
                     kill_outcomes: VecDeque::from([Ok(())]),
-                    wait_calls: Arc::clone(&wait_calls),
+                    reap_calls: Arc::clone(&reap_calls),
                 };
                 let mut managed = ManagedProcess {
                     lifecycle: Some(ActiveChild::Running(child)),
@@ -3353,23 +3409,27 @@ mod tests {
                 assert_eq!(clock.advance_millis(1_999), MonotonicInstant::from_millis(1_999));
                 assert_eq!(managed.try_wait(), Ok(None));
                 assert!(managed.is_active());
-                assert_eq!(wait_calls.load(Ordering::Acquire), 0);
+                assert_eq!(reap_calls.load(Ordering::Acquire), 0);
 
                 assert_eq!(clock.advance_millis(1), MonotonicInstant::from_millis(2_000));
                 assert_eq!(managed.try_wait(), Err(ProcessError::TimedOut { timeout }));
                 assert!(!managed.is_active());
-                assert_eq!(wait_calls.load(Ordering::Acquire), 1);
+                assert_eq!(reap_calls.load(Ordering::Acquire), 1);
 
                 // When timeout cleanup kill fails, handle remains active so caller can retry kill.
                 let clock2 = Arc::new(ManualClock::new());
-                let wait_calls2 = Arc::new(AtomicUsize::new(0));
+                let reap_calls2 = Arc::new(AtomicUsize::new(0));
                 let child2 = FakeManagedChild {
-                    try_wait_outcomes: VecDeque::from([Ok(None)]),
+                    try_wait_outcomes: VecDeque::from([
+                        Ok(None),
+                        Ok(None),
+                        Ok(Some(ProcessExit::Signaled)),
+                    ]),
                     kill_outcomes: VecDeque::from([
                         Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")),
                         Ok(()),
                     ]),
-                    wait_calls: Arc::clone(&wait_calls2),
+                    reap_calls: Arc::clone(&reap_calls2),
                 };
                 let mut managed2 = ManagedProcess {
                     lifecycle: Some(ActiveChild::Running(child2)),
@@ -3387,7 +3447,7 @@ mod tests {
                 assert!(managed2.is_active());
                 assert_eq!(managed2.kill(), Ok(()));
                 assert!(!managed2.is_active());
-                assert_eq!(wait_calls2.load(Ordering::Acquire), 1);
+                assert_eq!(reap_calls2.load(Ordering::Acquire), 1);
             }
 
             #[test]
