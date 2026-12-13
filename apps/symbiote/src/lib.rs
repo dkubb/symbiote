@@ -191,13 +191,13 @@ where
 }
 
 pub use crate::cli::{
-    AppCommand, CliCommand, CliInfoText, CliParseError, CliProviderChoice, DEFAULT_DST_SEEDS,
-    DEFAULT_MAX_BLOCKED_POLLS, DEFAULT_MAX_TICKS, DEFAULT_PLAN_CAPACITY, DEFAULT_PLAN_MAX_TICKS,
-    DEFAULT_POLL_INTERVAL_MS, DEFAULT_SEED, DemoMode, DemoOptions, DstOptions, ExecutionMode,
-    GoalText, MAX_BLOCKED_POLLS, MAX_PLAN_CAPACITY, MaxBlockedPolls, MaxTicks, OutputFormat,
-    PlanFilterMode, PlanPath, PollIntervalMs, ProviderChoice, ReconcileEvidence, ReconcileOptions,
-    ReconcileTarget, ResumeMode, RunOptions, RunPlanOptions, SeedCount, StateDirPath,
-    StatusOptions, parse_cli_args, parse_cli_args_os, usage_text,
+    AppCommand, CatalogMode, CliCommand, CliInfoText, CliParseError, CliProviderChoice,
+    DEFAULT_DST_SEEDS, DEFAULT_MAX_BLOCKED_POLLS, DEFAULT_MAX_TICKS, DEFAULT_PLAN_CAPACITY,
+    DEFAULT_PLAN_MAX_TICKS, DEFAULT_POLL_INTERVAL_MS, DEFAULT_SEED, DemoMode, DemoOptions,
+    DstOptions, ExecutionMode, GoalText, MAX_BLOCKED_POLLS, MAX_PLAN_CAPACITY, MaxBlockedPolls,
+    MaxTicks, OutputFormat, PlanFilterMode, PlanPath, PollIntervalMs, ProviderChoice,
+    ReconcileEvidence, ReconcileOptions, ReconcileTarget, ResumeMode, RunOptions, RunPlanOptions,
+    SeedCount, StateDirPath, StatusOptions, parse_cli_args, parse_cli_args_os, usage_text,
 };
 pub use crate::format::{
     format_demo_report, format_dst_reports, format_plan_dry_run, format_plan_execution_output,

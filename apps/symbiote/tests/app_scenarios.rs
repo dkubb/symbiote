@@ -13,7 +13,7 @@ use std::sync::{Arc, Barrier, Mutex};
 
 use serde_json::{Value, json};
 use symbiote::{
-    AppError, CAP_PLAN, CAP_REMEDIATE, CAP_VERIFY, CliExecutionMode, CliParseError,
+    AppError, CAP_PLAN, CAP_REMEDIATE, CAP_VERIFY, CatalogMode, CliExecutionMode, CliParseError,
     CliProviderChoice, ContextRecoveryStatus, ExecutionMode, GoalText, HaltKind, MaxBlockedPolls,
     MaxTicks, OutputFormat, PlanExecutionOutput, PlanFilterMode, PlanPath, PollIntervalMs,
     ProviderChoice, ResumeMode, RunPlanOptions, StateDirPath, StatusDisposition,
@@ -1085,6 +1085,7 @@ fn app_12_run_plan_executes_concurrent_diamond_recovers_via_resume_and_reports_s
             model: None,
             capacity: Capacity::const_new::<2>(),
             filter: PlanFilterMode::Runnable,
+            catalog: CatalogMode::None,
             state_dir: Some(state_dir.clone()),
             resume: ResumeMode::Fresh,
             execution_mode: ExecutionMode::Execute,
@@ -1171,6 +1172,7 @@ fn run_plan_resume_auto_retries_interrupted_synthetic_plan_fork_to_completion() 
             model: None,
             capacity: Capacity::const_new::<2>(),
             filter: PlanFilterMode::Runnable,
+            catalog: CatalogMode::None,
             state_dir: Some(state_dir.clone()),
             resume: ResumeMode::Fresh,
             execution_mode: ExecutionMode::Execute,
@@ -1289,6 +1291,7 @@ tasks:
                 model: None,
                 capacity: Capacity::const_new::<1>(),
                 filter: PlanFilterMode::Runnable,
+                catalog: CatalogMode::None,
                 state_dir: Some(state_dir.clone()),
                 resume: ResumeMode::Fresh,
                 execution_mode: ExecutionMode::Execute,
@@ -1441,6 +1444,7 @@ fn assert_child_scope_in_doubt_resume(label: &str, child_tr_raw: u16) -> Option<
         model: None,
         capacity: Capacity::const_new::<1>(),
         filter: PlanFilterMode::Runnable,
+        catalog: CatalogMode::None,
         state_dir: Some(state_dir.clone()),
         resume: ResumeMode::Fresh,
         execution_mode: ExecutionMode::Execute,
@@ -1547,6 +1551,7 @@ fn make_workspace_write_plan_opts(plan_path: PlanPath, state_dir: StateDirPath) 
         model: None,
         capacity: Capacity::const_new::<1>(),
         filter: PlanFilterMode::Runnable,
+        catalog: CatalogMode::None,
         state_dir: Some(state_dir),
         resume: ResumeMode::Fresh,
         execution_mode: ExecutionMode::Execute,
@@ -1719,6 +1724,7 @@ fn app_15_run_plan_progress_ndjson_surfaces_job_failed_diagnostics() {
             model: None,
             capacity: Capacity::const_new::<1>(),
             filter: PlanFilterMode::Runnable,
+            catalog: CatalogMode::None,
             state_dir: None,
             resume: ResumeMode::Fresh,
             execution_mode: ExecutionMode::Execute,
@@ -1838,6 +1844,7 @@ fn app_16_reconcile_unstrands_in_doubt_session_and_resumes_to_completion() {
             model: None,
             capacity: Capacity::const_new::<1>(),
             filter: PlanFilterMode::Runnable,
+            catalog: CatalogMode::None,
             state_dir: Some(state_dir.clone()),
             resume: ResumeMode::Fresh,
             execution_mode: ExecutionMode::Execute,
@@ -1924,6 +1931,156 @@ fn app_16_reconcile_unstrands_in_doubt_session_and_resumes_to_completion() {
             inspect_session_status(&state_dir).ok()?.disposition,
             StatusDisposition::Completed
         );
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+fn assert_durable_starter_catalog_resume(
+    dir: &Path,
+    base_opts: &RunPlanOptions,
+    splice_proposal_stdout: String,
+) -> Option<()> {
+    let state_dir = StateDirPath::from_str(dir.join("state").to_str()?).ok()?;
+    let part1_opts = RunPlanOptions {
+        state_dir: Some(state_dir.clone()),
+        max_ticks: MaxTicks::const_new::<6>(),
+        ..base_opts.clone()
+    };
+    let mut part1_runner = FakeProcessRunner::new();
+    part1_runner.push_stdout(splice_proposal_stdout);
+    assert_eq!(
+        execute_plan_with_spawner(
+            &part1_opts,
+            ThreadedProcessSpawner::new(part1_runner),
+            std::thread::sleep,
+            |_| {},
+        ),
+        Err(AppError::TickBudgetExceeded { limit: MaxTicks::const_new::<6>() })
+    );
+
+    let mismatched_resume = RunPlanOptions {
+        catalog: CatalogMode::None,
+        resume: ResumeMode::Resume,
+        max_ticks: MaxTicks::const_new::<64>(),
+        ..part1_opts.clone()
+    };
+    assert!(matches!(
+        execute_plan_with_spawner(
+            &mismatched_resume,
+            ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+            |_| {},
+            |_| {},
+        ),
+        Err(AppError::InvalidConfig { field: "catalog", .. })
+    ));
+
+    let matched_resume = RunPlanOptions {
+        resume: ResumeMode::Resume,
+        max_ticks: MaxTicks::const_new::<64>(),
+        ..part1_opts
+    };
+    let mut part2_runner = FakeProcessRunner::new();
+    part2_runner.push_stdout(agy_success_stdout("remediated-after-resume"));
+    let PlanExecutionOutput::Executed(resumed_summary) = execute_plan_with_spawner(
+        &matched_resume,
+        ThreadedProcessSpawner::new(part2_runner),
+        std::thread::sleep,
+        |_| {},
+    )
+    .ok()?
+    else {
+        return None;
+    };
+    assert_eq!(resumed_summary.splices_admitted.into_inner(), 1);
+    assert!(resumed_summary.final_context.items().iter().any(|s| s == "diagnosed"));
+    assert!(resumed_summary.final_context.items().iter().any(|s| s == "remediated-after-resume"));
+    assert_eq!(inspect_session_status(&state_dir).ok()?.disposition, StatusDisposition::Completed);
+    Some(())
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-17`).
+#[test]
+fn app_17_run_plan_starter_catalog_executes_pattern_ref_splices_and_persists_catalog_mode() {
+    let checked = (|| -> Option<()> {
+        let dir = ScenarioTempDir::new("app17-starter-catalog").ok()?;
+        let plan_file = dir.0.join("single.yaml");
+        fs::write(
+            &plan_file,
+            "tasks:\n- id: T-FIX\n  title: Remediate failing check\n  status: pending\n",
+        )
+        .ok()?;
+        let plan_path = PlanPath::from_str(plan_file.to_str()?).ok()?;
+
+        let splice_proposal_stdout = json!({
+            "status": "SUCCESS",
+            "structured_output": {
+                "outcome": 1,
+                "context_delta": ["diagnosed"],
+                "expansion": { "PatternRef": { "id": "remediation", "version": 1 } }
+            }
+        })
+        .to_string();
+
+        // 1. Fresh in-memory run-plan --catalog starter advertises starter patterns, admits the
+        //    PatternRef splice, and runs the spliced remediation child to Completed.
+        let starter_opts = RunPlanOptions {
+            plan_path,
+            provider: CliProviderChoice::Agy,
+            worker_mode: CliExecutionMode::ReadOnly,
+            model: None,
+            capacity: Capacity::const_new::<1>(),
+            filter: PlanFilterMode::Runnable,
+            catalog: CatalogMode::Starter,
+            state_dir: None,
+            resume: ResumeMode::Fresh,
+            execution_mode: ExecutionMode::Execute,
+            max_ticks: MaxTicks::const_new::<64>(),
+            poll_ms: PollIntervalMs::const_new::<1>(),
+            max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
+            format: OutputFormat::Json,
+        };
+        let mut mem_runner = FakeProcessRunner::new();
+        mem_runner.push_stdout(splice_proposal_stdout.clone());
+        mem_runner.push_stdout(agy_success_stdout("remediated"));
+        let mem_shared = Arc::new(Mutex::new(mem_runner));
+        let PlanExecutionOutput::Executed(mem_summary) = execute_plan_with_spawner(
+            &starter_opts,
+            ThreadedProcessSpawner::new(Arc::clone(&mem_shared)),
+            std::thread::sleep,
+            |_| {},
+        )
+        .ok()?
+        else {
+            return None;
+        };
+        assert_eq!(mem_summary.splices_admitted.into_inner(), 1);
+        assert!(mem_summary.final_context.items().iter().any(|s| s == "diagnosed"));
+        assert!(mem_summary.final_context.items().iter().any(|s| s == "remediated"));
+        let first_spec = mem_shared.lock().ok()?.recorded().first()?.clone();
+        let first_prompt =
+            format!("{}\n{}", first_spec.args.as_slice().join(" "), first_spec.stdin.as_str());
+        assert!(first_prompt.contains("remediation"));
+        assert!(first_prompt.contains("fan-out-implement"));
+
+        // 2. Programmatic CatalogMode::Starter + WorkspaceWrite fails closed.
+        let bad_combo = RunPlanOptions {
+            worker_mode: CliExecutionMode::WorkspaceWrite,
+            ..starter_opts.clone()
+        };
+        assert!(matches!(
+            execute_plan_with_spawner(
+                &bad_combo,
+                ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                |_| {},
+                |_| {},
+            ),
+            Err(AppError::InvalidConfig { field: "catalog", .. })
+        ));
+
+        // 3. Durable --state-dir run persists catalog=starter, rejects mismatched --catalog none
+        //    on --resume, and completes when resumed with --catalog starter.
+        assert_durable_starter_catalog_resume(&dir.0, &starter_opts, splice_proposal_stdout)?;
         Some(())
     })();
     assert_eq!(checked, Some(()));

@@ -174,6 +174,19 @@ pub enum ResumeMode {
     Resume,
 }
 
+/// Closed set selecting which `PatternCatalog` `run-plan` registers for dynamic `Splice` expansion.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CatalogMode {
+    /// Register an empty `PatternCatalog` (default; no built-in `PatternRef` expansions).
+    #[default]
+    #[verin(wire = "none")]
+    None,
+    /// Register the built-in starter `PatternCatalog` (`remediation`, `fan-out-implement`).
+    #[verin(wire = "starter")]
+    Starter,
+}
+
 /// Closed set choosing between live worker execution and dry-run plan compilation.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -328,6 +341,8 @@ pub struct RunPlanOptions {
     pub capacity: Capacity,
     /// Subgraph selection filter applied before compilation.
     pub filter: PlanFilterMode,
+    /// Built-in `PatternCatalog` registered for `PatternRef` dynamic `Splice` expansion.
+    pub catalog: CatalogMode,
     /// Optional durable `Session` state directory path.
     pub state_dir: Option<StateDirPath>,
     /// Fresh `Session` start or durable crash recovery.
@@ -492,7 +507,7 @@ pub const fn usage_text() -> &'static str {
         "  dst      [--start-seed <u64>] [--seeds <1..=100000>] [--json]\n",
         "  schema\n",
         "  run      --provider <agy|codex|openresponses> --goal <TEXT> [--model <NAME>] [--base-url <URL>] [--worker-mode <read-only|workspace-write>] [--max-ticks <1..=10000>] [--json]\n",
-        "  run-plan <plan.yaml> [--provider <agy|codex>] [--worker-mode <read-only|workspace-write>] [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=172800>] [--json]\n",
+        "  run-plan <plan.yaml> [--provider <agy|codex>] [--worker-mode <read-only|workspace-write>] [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--catalog <none|starter>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=172800>] [--json]\n",
         "  status    <state-dir> [--json]\n",
         "  reconcile --state-dir <DIR> (--job <ID> | --all) --evidence <REASON> [--json]",
     )
@@ -601,6 +616,9 @@ struct ClapRunPlanArgs {
     /// Subgraph selection filter applied before compilation (`runnable`, `all`, `pending`).
     #[arg(long, value_parser = parse_plan_filter_value)]
     filter: Option<PlanFilterMode>,
+    /// Built-in `PatternCatalog` registered for `PatternRef` dynamic `Splice` expansion (`none`, `starter`).
+    #[arg(long, value_parser = parse_catalog_mode_value)]
+    catalog: Option<CatalogMode>,
     /// Durable `Session` state directory path.
     #[arg(long = "state-dir", value_parser = parse_state_dir_value)]
     state_dir: Option<StateDirPath>,
@@ -699,6 +717,10 @@ fn parse_plan_filter_value(raw: &str) -> Result<PlanFilterMode, String> {
     PlanFilterMode::parse(raw).map_err(|_| "expected one of: runnable, all, pending".to_owned())
 }
 
+fn parse_catalog_mode_value(raw: &str) -> Result<CatalogMode, String> {
+    CatalogMode::parse(raw).map_err(|_| "expected one of: none, starter".to_owned())
+}
+
 fn parse_plan_capacity_clap(raw: &str) -> Result<Capacity, String> {
     let parsed = raw.parse::<usize>().map_err(|err| err.to_string())?;
     if parsed == 0 || parsed > MAX_PLAN_CAPACITY {
@@ -764,6 +786,7 @@ fn canonical_flag_name(raw: &str) -> &'static str {
         "--max-ticks" => "--max-ticks",
         "--capacity" => "--capacity",
         "--filter" => "--filter",
+        "--catalog" => "--catalog",
         "--state-dir" => "--state-dir",
         "--resume" => "--resume",
         "--dry-run" => "--dry-run",
@@ -803,6 +826,7 @@ fn value_taking_flag_name(token: &str) -> Option<&'static str> {
         "--max-ticks" => Some("--max-ticks"),
         "--capacity" => Some("--capacity"),
         "--filter" => Some("--filter"),
+        "--catalog" => Some("--catalog"),
         "--state-dir" => Some("--state-dir"),
         "--poll-ms" => Some("--poll-ms"),
         "--max-blocked-polls" => Some("--max-blocked-polls"),
@@ -1013,11 +1037,19 @@ where
 fn build_run_plan_options(args: ClapRunPlanArgs) -> Result<RunPlanOptions, CliParseError> {
     let resume = if args.resume { ResumeMode::Resume } else { ResumeMode::Fresh };
     let execution_mode = if args.dry_run { ExecutionMode::DryRun } else { ExecutionMode::Execute };
+    let worker_mode = args.worker_mode.unwrap_or(CliExecutionMode::ReadOnly);
+    let catalog = args.catalog.unwrap_or(CatalogMode::None);
     if resume == ResumeMode::Resume && execution_mode == ExecutionMode::DryRun {
         return Err(CliParseError::ConflictingFlags { first: "--resume", second: "--dry-run" });
     }
     if execution_mode == ExecutionMode::DryRun && args.state_dir.is_some() {
         return Err(CliParseError::ConflictingFlags { first: "--dry-run", second: "--state-dir" });
+    }
+    if catalog == CatalogMode::Starter && worker_mode == CliExecutionMode::WorkspaceWrite {
+        return Err(CliParseError::ConflictingFlags {
+            first: "--catalog",
+            second: "--worker-mode",
+        });
     }
     if resume == ResumeMode::Resume && args.state_dir.is_none() {
         return Err(CliParseError::MissingRequiredFlag("--state-dir"));
@@ -1025,10 +1057,11 @@ fn build_run_plan_options(args: ClapRunPlanArgs) -> Result<RunPlanOptions, CliPa
     Ok(RunPlanOptions {
         plan_path: args.plan_path,
         provider: args.provider.unwrap_or(CliProviderChoice::Agy),
-        worker_mode: args.worker_mode.unwrap_or(CliExecutionMode::ReadOnly),
+        worker_mode,
         model: args.model,
         capacity: args.capacity.unwrap_or(Capacity::const_new::<DEFAULT_PLAN_CAPACITY>()),
         filter: args.filter.unwrap_or(PlanFilterMode::Runnable),
+        catalog,
         state_dir: args.state_dir,
         resume,
         execution_mode,
@@ -1085,7 +1118,7 @@ mod tests {
     use verin::ClosedSet;
 
     use super::{
-        AppCommand, CliCommand, CliParseError, CliProviderChoice, DEFAULT_DST_SEEDS,
+        AppCommand, CatalogMode, CliCommand, CliParseError, CliProviderChoice, DEFAULT_DST_SEEDS,
         DEFAULT_MAX_BLOCKED_POLLS, DEFAULT_MAX_TICKS, DEFAULT_PLAN_CAPACITY,
         DEFAULT_PLAN_MAX_TICKS, DEFAULT_POLL_INTERVAL_MS, DEFAULT_SEED, DemoMode, DemoOptions,
         DstOptions, ExecutionMode, GoalText, MAX_BLOCKED_POLLS, MaxBlockedPolls, MaxTicks,
@@ -1673,6 +1706,7 @@ mod tests {
                             model: None,
                             capacity: Capacity::const_new::<DEFAULT_PLAN_CAPACITY>(),
                             filter: PlanFilterMode::Runnable,
+                            catalog: CatalogMode::None,
                             state_dir: None,
                             resume: ResumeMode::Fresh,
                             execution_mode: ExecutionMode::Execute,
@@ -1717,6 +1751,7 @@ mod tests {
                             model: Some(model),
                             capacity: Capacity::const_new::<8>(),
                             filter: PlanFilterMode::Pending,
+                            catalog: CatalogMode::None,
                             state_dir: Some(state_dir),
                             resume: ResumeMode::Resume,
                             execution_mode: ExecutionMode::Execute,
@@ -1728,7 +1763,15 @@ mod tests {
                     );
 
                     assert_eq!(
-                        parse_cli_args(["run-plan", "--dry-run", "--filter", "all", "plan.yaml"]),
+                        parse_cli_args([
+                            "run-plan",
+                            "--dry-run",
+                            "--filter",
+                            "all",
+                            "--catalog",
+                            "starter",
+                            "plan.yaml",
+                        ]),
                         Ok(CliCommand::RunPlan(RunPlanOptions {
                             plan_path: path,
                             provider: CliProviderChoice::Agy,
@@ -1736,6 +1779,7 @@ mod tests {
                             model: None,
                             capacity: Capacity::const_new::<DEFAULT_PLAN_CAPACITY>(),
                             filter: PlanFilterMode::All,
+                            catalog: CatalogMode::Starter,
                             state_dir: None,
                             resume: ResumeMode::Fresh,
                             execution_mode: ExecutionMode::DryRun,
@@ -1749,6 +1793,33 @@ mod tests {
                     );
                 });
             assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn rejects_invalid_run_plan_catalog_flags_and_workspace_write_conflict() {
+            assert_eq!(CatalogMode::members(), &[CatalogMode::None, CatalogMode::Starter]);
+            for &mode in CatalogMode::members() {
+                assert_eq!(CatalogMode::parse(mode.as_str()), Ok(mode));
+                assert_eq!(mode.to_string(), mode.as_str());
+            }
+            assert!(matches!(
+                parse_cli_args(["run-plan", "plan.yaml", "--catalog", "custom"]),
+                Err(CliParseError::InvalidFlagValue { flag: "--catalog", .. })
+            ));
+            assert_eq!(
+                parse_cli_args([
+                    "run-plan",
+                    "plan.yaml",
+                    "--catalog",
+                    "starter",
+                    "--worker-mode",
+                    "workspace-write",
+                ]),
+                Err(CliParseError::ConflictingFlags {
+                    first: "--catalog",
+                    second: "--worker-mode",
+                })
+            );
         }
 
         #[test]
@@ -1771,6 +1842,7 @@ mod tests {
                 "--model",
                 "--capacity",
                 "--filter",
+                "--catalog",
                 "--state-dir",
                 "--max-ticks",
                 "--poll-ms",
@@ -1862,6 +1934,7 @@ mod tests {
                 "--model",
                 "--capacity",
                 "--filter",
+                "--catalog",
                 "--state-dir",
                 "--max-ticks",
                 "--poll-ms",

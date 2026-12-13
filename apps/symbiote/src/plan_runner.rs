@@ -38,12 +38,13 @@ use symbiote_scheduler::{
 };
 
 use crate::cli::{
-    CliProviderChoice, ExecutionMode, MaxBlockedPolls, MaxTicks, PlanFilterMode, PlanPath,
-    PollIntervalMs, ResumeMode, RunPlanOptions, StateDirPath,
+    CatalogMode, CliProviderChoice, ExecutionMode, MaxBlockedPolls, MaxTicks, PlanFilterMode,
+    PlanPath, PollIntervalMs, ResumeMode, RunPlanOptions, StateDirPath,
 };
 use crate::session::{
-    AppError, EventCount, HaltKind, ScopeRollupList, build_cli_provider_config, checked_context,
-    checked_event_count, derive_final_context,
+    AppError, EventCount, HaltKind, ScopeRollupList, build_cli_provider_config,
+    build_starter_catalog, checked_context, checked_event_count, derive_final_context,
+    starter_catalog_ids,
 };
 
 /// Maximum number of compiled transitions permitted in a [`CompiledStepList`]
@@ -76,6 +77,8 @@ struct PersistedPlanBindings {
     filter: String,
     #[serde(default)]
     worker_mode: CliExecutionMode,
+    #[serde(default)]
+    catalog: Option<String>,
     #[serde(default)]
     provider: Option<String>,
     #[serde(default)]
@@ -1337,6 +1340,22 @@ fn initial_plan_context(options: &RunPlanOptions) -> Result<Context<String>, App
     )])
 }
 
+fn catalog_for_mode(
+    mode: CatalogMode,
+) -> symbiote_atlas::InMemoryPatternCatalog<CapabilityId, GuardTag> {
+    match mode {
+        CatalogMode::None => symbiote_atlas::InMemoryPatternCatalog::new(),
+        CatalogMode::Starter => build_starter_catalog(),
+    }
+}
+
+fn catalog_ids_for_mode(mode: CatalogMode) -> Vec<symbiote_atlas::PatternId> {
+    match mode {
+        CatalogMode::None => Vec::new(),
+        CatalogMode::Starter => starter_catalog_ids(),
+    }
+}
+
 fn execute_fresh_in_memory<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str)>(
     params: &PlanLoopParams<'_>,
     worker: ConcurrentCliWorkerPort<S>,
@@ -1346,7 +1365,7 @@ fn execute_fresh_in_memory<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str)
     let initial_context = initial_plan_context(params.options)?;
     let mut coord = Coordinator::with_context_sink(
         InMemoryEventLogStore::new(),
-        symbiote_atlas::InMemoryPatternCatalog::new(),
+        catalog_for_mode(params.options.catalog),
         worker,
         DeterministicEnv::new(),
         SchedulerPolicy::new(params.options.capacity, CausalFifoRanker),
@@ -1393,6 +1412,7 @@ fn build_persisted_plan_bindings(
     PersistedPlanBindings {
         filter: options.filter.as_str().to_owned(),
         worker_mode: options.worker_mode,
+        catalog: Some(options.catalog.as_str().to_owned()),
         provider: Some(options.provider.as_str().to_owned()),
         model: options.model.as_ref().map(|m| m.as_str().to_owned()),
         base_dir: Some(base_dir.as_str().to_owned()),
@@ -1501,6 +1521,18 @@ fn verify_resumed_plan(
                 "resumed worker_mode `{}` does not match persisted worker_mode `{}` in plan_bindings.json",
                 expected_bindings.worker_mode.as_str(),
                 persisted_bindings.worker_mode.as_str(),
+            ),
+        });
+    }
+    let persisted_catalog =
+        persisted_bindings.catalog.as_deref().unwrap_or(CatalogMode::None.as_str());
+    let expected_catalog =
+        expected_bindings.catalog.as_deref().unwrap_or(CatalogMode::None.as_str());
+    if persisted_catalog != expected_catalog {
+        return Err(AppError::InvalidConfig {
+            field: "catalog",
+            detail: format!(
+                "resumed catalog `{expected_catalog}` does not match persisted catalog `{persisted_catalog}` in plan_bindings.json",
             ),
         });
     }
@@ -1703,7 +1735,7 @@ fn execute_fresh_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str
     save_plan_bindings(Path::new(state_dir.as_str()), bindings)?;
     let mut coord = Coordinator::with_context_sink(
         store,
-        symbiote_atlas::InMemoryPatternCatalog::new(),
+        catalog_for_mode(params.options.catalog),
         worker,
         DeterministicEnv::new(),
         SchedulerPolicy::new(params.options.capacity, CausalFifoRanker),
@@ -1744,7 +1776,7 @@ fn execute_resumed_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&s
         persistence.open_context_log::<String>().map_err(RuntimeError::Store)?;
     let mut coord = Coordinator::recover_with_context_sink(
         store,
-        symbiote_atlas::InMemoryPatternCatalog::new(),
+        catalog_for_mode(params.options.catalog),
         worker,
         DeterministicEnv::new(),
         SchedulerPolicy::new(params.options.capacity, CausalFifoRanker),
@@ -1809,6 +1841,15 @@ where
         return Ok(PlanExecutionOutput::DryRun(dry_run));
     }
 
+    if options.catalog == CatalogMode::Starter
+        && options.worker_mode == CliExecutionMode::WorkspaceWrite
+    {
+        return Err(AppError::InvalidConfig {
+            field: "catalog",
+            detail: "starter pattern catalog cannot be combined with workspace-write worker mode"
+                .to_owned(),
+        });
+    }
     let persisted_bindings = build_persisted_plan_bindings(&compiled, &steps, options, &base_dir);
     let mut provider_config = build_cli_provider_config(
         options.provider.to_cli_provider_kind(),
@@ -1822,7 +1863,7 @@ where
     let worker = ConcurrentCliWorkerPort::new(
         provider_config,
         PinnedWorktreeSpawner { inner: spawner },
-        Vec::new(),
+        catalog_ids_for_mode(options.catalog),
     )
     .with_task_router(router);
     let params = PlanLoopParams {
@@ -1886,8 +1927,8 @@ mod tests {
         format_fact_progress_ndjson_with_diagnostic, load_and_compile_plan,
     };
     use crate::cli::{
-        CliProviderChoice, ExecutionMode, MaxBlockedPolls, MaxTicks, OutputFormat, PlanFilterMode,
-        PlanPath, PollIntervalMs, ResumeMode, RunPlanOptions, StateDirPath,
+        CatalogMode, CliProviderChoice, ExecutionMode, MaxBlockedPolls, MaxTicks, OutputFormat,
+        PlanFilterMode, PlanPath, PollIntervalMs, ResumeMode, RunPlanOptions, StateDirPath,
     };
     use crate::session::{AppError, HaltKind};
 
@@ -1961,6 +2002,7 @@ mod tests {
             model: None,
             capacity: Capacity::const_new::<2>(),
             filter: PlanFilterMode::Runnable,
+            catalog: CatalogMode::None,
             state_dir: None,
             resume: ResumeMode::Fresh,
             execution_mode: ExecutionMode::Execute,
@@ -4185,6 +4227,7 @@ tasks:
                             model: None,
                             capacity,
                             filter: PlanFilterMode::Runnable,
+                            catalog: crate::cli::CatalogMode::None,
                             state_dir: None,
                             resume: ResumeMode::Fresh,
                             execution_mode: ExecutionMode::DryRun,

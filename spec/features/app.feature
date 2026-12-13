@@ -148,3 +148,13 @@ Feature: Symbiote thin composition root CLI binary
       When a crash also leaves an incomplete trailing line in event_log.jsonl and the operator runs sym reconcile --state-dir <DIR> --all --evidence <REASON>
       Then sym reconcile auto-truncates the torn trailing line, records explicit RetrySafetyEvidence, and queues replacement Jobs
       And sym status transitions from in_doubt to active and run-plan --resume completes the Session to Completed
+
+  Rule: The run-plan subcommand supports opt-in starter PatternCatalog dynamic Splice expansion
+
+    @APP-17
+    Scenario: run-plan --catalog starter admits PatternRef dynamic Splices, persists catalog mode, and rejects workspace-write conflicts
+      Given a single-task plan.yaml and sym run-plan configured with --catalog starter
+      When the PlanTask worker proposes PatternRef remediation version 1 in fresh in-memory and durable --state-dir runs
+      Then ConcurrentCliWorkerPort advertises the starter catalog patterns and Coordinator admits the dynamic Splice and completes the remediation child Job
+      And plan_bindings.json persists catalog=starter so --resume with mismatched --catalog none fails closed while --resume with --catalog starter completes
+      And combining --catalog starter with --worker-mode workspace-write fails closed before execution
