@@ -1,6 +1,6 @@
 //! `WorkerPort` implementation driving local `agy` and `codex` CLIs through [`ProcessRunner`].
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -379,10 +379,6 @@ impl FailureDiagnosticCache {
         self.entries.get(&job)
     }
 
-    fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
     fn record(&mut self, job: JobId, diagnostic: CliFailureDiagnostic) {
         if self.entries.contains_key(&job) {
             self.order.retain(|existing| *existing != job);
@@ -596,6 +592,12 @@ fn translate_cli_output(
     }
 }
 
+#[derive(Debug)]
+struct PendingCliJob {
+    job: DispatchedJob<String>,
+    cancelled: bool,
+}
+
 /// [`WorkerPort`] adapter that executes atomic `Job`s synchronously through a local CLI provider.
 ///
 /// Defers subprocess invocation until [`WorkerPort::poll_report`] drains the
@@ -609,10 +611,9 @@ pub struct CliWorkerPort<R> {
     catalog_ids: Vec<PatternId>,
     task_router: CapabilityTaskRouter,
     session: WorkerSessionSlot,
-    pending: VecDeque<DispatchedJob<String>>,
+    pending: VecDeque<PendingCliJob>,
     reports: VecDeque<WorkerReport<String>>,
     unacked_report: Option<WorkerReport<String>>,
-    cancelled: BTreeSet<JobId>,
     failure_diagnostics: FailureDiagnosticCache,
 }
 
@@ -629,7 +630,6 @@ impl<R> CliWorkerPort<R> {
             pending: VecDeque::new(),
             reports: VecDeque::new(),
             unacked_report: None,
-            cancelled: BTreeSet::new(),
             failure_diagnostics: FailureDiagnosticCache::new(),
         }
     }
@@ -739,12 +739,16 @@ impl<R: ProcessRunner> CliWorkerPort<R> {
 impl<R: ProcessRunner> WorkerPort<String> for CliWorkerPort<R> {
     fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
         self.reports.push_back(WorkerReport::Started { job: job.job_id });
-        self.pending.push_back(job);
+        self.pending.push_back(PendingCliJob { job, cancelled: false });
         Ok(())
     }
 
     fn send_cancel(&mut self, job: JobId) {
-        let _inserted = self.cancelled.insert(job);
+        for entry in &mut self.pending {
+            if entry.job.job_id == job {
+                entry.cancelled = true;
+            }
+        }
     }
 
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
@@ -755,20 +759,20 @@ impl<R: ProcessRunner> WorkerPort<String> for CliWorkerPort<R> {
             return Some(report);
         }
 
-        let job = self.pending.pop_front()?;
-        if self.cancelled.remove(&job.job_id) {
+        let entry = self.pending.pop_front()?;
+        if entry.cancelled {
             self.failure_diagnostics.record(
-                job.job_id,
+                entry.job.job_id,
                 CliFailureDiagnostic::from_kind(CliFailureKind::Cancelled, None),
             );
             self.reports.push_back(WorkerReport::Failed {
-                job: job.job_id,
+                job: entry.job.job_id,
                 reason: FailureKind::Cancelled,
             });
-            return Some(WorkerReport::CancelAcknowledged { job: job.job_id });
+            return Some(WorkerReport::CancelAcknowledged { job: entry.job.job_id });
         }
 
-        Some(self.execute_job(&job))
+        Some(self.execute_job(&entry.job))
     }
 
     fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
@@ -793,7 +797,7 @@ impl<R: ProcessRunner> WorkerPort<String> for CliWorkerPort<R> {
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
         if self.unacked_report.as_ref().is_some_and(|report| report.job_id() == job)
             || self.reports.iter().any(|report| report.job_id() == job)
-            || self.pending.iter().any(|pending| pending.job_id == job)
+            || self.pending.iter().any(|entry| entry.job.job_id == job)
         {
             WorkerJobOwnership::Owned
         } else {
@@ -806,12 +810,7 @@ impl<R: ProcessRunner> WorkerPort<String> for CliWorkerPort<R> {
     }
 
     fn retention_state(&self) -> WorkerRetentionState {
-        if self.unacked_report.is_some()
-            || !self.reports.is_empty()
-            || !self.pending.is_empty()
-            || !self.cancelled.is_empty()
-            || !self.failure_diagnostics.is_empty()
-        {
+        if self.unacked_report.is_some() || !self.reports.is_empty() || !self.pending.is_empty() {
             WorkerRetentionState::RetainingWork
         } else {
             WorkerRetentionState::Clean
@@ -1233,11 +1232,7 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
     }
 
     fn retention_state(&self) -> WorkerRetentionState {
-        if self.unacked_report.is_some()
-            || !self.reports.is_empty()
-            || !self.in_flight.is_empty()
-            || !self.failure_diagnostics.is_empty()
-        {
+        if self.unacked_report.is_some() || !self.reports.is_empty() || !self.in_flight.is_empty() {
             WorkerRetentionState::RetainingWork
         } else {
             WorkerRetentionState::Clean
@@ -3541,6 +3536,66 @@ mod tests {
                 Err(symbiote_runtime::WorkerSessionError::DirtyUnbound)
             );
             assert_eq!(dirty_conc.session_binding(), None);
+        }
+
+        #[test]
+        fn drained_cli_ports_report_clean_after_failures_and_unknown_cancels() {
+            let mut sync_runner = FakeProcessRunner::new();
+            sync_runner.push_error(ProcessError::IoFailed("boom".to_owned()));
+            let mut sync_port =
+                CliWorkerPort::new(CliProviderConfig::agy(), sync_runner, Vec::new());
+
+            // Unknown cancels must not dirty retention_state or accumulate unbounded state.
+            for raw in 1_000u64..1_050 {
+                if let Ok(unknown) = JobId::try_new(raw) {
+                    sync_port.send_cancel(unknown);
+                }
+            }
+            assert_eq!(sync_port.retention_state(), symbiote_runtime::WorkerRetentionState::Clean);
+
+            // Failed job leaves diagnostic cached, but once drained retention_state is Clean.
+            let j1 = JobId::const_new::<1>();
+            assert_eq!(
+                sync_port.dispatch(make_job(j1, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(
+                sync_port.retention_state(),
+                symbiote_runtime::WorkerRetentionState::RetainingWork
+            );
+            assert_eq!(sync_port.poll_report(), Some(WorkerReport::Started { job: j1 }));
+            assert_eq!(
+                sync_port.poll_report(),
+                Some(WorkerReport::Failed { job: j1, reason: FailureKind::CapabilityError })
+            );
+            assert_eq!(sync_port.poll_report(), None);
+            assert!(sync_port.failure_diagnostic(j1).is_some());
+            assert_eq!(sync_port.retention_state(), symbiote_runtime::WorkerRetentionState::Clean);
+
+            // Post-completion cancel is also ignored and keeps retention_state Clean.
+            sync_port.send_cancel(j1);
+            assert_eq!(sync_port.retention_state(), symbiote_runtime::WorkerRetentionState::Clean);
+
+            // Concurrent port likewise reports Clean after draining failed/cancelled jobs.
+            let mut spawner = ScriptedSpawner::default();
+            spawner.next.push_back(Err(ProcessError::SpawnFailed {
+                program: "agy".to_owned(),
+                detail: "missing".to_owned(),
+            }));
+            let mut conc_port =
+                ConcurrentCliWorkerPort::new(CliProviderConfig::agy(), spawner, Vec::new());
+            let j2 = JobId::const_new::<2>();
+            assert_eq!(
+                conc_port.dispatch(make_job(j2, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(
+                conc_port.poll_report(),
+                Some(WorkerReport::Failed { job: j2, reason: FailureKind::CapabilityError })
+            );
+            assert_eq!(conc_port.poll_report(), None);
+            assert!(conc_port.failure_diagnostic(j2).is_some());
+            assert_eq!(conc_port.retention_state(), symbiote_runtime::WorkerRetentionState::Clean);
         }
     }
 }
