@@ -4385,3 +4385,96 @@ fn kernel_18_cancel_requested_forbids_retry_and_preserves_reconcile_cancel() -> 
     assert_eq!(d2.state.view().job(j2), None);
     Ok(())
 }
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-19`).
+#[test]
+fn kernel_19_late_notifications_enforces_per_job_bound_in_apply_and_replay() -> TestResult {
+    use symbiote_kernel::{LateNotificationCount, MAX_LATE_NOTIFICATIONS_PER_JOB};
+
+    let mut d = Driver::new();
+    let ctx1 = ContextId::const_new::<1>();
+    let tag = GuardTag::const_new::<1>();
+    d.start(1, parallel_two_branch_workflow()?, ctx1, tag)?;
+    d.run_atomic(
+        ROOT_SCOPE_ID,
+        JobId::const_new::<1>(),
+        TransitionId::const_new::<1>(),
+        vec![0],
+        tag,
+        ctx1,
+    )?;
+
+    let j1 = JobId::const_new::<2>();
+    let j2 = JobId::const_new::<3>();
+    for (job, tr) in [(j1, TransitionId::const_new::<2>()), (j2, TransitionId::const_new::<3>())] {
+        d.ok(Command::CreateJob {
+            scope: ROOT_SCOPE_ID,
+            job,
+            transition: tr,
+            selected_indices: vec![0],
+        })?;
+        d.ok(Command::SubmitJob { job })?;
+    }
+    let j1_failed =
+        d.ok(Command::ReportFailure { job: j1, reason: FailureKind::CapabilityError })?;
+    d.ok(Command::ReportFailure { job: j2, reason: FailureKind::Cancelled })?;
+
+    assert_eq!(d.state.view().late_notification_count(j1), Some(LateNotificationCount::ZERO));
+    assert_eq!(d.state.view().late_notification_count(JobId::const_new::<999>()), None);
+
+    for idx in 0..MAX_LATE_NOTIFICATIONS_PER_JOB {
+        d.ok(Command::RecordLateNotification { job: j1, detail: format!("late-{idx}") })?;
+    }
+    assert_eq!(d.state.view().late_notification_count(j1), Some(LateNotificationCount::MAX));
+    assert_eq!(d.state.view().late_notifications(j1).len(), MAX_LATE_NOTIFICATIONS_PER_JOB);
+
+    // 65th late notification on j1 fails closed without mutating state.
+    assert_eq!(
+        d.reject(Command::RecordLateNotification { job: j1, detail: "overflow".to_owned() })?,
+        Refusal::DomainRejected(KernelError::LateNotificationLimitExceeded {
+            job: j1,
+            max: MAX_LATE_NOTIFICATIONS_PER_JOB,
+        })
+    );
+    assert_eq!(d.state.view().late_notification_count(j1), Some(LateNotificationCount::MAX));
+    assert_eq!(d.state.view().late_notifications(j1).len(), MAX_LATE_NOTIFICATIONS_PER_JOB);
+
+    // Tampered replay with a 65th LateNotificationRecorded fails closed.
+    let mut tampered = d.state.event_log().accepted().to_vec();
+    let mut replay_log = symbiote_event_log::EventLog::new();
+    for acc in &tampered {
+        drop(replay_log.restore_accepted(acc.id(), acc.payload().clone())?);
+    }
+    let forged = replay_log.admit(
+        Proposal::new(
+            ev(1, 9_999)?,
+            Fact::LateNotificationRecorded {
+                job: j1,
+                detail: "forged-65".to_owned(),
+                causes: vec![j1_failed.id()],
+            },
+        ),
+        |_, _| Ok::<(), core::convert::Infallible>(()),
+    )?;
+    tampered.push(forged);
+    assert_eq!(
+        ExecutionState::replay(&tampered),
+        Err(KernelError::LateNotificationLimitExceeded {
+            job: j1,
+            max: MAX_LATE_NOTIFICATIONS_PER_JOB,
+        })
+    );
+
+    // Independent terminal job j2 retains its own budget of 64.
+    d.ok(Command::RecordLateNotification { job: j2, detail: "j2-late-0".to_owned() })?;
+    assert_eq!(
+        d.state.view().late_notification_count(j2).map(LateNotificationCount::as_usize),
+        Some(1)
+    );
+    let mut replayed = ExecutionState::replay(d.state.event_log().accepted())?;
+    for &rej in d.state.event_log().rejected() {
+        replayed.restore_rejected(rej)?;
+    }
+    assert_eq!(replayed, d.state);
+    Ok(())
+}

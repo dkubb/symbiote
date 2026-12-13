@@ -463,6 +463,13 @@ pub enum KernelError {
         /// Current non-matching [`JobPhase`].
         phase: JobPhase,
     },
+    /// `RecordLateNotification` exceeded the bounded per-job cap (`MAX_LATE_NOTIFICATIONS_PER_JOB`).
+    LateNotificationLimitExceeded {
+        /// Target `JobId`.
+        job: JobId,
+        /// Maximum permitted accepted late notifications for one terminal `Job`.
+        max: usize,
+    },
     /// `AdmitSplice` cited a `source_result_event` with no pending expansion in `scope`.
     PendingExpansionNotFound {
         /// Target `ScopeInstanceId`.
@@ -554,6 +561,9 @@ impl fmt::Display for KernelError {
             }
             Self::LateNotificationRequiresTerminalPredecessor { job, phase } => {
                 write!(f, "late notification rejected for job {} in phase {phase}", job.as_u64())
+            }
+            Self::LateNotificationLimitExceeded { job, max } => {
+                write!(f, "late notification limit ({max}) exceeded for job {}", job.as_u64())
             }
             Self::PendingExpansionNotFound { scope, source_result_event } => {
                 fmt_pending_expansion_not_found(f, *scope, *source_result_event)
@@ -968,6 +978,10 @@ mod tests {
                 KernelError::LateNotificationRequiresTerminalPredecessor {
                     job,
                     phase: JobPhase::Running,
+                },
+                KernelError::LateNotificationLimitExceeded {
+                    job,
+                    max: crate::domain::MAX_LATE_NOTIFICATIONS_PER_JOB,
                 },
                 KernelError::PendingExpansionNotFound { scope, source_result_event: e1 },
                 KernelError::RevisionNotStrictlyIncreasing {

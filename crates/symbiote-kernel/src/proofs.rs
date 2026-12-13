@@ -6,7 +6,8 @@ use symbiote_petri::GuardTag;
 use vstd::prelude::{Seq, SpecNeg, View, int};
 
 use crate::domain::{
-    ExpansionState, FailureKind, JobPhase, RevisionId, ScopeOutputState, SpliceAdmissibility,
+    ExpansionState, FailureKind, JobPhase, LateNotificationCount, RevisionId, ScopeOutputState,
+    SpliceAdmissibility,
 };
 
 const _: () = assert!(KERNEL_MAX_CONTEXT_ITEMS == MAX_CONTEXT_ITEMS);
@@ -452,6 +453,69 @@ verin::verus! {
     )
         ensures
             spec_valid_transition(phase, true, has_retry_evidence, LifecycleAction::Retry) is None,
+    {
+    }
+
+    /// Specification predicate: `true` when `phase` is a terminal non-success phase
+    /// eligible to audit late worker notifications (`Retried`, `Failed`, or `Cancelled`).
+    pub open spec fn spec_accepts_late_notification_phase(phase: JobPhase) -> bool {
+        matches!(phase, JobPhase::Retried | JobPhase::Failed | JobPhase::Cancelled)
+    }
+
+    /// Canonical specification of bounded per-job late notification admission.
+    pub open spec fn spec_valid_late_notification(
+        phase: JobPhase,
+        recorded_count: LateNotificationCount,
+    ) -> bool {
+        spec_accepts_late_notification_phase(phase) && recorded_count.spec_can_record()
+    }
+
+    /// Check whether a `Job` in `phase` with `recorded_count` late notifications may
+    /// record one more durable late notification, returning the incremented count when valid.
+    #[inline]
+    #[must_use]
+    pub fn check_late_notification_allowed(
+        phase: JobPhase,
+        recorded_count: LateNotificationCount,
+    ) -> (out: Option<LateNotificationCount>)
+        ensures
+            spec_valid_late_notification(phase, recorded_count) <==> out is Some,
+            out matches Some(next) ==> (
+                spec_accepts_late_notification_phase(phase)
+                    && next@ == recorded_count@ + 1
+                    && next@ <= 64
+            ),
+            !spec_accepts_late_notification_phase(phase) ==> out is None,
+            !recorded_count.spec_can_record() ==> out is None,
+    {
+        if matches!(phase, JobPhase::Retried | JobPhase::Failed | JobPhase::Cancelled) {
+            recorded_count.increment()
+        } else {
+            None
+        }
+    }
+
+    /// Prove that non-terminal and `Succeeded` phases forbid recording late notifications.
+    pub proof fn late_notification_requires_terminal_non_success(
+        phase: JobPhase,
+        recorded_count: LateNotificationCount,
+    )
+        requires
+            !spec_accepts_late_notification_phase(phase),
+        ensures
+            !spec_valid_late_notification(phase, recorded_count),
+    {
+    }
+
+    /// Prove that reaching `LateNotificationCount::MAX` (`64`) forbids additional late notifications.
+    pub proof fn late_notification_respects_per_job_bound(
+        phase: JobPhase,
+        recorded_count: LateNotificationCount,
+    )
+        requires
+            !recorded_count.spec_can_record(),
+        ensures
+            !spec_valid_late_notification(phase, recorded_count),
     {
     }
 
@@ -1407,6 +1471,31 @@ mod tests {
             assert_eq!(checked_provenance_join_len(&[1, usize::MAX]), None);
         }
     }
+
+    #[test]
+    fn check_late_notification_allowed_enforces_phase_and_cap() {
+        use super::check_late_notification_allowed;
+        use crate::domain::LateNotificationCount;
+
+        for phase in [JobPhase::Retried, JobPhase::Failed, JobPhase::Cancelled] {
+            assert_eq!(
+                check_late_notification_allowed(phase, LateNotificationCount::ZERO)
+                    .map(LateNotificationCount::as_u8),
+                Some(1)
+            );
+            assert_eq!(check_late_notification_allowed(phase, LateNotificationCount::MAX), None);
+        }
+        for phase in [
+            JobPhase::Created,
+            JobPhase::Submitted,
+            JobPhase::Running,
+            JobPhase::InDoubt,
+            JobPhase::CancelObserved,
+            JobPhase::Succeeded,
+        ] {
+            assert_eq!(check_late_notification_allowed(phase, LateNotificationCount::ZERO), None);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1565,6 +1654,25 @@ mod proptests {
                 let first_tag = tags.first().and_then(|&raw| GuardTag::try_new(raw).ok());
                 let derived = check_composite_entry_outcome(first_tag, default_outcome);
                 prop_assert_eq!(derived, first_tag.unwrap_or(default_outcome));
+            }
+        }
+
+        #[test]
+        fn late_notification_allowed_matches_terminal_non_success_and_bound(
+            phase_idx in 0usize..9,
+            count_raw in 0u8..=64,
+        ) {
+            let phase = JobPhase::members()[phase_idx];
+            if let Ok(count) = crate::domain::LateNotificationCount::try_new(count_raw) {
+                let res = super::check_late_notification_allowed(phase, count);
+                let terminal_non_success = matches!(
+                    phase,
+                    JobPhase::Retried | JobPhase::Failed | JobPhase::Cancelled
+                );
+                prop_assert_eq!(res.is_some(), terminal_non_success && count_raw < 64);
+                if let Some(next) = res {
+                    prop_assert_eq!(next.as_u8(), count_raw + 1);
+                }
             }
         }
     }

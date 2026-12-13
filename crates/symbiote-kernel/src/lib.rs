@@ -13,15 +13,17 @@ mod state;
 
 pub use crate::domain::{
     CapabilityId, CompositeEntryRejectionReason, ExpansionState, FailureKind, INITIAL_REVISION_ID,
-    JobId, JobPhase, KernelToken, ROOT_SCOPE_ID, RetrySafetyEvidence, RetrySafetyKind,
-    RetryWitnessId, RetryWitnessIdError, RevisionId, ScopeDrainState, ScopeInstanceId,
-    ScopeOutputState, SessionId, SpliceAdmissibility, SpliceRejectionReason,
+    JobId, JobPhase, KernelToken, LateNotificationCount, MAX_LATE_NOTIFICATIONS_PER_JOB,
+    ROOT_SCOPE_ID, RetrySafetyEvidence, RetrySafetyKind, RetryWitnessId, RetryWitnessIdError,
+    RevisionId, ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId, SpliceAdmissibility,
+    SpliceRejectionReason,
 };
 pub use crate::proofs::{
     DEFAULT_COMPOSITE_ENTRY_OUTCOME, ExpansionAction, KERNEL_MAX_CONTEXT_ITEMS, LifecycleAction,
     ScopeAction, ScopeRole, TransitionOutcome, check_composite_entry_outcome,
-    check_expansion_resolution, check_phase_transition, check_revision_strictly_increasing,
-    check_scope_action, check_splice_admissibility, checked_provenance_join_len,
+    check_expansion_resolution, check_late_notification_allowed, check_phase_transition,
+    check_revision_strictly_increasing, check_scope_action, check_splice_admissibility,
+    checked_provenance_join_len,
 };
 pub use crate::protocol::{
     Command, CompositeEntryInput, CreatedJobSummary, Fact, JobRecord, KernelError, ReadyTransition,

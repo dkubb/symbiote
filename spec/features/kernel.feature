@@ -228,3 +228,15 @@ Feature: Lowered Petri execution authority and replayable kernel state
       Then apply rejects Command::RetryJob with KernelError::CancelRequestedForbidsRetry without materializing a replacement Job
       And ExecutionState::replay rejects a tampered Fact::JobRetried superseding a CancelRequested Job with KernelError::CancelRequestedForbidsRetry
       And reconciling the InDoubt Job via ReconcileRunning preserves cancel_requested so AcknowledgeCancel and ReportFailure Cancelled complete cancellation cleanly
+
+  Rule: Accepted late notifications are bounded per terminal Job
+
+    @KERNEL-19
+    Scenario: RecordLateNotification enforces MAX_LATE_NOTIFICATIONS_PER_JOB per terminal Job
+      Given a terminal Retried, Failed, or Cancelled Job in ExecutionState
+      When RecordLateNotification is admitted 64 times for that Job
+      Then ExecutionView::late_notification_count reaches 64 and late_notifications retains all 64 EventIds
+      When a 65th RecordLateNotification is proposed for the same Job
+      Then apply rejects the Proposal with KernelError::LateNotificationLimitExceeded without mutating ExecutionState
+      And ExecutionState::replay rejects a tampered log containing 65 LateNotificationRecorded Facts for one Job with KernelError::LateNotificationLimitExceeded
+      And a second terminal Job retains its own independent budget of 64 late notifications

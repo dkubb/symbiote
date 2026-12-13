@@ -13,14 +13,15 @@ use symbiote_petri::{
 
 use crate::domain::{
     CapabilityId, CompositeEntryRejectionReason, ExpansionState, FailureKind, INITIAL_REVISION_ID,
-    JobId, JobPhase, KernelToken, ROOT_SCOPE_ID, RetrySafetyEvidence, RevisionId, ScopeDrainState,
-    ScopeInstanceId, ScopeOutputState, SessionId, SpliceAdmissibility, SpliceRejectionReason,
+    JobId, JobPhase, KernelToken, LateNotificationCount, MAX_LATE_NOTIFICATIONS_PER_JOB,
+    ROOT_SCOPE_ID, RetrySafetyEvidence, RevisionId, ScopeDrainState, ScopeInstanceId,
+    ScopeOutputState, SessionId, SpliceAdmissibility, SpliceRejectionReason,
 };
 use crate::proofs::{
     DEFAULT_COMPOSITE_ENTRY_OUTCOME, ExpansionAction, LifecycleAction, ScopeAction, ScopeRole,
-    check_composite_entry_outcome, check_expansion_resolution, check_phase_transition,
-    check_revision_strictly_increasing, check_scope_action, check_splice_admissibility,
-    checked_provenance_join_len,
+    check_composite_entry_outcome, check_expansion_resolution, check_late_notification_allowed,
+    check_phase_transition, check_revision_strictly_increasing, check_scope_action,
+    check_splice_admissibility, checked_provenance_join_len,
 };
 use crate::protocol::{
     Command, CompositeEntryInput, CreatedJobSummary, Fact, JobRecord, KernelError, ReadyTransition,
@@ -88,6 +89,7 @@ struct JobState {
     cancel_acknowledged_event: Option<EventId>,
     retry_evidence_events: BTreeMap<EventId, RetrySafetyEvidence>,
     late_notifications: SortedEventIds,
+    late_notification_count: LateNotificationCount,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,6 +197,7 @@ enum TransitionEffect {
     SucceedJob(SucceedJobEffect),
     RecordLateNotification {
         job: JobId,
+        next_count: LateNotificationCount,
     },
     AdmitSplice(AdmitSpliceEffect),
     RejectSplice {
@@ -1206,21 +1209,30 @@ impl ExecutionState {
         let Some(job_state) = self.jobs.get(&job) else {
             return Err(KernelError::UnknownJob(job));
         };
-        if !matches!(
+        let Some(next_count) = check_late_notification_allowed(
             job_state.record.phase,
-            JobPhase::Retried | JobPhase::Failed | JobPhase::Cancelled
-        ) {
-            return Err(KernelError::LateNotificationRequiresTerminalPredecessor {
+            job_state.late_notification_count,
+        ) else {
+            if !matches!(
+                job_state.record.phase,
+                JobPhase::Retried | JobPhase::Failed | JobPhase::Cancelled
+            ) {
+                return Err(KernelError::LateNotificationRequiresTerminalPredecessor {
+                    job,
+                    phase: job_state.record.phase,
+                });
+            }
+            return Err(KernelError::LateNotificationLimitExceeded {
                 job,
-                phase: job_state.record.phase,
+                max: MAX_LATE_NOTIFICATIONS_PER_JOB,
             });
-        }
+        };
         let fact =
             Fact::LateNotificationRecorded { job, detail, causes: vec![job_state.latest_event] };
         Ok(WitnessedTransition {
             event_id,
             fact,
-            effect: TransitionEffect::RecordLateNotification { job },
+            effect: TransitionEffect::RecordLateNotification { job, next_count },
         })
     }
 
@@ -1604,9 +1616,10 @@ impl ExecutionState {
                 });
             }
             TransitionEffect::SucceedJob(eff) => self.apply_succeed_job(event_id, eff),
-            TransitionEffect::RecordLateNotification { job } => {
+            TransitionEffect::RecordLateNotification { job, next_count } => {
                 let _ = self.jobs.entry(job).and_modify(|job_state| {
                     job_state.late_notifications.insert(event_id);
+                    job_state.late_notification_count = next_count;
                 });
             }
             TransitionEffect::AdmitSplice(eff) => self.apply_admit_splice(event_id, eff),
@@ -1736,6 +1749,7 @@ impl ExecutionState {
                 cancel_acknowledged_event: None,
                 retry_evidence_events: BTreeMap::new(),
                 late_notifications: SortedEventIds::default(),
+                late_notification_count: LateNotificationCount::ZERO,
             },
         ));
     }
@@ -2142,6 +2156,13 @@ impl<'a> ExecutionView<'a> {
     #[must_use]
     pub fn late_notifications(&self, job: JobId) -> &'a [EventId] {
         self.state.jobs.get(&job).map_or(&[], |j| j.late_notifications.as_slice())
+    }
+
+    /// Return the bounded [`LateNotificationCount`] recorded for `job`, or `None` if unknown.
+    #[inline]
+    #[must_use]
+    pub fn late_notification_count(&self, job: JobId) -> Option<LateNotificationCount> {
+        self.state.jobs.get(&job).map(|j| j.late_notification_count)
     }
 
     /// Borrow the recorded [`RetrySafetyEvidence`] for `job` at `evidence_event`, if present.

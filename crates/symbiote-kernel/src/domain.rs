@@ -8,7 +8,7 @@ use symbiote_context::ContextId;
 use symbiote_event_log::EventId;
 use symbiote_petri::{ColoredToken, GuardTag, SpliceError};
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::View;
+use vstd::prelude::{View, int};
 
 /// Bounded identifier for a top-level `Session` in `1..=9223372036854775807`.
 #[verin::domain(1..=9223372036854775807)]
@@ -40,6 +40,22 @@ pub const ROOT_SCOPE_ID: ScopeInstanceId = ScopeInstanceId::const_new::<1>();
 
 /// Initial `RevisionId` assigned when a `Session` starts.
 pub const INITIAL_REVISION_ID: RevisionId = RevisionId::const_new::<1>();
+
+/// Maximum accepted `Fact::LateNotificationRecorded` facts retained per terminal `Job`.
+pub const MAX_LATE_NOTIFICATIONS_PER_JOB: usize = 64;
+
+/// Bounded count of accepted late notifications recorded for one terminal `Job` in `0..=64`.
+#[verin::domain(0..=64)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LateNotificationCount(u8);
+
+impl LateNotificationCount {
+    /// Zero recorded late notifications.
+    pub const ZERO: Self = Self::const_new::<0>();
+
+    /// Maximum permitted late notifications per terminal `Job` (`64`).
+    pub const MAX: Self = Self::const_new::<64>();
+}
 
 impl RevisionId {
     /// Maximum representable `RevisionId` (`9223372036854775807`, `i64::MAX`).
@@ -526,6 +542,62 @@ verin::verus! {
         }
     }
 
+    impl LateNotificationCount {
+        /// Return the underlying raw `u8` count in `0..=64`.
+        #[inline]
+        #[must_use]
+        pub const fn as_u8(self) -> (out: u8)
+            ensures
+                out == self@,
+                out <= 64,
+        {
+            *self.as_inner()
+        }
+
+        /// Return the count as a `usize` in `0..=64`.
+        #[inline]
+        #[must_use]
+        pub const fn as_usize(self) -> (out: usize)
+            ensures
+                out as int == self@,
+                out <= 64,
+        {
+            *self.as_inner() as usize
+        }
+
+        /// Specification predicate: `true` when another late notification fits below the cap (`64`).
+        pub open spec fn spec_can_record(self) -> bool {
+            self@ < 64
+        }
+
+        /// Return `true` when another late notification fits below the per-job cap (`64`).
+        #[inline]
+        #[must_use]
+        pub const fn can_record(self) -> (out: bool)
+            ensures
+                out == self.spec_can_record(),
+        {
+            self.as_u8() < 64
+        }
+
+        /// Increment the recorded late notification count by `1`, or return `None` at [`Self::MAX`].
+        #[inline]
+        #[must_use]
+        pub fn increment(self) -> (out: Option<Self>)
+            ensures
+                self.spec_can_record() <==> out is Some,
+                out matches Some(next) ==> (next@ == self@ + 1 && next@ <= 64),
+                out is None ==> self@ == 64,
+        {
+            let raw = self.as_u8();
+            if raw < 64 {
+                Self::try_new(raw + 1).ok()
+            } else {
+                None
+            }
+        }
+    }
+
     impl ScopeOutputState {
         /// Specification predicate: `true` when this `ScopeInstance` has returned its `exit` output.
         pub open spec fn spec_is_returned(self) -> bool {
@@ -731,6 +803,21 @@ mod tests {
         assert_eq!(CapabilityId::from_str("5").map(CapabilityId::as_u16), Ok(5));
         assert!(CapabilityId::from_str("0").is_err());
         assert!(CapabilityId::from_str("bad").is_err());
+
+        assert_eq!(super::LateNotificationCount::ZERO.as_u8(), 0);
+        assert_eq!(super::LateNotificationCount::ZERO.as_usize(), 0);
+        assert!(super::LateNotificationCount::ZERO.can_record());
+        assert_eq!(
+            super::LateNotificationCount::MAX.as_usize(),
+            super::MAX_LATE_NOTIFICATIONS_PER_JOB
+        );
+        assert!(!super::LateNotificationCount::MAX.can_record());
+        assert_eq!(super::LateNotificationCount::MAX.increment(), None);
+        assert!(super::LateNotificationCount::try_new(65).is_err());
+        assert_eq!(
+            super::LateNotificationCount::ZERO.increment().map(super::LateNotificationCount::as_u8),
+            Some(1)
+        );
     }
 
     #[test]
@@ -1200,6 +1287,18 @@ mod proptests {
                     CompositeEntryRejectionReason::verus_parse_bytes(reason.as_str().as_bytes()),
                     Some(reason)
                 );
+            }
+        }
+
+        #[test]
+        fn late_notification_count_respects_bound_and_increment(raw in any::<u8>()) {
+            let parsed = super::LateNotificationCount::try_new(raw);
+            prop_assert_eq!(parsed.is_ok(), raw <= 64);
+            if let Ok(count) = parsed {
+                prop_assert_eq!(count.as_u8(), raw);
+                prop_assert_eq!(count.as_usize(), usize::from(raw));
+                prop_assert_eq!(count.can_record(), raw < 64);
+                prop_assert_eq!(count.increment().map(super::LateNotificationCount::as_u8), (raw < 64).then_some(raw + 1));
             }
         }
     }
