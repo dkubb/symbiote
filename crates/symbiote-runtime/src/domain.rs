@@ -5,7 +5,7 @@ use core::num::NonZeroU64;
 
 use symbiote_kernel::SessionId;
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::{SpecBitOr, SpecShl, SpecShr, View, old};
+use vstd::prelude::{SpecBitOr, SpecBitXor, SpecShl, SpecShr, View, int, nat, old};
 
 /// Content-addressed 128-bit lowercase hexadecimal digest for an artifact payload.
 ///
@@ -225,6 +225,231 @@ verin::verus! {
                 out == (((self.spec_high() as u128) << 64u32) | (self.spec_low() as u128)),
         {
             ((self.high as u128) << 64u32) | (self.low as u128)
+        }
+
+        /// Spec bijective avalanche mask derived from a non-zero 63-bit salt.
+        pub closed spec fn spec_salt_mask(salt: u64) -> u64 {
+            let m: u64 = ((salt as int * 0x9E37_79B9_7F4A_7C15_int)
+                % 0x1_0000_0000_0000_0000_int) as u64;
+            m ^ (m >> 30u32)
+        }
+
+        /// Spec mixing of a [`SessionRunSalt`] into this [`SessionOriginDigest`].
+        pub closed spec fn spec_with_run_salt(self, run_salt: SessionRunSalt) -> Self {
+            let s: u64 = run_salt@ as u64;
+            let b: u64 = Self::spec_salt_mask(s);
+            let new_low: u64 = self.low ^ b;
+            let sum: u64 = ((b as int + self.low as int)
+                % 0x1_0000_0000_0000_0000_int) as u64;
+            let prod: u64 = ((sum as int * 0xBF58_476D_1CE4_E5B9_int)
+                % 0x1_0000_0000_0000_0000_int) as u64;
+            let new_high: u64 = self.high ^ (prod ^ 0x6C62_272E_07BB_0142u64);
+            Self { high: new_high, low: new_low }
+        }
+
+        /// Mix an explicit [`SessionRunSalt`] into this [`SessionOriginDigest`] so
+        /// independent runs with identical `SessionId`, `WorkflowNet`, and initial
+        /// `Context` produce distinct durable [`SessionBinding`]s.
+        ///
+        /// Verus proves across the full 63-bit [`SessionRunSalt`] domain that:
+        /// - every salted digest differs from the unsalted base digest,
+        /// - distinct salts always produce distinct digests for any base digest, and
+        /// - distinct base digests remain distinct under any fixed salt.
+        #[inline]
+        #[must_use]
+        pub const fn with_run_salt(self, run_salt: SessionRunSalt) -> (out: Self)
+            ensures
+                out == self.spec_with_run_salt(run_salt),
+                out.spec_low() != self.spec_low(),
+                out != self,
+        {
+            let s = run_salt.as_inner().get();
+            let m = s.wrapping_mul(0x9E37_79B9_7F4A_7C15u64);
+            let b = m ^ (m >> 30u32);
+            let low = self.low;
+            let new_low = low ^ b;
+            let h_mix = b.wrapping_add(low).wrapping_mul(0xBF58_476D_1CE4_E5B9u64)
+                ^ 0x6C62_272E_07BB_0142u64;
+            let new_high = self.high ^ h_mix;
+            proof {
+                Self::lemma_salt_mask_nonzero(s);
+                assert((low ^ b) != low) by (bit_vector)
+                    requires
+                        b != 0u64,
+                {}
+            }
+            Self { high: new_high, low: new_low }
+        }
+
+        proof fn lemma_mul_low_injective(a: u64, b: u64)
+            requires
+                ((a as int * 0x9E37_79B9_7F4A_7C15_int) % 0x1_0000_0000_0000_0000_int)
+                    == ((b as int * 0x9E37_79B9_7F4A_7C15_int) % 0x1_0000_0000_0000_0000_int),
+            ensures
+                a == b,
+        {
+            let m: int = 0x9E37_79B9_7F4A_7C15_int;
+            let inv: int = 0xF1DE_83E1_9937_733D_int;
+            let modulus: int = 0x1_0000_0000_0000_0000_int;
+            let ra: int = (a as int * m) % modulus;
+            let qa: int = (a as int * m) / modulus;
+            let rb: int = (b as int * m) % modulus;
+            let qb: int = (b as int * m) / modulus;
+            let k: int = (m * inv) / modulus;
+            assert(m * inv == k * modulus + 1) by (nonlinear_arith)
+                requires
+                    m == 0x9E37_79B9_7F4A_7C15_int,
+                    inv == 0xF1DE_83E1_9937_733D_int,
+                    modulus == 0x1_0000_0000_0000_0000_int,
+                    k == (m * inv) / modulus,
+            {}
+            assert(a as int * m == qa * modulus + ra);
+            assert(b as int * m == qb * modulus + rb);
+            assert(ra * inv == (a as int * k - qa * inv) * modulus + a as int) by (nonlinear_arith)
+                requires
+                    m * inv == k * modulus + 1,
+                    a as int * m == qa * modulus + ra,
+            {}
+            assert(rb * inv == (b as int * k - qb * inv) * modulus + b as int) by (nonlinear_arith)
+                requires
+                    m * inv == k * modulus + 1,
+                    b as int * m == qb * modulus + rb,
+            {}
+            vstd::arithmetic::div_mod::lemma_mod_multiples_vanish(
+                a as int * k - qa * inv,
+                a as int,
+                modulus,
+            );
+            vstd::arithmetic::div_mod::lemma_mod_multiples_vanish(
+                b as int * k - qb * inv,
+                b as int,
+                modulus,
+            );
+            vstd::arithmetic::div_mod::lemma_small_mod(a as nat, modulus as nat);
+            vstd::arithmetic::div_mod::lemma_small_mod(b as nat, modulus as nat);
+        }
+
+        proof fn lemma_shift_xor_injective(x: u64, y: u64)
+            requires
+                (x ^ (x >> 30u32)) == (y ^ (y >> 30u32)),
+            ensures
+                x == y,
+        {
+            assert(x == y) by (bit_vector)
+                requires
+                    (x ^ (x >> 30u32)) == (y ^ (y >> 30u32)),
+            {}
+        }
+
+        proof fn lemma_salt_mask_injective(a: u64, b: u64)
+            requires
+                Self::spec_salt_mask(a) == Self::spec_salt_mask(b),
+            ensures
+                a == b,
+        {
+            let ma: u64 = ((a as int * 0x9E37_79B9_7F4A_7C15_int)
+                % 0x1_0000_0000_0000_0000_int) as u64;
+            let mb: u64 = ((b as int * 0x9E37_79B9_7F4A_7C15_int)
+                % 0x1_0000_0000_0000_0000_int) as u64;
+            Self::lemma_shift_xor_injective(ma, mb);
+            Self::lemma_mul_low_injective(a, b);
+        }
+
+        proof fn lemma_salt_mask_nonzero(s: u64)
+            requires
+                s != 0u64,
+            ensures
+                Self::spec_salt_mask(s) != 0u64,
+        {
+            assert((0u64 ^ (0u64 >> 30u32)) == 0u64) by (bit_vector);
+            if Self::spec_salt_mask(s) == 0u64 {
+                Self::lemma_salt_mask_injective(s, 0u64);
+            }
+        }
+
+        /// Prove that distinct [`SessionRunSalt`] values across the full 63-bit
+        /// domain always produce distinct [`SessionOriginDigest`]s for any base.
+        pub proof fn with_run_salt_separates_distinct_salts(
+            self,
+            salt_a: SessionRunSalt,
+            salt_b: SessionRunSalt,
+        )
+            requires
+                1 <= salt_a@ <= 9_223_372_036_854_775_807,
+                1 <= salt_b@ <= 9_223_372_036_854_775_807,
+                salt_a@ != salt_b@,
+            ensures
+                self.spec_with_run_salt(salt_a) != self.spec_with_run_salt(salt_b),
+        {
+            let low: u64 = self.low;
+            let sa: u64 = salt_a@ as u64;
+            let sb: u64 = salt_b@ as u64;
+            let ba: u64 = Self::spec_salt_mask(sa);
+            let bb: u64 = Self::spec_salt_mask(sb);
+            if self.spec_with_run_salt(salt_a) == self.spec_with_run_salt(salt_b) {
+                assert((low ^ ba) == (low ^ bb));
+                assert(ba == bb) by (bit_vector)
+                    requires
+                        (low ^ ba) == (low ^ bb),
+                {}
+                Self::lemma_salt_mask_injective(sa, sb);
+            }
+        }
+
+        /// Prove that mixing any [`SessionRunSalt`] always produces a digest
+        /// distinct from the unsalted base [`SessionOriginDigest`].
+        pub proof fn with_run_salt_differs_from_base(self, salt: SessionRunSalt)
+            requires
+                1 <= salt@ <= 9_223_372_036_854_775_807,
+            ensures
+                self.spec_with_run_salt(salt) != self,
+        {
+            let low: u64 = self.low;
+            let s: u64 = salt@ as u64;
+            let b: u64 = Self::spec_salt_mask(s);
+            Self::lemma_salt_mask_nonzero(s);
+            assert((low ^ b) != low) by (bit_vector)
+                requires
+                    b != 0u64,
+            {}
+        }
+
+        /// Prove that mixing a fixed [`SessionRunSalt`] preserves distinctness
+        /// of any two distinct base [`SessionOriginDigest`]s.
+        pub proof fn with_run_salt_preserves_distinct_bases(
+            base_a: Self,
+            base_b: Self,
+            salt: SessionRunSalt,
+        )
+            requires
+                1 <= salt@ <= 9_223_372_036_854_775_807,
+                base_a != base_b,
+            ensures
+                base_a.spec_with_run_salt(salt) != base_b.spec_with_run_salt(salt),
+        {
+            let la: u64 = base_a.low;
+            let lb: u64 = base_b.low;
+            let ha: u64 = base_a.high;
+            let hb: u64 = base_b.high;
+            let s: u64 = salt@ as u64;
+            let b: u64 = Self::spec_salt_mask(s);
+            if base_a.spec_with_run_salt(salt) == base_b.spec_with_run_salt(salt) {
+                assert((la ^ b) == (lb ^ b));
+                assert(la == lb) by (bit_vector)
+                    requires
+                        (la ^ b) == (lb ^ b),
+                {}
+                let sum: u64 = ((b as int + la as int)
+                    % 0x1_0000_0000_0000_0000_int) as u64;
+                let prod: u64 = ((sum as int * 0xBF58_476D_1CE4_E5B9_int)
+                    % 0x1_0000_0000_0000_0000_int) as u64;
+                let h_mix: u64 = prod ^ 0x6C62_272E_07BB_0142u64;
+                assert((ha ^ h_mix) == (hb ^ h_mix));
+                assert(ha == hb) by (bit_vector)
+                    requires
+                        (ha ^ h_mix) == (hb ^ h_mix),
+                {}
+            }
         }
     }
 
@@ -549,21 +774,6 @@ impl SessionOriginDigest {
     #[must_use]
     pub fn from_bytes(bytes: &[u8]) -> Self {
         Self::from_u128(fnv1a_128(bytes))
-    }
-
-    /// Mix an explicit [`SessionRunSalt`] into this [`SessionOriginDigest`] so
-    /// independent runs with identical `SessionId`, `WorkflowNet`, and initial
-    /// `Context` produce distinct durable [`SessionBinding`]s.
-    #[inline]
-    #[must_use]
-    pub fn with_run_salt(self, run_salt: SessionRunSalt) -> Self {
-        const PREFIX: &[u8; 20] = b"symbiote:run-salt:v1";
-        let mut buf = [0u8; 44];
-        buf[..20].copy_from_slice(PREFIX);
-        buf[20..28].copy_from_slice(&self.high.to_le_bytes());
-        buf[28..36].copy_from_slice(&self.low.to_le_bytes());
-        buf[36..44].copy_from_slice(&run_salt.as_inner().get().to_le_bytes());
-        Self::from_bytes(&buf)
     }
 }
 
@@ -1670,8 +1880,8 @@ mod proptests {
                 fn is_deterministic_and_separates_distinct_salts(
                     high in any::<u64>(),
                     low in any::<u64>(),
-                    salt_a_raw in 1u64..=10_000,
-                    salt_b_raw in 1u64..=10_000,
+                    salt_a_raw in 1u64..=9_223_372_036_854_775_807,
+                    salt_b_raw in 1u64..=9_223_372_036_854_775_807,
                 ) {
                     if let (Some(nz_a), Some(nz_b)) =
                         (NonZeroU64::new(salt_a_raw), NonZeroU64::new(salt_b_raw))
@@ -1684,6 +1894,8 @@ mod proptests {
                         let da = base.with_run_salt(salt_a);
                         let db = base.with_run_salt(salt_b);
                         prop_assert_eq!(da, base.with_run_salt(salt_a));
+                        prop_assert_ne!(da, base);
+                        prop_assert_ne!(db, base);
                         if salt_a == salt_b {
                             prop_assert_eq!(da, db);
                         } else {
