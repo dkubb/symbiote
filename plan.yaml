@@ -990,7 +990,7 @@ tasks:
 - id: T-EFF-CONTEXT-JOIN-SCALE
   title: Solve wide-diamond context explosion with provenance-keyed joins or control edges
   description: 'Wave 3 Self-Hosting Efficiency: eliminate exponential/transitive item duplication in Context::join across wide task diamonds (Astra Finding #3: full 39-task plan currently exceeds MAX_CONTEXT_ITEMS with 2 outputs/task) via provenance-keyed semilattice deduplication and/or explicit control-vs-data edges in symbiote-plan and symbiote-context, with Verus proofs and 50+ task DST verification.'
-  status: active
+  status: completed
   assignee: antigravity:worker-eff-context-join
   depends_on:
   - T-MODEL-STATE-SPACE-MINIMIZE
@@ -998,7 +998,7 @@ tasks:
   git_branch: dkubb/change/context-join-scale
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-eff-context-join
   git_base_revision: 010faac6d8b8854d3ad5d6e7d61d1089f2bfedb7
-  git_head_revision: 010faac6d8b8854d3ad5d6e7d61d1089f2bfedb7
+  git_head_revision: 20dbdf3d2d3afa6fe98b7a0dffeac542fcad35c0
 - id: T-BUG-CONTEXT-AND-PLAN-BOUNDS
   title: Enforce unified context byte/entry caps, O(1) interning, plan YAML BOM/edge fixes, and app catalog wiring
   description: 'Opus DST Ledger BUG-022, BUG-029, BUG-030, DST-WEAKNESS-033 + Bounds Policy: (1) BUG-029: enforce a unified hard total context byte cap (~2x expected worst case) across both in-memory ContextStore and DurableContextStore/Coordinator with a typed ContextByteLimitExceeded error (plus optional soft-limit observation hook per Bounds Policy) so in-memory and persisted runs agree and fail early; (2) BUG-030: enforce an explicit entry cap and O(1) indexed deduplication in symbiote-context::ContextStore and FileContextLog, eliminating quadratic interning and load scans; (3) BUG-022: handle leading UTF-8 BOM cleanly in symbiote-plan parser, report duplicate top-level tasks: explicitly as duplicate, and specify/handle inline sequence trailing-comma and multi-line forms in spec/features/plan.feature; (4) DST-WEAKNESS-033: allow symbiote run-plan to configure/load an Atlas pattern catalog so PatternRef dynamic expansions work end-to-end in the application.'
