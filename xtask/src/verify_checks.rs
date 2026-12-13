@@ -690,20 +690,6 @@ fn resolve_dep_package_from_spec(
         {
             return resolve_dep_package_from_spec(dep_key, ws_val, workspace_deps, false);
         }
-        if let Some(raw_path) = spec.get("path").and_then(toml::Value::as_str) {
-            let normalized = raw_path.replace('\\', "/");
-            if let Some(leaf) = Path::new(&normalized)
-                .components()
-                .filter_map(|comp| match comp {
-                    std::path::Component::Normal(seg) => seg.to_str(),
-                    _ => None,
-                })
-                .next_back()
-                && leaf.starts_with("symbiote-")
-            {
-                return leaf.to_owned();
-            }
-        }
     }
     dep_key.to_owned()
 }
@@ -5241,6 +5227,46 @@ petri = { package = "symbiote-petri", path = "../symbiote-petri" }
         )?;
         assert_eq!(check_verus_feature_forwarding(&dir.path), Ok(()));
 
+        Ok(())
+    }
+
+    #[test]
+    fn verus_feature_forwarding_ignores_differing_directory_basename() -> Result<(), String> {
+        let dir = TempDir::new("verus-forwarding-dir-mismatch")?;
+        dir.write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\"]\n[workspace.dependencies]\nsymbiote-petri = { path = \"crates/symbiote-storage\" }\n",
+        )?;
+        dir.write(
+            "crates/symbiote-storage/Cargo.toml",
+            "[package]\nname = \"symbiote-petri\"\n[package.metadata.verus]\nverify = true\n[features]\nverus = [\"verin/verus\"]\n",
+        )?;
+
+        // Workspace-inherited dependency whose directory basename differs from package name.
+        dir.write(
+            "crates/symbiote-atlas/Cargo.toml",
+            "[package]\nname = \"symbiote-atlas\"\n[package.metadata.verus]\nverify = true\n[features]\nverus = [\"verin/verus\"]\n[dependencies]\nsymbiote-petri = { workspace = true }\n",
+        )?;
+        let ws_err = check_verus_feature_forwarding(&dir.path)
+            .err()
+            .ok_or_else(|| "expected missing forwarding failure for workspace dep".to_owned())?;
+        assert!(ws_err.contains("symbiote-petri/verus"), "unexpected error: {ws_err}");
+
+        // Direct path dependency whose directory basename differs from package name.
+        dir.write(
+            "crates/symbiote-atlas/Cargo.toml",
+            "[package]\nname = \"symbiote-atlas\"\n[package.metadata.verus]\nverify = true\n[features]\nverus = [\"verin/verus\"]\n[dependencies]\nsymbiote-petri = { path = \"../symbiote-storage\" }\n",
+        )?;
+        let path_err = check_verus_feature_forwarding(&dir.path)
+            .err()
+            .ok_or_else(|| "expected missing forwarding failure for path dep".to_owned())?;
+        assert!(path_err.contains("symbiote-petri/verus"), "unexpected error: {path_err}");
+
+        dir.write(
+            "crates/symbiote-atlas/Cargo.toml",
+            "[package]\nname = \"symbiote-atlas\"\n[package.metadata.verus]\nverify = true\n[features]\nverus = [\"verin/verus\", \"symbiote-petri/verus\"]\n[dependencies]\nsymbiote-petri = { workspace = true }\n",
+        )?;
+        assert_eq!(check_verus_feature_forwarding(&dir.path), Ok(()));
         Ok(())
     }
 
