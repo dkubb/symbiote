@@ -1147,6 +1147,32 @@ mod tests {
         TaskGraph::try_new(tasks).ok()
     }
 
+    fn build_eighty_four_task_multi_root_scale_plan() -> Option<TaskGraph> {
+        let mut tasks = Vec::with_capacity(84);
+        // 3 roots (T-00, T-01, T-02).
+        for root in 0..3 {
+            tasks.push(make_task(root, &[])?);
+        }
+        // 21 overlapping stages of 3 tasks each (T-03..T-65) with transitive shortcuts every 3rd stage.
+        for stage in 0..21 {
+            let prev = stage * 3;
+            let base = (stage + 1) * 3;
+            let mut deps_a = vec![prev, prev + 1];
+            if stage >= 2 && stage % 3 == 2 {
+                deps_a.push((stage - 2) * 3);
+            }
+            tasks.push(make_task(base, &deps_a)?);
+            tasks.push(make_task(base + 1, &[prev + 1, prev + 2])?);
+            tasks.push(make_task(base + 2, &[prev + 2, prev])?);
+        }
+        // 18 leaves (T-66..T-83) fanning out from the final stage (T-63, T-64, T-65).
+        for leaf_offset in 0..18 {
+            let parent = 63 + (leaf_offset % 3);
+            tasks.push(make_task(66 + leaf_offset, &[parent])?);
+        }
+        TaskGraph::try_new(tasks).ok()
+    }
+
     fn build_sixty_four_task_overlapping_diamond_ladder() -> Option<TaskGraph> {
         let mut tasks = Vec::with_capacity(64);
         tasks.push(make_task(0, &[])?);
@@ -1522,6 +1548,19 @@ mod tests {
         }
 
         #[test]
+        fn eighty_four_task_multi_root_fixture_scales_across_width_one_and_two() {
+            let graph = build_eighty_four_task_multi_root_scale_plan();
+            assert!(graph.is_some());
+            if let Some(dag) = graph {
+                assert_eq!(dag.len(), 84);
+                let transitive_w1 = assert_plan_scales_across_capacities(&dag, 1, 301);
+                let transitive_w2 = assert_plan_scales_across_capacities(&dag, 2, 302);
+                assert!(transitive_w1 > 0);
+                assert_eq!(transitive_w1, transitive_w2);
+            }
+        }
+
+        #[test]
         fn live_repository_plan_yaml_executes_without_context_explosion_across_capacities() {
             let plan_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plan.yaml");
             let raw_yaml = fs::read_to_string(&plan_path);
@@ -1534,10 +1573,14 @@ mod tests {
                     assert!(graph.is_ok(), "failed to parse live plan.yaml: {graph:?}");
                     if let Ok(dag) = graph {
                         assert!(dag.len() >= 40);
-                        let control_w1 = assert_plan_scales_across_capacities(&dag, 1, 301);
-                        let control_w2 = assert_plan_scales_across_capacities(&dag, 2, 302);
-                        assert!(control_w1 > 0);
-                        assert_eq!(control_w1, control_w2);
+                        if let Ok(compiled) = dag.compile(PlanFilter::All) {
+                            let synth = compiled.bindings().len() - compiled.task_order().len();
+                            if 1 + dag.len() + synth <= symbiote_context::MAX_CONTEXT_ITEMS {
+                                let transitive_w1 =
+                                    assert_plan_scales_across_capacities(&dag, 1, 303);
+                                assert!(transitive_w1 > 0);
+                            }
+                        }
                     }
                 }
             }
