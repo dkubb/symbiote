@@ -602,6 +602,7 @@ fn is_python_extension(path: &Path) -> bool {
         ext.eq_ignore_ascii_case("py")
             || ext.eq_ignore_ascii_case("pyw")
             || ext.eq_ignore_ascii_case("pyi")
+            || ext.eq_ignore_ascii_case("pyz")
     })
 }
 
@@ -2760,6 +2761,11 @@ TOTAL                                         600                70    88.33%   
         fs::remove_file(dir.path.join("helper")).map_err(|e| e.to_string())?;
 
         dir.write("stubs.PYI", "x: int\n")?;
+        let err = check_no_python(&dir.path);
+        assert!(err.as_ref().is_err_and(|m| m.contains("Python script")));
+        fs::remove_file(dir.path.join("stubs.PYI")).map_err(|e| e.to_string())?;
+
+        dir.write("bundle.pyz", "PK\x03\x04")?;
         let err = check_no_python(&dir.path);
         assert!(err.as_ref().is_err_and(|m| m.contains("Python script")));
         Ok(())
