@@ -971,7 +971,7 @@ where
                 .next()
                 .map_or(Ok(TickOutcome::Idle), |job_id| self.submit_and_dispatch(job_id)),
             SessionDisposition::Blocked(counts) => Ok(TickOutcome::Blocked(counts)),
-            SessionDisposition::Stuck(tokens) => Ok(TickOutcome::Stuck(tokens)),
+            SessionDisposition::Stuck(tokens) => Ok(TickOutcome::Stuck(tokens.into_vec())),
             SessionDisposition::Waiting => {
                 let view = self.persisted.view();
                 if view.is_root_exited() && view.is_all_scopes_drained() {

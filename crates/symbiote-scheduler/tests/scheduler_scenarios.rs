@@ -15,8 +15,8 @@ use symbiote_petri::{
 };
 use symbiote_scheduler::{
     AdmissionCount, BlockedCounts, CapabilityPriorityRanker, Capacity, CausalFifoRanker,
-    CreatedJobCount, DispositionKind, SchedulerPolicy, SessionDisposition, plan_submissions,
-    rank_created_jobs, verify_ranked_prefix,
+    CreatedJobCount, DispositionKind, SchedulerPolicy, SelectedBatch, SessionDisposition,
+    plan_submissions, rank_created_jobs, verify_ranked_prefix,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -217,13 +217,19 @@ fn sched_03_plan_submissions_selects_ranked_prefix_within_capacity() -> TestResu
     let fifo = SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker);
     assert_eq!(
         plan_submissions(&view, &fifo),
-        SessionDisposition::Selected(vec![JobId::const_new::<2>(), JobId::const_new::<3>()])
+        SessionDisposition::Selected(SelectedBatch::try_new(vec![
+            JobId::const_new::<2>(),
+            JobId::const_new::<3>(),
+        ])?)
     );
 
     let cap_prio = SchedulerPolicy::new(Capacity::const_new::<2>(), CapabilityPriorityRanker);
     assert_eq!(
         plan_submissions(&view, &cap_prio),
-        SessionDisposition::Selected(vec![JobId::const_new::<3>(), JobId::const_new::<4>()])
+        SessionDisposition::Selected(SelectedBatch::try_new(vec![
+            JobId::const_new::<3>(),
+            JobId::const_new::<4>(),
+        ])?)
     );
     Ok(())
 }
@@ -263,7 +269,7 @@ fn sched_04_plan_submissions_blocks_across_all_admitted_phases() -> TestResult {
     })?;
     assert_eq!(
         plan_submissions(&drv.state.view(), &policy_cap2),
-        SessionDisposition::Selected(vec![JobId::const_new::<4>()])
+        SessionDisposition::Selected(SelectedBatch::try_new(vec![JobId::const_new::<4>()])?)
     );
 
     // Submit both J4 and J5 under a higher capacity policy, then verify zero Created + admitted > 0 -> Blocked.

@@ -1,6 +1,10 @@
 //! Pure read-only `Scheduler` ranking, submission planning, and prefix verification
 //! over [`symbiote_kernel::ExecutionView`].
 
+use std::collections::BTreeSet;
+use std::fmt;
+use std::ops::Deref;
+
 use symbiote_kernel::{CreatedJobSummary, ExecutionView, JobId, UnmatchedDataToken};
 
 use crate::domain::{
@@ -10,18 +14,266 @@ use crate::domain::{
 use crate::policy::{Ranker, SchedulerPolicy};
 use crate::proofs::{classify_disposition, remaining_capacity, selected_count};
 
+/// Maximum number of `JobId`s permitted in one [`SelectedBatch`] (`1024`, matching `Capacity`).
+pub const MAX_SELECTED_BATCH: usize = 1024;
+
+/// Rejection returned when a candidate [`SelectedBatch`] violates non-emptiness,
+/// capacity bounds, or `JobId` uniqueness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectedBatchError {
+    /// The selected batch contains zero `JobId`s.
+    Empty,
+    /// The selected batch exceeds [`MAX_SELECTED_BATCH`].
+    TooMany {
+        /// Number of supplied `JobId`s.
+        count: usize,
+        /// Maximum permitted `JobId`s.
+        max: usize,
+    },
+    /// The selected batch repeats a `JobId`.
+    DuplicateJobId(JobId),
+}
+
+impl fmt::Display for SelectedBatchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("selected job batch must contain at least one job"),
+            Self::TooMany { count, max } => {
+                write!(f, "selected job batch count {count} exceeds maximum {max}")
+            }
+            Self::DuplicateJobId(id) => {
+                write!(f, "selected job batch contains duplicate job {id}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SelectedBatchError {}
+
+/// Validated non-empty, duplicate-free, ordered batch of `JobId`s (`1..=1024`)
+/// selected for submission.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
+pub struct SelectedBatch {
+    items: Vec<JobId>,
+}
+
+impl SelectedBatch {
+    /// Validate and construct a non-empty, duplicate-free [`SelectedBatch`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SelectedBatchError`] when `jobs` is empty, exceeds
+    /// [`MAX_SELECTED_BATCH`], or contains a duplicate [`JobId`].
+    pub fn try_new(jobs: Vec<JobId>) -> Result<Self, SelectedBatchError> {
+        if jobs.is_empty() {
+            return Err(SelectedBatchError::Empty);
+        }
+        if jobs.len() > MAX_SELECTED_BATCH {
+            return Err(SelectedBatchError::TooMany { count: jobs.len(), max: MAX_SELECTED_BATCH });
+        }
+        let mut seen = BTreeSet::new();
+        for &job_id in &jobs {
+            if !seen.insert(job_id) {
+                return Err(SelectedBatchError::DuplicateJobId(job_id));
+            }
+        }
+        Ok(Self { items: jobs })
+    }
+
+    /// Borrow the validated non-empty [`JobId`] slice in ranked order.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[JobId] {
+        &self.items
+    }
+
+    /// Consume this [`SelectedBatch`] and return the underlying `Vec<JobId>`.
+    #[inline]
+    #[must_use]
+    pub fn into_vec(self) -> Vec<JobId> {
+        self.items
+    }
+}
+
+impl Deref for SelectedBatch {
+    type Target = [JobId];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
+impl AsRef<[JobId]> for SelectedBatch {
+    #[inline]
+    fn as_ref(&self) -> &[JobId] {
+        &self.items
+    }
+}
+
+impl IntoIterator for SelectedBatch {
+    type Item = JobId;
+    type IntoIter = std::vec::IntoIter<JobId>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a SelectedBatch {
+    type Item = &'a JobId;
+    type IntoIter = std::slice::Iter<'a, JobId>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.iter()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for SelectedBatch {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Vec::<JobId>::deserialize(deserializer)?;
+        Self::try_new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Rejection returned when a candidate [`UnmatchedTokenBatch`] is empty or
+/// repeats an unmatched token slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnmatchedTokenBatchError {
+    /// The unmatched token batch contains zero tokens.
+    Empty,
+    /// Two entries reference the same `(scope, place, token_index)` slot.
+    DuplicateToken(UnmatchedDataToken),
+}
+
+impl fmt::Display for UnmatchedTokenBatchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => {
+                f.write_str("stuck disposition must contain at least one unmatched token")
+            }
+            Self::DuplicateToken(tok) => write!(
+                f,
+                "stuck disposition repeats unmatched token at scope {}, place {}, index {}",
+                tok.scope, tok.place, tok.token_index
+            ),
+        }
+    }
+}
+
+impl std::error::Error for UnmatchedTokenBatchError {}
+
+/// Validated non-empty, slot-unique batch of [`UnmatchedDataToken`] diagnostics
+/// backing [`SessionDisposition::Stuck`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
+pub struct UnmatchedTokenBatch {
+    items: Vec<UnmatchedDataToken>,
+}
+
+impl UnmatchedTokenBatch {
+    /// Validate and construct a non-empty, slot-unique [`UnmatchedTokenBatch`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnmatchedTokenBatchError`] when `tokens` is empty or repeats a
+    /// `(scope, place, token_index)` slot.
+    pub fn try_new(tokens: Vec<UnmatchedDataToken>) -> Result<Self, UnmatchedTokenBatchError> {
+        if tokens.is_empty() {
+            return Err(UnmatchedTokenBatchError::Empty);
+        }
+        let mut seen = BTreeSet::new();
+        for &tok in &tokens {
+            if !seen.insert((tok.scope, tok.place, tok.token_index)) {
+                return Err(UnmatchedTokenBatchError::DuplicateToken(tok));
+            }
+        }
+        Ok(Self { items: tokens })
+    }
+
+    /// Borrow the validated non-empty [`UnmatchedDataToken`] slice.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[UnmatchedDataToken] {
+        &self.items
+    }
+
+    /// Consume this [`UnmatchedTokenBatch`] and return the underlying `Vec<UnmatchedDataToken>`.
+    #[inline]
+    #[must_use]
+    pub fn into_vec(self) -> Vec<UnmatchedDataToken> {
+        self.items
+    }
+}
+
+impl Deref for UnmatchedTokenBatch {
+    type Target = [UnmatchedDataToken];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
+impl AsRef<[UnmatchedDataToken]> for UnmatchedTokenBatch {
+    #[inline]
+    fn as_ref(&self) -> &[UnmatchedDataToken] {
+        &self.items
+    }
+}
+
+impl IntoIterator for UnmatchedTokenBatch {
+    type Item = UnmatchedDataToken;
+    type IntoIter = std::vec::IntoIter<UnmatchedDataToken>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a UnmatchedTokenBatch {
+    type Item = &'a UnmatchedDataToken;
+    type IntoIter = std::slice::Iter<'a, UnmatchedDataToken>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.iter()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for UnmatchedTokenBatch {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Vec::<UnmatchedDataToken>::deserialize(deserializer)?;
+        Self::try_new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Four-state read-only `Scheduler` output computed from an [`ExecutionView`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SessionDisposition {
-    /// Non-empty ranked prefix of `Created` `JobId`s selected for submission
+    /// Non-empty ranked prefix of distinct `Created` `JobId`s selected for submission
     /// within remaining admission capacity.
-    Selected(Vec<JobId>),
+    Selected(SelectedBatch),
     /// New submissions are blocked by exhausted capacity or active admitted `Job`s.
     Blocked(BlockedCounts),
     /// Unmatched guarded `Token`s exist with zero `Created` `Job`s, zero admitted `Job`s,
     /// zero ready transitions, and zero pending expansions.
-    Stuck(Vec<UnmatchedDataToken>),
+    Stuck(UnmatchedTokenBatch),
     /// Quiescent `Session` awaiting transition materialization, expansion admission,
     /// or continuation after root exit.
     Waiting,
@@ -101,14 +353,16 @@ pub fn plan_submissions<R: Ranker>(
                 let count = selected_count(policy.capacity(), admitted, created_count);
                 let mut ranked = rank_created_jobs(&created, policy.ranker());
                 ranked.truncate(count);
-                SessionDisposition::Selected(ranked)
+                SelectedBatch::try_new(ranked)
+                    .map_or(SessionDisposition::Blocked(counts), SessionDisposition::Selected)
             }
             _ => SessionDisposition::Blocked(counts),
         }
     } else {
         match classify_disposition(created_queue, available, admitted, unmatched_tokens, ready_work)
         {
-            DispositionKind::Stuck => SessionDisposition::Stuck(unmatched),
+            DispositionKind::Stuck => UnmatchedTokenBatch::try_new(unmatched)
+                .map_or(SessionDisposition::Waiting, SessionDisposition::Stuck),
             _ => SessionDisposition::Waiting,
         }
     }
@@ -602,7 +856,11 @@ mod tests {
         apply_all, build_enlarged_created_state, build_parallel_state, build_ready_work_state,
         guarded_with_sibling, single_atomic_workflow,
     };
-    use super::{SessionDisposition, plan_submissions, rank_created_jobs, verify_ranked_prefix};
+    use super::{
+        MAX_SELECTED_BATCH, SelectedBatch, SelectedBatchError, SessionDisposition,
+        UnmatchedTokenBatch, UnmatchedTokenBatchError, plan_submissions, rank_created_jobs,
+        verify_ranked_prefix,
+    };
     use crate::domain::{
         AdmissionCount, BlockedCounts, Capacity, CreatedJobCount, DispositionKind,
     };
@@ -629,6 +887,96 @@ mod tests {
         }
     }
 
+    mod selected_batch {
+        use super::*;
+
+        #[test]
+        fn validates_non_empty_bounds_uniqueness_and_conversions() {
+            assert_eq!(SelectedBatch::try_new(Vec::new()), Err(SelectedBatchError::Empty));
+            assert!(SelectedBatchError::Empty.to_string().contains("at least one"));
+
+            let j1 = JobId::const_new::<1>();
+            let j2 = JobId::const_new::<2>();
+            assert_eq!(
+                SelectedBatch::try_new(vec![j1, j1]),
+                Err(SelectedBatchError::DuplicateJobId(j1))
+            );
+            assert!(SelectedBatchError::DuplicateJobId(j1).to_string().contains("duplicate"));
+
+            let oversized: Vec<JobId> = (1u64..=(MAX_SELECTED_BATCH as u64 + 1))
+                .filter_map(|raw| JobId::try_new(raw).ok())
+                .collect();
+            assert_eq!(
+                SelectedBatch::try_new(oversized),
+                Err(SelectedBatchError::TooMany {
+                    count: MAX_SELECTED_BATCH + 1,
+                    max: MAX_SELECTED_BATCH,
+                })
+            );
+            assert!(
+                SelectedBatchError::TooMany { count: 1025, max: 1024 }
+                    .to_string()
+                    .contains("exceeds maximum")
+            );
+
+            let batch = SelectedBatch::try_new(vec![j2, j1]);
+            assert!(batch.is_ok());
+            if let Ok(batch) = batch {
+                assert_eq!(batch.as_slice(), &[j2, j1]);
+                assert_eq!(batch.as_ref(), &[j2, j1]);
+                let borrowed: Vec<JobId> = (&batch).into_iter().copied().collect();
+                assert_eq!(borrowed, vec![j2, j1]);
+                let owned_iter: Vec<JobId> = batch.clone().into_iter().collect();
+                assert_eq!(owned_iter, vec![j2, j1]);
+                assert_eq!(batch.into_vec(), vec![j2, j1]);
+            }
+        }
+    }
+
+    mod unmatched_token_batch {
+        use super::*;
+
+        #[test]
+        fn validates_non_empty_slot_uniqueness_and_conversions() {
+            assert_eq!(
+                UnmatchedTokenBatch::try_new(Vec::new()),
+                Err(UnmatchedTokenBatchError::Empty)
+            );
+            assert!(UnmatchedTokenBatchError::Empty.to_string().contains("at least one"));
+
+            if let Ok(eid) = EventId::try_new(1, 1) {
+                let tok0 = UnmatchedDataToken {
+                    scope: ROOT_SCOPE_ID,
+                    place: PlaceId::const_new::<1>(),
+                    token_index: 0,
+                    token: KernelToken::new(
+                        eid,
+                        ContextId::const_new::<1>(),
+                        GuardTag::const_new::<1>(),
+                    ),
+                };
+                let tok1 = UnmatchedDataToken { token_index: 1, ..tok0 };
+                let dup_err = UnmatchedTokenBatch::try_new(vec![tok0, tok0]);
+                assert_eq!(dup_err, Err(UnmatchedTokenBatchError::DuplicateToken(tok0)));
+                if let Err(err) = dup_err {
+                    assert!(err.to_string().contains("repeats unmatched token"));
+                }
+
+                let batch = UnmatchedTokenBatch::try_new(vec![tok0, tok1]);
+                assert!(batch.is_ok());
+                if let Ok(batch) = batch {
+                    assert_eq!(batch.as_slice(), &[tok0, tok1]);
+                    assert_eq!(batch.as_ref(), &[tok0, tok1]);
+                    let borrowed: Vec<UnmatchedDataToken> = (&batch).into_iter().copied().collect();
+                    assert_eq!(borrowed, vec![tok0, tok1]);
+                    let owned_iter: Vec<UnmatchedDataToken> = batch.clone().into_iter().collect();
+                    assert_eq!(owned_iter, vec![tok0, tok1]);
+                    assert_eq!(batch.into_vec(), vec![tok0, tok1]);
+                }
+            }
+        }
+    }
+
     mod session_disposition {
         use super::*;
 
@@ -637,13 +985,18 @@ mod tests {
 
             #[test]
             fn maps_every_variant_to_matching_disposition_kind() {
-                let selected = SessionDisposition::Selected(vec![JobId::const_new::<1>()]);
+                let selected_batch = SelectedBatch::try_new(vec![JobId::const_new::<1>()]);
                 let blocked_counts = BlockedCounts::try_new(
                     AdmissionCount::const_new::<1>(),
                     CreatedJobCount::const_new::<2>(),
                 );
-                let checked =
-                    EventId::try_new(1, 1).ok().zip(blocked_counts.ok()).map(|(eid, counts)| {
+                let checked = EventId::try_new(1, 1)
+                    .ok()
+                    .zip(blocked_counts.ok())
+                    .zip(selected_batch.ok())
+                    .map(|((eid, counts), batch)| {
+                        let selected = SessionDisposition::Selected(batch);
+                        assert_eq!(selected.kind(), DispositionKind::Selected);
                         let blocked = SessionDisposition::Blocked(counts);
                         assert_eq!(blocked.kind(), DispositionKind::Blocked);
                         let tok = UnmatchedDataToken {
@@ -656,27 +1009,42 @@ mod tests {
                                 GuardTag::const_new::<1>(),
                             ),
                         };
-                        let stuck = SessionDisposition::Stuck(vec![tok]);
-                        assert_eq!(stuck.kind(), DispositionKind::Stuck);
+                        if let Ok(stuck_batch) = UnmatchedTokenBatch::try_new(vec![tok]) {
+                            let stuck = SessionDisposition::Stuck(stuck_batch);
+                            assert_eq!(stuck.kind(), DispositionKind::Stuck);
+                        }
                     });
                 assert_eq!(checked, Some(()));
-                assert_eq!(selected.kind(), DispositionKind::Selected);
                 assert_eq!(SessionDisposition::Waiting.kind(), DispositionKind::Waiting);
             }
         }
 
         #[cfg(feature = "serde")]
         #[test]
-        fn round_trips_json_for_all_variants() {
+        fn round_trips_json_for_all_variants_and_rejects_empty_or_duplicate_batches() {
             let blocked = BlockedCounts::try_new(
                 AdmissionCount::const_new::<1>(),
                 CreatedJobCount::const_new::<3>(),
             )
             .ok();
-            let checked = blocked.map(|counts| {
+            let selected = SelectedBatch::try_new(vec![JobId::const_new::<2>()]).ok();
+            let tok = EventId::try_new(1, 1).ok().map(|eid| UnmatchedDataToken {
+                scope: ROOT_SCOPE_ID,
+                place: PlaceId::const_new::<1>(),
+                token_index: 0,
+                token: KernelToken::new(
+                    eid,
+                    ContextId::const_new::<1>(),
+                    GuardTag::const_new::<1>(),
+                ),
+            });
+            let stuck = tok.and_then(|t| UnmatchedTokenBatch::try_new(vec![t]).ok());
+
+            let checked = blocked.zip(selected).zip(stuck).map(|((counts, sel), st)| {
                 let cases = [
-                    SessionDisposition::Selected(vec![JobId::const_new::<2>()]),
+                    SessionDisposition::Selected(sel),
                     SessionDisposition::Blocked(counts),
+                    SessionDisposition::Stuck(st),
                     SessionDisposition::Waiting,
                 ];
                 for case in cases {
@@ -687,6 +1055,16 @@ mod tests {
                 }
             });
             assert_eq!(checked, Some(()));
+
+            // Standalone Serde holes from Astra audit must fail closed.
+            assert!(serde_json::from_str::<SessionDisposition>(r#"{"Selected":[]}"#).is_err());
+            assert!(serde_json::from_str::<SessionDisposition>(r#"{"Selected":[1,1]}"#).is_err());
+            assert!(serde_json::from_str::<SessionDisposition>(r#"{"Stuck":[]}"#).is_err());
+            if let Some(t) = tok
+                && let Ok(dup_wire) = serde_json::to_string(&serde_json::json!({ "Stuck": [t, t] }))
+            {
+                assert!(serde_json::from_str::<SessionDisposition>(&dup_wire).is_err());
+            }
         }
     }
 
@@ -775,26 +1153,29 @@ mod tests {
                     let fifo_cap2 =
                         SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker);
                     assert_eq!(
-                        plan_submissions(&zero_admitted.view(), &fifo_cap2),
-                        SessionDisposition::Selected(vec![
+                        Ok(plan_submissions(&zero_admitted.view(), &fifo_cap2)),
+                        SelectedBatch::try_new(vec![
                             JobId::const_new::<2>(),
                             JobId::const_new::<3>(),
                         ])
+                        .map(SessionDisposition::Selected)
                     );
 
                     // Branch capabilities are descending: J2=cap 4, J3=cap 3, J4=cap 2.
                     let cap_prio_2 =
                         SchedulerPolicy::new(Capacity::const_new::<2>(), CapabilityPriorityRanker);
                     assert_eq!(
-                        plan_submissions(&zero_admitted.view(), &cap_prio_2),
-                        SessionDisposition::Selected(vec![
+                        Ok(plan_submissions(&zero_admitted.view(), &cap_prio_2)),
+                        SelectedBatch::try_new(vec![
                             JobId::const_new::<4>(),
                             JobId::const_new::<3>(),
                         ])
+                        .map(SessionDisposition::Selected)
                     );
                     assert_eq!(
-                        plan_submissions(&one_admitted.view(), &cap_prio_2),
-                        SessionDisposition::Selected(vec![JobId::const_new::<4>()])
+                        Ok(plan_submissions(&one_admitted.view(), &cap_prio_2)),
+                        SelectedBatch::try_new(vec![JobId::const_new::<4>()])
+                            .map(SessionDisposition::Selected)
                     );
                     assert_eq!(
                         Ok(plan_submissions(&two_admitted.view(), &cap_prio_2)),
@@ -1052,12 +1433,99 @@ mod proptests {
     use symbiote_petri::{GuardTag, PlaceId, TransitionId};
 
     use super::test_support::{build_parallel_state, build_ready_work_state};
-    use super::{SessionDisposition, plan_submissions, rank_created_jobs, verify_ranked_prefix};
+    use super::{
+        MAX_SELECTED_BATCH, SelectedBatch, SelectedBatchError, SessionDisposition,
+        UnmatchedTokenBatch, UnmatchedTokenBatchError, plan_submissions, rank_created_jobs,
+        verify_ranked_prefix,
+    };
     use crate::domain::{
         AdmissionCount, BlockedCounts, Capacity, CreatedJobCount, DispositionKind,
     };
     use crate::policy::{CapabilityPriorityRanker, CausalFifoRanker, SchedulerPolicy};
     use crate::proofs::selected_count;
+
+    mod selected_batch {
+        use std::collections::BTreeSet;
+
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn accepts_iff_non_empty_within_cap_and_unique(
+                raw_ids in prop::collection::vec(1u64..=32, 0..=16),
+            ) {
+                let jobs: Vec<JobId> =
+                    raw_ids.iter().filter_map(|&id| JobId::try_new(id).ok()).collect();
+                let mut seen = BTreeSet::new();
+                let all_unique = jobs.iter().all(|&id| seen.insert(id));
+                let res = SelectedBatch::try_new(jobs.clone());
+                if jobs.is_empty() {
+                    prop_assert_eq!(res, Err(SelectedBatchError::Empty));
+                } else if !all_unique {
+                    prop_assert!(matches!(res, Err(SelectedBatchError::DuplicateJobId(_))));
+                } else {
+                    prop_assert_eq!(res.as_ref().map(SelectedBatch::as_slice), Ok(jobs.as_slice()));
+                }
+            }
+
+            #[test]
+            fn rejects_counts_above_max_selected_batch(extra in 1usize..=8) {
+                let jobs: Vec<JobId> = (1u64..=(MAX_SELECTED_BATCH + extra) as u64)
+                    .filter_map(|id| JobId::try_new(id).ok())
+                    .collect();
+                prop_assert_eq!(
+                    SelectedBatch::try_new(jobs),
+                    Err(SelectedBatchError::TooMany {
+                        count: MAX_SELECTED_BATCH + extra,
+                        max: MAX_SELECTED_BATCH,
+                    })
+                );
+            }
+        }
+    }
+
+    mod unmatched_token_batch {
+        use std::collections::BTreeSet;
+
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn accepts_iff_non_empty_and_slot_unique(
+                indices in prop::collection::vec(0usize..=8, 0..=8),
+            ) {
+                if let Ok(eid) = EventId::try_new(1, 1) {
+                    let tokens: Vec<UnmatchedDataToken> = indices
+                        .iter()
+                        .map(|&token_index| UnmatchedDataToken {
+                            scope: ROOT_SCOPE_ID,
+                            place: PlaceId::const_new::<1>(),
+                            token_index,
+                            token: KernelToken::new(
+                                eid,
+                                ContextId::const_new::<1>(),
+                                GuardTag::const_new::<1>(),
+                            ),
+                        })
+                        .collect();
+                    let mut seen = BTreeSet::new();
+                    let all_unique =
+                        tokens.iter().all(|t| seen.insert((t.scope, t.place, t.token_index)));
+                    let res = UnmatchedTokenBatch::try_new(tokens.clone());
+                    if tokens.is_empty() {
+                        prop_assert_eq!(res, Err(UnmatchedTokenBatchError::Empty));
+                    } else if !all_unique {
+                        prop_assert!(matches!(res, Err(UnmatchedTokenBatchError::DuplicateToken(_))));
+                    } else {
+                        prop_assert_eq!(
+                            res.as_ref().map(UnmatchedTokenBatch::as_slice),
+                            Ok(tokens.as_slice())
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     mod session_disposition {
         use super::*;
@@ -1077,15 +1545,16 @@ mod proptests {
                         .zip(CreatedJobCount::try_new(queued).ok())
                         .and_then(|(a, q)| BlockedCounts::try_new(a, q).ok());
                     let disp = match variant {
-                        0 => SessionDisposition::Selected(vec![JobId::const_new::<1>()]),
+                        0 => SelectedBatch::try_new(vec![JobId::const_new::<1>()])
+                            .map_or(SessionDisposition::Waiting, SessionDisposition::Selected),
                         1 => match counts {
                             Some(c) => SessionDisposition::Blocked(c),
                             None => SessionDisposition::Waiting,
                         },
-                        2 => SessionDisposition::Stuck(
-                            EventId::try_new(1, 1)
-                                .ok()
-                                .map(|eid| UnmatchedDataToken {
+                        2 => EventId::try_new(1, 1)
+                            .ok()
+                            .and_then(|eid| {
+                                UnmatchedTokenBatch::try_new(vec![UnmatchedDataToken {
                                     scope: ROOT_SCOPE_ID,
                                     place: PlaceId::const_new::<1>(),
                                     token_index: 0,
@@ -1094,10 +1563,10 @@ mod proptests {
                                         ContextId::const_new::<1>(),
                                         GuardTag::const_new::<1>(),
                                     ),
-                                })
-                                .into_iter()
-                                .collect(),
-                        ),
+                                }])
+                                .ok()
+                            })
+                            .map_or(SessionDisposition::Waiting, SessionDisposition::Stuck),
                         _ => SessionDisposition::Waiting,
                     };
                     let expected = match &disp {
@@ -1224,7 +1693,12 @@ mod proptests {
                                 let mut ranked =
                                     rank_created_jobs(&created, &CapabilityPriorityRanker);
                                 ranked.truncate(expected_selected);
-                                assert_eq!(&out, &SessionDisposition::Selected(ranked));
+                                assert_eq!(
+                                    Ok(&out),
+                                    SelectedBatch::try_new(ranked)
+                                        .map(SessionDisposition::Selected)
+                                        .as_ref()
+                                );
                             }
                             out
                         } else {
@@ -1233,7 +1707,12 @@ mod proptests {
                             if expected_selected > 0 {
                                 let mut ranked = rank_created_jobs(&created, &CausalFifoRanker);
                                 ranked.truncate(expected_selected);
-                                assert_eq!(&out, &SessionDisposition::Selected(ranked));
+                                assert_eq!(
+                                    Ok(&out),
+                                    SelectedBatch::try_new(ranked)
+                                        .map(SessionDisposition::Selected)
+                                        .as_ref()
+                                );
                             }
                             out
                         };

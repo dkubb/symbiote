@@ -17,7 +17,8 @@ pub use crate::domain::{
     UnmatchedTokenState,
 };
 pub use crate::plan::{
-    SessionDisposition, plan_submissions, rank_created_jobs, verify_ranked_prefix,
+    MAX_SELECTED_BATCH, SelectedBatch, SelectedBatchError, SessionDisposition, UnmatchedTokenBatch,
+    UnmatchedTokenBatchError, plan_submissions, rank_created_jobs, verify_ranked_prefix,
 };
 pub use crate::policy::{CapabilityPriorityRanker, CausalFifoRanker, Ranker, SchedulerPolicy};
 pub use crate::proofs::{
