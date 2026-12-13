@@ -1,6 +1,11 @@
 //! `WorkerPort` implementation driving local `agy` and `codex` CLIs through [`ProcessRunner`].
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use symbiote_atlas::PatternId;
 use symbiote_kernel::{FailureKind, JobId};
@@ -9,10 +14,10 @@ use symbiote_runtime::{
     WorkerSessionSlot,
 };
 
-use crate::envelope::parse_provider_response;
+use crate::envelope::{parse_provider_response, provider_response_openai_strict_schema};
 use crate::provider::{
-    CliGatewayError, CliProviderConfig, CliProviderKind, PromptText, build_command_spec,
-    extract_cli_assistant_text,
+    CliArg, CliGatewayError, CliProviderConfig, CliProviderKind, PromptText,
+    build_command_spec_with_output_schema, extract_cli_assistant_text,
 };
 use crate::routing::{
     CapabilityTaskRouter, SyntheticOutcome, TaskRoute, UnroutedJobPolicy, render_routed_job_prompt,
@@ -388,9 +393,90 @@ impl FailureDiagnosticCache {
     }
 }
 
+static NEXT_CODEX_SCHEMA_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Exclusively created RAII JSON Schema file passed to `codex exec --output-schema`.
+///
+/// Allocates a fresh directory via atomic `fs::create_dir` and creates the
+/// schema file via `OpenOptions::create_new(true)` so pre-existing files are
+/// never overwritten or removed. Removes only its own file and directory on drop.
+#[derive(Debug)]
+struct CodexSchemaTempFile {
+    dir: PathBuf,
+    file: PathBuf,
+    arg: CliArg,
+}
+
+impl CodexSchemaTempFile {
+    fn create() -> io::Result<Self> {
+        let schema_json = provider_response_openai_strict_schema().to_string();
+        Self::create_in(&std::env::temp_dir(), &schema_json)
+    }
+
+    fn create_in(base: &Path, schema_json: &str) -> io::Result<Self> {
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let seq = NEXT_CODEX_SCHEMA_ID.fetch_add(1, AtomicOrdering::Relaxed);
+            let nanos =
+                SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |dur| dur.as_nanos());
+            let dir = base.join(format!("symbiote-codex-schema-{pid}-{seq}-{nanos}"));
+            match fs::create_dir(&dir) {
+                Ok(()) => {
+                    let file = dir.join("provider-response.schema.json");
+                    return Self::write_exclusive(dir, file, schema_json);
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "exhausted attempts to allocate exclusive codex output-schema temp directory",
+        ))
+    }
+
+    fn write_exclusive(dir: PathBuf, file: PathBuf, schema_json: &str) -> io::Result<Self> {
+        let write_result = (|| -> io::Result<CliArg> {
+            let mut handle = OpenOptions::new().write(true).create_new(true).open(&file)?;
+            handle.write_all(schema_json.as_bytes())?;
+            handle.flush()?;
+            let raw_path = file.to_str().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "codex output-schema temp path is not valid UTF-8",
+                )
+            })?;
+            CliArg::try_new(raw_path.to_owned())
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))
+        })();
+
+        match write_result {
+            Ok(arg) => Ok(Self { dir, file, arg }),
+            Err(err) => {
+                if err.kind() != io::ErrorKind::AlreadyExists {
+                    drop(fs::remove_file(&file));
+                }
+                drop(fs::remove_dir(&dir));
+                Err(err)
+            }
+        }
+    }
+
+    const fn arg(&self) -> &CliArg {
+        &self.arg
+    }
+}
+
+impl Drop for CodexSchemaTempFile {
+    fn drop(&mut self) {
+        drop(fs::remove_file(&self.file));
+        drop(fs::remove_dir(&self.dir));
+    }
+}
+
 enum PreparedCliJob {
     Synthetic(SyntheticOutcome),
-    Command(CommandSpec),
+    Command { spec: CommandSpec, schema_file: Option<CodexSchemaTempFile> },
 }
 
 fn prepare_cli_job(
@@ -417,11 +503,22 @@ fn prepare_cli_job(
         return Err(CliFailureDiagnostic::from_kind(CliFailureKind::PromptTooLarge, None));
     };
 
-    let mut spec = build_command_spec(config, &prompt);
+    let schema_file = match config.provider {
+        CliProviderKind::Codex => Some(CodexSchemaTempFile::create().map_err(|err| {
+            diagnostic_from_process_error(&ProcessError::IoFailed(err.to_string()))
+        })?),
+        CliProviderKind::Agy => None,
+    };
+
+    let mut spec = build_command_spec_with_output_schema(
+        config,
+        &prompt,
+        schema_file.as_ref().map(CodexSchemaTempFile::arg),
+    );
     if let Some(dir) = working_dir_override {
         spec.working_dir = Some(dir.clone());
     }
-    Ok(PreparedCliJob::Command(spec))
+    Ok(PreparedCliJob::Command { spec, schema_file })
 }
 
 fn synthetic_report(job_id: JobId, synthetic: &SyntheticOutcome) -> WorkerReport<String> {
@@ -605,17 +702,18 @@ impl<R> CliWorkerPort<R> {
 
 impl<R: ProcessRunner> CliWorkerPort<R> {
     fn execute_job(&mut self, job: &DispatchedJob<String>) -> WorkerReport<String> {
-        let spec = match prepare_cli_job(&self.config, &self.catalog_ids, &self.task_router, job) {
-            Ok(PreparedCliJob::Synthetic(outcome)) => {
-                return synthetic_report(job.job_id, &outcome);
-            }
-            Ok(PreparedCliJob::Command(spec)) => spec,
-            Err(diag) => {
-                let reason = diag.reason();
-                self.failure_diagnostics.record(job.job_id, diag);
-                return WorkerReport::Failed { job: job.job_id, reason };
-            }
-        };
+        let (spec, _schema_file) =
+            match prepare_cli_job(&self.config, &self.catalog_ids, &self.task_router, job) {
+                Ok(PreparedCliJob::Synthetic(outcome)) => {
+                    return synthetic_report(job.job_id, &outcome);
+                }
+                Ok(PreparedCliJob::Command { spec, schema_file }) => (spec, schema_file),
+                Err(diag) => {
+                    let reason = diag.reason();
+                    self.failure_diagnostics.record(job.job_id, diag);
+                    return WorkerReport::Failed { job: job.job_id, reason };
+                }
+            };
 
         let output = match self.runner.run(&spec) {
             Ok(output) => output,
@@ -727,7 +825,7 @@ struct CompletedCliJob {
 
 #[derive(Debug)]
 enum ProcessLifecycle<H> {
-    Live { handle: H, state: LiveProcessState },
+    Live { handle: H, state: LiveProcessState, _schema_file: Option<CodexSchemaTempFile> },
     Exited(Box<CompletedCliJob>),
 }
 
@@ -735,7 +833,7 @@ impl<H: SpawnedProcess> ProcessLifecycle<H> {
     fn poll_step(&mut self, job_id: JobId, provider: CliProviderKind) -> bool {
         let completed = match self {
             Self::Exited(_) => return true,
-            Self::Live { handle, state } => match state {
+            Self::Live { handle, state, .. } => match state {
                 LiveProcessState::Running => match handle.try_wait() {
                     Ok(Some(output)) => {
                         let (report, diagnostic) = translate_cli_output(provider, job_id, &output);
@@ -960,15 +1058,18 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
         let in_flight_job =
             match prepare_cli_job(&self.config, &self.catalog_ids, &self.task_router, &job) {
                 Ok(PreparedCliJob::Synthetic(outcome)) => InFlightCliJob::Synthetic(outcome),
-                Ok(PreparedCliJob::Command(spec)) => match self.spawner.spawn(&spec) {
-                    Ok(handle) => InFlightCliJob::Process(ProcessLifecycle::Live {
-                        handle,
-                        state: LiveProcessState::Running,
-                    }),
-                    Err(err) => {
-                        InFlightCliJob::ImmediateFailure(diagnostic_from_process_error(&err))
+                Ok(PreparedCliJob::Command { spec, schema_file }) => {
+                    match self.spawner.spawn(&spec) {
+                        Ok(handle) => InFlightCliJob::Process(ProcessLifecycle::Live {
+                            handle,
+                            state: LiveProcessState::Running,
+                            _schema_file: schema_file,
+                        }),
+                        Err(err) => {
+                            InFlightCliJob::ImmediateFailure(diagnostic_from_process_error(&err))
+                        }
                     }
-                },
+                }
                 Err(diag) => InFlightCliJob::ImmediateFailure(diag),
             };
 
@@ -983,7 +1084,7 @@ impl<S: ProcessSpawner> WorkerPort<String> for ConcurrentCliWorkerPort<S> {
         };
         if let InFlightCliJob::Process(lifecycle) = in_flight_job {
             match lifecycle {
-                ProcessLifecycle::Live { handle, state } => {
+                ProcessLifecycle::Live { handle, state, .. } => {
                     if handle.kill().is_err() {
                         *state = LiveProcessState::Stopping(StopReason::Cancelled);
                         return;
@@ -2730,6 +2831,166 @@ mod tests {
                 port.failure_diagnostic(job_id).map(CliFailureDiagnostic::class),
                 Some(CliFailureClass::PollFailed)
             );
+        }
+
+        #[test]
+        fn codex_sync_worker_writes_and_cleans_exclusive_output_schema() {
+            struct SchemaInspectingRunner {
+                observed_path: Arc<Mutex<Option<std::path::PathBuf>>>,
+                observed_schema: Arc<Mutex<Option<serde_json::Value>>>,
+            }
+
+            impl ProcessRunner for SchemaInspectingRunner {
+                fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                    let schema_path = spec
+                        .args
+                        .windows(2)
+                        .find_map(|pair| (pair[0] == "--output-schema").then(|| pair[1].clone()));
+                    if let Some(raw_path) = schema_path {
+                        let path = std::path::PathBuf::from(raw_path);
+                        if let Ok(text) = std::fs::read_to_string(&path)
+                            && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text)
+                            && let Ok(mut guard) = self.observed_schema.lock()
+                        {
+                            *guard = Some(parsed);
+                        }
+                        if let Ok(mut guard) = self.observed_path.lock() {
+                            *guard = Some(path);
+                        }
+                    }
+                    Ok(ProcessOutput {
+                        exit: ProcessExit::SUCCESS,
+                        stdout: r#"{"outcome":1,"context_delta":["schema-ok"],"expansion":null}"#
+                            .to_owned(),
+                        stderr: String::new(),
+                    })
+                }
+            }
+
+            let expected_schema = crate::envelope::provider_response_openai_strict_schema();
+            let sync_path = Arc::new(Mutex::new(None));
+            let sync_schema = Arc::new(Mutex::new(None));
+            let mut sync_port = CliWorkerPort::new(
+                CliProviderConfig::codex(),
+                SchemaInspectingRunner {
+                    observed_path: Arc::clone(&sync_path),
+                    observed_schema: Arc::clone(&sync_schema),
+                },
+                Vec::new(),
+            );
+            let job1 = make_job(JobId::const_new::<1>(), CapabilityId::const_new::<1>(), vec![]);
+            assert_eq!(sync_port.dispatch(job1), Ok(()));
+            assert_eq!(
+                sync_port.poll_report(),
+                Some(WorkerReport::Started { job: JobId::const_new::<1>() })
+            );
+            assert!(matches!(sync_port.poll_report(), Some(WorkerReport::Succeeded { .. })));
+            assert_eq!(sync_schema.lock().ok().and_then(|g| g.clone()), Some(expected_schema));
+            let captured_sync_path = sync_path.lock().ok().and_then(|g| g.clone());
+            assert!(captured_sync_path.is_some());
+            if let Some(path) = captured_sync_path {
+                assert!(!path.exists(), "sync temp schema file must be cleaned up");
+                assert!(
+                    path.parent().is_some_and(|dir| !dir.exists()),
+                    "sync temp schema directory must be cleaned up"
+                );
+            }
+        }
+
+        #[test]
+        fn codex_concurrent_worker_retains_output_schema_until_exit_and_never_clobbers() {
+            struct HoldingSchemaSpawner {
+                observed_path: Arc<Mutex<Option<std::path::PathBuf>>>,
+                ready: Arc<std::sync::atomic::AtomicBool>,
+            }
+            struct HoldingHandle {
+                ready: Arc<std::sync::atomic::AtomicBool>,
+            }
+            impl SpawnedProcess for HoldingHandle {
+                fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                    if self.ready.load(std::sync::atomic::Ordering::Acquire) {
+                        Ok(Some(ProcessOutput {
+                            exit: ProcessExit::SUCCESS,
+                            stdout:
+                                r#"{"outcome":1,"context_delta":["conc-schema"],"expansion":null}"#
+                                    .to_owned(),
+                            stderr: String::new(),
+                        }))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                fn kill(&mut self) -> Result<(), ProcessError> {
+                    Ok(())
+                }
+            }
+            impl ProcessSpawner for HoldingSchemaSpawner {
+                type Handle = HoldingHandle;
+                fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                    if let Some(raw) = spec
+                        .args
+                        .windows(2)
+                        .find_map(|pair| (pair[0] == "--output-schema").then(|| pair[1].clone()))
+                        && let Ok(mut guard) = self.observed_path.lock()
+                    {
+                        *guard = Some(std::path::PathBuf::from(raw));
+                    }
+                    Ok(HoldingHandle { ready: Arc::clone(&self.ready) })
+                }
+            }
+
+            let expected_schema = crate::envelope::provider_response_openai_strict_schema();
+            let conc_path = Arc::new(Mutex::new(None));
+            let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut conc_port = ConcurrentCliWorkerPort::new(
+                CliProviderConfig::codex(),
+                HoldingSchemaSpawner {
+                    observed_path: Arc::clone(&conc_path),
+                    ready: Arc::clone(&ready),
+                },
+                Vec::new(),
+            );
+            let job2 = make_job(JobId::const_new::<2>(), CapabilityId::const_new::<1>(), vec![]);
+            assert_eq!(conc_port.dispatch(job2), Ok(()));
+            assert_eq!(
+                conc_port.poll_report(),
+                Some(WorkerReport::Started { job: JobId::const_new::<2>() })
+            );
+            assert_eq!(conc_port.poll_report(), None);
+
+            let captured_conc_path = conc_path.lock().ok().and_then(|g| g.clone());
+            assert!(captured_conc_path.is_some());
+            if let Some(path) = captured_conc_path {
+                assert!(path.is_file());
+                let parsed = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+                assert_eq!(parsed, Some(expected_schema));
+
+                ready.store(true, std::sync::atomic::Ordering::Release);
+                assert!(matches!(conc_port.poll_report(), Some(WorkerReport::Succeeded { .. })));
+                assert!(!path.exists(), "concurrent temp schema file must be cleaned up");
+                assert!(
+                    path.parent().is_some_and(|dir| !dir.exists()),
+                    "concurrent temp schema directory must be cleaned up"
+                );
+            }
+
+            // Exclusive creation never overwrites or deletes a pre-existing file.
+            let collision_base = super::super::CodexSchemaTempFile::create();
+            assert!(collision_base.is_ok());
+            if let Ok(guard) = collision_base {
+                let existing_file = guard.file.clone();
+                let original = std::fs::read_to_string(&existing_file).ok();
+                let collision = super::super::CodexSchemaTempFile::write_exclusive(
+                    guard.dir.clone(),
+                    existing_file.clone(),
+                    "{\"clobber\":true}",
+                );
+                assert!(collision.is_err());
+                assert!(existing_file.is_file(), "pre-existing file must not be deleted");
+                assert_eq!(std::fs::read_to_string(&existing_file).ok(), original);
+            }
         }
 
         #[test]

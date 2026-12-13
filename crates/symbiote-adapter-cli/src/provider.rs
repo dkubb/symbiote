@@ -290,6 +290,10 @@ impl core::error::Error for CliGatewayError {}
 
 /// Build the exact non-interactive [`CommandSpec`] for `config` and `prompt`.
 ///
+/// Pure and deterministic: omits any filesystem-backed `--output-schema` file
+/// path. Use [`build_command_spec_with_output_schema`] when supplying an
+/// exclusively created JSON Schema file path for [`CliProviderKind::Codex`].
+///
 /// - For [`CliProviderKind::Agy`], uses `--sandbox --output-format json --mode plan`
 ///   under [`CliExecutionMode::ReadOnly`] or `--mode auto` under
 ///   [`CliExecutionMode::WorkspaceWrite`], attaches `--json-schema` carrying the
@@ -304,6 +308,23 @@ impl core::error::Error for CliGatewayError {}
 ///   `stdin` without shell or `ARG_MAX` limits.
 #[must_use]
 pub fn build_command_spec(config: &CliProviderConfig, prompt: &PromptText) -> CommandSpec {
+    build_command_spec_with_output_schema(config, prompt, None)
+}
+
+/// Build the exact non-interactive [`CommandSpec`] for `config` and `prompt`,
+/// attaching `--output-schema <FILE>` for [`CliProviderKind::Codex`] when
+/// `output_schema_path` is provided.
+///
+/// Pure and deterministic: never performs filesystem I/O. Callers that run
+/// `codex` (such as [`crate::CliWorkerPort`] and
+/// [`crate::ConcurrentCliWorkerPort`]) manage the RAII temporary schema file
+/// lifecycle around child execution and pass its validated path here.
+#[must_use]
+pub fn build_command_spec_with_output_schema(
+    config: &CliProviderConfig,
+    prompt: &PromptText,
+    output_schema_path: Option<&CliArg>,
+) -> CommandSpec {
     let (args, stdin) = match config.provider {
         CliProviderKind::Agy => {
             let mode_arg = match config.execution_mode {
@@ -326,10 +347,12 @@ pub fn build_command_spec(config: &CliProviderConfig, prompt: &PromptText) -> Co
                 CliExecutionMode::ReadOnly => "read-only",
                 CliExecutionMode::WorkspaceWrite => "workspace-write",
             };
+            let schema_flag =
+                output_schema_path.map(|path| ("--output-schema", path.as_str().to_owned()));
             (
                 CommandArgs::from_provider_parts(
                     ["exec", "--json", "--ephemeral", "--sandbox", sandbox_arg, "--color", "never"],
-                    None,
+                    schema_flag,
                     config.model.as_ref(),
                     &config.extra_args,
                     "-".to_owned(),
@@ -535,7 +558,7 @@ mod tests {
     use super::{
         CliArg, CliExecutionMode, CliGatewayError, CliProviderConfig, CliProviderKind,
         ExtraCliArgs, MAX_EXTRA_CLI_ARGS, ModelName, PromptText, build_command_spec,
-        extract_cli_assistant_text,
+        build_command_spec_with_output_schema, extract_cli_assistant_text,
     };
     use crate::runner::{ProgramName, WorkingDir};
 
@@ -949,6 +972,30 @@ mod tests {
                 let codex_spec = build_command_spec(&codex_cfg, &prompt);
                 assert_eq!(codex_spec.args.len(), 7 + 2 + MAX_EXTRA_CLI_ARGS + 1);
                 assert_eq!(codex_spec.stdin.as_str().len(), super::super::MAX_PROMPT_BYTES);
+
+                if let Ok(schema_path) = CliArg::from_str("/tmp/symbiote-schema.json") {
+                    let codex_with_schema = build_command_spec_with_output_schema(
+                        &codex_cfg,
+                        &prompt,
+                        Some(&schema_path),
+                    );
+                    assert_eq!(codex_with_schema.args.len(), 7 + 2 + 2 + MAX_EXTRA_CLI_ARGS + 1);
+                    assert_eq!(
+                        codex_with_schema.args.get(7).map(String::as_str),
+                        Some("--output-schema")
+                    );
+                    assert_eq!(
+                        codex_with_schema.args.get(8).map(String::as_str),
+                        Some("/tmp/symbiote-schema.json")
+                    );
+                    // Agy continues using inline --json-schema regardless of output_schema_path.
+                    let agy_with_schema = build_command_spec_with_output_schema(
+                        &agy_cfg,
+                        &prompt,
+                        Some(&schema_path),
+                    );
+                    assert_eq!(agy_with_schema, agy_spec);
+                }
             });
             assert_eq!(checked, Some(()));
         }

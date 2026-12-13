@@ -228,6 +228,11 @@ fn acli_02_coordinator_drives_codex_session_with_inline_workflow_splice() {
             assert_eq!(spec.program.as_str(), "codex");
             assert_eq!(spec.args.first().map(String::as_str), Some("exec"));
             assert!(spec.args.iter().any(|arg| arg == "--json"));
+            assert!(
+                spec.args
+                    .windows(2)
+                    .any(|pair| pair[0] == "--output-schema" && !pair[1].is_empty())
+            );
             assert_eq!(spec.args.last().map(String::as_str), Some("-"));
             assert!(spec.stdin.contains("CapabilityId:"));
         }

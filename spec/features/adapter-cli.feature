@@ -21,7 +21,7 @@ Feature: Local CLI provider adapter for agy and codex
       Given a Coordinator wired with CliWorkerPort for codex over FakeProcessRunner
       When FakeProcessRunner returns a codex JSONL stream proposing a validated InlineWorkflow followed by a completion JSONL stream
       Then Coordinator validates the inline WorkflowNet through the Anti-Corruption Layer and admits the Splice
-      And every recorded CommandSpec invokes codex exec with JSONL flags and instruction text on stdin
+      And every recorded CommandSpec invokes codex exec with JSONL flags, --output-schema, and instruction text on stdin
       And the final tick returns Completed with the accumulated Context
 
   Rule: CliWorkerPort fails malformed provider outputs closed with ValidationRejected

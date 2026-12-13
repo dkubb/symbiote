@@ -19,7 +19,7 @@ pub use crate::envelope::{
 pub use crate::provider::{
     CliArg, CliExecutionMode, CliGatewayError, CliProviderConfig, CliProviderKind, ExtraCliArgs,
     ExtraCliArgsError, MAX_EXTRA_CLI_ARGS, ModelName, PromptText, build_command_spec,
-    extract_cli_assistant_text,
+    build_command_spec_with_output_schema, extract_cli_assistant_text,
 };
 pub use crate::routing::{
     CapabilityTaskRouter, CliTaskRoute, MAX_TASK_ROUTES, SyntheticOutcome, TaskRoute,
