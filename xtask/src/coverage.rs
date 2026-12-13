@@ -90,10 +90,20 @@ struct CommandSpec {
     envs: Vec<(OsString, OsString)>,
 }
 
+#[cfg(test)]
 fn build_command_specs(toolchain: &str) -> (CommandSpec, CommandSpec, CommandSpec) {
-    let envs = vec![(OsString::from("RUSTUP_TOOLCHAIN"), OsString::from(toolchain))];
+    build_command_specs_with(OsStr::new("cargo"), toolchain, &[])
+}
+
+fn build_command_specs_with(
+    cargo_program: &OsStr,
+    toolchain: &str,
+    extra_envs: &[(OsString, OsString)],
+) -> (CommandSpec, CommandSpec, CommandSpec) {
+    let mut envs = vec![(OsString::from("RUSTUP_TOOLCHAIN"), OsString::from(toolchain))];
+    envs.extend(extra_envs.iter().cloned());
     let clean = CommandSpec {
-        program: OsString::from("cargo"),
+        program: cargo_program.to_os_string(),
         args: vec![
             OsString::from("llvm-cov"),
             OsString::from("clean"),
@@ -102,7 +112,7 @@ fn build_command_specs(toolchain: &str) -> (CommandSpec, CommandSpec, CommandSpe
         envs: envs.clone(),
     };
     let test_run = CommandSpec {
-        program: OsString::from("cargo"),
+        program: cargo_program.to_os_string(),
         args: vec![
             OsString::from("llvm-cov"),
             OsString::from("--workspace"),
@@ -113,7 +123,7 @@ fn build_command_specs(toolchain: &str) -> (CommandSpec, CommandSpec, CommandSpe
         envs: envs.clone(),
     };
     let report = CommandSpec {
-        program: OsString::from("cargo"),
+        program: cargo_program.to_os_string(),
         args: vec![
             OsString::from("llvm-cov"),
             OsString::from("report"),
@@ -183,11 +193,31 @@ fn run_command_stdout(repo_root: &Path, spec: &CommandSpec) -> Result<String, St
 /// zero instrumented items (including zero branches), or any axis has missed
 /// coverage in strict mode.
 pub fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
-    let mode = parse_mode(extra_args)?;
     let env_override = env::var_os(COVERAGE_TOOLCHAIN_ENV);
-    let toolchain = resolve_coverage_toolchain(env_override.as_deref())?;
+    let mut stdout = std::io::stdout();
+    run_with_cargo(
+        repo_root,
+        extra_args,
+        env_override.as_deref(),
+        OsStr::new("cargo"),
+        &[],
+        &mut stdout,
+    )
+}
 
-    let (clean_spec, test_spec, report_spec) = build_command_specs(&toolchain);
+fn run_with_cargo(
+    repo_root: &Path,
+    extra_args: &[String],
+    toolchain_override: Option<&OsStr>,
+    cargo_program: &OsStr,
+    extra_envs: &[(OsString, OsString)],
+    out: &mut impl std::io::Write,
+) -> Result<(), String> {
+    let mode = parse_mode(extra_args)?;
+    let toolchain = resolve_coverage_toolchain(toolchain_override)?;
+
+    let (clean_spec, test_spec, report_spec) =
+        build_command_specs_with(cargo_program, &toolchain, extra_envs);
 
     // Clean stale `.profraw` and workspace coverage artifacts so line-number shifts
     // never skew coverage totals.
@@ -196,7 +226,8 @@ pub fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
 
     let json = run_command_stdout(repo_root, &report_spec)?;
     let totals = parse_llvm_cov_totals(&json)?;
-    print!("{}", format_report(totals, mode, &toolchain));
+    out.write_all(format_report(totals, mode, &toolchain).as_bytes())
+        .map_err(|err| format!("failed to write coverage report: {err}"))?;
     evaluate_gate(totals, mode)
 }
 
