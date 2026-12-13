@@ -11,6 +11,10 @@ use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::str::FromStr as _;
+
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use syn::ext::IdentExt as _;
 
 /// Supported `cargo xtask` subcommands.
 #[verin::closed_set]
@@ -678,59 +682,355 @@ fn check_tcb_manifest(repo_root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenScope {
+    TopLevel,
+    TraitBody,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrevToken {
+    Dot,
+    FnKw,
+    Other,
+}
+
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForbiddenVerifierDirective {
+    #[verin(wire = "external")]
+    External,
+    #[verin(wire = "external_body")]
+    ExternalBody,
+    #[verin(wire = "external_derive")]
+    ExternalDerive,
+    #[verin(wire = "external_fn_specification")]
+    ExternalFnSpecification,
+    #[verin(wire = "external_type_specification")]
+    ExternalTypeSpecification,
+    #[verin(wire = "external_trait_specification")]
+    ExternalTraitSpecification,
+    #[verin(wire = "external_trait_extension")]
+    ExternalTraitExtension,
+    #[verin(wire = "assume_termination")]
+    AssumeTermination,
+    #[verin(wire = "exec_allows_no_decreases_clause")]
+    ExecAllowsNoDecreasesClause,
+    #[verin(wire = "exec_spec_unverified")]
+    ExecSpecUnverified,
+}
+
 fn check_rust_hygiene(repo_root: &Path) -> Result<(), String> {
-    for root in ["crates", "apps"] {
+    let mut violations = Vec::new();
+    for root in ["crates", "apps", "xtask"] {
         let mut files = Vec::new();
         collect_files(&repo_root.join(root), &mut files)?;
+        files.sort();
         for file in files {
             if file.extension().and_then(|e| e.to_str()) != Some("rs") {
                 continue;
             }
             let content = fs::read_to_string(&file)
                 .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
-            if let Some(pattern) = find_forbidden_rust_pattern(&content) {
-                return Err(format!("forbidden pattern `{pattern}` found in `{}`", file.display()));
+            match find_rust_hygiene_violations(&content) {
+                Ok(file_violations) => {
+                    for msg in file_violations {
+                        violations.push(format!("{}: {msg}", file.display()));
+                    }
+                }
+                Err(err) => {
+                    violations.push(format!("{}: {err}", file.display()));
+                }
             }
         }
+    }
+    if !violations.is_empty() {
+        return Err(format!("Rust AST hygiene violations:\n  {}", violations.join("\n  ")));
     }
     Ok(())
 }
 
-fn find_forbidden_rust_pattern(content: &str) -> Option<&'static str> {
-    const ALWAYS_FORBIDDEN: &[&str] = &[
-        "#[coverage(off)]",
-        "assume_",
-        "exec_spec_unverified",
-        "inline_air_stmt",
-        "#[verifier::external_body]",
-        "pervasive::admit(",
-        "pervasive::assume(",
-    ];
+fn find_rust_hygiene_violations(source: &str) -> Result<Vec<String>, String> {
+    let stream =
+        TokenStream::from_str(source).map_err(|err| format!("failed to lex Rust source: {err}"))?;
+    let _parsed = syn::parse2::<syn::File>(stream.clone())
+        .map_err(|err| format!("failed to parse Rust AST: {err}"))?;
 
-    for &pattern in ALWAYS_FORBIDDEN {
-        if content.contains(pattern) {
-            return Some(pattern);
-        }
-    }
-
-    ["admit(", "assume("].into_iter().find(|&call| contains_free_verus_call(content, call))
+    let mut violations = Vec::new();
+    scan_code_tokens(stream, TokenScope::TopLevel, &mut violations);
+    Ok(violations)
 }
 
-fn contains_free_verus_call(content: &str, call: &str) -> bool {
-    let bytes = content.as_bytes();
-    for (idx, _) in content.match_indices(call) {
-        let prefix = content[..idx].trim_end();
-        // Skip method calls (`.admit(`), qualified non-pervasive paths (`EventLog::admit(`),
-        // definitions (`fn admit(`), or identifiers ending with `admit` (`re_admit(`).
-        if idx > 0 && is_ident_char(bytes[idx - 1]) {
-            continue;
+fn unraw_ident(ident: &proc_macro2::Ident) -> String {
+    ident.unraw().to_string()
+}
+
+fn scan_attr_tokens(stream: TokenStream, violations: &mut Vec<String>) {
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    let mut rest = tokens.as_slice();
+    while let [first, after @ ..] = rest {
+        match first {
+            TokenTree::Ident(id) => {
+                let name = unraw_ident(id);
+                let line = id.span().start().line;
+                match name.as_str() {
+                    "coverage" => {
+                        violations
+                            .push(format!("line {line}: forbidden `coverage(...)` attribute"));
+                        rest = after;
+                    }
+                    "verifier" => match after {
+                        [
+                            TokenTree::Punct(p1),
+                            TokenTree::Punct(p2),
+                            TokenTree::Ident(dir),
+                            tail @ ..,
+                        ] if p1.as_char() == ':' && p2.as_char() == ':' => {
+                            let dir_name = unraw_ident(dir);
+                            if ForbiddenVerifierDirective::parse(&dir_name).is_ok() {
+                                violations.push(format!(
+                                    "line {line}: forbidden Verus directive `verifier::{dir_name}`"
+                                ));
+                            }
+                            rest = tail;
+                        }
+                        [TokenTree::Group(group), tail @ ..] => {
+                            for inner in group.stream() {
+                                if let TokenTree::Ident(dir) = inner {
+                                    let dir_name = unraw_ident(&dir);
+                                    if ForbiddenVerifierDirective::parse(&dir_name).is_ok() {
+                                        let dir_line = dir.span().start().line;
+                                        violations.push(format!(
+                                            "line {dir_line}: forbidden Verus directive `verifier::{dir_name}`"
+                                        ));
+                                    }
+                                }
+                            }
+                            rest = tail;
+                        }
+                        _ => rest = after,
+                    },
+                    _ => rest = after,
+                }
+            }
+            TokenTree::Group(group) => {
+                scan_attr_tokens(group.stream(), violations);
+                rest = after;
+            }
+            _ => rest = after,
         }
-        if prefix.ends_with('.') || prefix.ends_with("::") || prefix.ends_with("fn") {
-            continue;
+    }
+}
+
+fn split_trait_header_and_body(
+    after_trait: &[TokenTree],
+) -> Option<(&[TokenTree], &proc_macro2::Group, &[TokenTree])> {
+    if !matches!(after_trait.first(), Some(TokenTree::Ident(_))) {
+        return None;
+    }
+    let mut angle_depth: usize = 0;
+    let mut prev_dash = false;
+    for (idx, tok) in after_trait.iter().enumerate().skip(1) {
+        match tok {
+            TokenTree::Punct(p) if p.as_char() == '<' => {
+                angle_depth += 1;
+                prev_dash = false;
+            }
+            TokenTree::Punct(p) if p.as_char() == '>' => {
+                if !prev_dash {
+                    angle_depth = angle_depth.saturating_sub(1);
+                }
+                prev_dash = false;
+            }
+            TokenTree::Punct(p) if p.as_char() == ';' => return None,
+            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace && angle_depth == 0 => {
+                return Some((&after_trait[..idx], g, &after_trait[idx + 1..]));
+            }
+            TokenTree::Punct(p) => prev_dash = p.as_char() == '-',
+            _ => prev_dash = false,
         }
-        return true;
+    }
+    None
+}
+
+fn token_continues_spec_decl(next: Option<&TokenTree>) -> bool {
+    match next {
+        Some(TokenTree::Punct(p)) => matches!(
+            p.as_char(),
+            ';' | ','
+                | ':'
+                | '.'
+                | '@'
+                | '?'
+                | '+'
+                | '-'
+                | '*'
+                | '/'
+                | '%'
+                | '&'
+                | '|'
+                | '^'
+                | '='
+                | '!'
+                | '<'
+                | '>'
+        ),
+        Some(TokenTree::Group(_)) => true,
+        Some(TokenTree::Ident(next_id)) => matches!(
+            unraw_ident(next_id).as_str(),
+            "recommends"
+                | "decreases"
+                | "when"
+                | "via"
+                | "where"
+                | "requires"
+                | "ensures"
+                | "returns"
+                | "default_ensures"
+                | "opens_invariants"
+                | "no_unwind"
+                | "else"
+                | "is"
+                | "matches"
+                | "as"
+                | "by"
+                | "with"
+                | "atomic"
+        ),
+        _ => false,
+    }
+}
+
+fn has_bodiless_spec_fn(after_spec: &[TokenTree]) -> bool {
+    let tail = match after_spec {
+        [TokenTree::Ident(next), rest @ ..] if unraw_ident(next) == "fn" => rest,
+        [TokenTree::Group(g), TokenTree::Ident(next), rest @ ..]
+            if g.delimiter() == Delimiter::Parenthesis && unraw_ident(next) == "fn" =>
+        {
+            rest
+        }
+        _ => return false,
+    };
+    for (idx, tok) in tail.iter().enumerate() {
+        match tok {
+            TokenTree::Punct(p) if p.as_char() == ';' => return true,
+            TokenTree::Group(g)
+                if g.delimiter() == Delimiter::Brace
+                    && !token_continues_spec_decl(tail.get(idx + 1)) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
     }
     false
+}
+
+fn check_forbidden_ident_token(
+    id: &proc_macro2::Ident,
+    after: &[TokenTree],
+    prev: PrevToken,
+    scope: TokenScope,
+    violations: &mut Vec<String>,
+) {
+    let name = unraw_ident(id);
+    let line = id.span().start().line;
+    match name.as_str() {
+        "admit" if !matches!(prev, PrevToken::Dot | PrevToken::FnKw) => {
+            violations.push(format!("line {line}: forbidden Verus soundness escape `admit`"));
+        }
+        "assume" | "uninterp" | "fndecl" | "inline_air_stmt" => {
+            violations.push(format!("line {line}: forbidden Verus soundness escape `{name}`"));
+        }
+        "verus_verify" => {
+            violations
+                .push(format!("line {line}: forbidden Verus attribute or import `verus_verify`"));
+        }
+        "exec_spec_unverified" => {
+            violations
+                .push(format!("line {line}: forbidden Verus TCB bypass `exec_spec_unverified`"));
+        }
+        "axiom" => {
+            if let Some(TokenTree::Ident(next)) = after.first() {
+                let next_name = unraw_ident(next);
+                if matches!(next_name.as_str(), "fn" | "proof" | "spec" | "broadcast") {
+                    violations.push(format!(
+                        "line {line}: forbidden Verus soundness escape `axiom {next_name}`"
+                    ));
+                }
+            }
+        }
+        "spec" if scope == TokenScope::TopLevel => {
+            if has_bodiless_spec_fn(after) {
+                violations.push(format!("line {line}: forbidden bodiless non-trait `spec fn`"));
+            }
+        }
+        other if other.starts_with("assume_") => {
+            violations.push(format!("line {line}: forbidden Verus soundness escape `{other}`"));
+        }
+        _ => {}
+    }
+}
+
+fn scan_code_tokens(stream: TokenStream, scope: TokenScope, violations: &mut Vec<String>) {
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    let mut rest = tokens.as_slice();
+    let mut prev = PrevToken::Other;
+
+    while let [first, after @ ..] = rest {
+        match rest {
+            [TokenTree::Punct(p), TokenTree::Group(group), tail @ ..]
+                if p.as_char() == '#' && group.delimiter() == Delimiter::Bracket =>
+            {
+                scan_attr_tokens(group.stream(), violations);
+                scan_code_tokens(group.stream(), TokenScope::TopLevel, violations);
+                rest = tail;
+                prev = PrevToken::Other;
+                continue;
+            }
+            [TokenTree::Punct(p), TokenTree::Punct(bang), TokenTree::Group(group), tail @ ..]
+                if p.as_char() == '#'
+                    && bang.as_char() == '!'
+                    && group.delimiter() == Delimiter::Bracket =>
+            {
+                scan_attr_tokens(group.stream(), violations);
+                scan_code_tokens(group.stream(), TokenScope::TopLevel, violations);
+                rest = tail;
+                prev = PrevToken::Other;
+                continue;
+            }
+            _ => {}
+        }
+
+        match first {
+            TokenTree::Ident(id) => {
+                let raw_ident = id.to_string();
+                if raw_ident == "trait"
+                    && let Some((header, body, tail)) = split_trait_header_and_body(after)
+                {
+                    let header_stream: TokenStream = header.iter().cloned().collect();
+                    scan_code_tokens(header_stream, TokenScope::TopLevel, violations);
+                    scan_code_tokens(body.stream(), TokenScope::TraitBody, violations);
+                    rest = tail;
+                    prev = PrevToken::Other;
+                    continue;
+                }
+                check_forbidden_ident_token(id, after, prev, scope, violations);
+                prev = if raw_ident == "fn" { PrevToken::FnKw } else { PrevToken::Other };
+            }
+            TokenTree::Punct(p) => {
+                prev = if p.as_char() == '.' { PrevToken::Dot } else { PrevToken::Other };
+            }
+            TokenTree::Group(group) => {
+                scan_code_tokens(group.stream(), TokenScope::TopLevel, violations);
+                prev = PrevToken::Other;
+            }
+            TokenTree::Literal(_) => {
+                prev = PrevToken::Other;
+            }
+        }
+        rest = after;
+    }
 }
 
 fn strip_toml_comment(line: &str) -> &str {
@@ -1225,12 +1525,12 @@ fn run_verus_for_features(
 mod tests {
     use super::{
         CovCounts, ISOLATED_LIB_CHECK_FEATURES, TaskCommand, UNIFIED_CHECK_FEATURES,
-        aggregate_dst_coverage_by_crate, check_no_python, collect_isolated_manifest_features,
-        collect_manifest_feature_flags, contains_identifier_word,
-        discover_isolated_lib_feature_checks, discover_isolated_schemars_test_packages,
-        discover_unified_check_features, find_forbidden_rust_pattern,
-        find_forbidden_tier0_manifest_dep, has_manifest_feature, has_python_shebang,
-        parse_package_name, plan_test_invocations, resolve_repo_root,
+        aggregate_dst_coverage_by_crate, check_no_python, check_rust_hygiene,
+        collect_isolated_manifest_features, collect_manifest_feature_flags,
+        contains_identifier_word, discover_isolated_lib_feature_checks,
+        discover_isolated_schemars_test_packages, discover_unified_check_features,
+        find_forbidden_tier0_manifest_dep, find_rust_hygiene_violations, has_manifest_feature,
+        has_python_shebang, parse_package_name, plan_test_invocations, resolve_repo_root,
     };
 
     #[test]
@@ -1331,16 +1631,163 @@ TOTAL                                         600                70    88.33%   
     }
 
     #[test]
-    fn hygiene_catches_verus_escapes_without_blocking_event_log_admit() {
-        assert_eq!(find_forbidden_rust_pattern("proof { admit(); }"), Some("admit("));
-        assert_eq!(find_forbidden_rust_pattern("proof { assume(x > 0); }"), Some("assume("));
-        assert_eq!(
-            find_forbidden_rust_pattern("proof { vstd::pervasive::admit(); }"),
-            Some("pervasive::admit(")
-        );
-        assert_eq!(find_forbidden_rust_pattern("pub fn admit(&mut self) {}"), None);
-        assert_eq!(find_forbidden_rust_pattern("let r = log.admit(p, check);"), None);
-        assert_eq!(find_forbidden_rust_pattern("EventLog::admit(&mut log, p)"), None);
+    fn hygiene_catches_verus_escapes_without_blocking_event_log_admit() -> Result<(), String> {
+        let clean = r#"
+            // proof { admit(); assume(false); #[coverage(off)] }
+            const FIXTURE: &str = "vstd::prelude::admit(); #[verifier::external_body] #![coverage(off)]";
+            pub struct EventLog;
+            impl EventLog {
+                pub fn admit(&mut self) {}
+            }
+            pub fn call_method(log: &mut EventLog) {
+                log.admit();
+            }
+            verus! {
+                pub trait HasSpec {
+                    spec fn ok_trait_decl(&self) -> int;
+                }
+                impl EventLog {
+                    #[verifier::type_invariant]
+                    closed spec fn inv(self) -> bool { true }
+                }
+            }
+        "#;
+        assert_eq!(find_rust_hygiene_violations(clean)?, Vec::<String>::new());
+
+        let forbidden_cases = [
+            ("free admit", "verus! { proof fn p() { admit(); } }", "`admit`"),
+            ("spaced admit", "verus! { proof fn p() { admit (); } }", "`admit`"),
+            ("raw admit", "verus! { proof fn p() { r#admit(); } }", "`admit`"),
+            (
+                "vstd prelude admit",
+                "verus! { proof fn p() { vstd::prelude::admit(); } }",
+                "`admit`",
+            ),
+            (
+                "vstd pervasive admit",
+                "verus! { proof fn p() { vstd::pervasive::admit(); } }",
+                "`admit`",
+            ),
+            ("aliased admit import", "use vstd::prelude::admit as trust;", "`admit`"),
+            ("free assume", "verus! { proof fn p() { assume(true); } }", "`assume`"),
+            (
+                "verus_builtin assume",
+                "verus! { proof fn p() { verus_builtin::assume(true); } }",
+                "`assume`",
+            ),
+            (
+                "assume_specification",
+                "verus! { assume_specification[core::mem::drop](); }",
+                "`assume_specification`",
+            ),
+            ("assume_new", "verus! { proof fn p() { assume_new(); } }", "`assume_new`"),
+            ("assume_ wildcard", "verus! { proof fn p() { assume_magic(); } }", "`assume_magic`"),
+            ("uninterp", "verus! { uninterp spec fn f() -> int; }", "`uninterp`"),
+            ("fndecl", "verus! { fndecl!(fn f() -> int); }", "`fndecl`"),
+            ("verus_verify", "use vstd::verus_verify;", "`verus_verify`"),
+            (
+                "exec_spec_unverified",
+                "verus! { exec_spec_unverified! { fn f() {} } }",
+                "`exec_spec_unverified`",
+            ),
+            ("inline_air_stmt", "verus! { inline_air_stmt!(); }", "`inline_air_stmt`"),
+            ("axiom fn", "verus! { axiom fn bad(); }", "`axiom fn`"),
+            ("axiom proof fn", "verus! { axiom proof fn bad(); }", "`axiom proof`"),
+            (
+                "bodiless non-trait spec fn",
+                "verus! { pub spec fn uninterpreted() -> int; }",
+                "bodiless non-trait `spec fn`",
+            ),
+            ("verifier external", "#[verifier::external] fn f() {}", "`verifier::external`"),
+            (
+                "verifier external_body",
+                "verus! { #[verifier::external_body] fn f() {} }",
+                "`verifier::external_body`",
+            ),
+            (
+                "legacy verifier(external_body)",
+                "#[verifier(external_body)] fn f() {}",
+                "`verifier::external_body`",
+            ),
+            (
+                "verifier external_fn_specification",
+                "#[verifier::external_fn_specification] fn f() {}",
+                "`verifier::external_fn_specification`",
+            ),
+            (
+                "verifier external_type_specification",
+                "#[verifier::external_type_specification] struct S;",
+                "`verifier::external_type_specification`",
+            ),
+            (
+                "cfg_attr verifier external_body",
+                "#[cfg_attr(verus_keep_ghost, verifier::external_body)] fn f() {}",
+                "`verifier::external_body`",
+            ),
+        ];
+
+        for (label, snippet, expected_needle) in forbidden_cases {
+            let violations = find_rust_hygiene_violations(snippet)?;
+            assert!(
+                violations.iter().any(|v| v.contains(expected_needle)),
+                "case `{label}` expected violation containing {expected_needle}, got: {violations:?}"
+            );
+        }
+
+        assert!(find_rust_hygiene_violations("fn broken(").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn hygiene_catches_coverage_attributes_and_scans_xtask_root() -> Result<(), String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                drop(std::fs::remove_dir_all(&self.0));
+            }
+        }
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        for (label, snippet) in [
+            ("outer coverage(off)", "#[coverage(off)] fn f() {}"),
+            ("inner coverage(off)", "#![coverage(off)]\nfn f() {}"),
+            ("core coverage(off)", "#[core::coverage(off)] fn f() {}"),
+            (
+                "cfg_attr outer coverage(off)",
+                "#[cfg_attr(coverage_nightly, coverage(off))] fn f() {}",
+            ),
+            ("cfg_attr inner coverage(off)", "#![cfg_attr(all(), core::coverage(off))]\nfn f() {}"),
+            ("macro body coverage(off)", "verus! { #[coverage(off)] fn f() {} }"),
+        ] {
+            let violations = find_rust_hygiene_violations(snippet)?;
+            assert!(
+                violations.iter().any(|v| v.contains("`coverage(...)`")),
+                "case `{label}` expected coverage violation, got: {violations:?}"
+            );
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "symbiote-xtask-hygiene-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(root.join("xtask/src")).map_err(|e| e.to_string())?;
+        let _guard = Guard(root.clone());
+
+        std::fs::write(
+            root.join("xtask/src/fixture.rs"),
+            "const TEST_STR: &str = \"#[coverage(off)] admit();\";\n",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(check_rust_hygiene(&root), Ok(()));
+
+        std::fs::write(root.join("xtask/src/escape.rs"), "#![coverage(off)]\nfn f() {}\n")
+            .map_err(|e| e.to_string())?;
+        let err = check_rust_hygiene(&root);
+        assert!(err.as_ref().is_err_and(|m| m.contains("coverage(...)")));
+        Ok(())
     }
 
     #[test]
