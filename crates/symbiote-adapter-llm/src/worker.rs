@@ -728,21 +728,61 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
 
         let exchange =
             match build_open_responses_http_request(&self.config, &self.catalog_ids, &job) {
-                Ok(request) => match self.spawner.spawn_post_json(&request) {
-                    Ok(handle) => {
-                        let deadline = self.clock.now().saturating_add_millis(
-                            u64::from(self.config.timeout_secs.into_inner()) * 1_000,
-                        );
-                        LiveExchange { handle, state: LiveExchangeState::Running, deadline }
+                Ok(mut request) => {
+                    let effective_timeout = effective_http_timeout(
+                        self.config.timeout_secs,
+                        self.spawner.max_timeout_secs(),
+                    );
+                    let (budget_ms, live_deadline) = if let Some(deadline_epoch) =
+                        job.deadline_epoch_ms
+                    {
+                        let now_epoch = self.clock.now_epoch_millis();
+                        if now_epoch.has_reached(deadline_epoch) {
+                            self.reports.push_back(WorkerReport::Failed {
+                                job: job.job_id,
+                                reason: FailureKind::TimedOut,
+                            });
+                            return Ok(());
+                        }
+                        let remaining_ms = deadline_epoch
+                            .as_millis()
+                            .saturating_sub(now_epoch.as_millis())
+                            .min(http_timeout_ms(effective_timeout));
+                        request.timeout_secs =
+                            http_timeout_secs_for_remaining_ms(remaining_ms, effective_timeout);
+                        let live_deadline = self.clock.now().saturating_add_millis(remaining_ms);
+                        (Some(remaining_ms), live_deadline)
+                    } else {
+                        request.timeout_secs = effective_timeout;
+                        (
+                            None,
+                            self.clock
+                                .now()
+                                .saturating_add_millis(http_timeout_ms(effective_timeout)),
+                        )
+                    };
+
+                    let spawn_result = match budget_ms {
+                        Some(remaining_ms) => {
+                            self.spawner.spawn_post_json_with_budget(&request, remaining_ms)
+                        }
+                        None => self.spawner.spawn_post_json(&request),
+                    };
+                    match spawn_result {
+                        Ok(handle) => LiveExchange {
+                            handle,
+                            state: LiveExchangeState::Running,
+                            deadline: live_deadline,
+                        },
+                        Err(err) => {
+                            self.reports.push_back(WorkerReport::Failed {
+                                job: job.job_id,
+                                reason: map_transport_error(&err),
+                            });
+                            return Ok(());
+                        }
                     }
-                    Err(err) => {
-                        self.reports.push_back(WorkerReport::Failed {
-                            job: job.job_id,
-                            reason: map_transport_error(&err),
-                        });
-                        return Ok(());
-                    }
-                },
+                }
                 Err(reason) => {
                     self.reports.push_back(WorkerReport::Failed { job: job.job_id, reason });
                     return Ok(());
@@ -866,11 +906,9 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
     }
 
     fn next_job_deadline(&self, _target: JobDeadlineTarget) -> Option<EpochMillis> {
-        Some(
-            self.clock
-                .now_epoch_millis()
-                .saturating_add_millis(u64::from(self.config.timeout_secs.into_inner()) * 1_000),
-        )
+        let effective =
+            effective_http_timeout(self.config.timeout_secs, self.spawner.max_timeout_secs());
+        Some(self.clock.now_epoch_millis().saturating_add_millis(http_timeout_ms(effective)))
     }
 
     fn current_epoch_millis(&self) -> Option<EpochMillis> {
@@ -2601,6 +2639,118 @@ mod tests {
                     Some(WorkerReport::Failed { job: jb, reason: FailureKind::TimedOut })
                 );
                 assert_eq!(cancels_b.load(AtomicOrdering::Acquire), 1);
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn concurrent_port_enforces_propagated_deadline_across_persistence_and_spawn_lag() {
+            use symbiote_runtime::{EpochMillis, JobDeadlineTarget};
+
+            struct SlowHttpHandle {
+                response: Option<HttpResponse>,
+            }
+
+            impl SpawnedHttpRequest for SlowHttpHandle {
+                fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+                    Ok(self.response.take())
+                }
+
+                fn cancel(&mut self) -> Result<(), TransportError> {
+                    Ok(())
+                }
+            }
+
+            struct LaggyBudgetHttpSpawner {
+                cap: TimeoutSecs,
+                clock: Arc<ManualClock>,
+                spawn_lag_ms: u64,
+                observed: Vec<(TimeoutSecs, u64)>,
+            }
+
+            impl HttpTransportSpawner for LaggyBudgetHttpSpawner {
+                type Handle = SlowHttpHandle;
+
+                fn max_timeout_secs(&self) -> Option<TimeoutSecs> {
+                    Some(self.cap)
+                }
+
+                fn spawn_post_json(
+                    &mut self,
+                    _request: &HttpRequest,
+                ) -> Result<Self::Handle, TransportError> {
+                    let _ = self.clock.advance_millis(self.spawn_lag_ms);
+                    Ok(SlowHttpHandle {
+                        response: Some(HttpResponse {
+                            status_code: HttpStatusCode::OK,
+                            body: completed_envelope(r#"{"outcome":1,"context_delta":["late"]}"#),
+                        }),
+                    })
+                }
+
+                fn spawn_post_json_with_budget(
+                    &mut self,
+                    request: &HttpRequest,
+                    budget_ms: u64,
+                ) -> Result<Self::Handle, TransportError> {
+                    self.observed.push((request.timeout_secs, budget_ms));
+                    self.spawn_post_json(request)
+                }
+            }
+
+            let checked = sample_config(false).map(|mut cfg| {
+                let origin = EpochMillis::from_millis(1_700_000_000_000);
+                let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
+                cfg.timeout_secs = TimeoutSecs::const_new::<10>();
+                let cap = TimeoutSecs::const_new::<1>();
+                let spawner = LaggyBudgetHttpSpawner {
+                    cap,
+                    clock: Arc::clone(&clock),
+                    spawn_lag_ms: 100,
+                    observed: Vec::new(),
+                };
+                let mut port = ConcurrentOpenResponsesWorkerPort::with_clock(
+                    cfg,
+                    spawner,
+                    Arc::clone(&clock),
+                    Vec::new(),
+                );
+
+                let target = JobDeadlineTarget {
+                    scope: ROOT_SCOPE_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    capability: CapabilityId::const_new::<1>(),
+                };
+                let durable_deadline = port.next_job_deadline(target);
+                assert_eq!(durable_deadline, Some(origin.saturating_add_millis(1_000)));
+
+                // Persistence lag 800 ms + spawn lag 100 ms; live deadline stays at 1_000 ms.
+                let _ = clock.advance_millis(800);
+                let j1 = JobId::const_new::<1>();
+                let mut job1 = make_job(j1, CapabilityId::const_new::<1>(), vec!["seed"]);
+                job1.deadline_epoch_ms = durable_deadline;
+                assert_eq!(port.dispatch(job1), Ok(()));
+                assert_eq!(port.spawner().observed, vec![(cap, 200)]);
+                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j1 }));
+
+                let _ = clock.advance_millis(200);
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Failed { job: j1, reason: FailureKind::TimedOut })
+                );
+                assert_eq!(port.in_flight_count(), 0);
+
+                // Pre-expired job fails TimedOut immediately without spawning.
+                let j2 = JobId::const_new::<2>();
+                let mut job2 = make_job(j2, CapabilityId::const_new::<1>(), vec!["expired"]);
+                job2.deadline_epoch_ms = durable_deadline;
+                assert_eq!(port.dispatch(job2), Ok(()));
+                assert_eq!(port.spawner().observed.len(), 1);
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Failed { job: j2, reason: FailureKind::TimedOut })
+                );
+                assert_eq!(port.in_flight_count(), 0);
             });
             assert_eq!(checked, Some(()));
         }
