@@ -5597,31 +5597,60 @@ impl CfgExpr {
             Self::All(items) | Self::Any(items) => items.iter().find_map(Self::first_atom),
         }
     }
+}
 
-    fn is_satisfiable(&self) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Satisfiability {
+    Sat,
+    Unsat,
+    Indeterminate,
+}
+
+impl CfgExpr {
+    fn satisfiability(&self) -> Satisfiability {
         let mut budget = 256usize;
-        Self::is_satisfiable_dpll(&self.clone().simplify(), &mut budget)
+        Self::satisfiability_dpll(&self.clone().simplify(), &mut budget)
     }
 
-    fn is_satisfiable_dpll(expr: &Self, budget: &mut usize) -> bool {
+    fn satisfiability_dpll(expr: &Self, budget: &mut usize) -> Satisfiability {
         match expr {
-            Self::True => return true,
-            Self::False => return false,
+            Self::True => return Satisfiability::Sat,
+            Self::False => return Satisfiability::Unsat,
             _ => {}
         }
         if let Some((atom, val)) = expr.first_unit_literal() {
             let next = expr.substitute(&atom, val);
-            return Self::is_satisfiable_dpll(&next, budget);
+            return Self::satisfiability_dpll(&next, budget);
         }
         let Some(atom) = expr.first_atom() else {
-            return true;
+            return Satisfiability::Sat;
         };
         if *budget == 0 {
-            return true;
+            return Satisfiability::Indeterminate;
         }
         *budget -= 1;
-        Self::is_satisfiable_dpll(&expr.substitute(&atom, true), budget)
-            || Self::is_satisfiable_dpll(&expr.substitute(&atom, false), budget)
+        match Self::satisfiability_dpll(&expr.substitute(&atom, true), budget) {
+            Satisfiability::Sat => Satisfiability::Sat,
+            Satisfiability::Unsat => {
+                Self::satisfiability_dpll(&expr.substitute(&atom, false), budget)
+            }
+            Satisfiability::Indeterminate => {
+                match Self::satisfiability_dpll(&expr.substitute(&atom, false), budget) {
+                    Satisfiability::Sat => Satisfiability::Sat,
+                    Satisfiability::Unsat | Satisfiability::Indeterminate => {
+                        Satisfiability::Indeterminate
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_definitely_satisfiable(&self) -> bool {
+        self.satisfiability() == Satisfiability::Sat
+    }
+
+    fn is_possibly_satisfiable(&self) -> bool {
+        self.satisfiability() != Satisfiability::Unsat
     }
 }
 
@@ -5737,7 +5766,12 @@ fn attrs_cfg_expr(attrs: &[syn::Attribute]) -> CfgExpr {
 
 fn conjoin_attrs_cfg(inherited: &CfgExpr, attrs: &[syn::Attribute]) -> Option<CfgExpr> {
     let combined = CfgExpr::and(inherited.clone(), attrs_cfg_expr(attrs));
-    combined.is_satisfiable().then_some(combined)
+    combined.is_possibly_satisfiable().then_some(combined)
+}
+
+fn conjoin_attrs_cfg_strict(inherited: &CfgExpr, attrs: &[syn::Attribute]) -> Option<CfgExpr> {
+    let combined = CfgExpr::and(inherited.clone(), attrs_cfg_expr(attrs));
+    combined.is_definitely_satisfiable().then_some(combined)
 }
 
 fn has_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
@@ -5942,7 +5976,7 @@ fn collect_mod_path_candidates_from_meta(
     source_file: &Path,
     out: &mut Vec<(CfgExpr, String)>,
 ) -> Result<(), String> {
-    if !inherited_cfg.is_satisfiable() {
+    if !inherited_cfg.is_possibly_satisfiable() {
         return Ok(());
     }
     let segs: Vec<String> =
@@ -5965,7 +5999,7 @@ fn collect_mod_path_candidates_from_meta(
         && let Some((pred, metas)) = parse_cfg_attr_args(list.tokens.clone())
     {
         let combined = CfgExpr::and(inherited_cfg.clone(), pred);
-        if combined.is_satisfiable() {
+        if combined.is_possibly_satisfiable() {
             for nested in &metas {
                 collect_mod_path_candidates_from_meta(nested, &combined, source_file, out)?;
             }
@@ -5997,7 +6031,7 @@ fn resolve_out_of_line_mod_files_all(
     let mut resolved: Vec<(PathBuf, bool, CfgExpr)> = Vec::new();
     let mut index_by_key: BTreeMap<(PathBuf, bool), usize> = BTreeMap::new();
     let mut push_if_file = |candidate: PathBuf, is_path_attr: bool, cfg: CfgExpr| {
-        if cfg.is_satisfiable() && candidate.is_file() {
+        if cfg.is_possibly_satisfiable() && candidate.is_file() {
             let canonical = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
             if let Some(&idx) = index_by_key.get(&(canonical.clone(), is_path_attr)) {
                 resolved[idx].2 = CfgExpr::or(resolved[idx].2.clone(), cfg);
@@ -6012,7 +6046,7 @@ fn resolve_out_of_line_mod_files_all(
         push_if_file(path_attr_dir.join(rel), true, branch_cfg.clone());
         default_cfg = CfgExpr::and(default_cfg, branch_cfg.clone().negate());
     }
-    if default_cfg.is_satisfiable() {
+    if default_cfg.is_possibly_satisfiable() {
         let name = unraw_ident(&item_mod.ident);
         let direct = submod_dir.join(format!("{name}.rs"));
         if direct.is_file() {
@@ -6046,7 +6080,7 @@ fn resolve_inline_mod_dirs(
         }
         default_cfg = CfgExpr::and(default_cfg, branch_cfg.clone().negate());
     }
-    if default_cfg.is_satisfiable() {
+    if default_cfg.is_possibly_satisfiable() {
         let default_dir = submod_dir.join(unraw_ident(&item_mod.ident));
         if let Some(existing) =
             dirs.iter_mut().find(|(existing_dir, _)| *existing_dir == default_dir)
@@ -6141,7 +6175,7 @@ fn meta_has_macro_use(meta: &syn::Meta, inherited_cfg: &CfgExpr) -> bool {
         && let Some((pred, metas)) = parse_cfg_attr_args(list.tokens.clone())
     {
         let combined = CfgExpr::and(inherited_cfg.clone(), pred);
-        if combined.is_satisfiable() {
+        if combined.is_possibly_satisfiable() {
             return metas.iter().any(|nested| meta_has_macro_use(nested, &combined));
         }
     }
@@ -7259,7 +7293,7 @@ fn collect_sim_impls_in_file(
             .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
         let parsed = syn::parse_file(&content)
             .map_err(|err| format!("failed to parse `{}`: {err}", file.display()))?;
-        let Some(file_cfg) = conjoin_attrs_cfg(inherited_cfg, &parsed.attrs) else {
+        let Some(file_cfg) = conjoin_attrs_cfg_strict(inherited_cfg, &parsed.attrs) else {
             return Ok(());
         };
         let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
@@ -7313,7 +7347,7 @@ fn collect_sim_impls_in_items(
     implemented: &mut BTreeSet<(String, String)>,
 ) -> Result<(), String> {
     for item in items {
-        let Some(item_cfg) = conjoin_attrs_cfg(inherited_cfg, item_attrs(item)) else {
+        let Some(item_cfg) = conjoin_attrs_cfg_strict(inherited_cfg, item_attrs(item)) else {
             continue;
         };
         match item {
@@ -7327,66 +7361,19 @@ fn collect_sim_impls_in_items(
                 }
             }
             syn::Item::Mod(item_mod) => {
-                if let Some((_, mod_items)) = &item_mod.content {
-                    for (inner_dir, branch_cfg) in resolve_inline_mod_dirs(
-                        item_mod,
-                        path_attr_dir,
-                        submod_dir,
-                        source_file,
-                        &item_cfg,
-                    )? {
-                        let mut child_scope = ImportScope::from_items(
-                            "symbiote_sim",
-                            Some(scope),
-                            false,
-                            &branch_cfg,
-                            mod_items,
-                        );
-                        let mut include_cycle = BTreeSet::new();
-                        child_scope.absorb_included_items(
-                            sim_dir,
-                            source_file,
-                            file_dir,
-                            Some(scope),
-                            &branch_cfg,
-                            mod_items,
-                            &mut include_cycle,
-                            None,
-                        )?;
-                        collect_sim_impls_in_items(
-                            sim_dir,
-                            source_file,
-                            file_dir,
-                            &inner_dir,
-                            &inner_dir,
-                            &branch_cfg,
-                            mod_items,
-                            &child_scope,
-                            expected_port_paths,
-                            active_stack,
-                            implemented,
-                        )?;
-                    }
-                } else {
-                    for (mod_file, is_path_attr, branch_cfg) in resolve_out_of_line_mod_files_all(
-                        item_mod,
-                        path_attr_dir,
-                        submod_dir,
-                        source_file,
-                        &item_cfg,
-                    )? {
-                        collect_sim_impls_in_file(
-                            sim_dir,
-                            &mod_file,
-                            is_path_attr,
-                            Some(scope),
-                            &branch_cfg,
-                            expected_port_paths,
-                            active_stack,
-                            implemented,
-                        )?;
-                    }
-                }
+                collect_sim_impls_in_mod(
+                    sim_dir,
+                    source_file,
+                    file_dir,
+                    path_attr_dir,
+                    submod_dir,
+                    &item_cfg,
+                    item_mod,
+                    scope,
+                    expected_port_paths,
+                    active_stack,
+                    implemented,
+                )?;
             }
             syn::Item::Macro(item_macro) => {
                 if let Some(inc_file) = resolve_include_macro_file_strict(
@@ -7416,6 +7403,83 @@ fn collect_sim_impls_in_items(
 
 #[expect(
     clippy::too_many_arguments,
+    reason = "module-tree traversal threads explicit file/module directories, cfg, scope, and cycle-guard state"
+)]
+fn collect_sim_impls_in_mod(
+    sim_dir: &Path,
+    source_file: &Path,
+    file_dir: &Path,
+    path_attr_dir: &Path,
+    submod_dir: &Path,
+    item_cfg: &CfgExpr,
+    item_mod: &syn::ItemMod,
+    scope: &ImportScope,
+    expected_port_paths: &BTreeMap<Vec<String>, (String, String)>,
+    active_stack: &mut BTreeSet<PathBuf>,
+    implemented: &mut BTreeSet<(String, String)>,
+) -> Result<(), String> {
+    if let Some((_, mod_items)) = &item_mod.content {
+        for (inner_dir, branch_cfg) in
+            resolve_inline_mod_dirs(item_mod, path_attr_dir, submod_dir, source_file, item_cfg)?
+        {
+            if !branch_cfg.is_definitely_satisfiable() {
+                continue;
+            }
+            let mut child_scope =
+                ImportScope::from_items("symbiote_sim", Some(scope), false, &branch_cfg, mod_items);
+            let mut include_cycle = BTreeSet::new();
+            child_scope.absorb_included_items(
+                sim_dir,
+                source_file,
+                file_dir,
+                Some(scope),
+                &branch_cfg,
+                mod_items,
+                &mut include_cycle,
+                None,
+            )?;
+            collect_sim_impls_in_items(
+                sim_dir,
+                source_file,
+                file_dir,
+                &inner_dir,
+                &inner_dir,
+                &branch_cfg,
+                mod_items,
+                &child_scope,
+                expected_port_paths,
+                active_stack,
+                implemented,
+            )?;
+        }
+    } else {
+        for (mod_file, is_path_attr, branch_cfg) in resolve_out_of_line_mod_files_all(
+            item_mod,
+            path_attr_dir,
+            submod_dir,
+            source_file,
+            item_cfg,
+        )? {
+            if !branch_cfg.is_definitely_satisfiable() {
+                continue;
+            }
+            collect_sim_impls_in_file(
+                sim_dir,
+                &mod_file,
+                is_path_attr,
+                Some(scope),
+                &branch_cfg,
+                expected_port_paths,
+                active_stack,
+                implemented,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
     reason = "included-file traversal threads module dirs, cfg, shared scope, and cycle-guard state"
 )]
 fn collect_sim_impls_in_included_file(
@@ -7438,7 +7502,7 @@ fn collect_sim_impls_in_included_file(
             .map_err(|err| format!("failed to read `{}`: {err}", inc_file.display()))?;
         let parsed = syn::parse_file(&content)
             .map_err(|err| format!("failed to parse `{}`: {err}", inc_file.display()))?;
-        let Some(inc_cfg) = conjoin_attrs_cfg(inherited_cfg, &parsed.attrs) else {
+        let Some(inc_cfg) = conjoin_attrs_cfg_strict(inherited_cfg, &parsed.attrs) else {
             return Ok(());
         };
         let inc_dir = inc_file.parent().unwrap_or_else(|| Path::new(""));
@@ -7872,7 +7936,7 @@ fn collect_derived_trait_api_from_meta(
         && let Some((pred, metas)) = parse_cfg_attr_args(list.tokens.clone())
     {
         let combined = CfgExpr::and(inherited_cfg.clone(), pred);
-        if combined.is_satisfiable() {
+        if combined.is_possibly_satisfiable() {
             for nested in &metas {
                 collect_derived_trait_api_from_meta(
                     nested,
@@ -13465,6 +13529,53 @@ runs:
         let extra_tokens: proc_macro2::TokenStream =
             "false, extra".parse().map_err(|err| format!("failed to lex test tokens: {err}"))?;
         assert_eq!(super::parse_cfg_expr_tokens(extra_tokens), None);
+
+        Ok(())
+    }
+
+    #[test]
+    fn dpll_budget_exhaustion_returns_indeterminate_and_blocks_sim_parity() -> Result<(), String> {
+        // Eight independent `any(aN, bN)` clauses followed by four contradictory `(c, d)` clauses
+        // exhaust the 256-split DPLL budget and must return `Indeterminate` (never `Sat`).
+        let hard_cfg = concat!(
+            "all(",
+            "any(a0, b0), any(a1, b1), any(a2, b2), any(a3, b3), ",
+            "any(a4, b4), any(a5, b5), any(a6, b6), any(a7, b7), ",
+            "any(c, d), any(c, not(d)), any(not(c), d), any(not(c), not(d))",
+            ")"
+        );
+        let tokens: proc_macro2::TokenStream =
+            hard_cfg.parse().map_err(|err| format!("failed to lex hard cfg predicate: {err}"))?;
+        let parsed = super::parse_cfg_expr_tokens(tokens)
+            .ok_or_else(|| "expected hard cfg predicate to parse".to_owned())?;
+        assert_eq!(parsed.satisfiability(), super::Satisfiability::Indeterminate);
+        assert!(!parsed.is_definitely_satisfiable());
+        assert!(parsed.is_possibly_satisfiable());
+
+        let dir = TempDir::new("dpll-indeterminate-parity")?;
+        dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+        dir.write("crates/demo-rt/src/lib.rs", "pub trait ClockPort {}\n")?;
+        dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            &format!("struct Sim;\n#[cfg({hard_cfg})]\nimpl demo_rt::ClockPort for Sim {{}}\n"),
+        )?;
+        let manifest = [super::PublicTraitManifestEntry {
+            crate_name: "demo-rt",
+            trait_name: "ClockPort",
+            kind: super::PublicTraitKind::Port,
+        }];
+        let err = super::check_port_parity_with(&dir.path, &manifest)
+            .err()
+            .ok_or_else(|| "expected indeterminate cfg impl not to credit parity".to_owned())?;
+        assert!(err.contains("demo-rt::ClockPort"), "unexpected error: {err}");
+
+        // A genuinely satisfiable cfg impl still credits simulator parity.
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            "struct Sim;\n#[cfg(all(feature = \"a\", not(feature = \"b\")))]\nimpl demo_rt::ClockPort for Sim {}\n",
+        )?;
+        assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
 
         Ok(())
     }
