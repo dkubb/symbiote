@@ -24,6 +24,12 @@ use symbiote_runtime::{ClockPort, MonotonicInstant, SystemClock};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{Seq, View};
 
+use crate::cgroup::CgroupV2Root;
+#[cfg(target_os = "linux")]
+use crate::cgroup::{
+    CgroupProcsState, CgroupV2Leaf, OsCgroupV2Fs, is_os_cgroup_v2_root_ready,
+    prepare_os_cgroup_leaf,
+};
 use crate::env_policy::ChildEnvPolicy;
 
 /// Default per-job wall-clock timeout in seconds for local CLI processes (`300`).
@@ -920,10 +926,16 @@ impl Default for SessionEscapeStatus {
 }
 
 /// Closed classification of the mechanical proof basis that confirmed a child
-/// process and its managed process group are no longer running.
+/// process and its managed process subtree or process group are no longer
+/// running.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TerminationProofBasis {
+    /// Linux delegated cgroup v2 `cgroup.kill` ran, `<leaf>/cgroup.procs` was
+    /// confirmed empty, the leaf directory was removed, and the leader was
+    /// reaped.
+    #[verin(wire = "cgroup_v2_empty")]
+    CgroupV2Empty,
     /// Direct child leader was reaped while process-group inspection confirmed
     /// zero live members remained.
     #[verin(wire = "leader_and_group_reaped")]
@@ -1201,61 +1213,165 @@ verin::verus! {
     impl TerminationProofBasis {
         /// Spec predicate for [`Self::is_os_group_proof`].
         pub open spec fn spec_is_os_group_proof(self) -> bool {
-            self == TerminationProofBasis::LeaderAndGroupReaped
+            self == TerminationProofBasis::CgroupV2Empty
+                || self == TerminationProofBasis::LeaderAndGroupReaped
                 || self == TerminationProofBasis::LeaderReapedGroupAbsent
         }
 
-        /// Return `true` when termination was proved at the OS process-group
-        /// boundary rather than only via a threaded or synthetic wrapper.
+        /// Spec predicate for [`Self::is_full_tree_containment_proof`].
+        pub open spec fn spec_is_full_tree_containment_proof(self) -> bool {
+            self == TerminationProofBasis::CgroupV2Empty
+        }
+
+        /// Return `true` when termination was proved at the OS process-group or
+        /// delegated cgroup v2 boundary rather than only via a threaded or
+        /// synthetic wrapper.
         #[inline]
         #[must_use]
         pub const fn is_os_group_proof(self) -> (out: bool)
             ensures
                 out == self.spec_is_os_group_proof(),
         {
-            matches!(self, Self::LeaderAndGroupReaped | Self::LeaderReapedGroupAbsent)
+            matches!(
+                self,
+                Self::CgroupV2Empty | Self::LeaderAndGroupReaped | Self::LeaderReapedGroupAbsent
+            )
+        }
+
+        /// Return `true` if and only if termination was proved by an empty
+        /// Linux delegated cgroup v2 leaf (`cgroup.kill` + empty `cgroup.procs`).
+        #[inline]
+        #[must_use]
+        pub const fn is_full_tree_containment_proof(self) -> (out: bool)
+            ensures
+                out == self.spec_is_full_tree_containment_proof(),
+        {
+            matches!(self, Self::CgroupV2Empty)
         }
     }
 
-    /// Sealed witness proving a child process and its managed process group
+    /// Sealed witness proving a child process and its managed containment scope
     /// reached confirmed termination.
     ///
     /// Fields are private and constructors are crate-sealed so no caller can
     /// fabricate a confirmed stop outcome without executing a verified reap or
-    /// termination-confirmation path.
+    /// termination-confirmation path. A Verus type invariant enforces that
+    /// [`ContainmentTier::ProcessGroupOnly`] can never carry
+    /// [`SessionEscapeStatus::Contained`].
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct ConfirmedTermination {
         basis: TerminationProofBasis,
+        containment_tier: ContainmentTier,
+        escape_status: SessionEscapeStatus,
     }
 
     impl ConfirmedTermination {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            self.containment_tier.spec_permits_escape_status(self.escape_status)
+                && (self.basis == TerminationProofBasis::CgroupV2Empty
+                    ==> self.containment_tier == ContainmentTier::FullContainment)
+        }
+
         /// Spec accessor for the proof basis recorded inside this witness.
         pub closed spec fn spec_basis(self) -> TerminationProofBasis {
             self.basis
         }
 
-        /// Mint a witness after both process-group stop confirmation and leader
-        /// reaping succeeded.
+        /// Spec accessor for the [`ContainmentTier`] recorded inside this witness.
+        pub closed spec fn spec_containment_tier(self) -> ContainmentTier {
+            self.containment_tier
+        }
+
+        /// Spec accessor for the [`SessionEscapeStatus`] recorded inside this witness.
+        pub closed spec fn spec_escape_status(self) -> SessionEscapeStatus {
+            self.escape_status
+        }
+
+        /// Mint a witness after Linux delegated cgroup v2 `cgroup.kill`, empty
+        /// `cgroup.procs` confirmation, leaf removal, and leader reaping all
+        /// succeeded.
         #[inline]
         #[must_use]
-        pub(crate) const fn from_reaped_group() -> (out: Self)
+        pub(crate) const fn from_cgroup_v2_reaped() -> (out: Self)
             ensures
-                out.spec_basis() == TerminationProofBasis::LeaderAndGroupReaped,
+                out.spec_basis() == TerminationProofBasis::CgroupV2Empty,
                 out.spec_basis().spec_is_os_group_proof(),
+                out.spec_basis().spec_is_full_tree_containment_proof(),
+                out.spec_containment_tier() == ContainmentTier::FullContainment,
+                out.spec_escape_status() == SessionEscapeStatus::Contained,
         {
-            Self { basis: TerminationProofBasis::LeaderAndGroupReaped }
+            Self {
+                basis: TerminationProofBasis::CgroupV2Empty,
+                containment_tier: ContainmentTier::FullContainment,
+                escape_status: SessionEscapeStatus::Contained,
+            }
+        }
+
+        /// Mint a witness after both containment stop confirmation and leader
+        /// reaping succeeded, normalizing `(tier, observed)` fail-closed so
+        /// [`ContainmentTier::ProcessGroupOnly`] never claims
+        /// [`SessionEscapeStatus::Contained`].
+        #[inline]
+        #[must_use]
+        pub(crate) const fn from_reaped_group(
+            tier: ContainmentTier,
+            observed: SessionEscapeStatus,
+        ) -> (out: Self)
+            ensures
+                out.spec_basis().spec_is_os_group_proof(),
+                out.spec_containment_tier().spec_permits_escape_status(out.spec_escape_status()),
+                tier == ContainmentTier::ProcessGroupOnly ==> (
+                    out.spec_basis() == TerminationProofBasis::LeaderAndGroupReaped
+                        && out.spec_containment_tier() == ContainmentTier::ProcessGroupOnly
+                        && !out.spec_escape_status().spec_is_contained()
+                ),
+                (tier == ContainmentTier::FullContainment
+                    && observed == SessionEscapeStatus::Contained) ==> (
+                    out.spec_basis() == TerminationProofBasis::CgroupV2Empty
+                        && out.spec_containment_tier() == ContainmentTier::FullContainment
+                        && out.spec_escape_status() == SessionEscapeStatus::Contained
+                ),
+        {
+            let (effective_tier, effective_escape) = tier.resolve_escape_status(observed);
+            match effective_tier {
+                ContainmentTier::FullContainment => Self {
+                    basis: TerminationProofBasis::CgroupV2Empty,
+                    containment_tier: effective_tier,
+                    escape_status: effective_escape,
+                },
+                ContainmentTier::ProcessGroupOnly => Self {
+                    basis: TerminationProofBasis::LeaderAndGroupReaped,
+                    containment_tier: effective_tier,
+                    escape_status: effective_escape,
+                },
+            }
         }
 
         /// Mint a witness after leader reaping and post-reap group-absence
-        /// confirmation succeeded under restricted process visibility.
+        /// confirmation succeeded under restricted process visibility,
+        /// failing closed on `(tier, observed)`.
         #[inline]
         #[must_use]
-        pub(crate) const fn from_reaped_group_absent() -> (out: Self)
+        pub(crate) const fn from_reaped_group_absent(
+            tier: ContainmentTier,
+            observed: SessionEscapeStatus,
+        ) -> (out: Self)
             ensures
                 out.spec_basis() == TerminationProofBasis::LeaderReapedGroupAbsent,
                 out.spec_basis().spec_is_os_group_proof(),
+                out.spec_containment_tier().spec_permits_escape_status(out.spec_escape_status()),
+                tier == ContainmentTier::ProcessGroupOnly ==> (
+                    out.spec_containment_tier() == ContainmentTier::ProcessGroupOnly
+                        && !out.spec_escape_status().spec_is_contained()
+                ),
         {
-            Self { basis: TerminationProofBasis::LeaderReapedGroupAbsent }
+            let (effective_tier, effective_escape) = tier.resolve_escape_status(observed);
+            Self {
+                basis: TerminationProofBasis::LeaderReapedGroupAbsent,
+                containment_tier: effective_tier,
+                escape_status: effective_escape,
+            }
         }
 
         /// Mint a witness after a background worker thread exited cleanly with
@@ -1266,20 +1382,34 @@ verin::verus! {
             ensures
                 out.spec_basis() == TerminationProofBasis::ThreadedWorkerExited,
                 !out.spec_basis().spec_is_os_group_proof(),
+                out.spec_containment_tier() == ContainmentTier::ProcessGroupOnly,
+                out.spec_escape_status() == SessionEscapeStatus::UnverifiedProcessGroupOnly,
         {
-            Self { basis: TerminationProofBasis::ThreadedWorkerExited }
+            Self {
+                basis: TerminationProofBasis::ThreadedWorkerExited,
+                containment_tier: ContainmentTier::ProcessGroupOnly,
+                escape_status: SessionEscapeStatus::UnverifiedProcessGroupOnly,
+            }
         }
 
         /// Mint a witness when a [`SpawnedProcess`] handle returned completed
-        /// [`ProcessOutput`] from [`SpawnedProcess::try_wait`].
+        /// [`ProcessOutput`] carrying `tier` from [`SpawnedProcess::try_wait`].
         #[inline]
         #[must_use]
-        pub(crate) const fn from_output_reaped() -> (out: Self)
+        pub(crate) const fn from_output_reaped(tier: ContainmentTier) -> (out: Self)
             ensures
                 out.spec_basis() == TerminationProofBasis::OutputReaped,
                 !out.spec_basis().spec_is_os_group_proof(),
+                out.spec_containment_tier() == tier,
+                out.spec_containment_tier().spec_permits_escape_status(out.spec_escape_status()),
         {
-            Self { basis: TerminationProofBasis::OutputReaped }
+            let escape_status = match tier {
+                ContainmentTier::FullContainment => SessionEscapeStatus::Contained,
+                ContainmentTier::ProcessGroupOnly => {
+                    SessionEscapeStatus::UnverifiedProcessGroupOnly
+                }
+            };
+            Self { basis: TerminationProofBasis::OutputReaped, containment_tier: tier, escape_status }
         }
 
         /// Return the mechanical [`TerminationProofBasis`] that minted this witness.
@@ -1292,8 +1422,38 @@ verin::verus! {
             self.basis
         }
 
-        /// Return `true` when this witness was minted by an OS process-group
-        /// reaping or post-reap absence proof.
+        /// Return the [`ContainmentTier`] established by this witness.
+        #[inline]
+        #[must_use]
+        pub fn containment_tier(self) -> (out: ContainmentTier)
+            ensures
+                out == self.spec_containment_tier(),
+                out.spec_permits_escape_status(self.spec_escape_status()),
+        {
+            proof {
+                vstd::prelude::use_type_invariant(&self);
+            }
+            self.containment_tier
+        }
+
+        /// Return the [`SessionEscapeStatus`] established by this witness.
+        #[inline]
+        #[must_use]
+        pub fn escape_status(self) -> (out: SessionEscapeStatus)
+            ensures
+                out == self.spec_escape_status(),
+                self.spec_containment_tier().spec_permits_escape_status(out),
+                self.spec_containment_tier() == ContainmentTier::ProcessGroupOnly
+                    ==> !out.spec_is_contained(),
+        {
+            proof {
+                vstd::prelude::use_type_invariant(&self);
+            }
+            self.escape_status
+        }
+
+        /// Return `true` when this witness was minted by an OS cgroup v2 or
+        /// process-group reaping or post-reap absence proof.
         #[inline]
         #[must_use]
         pub const fn is_os_group_confirmed(self) -> (out: bool)
@@ -1302,22 +1462,63 @@ verin::verus! {
         {
             self.basis.is_os_group_proof()
         }
+
+        /// Return `true` if and only if this witness guarantees full-tree
+        /// containment (including `setsid()` descendants).
+        #[inline]
+        #[must_use]
+        pub fn guarantees_full_tree_containment(self) -> (out: bool)
+            ensures
+                out == self.spec_containment_tier().spec_guarantees_full_tree_containment(),
+                out <==> self.spec_escape_status().spec_is_contained(),
+        {
+            proof {
+                vstd::prelude::use_type_invariant(&self);
+            }
+            self.containment_tier.guarantees_full_tree_containment()
+        }
     }
 
-    /// Formal proof that both OS reaping proof bases are classified as
-    /// OS-group-confirmed while threaded and synthetic output bases are not.
+    /// Formal proof that OS containment proof bases are classified as
+    /// OS-confirmed while threaded and synthetic output bases are not, and
+    /// only [`TerminationProofBasis::CgroupV2Empty`] proves full-tree
+    /// containment.
     pub proof fn lemma_os_group_witnesses_are_confirmed()
         ensures
+            TerminationProofBasis::CgroupV2Empty.spec_is_os_group_proof(),
+            TerminationProofBasis::CgroupV2Empty.spec_is_full_tree_containment_proof(),
             TerminationProofBasis::LeaderAndGroupReaped.spec_is_os_group_proof(),
+            !TerminationProofBasis::LeaderAndGroupReaped.spec_is_full_tree_containment_proof(),
             TerminationProofBasis::LeaderReapedGroupAbsent.spec_is_os_group_proof(),
+            !TerminationProofBasis::LeaderReapedGroupAbsent.spec_is_full_tree_containment_proof(),
             !TerminationProofBasis::ThreadedWorkerExited.spec_is_os_group_proof(),
+            !TerminationProofBasis::ThreadedWorkerExited.spec_is_full_tree_containment_proof(),
             !TerminationProofBasis::OutputReaped.spec_is_os_group_proof(),
+            !TerminationProofBasis::OutputReaped.spec_is_full_tree_containment_proof(),
     {
+    }
+
+    /// Formal proof that every [`ConfirmedTermination`] witness satisfies the
+    /// containment-honesty invariant: [`ContainmentTier::ProcessGroupOnly`]
+    /// never carries [`SessionEscapeStatus::Contained`], and
+    /// [`SessionEscapeStatus::Contained`] implies
+    /// [`ContainmentTier::FullContainment`].
+    pub proof fn lemma_confirmed_termination_honesty(tracked witness: &ConfirmedTermination)
+        ensures
+            witness.spec_containment_tier().spec_permits_escape_status(witness.spec_escape_status()),
+            witness.spec_containment_tier().spec_is_process_group_only()
+                ==> !witness.spec_escape_status().spec_is_contained(),
+            witness.spec_escape_status().spec_is_contained()
+                ==> witness.spec_containment_tier().spec_guarantees_full_tree_containment(),
+            witness.spec_basis().spec_is_full_tree_containment_proof()
+                ==> witness.spec_containment_tier().spec_guarantees_full_tree_containment(),
+    {
+        vstd::prelude::use_type_invariant(witness);
     }
 }
 
-/// Captured termination status, stdin delivery classification, and UTF-8 output
-/// streams from a completed child process.
+/// Captured termination status, stdin delivery classification, containment
+/// tier, and UTF-8 output streams from a completed child process.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessOutput {
@@ -1329,10 +1530,14 @@ pub struct ProcessOutput {
     pub stderr: String,
     /// Closed classification recording how standard input bytes completed.
     pub stdin_delivery: StdinDeliveryState,
+    /// Closed classification recording the OS process-tree containment tier
+    /// enforced for this process invocation.
+    pub containment_tier: ContainmentTier,
 }
 
 impl ProcessOutput {
-    /// Construct a [`ProcessOutput`] with [`StdinDeliveryState::NotProvided`].
+    /// Construct a [`ProcessOutput`] with [`StdinDeliveryState::NotProvided`]
+    /// and fail-closed [`ContainmentTier::ProcessGroupOnly`].
     #[inline]
     #[must_use]
     pub fn new(exit: ProcessExit, stdout: impl Into<String>, stderr: impl Into<String>) -> Self {
@@ -1341,6 +1546,7 @@ impl ProcessOutput {
             stdout: stdout.into(),
             stderr: stderr.into(),
             stdin_delivery: StdinDeliveryState::NotProvided,
+            containment_tier: ContainmentTier::ProcessGroupOnly,
         }
     }
 
@@ -1349,6 +1555,14 @@ impl ProcessOutput {
     #[must_use]
     pub const fn with_stdin_delivery(mut self, stdin_delivery: StdinDeliveryState) -> Self {
         self.stdin_delivery = stdin_delivery;
+        self
+    }
+
+    /// Override the recorded [`ContainmentTier`] on this [`ProcessOutput`].
+    #[inline]
+    #[must_use]
+    pub const fn with_containment_tier(mut self, containment_tier: ContainmentTier) -> Self {
+        self.containment_tier = containment_tier;
         self
     }
 }
@@ -1743,13 +1957,14 @@ pub enum ProcessStopStatus {
 
 impl ProcessStopStatus {
     /// Construct [`Self::ConfirmedWithOutput`] carrying a witness minted from a
-    /// completed [`ProcessOutput`].
+    /// completed [`ProcessOutput`] and its [`ContainmentTier`].
     #[inline]
     #[must_use]
     pub const fn confirmed_with_output(output: ProcessOutput) -> Self {
+        let tier = output.containment_tier;
         Self::ConfirmedWithOutput {
             output,
-            termination: ConfirmedTermination::from_output_reaped(),
+            termination: ConfirmedTermination::from_output_reaped(tier),
         }
     }
 
@@ -2978,6 +3193,39 @@ pub trait ManagedChildPort: Send {
     fn adopt_orphan_on_drop(&self) -> bool {
         true
     }
+
+    /// Return the [`ContainmentTier`] enforced for this spawned child process.
+    ///
+    /// Defaults fail-closed to [`ContainmentTier::ProcessGroupOnly`].
+    #[must_use]
+    fn containment_tier(&self) -> ContainmentTier {
+        ContainmentTier::ProcessGroupOnly
+    }
+
+    /// Return the observed [`SessionEscapeStatus`] for this child process.
+    ///
+    /// Defaults fail-closed to [`SessionEscapeStatus::Contained`] when
+    /// [`Self::containment_tier`] is [`ContainmentTier::FullContainment`], and
+    /// [`SessionEscapeStatus::UnverifiedProcessGroupOnly`] otherwise.
+    #[must_use]
+    fn session_escape_status(&self) -> SessionEscapeStatus {
+        match self.containment_tier() {
+            ContainmentTier::FullContainment => SessionEscapeStatus::Contained,
+            ContainmentTier::ProcessGroupOnly => SessionEscapeStatus::UnverifiedProcessGroupOnly,
+        }
+    }
+
+    /// Finalize containment teardown (such as removing an empty Linux delegated
+    /// cgroup v2 leaf directory) after termination and leader reaping complete.
+    ///
+    /// Defaults to `Ok(())` for process-group-only child handles.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if containment teardown fails.
+    fn finalize_containment(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Injectable process-control seam under [`StdProcessRunner`].
@@ -2988,6 +3236,14 @@ pub trait ManagedChildPort: Send {
 pub trait ProcessControlPort {
     /// Concrete [`ManagedChildPort`] handle returned by [`Self::spawn_child`].
     type Child: ManagedChildPort + Send + 'static;
+
+    /// Return the [`ContainmentTier`] enforced for children spawned by this port.
+    ///
+    /// Defaults fail-closed to [`ContainmentTier::ProcessGroupOnly`].
+    #[must_use]
+    fn containment_tier(&self) -> ContainmentTier {
+        ContainmentTier::ProcessGroupOnly
+    }
 
     /// Spawn a child process for `spec` under scoped `env_policy`.
     ///
@@ -3032,14 +3288,20 @@ pub trait ProcessControlPort {
     fn start_stderr(&mut self, child: &mut Self::Child) -> io::Result<Option<ChildOutputStream>>;
 }
 
-/// Production [`ManagedChildPort`] backed by [`std::process::Child`].
+/// Production [`ManagedChildPort`] backed by [`std::process::Child`] and an
+/// optional Linux delegated cgroup v2 leaf ([`crate::cgroup::CgroupV2Leaf`]).
 pub struct OsManagedChild {
     child: Child,
+    #[cfg(target_os = "linux")]
+    cgroup: Option<CgroupV2Leaf<OsCgroupV2Fs>>,
 }
 
 impl fmt::Debug for OsManagedChild {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("OsManagedChild").field("id", &self.child.id()).finish_non_exhaustive()
+        f.debug_struct("OsManagedChild")
+            .field("id", &self.child.id())
+            .field("containment_tier", &self.containment_tier())
+            .finish_non_exhaustive()
     }
 }
 
@@ -3067,6 +3329,11 @@ impl ManagedChildPort for OsManagedChild {
     }
 
     fn kill_process_group(&mut self) -> io::Result<GroupKillOutcome> {
+        #[cfg(target_os = "linux")]
+        if let Some(leaf) = self.cgroup.as_mut() {
+            leaf.kill_cgroup().map_err(crate::cgroup::CgroupV2Error::into_io_error)?;
+            return Ok(GroupKillOutcome::Signaled);
+        }
         #[cfg(unix)]
         {
             kill_process_group(self.child.id())
@@ -3093,6 +3360,13 @@ impl ManagedChildPort for OsManagedChild {
     }
 
     fn probe_group_stopped(&mut self) -> io::Result<GroupProbeStatus> {
+        #[cfg(target_os = "linux")]
+        if let Some(leaf) = self.cgroup.as_ref() {
+            return match leaf.probe_empty().map_err(crate::cgroup::CgroupV2Error::into_io_error)? {
+                CgroupProcsState::Empty => Ok(GroupProbeStatus::NoLiveMembers),
+                CgroupProcsState::Populated => Ok(GroupProbeStatus::LiveMembersRemain),
+            };
+        }
         #[cfg(unix)]
         {
             probe_process_group_stopped(self.child.id())
@@ -3113,32 +3387,127 @@ impl ManagedChildPort for OsManagedChild {
             Ok(true)
         }
     }
+
+    fn containment_tier(&self) -> ContainmentTier {
+        #[cfg(target_os = "linux")]
+        {
+            if self.cgroup.is_some() {
+                return ContainmentTier::FullContainment;
+            }
+        }
+        ContainmentTier::ProcessGroupOnly
+    }
+
+    fn finalize_containment(&mut self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(leaf) = self.cgroup.as_mut() {
+            return leaf.cleanup_leaf().map_err(crate::cgroup::CgroupV2Error::into_io_error);
+        }
+        Ok(())
+    }
 }
 
-/// Production [`ProcessControlPort`] backed by [`std::process::Command`] and
-/// bounded pipe reader/writer threads.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct OsProcessControl;
+/// Production [`ProcessControlPort`] backed by [`std::process::Command`],
+/// bounded pipe reader/writer threads, and optional Linux delegated cgroup v2
+/// containment.
+///
+/// ## Platform Containment Boundary
+///
+/// - **Linux with delegated cgroup v2 (`cgroup.kill` + writable `cgroup.procs`)**:
+///   When constructed via [`Self::with_cgroup_v2_root`] on a Linux host whose
+///   delegated cgroup v2 root exposes `cgroup.kill` (Linux 5.14+), each spawned
+///   child is attached to a dedicated leaf cgroup directory. Termination writes
+///   `1` to `<leaf>/cgroup.kill`, confirms `<leaf>/cgroup.procs` is empty,
+///   removes the leaf directory, and reports
+///   [`ContainmentTier::FullContainment`] with
+///   [`SessionEscapeStatus::Contained`] — terminating descendants even after
+///   `setsid()` without racy PID-tree walking. If delegated cgroup preparation
+///   or PID attachment fails, spawning falls back honestly to
+///   [`ContainmentTier::ProcessGroupOnly`] rather than fabricating full
+///   containment.
+/// - **Linux without delegated cgroup v2, and macOS**:
+///   Spawns each child in its own POSIX process group (`process_group(0)`) and
+///   terminates via `kill(-pgid, SIGKILL)` plus direct leader termination.
+///   Because macOS provides neither cgroup v2 nor `PR_SET_CHILD_SUBREAPER` and
+///   Symbiote strictly rejects racy `/proc` or `ps` parent-PID walking,
+///   descendants invoking `setsid()` leave the managed process group and cannot
+///   be reliably terminated. These platforms always report
+///   [`ContainmentTier::ProcessGroupOnly`] and
+///   [`SessionEscapeStatus::UnverifiedProcessGroupOnly`]. Untrusted
+///   daemon-spawning workloads on macOS require OS sandboxing or native API
+///   providers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OsProcessControl {
+    cgroup_v2_root: Option<CgroupV2Root>,
+}
 
 impl OsProcessControl {
-    /// Construct the production [`OsProcessControl`] port.
+    /// Construct the production [`OsProcessControl`] port using POSIX
+    /// process-group containment ([`ContainmentTier::ProcessGroupOnly`]).
     #[inline]
     #[must_use]
     pub const fn new() -> Self {
-        Self
+        Self { cgroup_v2_root: None }
+    }
+
+    /// Construct an [`OsProcessControl`] port configured with a delegated Linux
+    /// cgroup v2 root directory ([`CgroupV2Root`]).
+    ///
+    /// On Linux hosts where `cgroup_v2_root` exposes `cgroup.procs` and
+    /// `cgroup.kill` and accepts leaf creation plus PID attachment, spawned
+    /// children run under [`ContainmentTier::FullContainment`]. On macOS or on
+    /// Linux hosts lacking writable delegated cgroup v2 `cgroup.kill`, this
+    /// port honestly reports [`ContainmentTier::ProcessGroupOnly`].
+    #[inline]
+    #[must_use]
+    pub const fn with_cgroup_v2_root(cgroup_v2_root: CgroupV2Root) -> Self {
+        Self { cgroup_v2_root: Some(cgroup_v2_root) }
+    }
+
+    /// Borrow the configured delegated Linux [`CgroupV2Root`], if any.
+    #[inline]
+    #[must_use]
+    pub const fn cgroup_v2_root(&self) -> Option<&CgroupV2Root> {
+        self.cgroup_v2_root.as_ref()
     }
 }
 
 impl ProcessControlPort for OsProcessControl {
     type Child = OsManagedChild;
 
+    fn containment_tier(&self) -> ContainmentTier {
+        #[cfg(target_os = "linux")]
+        if let Some(root) = &self.cgroup_v2_root
+            && is_os_cgroup_v2_root_ready(root)
+        {
+            return ContainmentTier::FullContainment;
+        }
+        ContainmentTier::ProcessGroupOnly
+    }
+
     fn spawn_child(
         &mut self,
         spec: &CommandSpec,
         env_policy: &ChildEnvPolicy,
     ) -> io::Result<Self::Child> {
+        #[cfg(target_os = "linux")]
+        let prepared_leaf = self.cgroup_v2_root.as_ref().and_then(prepare_os_cgroup_leaf);
+
         let mut command = build_std_command(spec, env_policy);
-        command.spawn().map(|child| OsManagedChild { child })
+        let child = command.spawn()?;
+
+        #[cfg(target_os = "linux")]
+        let cgroup = prepared_leaf.and_then(|mut leaf| {
+            let pid = core::num::NonZeroU32::new(child.id())?;
+            leaf.attach_pid(pid).ok()?;
+            Some(leaf)
+        });
+
+        Ok(OsManagedChild {
+            child,
+            #[cfg(target_os = "linux")]
+            cgroup,
+        })
     }
 
     fn start_stdin(
@@ -3218,6 +3587,39 @@ impl<C> ActiveChild<C> {
             | Self::Draining { child, .. } => child,
         }
     }
+
+    const fn child_mut(&mut self) -> &mut C {
+        match self {
+            Self::Running(child)
+            | Self::RunningAfterGroupKill(child)
+            | Self::Draining { child, .. } => child,
+        }
+    }
+}
+
+fn mint_reaped_group_witness<C: ManagedChildPort>(child: &C) -> ConfirmedTermination {
+    ConfirmedTermination::from_reaped_group(child.containment_tier(), child.session_escape_status())
+}
+
+fn mint_reaped_group_absent_witness<C: ManagedChildPort>(child: &C) -> ConfirmedTermination {
+    ConfirmedTermination::from_reaped_group_absent(
+        child.containment_tier(),
+        child.session_escape_status(),
+    )
+}
+
+fn finalize_and_confirm_group<C: ManagedChildPort>(child: &mut C) -> ProcessStopStatus {
+    match child.finalize_containment() {
+        Ok(()) => ProcessStopStatus::ConfirmedStopped(mint_reaped_group_witness(child)),
+        Err(_) => ProcessStopStatus::Inconclusive,
+    }
+}
+
+fn finalize_and_confirm_absent<C: ManagedChildPort>(child: &mut C) -> ProcessStopStatus {
+    match child.finalize_containment() {
+        Ok(()) => ProcessStopStatus::ConfirmedStopped(mint_reaped_group_absent_witness(child)),
+        Err(_) => ProcessStopStatus::Inconclusive,
+    }
 }
 
 enum ManagedLifecycle<C> {
@@ -3278,14 +3680,14 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
         match self.lifecycle.as_active_mut() {
             Some(ActiveChild::Draining { reap_state, .. }) => *reap_state = updated,
             Some(ActiveChild::Running(_)) => match updated {
-                ChildReapState::Unreaped | ChildReapState::FullyReaped(_) => {}
+                ChildReapState::Unreaped => {}
                 ChildReapState::GroupKillSentUnreaped => {
                     if let Some(ActiveChild::Running(child)) = self.lifecycle.take_active() {
                         self.lifecycle =
                             ManagedLifecycle::Active(ActiveChild::RunningAfterGroupKill(child));
                     }
                 }
-                ChildReapState::LeaderReapedAwaitingGroup(_) => {
+                ChildReapState::LeaderReapedAwaitingGroup(_) | ChildReapState::FullyReaped(_) => {
                     let exited_at = self.clock.now();
                     if let Some(ActiveChild::Running(child)) = self.lifecycle.take_active() {
                         self.lifecycle = ManagedLifecycle::Active(ActiveChild::Draining {
@@ -3297,7 +3699,10 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
                 }
             },
             Some(ActiveChild::RunningAfterGroupKill(_)) => {
-                if matches!(updated, ChildReapState::LeaderReapedAwaitingGroup(_)) {
+                if matches!(
+                    updated,
+                    ChildReapState::LeaderReapedAwaitingGroup(_) | ChildReapState::FullyReaped(_)
+                ) {
                     let exited_at = self.clock.now();
                     if let Some(ActiveChild::RunningAfterGroupKill(child)) =
                         self.lifecycle.take_active()
@@ -3315,28 +3720,24 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
     }
 
     fn try_abort_active(&mut self) -> Result<(), ProcessError> {
-        let mut reap_state = match self.lifecycle.as_active() {
-            None => {
-                self.streams.clear();
-                return Ok(());
-            }
-            Some(ActiveChild::Running(_)) => ChildReapState::Unreaped,
-            Some(ActiveChild::RunningAfterGroupKill(_)) => ChildReapState::GroupKillSentUnreaped,
-            Some(ActiveChild::Draining { reap_state, .. }) => *reap_state,
+        let Some(active) = self.lifecycle.as_active_mut() else {
+            self.streams.clear();
+            return Ok(());
         };
+        let mut reap_state = match active {
+            ActiveChild::Running(_) => ChildReapState::Unreaped,
+            ActiveChild::RunningAfterGroupKill(_) => ChildReapState::GroupKillSentUnreaped,
+            ActiveChild::Draining { reap_state, .. } => *reap_state,
+        };
+        let child = active.child_mut();
         if matches!(reap_state, ChildReapState::FullyReaped(_)) {
-            self.lifecycle = ManagedLifecycle::Confirmed(ConfirmedTermination::from_reaped_group());
+            child.finalize_containment().map_err(|err| ProcessError::IoFailed(err.to_string()))?;
+            let witness = mint_reaped_group_witness(child);
+            self.lifecycle = ManagedLifecycle::Confirmed(witness);
             self.streams.clear();
             return Ok(());
         }
-        let outcome = match self.lifecycle.as_active_mut() {
-            Some(
-                ActiveChild::Running(child)
-                | ActiveChild::RunningAfterGroupKill(child)
-                | ActiveChild::Draining { child, .. },
-            ) => reap_after_group_kill(child, &mut reap_state, &self.clock),
-            None => Ok((ProcessExit::SUCCESS, ConfirmedTermination::from_reaped_group())),
-        };
+        let outcome = reap_after_group_kill(child, &mut reap_state, &self.clock);
         match outcome {
             Ok((_, witness)) => {
                 self.lifecycle = ManagedLifecycle::Confirmed(witness);
@@ -3491,7 +3892,10 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
         // then reap the leader so neither descendants nor blocked reader threads survive.
         let (exit, witness) = match *reap_state {
             ChildReapState::FullyReaped(already_reaped) => {
-                (already_reaped, ConfirmedTermination::from_reaped_group())
+                child
+                    .finalize_containment()
+                    .map_err(|err| ProcessError::IoFailed(err.to_string()))?;
+                (already_reaped, mint_reaped_group_witness(child))
             }
             ChildReapState::Unreaped
             | ChildReapState::GroupKillSentUnreaped
@@ -3518,6 +3922,7 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
             stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
             stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
             stdin_delivery,
+            containment_tier: witness.containment_tier(),
         }))
     }
 
@@ -3526,22 +3931,21 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
     }
 
     fn poll_stop_status(&mut self) -> ProcessStopStatus {
-        let mut newly_reaped: Option<ProcessExit> = None;
+        let mut newly_reaped: Option<ChildReapState> = None;
         let confirmed = match &mut self.lifecycle {
             ManagedLifecycle::Confirmed(witness) => ProcessStopStatus::ConfirmedStopped(*witness),
             ManagedLifecycle::OrphanAdopted => ProcessStopStatus::Inconclusive,
             ManagedLifecycle::Active(ActiveChild::Draining {
+                child,
                 reap_state: ChildReapState::FullyReaped(_),
                 ..
-            }) => ProcessStopStatus::ConfirmedStopped(ConfirmedTermination::from_reaped_group()),
+            }) => finalize_and_confirm_group(child),
             ManagedLifecycle::Active(ActiveChild::Draining {
                 child,
                 reap_state: ChildReapState::LeaderReapedAwaitingGroup(_),
                 ..
             }) => match child.probe_reaped_group_absent() {
-                Ok(true) => ProcessStopStatus::ConfirmedStopped(
-                    ConfirmedTermination::from_reaped_group_absent(),
-                ),
+                Ok(true) => finalize_and_confirm_absent(child),
                 Ok(false) => ProcessStopStatus::StillRunning,
                 Err(_) => ProcessStopStatus::Inconclusive,
             },
@@ -3554,18 +3958,15 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
                             ..
                         }
                 );
-                let child = match active {
-                    ActiveChild::Running(child)
-                    | ActiveChild::RunningAfterGroupKill(child)
-                    | ActiveChild::Draining { child, .. } => child,
-                };
+                let child = active.child_mut();
                 match child.poll_leader_state() {
                     Ok(LeaderPollStatus::Running) => ProcessStopStatus::StillRunning,
                     Ok(LeaderPollStatus::ExitedUnreaped) => match child.probe_group_stopped() {
                         Ok(GroupProbeStatus::NoLiveMembers) => match child.try_wait_exit() {
-                            Ok(Some(_)) => ProcessStopStatus::ConfirmedStopped(
-                                ConfirmedTermination::from_reaped_group(),
-                            ),
+                            Ok(Some(exit)) => {
+                                newly_reaped = Some(ChildReapState::FullyReaped(exit));
+                                finalize_and_confirm_group(child)
+                            }
                             Ok(None) => ProcessStopStatus::StillRunning,
                             Err(_) => ProcessStopStatus::Inconclusive,
                         },
@@ -3573,11 +3974,10 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
                         Ok(GroupProbeStatus::RestrictedVisibility) if can_reap_restricted => {
                             match child.try_wait_exit() {
                                 Ok(Some(exit)) => {
-                                    newly_reaped = Some(exit);
+                                    newly_reaped =
+                                        Some(ChildReapState::LeaderReapedAwaitingGroup(exit));
                                     match child.probe_reaped_group_absent() {
-                                        Ok(true) => ProcessStopStatus::ConfirmedStopped(
-                                            ConfirmedTermination::from_reaped_group_absent(),
-                                        ),
+                                        Ok(true) => finalize_and_confirm_absent(child),
                                         Ok(false) => ProcessStopStatus::StillRunning,
                                         Err(_) => ProcessStopStatus::Inconclusive,
                                     }
@@ -3591,9 +3991,10 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
                         }
                         Err(_) => ProcessStopStatus::Inconclusive,
                     },
-                    Ok(LeaderPollStatus::Reaped(_)) => ProcessStopStatus::ConfirmedStopped(
-                        ConfirmedTermination::from_reaped_group(),
-                    ),
+                    Ok(LeaderPollStatus::Reaped(exit)) => {
+                        newly_reaped = Some(ChildReapState::FullyReaped(exit));
+                        finalize_and_confirm_group(child)
+                    }
                     Err(_) => ProcessStopStatus::Inconclusive,
                 }
             }
@@ -3601,8 +4002,8 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
         if let ProcessStopStatus::ConfirmedStopped(witness) = confirmed {
             self.lifecycle = ManagedLifecycle::Confirmed(witness);
             self.streams.clear();
-        } else if let Some(exit) = newly_reaped {
-            self.persist_reap_state(ChildReapState::LeaderReapedAwaitingGroup(exit));
+        } else if let Some(reap_state) = newly_reaped {
+            self.persist_reap_state(reap_state);
         }
         confirmed
     }
@@ -3657,7 +4058,12 @@ fn reap_after_group_kill<C: ManagedChildPort, Clk: ClockPort>(
         }
         if let ChildReapState::LeaderReapedAwaitingGroup(exit) = *reap_state {
             match child.probe_reaped_group_absent() {
-                Ok(true) => return Ok((exit, ConfirmedTermination::from_reaped_group_absent())),
+                Ok(true) => {
+                    child
+                        .finalize_containment()
+                        .map_err(|err| ProcessError::IoFailed(err.to_string()))?;
+                    return Ok((exit, mint_reaped_group_absent_witness(child)));
+                }
                 Ok(false) => {
                     pause_reap_attempt(attempt, clock);
                     continue;
@@ -3666,7 +4072,13 @@ fn reap_after_group_kill<C: ManagedChildPort, Clk: ClockPort>(
             }
         }
         match child.try_wait_exit() {
-            Ok(Some(exit)) => return Ok((exit, ConfirmedTermination::from_reaped_group())),
+            Ok(Some(exit)) => {
+                *reap_state = ChildReapState::FullyReaped(exit);
+                child
+                    .finalize_containment()
+                    .map_err(|err| ProcessError::IoFailed(err.to_string()))?;
+                return Ok((exit, mint_reaped_group_witness(child)));
+            }
             Ok(None) => pause_reap_attempt(attempt, clock),
             Err(err) => return Err(ProcessError::IoFailed(err.to_string())),
         }
@@ -3902,6 +4314,17 @@ impl<C, P> StdProcessRunner<C, P> {
     #[must_use]
     pub const fn control_mut(&mut self) -> &mut P {
         &mut self.control
+    }
+
+    /// Return the [`ContainmentTier`] reported by the injected
+    /// [`ProcessControlPort`].
+    #[inline]
+    #[must_use]
+    pub fn containment_tier(&self) -> ContainmentTier
+    where
+        P: ProcessControlPort,
+    {
+        self.control.containment_tier()
     }
 }
 
@@ -5561,16 +5984,25 @@ mod tests {
             assert_eq!(
                 TerminationProofBasis::members(),
                 &[
+                    TerminationProofBasis::CgroupV2Empty,
                     TerminationProofBasis::LeaderAndGroupReaped,
                     TerminationProofBasis::LeaderReapedGroupAbsent,
                     TerminationProofBasis::ThreadedWorkerExited,
                     TerminationProofBasis::OutputReaped,
                 ]
             );
+            assert!(TerminationProofBasis::CgroupV2Empty.is_os_group_proof());
+            assert!(TerminationProofBasis::CgroupV2Empty.is_full_tree_containment_proof());
             assert!(TerminationProofBasis::LeaderAndGroupReaped.is_os_group_proof());
+            assert!(!TerminationProofBasis::LeaderAndGroupReaped.is_full_tree_containment_proof());
             assert!(TerminationProofBasis::LeaderReapedGroupAbsent.is_os_group_proof());
+            assert!(
+                !TerminationProofBasis::LeaderReapedGroupAbsent.is_full_tree_containment_proof()
+            );
             assert!(!TerminationProofBasis::ThreadedWorkerExited.is_os_group_proof());
+            assert!(!TerminationProofBasis::ThreadedWorkerExited.is_full_tree_containment_proof());
             assert!(!TerminationProofBasis::OutputReaped.is_os_group_proof());
+            assert!(!TerminationProofBasis::OutputReaped.is_full_tree_containment_proof());
 
             for (idx, &basis) in TerminationProofBasis::members().iter().enumerate() {
                 assert_eq!(basis.index(), idx);
@@ -5591,22 +6023,74 @@ mod tests {
         use super::*;
 
         #[test]
-        fn preserves_proof_basis_and_os_group_classification() {
-            let group = ConfirmedTermination::from_reaped_group();
+        fn preserves_proof_basis_containment_tier_and_escape_status() {
+            let cgroup = ConfirmedTermination::from_cgroup_v2_reaped();
+            assert_eq!(cgroup.basis(), TerminationProofBasis::CgroupV2Empty);
+            assert!(cgroup.is_os_group_confirmed());
+            assert_eq!(cgroup.containment_tier(), ContainmentTier::FullContainment);
+            assert_eq!(cgroup.escape_status(), SessionEscapeStatus::Contained);
+            assert!(cgroup.guarantees_full_tree_containment());
+
+            let cgroup_via_group = ConfirmedTermination::from_reaped_group(
+                ContainmentTier::FullContainment,
+                SessionEscapeStatus::Contained,
+            );
+            assert_eq!(cgroup_via_group, cgroup);
+
+            let group = ConfirmedTermination::from_reaped_group(
+                ContainmentTier::ProcessGroupOnly,
+                SessionEscapeStatus::UnverifiedProcessGroupOnly,
+            );
             assert_eq!(group.basis(), TerminationProofBasis::LeaderAndGroupReaped);
             assert!(group.is_os_group_confirmed());
+            assert_eq!(group.containment_tier(), ContainmentTier::ProcessGroupOnly);
+            assert_eq!(group.escape_status(), SessionEscapeStatus::UnverifiedProcessGroupOnly);
+            assert!(!group.guarantees_full_tree_containment());
 
-            let absent = ConfirmedTermination::from_reaped_group_absent();
+            // ProcessGroupOnly can never claim Contained; it fails closed.
+            let clamped = ConfirmedTermination::from_reaped_group(
+                ContainmentTier::ProcessGroupOnly,
+                SessionEscapeStatus::Contained,
+            );
+            assert_eq!(clamped, group);
+
+            let escaped = ConfirmedTermination::from_reaped_group(
+                ContainmentTier::ProcessGroupOnly,
+                SessionEscapeStatus::EscapeDetected,
+            );
+            assert_eq!(escaped.basis(), TerminationProofBasis::LeaderAndGroupReaped);
+            assert_eq!(escaped.containment_tier(), ContainmentTier::ProcessGroupOnly);
+            assert_eq!(escaped.escape_status(), SessionEscapeStatus::EscapeDetected);
+            assert!(!escaped.guarantees_full_tree_containment());
+
+            let absent = ConfirmedTermination::from_reaped_group_absent(
+                ContainmentTier::ProcessGroupOnly,
+                SessionEscapeStatus::UnverifiedProcessGroupOnly,
+            );
             assert_eq!(absent.basis(), TerminationProofBasis::LeaderReapedGroupAbsent);
             assert!(absent.is_os_group_confirmed());
+            assert_eq!(absent.containment_tier(), ContainmentTier::ProcessGroupOnly);
+            assert_eq!(absent.escape_status(), SessionEscapeStatus::UnverifiedProcessGroupOnly);
 
             let threaded = ConfirmedTermination::from_threaded_worker_exit();
             assert_eq!(threaded.basis(), TerminationProofBasis::ThreadedWorkerExited);
             assert!(!threaded.is_os_group_confirmed());
+            assert_eq!(threaded.containment_tier(), ContainmentTier::ProcessGroupOnly);
+            assert_eq!(threaded.escape_status(), SessionEscapeStatus::UnverifiedProcessGroupOnly);
 
-            let output = ConfirmedTermination::from_output_reaped();
-            assert_eq!(output.basis(), TerminationProofBasis::OutputReaped);
-            assert!(!output.is_os_group_confirmed());
+            let output_pg =
+                ConfirmedTermination::from_output_reaped(ContainmentTier::ProcessGroupOnly);
+            assert_eq!(output_pg.basis(), TerminationProofBasis::OutputReaped);
+            assert!(!output_pg.is_os_group_confirmed());
+            assert_eq!(output_pg.containment_tier(), ContainmentTier::ProcessGroupOnly);
+            assert_eq!(output_pg.escape_status(), SessionEscapeStatus::UnverifiedProcessGroupOnly);
+
+            let output_full =
+                ConfirmedTermination::from_output_reaped(ContainmentTier::FullContainment);
+            assert_eq!(output_full.basis(), TerminationProofBasis::OutputReaped);
+            assert!(!output_full.is_os_group_confirmed());
+            assert_eq!(output_full.containment_tier(), ContainmentTier::FullContainment);
+            assert_eq!(output_full.escape_status(), SessionEscapeStatus::Contained);
         }
     }
 
@@ -5614,15 +6098,19 @@ mod tests {
         use super::*;
 
         #[test]
-        fn defaults_stdin_delivery_to_not_provided_and_allows_explicit_override() {
+        fn defaults_stdin_delivery_and_containment_tier_and_allows_explicit_override() {
             let base = ProcessOutput::new(ProcessExit::SUCCESS, "out", "err");
             assert_eq!(base.exit, ProcessExit::SUCCESS);
             assert_eq!(base.stdout, "out");
             assert_eq!(base.stderr, "err");
             assert_eq!(base.stdin_delivery, StdinDeliveryState::NotProvided);
+            assert_eq!(base.containment_tier, ContainmentTier::ProcessGroupOnly);
 
-            let early = base.with_stdin_delivery(StdinDeliveryState::ChildExitedEarly);
+            let early = base
+                .with_stdin_delivery(StdinDeliveryState::ChildExitedEarly)
+                .with_containment_tier(ContainmentTier::FullContainment);
             assert_eq!(early.stdin_delivery, StdinDeliveryState::ChildExitedEarly);
+            assert_eq!(early.containment_tier, ContainmentTier::FullContainment);
         }
     }
 
@@ -5638,9 +6126,28 @@ mod tests {
                 with_out.termination().map(ConfirmedTermination::basis),
                 Some(TerminationProofBasis::OutputReaped)
             );
+            assert_eq!(
+                with_out.termination().map(ConfirmedTermination::containment_tier),
+                Some(ContainmentTier::ProcessGroupOnly)
+            );
             assert_eq!(with_out.into_output(), Some(out));
 
-            let witness = ConfirmedTermination::from_reaped_group();
+            let full_out = ProcessOutput::new(ProcessExit::SUCCESS, "ok", "")
+                .with_containment_tier(ContainmentTier::FullContainment);
+            let with_full = ProcessStopStatus::confirmed_with_output(full_out);
+            assert_eq!(
+                with_full.termination().map(ConfirmedTermination::containment_tier),
+                Some(ContainmentTier::FullContainment)
+            );
+            assert_eq!(
+                with_full.termination().map(ConfirmedTermination::escape_status),
+                Some(SessionEscapeStatus::Contained)
+            );
+
+            let witness = ConfirmedTermination::from_reaped_group(
+                ContainmentTier::ProcessGroupOnly,
+                SessionEscapeStatus::UnverifiedProcessGroupOnly,
+            );
             let stopped = ProcessStopStatus::ConfirmedStopped(witness);
             assert!(stopped.is_confirmed());
             assert_eq!(stopped.termination(), Some(witness));
@@ -5821,31 +6328,88 @@ mod tests {
     mod os_process_control {
         use super::*;
 
+        struct DefaultTraitChild;
+        impl ManagedChildPort for DefaultTraitChild {
+            fn poll_leader_state(&mut self) -> std::io::Result<LeaderPollStatus> {
+                Ok(LeaderPollStatus::Running)
+            }
+            fn try_wait_exit(&mut self) -> std::io::Result<Option<ProcessExit>> {
+                Ok(None)
+            }
+            fn kill_process_group(&mut self) -> std::io::Result<GroupKillOutcome> {
+                Ok(GroupKillOutcome::Signaled)
+            }
+            fn kill_direct_child(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct FullTierDefaultChild;
+        impl ManagedChildPort for FullTierDefaultChild {
+            fn poll_leader_state(&mut self) -> std::io::Result<LeaderPollStatus> {
+                Ok(LeaderPollStatus::Running)
+            }
+            fn try_wait_exit(&mut self) -> std::io::Result<Option<ProcessExit>> {
+                Ok(None)
+            }
+            fn kill_process_group(&mut self) -> std::io::Result<GroupKillOutcome> {
+                Ok(GroupKillOutcome::Signaled)
+            }
+            fn kill_direct_child(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn containment_tier(&self) -> ContainmentTier {
+                ContainmentTier::FullContainment
+            }
+        }
+
+        struct DefaultTraitControl;
+        impl ProcessControlPort for DefaultTraitControl {
+            type Child = DefaultTraitChild;
+            fn spawn_child(
+                &mut self,
+                _spec: &CommandSpec,
+                _env_policy: &ChildEnvPolicy,
+            ) -> std::io::Result<Self::Child> {
+                Ok(DefaultTraitChild)
+            }
+            fn start_stdin(
+                &mut self,
+                _child: &mut Self::Child,
+                _stdin: &CommandStdin,
+            ) -> std::io::Result<Option<ChildStdinStream>> {
+                Ok(None)
+            }
+            fn start_stdout(
+                &mut self,
+                _child: &mut Self::Child,
+            ) -> std::io::Result<Option<ChildOutputStream>> {
+                Ok(None)
+            }
+            fn start_stderr(
+                &mut self,
+                _child: &mut Self::Child,
+            ) -> std::io::Result<Option<ChildOutputStream>> {
+                Ok(None)
+            }
+        }
+
         #[test]
         fn spawns_child_and_takes_pipes_idempotently() {
-            struct DefaultTraitChild;
-            impl ManagedChildPort for DefaultTraitChild {
-                fn poll_leader_state(&mut self) -> std::io::Result<LeaderPollStatus> {
-                    Ok(LeaderPollStatus::Running)
-                }
-                fn try_wait_exit(&mut self) -> std::io::Result<Option<ProcessExit>> {
-                    Ok(None)
-                }
-                fn kill_process_group(&mut self) -> std::io::Result<GroupKillOutcome> {
-                    Ok(GroupKillOutcome::Signaled)
-                }
-                fn kill_direct_child(&mut self) -> std::io::Result<()> {
-                    Ok(())
-                }
-            }
-
             let mut control = OsProcessControl::new();
-            assert_eq!(control, OsProcessControl);
+            assert_eq!(control, OsProcessControl::default());
+            assert_eq!(control.cgroup_v2_root(), None);
+            assert_eq!(control.containment_tier(), ContainmentTier::ProcessGroupOnly);
 
             let checked = sample_spec("/bin/sh", &["-c", "printf ok"], "").map(|spec| {
                 let mut child = control.spawn_child(&spec, &ChildEnvPolicy::minimal())?;
                 assert!(format!("{child:?}").contains("OsManagedChild"));
                 assert!(child.adopt_orphan_on_drop());
+                assert_eq!(child.containment_tier(), ContainmentTier::ProcessGroupOnly);
+                assert_eq!(
+                    child.session_escape_status(),
+                    SessionEscapeStatus::UnverifiedProcessGroupOnly
+                );
                 assert!(control.start_stdin(&mut child, &spec.stdin)?.is_none());
                 assert!(control.start_stdin(&mut child, &spec.stdin)?.is_none());
                 assert!(control.start_stdout(&mut child)?.is_some());
@@ -5858,6 +6422,17 @@ mod tests {
                 Ok::<(), std::io::Error>(())
             });
             assert!(matches!(checked, Some(Ok(()))));
+        }
+
+        #[test]
+        fn default_port_and_child_methods_fail_closed_and_retain_cgroup_root() {
+            assert_eq!(DefaultTraitControl.containment_tier(), ContainmentTier::ProcessGroupOnly);
+
+            if let Ok(root) = crate::cgroup::CgroupV2Root::try_new("/sys/fs/cgroup/symbiote-test") {
+                let with_root = OsProcessControl::with_cgroup_v2_root(root.clone());
+                assert_eq!(with_root.cgroup_v2_root(), Some(&root));
+                assert_eq!(with_root.containment_tier(), ContainmentTier::ProcessGroupOnly);
+            }
 
             let mut default_child = DefaultTraitChild;
             assert_eq!(default_child.probe_group_has_only_zombies().ok(), Some(false));
@@ -5867,11 +6442,273 @@ mod tests {
             );
             assert_eq!(default_child.probe_reaped_group_absent().ok(), Some(true));
             assert!(default_child.adopt_orphan_on_drop());
+            assert_eq!(default_child.containment_tier(), ContainmentTier::ProcessGroupOnly);
+            assert_eq!(
+                default_child.session_escape_status(),
+                SessionEscapeStatus::UnverifiedProcessGroupOnly
+            );
+            assert!(default_child.finalize_containment().is_ok());
+
+            let full_default = FullTierDefaultChild;
+            assert_eq!(full_default.containment_tier(), ContainmentTier::FullContainment);
+            assert_eq!(full_default.session_escape_status(), SessionEscapeStatus::Contained);
         }
     }
 
     mod std_process_runner {
         use super::*;
+
+        mod containment_tier {
+            use std::collections::VecDeque;
+
+            use super::*;
+
+            struct ContainmentTestChild {
+                tier: ContainmentTier,
+                escape: SessionEscapeStatus,
+                polls: VecDeque<std::io::Result<LeaderPollStatus>>,
+                waits: VecDeque<std::io::Result<Option<ProcessExit>>>,
+                probes: VecDeque<std::io::Result<GroupProbeStatus>>,
+                absent: VecDeque<std::io::Result<bool>>,
+                finalize: VecDeque<std::io::Result<()>>,
+            }
+
+            impl ManagedChildPort for ContainmentTestChild {
+                fn poll_leader_state(&mut self) -> std::io::Result<LeaderPollStatus> {
+                    self.polls.pop_front().unwrap_or(Ok(LeaderPollStatus::Running))
+                }
+                fn try_wait_exit(&mut self) -> std::io::Result<Option<ProcessExit>> {
+                    self.waits.pop_front().unwrap_or(Ok(Some(ProcessExit::SUCCESS)))
+                }
+                fn kill_process_group(&mut self) -> std::io::Result<GroupKillOutcome> {
+                    Ok(GroupKillOutcome::Signaled)
+                }
+                fn kill_direct_child(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+                fn probe_group_stopped(&mut self) -> std::io::Result<GroupProbeStatus> {
+                    self.probes.pop_front().unwrap_or(Ok(GroupProbeStatus::NoLiveMembers))
+                }
+                fn probe_reaped_group_absent(&mut self) -> std::io::Result<bool> {
+                    self.absent.pop_front().unwrap_or(Ok(true))
+                }
+                fn adopt_orphan_on_drop(&self) -> bool {
+                    false
+                }
+                fn containment_tier(&self) -> ContainmentTier {
+                    self.tier
+                }
+                fn session_escape_status(&self) -> SessionEscapeStatus {
+                    self.escape
+                }
+                fn finalize_containment(&mut self) -> std::io::Result<()> {
+                    self.finalize.pop_front().unwrap_or(Ok(()))
+                }
+            }
+
+            struct ContainmentTestControl {
+                tier: ContainmentTier,
+                children: VecDeque<ContainmentTestChild>,
+            }
+
+            impl ProcessControlPort for ContainmentTestControl {
+                type Child = ContainmentTestChild;
+
+                fn containment_tier(&self) -> ContainmentTier {
+                    self.tier
+                }
+
+                fn spawn_child(
+                    &mut self,
+                    _spec: &CommandSpec,
+                    _env_policy: &ChildEnvPolicy,
+                ) -> std::io::Result<Self::Child> {
+                    self.children
+                        .pop_front()
+                        .ok_or_else(|| std::io::Error::other("no containment test child"))
+                }
+
+                fn start_stdin(
+                    &mut self,
+                    _child: &mut Self::Child,
+                    _stdin: &CommandStdin,
+                ) -> std::io::Result<Option<ChildStdinStream>> {
+                    Ok(None)
+                }
+
+                fn start_stdout(
+                    &mut self,
+                    _child: &mut Self::Child,
+                ) -> std::io::Result<Option<ChildOutputStream>> {
+                    Ok(Some(ChildOutputStream::ready(b"ok".to_vec())))
+                }
+
+                fn start_stderr(
+                    &mut self,
+                    _child: &mut Self::Child,
+                ) -> std::io::Result<Option<ChildOutputStream>> {
+                    Ok(Some(ChildOutputStream::ready(Vec::new())))
+                }
+            }
+
+            #[test]
+            fn forwards_process_control_port_containment_tier_and_finalizes_full_containment() {
+                let default_runner = StdProcessRunner::new();
+                assert_eq!(default_runner.containment_tier(), ContainmentTier::ProcessGroupOnly);
+
+                let Some(spec) = sample_spec("contained-cli", &[], "") else {
+                    return;
+                };
+
+                let c1 = ContainmentTestChild {
+                    tier: ContainmentTier::FullContainment,
+                    escape: SessionEscapeStatus::Contained,
+                    polls: VecDeque::from([Ok(LeaderPollStatus::Running)]),
+                    waits: VecDeque::from([Ok(Some(ProcessExit::Signaled))]),
+                    probes: VecDeque::from([Ok(GroupProbeStatus::NoLiveMembers)]),
+                    absent: VecDeque::new(),
+                    finalize: VecDeque::from([
+                        Err(std::io::Error::other("leaf busy 1")),
+                        Err(std::io::Error::other("leaf busy 2")),
+                        Ok(()),
+                    ]),
+                };
+                let c2 = ContainmentTestChild {
+                    tier: ContainmentTier::FullContainment,
+                    escape: SessionEscapeStatus::Contained,
+                    polls: VecDeque::from([Ok(LeaderPollStatus::Reaped(ProcessExit::SUCCESS))]),
+                    waits: VecDeque::new(),
+                    probes: VecDeque::new(),
+                    absent: VecDeque::new(),
+                    finalize: VecDeque::from([Err(std::io::Error::other("cleanup busy")), Ok(())]),
+                };
+                let control = ContainmentTestControl {
+                    tier: ContainmentTier::FullContainment,
+                    children: VecDeque::from([c1, c2]),
+                };
+                let mut runner = StdProcessRunner::with_clock_control_and_timeout(
+                    Arc::new(ManualClock::new()),
+                    control,
+                    CliTimeoutSecs::const_new::<5>(),
+                );
+                assert_eq!(runner.containment_tier(), ContainmentTier::FullContainment);
+
+                if let Ok(mut h1) = runner.spawn(&spec) {
+                    assert!(h1.kill().is_err());
+                    assert_eq!(h1.poll_stop_status(), ProcessStopStatus::Inconclusive);
+                    assert_eq!(
+                        h1.poll_stop_status(),
+                        ProcessStopStatus::ConfirmedStopped(
+                            ConfirmedTermination::from_cgroup_v2_reaped()
+                        )
+                    );
+                }
+
+                if let Ok(mut h2) = runner.spawn(&spec) {
+                    assert!(h2.try_wait().is_err());
+                    assert_eq!(
+                        h2.try_wait(),
+                        Ok(Some(
+                            ProcessOutput::new(ProcessExit::SUCCESS, "ok", "")
+                                .with_containment_tier(ContainmentTier::FullContainment)
+                        ))
+                    );
+                }
+            }
+
+            #[test]
+            fn finalizes_restricted_and_post_reap_abort_paths_fail_closed() {
+                let Some(spec) = sample_spec("contained-cli", &[], "") else {
+                    return;
+                };
+
+                let c3 = ContainmentTestChild {
+                    tier: ContainmentTier::ProcessGroupOnly,
+                    escape: SessionEscapeStatus::EscapeDetected,
+                    polls: VecDeque::from([Ok(LeaderPollStatus::Running)]),
+                    waits: VecDeque::from([Ok(Some(ProcessExit::Signaled))]),
+                    probes: VecDeque::from([Ok(GroupProbeStatus::RestrictedVisibility)]),
+                    absent: VecDeque::from([Ok(true), Ok(true), Ok(true)]),
+                    finalize: VecDeque::from([
+                        Err(std::io::Error::other("absent cleanup busy 1")),
+                        Err(std::io::Error::other("absent cleanup busy 2")),
+                        Ok(()),
+                    ]),
+                };
+                let c4 = ContainmentTestChild {
+                    tier: ContainmentTier::FullContainment,
+                    escape: SessionEscapeStatus::Contained,
+                    polls: VecDeque::from([Ok(LeaderPollStatus::Reaped(ProcessExit::SUCCESS))]),
+                    waits: VecDeque::new(),
+                    probes: VecDeque::new(),
+                    absent: VecDeque::new(),
+                    finalize: VecDeque::from([
+                        Err(std::io::Error::other("abort cleanup busy")),
+                        Ok(()),
+                    ]),
+                };
+                let c5 = ContainmentTestChild {
+                    tier: ContainmentTier::FullContainment,
+                    escape: SessionEscapeStatus::Contained,
+                    polls: VecDeque::from([Ok(LeaderPollStatus::Running)]),
+                    waits: VecDeque::from([
+                        Err(std::io::Error::other("transient reap err")),
+                        Ok(Some(ProcessExit::Signaled)),
+                    ]),
+                    probes: VecDeque::from([
+                        Ok(GroupProbeStatus::NoLiveMembers),
+                        Ok(GroupProbeStatus::NoLiveMembers),
+                    ]),
+                    absent: VecDeque::new(),
+                    finalize: VecDeque::from([
+                        Err(std::io::Error::other("busy after group kill")),
+                        Ok(()),
+                    ]),
+                };
+                let control = ContainmentTestControl {
+                    tier: ContainmentTier::FullContainment,
+                    children: VecDeque::from([c3, c4, c5]),
+                };
+                let mut runner = StdProcessRunner::with_clock_control_and_timeout(
+                    Arc::new(ManualClock::new()),
+                    control,
+                    CliTimeoutSecs::const_new::<5>(),
+                );
+
+                if let Ok(mut h3) = runner.spawn(&spec) {
+                    assert!(h3.kill().is_err());
+                    assert_eq!(h3.poll_stop_status(), ProcessStopStatus::Inconclusive);
+                    let status = h3.poll_stop_status();
+                    assert_eq!(
+                        status.termination().map(ConfirmedTermination::basis),
+                        Some(TerminationProofBasis::LeaderReapedGroupAbsent)
+                    );
+                    assert_eq!(
+                        status.termination().map(ConfirmedTermination::escape_status),
+                        Some(SessionEscapeStatus::EscapeDetected)
+                    );
+                }
+
+                if let Ok(mut h4) = runner.spawn(&spec) {
+                    assert!(h4.try_wait().is_err());
+                    assert_eq!(h4.kill(), Ok(()));
+                    assert_eq!(
+                        h4.poll_stop_status().termination().map(ConfirmedTermination::basis),
+                        Some(TerminationProofBasis::CgroupV2Empty)
+                    );
+                }
+
+                if let Ok(mut h5) = runner.spawn(&spec) {
+                    assert!(h5.kill().is_err());
+                    assert!(h5.kill().is_err());
+                    assert_eq!(h5.kill(), Ok(()));
+                    assert_eq!(
+                        h5.poll_stop_status().termination().map(ConfirmedTermination::basis),
+                        Some(TerminationProofBasis::CgroupV2Empty)
+                    );
+                }
+            }
+        }
 
         mod new {
             use super::*;
@@ -7580,8 +8417,8 @@ mod tests {
                 use std::sync::atomic::{AtomicUsize, Ordering};
 
                 use super::super::super::{
-                    ActiveChild, BOUNDED_REAP_ATTEMPTS, GroupProbeStatus, LeaderPollStatus,
-                    ProcessStopStatus,
+                    ActiveChild, BOUNDED_REAP_ATTEMPTS, ConfirmedTermination, GroupProbeStatus,
+                    LeaderPollStatus, ProcessStopStatus,
                 };
 
                 // Once send_kill() succeeded while the leader was still unreaped
@@ -7657,11 +8494,10 @@ mod tests {
                     poll_pending_managed.poll_stop_status(),
                     ProcessStopStatus::Inconclusive
                 );
+                let confirmed = poll_pending_managed.poll_stop_status().termination();
                 assert_eq!(
-                    poll_pending_managed.poll_stop_status(),
-                    ProcessStopStatus::ConfirmedStopped(
-                        super::super::super::ConfirmedTermination::from_reaped_group_absent()
-                    )
+                    confirmed.map(ConfirmedTermination::basis),
+                    Some(TerminationProofBasis::LeaderReapedGroupAbsent)
                 );
 
                 // After reaping in poll_stop_status under RunningAfterGroupKill, a subsequent
@@ -9979,7 +10815,10 @@ mod tests {
                         0 => super::super::ProcessStopStatus::StillRunning,
                         1 => super::super::ProcessStopStatus::Inconclusive,
                         _ => super::super::ProcessStopStatus::ConfirmedStopped(
-                            super::super::ConfirmedTermination::from_reaped_group(),
+                            super::super::ConfirmedTermination::from_reaped_group(
+                                ContainmentTier::ProcessGroupOnly,
+                                SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                            ),
                         ),
                     }
                 }
@@ -10039,7 +10878,10 @@ mod tests {
                     assert_eq!(
                         h.poll_stop_status(),
                         super::super::ProcessStopStatus::ConfirmedStopped(
-                            super::super::ConfirmedTermination::from_reaped_group()
+                            super::super::ConfirmedTermination::from_reaped_group(
+                                ContainmentTier::ProcessGroupOnly,
+                                SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                            )
                         )
                     );
                     assert_eq!(h.kill(), Ok(()));
@@ -10070,7 +10912,10 @@ mod tests {
             fn poll_stop_status(&mut self) -> super::super::ProcessStopStatus {
                 if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
                     super::super::ProcessStopStatus::ConfirmedStopped(
-                        super::super::ConfirmedTermination::from_reaped_group(),
+                        super::super::ConfirmedTermination::from_reaped_group(
+                            ContainmentTier::ProcessGroupOnly,
+                            SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                        ),
                     )
                 } else {
                     super::super::ProcessStopStatus::StillRunning
@@ -10187,7 +11032,10 @@ mod tests {
                         assert_eq!(
                             a.poll_stop_status(),
                             super::super::ProcessStopStatus::ConfirmedStopped(
-                                super::super::ConfirmedTermination::from_reaped_group()
+                                super::super::ConfirmedTermination::from_reaped_group(
+                                    ContainmentTier::ProcessGroupOnly,
+                                    SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                                )
                             )
                         );
 
@@ -10195,7 +11043,10 @@ mod tests {
                         assert_eq!(
                             b.poll_stop_status(),
                             super::super::ProcessStopStatus::ConfirmedStopped(
-                                super::super::ConfirmedTermination::from_reaped_group()
+                                super::super::ConfirmedTermination::from_reaped_group(
+                                    ContainmentTier::ProcessGroupOnly,
+                                    SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                                )
                             )
                         );
                     }
@@ -10485,7 +11336,10 @@ mod tests {
                         wait_result: Ok(Some(expected.clone())),
                         kill_result: Ok(()),
                         stop_status: ProcessStopStatus::ConfirmedStopped(
-                            super::super::super::super::ConfirmedTermination::from_reaped_group(),
+                            super::super::super::super::ConfirmedTermination::from_reaped_group(
+                                ContainmentTier::ProcessGroupOnly,
+                                SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                            ),
                         ),
                         consume_resource: false,
                     }));
@@ -11471,25 +12325,76 @@ mod proptests {
 
         proptest! {
             #[test]
-            fn matches_confirmed_termination_classification_for_every_member(idx in 0usize..4) {
+            fn matches_confirmed_termination_classification_for_every_member(idx in 0usize..5) {
                 let basis = TerminationProofBasis::members()[idx];
                 let witness = match basis {
+                    TerminationProofBasis::CgroupV2Empty => {
+                        ConfirmedTermination::from_cgroup_v2_reaped()
+                    }
                     TerminationProofBasis::LeaderAndGroupReaped => {
-                        ConfirmedTermination::from_reaped_group()
+                        ConfirmedTermination::from_reaped_group(
+                            ContainmentTier::ProcessGroupOnly,
+                            SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                        )
                     }
                     TerminationProofBasis::LeaderReapedGroupAbsent => {
-                        ConfirmedTermination::from_reaped_group_absent()
+                        ConfirmedTermination::from_reaped_group_absent(
+                            ContainmentTier::ProcessGroupOnly,
+                            SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                        )
                     }
                     TerminationProofBasis::ThreadedWorkerExited => {
                         ConfirmedTermination::from_threaded_worker_exit()
                     }
                     TerminationProofBasis::OutputReaped => {
-                        ConfirmedTermination::from_output_reaped()
+                        ConfirmedTermination::from_output_reaped(ContainmentTier::ProcessGroupOnly)
                     }
                 };
                 prop_assert_eq!(witness.basis(), basis);
                 prop_assert_eq!(witness.is_os_group_confirmed(), basis.is_os_group_proof());
+                prop_assert_eq!(
+                    witness.guarantees_full_tree_containment(),
+                    basis.is_full_tree_containment_proof()
+                );
+                prop_assert!(
+                    witness
+                        .containment_tier()
+                        .permits_escape_status(witness.escape_status())
+                );
                 prop_assert_eq!(TerminationProofBasis::parse(basis.as_str()), Ok(basis));
+            }
+        }
+    }
+
+    mod confirmed_termination {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn process_group_only_never_produces_contained_witness(
+                tier_idx in 0usize..2,
+                esc_idx in 0usize..3,
+            ) {
+                let tier = ContainmentTier::members()[tier_idx];
+                let status = SessionEscapeStatus::members()[esc_idx];
+                let group = ConfirmedTermination::from_reaped_group(tier, status);
+                prop_assert!(
+                    group.containment_tier().permits_escape_status(group.escape_status())
+                );
+                if tier.is_process_group_only() {
+                    prop_assert_eq!(group.containment_tier(), ContainmentTier::ProcessGroupOnly);
+                    prop_assert!(!group.escape_status().is_contained());
+                    prop_assert!(!group.guarantees_full_tree_containment());
+                }
+
+                let absent = ConfirmedTermination::from_reaped_group_absent(tier, status);
+                prop_assert!(
+                    absent.containment_tier().permits_escape_status(absent.escape_status())
+                );
+                if tier.is_process_group_only() {
+                    prop_assert_eq!(absent.containment_tier(), ContainmentTier::ProcessGroupOnly);
+                    prop_assert!(!absent.escape_status().is_contained());
+                }
             }
         }
     }
@@ -11499,19 +12404,23 @@ mod proptests {
 
         proptest! {
             #[test]
-            fn preserves_fields_across_stdin_delivery_variants(
+            fn preserves_fields_across_stdin_delivery_and_containment_variants(
                 code in any::<u8>(),
                 stdout in "[a-z0-9]{0,16}",
                 stderr in "[a-z0-9]{0,16}",
                 idx in 0usize..3,
+                tier_idx in 0usize..2,
             ) {
                 let state = StdinDeliveryState::members()[idx];
+                let tier = ContainmentTier::members()[tier_idx];
                 let out = ProcessOutput::new(ProcessExit::Exited(ExitCode::new(code)), stdout.clone(), stderr.clone())
-                    .with_stdin_delivery(state);
+                    .with_stdin_delivery(state)
+                    .with_containment_tier(tier);
                 prop_assert_eq!(out.exit, ProcessExit::Exited(ExitCode::new(code)));
                 prop_assert_eq!(out.stdout, stdout);
                 prop_assert_eq!(out.stderr, stderr);
                 prop_assert_eq!(out.stdin_delivery, state);
+                prop_assert_eq!(out.containment_tier, tier);
             }
         }
     }
@@ -11529,7 +12438,10 @@ mod proptests {
                         String::new(),
                     )),
                     1 => ProcessStopStatus::ConfirmedStopped(
-                        ConfirmedTermination::from_reaped_group(),
+                        ConfirmedTermination::from_reaped_group(
+                            ContainmentTier::ProcessGroupOnly,
+                            SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                        ),
                     ),
                     2 => ProcessStopStatus::StillRunning,
                     _ => ProcessStopStatus::Inconclusive,
@@ -11696,12 +12608,23 @@ mod proptests {
     mod os_process_control {
         use proptest::prelude::*;
 
-        use super::super::OsProcessControl;
+        use crate::cgroup::CgroupV2Root;
+
+        use super::super::{ContainmentTier, OsProcessControl, ProcessControlPort as _};
 
         proptest! {
             #[test]
-            fn new_equals_default(_seed in any::<u8>()) {
-                prop_assert_eq!(OsProcessControl::new(), OsProcessControl);
+            fn new_equals_default_and_never_falsely_claims_full_containment(seg in "[a-z0-9_-]{1,12}") {
+                prop_assert_eq!(OsProcessControl::new(), OsProcessControl::default());
+                prop_assert_eq!(
+                    OsProcessControl::new().containment_tier(),
+                    ContainmentTier::ProcessGroupOnly
+                );
+                if let Ok(root) = CgroupV2Root::try_new(format!("/sys/fs/cgroup/{seg}")) {
+                    let configured = OsProcessControl::with_cgroup_v2_root(root.clone());
+                    prop_assert_eq!(configured.cgroup_v2_root(), Some(&root));
+                    prop_assert_eq!(configured.containment_tier(), ContainmentTier::ProcessGroupOnly);
+                }
             }
         }
     }
@@ -11709,6 +12632,20 @@ mod proptests {
     mod std_process_runner {
         use super::super::{parse_proc_stat_pgid, proc_mountinfo_has_unrestricted_visibility};
         use super::*;
+
+        mod containment_tier {
+            use proptest::prelude::*;
+
+            use super::super::super::{ContainmentTier, StdProcessRunner};
+
+            proptest! {
+                #[test]
+                fn default_runner_reports_process_group_only(_seed in any::<u8>()) {
+                    let runner = StdProcessRunner::new();
+                    prop_assert_eq!(runner.containment_tier(), ContainmentTier::ProcessGroupOnly);
+                }
+            }
+        }
 
         mod with_clock_and_control {
             use proptest::prelude::*;
@@ -11904,7 +12841,10 @@ mod proptests {
                     0 => ProcessStopStatus::StillRunning,
                     1 => ProcessStopStatus::Inconclusive,
                     _ => ProcessStopStatus::ConfirmedStopped(
-                        super::super::ConfirmedTermination::from_reaped_group(),
+                        super::super::ConfirmedTermination::from_reaped_group(
+                            super::super::ContainmentTier::ProcessGroupOnly,
+                            super::super::SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                        ),
                     ),
                 }
             }
@@ -11993,6 +12933,8 @@ mod proptests {
                             1 => ProcessStopStatus::Inconclusive,
                             _ => ProcessStopStatus::ConfirmedStopped(
                                 super::super::super::super::ConfirmedTermination::from_reaped_group(
+                                    super::super::super::super::ContainmentTier::ProcessGroupOnly,
+                                    super::super::super::super::SessionEscapeStatus::UnverifiedProcessGroupOnly,
                                 ),
                             ),
                         };

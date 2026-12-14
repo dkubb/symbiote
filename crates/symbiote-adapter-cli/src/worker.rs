@@ -5218,7 +5218,10 @@ mod tests {
             assert_eq!(clock.advance_millis(2_500), MonotonicInstant::from_millis(2_500));
             if let Ok(mut guard) = status.lock() {
                 *guard = ProcessStopStatus::ConfirmedStopped(
-                    crate::runner::ConfirmedTermination::from_reaped_group(),
+                    crate::runner::ConfirmedTermination::from_reaped_group(
+                        crate::runner::ContainmentTier::ProcessGroupOnly,
+                        crate::runner::SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                    ),
                 );
             }
             assert_eq!(
@@ -6003,7 +6006,10 @@ mod tests {
                     0 => crate::runner::ProcessStopStatus::StillRunning,
                     1 => crate::runner::ProcessStopStatus::Inconclusive,
                     _ => crate::runner::ProcessStopStatus::ConfirmedStopped(
-                        crate::runner::ConfirmedTermination::from_reaped_group(),
+                        crate::runner::ConfirmedTermination::from_reaped_group(
+                            crate::runner::ContainmentTier::ProcessGroupOnly,
+                            crate::runner::SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                        ),
                     ),
                 }
             }
@@ -7433,7 +7439,10 @@ mod proptests {
                     0 => ProcessStopStatus::StillRunning,
                     1 => ProcessStopStatus::Inconclusive,
                     _ => ProcessStopStatus::ConfirmedStopped(
-                        crate::runner::ConfirmedTermination::from_reaped_group(),
+                        crate::runner::ConfirmedTermination::from_reaped_group(
+                            crate::runner::ContainmentTier::ProcessGroupOnly,
+                            crate::runner::SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                        ),
                     ),
                 }
             }

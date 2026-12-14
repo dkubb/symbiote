@@ -9,16 +9,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use symbiote_adapter_cli::{
-    CapabilityTaskRouter, ChildEnvPolicy, ChildOutputStream, ChildStdinStream, CliExecutionMode,
-    CliFailureClass, CliFailureDiagnostic, CliProviderConfig, CliProviderKind, CliTaskRoute,
-    CliTimeoutSecs, CliWorkerPort, CommandArgs, CommandSpec, CommandStdin, ConcurrentCliWorkerPort,
-    ConfirmedTermination, ExitCode, FakeProcessRunner, GroupKillOutcome, GroupProbeStatus,
-    LeaderPollStatus, MAX_COMMAND_STDIN_BYTES, MAX_PROMPT_BYTES, ManagedChildPort,
-    ProcessControlPort, ProcessError, ProcessExit, ProcessFailure, ProcessOutput, ProcessRunner,
-    ProcessSpawner, ProcessStopStatus, ProgramName, PromptText, ResponseSchemaProfile,
-    SecretEnvVarName, SharedProcessRunner, SpawnedProcess, StdProcessRunner, StdSpawnedProcess,
-    StdinDeliveryState, SyntheticOutcome, TaskRoute, TaskRouteKey, TerminationProofBasis,
-    WorkingDir, build_command_spec, provider_response_json_schema,
+    CapabilityTaskRouter, CgroupControlFile, CgroupLeafName, CgroupProcsState, CgroupV2Fs,
+    CgroupV2Leaf, CgroupV2Root, ChildEnvPolicy, ChildOutputStream, ChildStdinStream,
+    CliExecutionMode, CliFailureClass, CliFailureDiagnostic, CliProviderConfig, CliProviderKind,
+    CliTaskRoute, CliTimeoutSecs, CliWorkerPort, CommandArgs, CommandSpec, CommandStdin,
+    ConcurrentCliWorkerPort, ConfirmedTermination, ContainmentTier, ExitCode, FakeProcessRunner,
+    GroupKillOutcome, GroupProbeStatus, LeaderPollStatus, MAX_COMMAND_STDIN_BYTES,
+    MAX_PROMPT_BYTES, ManagedChildPort, OsProcessControl, ProcessControlPort, ProcessError,
+    ProcessExit, ProcessFailure, ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus,
+    ProgramName, PromptText, ResponseSchemaProfile, SecretEnvVarName, SessionEscapeStatus,
+    SharedProcessRunner, SpawnedProcess, StdProcessRunner, StdSpawnedProcess, StdinDeliveryState,
+    SyntheticOutcome, TaskRoute, TaskRouteKey, TerminationProofBasis, WorkingDir,
+    build_command_spec, is_delegated_cgroup_v2_root_ready, provider_response_json_schema,
     provider_response_openai_strict_schema, render_job_prompt, render_job_prompt_for_profile,
     render_routed_job_prompt_for_profile,
 };
@@ -2957,4 +2959,482 @@ fn acli_20_process_control_port_injects_kill_permission_probe_reap_abort_and_ini
             stop_handle: Some(_),
         }) if d.contains("thread spawn limit")
     ));
+}
+
+#[derive(Debug, Default)]
+struct Acli21CgroupState {
+    leaves: std::collections::BTreeMap<std::path::PathBuf, Vec<core::num::NonZeroU32>>,
+    kill_writes: usize,
+}
+
+#[derive(Debug, Clone)]
+struct Acli21CgroupFs {
+    state: Arc<Mutex<Acli21CgroupState>>,
+}
+
+impl Acli21CgroupFs {
+    fn new() -> Self {
+        Self { state: Arc::new(Mutex::new(Acli21CgroupState::default())) }
+    }
+}
+
+impl CgroupV2Fs for Acli21CgroupFs {
+    fn create_leaf_dir(&self, leaf_dir: &std::path::Path) -> std::io::Result<()> {
+        let mut guard =
+            self.state.lock().map_err(|_| std::io::Error::other("acli21 cgroup lock poisoned"))?;
+        drop(guard.leaves.insert(leaf_dir.to_path_buf(), Vec::new()));
+        Ok(())
+    }
+
+    fn remove_leaf_dir(&self, leaf_dir: &std::path::Path) -> std::io::Result<()> {
+        let mut guard =
+            self.state.lock().map_err(|_| std::io::Error::other("acli21 cgroup lock poisoned"))?;
+        drop(guard.leaves.remove(leaf_dir));
+        Ok(())
+    }
+
+    fn control_file_exists(&self, _leaf_dir: &std::path::Path, _file: CgroupControlFile) -> bool {
+        true
+    }
+
+    fn write_control_file(
+        &self,
+        leaf_dir: &std::path::Path,
+        file: CgroupControlFile,
+        bytes: &[u8],
+    ) -> std::io::Result<()> {
+        let mut guard =
+            self.state.lock().map_err(|_| std::io::Error::other("acli21 cgroup lock poisoned"))?;
+        let Some(pids) = guard.leaves.get_mut(leaf_dir) else {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing leaf"));
+        };
+        match file {
+            CgroupControlFile::Procs => {
+                let text = core::str::from_utf8(bytes)
+                    .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+                let pid = text
+                    .trim()
+                    .parse::<core::num::NonZeroU32>()
+                    .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+                pids.push(pid);
+                Ok(())
+            }
+            CgroupControlFile::Kill => {
+                pids.clear();
+                guard.kill_writes += 1;
+                Ok(())
+            }
+        }
+    }
+
+    fn read_control_file(
+        &self,
+        leaf_dir: &std::path::Path,
+        file: CgroupControlFile,
+    ) -> std::io::Result<String> {
+        let guard =
+            self.state.lock().map_err(|_| std::io::Error::other("acli21 cgroup lock poisoned"))?;
+        match file {
+            CgroupControlFile::Procs => {
+                let pids = guard.leaves.get(leaf_dir).cloned().unwrap_or_default();
+                Ok(pids.iter().map(|p| p.get().to_string()).collect::<Vec<_>>().join("\n"))
+            }
+            CgroupControlFile::Kill => Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "cgroup.kill is write-only",
+            )),
+        }
+    }
+}
+
+struct Acli21CgroupChild {
+    leaf: Option<CgroupV2Leaf<Acli21CgroupFs>>,
+    reaped: bool,
+    exited_once: bool,
+}
+
+impl ManagedChildPort for Acli21CgroupChild {
+    fn poll_leader_state(&mut self) -> std::io::Result<LeaderPollStatus> {
+        if self.exited_once {
+            Ok(LeaderPollStatus::ExitedUnreaped)
+        } else {
+            Ok(LeaderPollStatus::Running)
+        }
+    }
+
+    fn try_wait_exit(&mut self) -> std::io::Result<Option<ProcessExit>> {
+        self.reaped = true;
+        Ok(Some(ProcessExit::SUCCESS))
+    }
+
+    fn kill_process_group(&mut self) -> std::io::Result<GroupKillOutcome> {
+        if let Some(leaf) = self.leaf.as_mut() {
+            leaf.kill_cgroup().map_err(symbiote_adapter_cli::CgroupV2Error::into_io_error)?;
+        }
+        Ok(GroupKillOutcome::Signaled)
+    }
+
+    fn kill_direct_child(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn probe_group_stopped(&mut self) -> std::io::Result<GroupProbeStatus> {
+        if let Some(leaf) = self.leaf.as_ref() {
+            let state =
+                leaf.probe_empty().map_err(symbiote_adapter_cli::CgroupV2Error::into_io_error)?;
+            return Ok(match state {
+                CgroupProcsState::Empty => GroupProbeStatus::NoLiveMembers,
+                CgroupProcsState::Populated => GroupProbeStatus::LiveMembersRemain,
+            });
+        }
+        Ok(GroupProbeStatus::NoLiveMembers)
+    }
+
+    fn adopt_orphan_on_drop(&self) -> bool {
+        false
+    }
+
+    fn containment_tier(&self) -> ContainmentTier {
+        if self.leaf.is_some() {
+            ContainmentTier::FullContainment
+        } else {
+            ContainmentTier::ProcessGroupOnly
+        }
+    }
+
+    fn finalize_containment(&mut self) -> std::io::Result<()> {
+        if let Some(leaf) = self.leaf.as_mut() {
+            leaf.cleanup_leaf().map_err(symbiote_adapter_cli::CgroupV2Error::into_io_error)?;
+        }
+        Ok(())
+    }
+}
+
+struct Acli21Control {
+    root: CgroupV2Root,
+    fs: Acli21CgroupFs,
+    seq: u64,
+    exited_once: bool,
+}
+
+impl ProcessControlPort for Acli21Control {
+    type Child = Acli21CgroupChild;
+
+    fn containment_tier(&self) -> ContainmentTier {
+        if is_delegated_cgroup_v2_root_ready(&self.root, &self.fs) {
+            ContainmentTier::FullContainment
+        } else {
+            ContainmentTier::ProcessGroupOnly
+        }
+    }
+
+    fn spawn_child(
+        &mut self,
+        _spec: &CommandSpec,
+        _env_policy: &ChildEnvPolicy,
+    ) -> std::io::Result<Self::Child> {
+        let Some(pid) = core::num::NonZeroU32::new(4000) else {
+            return Err(std::io::Error::other("invalid pid"));
+        };
+        let name = CgroupLeafName::for_spawn(pid, self.seq);
+        self.seq += 1;
+        let mut leaf = CgroupV2Leaf::prepare(&self.root, &name, self.fs.clone())
+            .map_err(symbiote_adapter_cli::CgroupV2Error::into_io_error)?;
+        leaf.attach_pid(pid).map_err(symbiote_adapter_cli::CgroupV2Error::into_io_error)?;
+        if let Ok(mut guard) = self.fs.state.lock()
+            && let Some(pids) = guard.leaves.get_mut(leaf.leaf_dir())
+            && let Some(setsid_pid) = core::num::NonZeroU32::new(4001)
+        {
+            pids.push(setsid_pid);
+        }
+        Ok(Acli21CgroupChild { leaf: Some(leaf), reaped: false, exited_once: self.exited_once })
+    }
+
+    fn start_stdin(
+        &mut self,
+        _child: &mut Self::Child,
+        _stdin: &CommandStdin,
+    ) -> std::io::Result<Option<ChildStdinStream>> {
+        Ok(None)
+    }
+
+    fn start_stdout(
+        &mut self,
+        _child: &mut Self::Child,
+    ) -> std::io::Result<Option<ChildOutputStream>> {
+        Ok(Some(ChildOutputStream::ready(b"contained-ok".to_vec())))
+    }
+
+    fn start_stderr(
+        &mut self,
+        _child: &mut Self::Child,
+    ) -> std::io::Result<Option<ChildOutputStream>> {
+        Ok(Some(ChildOutputStream::ready(Vec::new())))
+    }
+}
+
+/// Bound to `spec/features/adapter-cli.feature` (`@ACLI-21`).
+#[test]
+fn acli_21_delegated_cgroup_v2_proves_full_containment_while_fallback_stays_honest() {
+    let Ok(root) = CgroupV2Root::try_new("/sys/fs/cgroup/symbiote") else {
+        return;
+    };
+    let Ok(program) = ProgramName::from_str("contained-cli") else {
+        return;
+    };
+    let spec = CommandSpec {
+        program,
+        args: CommandArgs::empty(),
+        stdin: CommandStdin::empty(),
+        working_dir: None,
+    };
+
+    // 1. Delegated cgroup v2 termination proves CgroupV2Empty + FullContainment + Contained.
+    let fs = Acli21CgroupFs::new();
+    let control = Acli21Control { root: root.clone(), fs: fs.clone(), seq: 0, exited_once: false };
+    let mut runner = StdProcessRunner::with_clock_control_and_timeout(
+        Arc::new(ManualClock::new()),
+        control,
+        CliTimeoutSecs::const_new::<5>(),
+    );
+    assert_eq!(runner.containment_tier(), ContainmentTier::FullContainment);
+
+    let spawned = runner.spawn(&spec);
+    assert!(spawned.is_ok());
+    if let Ok(mut handle) = spawned {
+        assert_eq!(handle.kill(), Ok(()));
+        let status = handle.poll_stop_status();
+        let witness = status.termination();
+        assert_eq!(
+            witness.map(ConfirmedTermination::basis),
+            Some(TerminationProofBasis::CgroupV2Empty)
+        );
+        assert_eq!(
+            witness.map(ConfirmedTermination::containment_tier),
+            Some(ContainmentTier::FullContainment)
+        );
+        assert_eq!(
+            witness.map(ConfirmedTermination::escape_status),
+            Some(SessionEscapeStatus::Contained)
+        );
+        assert_eq!(witness.map(ConfirmedTermination::guarantees_full_tree_containment), Some(true));
+    }
+    if let Ok(guard) = fs.state.lock() {
+        assert_eq!(guard.kill_writes, 1);
+        assert!(guard.leaves.is_empty());
+    }
+
+    // 2. Completing process under FullContainment surfaces FullContainment on ProcessOutput.
+    let fs_done = Acli21CgroupFs::new();
+    let control_done = Acli21Control { root, fs: fs_done, seq: 10, exited_once: true };
+    let mut done_runner = StdProcessRunner::with_clock_control_and_timeout(
+        Arc::new(ManualClock::new()),
+        control_done,
+        CliTimeoutSecs::const_new::<5>(),
+    );
+    let out = done_runner.run(&spec);
+    assert_eq!(
+        out,
+        Ok(ProcessOutput::new(ProcessExit::SUCCESS, "contained-ok", "")
+            .with_containment_tier(ContainmentTier::FullContainment))
+    );
+
+    // 3. ProcessGroupOnly fallback never claims Contained.
+    assert!(!ContainmentTier::ProcessGroupOnly.guarantees_full_tree_containment());
+    assert!(
+        !ContainmentTier::ProcessGroupOnly.permits_escape_status(SessionEscapeStatus::Contained)
+    );
+    assert_eq!(
+        ContainmentTier::ProcessGroupOnly.resolve_escape_status(SessionEscapeStatus::Contained),
+        (ContainmentTier::ProcessGroupOnly, SessionEscapeStatus::UnverifiedProcessGroupOnly)
+    );
+    assert_eq!(
+        ContainmentTier::ProcessGroupOnly
+            .resolve_escape_status(SessionEscapeStatus::EscapeDetected),
+        (ContainmentTier::ProcessGroupOnly, SessionEscapeStatus::EscapeDetected)
+    );
+}
+
+#[cfg(unix)]
+fn process_is_alive(pid: u32) -> bool {
+    let target = pid.to_string();
+    std::process::Command::new("/bin/kill")
+        .env_clear()
+        .args(["-0", "--", &target])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(unix)]
+fn kill_pid_and_wait_gone(pid: u32) {
+    let target = pid.to_string();
+    drop(
+        std::process::Command::new("/bin/kill")
+            .env_clear()
+            .args(["-s", "KILL", "--", &target])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while process_is_alive(pid) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+struct SetsidTestCleanupGuard {
+    dir: std::path::PathBuf,
+    same_group_pid_file: std::path::PathBuf,
+    escaped_pid_file: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for SetsidTestCleanupGuard {
+    fn drop(&mut self) {
+        for pid_file in [&self.same_group_pid_file, &self.escaped_pid_file] {
+            if let Ok(text) = std::fs::read_to_string(pid_file)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                kill_pid_and_wait_gone(pid);
+            }
+        }
+        drop(std::fs::remove_dir_all(&self.dir));
+    }
+}
+
+#[cfg(unix)]
+fn wait_for_pid_file(path: &std::path::Path, timeout: Duration) -> Option<u32> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(pid) = text.trim().parse::<u32>()
+            && pid > 0
+        {
+            return Some(pid);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    None
+}
+
+/// Bound to `spec/features/adapter-cli.feature` (`@ACLI-22`).
+#[cfg(unix)]
+#[test]
+fn acli_22_real_unix_setsid_escape_reports_process_group_only_without_leaking() {
+    let unique = format!(
+        "symbiote-acli22-setsid-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
+    let dir = std::env::temp_dir().join(unique);
+    assert!(std::fs::create_dir(&dir).is_ok());
+
+    let same_group_pid_file = dir.join("same_group.pid");
+    let escaped_pid_file = dir.join("escaped.pid");
+    let _cleanup_guard = SetsidTestCleanupGuard {
+        dir: dir.clone(),
+        same_group_pid_file: same_group_pid_file.clone(),
+        escaped_pid_file: escaped_pid_file.clone(),
+    };
+
+    let perl_script = r#"
+use strict;
+use warnings;
+use POSIX qw(setsid);
+my ($same_file, $esc_file) = @ARGV;
+my $write_atomic = sub {
+    my ($path, $pid) = @_;
+    my $tmp = "$path.tmp";
+    open my $fh, '>', $tmp or die $!;
+    print {$fh} "$pid\n";
+    close $fh;
+    rename $tmp, $path or die $!;
+};
+my $p1 = fork();
+die unless defined $p1;
+if ($p1 == 0) {
+    open STDIN, '<', '/dev/null';
+    open STDOUT, '>', '/dev/null';
+    open STDERR, '>', '/dev/null';
+    $write_atomic->($same_file, $$);
+    sleep 15;
+    exit 0;
+}
+my $p2 = fork();
+die unless defined $p2;
+if ($p2 == 0) {
+    setsid() or die $!;
+    open STDIN, '<', '/dev/null';
+    open STDOUT, '>', '/dev/null';
+    open STDERR, '>', '/dev/null';
+    $write_atomic->($esc_file, $$);
+    sleep 15;
+    exit 0;
+}
+sleep 15;
+"#;
+
+    let Ok(program) = ProgramName::from_str("/usr/bin/perl") else {
+        return;
+    };
+    let Ok(args) = CommandArgs::try_new(vec![
+        "-e".to_owned(),
+        perl_script.to_owned(),
+        same_group_pid_file.to_string_lossy().into_owned(),
+        escaped_pid_file.to_string_lossy().into_owned(),
+    ]) else {
+        return;
+    };
+    let spec = CommandSpec { program, args, stdin: CommandStdin::empty(), working_dir: None };
+
+    let mut runner = StdProcessRunner::new().with_timeout(CliTimeoutSecs::const_new::<10>());
+    assert_eq!(runner.control(), &OsProcessControl::new());
+    assert_eq!(runner.containment_tier(), ContainmentTier::ProcessGroupOnly);
+
+    let spawned = runner.spawn(&spec);
+    assert!(spawned.is_ok(), "failed to spawn perl setsid test process: {spawned:?}");
+    let Ok(mut handle) = spawned else {
+        return;
+    };
+
+    let same_group_pid = wait_for_pid_file(&same_group_pid_file, Duration::from_secs(5));
+    let escaped_pid = wait_for_pid_file(&escaped_pid_file, Duration::from_secs(5));
+    assert!(same_group_pid.is_some(), "same-group grandchild did not write PID file");
+    assert!(escaped_pid.is_some(), "setsid grandchild did not write PID file");
+    let (Some(same_pid), Some(esc_pid)) = (same_group_pid, escaped_pid) else {
+        return;
+    };
+    assert!(process_is_alive(same_pid));
+    assert!(process_is_alive(esc_pid));
+
+    // Terminate the spawned child process group and inspect the sealed witness.
+    assert_eq!(handle.kill(), Ok(()));
+    let status = handle.poll_stop_status();
+    let witness = status.termination();
+    assert!(witness.is_some(), "expected ConfirmedTermination witness after kill");
+    if let Some(w) = witness {
+        assert_eq!(w.containment_tier(), ContainmentTier::ProcessGroupOnly);
+        assert!(!w.guarantees_full_tree_containment());
+        assert_eq!(w.escape_status(), SessionEscapeStatus::UnverifiedProcessGroupOnly);
+        assert!(!w.escape_status().is_contained());
+    }
+
+    // Same-group grandchild was terminated cleanly by process-group SIGKILL.
+    assert!(!process_is_alive(same_pid), "same-group grandchild must be terminated");
+
+    // The setsid()-escaping grandchild left the managed process group; verify
+    // it survived process-group kill and then terminate it deterministically.
+    assert!(
+        process_is_alive(esc_pid),
+        "setsid grandchild should survive process-group-only kill on macOS / non-cgroup Linux"
+    );
+    kill_pid_and_wait_gone(esc_pid);
+    assert!(!process_is_alive(esc_pid), "escaped grandchild must be cleaned up deterministically");
 }

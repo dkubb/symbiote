@@ -188,3 +188,20 @@ Feature: Local CLI provider adapter for agy and codex
       When the ProcessControlPort injects transient and permanent kill errors, PermissionDenied zombie-only and live-member group kills, inconclusive and restricted-visibility group probes, reap-window failures, abort retry exhaustion, and stream setup init failures
       Then zombie-only PermissionDenied and restricted-visibility post-reap absence confirm termination with sealed ConfirmedTermination witnesses
       And live-member PermissionDenied, inconclusive probes, reap errors, abort exhaustion, and unconfirmed init-cleanup retain stop handles fail-closed without releasing capacity prematurely
+
+  Rule: Termination witnesses and outputs report ContainmentTier honestly
+
+    @ACLI-21
+    Scenario: Delegated cgroup v2 proves FullContainment while fallback stays honest
+      Given a StdProcessRunner with ProcessControlPort and CgroupV2Leaf over CgroupV2Fs
+      When delegated cgroup.kill terminates a subtree and removes its leaf
+      Then ConfirmedTermination records CgroupV2Empty, FullContainment, and Contained
+      And ProcessOutput records FullContainment while ProcessGroupOnly never claims Contained
+
+    @ACLI-22
+    Scenario: Real Unix setsid escape leaves OsProcessControl in ProcessGroupOnly
+      Given a StdProcessRunner backed by OsProcessControl without delegated cgroup v2
+      When a Unix child spawns a same-group grandchild and a setsid grandchild
+      Then handle.kill stops the same-group grandchild cleanly
+      And ConfirmedTermination reports ProcessGroupOnly and UnverifiedProcessGroupOnly
+      And the test stops the escaped grandchild through its PID file without leaks
