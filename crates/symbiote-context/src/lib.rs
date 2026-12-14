@@ -2309,6 +2309,237 @@ mod tests {
     mod context_store {
         use super::*;
 
+        mod find_id {
+            use super::*;
+
+            #[test]
+            fn locates_interned_contexts_handles_collisions_and_returns_none_when_absent() {
+                #[derive(Debug, Clone, PartialEq, Eq)]
+                struct FixedHash(u8);
+
+                impl core::hash::Hash for FixedHash {
+                    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+                        state.write_u8(7);
+                    }
+                }
+
+                impl ContextItemBytes for FixedHash {
+                    fn context_item_bytes(&self) -> usize {
+                        1
+                    }
+                }
+
+                let checked = (|| -> Option<()> {
+                    let mut store = ContextStore::<usize>::new();
+                    let empty = Context::empty();
+                    assert_eq!(store.find_id(&empty), None);
+                    for i in 0..40 {
+                        let ctx = Context::try_new(vec![i]).ok()?;
+                        let id = store.intern(ctx.clone()).ok()?;
+                        assert_eq!(store.find_id(&ctx), Some(id));
+                    }
+                    assert_eq!(store.find_id(&Context::try_new(vec![999]).ok()?), None);
+
+                    let mut col = ContextStore::<FixedHash>::new();
+                    let a = Context::try_new(vec![FixedHash(1)]).ok()?;
+                    let b = Context::try_new(vec![FixedHash(2)]).ok()?;
+                    let c = Context::try_new(vec![FixedHash(3)]).ok()?;
+                    let id_a = col.intern(a.clone()).ok()?;
+                    let id_b = col.intern(b.clone()).ok()?;
+                    assert_eq!(col.find_id(&a), Some(id_a));
+                    assert_eq!(col.find_id(&b), Some(id_b));
+                    assert_eq!(col.find_id(&c), None);
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod intern {
+            use super::*;
+
+            #[test]
+            fn allocates_deduplicates_and_rejects_byte_and_id_overflows() {
+                let checked = (|| -> Option<()> {
+                    let mut store = ContextStore::<alloc::string::String>::new();
+                    let c1 = Context::try_new(vec!["alpha".into()]).ok()?;
+                    let id1 = store.intern(c1.clone()).ok()?;
+                    assert_eq!(id1, ContextId::const_new::<1>());
+                    assert_eq!(store.intern(c1), Ok(id1));
+
+                    let oversized =
+                        Context::try_new(vec!["x".repeat(MAX_CONTEXT_TOTAL_BYTES), "!".into()])
+                            .ok()?;
+                    assert_eq!(store.intern(oversized), Err(ContextError::ByteLimitExceeded));
+
+                    let max_id = ContextId::const_new::<9_223_372_036_854_775_807>();
+                    let mut at_max = ContextStore::<u8>::with_start_id(max_id);
+                    assert_eq!(at_max.intern(Context::try_new(vec![1]).ok()?), Ok(max_id));
+                    assert_eq!(
+                        at_max.intern(Context::try_new(vec![2]).ok()?),
+                        Err(ContextError::LimitExceeded)
+                    );
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod intern_with_persist {
+            use super::*;
+
+            #[test]
+            fn persists_fresh_valid_entries_and_rolls_back_on_error_or_rejection() {
+                let checked = (|| -> Option<()> {
+                    let mut store = ContextStore::<alloc::string::String>::new();
+                    let ok_ctx = Context::try_new(vec!["hello".into()]).ok()?;
+                    let over =
+                        Context::try_new(vec!["a".repeat(MAX_CONTEXT_TOTAL_BYTES), "b".into()])
+                            .ok()?;
+
+                    let mut calls = 0usize;
+                    assert_eq!(
+                        store.intern_with_persist(over, |_, _| -> Result<(), &'static str> {
+                            calls += 1;
+                            Ok(())
+                        }),
+                        Ok(Err(ContextError::ByteLimitExceeded))
+                    );
+                    assert_eq!(calls, 0);
+
+                    assert_eq!(
+                        store.intern_with_persist(ok_ctx.clone(), |id, ctx| {
+                            calls += 1;
+                            assert_eq!(id, ContextId::const_new::<1>());
+                            assert_eq!(ctx, &ok_ctx);
+                            Err("io")
+                        }),
+                        Err("io")
+                    );
+                    assert_eq!(calls, 1);
+                    assert!(store.is_empty());
+
+                    assert_eq!(
+                        store.intern_with_persist(
+                            ok_ctx.clone(),
+                            |_, _| -> Result<(), &'static str> {
+                                calls += 1;
+                                Ok(())
+                            }
+                        ),
+                        Ok(Ok(ContextId::const_new::<1>()))
+                    );
+                    assert_eq!(calls, 2);
+
+                    assert_eq!(
+                        store.intern_with_persist(ok_ctx, |_, _| -> Result<(), &'static str> {
+                            calls += 1;
+                            Ok(())
+                        }),
+                        Ok(Ok(ContextId::const_new::<1>()))
+                    );
+                    assert_eq!(calls, 2);
+
+                    let mut exhausted =
+                        ContextStore::<u8>::from_entries_with_next_id(Vec::new(), None).ok()?;
+                    assert_eq!(
+                        exhausted.intern_with_persist(
+                            Context::try_new(vec![1]).ok()?,
+                            |_, _| -> Result<(), &'static str> {
+                                calls += 1;
+                                Ok(())
+                            }
+                        ),
+                        Ok(Err(ContextError::LimitExceeded))
+                    );
+                    assert_eq!(calls, 2);
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod from_entries {
+            use super::*;
+
+            #[test]
+            fn restores_bijection_and_rejects_duplicate_id_context_and_oversized_payload() {
+                let checked = (|| -> Option<()> {
+                    let id2 = ContextId::const_new::<2>();
+                    let id5 = ContextId::const_new::<5>();
+                    let a = Context::try_new(vec!["a".into()]).ok()?;
+                    let b = Context::try_new(vec!["b".into()]).ok()?;
+                    let restored = ContextStore::<alloc::string::String>::from_entries([
+                        (id5, b.clone()),
+                        (id2, a.clone()),
+                    ])
+                    .ok()?;
+                    assert_eq!(restored.entries(), vec![(id2, a.clone()), (id5, b)]);
+                    assert_eq!(restored.next_id(), Some(ContextId::const_new::<6>()));
+
+                    assert_eq!(
+                        ContextStore::from_entries([(id2, a.clone()), (id2, a.clone())]),
+                        Err(ContextStoreError::DuplicateId(id2))
+                    );
+                    assert_eq!(
+                        ContextStore::from_entries([(id2, a.clone()), (id5, a)]),
+                        Err(ContextStoreError::DuplicateContext { existing: id2, duplicate: id5 })
+                    );
+                    let over =
+                        Context::try_new(vec!["z".repeat(MAX_CONTEXT_TOTAL_BYTES), "!".into()])
+                            .ok()?;
+                    assert_eq!(
+                        ContextStore::from_entries([(id2, over)]),
+                        Err(ContextStoreError::ByteLimitExceeded {
+                            id: id2,
+                            actual: MAX_CONTEXT_TOTAL_BYTES + 1,
+                            max: MAX_CONTEXT_TOTAL_BYTES,
+                        })
+                    );
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod from_entries_with_next_id {
+            use super::*;
+
+            #[test]
+            fn preserves_valid_watermarks_and_rejects_watermark_at_or_below_max() {
+                let checked = (|| -> Option<()> {
+                    let id3 = ContextId::const_new::<3>();
+                    let id8 = ContextId::const_new::<8>();
+                    let c = Context::try_new(vec![42u8]).ok()?;
+
+                    let empty_custom =
+                        ContextStore::<u8>::from_entries_with_next_id(Vec::new(), Some(id8))
+                            .ok()?;
+                    assert_eq!(empty_custom.next_id(), Some(id8));
+
+                    let valid =
+                        ContextStore::from_entries_with_next_id([(id3, c.clone())], Some(id8))
+                            .ok()?;
+                    assert_eq!(valid.next_id(), Some(id8));
+
+                    let exhausted =
+                        ContextStore::from_entries_with_next_id([(id3, c.clone())], None).ok()?;
+                    assert_eq!(exhausted.next_id(), None);
+
+                    assert_eq!(
+                        ContextStore::from_entries_with_next_id([(id3, c.clone())], Some(id3)),
+                        Err(ContextStoreError::NextIdNotPastMax { max_id: id3, next_id: id3 })
+                    );
+                    assert_eq!(
+                        ContextStore::from_entries_with_next_id([(id8, c)], Some(id3),),
+                        Err(ContextStoreError::NextIdNotPastMax { max_id: id8, next_id: id3 })
+                    );
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
+
         mod provenance_witness {
             use super::*;
 
@@ -2622,6 +2853,38 @@ mod proptests {
     mod context_store {
         use super::*;
 
+        mod find_id {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn returns_assigned_id_for_present_contexts_and_none_for_absent(
+                    values in prop::collection::vec(0_u8..48, 0..=40),
+                    probe in 48_u8..64,
+                ) {
+                    let mut store = ContextStore::<u8>::new();
+                    let mut expected = alloc::collections::BTreeMap::new();
+                    for v in values {
+                        let ctx = Context::try_new(vec![v]);
+                        prop_assert!(ctx.is_ok());
+                        if let Ok(ctx) = ctx {
+                            let id = store.intern(ctx.clone());
+                            prop_assert!(id.is_ok());
+                            if let Ok(id) = id {
+                                let _ = expected.entry(v).or_insert(id);
+                                prop_assert_eq!(store.find_id(&ctx), expected.get(&v).copied());
+                            }
+                        }
+                    }
+                    let absent = Context::try_new(vec![probe]);
+                    prop_assert!(absent.is_ok());
+                    if let Ok(absent) = absent {
+                        prop_assert_eq!(store.find_id(&absent), None);
+                    }
+                }
+            }
+        }
+
         mod intern {
             use super::*;
 
@@ -2650,6 +2913,142 @@ mod proptests {
                                 prop_assert_eq!(res, Err(ContextError::ByteLimitExceeded));
                                 prop_assert_eq!(store.find_id(&ctx), None);
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        mod intern_with_persist {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn invokes_persist_only_for_fresh_valid_contexts_and_preserves_state_on_err(
+                    sizes in prop::collection::vec(
+                        prop_oneof![
+                            0usize..=64,
+                            (MAX_CONTEXT_TOTAL_BYTES - 1)..=(MAX_CONTEXT_TOTAL_BYTES + 1),
+                        ],
+                        0..=24,
+                    ),
+                    fail_persist in any::<bool>(),
+                ) {
+                    let mut store = ContextStore::<PropSyntheticBytes>::new();
+                    for size in sizes {
+                        let ctx = Context::try_new(vec![PropSyntheticBytes(size)]);
+                        prop_assert!(ctx.is_ok());
+                        if let Ok(ctx) = ctx {
+                            let already = store.find_id(&ctx);
+                            let len_before = store.len();
+                            let next_before = store.next_id();
+                            let mut called = false;
+                            let res = store.intern_with_persist(ctx.clone(), |_, _| {
+                                called = true;
+                                if fail_persist { Err("persist-err") } else { Ok(()) }
+                            });
+                            if size > MAX_CONTEXT_TOTAL_BYTES {
+                                prop_assert_eq!(res, Ok(Err(ContextError::ByteLimitExceeded)));
+                                prop_assert!(!called);
+                                prop_assert_eq!(store.len(), len_before);
+                                prop_assert_eq!(store.next_id(), next_before);
+                            } else if let Some(existing) = already {
+                                prop_assert_eq!(res, Ok(Ok(existing)));
+                                prop_assert!(!called);
+                                prop_assert_eq!(store.len(), len_before);
+                            } else if fail_persist {
+                                prop_assert_eq!(res, Err("persist-err"));
+                                prop_assert!(called);
+                                prop_assert_eq!(store.len(), len_before);
+                                prop_assert_eq!(store.next_id(), next_before);
+                            } else {
+                                prop_assert!(matches!(res, Ok(Ok(_))));
+                                prop_assert!(called);
+                                prop_assert_eq!(store.len(), len_before + 1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        mod from_entries {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn round_trips_unique_entries_and_rejects_duplicate_ids_or_values(
+                    raw_ids in prop::collection::vec(1_u64..=128, 0..=16),
+                    raw_vals in prop::collection::vec(0_u8..16, 0..=16),
+                ) {
+                    let count = raw_ids.len().min(raw_vals.len());
+                    let mut entries = Vec::with_capacity(count);
+                    let mut seen_ids = alloc::collections::BTreeSet::new();
+                    let mut seen_vals = alloc::collections::BTreeSet::new();
+                    let mut dup_id = None;
+                    let mut dup_val = false;
+                    for i in 0..count {
+                        let id = ContextId::try_new(raw_ids[i]);
+                        let ctx = Context::try_new(vec![raw_vals[i]]);
+                        prop_assert!(id.is_ok() && ctx.is_ok());
+                        if let (Ok(id), Ok(ctx)) = (id, ctx) {
+                            if dup_id.is_none() && !dup_val {
+                                if !seen_ids.insert(id) {
+                                    dup_id = Some(id);
+                                } else if !seen_vals.insert(raw_vals[i]) {
+                                    dup_val = true;
+                                }
+                            }
+                            entries.push((id, ctx));
+                        }
+                    }
+                    let res = ContextStore::from_entries(entries.clone());
+                    if let Some(id) = dup_id {
+                        prop_assert_eq!(res, Err(ContextStoreError::DuplicateId(id)));
+                    } else if dup_val {
+                        let is_dup_ctx = matches!(res, Err(ContextStoreError::DuplicateContext { .. }));
+                        prop_assert!(is_dup_ctx);
+                    } else {
+                        prop_assert!(res.is_ok());
+                        if let Ok(store) = res {
+                            prop_assert_eq!(store.len(), count);
+                            for (id, ctx) in &entries {
+                                prop_assert_eq!(store.get(*id), Some(ctx));
+                                prop_assert_eq!(store.find_id(ctx), Some(*id));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        mod from_entries_with_next_id {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn accepts_watermarks_strictly_past_max_and_rejects_at_or_below_max(
+                    max_raw in 1_u64..=512,
+                    candidate_raw in 1_u64..=1024,
+                    use_none in any::<bool>(),
+                ) {
+                    let max_id = ContextId::try_new(max_raw);
+                    let candidate = ContextId::try_new(candidate_raw);
+                    let ctx = Context::try_new(vec![1u8]);
+                    prop_assert!(max_id.is_ok() && candidate.is_ok() && ctx.is_ok());
+                    if let (Ok(max_id), Ok(candidate), Ok(ctx)) = (max_id, candidate, ctx) {
+                        let watermark = if use_none { None } else { Some(candidate) };
+                        let res = ContextStore::from_entries_with_next_id([(max_id, ctx)], watermark);
+                        if use_none || candidate > max_id {
+                            prop_assert_eq!(res.map(|s| s.next_id()), Ok(watermark));
+                        } else {
+                            prop_assert_eq!(
+                                res,
+                                Err(ContextStoreError::NextIdNotPastMax {
+                                    max_id,
+                                    next_id: candidate,
+                                })
+                            );
                         }
                     }
                 }
