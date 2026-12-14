@@ -1,209 +1,209 @@
 Feature: Deterministic Simulation Testing world, fault injection, and replay-confluence oracle
   The symbiote-sim crate executes the production Runtime Coordinator against a
-  seeded SimWorker under a bounded five-class FaultProfile, verifies invariants
-  after every tick, and validates causal replay confluence across random
-  topological linearizations of the EventLogSnapshot.
+  seeded simulation worker under a bounded five-class fault profile, verifies
+  invariants after every tick, and validates causal replay confluence across
+  random topological linearizations of the EventLog snapshot.
 
-  Rule: DemoScenario executes a hierarchical WorkflowNet with dynamic Splices cleanly
+  Rule: Hierarchical demo scenario executes a WorkflowNet with dynamic Splices cleanly
 
     @SIM-01
-    Scenario: Clean hierarchical Splice demo completes with PatternRef and Inline expansions
-      Given a DemoScenario initialized with SimSeed 1 and FaultProfile::clean
-      And an InMemoryPatternCatalog containing the distilled remediation Pattern
-      When run_hierarchical_splice_demo drives Coordinator through Plan, Composite Implement, Verify, and Ship
-      Then Coordinator admits both the PatternRef remediation Splice and the Inline post-verification Splice
+    Scenario: Clean hierarchical Splice demo completes with pattern-reference and inline expansions
+      Given a hierarchical Splice demo initialized with seed 1 and zero faults
+      And a PatternCatalog containing the distilled remediation Pattern
+      When the hierarchical Splice simulation drives Coordinator through Plan, Composite Implement, Verify, and Ship
+      Then Coordinator admits both the pattern-reference remediation Splice and the inline post-verification Splice
       And the root WorkflowNet reaches exit with the exact canonical Context
-      And ScopeRollup reports both the root ScopeInstance and the child Implement ScopeInstance as Returned and Drained with zero open Jobs
+      And scope rollup reports both the root ScopeInstance and the child Implement ScopeInstance as Returned and Drained with zero open Jobs
 
   Rule: Completion reordering preserves deterministic Context join and seed reproducibility
 
     @SIM-02
     Scenario: Full completion reordering keeps identical seed output and declared port-order Context
-      Given a FaultProfile with reorder_pct set to 100 and all other fault probabilities set to 0
-      When DemoScenario executes under repeated identical seeds and across distinct seeds
-      Then identical seeds produce identical SimReport results
+      Given a fault profile with completion reordering at 100 percent and all other fault probabilities at 0 percent
+      When the hierarchical Splice simulation executes under repeated identical seeds and across distinct seeds
+      Then identical seeds produce identical simulation reports
       And every reordered seed produces the exact same canonical Context at root exit regardless of parallel completion order
 
-  Rule: InDoubt Jobs reconcile or retry with RetrySafetyEvidence and isolate LateNotifications
+  Rule: InDoubt Jobs reconcile or retry with RetrySafetyEvidence and isolate late notifications
 
     @SIM-03
-    Scenario: Dropped Running acknowledgments trigger InDoubt reconciliation, guarded retries, and isolated LateNotifications
-      Given a FaultProfile with in_doubt_pct set to 100 and all other fault probabilities set to 0
-      When DemoScenario executes across multiple seeds with SimWorker dropping Running acknowledgments
+    Scenario: Dropped Running acknowledgments trigger InDoubt reconciliation, guarded retries, and isolated late notifications
+      Given a fault profile with in-doubt injection at 100 percent and all other fault probabilities at 0 percent
+      When the hierarchical Splice simulation executes across multiple seeds with dropped Running acknowledgments
       Then InDoubt Jobs either reconcile back to Running or present RetrySafetyEvidence and supersede into Retried replacements
-      And resurfaced LateNotifications from superseded Jobs persist without mutating any Marking
+      And resurfaced late notifications from superseded Jobs persist without mutating any Marking
       And every Session completes with the exact canonical Context and passes replay confluence
 
-  Rule: Cooperative cancellation races enforce ObservedNoSuccess and persist refusals
+  Rule: Cooperative cancellation races enforce observed-cancel no-success and persist refusals
 
     @SIM-04
-    Scenario: Cancel races refuse stale Succeeded after CancelAcknowledged and refuse late CancelAcknowledged after Succeeded
-      Given a SimWorker configured for both AlwaysAckFirst and AlwaysSuccessFirst cancel race orders
-      When Coordinator invokes request_cancel on a Running Job in each cancel race mode
-      Then AlwaysAckFirst moves the Job to CancelObserved, refuses the stale Succeeded report, consumes its EventId, and admits JobCancelled with zero data Tokens
-      And AlwaysSuccessFirst admits JobSucceeded with the output Token and refuses the late CancelAcknowledged report
+    Scenario: Cancel races refuse stale success after cancel acknowledgement and refuse late cancel acknowledgement after success
+      Given a simulation worker configured for both acknowledge-first and success-first cancel race orders
+      When Coordinator requests cancellation on a Running Job in each cancel race mode
+      Then acknowledge-first moves the Job to CancelObserved, refuses the stale success report, consumes its EventId, and admits Job cancellation with zero data Tokens
+      And success-first admits Job success with the output Token and refuses the late cancel acknowledgement report
 
-  Rule: Mid-flight Coordinator crashes recover seamlessly from persisted EventLogSnapshot
+  Rule: Mid-flight Coordinator crashes recover seamlessly from persisted EventLog snapshots
 
     @SIM-05
-    Scenario: Dropping and reconstructing Coordinator via Coordinator::recover completes with zero identifier collisions
-      Given a FaultProfile with crash_recover_pct set to 100 and all other fault probabilities set to 0
-      When DemoScenario drops the live Coordinator mid-flight and reconstructs it via Coordinator::recover with a fresh DeterministicEnv
-      Then every recovered tick passes InvariantOracle::check_step_invariants
+    Scenario: Dropping and reconstructing Coordinator during recovery completes with zero identifier collisions
+      Given a fault profile with crash recovery at 100 percent and all other fault probabilities at 0 percent
+      When the simulation drops the live Coordinator mid-flight and recovers it with a fresh RuntimeEnv
+      Then every recovered tick passes per-step invariant verification
       And multiple mid-flight crashes recover without identifier collisions
       And the Session completes with the exact canonical Context
 
-  Rule: Missing PatternRef proposals fail closed without crashing the Session
+  Rule: Missing pattern-reference proposals fail closed without crashing the Session
 
     @SIM-06
-    Scenario: Malformed PatternRef fails the proposing Job with ValidationRejected while isolating Terminal side-branches
-      Given a FaultProfile with malformed_splice_pct set to 100 and all other fault probabilities set to 0
-      When SimWorker proposes a missing PatternRef on an isolated Terminal side-branch Job
-      Then Coordinator fails that side-branch Job with FailureKind::ValidationRejected without crashing
+    Scenario: Malformed pattern reference fails the proposing Job with validation rejection while isolating Terminal side-branches
+      Given a fault profile with malformed Splice injection at 100 percent and all other fault probabilities at 0 percent
+      When the simulation worker proposes a missing pattern reference on an isolated Terminal side-branch Job
+      Then Coordinator fails that side-branch Job with validation rejection without crashing
       And the root WorkflowNet still completes with the exact canonical Context and zero unmatched guarded Tokens
 
   Rule: Multi-seed chaos sweeps satisfy per-tick invariants and causal replay confluence
 
     @SIM-07
     Scenario: Sixty-seed chaos sweep exercises all five fault classes and passes replay-confluence verification
-      Given FaultProfile::chaos with non-zero probabilities across all five fault classes
-      When run_seed_sweep executes sixty consecutive seeds with per-tick InvariantOracle checks and verify_replay_confluence
+      Given a chaos fault profile with non-zero probabilities across all five fault classes
+      When the multi-seed sweep executes sixty consecutive seeds with per-tick invariant checks and replay-confluence verification
       Then every seed completes with the exact canonical Context and both dynamic Splices admitted
-      And the sweep triggers completion reordering, InDoubt retries, cancellation races, malformed PatternRef failures, and mid-flight crash recoveries
-      And every randomized Kahn causal linearization replays to an identical admission_count, is_root_exited, root_exit_tokens, and scope_rollup
+      And the sweep triggers completion reordering, InDoubt retries, cancellation races, malformed pattern-reference failures, and mid-flight crash recoveries
+      And every randomized causal linearization replays to an identical admitted Job count, root exit status, root exit Tokens, and scope rollup
 
   Rule: Deep nested composite ScopeInstances isolate concurrent invocations and child Splices
 
     @SIM-08
     Scenario: Three-level nested composite WorkflowNet runs two concurrent same-composite invocations under chaos
-      Given a DeepHierarchyScenario with Root, Composite Level1, and Composite Level2 containing fan-out, fan-in, and a child-scope PatternRef Splice
-      When two parallel branches feed distinct ContextId values into the same Composite Level1 Transition under FaultProfile::chaos
+      Given a deep hierarchy WorkflowNet with Root, Composite Level1, and Composite Level2 containing fan-out, fan-in, and a child-scope pattern-reference Splice
+      When two parallel branches feed distinct ContextId values into the same Composite Level1 Transition under chaos faults
       Then Runtime creates five isolated ScopeInstances and admits one child-scope Splice inside each Level2 ScopeInstance
       And zero cross-scope Token contamination occurs across interleaved executions and mid-flight Coordinator recoveries
       And the root WorkflowNet exits with the exact canonical twenty-one-item Context and passes causal replay confluence
 
-  Rule: Guarded conflict branching isolates Control ports and diagnoses unmatched tokens as Stuck
+  Rule: Guarded conflict branching isolates Control ports and diagnoses unmatched Tokens as Stuck
 
     @SIM-09
     Scenario: Dynamic guarded branching executes matched paths with zero Control payload leak and reports Stuck on unmatched GuardTags
-      Given a GuardedBranchingScenario embedding a three-path guarded_branch composite behind a downstream PortKind::Control gate and a parallel PortKind::Dependency lane
-      When a seeded SimWorker dynamically selects Alpha, Beta, Gamma, an unmatched router GuardTag, or an unmatched Control GuardTag under FaultProfile::chaos
+      Given a guarded branching WorkflowNet embedding a three-path guarded composite behind a downstream Control PortKind gate and a parallel Dependency PortKind lane
+      When a seeded simulation worker dynamically selects Alpha, Beta, Gamma, an unmatched router GuardTag, or an unmatched Control GuardTag under chaos faults
       Then each matched path executes only its single selected branch Transition without conflict and exits with only Dependency Context items
-      And each unmatched GuardTag halts cleanly in TickOutcome::Stuck with the exact unmatched Token rather than hanging in Idle
-      And both completed and Stuck EventLogSnapshots pass causal replay confluence
+      And each unmatched GuardTag halts cleanly in Stuck with the exact unmatched Token rather than hanging in Idle
+      And both completed and Stuck EventLog snapshots pass causal replay confluence
 
-  Rule: Capacity saturation and Ranker policies preserve admission bounds and canonical Context
+  Rule: Capacity saturation and ranker policies preserve admission bounds and canonical Context
 
     @SIM-10
-    Scenario: Differential policy sweep across Capacity 1, 2, 4 and both Rankers preserves Context and replay confluence
+    Scenario: Differential policy sweep across capacity 1, 2, 4 and both rankers preserves Context and replay confluence
       Given a four-branch fan-out-join WorkflowNet with descending branch CapabilityId values
-      When SchedulerStressScenario executes the same seed under Capacity 1, Capacity 2, and Capacity 4 with both CausalFifoRanker and CapabilityPriorityRanker under FaultProfile::chaos
-      Then CausalFifoRanker and CapabilityPriorityRanker select distinct submission orders when Created Jobs compete for Capacity
-      And TickOutcome::Blocked triggers accurately while admission_count stays less than or equal to Capacity on every tick
+      When the Scheduler stress scenario executes the same seed under capacity 1, capacity 2, and capacity 4 with both causal-FIFO and capability-priority rankers under chaos faults
+      Then causal-FIFO and capability-priority rankers select distinct submission orders when Created Jobs compete for capacity
+      And Blocked triggers accurately while the admitted Job count stays less than or equal to capacity on every tick
       And every policy configuration completes with the exact same canonical Context and passes causal replay confluence
 
   Rule: ArtifactStore enforces five-state availability fault injection and payload size bounds
 
     @SIM-11
-    Scenario: ArtifactStore fault injection exercises all five ArtifactStatus modes and byte limits
-      Given an InMemoryArtifactStore configured with a bounded byte cap
-      When run_artifact_store_chaos stores seeded payloads, checks deduplication, overrides every ArtifactStatus mode, clears overrides, and submits an oversized payload
+    Scenario: ArtifactStore fault injection exercises all five availability modes and byte limits
+      Given an ArtifactStore configured with a bounded byte cap
+      When ArtifactStore chaos testing stores seeded payloads, checks deduplication, overrides every availability mode, clears overrides, and submits an oversized payload
       Then lookups return Available, TransientlyUnavailable, DurablyMissing, Invalid, and Redacted with zero silent data corruption
       And clearing an override restores the exact stored byte sequence
-      And oversized payloads fail closed with ArtifactStoreError::PayloadTooLarge
+      And oversized payloads fail closed with a payload-too-large error
 
   Rule: Live CLI and OpenResponses adapters fail closed under seeded chaos and Coordinator recovery
 
     @SIM-12
-    Scenario: CliWorkerPort and OpenResponsesWorkerPort survive transport, HTTP, malformed payload, and cancel chaos across Coordinator recovery
+    Scenario: CLI and OpenResponses workers survive transport, HTTP, malformed payload, and cancel chaos across Coordinator recovery
       Given an adapter chaos WorkflowNet with a main path proposing dynamic Splices and three isolated Terminal side-branches
-      When run_cli_adapter_chaos fuzzes agy and codex FakeProcessRunner outputs and run_llm_adapter_chaos fuzzes OpenResponses FakeHttpTransport responses under mid-flight Coordinator::recover
-      Then malformed JSON, refusals, and invalid inline WorkflowNets fail side-branch Jobs with FailureKind::ValidationRejected
-      And non-zero exits, spawn failures, provider errors, and HTTP 429 or 500 fail side-branch Jobs with FailureKind::CapabilityError while HTTP 408 and transport timeouts fail with FailureKind::TimedOut
-      And pre-execution request_cancel admits JobCancelled with zero subprocess or HTTP calls
+      When CLI adapter chaos fuzzes agy and codex process outputs and LLM adapter chaos fuzzes OpenResponses HTTP responses under mid-flight Coordinator recovery
+      Then malformed JSON, refusals, and invalid inline WorkflowNets fail side-branch Jobs with validation rejection
+      And non-zero exits, spawn failures, provider errors, and HTTP 429 or 500 fail side-branch Jobs with capability error while HTTP 408 and transport timeouts fail with timed-out failure
+      And pre-execution cancellation admits Job cancellation with zero subprocess or HTTP calls
       And every Session completes with the exact canonical Context and passes causal replay confluence
 
   Rule: Continuous multi-scenario chaos sweeps verify every simulation world end to end
 
     @SIM-13
     Scenario: Continuous chaos sweep runs every scenario track with per-tick invariants and replay confluence
-      Given FaultProfile::chaos across DemoScenario, DeepHierarchyScenario, GuardedBranchingScenario, SchedulerStressScenario, ArtifactStore chaos, and CLI and OpenResponses adapter chaos
-      When run_continuous_sweep executes consecutive seeds across every scenario track
-      Then every seed satisfies every InvariantOracle check, exact canonical Context or Stuck diagnosis, and randomized Kahn causal replay confluence
-      And aggregate ContinuousSweepMetrics confirm crashes, store faults, retries, cancel races, splices, Stuck diagnoses, Blocked ticks, and adapter and ArtifactStore faults all execute cleanly
+      Given chaos faults across hierarchical demo, deep hierarchy, guarded branching, Scheduler stress, ArtifactStore chaos, and CLI and OpenResponses adapter chaos
+      When the continuous chaos sweep executes consecutive seeds across every scenario track
+      Then every seed satisfies every invariant check, exact canonical Context or Stuck diagnosis, and randomized causal replay confluence
+      And aggregate sweep metrics confirm crashes, store faults, retries, cancel races, Splices, Stuck diagnoses, Blocked ticks, and adapter and ArtifactStore faults all execute cleanly
 
-  Rule: Transient EventLogStore persistence faults preserve store parity and WorkerReport durability
+  Rule: Transient EventLogStore persistence faults preserve store parity and worker report durability
 
     @SIM-14
-    Scenario: FaultyEventLogStore injects transient persistence failures while preserving store parity and canonical replay
-      Given a FaultProfile with store_fault_pct set to 100 and FaultyEventLogStore capping consecutive faults
-      When DemoScenario executes under transient persist_accepted and persist_rejected errors
-      Then check_store_parity holds on every failed and succeeded tick
-      And pending WorkerReport values remain durable across retries until persisted
+    Scenario: Fault-injecting EventLogStore injects transient persistence failures while preserving store parity and canonical replay
+      Given a fault profile with store fault injection at 100 percent and a fault-injecting EventLogStore capping consecutive faults
+      When the hierarchical Splice simulation executes under transient accepted and rejected persistence errors
+      Then store parity holds on every failed and succeeded tick
+      And pending worker reports remain durable across retries until persisted
       And the Session completes with the exact canonical Context and passes causal replay confluence
 
-  Rule: Oversized inline WorkflowNet expansions trigger SpliceRejected cleanly under chaos
+  Rule: Oversized inline WorkflowNet expansions trigger Splice rejection cleanly under chaos
 
     @SIM-15
-    Scenario: Oversized inline expansions and concurrent MAX_PLACES overflow reject via SpliceRejected without crashing
-      Given FaultProfile::chaos with oversized_splice_pct enabled and a two-branch concurrent splice overflow workflow
-      When DemoScenario injects MAX_PLACES inline expansions on isolated Terminal side-branches and run_concurrent_splice_overflow_chaos races two half-capacity inline nets
-      Then Coordinator admits Fact::SpliceRejected with PlaceLimitExceeded without crashing or corrupting the active Revision
-      And every Session completes cleanly under transient store faults and mid-flight Coordinator::recover
-      And every EventLogSnapshot passes exhaustive fifteen-field StateFingerprint replay confluence
+    Scenario: Oversized inline expansions and concurrent place-limit overflow reject via Splice rejection without crashing
+      Given chaos faults with oversized Splice injection enabled and a two-branch concurrent Splice overflow WorkflowNet
+      When the simulation injects maximum-place inline expansions on isolated Terminal side-branches and races two half-capacity inline WorkflowNets
+      Then Coordinator admits a Splice-rejected Fact for place-limit overflow without crashing or corrupting the active Revision
+      And every Session completes cleanly under transient store faults and mid-flight Coordinator recovery
+      And every EventLog snapshot passes exhaustive fifteen-field state-fingerprint replay confluence
 
   Rule: Parametric generated WorkflowNets satisfy differential policy equivalence and bimodal chaos
 
     @SIM-16
     Scenario: Randomly generated compositional WorkflowNets survive bimodal faults, hostile workers, and differential policies
       Given a seeded constructive generator composing sequences, fan-out-joins, guarded branches, nested composites, control-only transitions, multi-port same-place joins, bounded feedback loops, and adversarial Splices
-      When run_generated_workflow_chaos executes sixty generated worlds under bimodal FaultProfile sampling, variable-latency hostile SimWorker delivery, and randomized Capacity and Ranker policies
-      Then every JobSubmitted tick passes verify_ranked_prefix and every tick preserves step invariants and EventLogStore parity
+      When generated-workflow chaos executes sixty generated worlds under bimodal fault sampling, variable-latency hostile worker delivery, and randomized capacity and ranker policies
+      Then every Job-submitted tick passes ranked-prefix verification and every tick preserves step invariants and EventLogStore parity
       And every generated world matches its clean alternate-policy reference Context at root exit
-      And every mid-flight and final EventLogSnapshot passes exhaustive fifteen-field StateFingerprint replay confluence
+      And every mid-flight and final EventLog snapshot passes exhaustive fifteen-field state-fingerprint replay confluence
 
   Rule: Compiled TaskGraph plans execute confluently across filters, capacities, and YAML fuzzing
 
     @SIM-17
     Scenario: Randomized TaskGraph plans round-trip YAML, compile to WorkflowNets, and preserve capacity equivalence
       Given a seeded acyclic TaskGraph generator covering chains, diamonds, multi-root forks, multi-leaf joins, mixed TaskStatus values, and hostile YAML mutations
-      When run_plan_to_petri_chaos parses YAML, rejects malformed YAML and invalid task structures fail-closed, compiles filtered subgraphs, and executes them under bimodal faults and differential capacities
-      Then every compiled WorkflowNet retains declared Dependency ports while provenance-aware joins preserve declared causal order and exact duplicate-free Context retention identically across Capacity 1 and Capacity 4
-      And every EventLogSnapshot passes context-verified replay_with_contexts confluence
+      When plan-to-Petri chaos parses YAML, rejects malformed YAML and invalid task structures fail-closed, compiles filtered subgraphs, and executes them under bimodal faults and differential capacities
+      Then every compiled WorkflowNet retains declared Dependency ports while provenance-aware joins preserve declared causal order and exact duplicate-free Context retention identically across capacity 1 and capacity 4
+      And every EventLog snapshot passes Context-checked replay confluence
 
-  Rule: Durable on-disk SessionPersistence preserves in-memory parity and fails closed on corruption
+  Rule: Durable on-disk persistence preserves non-persistent store parity and fails closed on corruption
 
     @SIM-18
-    Scenario: FileEventLogStore and FileContextLog survive mid-flight disk reopens and reject on-disk corruption
-      Given a DemoScenario backed by real on-disk SessionPersistence with FileEventLogStore and FileContextLog
-      When run_file_store_chaos drops and reopens Coordinator mid-flight, saves and reloads contexts.json, and injects unacknowledged torn trailing lines, complete-line corruption, unknown fields, duplicates, and OS lock contention
-      Then the reopened disk stores match an InMemoryEventLogStore twin identically and pass replay_with_contexts confluence
+    Scenario: File-backed EventLog and Context logs survive mid-flight disk reopens and reject on-disk corruption
+      Given a hierarchical Splice simulation backed by real durable disk persistence
+      When file-store chaos drops and reopens Coordinator mid-flight, saves and reloads contexts.json, and injects unacknowledged torn trailing lines, complete-line corruption, unknown fields, duplicates, and OS lock contention
+      Then the reopened disk stores match a non-persistent EventLogStore twin identically and pass Context-checked replay confluence
       And unacknowledged incomplete trailing lines auto-truncate cleanly on writable open while every complete-line corruption and lock-contention probe fails closed without corrupting durable state
 
-  Rule: Concurrent CLI and OpenResponses adapters preserve parallel execution and CancelPending retries
+  Rule: Concurrent CLI and OpenResponses adapters preserve parallel execution and cancel retries
 
     @SIM-19
-    Scenario: ConcurrentCliWorkerPort and ConcurrentOpenResponsesWorkerPort survive parallel polling, routing, and cancel retries
-      Given a three-way parallel WorkflowNet with three isolated Terminal side-branches and a CapabilityTaskRouter mixing synthetic and routed CLI capabilities
-      When run_concurrent_cli_adapter_chaos and run_concurrent_llm_adapter_chaos inject transient kill and cancel errors, spawn failures, mid-flight Coordinator::recover, and threaded spawner runs
-      Then multiple Jobs execute concurrently in flight while CancelPending retries terminate cleanly on subsequent ticks
-      And every Session completes with the exact canonical Context and passes replay_with_contexts confluence
+    Scenario: Concurrent CLI and OpenResponses workers survive parallel polling, routing, and cancel retries
+      Given a three-way parallel WorkflowNet with three isolated Terminal side-branches and a capability task router mixing synthetic and routed CLI capabilities
+      When concurrent CLI and LLM adapter chaos inject transient kill and cancel errors, spawn failures, mid-flight Coordinator recovery, and threaded spawner runs
+      Then multiple Jobs execute concurrently in flight while pending cancel retries terminate cleanly on subsequent ticks
+      And every Session completes with the exact canonical Context and passes Context-checked replay confluence
 
   Rule: ProcessControlPort fault injection preserves Coordinator safety and replay confluence
 
     @SIM-20
-    Scenario: SimProcessControlPort exercises kill, permission, probe, reap, abort, and init-cleanup faults through Coordinator
-      Given a WorkflowNet combining delivered and broken-pipe stdin main branches with four isolated Terminal side-branches running through StdProcessRunner, SimProcessControlPort, ConcurrentCliWorkerPort, SimClock, and Coordinator
-      When run_process_control_chaos injects transient and permanent kill errors, PermissionDenied zombie-only and live-member group kills, inconclusive and restricted-visibility group probes, reap-window errors, confirm_managed_abort retry exhaustion, and stream init-cleanup failures under FaultProfile chaos
-      Then every Coordinator tick preserves step invariants while unconfirmed stops retain scheduler capacity until confirmed termination witnesses arrive
-      And every Session completes with the canonical Context and passes replay_with_contexts confluence
+    Scenario: Simulated ProcessControlPort exercises kill, permission, probe, reap, abort, and init-cleanup faults through Coordinator
+      Given a WorkflowNet combining delivered and broken-pipe stdin main branches with four isolated Terminal side-branches running through a standard process runner, an injectable ProcessControlPort, concurrent CLI workers, an injectable clock, and Coordinator
+      When process-control chaos injects transient and permanent kill errors, permission-denied zombie-only and live-member group kills, inconclusive and restricted-visibility group probes, reap-window errors, managed-abort retry exhaustion, and stream init-cleanup failures under chaos faults
+      Then every Coordinator tick preserves step invariants while unconfirmed stops retain Scheduler capacity until confirmed termination witnesses arrive
+      And every Session completes with the canonical Context and passes Context-checked replay confluence
 
   Rule: ProcessControlPort DST verifies setsid containment across tiers
 
     @SIM-21 @DST
-    Scenario: SimProcessControlPort verifies both ContainmentTiers with setsid
+    Scenario: Simulated ProcessControlPort verifies both ContainmentTiers with setsid
       Given a WorkflowNet with main branches and setsid Terminal side-branches
-      When run_setsid_containment_chaos executes both ContainmentTiers
+      When setsid containment chaos executes both ContainmentTiers
       Then FullContainment stops every setsid escapee with Contained witnesses
       And ProcessGroupOnly reports EscapeDetected or UnverifiedProcessGroupOnly
       And every Session completes with canonical Context and replay confluence
