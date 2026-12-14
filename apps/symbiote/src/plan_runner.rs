@@ -1660,19 +1660,37 @@ fn validate_fresh_state_readonly(state_dir: &StateDirPath) -> Result<(), AppErro
             detail: format!("state directory `{}` is not a directory", state_dir.as_str()),
         });
     }
+    let mut entries = fs::read_dir(dir).map_err(|err| AppError::Io {
+        operation: "read state directory",
+        detail: format!("`{}`: {err}", dir.display()),
+    })?;
+    let Some(first_entry) = entries.next() else {
+        return Ok(());
+    };
+    drop(first_entry.map_err(|err| AppError::Io {
+        operation: "read state directory",
+        detail: format!("`{}`: {err}", dir.display()),
+    })?);
     let readonly = SessionPersistence::open_readonly(dir).map_err(RuntimeError::Store)?;
-    let snapshot = readonly.load_readonly_event_log_snapshot().map_err(RuntimeError::Store)?;
-    if !snapshot.is_empty() {
-        return Err(AppError::InvalidConfig {
-            field: "state_dir",
-            detail: format!(
-                "state directory `{}` already contains an event log; pass --resume to recover",
-                state_dir.as_str()
-            ),
-        });
+    if readonly.event_log_path().exists() {
+        let snapshot = readonly.load_readonly_event_log_snapshot().map_err(RuntimeError::Store)?;
+        if !snapshot.is_empty() {
+            return Err(AppError::InvalidConfig {
+                field: "state_dir",
+                detail: format!(
+                    "state directory `{}` already contains an event log; pass --resume to recover",
+                    state_dir.as_str()
+                ),
+            });
+        }
     }
-    drop(FileContextLog::<String>::load_readonly(dir).map_err(RuntimeError::Store)?);
-    Ok(())
+    Err(AppError::InvalidConfig {
+        field: "state_dir",
+        detail: format!(
+            "state directory `{}` is not empty; use a new or empty directory or pass --resume to recover",
+            state_dir.as_str()
+        ),
+    })
 }
 
 fn validate_resume_state_readonly(
@@ -3890,6 +3908,89 @@ tasks:
                     ),
                     Err(ProcessError::SpawnFailed { ref detail, .. }) if detail.contains("no longer exists")
                 ));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn fresh_run_accepts_existing_empty_state_dir_and_rejects_non_empty_dirs() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("fresh-empty-state").ok()?;
+                let plan_path = tmp.write_plan(
+                    "single.yaml",
+                    "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+                )?;
+
+                // 1. Existing completely empty directory succeeds on fresh run-plan.
+                let empty_dir = tmp.path.join("preexisting-empty");
+                fs::create_dir(&empty_dir).ok()?;
+                let mut runner = FakeProcessRunner::new();
+                runner.push_stdout(agy_ok("empty-dir-ok"));
+                let opts = RunPlanOptions {
+                    state_dir: Some(StateDirPath::try_new(empty_dir.to_str()?.to_owned()).ok()?),
+                    resume: ResumeMode::Fresh,
+                    ..base_options(plan_path.clone())
+                };
+                let output = execute_plan_with_spawner(
+                    &opts,
+                    ThreadedProcessSpawner::new(runner),
+                    std::thread::sleep,
+                    |_| {},
+                )
+                .ok()?;
+                assert!(matches!(output, PlanExecutionOutput::Executed(_)));
+
+                // 2. Existing non-empty directory (stray file) fails closed byte-for-byte unchanged.
+                let stray_dir = tmp.path.join("non-empty-stray");
+                fs::create_dir(&stray_dir).ok()?;
+                fs::write(stray_dir.join("notes.txt"), b"keep me").ok()?;
+                let before_stray = snapshot_dir_contents(&stray_dir)?;
+                let stray_opts = RunPlanOptions {
+                    state_dir: Some(StateDirPath::try_new(stray_dir.to_str()?.to_owned()).ok()?),
+                    resume: ResumeMode::Fresh,
+                    ..base_options(plan_path.clone())
+                };
+                assert!(matches!(
+                    execute_plan_with_spawner(
+                        &stray_opts,
+                        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                        |_| {},
+                        |_| {},
+                    ),
+                    Err(AppError::InvalidConfig { field: "state_dir", ref detail })
+                        if detail.contains("not empty")
+                ));
+                assert_eq!(snapshot_dir_contents(&stray_dir)?, before_stray);
+
+                // 3. Existing directory with empty event_log.jsonl + watermark contexts.jsonl fails closed.
+                let watermark_dir = tmp.path.join("watermark-only");
+                fs::create_dir(&watermark_dir).ok()?;
+                fs::write(watermark_dir.join("event_log.jsonl"), b"").ok()?;
+                fs::write(
+                    watermark_dir.join("contexts.jsonl"),
+                    b"{\"kind\":\"watermark\",\"next_id\":null}\n",
+                )
+                .ok()?;
+                let before_wm = snapshot_dir_contents(&watermark_dir)?;
+                let wm_opts = RunPlanOptions {
+                    state_dir: Some(
+                        StateDirPath::try_new(watermark_dir.to_str()?.to_owned()).ok()?,
+                    ),
+                    resume: ResumeMode::Fresh,
+                    ..base_options(plan_path)
+                };
+                assert!(matches!(
+                    execute_plan_with_spawner(
+                        &wm_opts,
+                        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                        |_| {},
+                        |_| {},
+                    ),
+                    Err(AppError::InvalidConfig { field: "state_dir", ref detail })
+                        if detail.contains("not empty")
+                ));
+                assert_eq!(snapshot_dir_contents(&watermark_dir)?, before_wm);
                 Some(())
             })();
             assert_eq!(checked, Some(()));
