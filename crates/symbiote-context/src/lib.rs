@@ -13,7 +13,7 @@ use core::error::Error;
 use core::hash::{Hash, Hasher};
 
 #[cfg(all(feature = "verus", verus_keep_ghost))]
-use vstd::prelude::{Seq, View, nat};
+use vstd::prelude::{Seq, View, int, nat};
 
 #[cfg(all(feature = "verus", verus_keep_ghost))]
 #[allow(
@@ -364,10 +364,80 @@ verin::verus! {
         }
         Ok(total + item_bytes)
     }
+    /// Spec sum of item payload byte sizes over `sizes[0..n]`.
+    pub open spec fn spec_sum_bytes(sizes: Seq<usize>, n: nat) -> nat
+        decreases n,
+    {
+        if n == 0 {
+            0
+        } else {
+            spec_sum_bytes(sizes, (n - 1) as nat) + sizes[(n - 1) as int] as nat
+        }
+    }
+
+    /// Monotonicity lemma: a prefix byte sum never exceeds the full byte sum.
+    proof fn lemma_sum_bytes_monotone(sizes: Seq<usize>, k: nat, n: nat)
+        requires
+            k <= n,
+            n <= sizes.len(),
+        ensures
+            spec_sum_bytes(sizes, k) <= spec_sum_bytes(sizes, n),
+        decreases n - k,
+    {
+        if k < n {
+            lemma_sum_bytes_monotone(sizes, k, (n - 1) as nat);
+        }
+    }
+
+    /// Accumulates all item payload byte sizes against [`MAX_CONTEXT_TOTAL_BYTES`]
+    /// without overflowing `usize`, accepting iff the exact sum does not exceed
+    /// [`MAX_CONTEXT_TOTAL_BYTES`].
+    pub(crate) fn checked_total_payload_bytes(
+        sizes: &[usize],
+    ) -> (out: Result<usize, ContextError>)
+        ensures
+            out matches Ok(total) ==> (
+                total as nat == spec_sum_bytes(sizes@, sizes@.len())
+                && total <= MAX_CONTEXT_TOTAL_BYTES
+            ),
+            out matches Err(err) ==> (
+                err == ContextError::ByteLimitExceeded
+                && spec_sum_bytes(sizes@, sizes@.len()) > MAX_CONTEXT_TOTAL_BYTES
+            ),
+    {
+        let mut total: usize = 0;
+        let mut i: usize = 0;
+        while i < sizes.len()
+            invariant
+                i <= sizes@.len(),
+                total <= MAX_CONTEXT_TOTAL_BYTES,
+                total as nat == spec_sum_bytes(sizes@, i as nat),
+            decreases sizes@.len() - i,
+        {
+            let item_bytes = sizes[i];
+            match checked_add_payload_bytes(total, item_bytes) {
+                Ok(next) => {
+                    total = next;
+                }
+                Err(err) => {
+                    proof {
+                        assert(
+                            spec_sum_bytes(sizes@, (i + 1) as nat)
+                                == total as nat + item_bytes as nat
+                        );
+                        lemma_sum_bytes_monotone(sizes@, (i + 1) as nat, sizes@.len());
+                    }
+                    return Err(err);
+                }
+            }
+            i += 1;
+        }
+        Ok(total)
+    }
 }
 
 /// Validate that total raw item payload bytes across borrowed `slices` do not
-/// exceed [`MAX_CONTEXT_TOTAL_BYTES`] without allocating or cloning any item.
+/// exceed [`MAX_CONTEXT_TOTAL_BYTES`] without cloning any item.
 ///
 /// # Errors
 ///
@@ -376,13 +446,11 @@ verin::verus! {
 pub fn check_slices_byte_limit<Item: ContextItemBytes>(
     slices: &[&[Item]],
 ) -> Result<usize, ContextError> {
-    let mut total = 0usize;
-    for slice in slices {
-        for item in *slice {
-            total = checked_add_payload_bytes(total, item.context_item_bytes())?;
-        }
-    }
-    Ok(total)
+    let sizes: Vec<usize> = slices
+        .iter()
+        .flat_map(|slice| slice.iter().map(ContextItemBytes::context_item_bytes))
+        .collect();
+    checked_total_payload_bytes(&sizes)
 }
 
 impl<Item: ContextItemBytes> Context<Item> {
