@@ -190,9 +190,30 @@ fn bound_diagnostic(raw: &str) -> Option<StatusDiagnostic> {
     StatusDiagnostic::try_new(slice.to_owned()).ok()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriterLockState {
+    Active,
+    Inactive,
+}
+
+fn probe_writer_lock_state(path: &std::path::Path) -> WriterLockState {
+    match std::fs::File::open(path) {
+        Ok(file) => match file.try_lock_shared() {
+            Ok(()) => {
+                drop(file.unlock());
+                WriterLockState::Inactive
+            }
+            Err(std::fs::TryLockError::WouldBlock) => WriterLockState::Active,
+            Err(std::fs::TryLockError::Error(_)) => WriterLockState::Inactive,
+        },
+        Err(_) => WriterLockState::Inactive,
+    }
+}
+
 fn classify_status_disposition(
     view: ExecutionView<'_>,
     jobs: &[JobStatusSummary],
+    writer_lock: WriterLockState,
 ) -> StatusDisposition {
     if view.session_id().is_none() {
         return StatusDisposition::NotStarted;
@@ -209,13 +230,14 @@ fn classify_status_disposition(
         SessionDisposition::Selected(_) => StatusDisposition::Active,
         SessionDisposition::Blocked(_) => {
             let has_in_doubt = jobs.iter().any(|job| job.phase == JobPhase::InDoubt);
-            let has_live_admitted = jobs.iter().any(|job| {
+            let has_in_flight = jobs.iter().any(|job| {
                 matches!(
                     job.phase,
                     JobPhase::Submitted | JobPhase::Running | JobPhase::CancelObserved
                 )
             });
-            if has_in_doubt && !has_live_admitted {
+            let has_live_admitted = writer_lock == WriterLockState::Active && has_in_flight;
+            if (has_in_doubt || has_in_flight) && !has_live_admitted {
                 StatusDisposition::InDoubt
             } else {
                 StatusDisposition::Active
@@ -279,6 +301,7 @@ fn collect_job_summaries(
 pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusSummary, AppError> {
     let persistence =
         SessionPersistence::open_readonly(state_dir.as_str()).map_err(RuntimeError::Store)?;
+    let writer_lock = probe_writer_lock_state(&persistence.event_log_path());
     let (snapshot, event_log_tail_health) =
         persistence.load_readonly_event_log_snapshot_with_health().map_err(RuntimeError::Store)?;
 
@@ -331,7 +354,7 @@ pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusS
 
     let view = state.view();
     let jobs = collect_job_summaries(&snapshot.accepted, view)?;
-    let disposition = classify_status_disposition(view, jobs.as_slice());
+    let disposition = classify_status_disposition(view, jobs.as_slice(), writer_lock);
     let scope_rollup = ScopeRollupList::try_new(view.scope_rollup()).map_err(|err| {
         AppError::InvalidConfig { field: "scope_rollup", detail: err.to_string() }
     })?;
@@ -872,6 +895,48 @@ mod tests {
                     torn.context_log_tail_health,
                     super::super::LogTailHealth::TornTrailingLine
                 );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn reports_in_doubt_immediately_after_unowned_budget_exit_while_live_writer_stays_active() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempStatusDir::new("stranded-unowned").ok()?;
+                let state_dir = tmp.state_dir()?;
+                let persistence = SessionPersistence::open(state_dir.as_str()).ok()?;
+                let store = persistence.open_event_log().ok()?;
+                let (context_log, contexts) = persistence.open_context_log::<String>().ok()?;
+                let wf = one_step_workflow(None)?;
+                let tag = GuardTag::const_new::<1>();
+                let mut coord = Coordinator::with_context_sink(
+                    store,
+                    InMemoryPatternCatalog::new(),
+                    ScriptedStatusWorker::new(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    contexts,
+                    context_log,
+                );
+                let init = Context::try_new(vec!["goal".to_owned()]).ok()?;
+                drop(coord.start_session(SessionId::const_new::<1>(), wf, init, tag).ok()?);
+                // Create + Submit + MarkRunning so job 1 is Running while writer holds lock.
+                drop(coord.tick().ok()?);
+                drop(coord.tick().ok()?);
+                drop(coord.tick().ok()?);
+
+                // While the coordinator process still holds the writer lock, status is Active.
+                let while_live = inspect_session_status(&state_dir).ok()?;
+                assert_eq!(while_live.jobs[0].phase, JobPhase::Running);
+                assert_eq!(while_live.disposition, StatusDisposition::Active);
+
+                // Dropping the coordinator (simulating --max-ticks / --max-blocked-polls exit)
+                // without persisting JobInDoubt must immediately surface StatusDisposition::InDoubt.
+                drop(coord);
+                let after_exit = inspect_session_status(&state_dir).ok()?;
+                assert_eq!(after_exit.jobs[0].phase, JobPhase::Running);
+                assert_eq!(after_exit.disposition, StatusDisposition::InDoubt);
                 Some(())
             })();
             assert_eq!(checked, Some(()));
