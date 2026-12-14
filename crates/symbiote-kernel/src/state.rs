@@ -4,7 +4,9 @@ use core::hash::Hash;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use symbiote_context::{Context, ContextError, ContextId, ContextStore, EffectiveInput};
+use symbiote_context::{
+    Context, ContextError, ContextId, ContextStore, ContextStoreWitness, EffectiveInput,
+};
 use symbiote_event_log::{
     Accepted, CausalDepth, DEFAULT_MAX_EVENTS, EventId, EventLog, Proposal, Refusal,
 };
@@ -324,10 +326,22 @@ struct VerifiedContribution {
     delta_end: usize,
 }
 
-type VerifiedContributions = Arc<[VerifiedContribution]>;
+#[derive(Debug, Clone)]
+struct VerifiedContributionSet {
+    witness: ContextStoreWitness,
+    entries: Arc<[VerifiedContribution]>,
+}
+
+impl VerifiedContributionSet {
+    fn is_valid_for<Item>(&self, store: &ContextStore<Item>) -> bool {
+        store.is_monotonic_extension_of(&self.witness)
+    }
+}
+
+type VerifiedContributions = VerifiedContributionSet;
 type ValidatedTransition = (WitnessedTransition, Option<VerifiedContributions>);
 
-#[derive(Debug, Clone, Eq)]
+#[derive(Debug, Clone)]
 struct TokenLineage {
     context_id: ContextId,
     dep_origins: Vec<EventId>,
@@ -342,6 +356,8 @@ impl PartialEq for TokenLineage {
             && self.is_passthrough == other.is_passthrough
     }
 }
+
+impl Eq for TokenLineage {}
 
 #[derive(Debug)]
 struct CreateJobEffect {
@@ -2366,7 +2382,7 @@ impl ExecutionState {
                 let Some(ctx) = contexts.get(ctx_id) else {
                     return Err(KernelError::MissingContext(ctx_id));
                 };
-                let contribs = if ctx.is_empty() {
+                let entries = if ctx.is_empty() {
                     Arc::from([])
                 } else {
                     Arc::from([VerifiedContribution {
@@ -2376,7 +2392,10 @@ impl ExecutionState {
                         delta_end: ctx.len(),
                     }])
                 };
-                Ok(Some(contribs))
+                Ok(Some(VerifiedContributionSet {
+                    witness: contexts.provenance_witness(),
+                    entries,
+                }))
             }
             TransitionEffect::EnterComposite(eff) => {
                 let supplied_id = *eff.entry_token.data();
@@ -2419,7 +2438,8 @@ impl ExecutionState {
                 .token_lineage
                 .get(&eff.exit_token_origin)
                 .and_then(|lineage| lineage.verified_contributions.as_ref())
-                .map(Arc::clone)),
+                .filter(|contribs| contribs.is_valid_for(contexts))
+                .cloned()),
             TransitionEffect::SucceedJob(eff) => {
                 self.verify_succeed_job_contexts(witnessed.event_id, eff, contexts)
             }
@@ -2457,10 +2477,10 @@ impl ExecutionState {
             });
         }
         let next_contribs = parent_contribs.map(|parent| {
-            if output_ctx.len() == derived_ctx.len() {
-                parent
+            let entries = if output_ctx.len() == derived_ctx.len() {
+                parent.entries
             } else {
-                let mut next = parent.to_vec();
+                let mut next = parent.entries.to_vec();
                 next.push(VerifiedContribution {
                     event_id,
                     context_id: eff.output_context_id,
@@ -2468,7 +2488,8 @@ impl ExecutionState {
                     delta_end: output_ctx.len(),
                 });
                 Arc::from(next)
-            }
+            };
+            VerifiedContributionSet { witness: contexts.provenance_witness(), entries }
         });
         Ok(next_contribs)
     }
@@ -3009,14 +3030,21 @@ impl ExecutionState {
             }
         }
         if dep_contexts.is_empty() {
-            return Ok((Context::empty(), Some(Arc::from([]))));
+            return Ok((
+                Context::empty(),
+                Some(VerifiedContributionSet {
+                    witness: store.provenance_witness(),
+                    entries: Arc::from([]),
+                }),
+            ));
         }
         if dep_contexts.len() == 1 {
             let contribs = self
                 .token_lineage
                 .get(&dep_origins[0])
                 .and_then(|lineage| lineage.verified_contributions.as_ref())
-                .map(Arc::clone);
+                .filter(|contribs| contribs.is_valid_for(store))
+                .cloned();
             return Ok((dep_contexts[0].clone(), contribs));
         }
         if let Some((joined, contribs)) =
@@ -3038,12 +3066,14 @@ fn join_with_verified_contributions<Item: Clone + Eq>(
 ) -> Result<Option<(Context<Item>, VerifiedContributions)>, KernelError> {
     let mut root_contribs: Vec<&[VerifiedContribution]> = Vec::with_capacity(roots.len());
     for root in roots {
-        let Some(contribs) =
-            lineage.get(root).and_then(|node| node.verified_contributions.as_deref())
+        let Some(contribs) = lineage
+            .get(root)
+            .and_then(|node| node.verified_contributions.as_ref())
+            .filter(|contribs| contribs.is_valid_for(store))
         else {
             return Ok(None);
         };
-        root_contribs.push(contribs);
+        root_contribs.push(&contribs.entries);
     }
 
     let mut seen = BTreeSet::new();
@@ -3062,17 +3092,18 @@ fn join_with_verified_contributions<Item: Clone + Eq>(
         return Err(KernelError::Context(ContextError::LimitExceeded));
     };
     let mut joined = Vec::with_capacity(total_len);
-    for contrib in &merged {
-        let Some(ctx) = store.get(contrib.context_id) else {
-            return Err(KernelError::MissingContext(contrib.context_id));
-        };
-        let Some(slice) = ctx.items().get(contrib.delta_start..contrib.delta_end) else {
-            return Ok(None);
-        };
+    for slice in merged.iter().filter_map(|contrib| {
+        store
+            .get(contrib.context_id)
+            .and_then(|ctx| ctx.items().get(contrib.delta_start..contrib.delta_end))
+    }) {
         joined.extend_from_slice(slice);
     }
     let context = Context::try_new(joined).map_err(KernelError::Context)?;
-    Ok(Some((context, Arc::from(merged))))
+    Ok(Some((
+        context,
+        VerifiedContributionSet { witness: store.provenance_witness(), entries: Arc::from(merged) },
+    )))
 }
 
 struct IndexedLineageNode {
@@ -4629,6 +4660,225 @@ mod tests {
                         );
                         Some(())
                     });
+                assert_eq!(checked, Some(()));
+            }
+
+            fn build_two_branch_join_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+                let p_entry = PlaceId::const_new::<1>();
+                let p_left = PlaceId::const_new::<2>();
+                let p_right = PlaceId::const_new::<3>();
+                let p_left_done = PlaceId::const_new::<4>();
+                let p_right_done = PlaceId::const_new::<5>();
+                let p_exit = PlaceId::const_new::<6>();
+                WorkflowNet::try_new(
+                    PetriNet::try_new(
+                        vec![p_entry, p_left, p_right, p_left_done, p_right_done, p_exit],
+                        vec![
+                            Transition::try_atomic(
+                                TransitionId::const_new::<1>(),
+                                vec![InputPort::dependency(p_entry, None)],
+                                vec![p_left, p_right],
+                                CapabilityId::const_new::<1>(),
+                            )
+                            .ok()?,
+                            Transition::try_atomic(
+                                TransitionId::const_new::<2>(),
+                                vec![InputPort::dependency(p_left, None)],
+                                vec![p_left_done],
+                                CapabilityId::const_new::<2>(),
+                            )
+                            .ok()?,
+                            Transition::try_atomic(
+                                TransitionId::const_new::<3>(),
+                                vec![InputPort::dependency(p_right, None)],
+                                vec![p_right_done],
+                                CapabilityId::const_new::<3>(),
+                            )
+                            .ok()?,
+                            Transition::try_atomic(
+                                TransitionId::const_new::<4>(),
+                                vec![
+                                    InputPort::dependency(p_left_done, None),
+                                    InputPort::dependency(p_right_done, None),
+                                ],
+                                vec![p_exit],
+                                CapabilityId::const_new::<4>(),
+                            )
+                            .ok()?,
+                        ],
+                    )
+                    .ok()?,
+                    p_entry,
+                    p_exit,
+                    Vec::new(),
+                )
+                .ok()
+            }
+
+            fn build_two_branch_join_state<Item: Clone + Eq + Hash>(
+                store: &ContextStore<Item>,
+                c1: ContextId,
+                c2: ContextId,
+            ) -> Option<ExecutionState> {
+                let tag = GuardTag::const_new::<1>();
+                let wf = build_two_branch_join_workflow()?;
+
+                let mut state = ExecutionState::new();
+                let cmds = [
+                    Command::StartSession {
+                        session: SessionId::const_new::<1>(),
+                        workflow: wf,
+                        initial_context_id: c1,
+                        entry_outcome: tag,
+                        run_salt: None,
+                    },
+                    Command::CreateJob {
+                        scope: ROOT_SCOPE_ID,
+                        job: JobId::const_new::<1>(),
+                        transition: TransitionId::const_new::<1>(),
+                        selected_indices: vec![0],
+                    },
+                    Command::SubmitJob { job: JobId::const_new::<1>(), deadline_epoch_ms: None },
+                    Command::MarkRunning { job: JobId::const_new::<1>() },
+                    Command::ReportSuccess {
+                        job: JobId::const_new::<1>(),
+                        outcome: tag,
+                        output_context_id: c1,
+                        proposed_expansion: None,
+                    },
+                    Command::CreateJob {
+                        scope: ROOT_SCOPE_ID,
+                        job: JobId::const_new::<2>(),
+                        transition: TransitionId::const_new::<2>(),
+                        selected_indices: vec![0],
+                    },
+                    Command::SubmitJob { job: JobId::const_new::<2>(), deadline_epoch_ms: None },
+                    Command::MarkRunning { job: JobId::const_new::<2>() },
+                    Command::ReportSuccess {
+                        job: JobId::const_new::<2>(),
+                        outcome: tag,
+                        output_context_id: c2,
+                        proposed_expansion: None,
+                    },
+                    Command::CreateJob {
+                        scope: ROOT_SCOPE_ID,
+                        job: JobId::const_new::<3>(),
+                        transition: TransitionId::const_new::<3>(),
+                        selected_indices: vec![0],
+                    },
+                    Command::SubmitJob { job: JobId::const_new::<3>(), deadline_epoch_ms: None },
+                    Command::MarkRunning { job: JobId::const_new::<3>() },
+                    Command::ReportSuccess {
+                        job: JobId::const_new::<3>(),
+                        outcome: tag,
+                        output_context_id: c2,
+                        proposed_expansion: None,
+                    },
+                    Command::CreateJob {
+                        scope: ROOT_SCOPE_ID,
+                        job: JobId::const_new::<4>(),
+                        transition: TransitionId::const_new::<4>(),
+                        selected_indices: vec![0, 0],
+                    },
+                    Command::SubmitJob { job: JobId::const_new::<4>(), deadline_epoch_ms: None },
+                    Command::MarkRunning { job: JobId::const_new::<4>() },
+                ];
+                for (seq, cmd) in (1u64..).zip(cmds) {
+                    drop(
+                        state
+                            .apply_with_contexts(
+                                Proposal::new(EventId::try_new(1, seq).ok()?, cmd),
+                                store,
+                            )
+                            .ok()?,
+                    );
+                }
+                Some(state)
+            }
+
+            #[test]
+            fn rejects_swapped_and_partial_stores_confluently_with_checked_replay() {
+                let checked = (|| -> Option<()> {
+                    let tag = GuardTag::const_new::<1>();
+                    let c1 = ContextId::const_new::<1>();
+                    let c2 = ContextId::const_new::<2>();
+                    let c3 = ContextId::const_new::<3>();
+
+                    let run_to_join = |store: &ContextStore<&'static str>| {
+                        build_two_branch_join_state(store, c1, c2)
+                    };
+
+                    // 1. Swapped replacement store counterexample:
+                    //    orig: {1: [r], 2: [r, x]}
+                    //    repl: {1: [r], 2: [r, x, y], 3: [r, x, x]}
+                    let orig_store = ContextStore::from_entries([
+                        (c1, Context::try_new(vec!["r"]).ok()?),
+                        (c2, Context::try_new(vec!["r", "x"]).ok()?),
+                    ])
+                    .ok()?;
+                    let repl_store = ContextStore::from_entries([
+                        (c1, Context::try_new(vec!["r"]).ok()?),
+                        (c2, Context::try_new(vec!["r", "x", "y"]).ok()?),
+                        (c3, Context::try_new(vec!["r", "x", "x"]).ok()?),
+                    ])
+                    .ok()?;
+
+                    let mut orig_state = run_to_join(&orig_store)?;
+                    let mut repl_replayed = ExecutionState::replay_with_contexts(
+                        orig_state.event_log().accepted(),
+                        &repl_store,
+                    )
+                    .ok()?;
+                    let success_cmd = Command::ReportSuccess {
+                        job: JobId::const_new::<4>(),
+                        outcome: tag,
+                        output_context_id: c3,
+                        proposed_expansion: None,
+                    };
+                    let res_orig = orig_state.apply_with_contexts(
+                        Proposal::new(EventId::try_new(1, 17).ok()?, success_cmd.clone()),
+                        &repl_store,
+                    );
+                    let res_repl = repl_replayed.apply_with_contexts(
+                        Proposal::new(EventId::try_new(1, 17).ok()?, success_cmd),
+                        &repl_store,
+                    );
+                    assert_eq!(
+                        res_orig,
+                        Err(Refusal::DomainRejected(KernelError::JobOutputNotMonotonic {
+                            job: JobId::const_new::<4>(),
+                            output_context_id: c3,
+                        }))
+                    );
+                    assert_eq!(res_orig, res_repl);
+
+                    // 2. Empty-seed missing-ancestor counterexample:
+                    //    empty_seed_store: {1: [], 2: ["same"]}
+                    //    partial_store:    {2: ["same"]} (missing ancestor 1)
+                    let empty_seed_store = ContextStore::from_entries([
+                        (c1, Context::empty()),
+                        (c2, Context::try_new(vec!["same"]).ok()?),
+                    ])
+                    .ok()?;
+                    let partial_store =
+                        ContextStore::from_entries([(c2, Context::try_new(vec!["same"]).ok()?)])
+                            .ok()?;
+                    let empty_seed_state = run_to_join(&empty_seed_store)?;
+                    let unchecked_state =
+                        ExecutionState::replay(empty_seed_state.event_log().accepted()).ok()?;
+                    assert_eq!(
+                        empty_seed_state
+                            .derive_effective_input(JobId::const_new::<4>(), &partial_store),
+                        Err(KernelError::MissingContext(c1))
+                    );
+                    assert_eq!(
+                        empty_seed_state
+                            .derive_effective_input(JobId::const_new::<4>(), &partial_store),
+                        unchecked_state
+                            .derive_effective_input(JobId::const_new::<4>(), &partial_store)
+                    );
+                    Some(())
+                })();
                 assert_eq!(checked, Some(()));
             }
         }
@@ -7984,6 +8234,172 @@ mod proptests {
                             prop_assert_eq!(replayed, Err(KernelError::ReplayLogMismatch(expected_id)));
                         } else {
                             prop_assert_eq!(replayed, Ok(state));
+                        }
+                    }
+                }
+
+                #[test]
+                fn checked_state_matches_unchecked_replay_under_swapped_or_partial_stores(
+                    root_empty in any::<bool>(),
+                    swap_longer in any::<bool>(),
+                    omit_root in any::<bool>(),
+                ) {
+                    let tag = GuardTag::const_new::<1>();
+                    let p_entry = PlaceId::const_new::<1>();
+                    let p_left = PlaceId::const_new::<2>();
+                    let p_right = PlaceId::const_new::<3>();
+                    let p_left_done = PlaceId::const_new::<4>();
+                    let p_right_done = PlaceId::const_new::<5>();
+                    let p_exit = PlaceId::const_new::<6>();
+                    let wf = PetriNet::try_new(
+                        vec![p_entry, p_left, p_right, p_left_done, p_right_done, p_exit],
+                        vec![
+                            Transition::try_atomic(
+                                TransitionId::const_new::<1>(),
+                                vec![InputPort::dependency(p_entry, None)],
+                                vec![p_left, p_right],
+                                CapabilityId::const_new::<1>(),
+                            )
+                            .ok(),
+                            Transition::try_atomic(
+                                TransitionId::const_new::<2>(),
+                                vec![InputPort::dependency(p_left, None)],
+                                vec![p_left_done],
+                                CapabilityId::const_new::<2>(),
+                            )
+                            .ok(),
+                            Transition::try_atomic(
+                                TransitionId::const_new::<3>(),
+                                vec![InputPort::dependency(p_right, None)],
+                                vec![p_right_done],
+                                CapabilityId::const_new::<3>(),
+                            )
+                            .ok(),
+                            Transition::try_atomic(
+                                TransitionId::const_new::<4>(),
+                                vec![
+                                    InputPort::dependency(p_left_done, None),
+                                    InputPort::dependency(p_right_done, None),
+                                ],
+                                vec![p_exit],
+                                CapabilityId::const_new::<4>(),
+                            )
+                            .ok(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect(),
+                    )
+                    .ok()
+                    .and_then(|net| WorkflowNet::try_new(net, p_entry, p_exit, Vec::new()).ok());
+                    if let Some(wf) = wf {
+                        let c1 = ContextId::const_new::<1>();
+                        let c2 = ContextId::const_new::<2>();
+                        let root_items: Vec<u8> = if root_empty { vec![] } else { vec![1] };
+                        let mut orig_sib = root_items.clone();
+                        orig_sib.push(2);
+                        let mut alt_sib = orig_sib.clone();
+                        if swap_longer {
+                            alt_sib.push(3);
+                        }
+                        if let (Ok(ctx_root), Ok(ctx_orig), Ok(ctx_alt)) = (
+                            Context::try_new(root_items),
+                            Context::try_new(orig_sib),
+                            Context::try_new(alt_sib),
+                        ) && let Ok(orig_store) =
+                            ContextStore::from_entries([(c1, ctx_root.clone()), (c2, ctx_orig)])
+                        {
+                            let mut checked_state = ExecutionState::new();
+                            let cmds = [
+                                Command::StartSession {
+                                    session: SessionId::const_new::<1>(),
+                                    workflow: wf,
+                                    initial_context_id: c1,
+                                    entry_outcome: tag,
+                                    run_salt: None,
+                                },
+                                Command::CreateJob {
+                                    scope: ROOT_SCOPE_ID,
+                                    job: JobId::const_new::<1>(),
+                                    transition: TransitionId::const_new::<1>(),
+                                    selected_indices: vec![0],
+                                },
+                                Command::SubmitJob {
+                                    job: JobId::const_new::<1>(),
+                                    deadline_epoch_ms: None,
+                                },
+                                Command::MarkRunning { job: JobId::const_new::<1>() },
+                                Command::ReportSuccess {
+                                    job: JobId::const_new::<1>(),
+                                    outcome: tag,
+                                    output_context_id: c1,
+                                    proposed_expansion: None,
+                                },
+                                Command::CreateJob {
+                                    scope: ROOT_SCOPE_ID,
+                                    job: JobId::const_new::<2>(),
+                                    transition: TransitionId::const_new::<2>(),
+                                    selected_indices: vec![0],
+                                },
+                                Command::SubmitJob {
+                                    job: JobId::const_new::<2>(),
+                                    deadline_epoch_ms: None,
+                                },
+                                Command::MarkRunning { job: JobId::const_new::<2>() },
+                                Command::ReportSuccess {
+                                    job: JobId::const_new::<2>(),
+                                    outcome: tag,
+                                    output_context_id: c2,
+                                    proposed_expansion: None,
+                                },
+                                Command::CreateJob {
+                                    scope: ROOT_SCOPE_ID,
+                                    job: JobId::const_new::<3>(),
+                                    transition: TransitionId::const_new::<3>(),
+                                    selected_indices: vec![0],
+                                },
+                                Command::SubmitJob {
+                                    job: JobId::const_new::<3>(),
+                                    deadline_epoch_ms: None,
+                                },
+                                Command::MarkRunning { job: JobId::const_new::<3>() },
+                                Command::ReportSuccess {
+                                    job: JobId::const_new::<3>(),
+                                    outcome: tag,
+                                    output_context_id: c2,
+                                    proposed_expansion: None,
+                                },
+                                Command::CreateJob {
+                                    scope: ROOT_SCOPE_ID,
+                                    job: JobId::const_new::<4>(),
+                                    transition: TransitionId::const_new::<4>(),
+                                    selected_indices: vec![0, 0],
+                                },
+                            ];
+                            for (idx, cmd) in cmds.into_iter().enumerate() {
+                                if let Ok(eid) = EventId::try_new(1, (idx + 1) as u64) {
+                                    drop(
+                                        checked_state
+                                            .apply_with_contexts(Proposal::new(eid, cmd), &orig_store),
+                                    );
+                                }
+                            }
+                            let alt_entries = if omit_root {
+                                vec![(c2, ctx_alt)]
+                            } else {
+                                vec![(c1, ctx_root), (c2, ctx_alt)]
+                            };
+                            if let (Ok(alt_store), Ok(unchecked_state)) = (
+                                ContextStore::from_entries(alt_entries),
+                                ExecutionState::replay(checked_state.event_log().accepted()),
+                            ) {
+                                prop_assert_eq!(
+                                    checked_state
+                                        .derive_effective_input(JobId::const_new::<4>(), &alt_store),
+                                    unchecked_state
+                                        .derive_effective_input(JobId::const_new::<4>(), &alt_store)
+                                );
+                            }
                         }
                     }
                 }

@@ -4297,6 +4297,59 @@ fn kernel_17_provenance_aware_context_join_deduplicates_shared_ancestors_and_pre
         Err(KernelError::MissingContext(sib_root))
     );
 
+    // Empty-seed missing ancestor must also propagate MissingContext(1) on checked state.
+    let mut empty_seed_store = ContextStore::<&'static str>::new();
+    let empty_root = empty_seed_store.intern(Context::empty())?;
+    let empty_sib = empty_seed_store.intern(Context::try_new(vec!["same"])?)?;
+    let (empty_seed_state, _) =
+        prepare_two_branch_atomic_join_state(&empty_seed_store, empty_root, empty_sib, empty_sib)?;
+    let partial_empty_seed =
+        ContextStore::from_entries([(empty_sib, Context::try_new(vec!["same"])?)])?;
+    assert_eq!(
+        empty_seed_state.derive_effective_input(JobId::const_new::<4>(), &partial_empty_seed),
+        Err(KernelError::MissingContext(empty_root))
+    );
+
+    // Swapped replacement store must reject non-monotonic join output confluently with replay.
+    let c1 = ContextId::const_new::<1>();
+    let c2 = ContextId::const_new::<2>();
+    let c3 = ContextId::const_new::<3>();
+    let orig_store = ContextStore::from_entries([
+        (c1, Context::try_new(vec!["r"])?),
+        (c2, Context::try_new(vec!["r", "x"])?),
+    ])?;
+    let repl_store = ContextStore::from_entries([
+        (c1, Context::try_new(vec!["r"])?),
+        (c2, Context::try_new(vec!["r", "x", "y"])?),
+        (c3, Context::try_new(vec!["r", "x", "x"])?),
+    ])?;
+    let (mut swapped_state, next_seq) =
+        prepare_two_branch_atomic_join_state(&orig_store, c1, c2, c2)?;
+    let mut repl_state =
+        ExecutionState::replay_with_contexts(swapped_state.event_log().accepted(), &repl_store)?;
+    let join_success = Command::ReportSuccess {
+        job: JobId::const_new::<4>(),
+        outcome: GuardTag::const_new::<1>(),
+        output_context_id: c3,
+        proposed_expansion: None,
+    };
+    let swapped_res = swapped_state.apply_with_contexts(
+        Proposal::new(EventId::try_new(1, next_seq)?, join_success.clone()),
+        &repl_store,
+    );
+    let replay_res = repl_state.apply_with_contexts(
+        Proposal::new(EventId::try_new(1, next_seq)?, join_success),
+        &repl_store,
+    );
+    assert_eq!(
+        swapped_res,
+        Err(Refusal::DomainRejected(KernelError::JobOutputNotMonotonic {
+            job: JobId::const_new::<4>(),
+            output_context_id: c3,
+        }))
+    );
+    assert_eq!(swapped_res, replay_res);
+
     // Part 3: Overflowing provenance-deduplicated join still fails closed with LimitExceeded.
     let mut big_store = ContextStore::<&'static str>::new();
     let big_root = big_store.intern(Context::try_new(vec!["root"])?)?;
