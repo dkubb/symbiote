@@ -1721,15 +1721,15 @@ fn collect_outstanding_cancel_jobs(view: ExecutionView<'_>) -> BTreeMap<JobId, E
     for accepted in view.event_log().accepted() {
         if let Fact::CancelRequested { job, .. } = accepted.payload()
             && view.job(*job).is_some_and(|rec| {
-                rec.cancel_requested
-                    && matches!(
-                        rec.phase,
-                        JobPhase::Submitted
-                            | JobPhase::Running
-                            | JobPhase::InDoubt
-                            | JobPhase::CancelObserved
-                            | JobPhase::Cancelled
-                    )
+                matches!(
+                    rec.phase,
+                    JobPhase::Submitted
+                        | JobPhase::Running
+                        | JobPhase::InDoubt
+                        | JobPhase::CancelObserved
+                        | JobPhase::Cancelled
+                        | JobPhase::Failed
+                )
             })
         {
             let _ = pending_cancels.insert(*job, accepted.id());
@@ -7887,6 +7887,51 @@ mod tests {
             use super::*;
 
             #[test]
+            fn fences_failed_after_cancel_observed_on_recovery_and_worker_swap() {
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let tag = GuardTag::const_new::<1>();
+                    let j1 = JobId::const_new::<1>();
+                    let mut coord = make_coordinator(1);
+                    drop(
+                        coord
+                            .start_session(SessionId::const_new::<143>(), wf, Context::empty(), tag)
+                            .ok()?,
+                    );
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    drop(coord.request_cancel(j1).ok()?);
+                    coord
+                        .worker_mut()
+                        .reports
+                        .push_back(WorkerReport::CancelAcknowledged { job: j1 });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    coord
+                        .worker_mut()
+                        .reports
+                        .push_back(WorkerReport::Failed { job: j1, reason: FailureKind::TimedOut });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Failed));
+
+                    let recovered = Coordinator::try_recover_with_context_sink(
+                        coord.store().clone(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        MockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        coord.contexts().clone(),
+                        crate::NoopContextSink,
+                    )
+                    .ok()?;
+                    assert_eq!(recovered.worker().cancelled, vec![j1]);
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
             fn captures_unresolved_unacknowledged_success_across_pre_tick_worker_replacement() {
                 let checked = (|| -> Option<()> {
                     let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
@@ -11785,6 +11830,30 @@ mod proptests {
         mod try_recover_with_context_sink {
             use super::*;
 
+            #[derive(Default)]
+            struct PropTokenCancelSpy {
+                tokens: Vec<(JobId, EventId)>,
+                bare_cancels: Vec<JobId>,
+            }
+
+            impl WorkerPort<u16> for PropTokenCancelSpy {
+                fn dispatch(&mut self, _job: DispatchedJob<u16>) -> Result<(), WorkerError> {
+                    Ok(())
+                }
+
+                fn send_cancel(&mut self, job: JobId) {
+                    self.bare_cancels.push(job);
+                }
+
+                fn send_cancel_with_token(&mut self, job: JobId, cancel_event: EventId) {
+                    self.tokens.push((job, cancel_event));
+                }
+
+                fn poll_report(&mut self) -> Option<WorkerReport<u16>> {
+                    None
+                }
+            }
+
             proptest! {
                 #![proptest_config(ProptestConfig::with_cases(32))]
 
@@ -11928,6 +11997,75 @@ mod proptests {
                             recovered.tick().map(|o| o.kind()),
                             Ok(TickKind::Completed)
                         );
+                    }
+                }
+
+                #[test]
+                fn redelivers_cancel_token_for_failed_after_cancel_observed(
+                    raw_sid in 1u64..=1_000,
+                    cap_raw in 1u16..=64,
+                ) {
+                    if let (Ok(sid), Ok(cap)) =
+                        (SessionId::try_new(raw_sid), CapabilityId::try_new(cap_raw))
+                        && let Ok(wf) = sequence(vec![cap])
+                    {
+                        let tag = GuardTag::const_new::<1>();
+                        let j1 = JobId::const_new::<1>();
+                        let mut coord = Coordinator::new(
+                            InMemoryEventLogStore::new(),
+                            InMemoryPatternCatalog::new(),
+                            PropDurableWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::<u16>::new(),
+                        );
+                        prop_assert!(coord.start_session(sid, wf, Context::empty(), tag).is_ok());
+                        for _ in 0..3 {
+                            prop_assert_eq!(
+                                coord.tick().map(|o| o.kind()),
+                                Ok(TickKind::Progressed)
+                            );
+                        }
+                        let Ok(cancel_acc) = coord.request_cancel(j1) else {
+                            prop_assert!(false, "request_cancel must succeed");
+                            return Ok(());
+                        };
+                        coord.worker_mut().reports.clear();
+                        coord
+                            .worker_mut()
+                            .reports
+                            .push_back(WorkerReport::CancelAcknowledged { job: j1 });
+                        coord.worker_mut().reports.push_back(WorkerReport::Failed {
+                            job: j1,
+                            reason: FailureKind::TimedOut,
+                        });
+                        prop_assert_eq!(
+                            coord.tick().map(|o| o.kind()),
+                            Ok(TickKind::Progressed)
+                        );
+                        prop_assert_eq!(
+                            coord.tick().map(|o| o.kind()),
+                            Ok(TickKind::Progressed)
+                        );
+                        prop_assert_eq!(
+                            coord.view().job(j1).map(|r| r.phase),
+                            Some(JobPhase::Failed)
+                        );
+
+                        let Ok(recovered) = Coordinator::try_recover_with_context_sink(
+                            coord.store().clone(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            PropTokenCancelSpy::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            coord.contexts().clone(),
+                            crate::event_store::NoopContextSink,
+                        ) else {
+                            prop_assert!(false, "recovery must succeed");
+                            return Ok(());
+                        };
+                        prop_assert_eq!(recovered.worker().tokens.as_slice(), &[(j1, cancel_acc.id())]);
+                        prop_assert!(recovered.worker().bare_cancels.is_empty());
                     }
                 }
             }

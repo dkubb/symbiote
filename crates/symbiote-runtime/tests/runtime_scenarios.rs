@@ -2768,6 +2768,49 @@ fn resolve_in_doubt_cancelled_fences_pre_cancel_worker_and_fresh_session_cancel_
 }
 
 #[test]
+fn failed_after_cancel_observed_fences_reattached_queued_worker() {
+    let checked = (|| -> Option<()> {
+        let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+        let tag = GuardTag::const_new::<1>();
+        let j1 = JobId::const_new::<1>();
+
+        let mut coord = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            QueuedCancelRetainingWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        coord.start_session(SessionId::const_new::<41>(), wf, Context::empty(), tag).ok()?;
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        let pre_cancel_worker = coord.worker().clone();
+
+        coord.request_cancel(j1).ok()?;
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::CancelObserved));
+        // Replace queued FailureKind::Cancelled with FailureKind::TimedOut (legal from CancelObserved).
+        coord.worker_mut().reports.clear();
+        coord
+            .worker_mut()
+            .reports
+            .push_back(WorkerReport::Failed { job: j1, reason: FailureKind::TimedOut });
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Failed));
+
+        // Reattaching the pre-cancel queued worker MUST fence j1 before polling so it never executes.
+        *coord.worker_mut() = pre_cancel_worker;
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+        assert_eq!(coord.worker().executed, Vec::new());
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+#[test]
 fn buffered_cancel_ack_committed_after_worker_swap_reconciles_orphan() {
     struct FailOnceOnCancelAckStore {
         inner: InMemoryEventLogStore,
