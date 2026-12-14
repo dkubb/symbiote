@@ -1,12 +1,15 @@
 //! Port 1 (`EventLogStore`) contract, snapshot, and pure in-memory store.
 
 use core::fmt;
+use std::collections::BTreeMap;
 
 use symbiote_context::{Context, ContextId};
 use symbiote_event_log::{
     Accepted, DEFAULT_MAX_EVENTS, DEFAULT_MAX_REJECTED, EventId, EventLog, Proposal,
 };
 use symbiote_kernel::Fact;
+
+use crate::domain::WorkerReportDigest;
 
 /// Maximum number of permanently rejected [`EventId`] entries permitted in one event log store.
 pub const MAX_REJECTED_EVENTS: usize = DEFAULT_MAX_REJECTED;
@@ -162,6 +165,19 @@ pub trait EventLogStore {
     ///
     /// Returns [`StoreError`] when persistence fails or the [`EventId`] is already accepted.
     fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError>;
+
+    /// Optionally record the [`WorkerReportDigest`] of the original worker report
+    /// that produced an accepted `Fact` at `event_id`.
+    ///
+    /// Used during crash-before-ack recovery to distinguish proposals whose
+    /// persisted `Fact` omits original report metadata.
+    fn record_report_digest(&mut self, _event_id: EventId, _digest: WorkerReportDigest) {}
+
+    /// Return any [`WorkerReportDigest`] recorded for `event_id`.
+    #[must_use]
+    fn report_digest(&self, _event_id: EventId) -> Option<WorkerReportDigest> {
+        None
+    }
 }
 
 /// Injectable durable sink invoked whenever a new [`Context`] is interned,
@@ -220,6 +236,7 @@ pub struct InMemoryEventLogStore {
     rejected_reason_bytes: usize,
     max_rejected_events: usize,
     max_rejected_reason_bytes: usize,
+    report_digests: BTreeMap<EventId, WorkerReportDigest>,
 }
 
 impl Default for InMemoryEventLogStore {
@@ -251,6 +268,7 @@ impl InMemoryEventLogStore {
             rejected_reason_bytes: 0,
             max_rejected_events,
             max_rejected_reason_bytes,
+            report_digests: BTreeMap::new(),
         }
     }
 
@@ -334,6 +352,14 @@ impl EventLogStore for InMemoryEventLogStore {
         self.rejected.push((id, bounded_reason.to_owned()));
         self.rejected_reason_bytes = next_reason_bytes;
         Ok(())
+    }
+
+    fn record_report_digest(&mut self, event_id: EventId, digest: WorkerReportDigest) {
+        let _ = self.report_digests.insert(event_id, digest);
+    }
+
+    fn report_digest(&self, event_id: EventId) -> Option<WorkerReportDigest> {
+        self.report_digests.get(&event_id).copied()
     }
 }
 

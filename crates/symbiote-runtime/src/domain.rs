@@ -252,6 +252,60 @@ verin::verus! {
         {
             ((self.high as u128) << 64u32) | (self.low as u128)
         }
+    }
+
+    /// 128-bit content-addressed digest identifying one original [`crate::WorkerReport`].
+    ///
+    /// Preserves original proposal identity (such as distinct
+    /// [`crate::ExpansionProposal::PatternRef`] identifiers resolving to identical
+    /// `WorkflowNet`s and distinct `ValidationRejected` fallbacks) across crash recovery.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct WorkerReportDigest {
+        high: u64,
+        low: u64,
+    }
+
+    impl WorkerReportDigest {
+        /// Spec accessor for the upper 64 bits of this digest.
+        pub closed spec fn spec_high(self) -> u64 {
+            self.high
+        }
+
+        /// Spec accessor for the lower 64 bits of this digest.
+        pub closed spec fn spec_low(self) -> u64 {
+            self.low
+        }
+
+        /// Construct a [`WorkerReportDigest`] from a raw 128-bit hash value.
+        #[inline]
+        #[must_use]
+        #[cfg_attr(
+            not(verus_keep_ghost),
+            expect(
+                clippy::cast_possible_truncation,
+                reason = "explicitly splits a 128-bit digest into high and low 64-bit halves"
+            )
+        )]
+        pub const fn from_u128(value: u128) -> (out: Self)
+            ensures
+                out.spec_high() == (value >> 64u32) as u64,
+                out.spec_low() == value as u64,
+        {
+            Self { high: (value >> 64u32) as u64, low: value as u64 }
+        }
+
+        /// Reconstruct the 128-bit big-endian integer value of this digest.
+        #[inline]
+        #[must_use]
+        pub const fn as_u128(self) -> (out: u128)
+            ensures
+                out == (((self.spec_high() as u128) << 64u32) | (self.spec_low() as u128)),
+        {
+            ((self.high as u128) << 64u32) | (self.low as u128)
+        }
+    }
+
+    impl SessionOriginDigest {
 
         /// Spec bijective avalanche mask derived from a non-zero 63-bit salt.
         pub closed spec fn spec_salt_mask(salt: u64) -> u64 {
@@ -1274,6 +1328,33 @@ mod tests {
         }
     }
 
+    mod worker_report_digest {
+        use super::super::WorkerReportDigest;
+
+        mod from_u128 {
+            use super::*;
+
+            #[test]
+            fn round_trips_128_bit_value() {
+                let raw = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210_u128;
+                let digest = WorkerReportDigest::from_u128(raw);
+                assert_eq!(digest.as_u128(), raw);
+                assert_ne!(digest, WorkerReportDigest::from_u128(raw ^ 1));
+            }
+        }
+
+        mod as_u128 {
+            use super::*;
+
+            #[test]
+            fn reconstructs_high_and_low_bits_losslessly() {
+                assert_eq!(WorkerReportDigest::from_u128(0).as_u128(), 0);
+                assert_eq!(WorkerReportDigest::from_u128(u128::MAX).as_u128(), u128::MAX);
+                assert_eq!(WorkerReportDigest::from_u128(1u128 << 64).as_u128(), 1u128 << 64);
+            }
+        }
+    }
+
     mod session_origin_digest {
         use super::*;
 
@@ -1901,6 +1982,39 @@ mod proptests {
                 fn matches_owned_variant(idx in 0usize..2) {
                     let ownership = WorkerJobOwnership::members()[idx];
                     prop_assert_eq!(ownership.is_owned(), ownership == WorkerJobOwnership::Owned);
+                }
+            }
+        }
+    }
+
+    mod worker_report_digest {
+        use proptest::prelude::*;
+
+        use super::super::WorkerReportDigest;
+
+        mod from_u128 {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn round_trips_any_u128_value(value in any::<u128>()) {
+                    let digest = WorkerReportDigest::from_u128(value);
+                    prop_assert_eq!(digest.as_u128(), value);
+                    prop_assert_ne!(digest, WorkerReportDigest::from_u128(value ^ 1));
+                }
+            }
+        }
+
+        mod as_u128 {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn preserves_all_128_bits(a in any::<u128>(), b in any::<u128>()) {
+                    let da = WorkerReportDigest::from_u128(a);
+                    let db = WorkerReportDigest::from_u128(b);
+                    prop_assert_eq!(da.as_u128(), a);
+                    prop_assert_eq!(da == db, a == b);
                 }
             }
         }

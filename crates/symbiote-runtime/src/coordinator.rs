@@ -19,13 +19,14 @@ use symbiote_scheduler::{
 };
 
 use crate::domain::{
-    SessionBinding, SessionOriginDigest, SessionRunSalt, TickKind, WorkerSessionError,
+    SessionBinding, SessionOriginDigest, SessionRunSalt, TickKind, WorkerReportDigest,
+    WorkerSessionError,
 };
 use crate::env::{EnvError, RuntimeEnv};
 use crate::event_store::{ContextStoreSink, EventLogStore, NoopContextSink, StoreError};
 #[cfg(feature = "serde")]
 use crate::file_store::{DurableContextStore, FileContextLog};
-use crate::worker::{DispatchedJob, WorkerError, WorkerPort, WorkerReport};
+use crate::worker::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};
 
 mod persisted {
     use core::hash::Hash;
@@ -121,6 +122,14 @@ mod persisted {
     }
 
     impl<S: EventLogStore> PersistedState<S> {
+        pub(super) fn record_report_digest(
+            &mut self,
+            event_id: EventId,
+            digest: crate::domain::WorkerReportDigest,
+        ) {
+            self.store.record_report_digest(event_id, digest);
+        }
+
         pub(super) fn ensure_empty_store_for_fresh_start(&self) -> Result<(), RuntimeError> {
             if self.fresh_store_check == FreshStoreCheck::PreexistingHistoryDetected {
                 return Err(RuntimeError::StoreNotEmpty);
@@ -408,6 +417,7 @@ pub struct Coordinator<Item, S, P, W, E, R = CausalFifoRanker, C = NoopContextSi
     session_binding: Option<SessionBinding>,
     run_salt: Option<SessionRunSalt>,
     needs_cancel_redelivery: bool,
+    persisted_report_digests: BTreeMap<EventId, WorkerReportDigest>,
 }
 
 impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R, NoopContextSink> {
@@ -498,6 +508,7 @@ impl<Item, S, P, W, E, R, C> Coordinator<Item, S, P, W, E, R, C> {
             session_binding: None,
             run_salt: None,
             needs_cancel_redelivery: false,
+            persisted_report_digests: BTreeMap::new(),
         }
     }
 
@@ -722,8 +733,14 @@ where
         env.advance_past_state(&persisted.view());
         let recovered_jobs = collect_recovered_active_jobs(persisted.view());
         redeliver_outstanding_cancels(persisted.view(), &mut worker);
-        let _ =
-            reconcile_persisted_unacknowledged_report(&persisted, &catalog, &contexts, &mut worker);
+        let empty_digests = BTreeMap::new();
+        let _ = reconcile_persisted_unacknowledged_report(
+            &persisted,
+            &catalog,
+            &contexts,
+            &empty_digests,
+            &mut worker,
+        );
         Ok(Self {
             persisted,
             catalog,
@@ -739,6 +756,7 @@ where
             session_binding,
             run_salt,
             needs_cancel_redelivery: false,
+            persisted_report_digests: BTreeMap::new(),
         })
     }
 
@@ -1213,6 +1231,7 @@ where
             &self.persisted,
             &self.catalog,
             &self.contexts,
+            &self.persisted_report_digests,
             &mut self.worker,
         ));
         for job in collect_cancel_observed_jobs(self.persisted.view()) {
@@ -1292,6 +1311,9 @@ where
             match outcome {
                 PersistedOutcome::Accepted(accepted) => {
                     if let Some(completed_report) = self.pending_report.take() {
+                        let digest = compute_worker_report_digest(&completed_report);
+                        let _ = self.persisted_report_digests.insert(accepted.id(), digest);
+                        self.persisted.record_report_digest(accepted.id(), digest);
                         self.pending_report_event_id = None;
                         self.acknowledge_pending_report(&completed_report);
                     }
@@ -1645,19 +1667,101 @@ fn has_retry_evidence_in_current_in_doubt(
     })
 }
 
-fn is_unacknowledged_report_already_persisted<
-    Item: Clone + Eq,
-    S,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal recovery helper matching persisted JobSucceeded/ValidationRejected facts"
+)]
+fn is_succeeded_report_already_persisted<
+    Item: Clone + Eq + Hash,
+    S: EventLogStore,
     P: PatternCatalog<CapabilityId, GuardTag>,
 >(
     persisted: &PersistedState<S>,
     catalog: &P,
     contexts: &ContextStore<Item>,
+    in_memory_digests: &BTreeMap<EventId, WorkerReportDigest>,
+    report_digest: WorkerReportDigest,
+    job: JobId,
+    outcome: GuardTag,
+    context_delta: &[Item],
+    expansion: Option<&ExpansionProposal>,
+) -> bool {
+    let accepted = persisted.view().event_log().accepted();
+    let recorded_digest = |ev_id: EventId| {
+        persisted.store().report_digest(ev_id).or_else(|| in_memory_digests.get(&ev_id).copied())
+    };
+    accepted.iter().enumerate().any(|(idx, ev)| match ev.payload() {
+        Fact::JobSucceeded {
+            job: persisted_job,
+            outcome: persisted_outcome,
+            output_context_id,
+            proposed_expansion,
+            ..
+        } => {
+            if *persisted_job != job {
+                return false;
+            }
+            if let Some(recorded) = recorded_digest(ev.id()) {
+                return recorded == report_digest;
+            }
+            if *persisted_outcome != outcome {
+                return false;
+            }
+            let expansion_matches = match (expansion, proposed_expansion) {
+                (None, None) => true,
+                (Some(proposal), Some(persisted_wf)) => {
+                    proposal.resolve(catalog).as_ref() == Some(persisted_wf)
+                }
+                _ => false,
+            };
+            if !expansion_matches {
+                return false;
+            }
+            let Ok(input) = persisted.derive_effective_input(job, contexts) else {
+                return false;
+            };
+            let Ok(expected_ctx) = input.context().extend(context_delta) else {
+                return false;
+            };
+            contexts.get(*output_context_id) == Some(&expected_ctx)
+        }
+        Fact::JobFailed { job: persisted_job, reason: FailureKind::ValidationRejected, .. } => {
+            if *persisted_job != job
+                || phase_before_fact_for_job(accepted, job, idx) != Some(JobPhase::Running)
+            {
+                return false;
+            }
+            if let Some(recorded) = recorded_digest(ev.id()) {
+                return recorded == report_digest;
+            }
+            let missing_pattern = expansion.is_some_and(|p| p.resolve(catalog).is_none());
+            let context_overflow = persisted
+                .derive_effective_input(job, contexts)
+                .is_ok_and(|input| input.context().extend(context_delta).is_err());
+            missing_pattern || context_overflow
+        }
+        _ => false,
+    })
+}
+
+fn is_unacknowledged_report_already_persisted<
+    Item: Clone + Eq + Hash,
+    S: EventLogStore,
+    P: PatternCatalog<CapabilityId, GuardTag>,
+>(
+    persisted: &PersistedState<S>,
+    catalog: &P,
+    contexts: &ContextStore<Item>,
+    in_memory_digests: &BTreeMap<EventId, WorkerReportDigest>,
     requires_cancel_token: bool,
     report: &WorkerReport<Item>,
 ) -> bool {
     let view = persisted.view();
     let accepted = view.event_log().accepted();
+    let report_digest = compute_worker_report_digest(report);
+    let recorded_digest = |ev_id: EventId| {
+        persisted.store().report_digest(ev_id).or_else(|| in_memory_digests.get(&ev_id).copied())
+    };
     match report {
         WorkerReport::CancelAcknowledged { job } => !requires_cancel_token
             && accepted.iter().any(
@@ -1670,54 +1774,17 @@ fn is_unacknowledged_report_already_persisted<
                 |ev| matches!(ev.payload(), Fact::CancelAcknowledged { job: j, .. } if j == job),
             ),
         WorkerReport::Succeeded { job, outcome, context_delta, expansion } => {
-            accepted.iter().enumerate().any(|(idx, ev)| match ev.payload() {
-                Fact::JobSucceeded {
-                    job: persisted_job,
-                    outcome: persisted_outcome,
-                    output_context_id,
-                    proposed_expansion,
-                    ..
-                } => {
-                    if persisted_job != job || persisted_outcome != outcome {
-                        return false;
-                    }
-                    let expansion_matches = match (expansion, proposed_expansion) {
-                        (None, None) => true,
-                        (Some(proposal), Some(persisted_wf)) => {
-                            proposal.resolve(catalog).as_ref() == Some(persisted_wf)
-                        }
-                        _ => false,
-                    };
-                    if !expansion_matches {
-                        return false;
-                    }
-                    let Ok(input) = persisted.derive_effective_input(*job, contexts) else {
-                        return false;
-                    };
-                    let Ok(expected_ctx) = input.context().extend(context_delta) else {
-                        return false;
-                    };
-                    contexts.get(*output_context_id) == Some(&expected_ctx)
-                }
-                Fact::JobFailed {
-                    job: persisted_job,
-                    reason: FailureKind::ValidationRejected,
-                    ..
-                } => {
-                    if persisted_job != job
-                        || phase_before_fact_for_job(accepted, *job, idx) != Some(JobPhase::Running)
-                    {
-                        return false;
-                    }
-                    let missing_pattern =
-                        expansion.as_ref().is_some_and(|p| p.resolve(catalog).is_none());
-                    let context_overflow = persisted
-                        .derive_effective_input(*job, contexts)
-                        .is_ok_and(|input| input.context().extend(context_delta).is_err());
-                    missing_pattern || context_overflow
-                }
-                _ => false,
-            })
+            is_succeeded_report_already_persisted(
+                persisted,
+                catalog,
+                contexts,
+                in_memory_digests,
+                report_digest,
+                *job,
+                *outcome,
+                context_delta,
+                expansion.as_ref(),
+            )
         }
         WorkerReport::Failed { job, reason: FailureKind::Cancelled } => accepted
             .iter()
@@ -1726,7 +1793,7 @@ fn is_unacknowledged_report_already_persisted<
             matches!(
                 ev.payload(),
                 Fact::JobFailed { job: j, reason: r, .. } if j == job && r == reason
-            )
+            ) && recorded_digest(ev.id()).is_none_or(|d| d == report_digest)
         }),
         WorkerReport::Started { job } => {
             view.job(*job).is_some_and(|rec| rec.phase == JobPhase::Running)
@@ -1781,14 +1848,15 @@ fn is_capped_droppable_report<Item>(view: ExecutionView<'_>, report: &WorkerRepo
 }
 
 fn reconcile_persisted_unacknowledged_report<
-    Item: Clone + Eq,
-    S,
+    Item: Clone + Eq + Hash,
+    S: EventLogStore,
     P: PatternCatalog<CapabilityId, GuardTag>,
     W: WorkerPort<Item>,
 >(
     persisted: &PersistedState<S>,
     catalog: &P,
     contexts: &ContextStore<Item>,
+    in_memory_digests: &BTreeMap<EventId, WorkerReportDigest>,
     worker: &mut W,
 ) -> bool {
     let Some(report) = worker.unacknowledged_report() else {
@@ -1798,6 +1866,7 @@ fn reconcile_persisted_unacknowledged_report<
         persisted,
         catalog,
         contexts,
+        in_memory_digests,
         worker.requires_cancel_token(),
         &report,
     ) {
@@ -1809,6 +1878,83 @@ fn reconcile_persisted_unacknowledged_report<
         return true;
     }
     false
+}
+
+fn compute_worker_report_digest<Item: Hash>(report: &WorkerReport<Item>) -> WorkerReportDigest {
+    let mut hasher = Fnv1a128Hasher::new();
+    hasher.feed_bytes(b"symbiote:worker-report:v1");
+    match report {
+        WorkerReport::Started { job } => {
+            hasher.feed_u8(0);
+            hasher.feed_u64(job.as_u64());
+        }
+        WorkerReport::InDoubt { job } => {
+            hasher.feed_u8(1);
+            hasher.feed_u64(job.as_u64());
+        }
+        WorkerReport::Reconciled { job } => {
+            hasher.feed_u8(2);
+            hasher.feed_u64(job.as_u64());
+        }
+        WorkerReport::RetryEvidence { job, evidence } => {
+            hasher.feed_u8(3);
+            hasher.feed_u64(job.as_u64());
+            evidence.hash(&mut hasher);
+        }
+        WorkerReport::CancelAcknowledged { job } => {
+            hasher.feed_u8(4);
+            hasher.feed_u64(job.as_u64());
+        }
+        WorkerReport::CancelAcknowledgedWithToken { job, cancel_event } => {
+            hasher.feed_u8(5);
+            hasher.feed_u64(job.as_u64());
+            hasher.feed_u16(*cancel_event.producer());
+            hasher.feed_u64(*cancel_event.seq());
+        }
+        WorkerReport::Succeeded { job, outcome, context_delta, expansion } => {
+            hasher.feed_u8(6);
+            hasher.feed_u64(job.as_u64());
+            hasher.feed_u16(*outcome.as_inner());
+            hasher.feed_len(context_delta.len());
+            for (idx, item) in context_delta.iter().enumerate() {
+                hasher.feed_len(idx);
+                item.hash(&mut hasher);
+                hasher.feed_u8(0xff);
+            }
+            match expansion {
+                None => hasher.feed_u8(0),
+                Some(ExpansionProposal::Inline(workflow)) => {
+                    hasher.feed_u8(1);
+                    hash_workflow_net(&mut hasher, workflow);
+                }
+                Some(ExpansionProposal::PatternRef { id, version }) => {
+                    hasher.feed_u8(2);
+                    let raw = id.as_str().as_bytes();
+                    hasher.feed_len(raw.len());
+                    hasher.feed_bytes(raw);
+                    match version {
+                        None => hasher.feed_u8(0),
+                        Some(ver) => {
+                            hasher.feed_u8(1);
+                            hasher.feed_u16(*ver.as_inner());
+                        }
+                    }
+                }
+            }
+        }
+        WorkerReport::Failed { job, reason } => {
+            hasher.feed_u8(7);
+            hasher.feed_u64(job.as_u64());
+            reason.hash(&mut hasher);
+        }
+        WorkerReport::LateNotification { job, detail } => {
+            hasher.feed_u8(8);
+            hasher.feed_u64(job.as_u64());
+            hasher.feed_len(detail.len());
+            hasher.feed_bytes(detail.as_bytes());
+        }
+    }
+    WorkerReportDigest::from_u128(hasher.state)
 }
 
 struct Fnv1a128Hasher {
@@ -2196,7 +2342,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeSet, VecDeque};
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
     use symbiote_atlas::{
         InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, composite_step,
@@ -4311,6 +4457,7 @@ mod tests {
                     session_binding: None,
                     run_salt: None,
                     needs_cancel_redelivery: false,
+                    persisted_report_digests: BTreeMap::new(),
                 };
                 let tag = GuardTag::const_new::<1>();
                 let j1 = JobId::const_new::<1>();
@@ -4600,6 +4747,7 @@ mod tests {
                     session_binding: None,
                     run_salt: None,
                     needs_cancel_redelivery: false,
+                    persisted_report_digests: BTreeMap::new(),
                 };
                 let init_ctx = Context::try_new(vec!["goal".to_owned()]).ok()?;
                 assert_eq!(
@@ -4632,6 +4780,7 @@ mod tests {
                     session_binding: None,
                     run_salt: None,
                     needs_cancel_redelivery: false,
+                    persisted_report_digests: BTreeMap::new(),
                 };
                 atomic_coord
                     .start_session(SessionId::const_new::<2>(), wf.clone(), init_ctx.clone(), tag)
@@ -4663,6 +4812,7 @@ mod tests {
                     session_binding: None,
                     run_salt: None,
                     needs_cancel_redelivery: false,
+                    persisted_report_digests: BTreeMap::new(),
                 };
                 comp_coord
                     .start_session(SessionId::const_new::<3>(), comp_wf, init_ctx, tag)
@@ -4705,6 +4855,7 @@ mod tests {
                     session_binding: None,
                     run_salt: None,
                     needs_cancel_redelivery: false,
+                    persisted_report_digests: BTreeMap::new(),
                 };
                 coord.start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag).ok()?;
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
@@ -6704,6 +6855,204 @@ mod tests {
             }
 
             #[test]
+            fn distinguishes_identical_workflow_pattern_refs_and_inline_on_recovery() {
+                let checked = (|| -> Option<()> {
+                    let j1 = JobId::const_new::<1>();
+                    let tag = GuardTag::const_new::<1>();
+                    let mut catalog = InMemoryPatternCatalog::new();
+                    let pid_a = PatternId::try_new("pat/a".to_owned()).ok()?;
+                    let pid_b = PatternId::try_new("pat/b".to_owned()).ok()?;
+                    let shared_child = sequence(vec![CapabilityId::const_new::<2>()]).ok()?;
+                    catalog
+                        .register(Pattern::new(
+                            pid_a.clone(),
+                            PatternVersion::const_new::<1>(),
+                            shared_child.clone(),
+                        ))
+                        .ok()?;
+                    catalog
+                        .register(Pattern::new(
+                            pid_b.clone(),
+                            PatternVersion::const_new::<1>(),
+                            shared_child.clone(),
+                        ))
+                        .ok()?;
+
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let mut coord = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        catalog.clone(),
+                        DurableMockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::new(),
+                    );
+                    drop(
+                        coord
+                            .start_session(SessionId::const_new::<68>(), wf, Context::empty(), tag)
+                            .ok()?,
+                    );
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                    let succ_a = WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: tag,
+                        context_delta: vec!["ok".to_owned()],
+                        expansion: Some(ExpansionProposal::PatternRef { id: pid_a, version: None }),
+                    };
+                    coord.worker_mut().reports.push_back(succ_a);
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                    // pat/b resolves to the identical workflow, yet must NOT be auto-acknowledged.
+                    for mismatch in [
+                        WorkerReport::Succeeded {
+                            job: j1,
+                            outcome: tag,
+                            context_delta: vec!["ok".to_owned()],
+                            expansion: Some(ExpansionProposal::PatternRef {
+                                id: pid_b.clone(),
+                                version: None,
+                            }),
+                        },
+                        WorkerReport::Succeeded {
+                            job: j1,
+                            outcome: tag,
+                            context_delta: vec!["ok".to_owned()],
+                            expansion: Some(ExpansionProposal::Inline(shared_child.clone())),
+                        },
+                    ] {
+                        let mut w_other = coord.worker().clone();
+                        w_other.reports.push_back(mismatch.clone());
+                        assert_eq!(w_other.poll_durable_report(), Some(mismatch));
+                        let mut rec = Coordinator::recover(
+                            coord.store().clone(),
+                            catalog.clone(),
+                            w_other,
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            coord.contexts().clone(),
+                        )
+                        .ok()?;
+                        assert!(rec.worker().unacknowledged_report().is_some());
+                        assert_eq!(rec.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                    }
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn distinguishes_validation_rejected_causes_and_recognizes_context_sink_fallback() {
+                struct PermanentOversizeSink {
+                    reject_non_empty: bool,
+                }
+
+                impl crate::event_store::ContextStoreSink<String> for PermanentOversizeSink {
+                    fn persist_context(
+                        &mut self,
+                        _id: symbiote_context::ContextId,
+                        context: &Context<String>,
+                    ) -> Result<(), StoreError> {
+                        if self.reject_non_empty && !context.items().is_empty() {
+                            return Err(StoreError::RecordTooLarge { actual: 9999, limit: 1024 });
+                        }
+                        Ok(())
+                    }
+                }
+
+                let checked = (|| -> Option<()> {
+                    let j1 = JobId::const_new::<1>();
+                    let tag = GuardTag::const_new::<1>();
+
+                    // 1. Distinct missing PatternRefs must not match each other's ValidationRejected.
+                    let mut c1 = make_running_durable_session(SessionId::const_new::<69>(), "v1")?;
+                    let missing_a = WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: tag,
+                        context_delta: vec!["bad".to_owned()],
+                        expansion: Some(ExpansionProposal::PatternRef {
+                            id: PatternId::try_new("missing/a".to_owned()).ok()?,
+                            version: None,
+                        }),
+                    };
+                    let missing_b = WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: tag,
+                        context_delta: vec!["bad".to_owned()],
+                        expansion: Some(ExpansionProposal::PatternRef {
+                            id: PatternId::try_new("missing/b".to_owned()).ok()?,
+                            version: None,
+                        }),
+                    };
+                    c1.worker_mut().reports.push_back(missing_a);
+                    assert_eq!(c1.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    let mut w_other_missing = c1.worker().clone();
+                    w_other_missing.reports.push_back(missing_b.clone());
+                    assert_eq!(w_other_missing.poll_durable_report(), Some(missing_b));
+                    let mut rec_other = Coordinator::recover(
+                        c1.store().clone(),
+                        InMemoryPatternCatalog::new(),
+                        w_other_missing,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        c1.contexts().clone(),
+                    )
+                    .ok()?;
+                    assert!(rec_other.worker().unacknowledged_report().is_some());
+                    assert_eq!(rec_other.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+
+                    // 2. Permanent context-sink RecordTooLarge fallback IS recognized on recovery.
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let mut c2 = Coordinator::with_context_sink(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::new(),
+                        DurableMockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::<String>::new(),
+                        PermanentOversizeSink { reject_non_empty: true },
+                    );
+                    drop(
+                        c2.start_session(SessionId::const_new::<70>(), wf, Context::empty(), tag)
+                            .ok()?,
+                    );
+                    assert_eq!(c2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(c2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    c2.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                    assert_eq!(c2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                    let oversized_succ = WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: tag,
+                        context_delta: vec!["too-large".to_owned()],
+                        expansion: None,
+                    };
+                    c2.worker_mut().reports.push_back(oversized_succ.clone());
+                    let mut w_before_ack = c2.worker().clone();
+                    assert_eq!(w_before_ack.poll_durable_report(), Some(oversized_succ));
+                    assert_eq!(c2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(c2.view().job(j1).map(|r| r.phase), Some(JobPhase::Failed));
+
+                    let rec_perm = Coordinator::recover_with_context_sink(
+                        c2.store().clone(),
+                        InMemoryPatternCatalog::new(),
+                        w_before_ack,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        c2.contexts().clone(),
+                        PermanentOversizeSink { reject_non_empty: false },
+                    )
+                    .ok()?;
+                    assert_eq!(rec_perm.worker().unacknowledged_report(), None);
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
             fn reconciles_persisted_started_and_reconciled_idempotently() {
                 let checked = (|| -> Option<()> {
                     let j1 = JobId::const_new::<1>();
@@ -8641,6 +8990,7 @@ mod tests {
                     session_binding: None,
                     run_salt: None,
                     needs_cancel_redelivery: false,
+                    persisted_report_digests: BTreeMap::new(),
                 };
                 drop(
                     coord
