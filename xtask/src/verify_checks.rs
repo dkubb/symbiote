@@ -5953,7 +5953,8 @@ fn collect_crate_entry_files(pkg_dir: &Path) -> Result<Vec<PathBuf>, String> {
         }
     };
 
-    let mut explicit_lib_path = false;
+    let mut has_explicit_lib = false;
+    let mut autolib = true;
     let mut autobins = true;
     let manifest_path = pkg_dir.join("Cargo.toml");
     if manifest_path.is_file() {
@@ -5961,22 +5962,25 @@ fn collect_crate_entry_files(pkg_dir: &Path) -> Result<Vec<PathBuf>, String> {
             .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
         let table: toml::Table = toml::from_str(&raw)
             .map_err(|err| format!("failed to parse `{}`: {err}", manifest_path.display()))?;
-        if let Some(flag) = table
-            .get("package")
-            .and_then(toml::Value::as_table)
-            .and_then(|pkg| pkg.get("autobins"))
-            .and_then(toml::Value::as_bool)
+        let pkg_table = table.get("package").and_then(toml::Value::as_table);
+        let pkg_name = pkg_table.and_then(|pkg| pkg.get("name")).and_then(toml::Value::as_str);
+        if let Some(flag) =
+            pkg_table.and_then(|pkg| pkg.get("autolib")).and_then(toml::Value::as_bool)
+        {
+            autolib = flag;
+        }
+        if let Some(flag) =
+            pkg_table.and_then(|pkg| pkg.get("autobins")).and_then(toml::Value::as_bool)
         {
             autobins = flag;
         }
-        if let Some(lib_path) = table
-            .get("lib")
-            .and_then(toml::Value::as_table)
-            .and_then(|lib| lib.get("path"))
-            .and_then(toml::Value::as_str)
-        {
-            explicit_lib_path = true;
-            push_root(pkg_dir.join(lib_path));
+        if let Some(lib_table) = table.get("lib").and_then(toml::Value::as_table) {
+            has_explicit_lib = true;
+            if let Some(lib_path) = lib_table.get("path").and_then(toml::Value::as_str) {
+                push_root(pkg_dir.join(lib_path));
+            } else {
+                push_root(src_dir.join("lib.rs"));
+            }
         }
         if let Some(bins) = table.get("bin").and_then(toml::Value::as_array) {
             for bin in bins {
@@ -5988,13 +5992,15 @@ fn collect_crate_entry_files(pkg_dir: &Path) -> Result<Vec<PathBuf>, String> {
                 } else if let Some(name) = bin_table.get("name").and_then(toml::Value::as_str) {
                     push_root(src_dir.join("bin").join(format!("{name}.rs")));
                     push_root(src_dir.join("bin").join(name).join("main.rs"));
-                    push_root(src_dir.join("main.rs"));
+                    if pkg_name.is_none() || pkg_name == Some(name) {
+                        push_root(src_dir.join("main.rs"));
+                    }
                 }
             }
         }
     }
 
-    if !explicit_lib_path {
+    if !has_explicit_lib && autolib {
         push_root(src_dir.join("lib.rs"));
     }
     if autobins {
@@ -11442,6 +11448,91 @@ runs:
             bin_err.contains("crates/demo-core/src/bin_child.rs")
                 && bin_err.contains("demo-rt::SystemClock"),
             "unexpected error: {bin_err}"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn autolib_and_autobins_false_exclude_orphan_default_targets() -> Result<(), String> {
+        let dir = TempDir::new("autolib-autobins-false")?;
+        dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+        dir.write("crates/demo-rt/src/lib.rs", "pub trait ClockPort {}\n")?;
+        // Orphan `src/lib.rs` in `symbiote-sim` with `autolib = false` must NOT satisfy parity.
+        dir.write(
+            "crates/symbiote-sim/Cargo.toml",
+            "[package]\nname = \"symbiote-sim\"\nautolib = false\nautobins = false\n",
+        )?;
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            "struct OrphanSim;\nimpl demo_rt::ClockPort for OrphanSim {}\n",
+        )?;
+        dir.write(
+            "crates/symbiote-sim/src/main.rs",
+            "struct OrphanBinSim;\nimpl demo_rt::ClockPort for OrphanBinSim {}\n",
+        )?;
+        dir.write(
+            "crates/symbiote-sim/src/bin/extra.rs",
+            "struct OrphanExtraSim;\nimpl demo_rt::ClockPort for OrphanExtraSim {}\n",
+        )?;
+        let manifest = [super::PublicTraitManifestEntry {
+            crate_name: "demo-rt",
+            trait_name: "ClockPort",
+            kind: super::PublicTraitKind::Port,
+        }];
+        let err = super::check_port_parity_with(&dir.path, &manifest).err().ok_or_else(|| {
+            "expected autolib=false and autobins=false orphan targets to fail parity".to_owned()
+        })?;
+        assert!(err.contains("demo-rt::ClockPort"), "unexpected error: {err}");
+
+        // Explicit `[[bin]] name = "tool"` (not matching package name) must NOT admit orphan
+        // `src/main.rs` when `autobins = false`.
+        dir.write(
+            "crates/symbiote-sim/Cargo.toml",
+            "[package]\nname = \"symbiote-sim\"\nautolib = false\nautobins = false\n\n[[bin]]\nname = \"tool\"\n",
+        )?;
+        dir.write("crates/symbiote-sim/src/bin/tool.rs", "fn main() {}\n")?;
+        let named_bin_err = super::check_port_parity_with(&dir.path, &manifest)
+            .err()
+            .ok_or_else(|| "expected named bin not to admit orphan src/main.rs".to_owned())?;
+        assert!(named_bin_err.contains("demo-rt::ClockPort"), "unexpected error: {named_bin_err}");
+
+        // Explicit `[lib]` table without `path` still enables default `src/lib.rs`.
+        dir.write(
+            "crates/symbiote-sim/Cargo.toml",
+            "[package]\nname = \"symbiote-sim\"\nautolib = false\nautobins = false\n\n[lib]\n",
+        )?;
+        assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+        // Composition-root isolation also ignores orphan `src/lib.rs` when `autolib = false`.
+        let comp = setup_composition_root_fixture("autolib-false-comp")?;
+        let concrete = [
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-cli",
+                type_name: "StdProcessRunner",
+                defining_file: "crates/demo-cli/src/runner.rs",
+            },
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-rt",
+                type_name: "SystemClock",
+                defining_file: "crates/demo-rt/src/clock.rs",
+            },
+        ];
+        let allowlist = [super::CompositionRootAllowance {
+            rel_file: "apps/demo-app/src/lib.rs",
+            allowed_ports: &["StdProcessRunner", "SystemClock"],
+        }];
+        comp.write(
+            "crates/demo-core/Cargo.toml",
+            "[package]\nname = \"demo-core\"\nautolib = false\nautobins = false\n",
+        )?;
+        comp.write(
+            "crates/demo-core/src/lib.rs",
+            "pub fn orphan() { let _ = demo_rt::SystemClock::new(); }\n",
+        )?;
+        assert_eq!(
+            super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist),
+            Ok(())
         );
 
         Ok(())
