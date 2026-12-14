@@ -3231,7 +3231,7 @@ mod tests {
                     let clock = Arc::new(ManualClock::new());
                     let state = Arc::new(AtomicU8::new(0));
                     let mut port = OpenResponsesWorkerPort::with_clock(
-                        cfg.with_timeout_secs(timeout),
+                        cfg.clone().with_timeout_secs(timeout),
                         UnconfirmedSyncTransport {
                             clock: Arc::clone(&clock),
                             advance_ms: 5_000,
@@ -3262,6 +3262,40 @@ mod tests {
                     );
                     assert_eq!(port.job_ownership(job), WorkerJobOwnership::Unknown);
                     assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
+
+                    // Non-expired UnconfirmedTermination reports CapabilityError after stop confirms.
+                    let clock_init = Arc::new(ManualClock::at_epoch(
+                        MonotonicInstant::ZERO,
+                        symbiote_kernel::EpochMillis::from_millis(1_000),
+                    ));
+                    let state_init = Arc::new(AtomicU8::new(0));
+                    let mut init_port = OpenResponsesWorkerPort::with_clock(
+                        cfg.with_timeout_secs(timeout),
+                        UnconfirmedSyncTransport {
+                            clock: Arc::clone(&clock_init),
+                            advance_ms: 0,
+                            state: Arc::clone(&state_init),
+                            retained: None,
+                        },
+                        Arc::clone(&clock_init),
+                        Vec::new(),
+                    );
+                    let job2 = JobId::const_new::<2>();
+                    let mut dispatched2 = make_job(job2, CapabilityId::const_new::<1>(), vec![]);
+                    dispatched2.deadline_epoch_ms =
+                        Some(symbiote_kernel::EpochMillis::from_millis(3_000));
+                    assert_eq!(init_port.dispatch(dispatched2), Ok(()));
+                    assert_eq!(init_port.poll_report(), Some(WorkerReport::Started { job: job2 }));
+                    assert_eq!(init_port.poll_report(), None);
+                    state_init.store(2, Ordering::Release);
+                    assert_eq!(
+                        init_port.poll_report(),
+                        Some(WorkerReport::Failed {
+                            job: job2,
+                            reason: FailureKind::CapabilityError,
+                        })
+                    );
+                    assert_eq!(init_port.retention_state(), WorkerRetentionState::Clean);
                 });
             assert_eq!(checked, Some(()));
         }
@@ -3561,6 +3595,75 @@ mod tests {
                         Some(WorkerReport::Failed { job: job2, reason: FailureKind::TimedOut })
                     );
                     assert_eq!(port2.poll_report(), None);
+                });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn cancelled_http_job_exiting_with_response_past_deadline_reports_timed_out() {
+            use crate::transport::HttpStopStatus;
+
+            struct LateResponseOnStopHandle {
+                response: Option<HttpResponse>,
+            }
+
+            impl SpawnedHttpRequest for LateResponseOnStopHandle {
+                fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+                    Ok(None)
+                }
+
+                fn cancel(&mut self) -> Result<(), TransportError> {
+                    Err(TransportError::IoFailed("EPERM".to_owned()))
+                }
+
+                fn poll_stop_status(&mut self) -> HttpStopStatus {
+                    self.response
+                        .take()
+                        .map_or(HttpStopStatus::StillRunning, HttpStopStatus::ConfirmedWithResponse)
+                }
+            }
+
+            struct LateResponseOnStopSpawner(Option<LateResponseOnStopHandle>);
+
+            impl HttpTransportSpawner for LateResponseOnStopSpawner {
+                type Handle = LateResponseOnStopHandle;
+
+                fn spawn_post_json(
+                    &mut self,
+                    _req: &HttpRequest,
+                ) -> Result<Self::Handle, TransportError> {
+                    self.0.take().ok_or(TransportError::NoScriptedResponse)
+                }
+            }
+
+            let checked =
+                sample_config(false).zip(TimeoutSecs::try_new(1).ok()).map(|(cfg, timeout)| {
+                    let clock = Arc::new(ManualClock::new());
+                    let mut port = ConcurrentOpenResponsesWorkerPort::with_clock(
+                        cfg.with_timeout_secs(timeout),
+                        LateResponseOnStopSpawner(Some(LateResponseOnStopHandle {
+                            response: Some(HttpResponse {
+                                status_code: HttpStatusCode::OK,
+                                body: r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"{\"outcome\":1,\"context_delta\":[]}"}]}]}"#.to_owned(),
+                            }),
+                        })),
+                        Arc::clone(&clock),
+                        Vec::new(),
+                    );
+                    let job = JobId::const_new::<1>();
+                    assert_eq!(
+                        port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
+                        Ok(())
+                    );
+                    assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+                    assert_eq!(clock.advance_millis(500), MonotonicInstant::from_millis(500));
+                    port.send_cancel(job);
+                    assert_eq!(clock.advance_millis(600), MonotonicInstant::from_millis(1_100));
+                    assert_eq!(
+                        port.poll_report(),
+                        Some(WorkerReport::Failed { job, reason: FailureKind::TimedOut })
+                    );
+                    assert_eq!(port.poll_report(), None);
                 });
             assert_eq!(checked, Some(()));
         }

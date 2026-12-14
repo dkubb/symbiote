@@ -3057,6 +3057,83 @@ mod tests {
         }
 
         #[test]
+        fn threaded_http_cancel_before_poll_absorbs_unconfirmed_stop_handle() {
+            use std::sync::atomic::{AtomicU8, Ordering};
+
+            #[derive(Clone)]
+            struct SignaledUnconfirmedRunner {
+                state: Arc<AtomicU8>,
+                retained: Arc<Mutex<Option<Box<dyn SpawnedProcess>>>>,
+                done_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+            }
+
+            impl symbiote_adapter_cli::ProcessRunner for SignaledUnconfirmedRunner {
+                fn run(
+                    &mut self,
+                    _spec: &CommandSpec,
+                ) -> Result<symbiote_adapter_cli::ProcessOutput, ProcessError> {
+                    if let Ok(mut guard) = self.retained.lock() {
+                        *guard = Some(Box::new(GatedProcHandle(Arc::clone(&self.state))));
+                    }
+                    if let Ok(mut guard) = self.done_tx.lock()
+                        && let Some(tx) = guard.take()
+                    {
+                        let _ = tx.send(());
+                    }
+                    Err(ProcessError::UnconfirmedTermination("EPERM".to_owned()))
+                }
+
+                fn take_unconfirmed_stop(&mut self) -> Option<Box<dyn SpawnedProcess>> {
+                    self.retained.lock().ok().and_then(|mut guard| guard.take())
+                }
+            }
+
+            let checked =
+                sample_request(Vec::new(), r#"{"req":"cancel-before-poll"}"#).map(|req| {
+                    let state = Arc::new(AtomicU8::new(0));
+                    let (done_tx, done_rx) = std::sync::mpsc::channel();
+                    let mut threaded = ThreadedHttpTransportSpawner::new(CurlHttpTransport::new(
+                        SignaledUnconfirmedRunner {
+                            state: Arc::clone(&state),
+                            retained: Arc::new(Mutex::new(None)),
+                            done_tx: Arc::new(Mutex::new(Some(done_tx))),
+                        },
+                    ));
+                    let spawned = threaded.spawn_post_json(&req);
+                    assert!(spawned.is_ok());
+                    if let Ok(mut h) = spawned {
+                        assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                        // Wait until the worker thread finishes posting the unconfirmed outcome
+                        // without calling try_poll first, then invoke cancel() directly.
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        loop {
+                            let status = h.cancel();
+                            if status.is_err()
+                                && h.poll_stop_status()
+                                    == super::super::HttpStopStatus::StillRunning
+                                && h.join_handle.is_none()
+                            {
+                                break;
+                            }
+                            assert!(Instant::now() < deadline);
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        assert_eq!(
+                            h.poll_stop_status(),
+                            super::super::HttpStopStatus::StillRunning
+                        );
+                        state.store(2, Ordering::Release);
+                        assert_eq!(
+                            h.poll_stop_status(),
+                            super::super::HttpStopStatus::ConfirmedStopped
+                        );
+                        assert_eq!(h.cancel(), Ok(()));
+                    }
+                });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
         fn post_json_cancellable_skips_execution_across_mutex_and_curl_wrappers() {
             let checked = sample_request(Vec::new(), r#"{"req":"check"}"#).map(|req| {
                 let mut plain = FakeHttpTransport::new();
