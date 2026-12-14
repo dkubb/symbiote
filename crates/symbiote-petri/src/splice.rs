@@ -929,6 +929,26 @@ mod tests {
         WorkflowNet::try_new(net, p1, p2, Vec::new()).ok()
     }
 
+    pub(super) fn multi_mid_target_parent_wf(
+        target_reps: usize,
+    ) -> Option<WorkflowNet<u8, GuardTag>> {
+        let p1 = p(1)?;
+        let p2 = p(2)?;
+        let p3 = p(3)?;
+        let tr1 = Transition::try_atomic(
+            t(1)?,
+            vec![InputPort::dependency(p1, None)],
+            vec![p2; target_reps],
+            1u8,
+        )
+        .ok()?;
+        let tr2 =
+            Transition::try_atomic(t(2)?, vec![InputPort::dependency(p2, None)], vec![p3], 2u8)
+                .ok()?;
+        let net = PetriNet::try_new(vec![p1, p2, p3], vec![tr1, tr2]).ok()?;
+        WorkflowNet::try_new(net, p1, p3, Vec::new()).ok()
+    }
+
     mod splice_error {
         use super::*;
 
@@ -1541,6 +1561,63 @@ mod tests {
                     });
                 assert_eq!(checked, Some(()));
             }
+
+            #[test]
+            fn enforces_multi_target_unit_fanout_physical_output_limit() {
+                let t1 = TransitionId::const_new::<1>();
+                for use_exit_place in [false, true] {
+                    let ok_parent = if use_exit_place {
+                        multi_exit_child_wf(2)
+                    } else {
+                        multi_mid_target_parent_wf(2)
+                    };
+                    let ok_checked =
+                        ok_parent.zip(multi_exit_child_wf(32)).map(|(parent, child)| {
+                            let res = parent.splice_with_reservation(
+                                t1,
+                                &child,
+                                &SpliceReservation::empty(),
+                            );
+                            assert!(res.is_ok());
+                            if let Ok(spliced) = res {
+                                let output_len = spliced
+                                    .transition_map()
+                                    .get(&t1)
+                                    .copied()
+                                    .and_then(|id| spliced.workflow().net().transition(id))
+                                    .map(|tr| tr.outputs().len());
+                                assert_eq!(output_len, Some(64));
+                            }
+                        });
+                    assert_eq!(ok_checked, Some(()));
+
+                    for (target_reps, child_exit_reps, expected_count) in [(5, 13, 65), (2, 33, 66)]
+                    {
+                        let err_parent = if use_exit_place {
+                            multi_exit_child_wf(target_reps)
+                        } else {
+                            multi_mid_target_parent_wf(target_reps)
+                        };
+                        let err_checked = err_parent.zip(multi_exit_child_wf(child_exit_reps)).map(
+                            |(parent, child)| {
+                                assert_eq!(
+                                    parent.splice_with_reservation(
+                                        t1,
+                                        &child,
+                                        &SpliceReservation::empty(),
+                                    ),
+                                    Err(SpliceError::OutputPortLimitExceeded {
+                                        transition: t1,
+                                        count: expected_count,
+                                        max: MAX_OUTPUT_PLACES,
+                                    })
+                                );
+                            },
+                        );
+                        assert_eq!(err_checked, Some(()));
+                    }
+                }
+            }
         }
 
         mod splice_isolated {
@@ -1760,8 +1837,8 @@ mod proptests {
     use proptest::prelude::*;
 
     use super::tests::{
-        child_with_mid_and_terminal, g, multi_exit_child_wf, p, simple_wf, t, terminal_parent_wf,
-        two_writer_child_wf,
+        child_with_mid_and_terminal, g, multi_exit_child_wf, multi_mid_target_parent_wf, p,
+        simple_wf, t, terminal_parent_wf, two_writer_child_wf,
     };
     use super::{PlaceMap, SpliceError, SpliceReservation, rewrite_child_outputs};
     use crate::id::{ExitOutputFanout, GuardTag, PlaceId, TransitionId};
@@ -2340,6 +2417,15 @@ mod proptests {
     mod workflow_net {
         use super::*;
 
+        fn multi_target_unit_fanout_case() -> impl Strategy<Value = (usize, usize)> {
+            prop_oneof![
+                Just((2usize, 32usize)),
+                Just((5usize, 13usize)),
+                Just((2usize, 33usize)),
+                (2usize..=8usize, 1usize..=34usize),
+            ]
+        }
+
         mod splice {
             use super::*;
 
@@ -2595,6 +2681,47 @@ mod proptests {
                                         );
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+
+                #[test]
+                fn enforces_multi_target_unit_fanout_physical_output_bound(
+                    (target_reps, child_exit_reps) in multi_target_unit_fanout_case(),
+                    use_exit_place in any::<bool>(),
+                ) {
+                    let parent = if use_exit_place {
+                        multi_exit_child_wf(target_reps)
+                    } else {
+                        multi_mid_target_parent_wf(target_reps)
+                    };
+                    let fixtures = parent.zip(multi_exit_child_wf(child_exit_reps));
+                    prop_assert!(fixtures.is_some());
+                    if let Some((parent, child)) = fixtures {
+                        let t1 = TransitionId::const_new::<1>();
+                        let product = target_reps * child_exit_reps;
+                        let res =
+                            parent.splice_with_reservation(t1, &child, &SpliceReservation::empty());
+                        if product > MAX_OUTPUT_PLACES {
+                            prop_assert_eq!(
+                                res,
+                                Err(SpliceError::OutputPortLimitExceeded {
+                                    transition: t1,
+                                    count: product,
+                                    max: MAX_OUTPUT_PLACES,
+                                })
+                            );
+                        } else {
+                            prop_assert!(res.is_ok());
+                            if let Ok(spliced) = res {
+                                let output_len = spliced
+                                    .transition_map()
+                                    .get(&t1)
+                                    .copied()
+                                    .and_then(|id| spliced.workflow().net().transition(id))
+                                    .map(|tr| tr.outputs().len());
+                                prop_assert_eq!(output_len, Some(product));
                             }
                         }
                     }
