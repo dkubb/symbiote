@@ -997,16 +997,21 @@ impl core::fmt::Debug for UnconfirmedProcessSlot {
 #[derive(Debug)]
 struct UnconfirmedCliStop {
     handle: UnconfirmedProcessSlot,
-    reason: StopReason,
+    diagnostic: CliFailureDiagnostic,
     _schema_file: Option<CodexSchemaTempFile>,
 }
 
 impl UnconfirmedCliStop {
-    fn poll_confirmed(&mut self, job_id: JobId) -> Option<CompletedCliJob> {
+    fn poll_confirmed(
+        &mut self,
+        job_id: JobId,
+    ) -> Option<(WorkerReport<String>, CliFailureDiagnostic)> {
         let handle = self.handle.0.as_mut()?;
         match handle.poll_stop_status() {
             ProcessStopStatus::ConfirmedStopped | ProcessStopStatus::ConfirmedWithOutput(_) => {
-                Some(self.reason.clone().into_confirmed_completion(job_id))
+                let diag = self.diagnostic.clone();
+                let report = WorkerReport::Failed { job: job_id, reason: diag.reason() };
+                Some((report, diag))
             }
             ProcessStopStatus::StillRunning | ProcessStopStatus::Inconclusive => None,
         }
@@ -1211,17 +1216,17 @@ impl<R: ProcessRunner, C: ClockPort> CliWorkerPort<R, C> {
                     || job.deadline_epoch_ms.is_some_and(|deadline| {
                         self.clock.now_epoch_millis().has_reached(deadline)
                     });
-                let stop_reason = if expired {
-                    StopReason::TimedOut
+                let diagnostic = if expired {
+                    CliFailureDiagnostic::from_kind(CliFailureKind::TimedOut, None)
                 } else {
-                    StopReason::PollFailure(diagnostic_from_process_error(&err))
+                    diagnostic_from_process_error(&err)
                 };
                 let handle = self.runner.take_unconfirmed_stop();
                 drop(self.unconfirmed_stops.insert(
                     job.job_id,
                     UnconfirmedCliStop {
                         handle: UnconfirmedProcessSlot(handle),
-                        reason: stop_reason,
+                        diagnostic,
                         _schema_file: schema_file,
                     },
                 ));
@@ -1255,22 +1260,17 @@ impl<R: ProcessRunner, C: ClockPort> CliWorkerPort<R, C> {
     }
 
     fn poll_unconfirmed_stops(&mut self) -> Option<WorkerReport<String>> {
-        let mut confirmed: Option<(JobId, CompletedCliJob)> = None;
+        let mut confirmed: Option<(JobId, WorkerReport<String>, CliFailureDiagnostic)> = None;
         for (&job_id, stop) in &mut self.unconfirmed_stops {
-            if let Some(done) = stop.poll_confirmed(job_id) {
-                confirmed = Some((job_id, done));
+            if let Some((report, diag)) = stop.poll_confirmed(job_id) {
+                confirmed = Some((job_id, report, diag));
                 break;
             }
         }
-        let (job_id, done) = confirmed?;
+        let (job_id, report, diag) = confirmed?;
         drop(self.unconfirmed_stops.remove(&job_id));
-        if let Some(diag) = done.diagnostic {
-            self.failure_diagnostics.record(done.job_id, diag);
-        }
-        if let Some(follow_up) = done.follow_up {
-            self.reports.push_back(follow_up);
-        }
-        Some(done.report)
+        self.failure_diagnostics.record(job_id, diag);
+        Some(report)
     }
 }
 
@@ -1812,6 +1812,16 @@ impl<S: ProcessSpawner, C> ConcurrentCliWorkerPort<S, C> {
     pub fn failure_diagnostic(&self, job: JobId) -> Option<&CliFailureDiagnostic> {
         self.failure_diagnostics.get(job)
     }
+
+    fn enqueue_completed_job(&mut self, done: CompletedCliJob) {
+        if let Some(diag) = done.diagnostic {
+            self.failure_diagnostics.record(done.job_id, diag);
+        }
+        self.reports.push_back(done.report);
+        if let Some(follow_up) = done.follow_up {
+            self.reports.push_back(follow_up);
+        }
+    }
 }
 
 impl<R: ProcessRunner + Clone + Send + 'static>
@@ -1890,11 +1900,11 @@ impl<S: ProcessSpawner, C: ClockPort> WorkerPort<String> for ConcurrentCliWorker
                             })
                         }
                         Err(err @ ProcessError::UnconfirmedTermination(_)) => {
-                            let diag = diagnostic_from_process_error(&err);
+                            let diagnostic = diagnostic_from_process_error(&err);
                             let handle = self.spawner.take_unconfirmed_stop();
                             InFlightCliJob::UnconfirmedInitStop(UnconfirmedCliStop {
                                 handle: UnconfirmedProcessSlot(handle),
-                                reason: StopReason::PollFailure(diag),
+                                diagnostic,
                                 _schema_file: schema_file,
                             })
                         }
@@ -1969,13 +1979,7 @@ impl<S: ProcessSpawner, C: ClockPort> WorkerPort<String> for ConcurrentCliWorker
             }
         };
         drop(self.in_flight.remove(&job));
-        if let Some(diag) = done.diagnostic {
-            self.failure_diagnostics.record(done.job_id, diag);
-        }
-        self.reports.push_back(done.report);
-        if let Some(follow_up) = done.follow_up {
-            self.reports.push_back(follow_up);
-        }
+        self.enqueue_completed_job(done);
     }
 
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
@@ -1998,7 +2002,14 @@ impl<S: ProcessSpawner, C: ClockPort> WorkerPort<String> for ConcurrentCliWorker
                 InFlightCliJob::Process(live) => {
                     live.poll_step(job_id, self.config.provider, &self.clock)
                 }
-                InFlightCliJob::UnconfirmedInitStop(stop) => stop.poll_confirmed(job_id),
+                InFlightCliJob::UnconfirmedInitStop(stop) => {
+                    stop.poll_confirmed(job_id).map(|(report, diag)| CompletedCliJob {
+                        job_id,
+                        report,
+                        follow_up: None,
+                        diagnostic: Some(diag),
+                    })
+                }
             };
             if let Some(done) = maybe_done {
                 completed = Some((job_id, done));
@@ -2008,14 +2019,8 @@ impl<S: ProcessSpawner, C: ClockPort> WorkerPort<String> for ConcurrentCliWorker
 
         let (job_id, done) = completed?;
         drop(self.in_flight.remove(&job_id));
-
-        if let Some(diag) = done.diagnostic {
-            self.failure_diagnostics.record(done.job_id, diag);
-        }
-        if let Some(next_report) = done.follow_up {
-            self.reports.push_back(next_report);
-        }
-        Some(done.report)
+        self.enqueue_completed_job(done);
+        self.reports.pop_front()
     }
 
     fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
