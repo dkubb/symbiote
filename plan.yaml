@@ -1337,11 +1337,13 @@ tasks:
 - id: T-BUG-VERIFY-PORT-PARITY-PASS51
   title: Fix port-parity module reachability, import/alias/macro scanning, simulator fidelity, and RTI isolation
   description: 'Follow-up from Codex Pass 51 on T-VERIFY-PORT-PARITY (6 P1, 6 P2, 1 P3): (1) P1: traverse reachable production modules with inherited cfg in xtask/src/verify_checks.rs instead of fallback-scanning disconnected/test-only src/*.rs files; (2) P1: let local trait declarations shadow glob-imported traits so local shadowing cannot satisfy parity; (3) P1: preserve module-qualified trait identity (or reject ambiguous duplicate names across modules) in trait discovery and simulator matching; (4) P1: expand multi-segment glob paths (use crate::*; Type::new()), fixpoint-resolve out-of-order type aliases, and inherit parent scopes across out-of-line mod/super:: imports; (5) P1: continue visiting field expressions inside exempt outer struct literals (including Self { ... }) and parse repeat-form macro arguments like vec![SystemClock::new(); 2]; (6) P1: restructure crates/symbiote-sim/src/ports.rs into method-level mirrored RTI unit+proptest modules covering all 7 simulator ports (including ::new, SimProcessRunner, and SimHttpTransport); (7) P2: handle #[cfg(any())], #[cfg_attr(all(), cfg(test))], numeric concat!() include literals, #[cfg_attr(..., path = ...)], and macro-generated pub traits; separate concrete construction from non-constructing associated calls (FileContextLog::load_readonly, <SystemClock as ClockPort>::now); enter visit_expr via self so #[cfg(test)] expressions do not false-positive; delegate prepare_threaded/prepare_threaded_with in SimProcessRunner and SimHttpTransport; reject duplicate values and repeated IDs in SimContextStoreSink to match FileContextLog; tighten SimEventLogStore::advance_past_state, SimRanker::rank, and intermediate fault-percent proptests; and derive Default on SystemClock in the qualified-default fixture (P3).'
-  status: active
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-VERIFY-PORT-PARITY
   git_branch: dkubb/fix/verify-port-parity-pass51
+  git_base_revision: 27cd986b5fb8a8c2d1539b28dc3f2aefed8c1151
+  git_head_revision: 6d6b3a08f671bebb88925798a0b3c89f46436945
 - id: T-BUG-CONTEXT-PLAN-PASS52
   title: Fix recovered-job byte overflow, crash-before-ack byte reconciliation, missing-ancestor fallback, hash mixing, and YAML control chars
   description: 'Follow-up from Codex Pass 52 on T-BUG-CONTEXT-PLAN-PASS38 (1 P1, 7 P2, 4 P3): (1) P1: handle permanent MAX_CONTEXT_TOTAL_BYTES overflow during report translation for an already-Running recovered job in Coordinator (coordinator.rs:2442-2448) so pending_report never strands or blocks cancel/siblings, and add recovered-Running coverage to @RT-25; (2) P2: use byte-aware extend_checked_bytes in crash-before-ack recovery reconciliation (coordinator.rs:1884-1897) and test file-backed crash boundary under @RT-21; (3) P2: validate ancestor availability before allowing provenance fallback (state.rs:3075-3099) and close the single-input missing-ancestor gap (state.rs:3066-3073); (4) P2: enforce raw byte limit per entry before entries.push during FileContextLog load (file_store.rs:1886-1918); (5) P2: mix high bits into ContextStore reverse-lookup bucket selection and compare entry.hash == hash before full context equality, adding deterministic vec![i; 256] distribution regression test; (6) P2: reject forbidden raw control characters (e.g., 0x0c form feed) during physical-line YAML scanning in symbiote-plan/src/parser.rs preserving physical line numbers (@PLAN-04); (7) P2: link aggregate byte-accumulation Verus proof directly to production slice traversal in symbiote-context; (8) P2+P3: close all 7 RTI/mutation gaps (255+1/128+128 count boundaries, find_id/intern_with_persist/reconstruction RTI paths, derive_effective_input proptest path and setup assertions, quoted 65th-element cap-precedence test, exact ack-count before/after retirement, all 4 CatalogMode x CliExecutionMode combinations, oracle context-aware confluence wrapper coverage), independently derive expected PlanJoin leaves in plan_chaos, check dag.compiled_budget() in live-plan scale test, preserve snapshot error precedence in Coordinator recovery, and complete legacy omitted-catalog resume test.'
@@ -1365,3 +1367,11 @@ tasks:
   depends_on:
   - T-BUG-RECONCILE-PASS47
   - T-BUG-COORD-RECOVERY-PASS46
+- id: T-BUG-DST-COV-PASS55
+  title: Fix dst-cov lone-hyphen exact routing, --run-id alias, and empty --timings= validation
+  description: 'Follow-up from Codex Pass 55 on T-BUG-DST-COV-PASS50 (0 P1, 2 P2, 1 P3 in xtask/src/main.rs): (1) P2: route literal lone hyphen (-) under --exact into the trailing filter segment after the second -- separator (-- --exact -- -) and cover an existing second separator; (2) P2: add --run-id alias for --rerun to nextest 0.9.152 value-taking long options with mixed-option, missing-value, and empty-value regressions; (3) P3: reject empty --timings= while preserving bare --timings and --timings=html.'
+  status: active
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-BUG-DST-COV-PASS50
+  git_branch: dkubb/fix/dst-cov-pass55
