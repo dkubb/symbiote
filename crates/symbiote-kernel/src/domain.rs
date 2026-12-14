@@ -1817,6 +1817,37 @@ mod proptests {
 
         use super::super::EpochMillis;
 
+        mod from_millis {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn preserves_arbitrary_millisecond_values_and_order(
+                    lhs in any::<u64>(),
+                    rhs in any::<u64>(),
+                ) {
+                    let a = EpochMillis::from_millis(lhs);
+                    let b = EpochMillis::from_millis(rhs);
+                    prop_assert_eq!(a.as_millis(), lhs);
+                    prop_assert_eq!(a == EpochMillis::ZERO, lhs == 0);
+                    prop_assert_eq!(a.cmp(&b), lhs.cmp(&rhs));
+                }
+            }
+        }
+
+        mod as_millis {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn round_trips_raw_millisecond_count(raw in any::<u64>()) {
+                    let ts = EpochMillis::from_millis(raw);
+                    prop_assert_eq!(ts.as_millis(), raw);
+                    prop_assert_eq!(EpochMillis::from_millis(ts.as_millis()), ts);
+                }
+            }
+        }
+
         mod saturating_add_millis {
             use super::*;
 
