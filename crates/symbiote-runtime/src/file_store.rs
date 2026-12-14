@@ -742,7 +742,7 @@ fn dir_identity_check(
 #[cfg(unix)]
 #[derive(Debug)]
 struct DirAnchor {
-    _handle: File,
+    handle: File,
     dev: u64,
     ino: u64,
 }
@@ -760,7 +760,7 @@ impl DirAnchor {
             open_fn(dir).map_err(|err| io_backend_error("open session directory", dir, &err))?;
         let meta = meta_fn(&handle)
             .map_err(|err| io_backend_error("inspect session directory", dir, &err))?;
-        Ok(Self { _handle: handle, dev: meta.dev(), ino: meta.ino() })
+        Ok(Self { handle, dev: meta.dev(), ino: meta.ino() })
     }
 
     fn open(dir: &Path) -> Result<Self, StoreError> {
@@ -772,6 +772,17 @@ impl DirAnchor {
             dir_identity_check((self.dev, self.ino), fs::metadata(dir), dir),
             dir,
         )
+    }
+
+    fn sync_all_with<F>(&self, dir: &Path, sync_fn: F) -> Result<(), StoreError>
+    where
+        F: FnOnce(&File) -> io::Result<()>,
+    {
+        sync_fn(&self.handle).map_err(|err| io_backend_error("sync directory", dir, &err))
+    }
+
+    fn sync_all(&self, dir: &Path) -> Result<(), StoreError> {
+        self.sync_all_with(dir, File::sync_all)
     }
 }
 
@@ -786,6 +797,10 @@ impl DirAnchor {
     }
 
     const fn ensure_matches(&self, _dir: &Path) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    const fn sync_all(&self, _dir: &Path) -> Result<(), StoreError> {
         Ok(())
     }
 }
@@ -850,7 +865,7 @@ impl MaterializedLogPair {
     ) -> Result<(), String>
     where
         R: FnMut(&Path) -> io::Result<()>,
-        S: FnMut(&Path) -> Result<(), StoreError>,
+        S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
     {
         if !self.created_event && !self.created_context {
             return Ok(());
@@ -880,7 +895,7 @@ impl MaterializedLogPair {
                 Err(err) => failures.push(err.to_string()),
             }
         }
-        if unlinked_any && let Err(err) = sync_dir_fn(dir) {
+        if unlinked_any && let Err(err) = sync_dir_fn(dir_anchor, dir) {
             failures.push(format!("sync directory: {err}"));
         }
         if failures.is_empty() { Ok(()) } else { Err(failures.join("; ")) }
@@ -897,7 +912,7 @@ fn rollback_pair_error<R, S>(
 ) -> StoreError
 where
     R: FnMut(&Path) -> io::Result<()>,
-    S: FnMut(&Path) -> Result<(), StoreError>,
+    S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
 {
     match pair.rollback_created_with(
         dir_anchor,
@@ -925,7 +940,7 @@ fn rollback_single_event_error<R, S>(
 ) -> StoreError
 where
     R: FnMut(&Path) -> io::Result<()>,
-    S: FnMut(&Path) -> Result<(), StoreError>,
+    S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
 {
     if let Err(err) = dir_anchor.ensure_matches(dir) {
         return StoreError::Backend(format!(
@@ -934,7 +949,7 @@ where
         ));
     }
     match remove_owned_locked_file_with(event_file, event_path, remove_fn) {
-        Ok(true) => match sync_dir_fn(dir) {
+        Ok(true) => match sync_dir_fn(dir_anchor, dir) {
             Ok(()) => primary,
             Err(sync_err) => StoreError::Backend(format!(
                 "{primary}; failed to sync directory after rolling back `{}`: {sync_err}",
@@ -960,7 +975,7 @@ fn rollback_published_log_error<R, S>(
 ) -> StoreError
 where
     R: FnMut(&Path) -> io::Result<()>,
-    S: FnMut(&Path) -> Result<(), StoreError>,
+    S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
 {
     if let Err(err) = dir_anchor.ensure_matches(dir) {
         return StoreError::Backend(format!(
@@ -969,7 +984,7 @@ where
         ));
     }
     match remove_owned_locked_file_with(file, path, remove_fn) {
-        Ok(true) => match sync_dir_fn(dir) {
+        Ok(true) => match sync_dir_fn(dir_anchor, dir) {
             Ok(()) => primary,
             Err(sync_err) => StoreError::Backend(format!(
                 "{primary}; failed to sync directory after rolling back `{}`: {sync_err}",
@@ -1106,7 +1121,7 @@ impl LockedFile {
             }
             (Ok(()), Err(unlink_err)) => {
                 let err = io_backend_error("remove temporary log file", &tmp_path, &unlink_err);
-                let mut sync_fn = sync_dir;
+                let mut sync_fn = DirAnchor::sync_all;
                 Err(CreateLockedError::Fatal(rollback_published_log_error(
                     &dir_anchor,
                     parent_dir,
@@ -1241,7 +1256,7 @@ impl LockedFile {
         ops: &mut PairMaterializeOps<S, T, R>,
     ) -> Result<MaterializedLogPair, StoreError>
     where
-        S: FnMut(&Path) -> Result<(), StoreError>,
+        S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
         T: FnMut(&mut File, u64) -> io::Result<()>,
         R: FnMut(&Path) -> io::Result<()>,
     {
@@ -1274,7 +1289,7 @@ impl LockedFile {
         };
         let mut pair =
             MaterializedLogPair { event_file, context_file, created_event, created_context };
-        if let Err(err) = (ops.sync_dir)(spec.dir) {
+        if let Err(err) = (ops.sync_dir)(dir_anchor, spec.dir) {
             return Err(rollback_pair_error(
                 &pair,
                 dir_anchor,
@@ -2783,7 +2798,11 @@ impl SessionPersistence {
     {
         self.open_session_logs_with_ops(
             |_canonical_dir, snapshot, contexts| guard(snapshot, contexts),
-            PairMaterializeOps { sync_dir, truncate: truncate_and_sync_file, remove: remove_path },
+            PairMaterializeOps {
+                sync_dir: DirAnchor::sync_all,
+                truncate: truncate_and_sync_file,
+                remove: remove_path,
+            },
         )
     }
 
@@ -2816,7 +2835,11 @@ impl SessionPersistence {
         self.open_session_logs_with_commit_ops(
             guard,
             commit,
-            PairMaterializeOps { sync_dir, truncate: truncate_and_sync_file, remove: remove_path },
+            PairMaterializeOps {
+                sync_dir: DirAnchor::sync_all,
+                truncate: truncate_and_sync_file,
+                remove: remove_path,
+            },
             remove_path,
         )
     }
@@ -2833,7 +2856,7 @@ impl SessionPersistence {
         E: From<StoreError> + core::fmt::Display,
         G: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
         C: FnOnce(&Path) -> Result<(), E>,
-        S: FnMut(&Path) -> Result<(), StoreError>,
+        S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
         T: FnMut(&mut File, u64) -> io::Result<()>,
         R: FnMut(&Path) -> io::Result<()>,
         CR: FnMut(&Path) -> io::Result<()>,
@@ -2870,7 +2893,7 @@ impl SessionPersistence {
         Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
         E: From<StoreError>,
         F: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
-        S: FnMut(&Path) -> Result<(), StoreError>,
+        S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
         T: FnMut(&mut File, u64) -> io::Result<()>,
         R: FnMut(&Path) -> io::Result<()>,
     {
@@ -2886,7 +2909,7 @@ impl SessionPersistence {
         Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
         E: From<StoreError>,
         F: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
-        S: FnMut(&Path) -> Result<(), StoreError>,
+        S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
         T: FnMut(&mut File, u64) -> io::Result<()>,
         R: FnMut(&Path) -> io::Result<()>,
     {
@@ -4999,7 +5022,7 @@ mod tests {
                         .open_session_logs_with_ops::<String, StoreError, _, _, _, _>(
                             |_, _, _| Ok(()),
                             PairMaterializeOps {
-                                sync_dir,
+                                sync_dir: super::super::super::DirAnchor::sync_all,
                                 truncate: |_: &mut File, _| {
                                     Err(io::Error::other("simulated set_len fail"))
                                 },
@@ -5027,7 +5050,7 @@ mod tests {
                         .open_session_logs_with_ops::<String, StoreError, _, _, _, _>(
                             |_, _, _| Ok(()),
                             PairMaterializeOps {
-                                sync_dir,
+                                sync_dir: super::super::super::DirAnchor::sync_all,
                                 truncate: |_: &mut File, _| {
                                     Err(io::Error::other("simulated ctx set_len fail"))
                                 },
@@ -5063,12 +5086,12 @@ mod tests {
                         .open_session_logs_with_ops::<String, StoreError, _, _, _, _>(
                             |_, _, _| Ok(()),
                             PairMaterializeOps {
-                                sync_dir: |d: &Path| {
+                                sync_dir: |anchor: &super::super::super::DirAnchor, d: &Path| {
                                     sync_calls += 1;
                                     if sync_calls == 1 {
                                         Err(StoreError::Backend("simulated dir sync fail".into()))
                                     } else {
-                                        sync_dir(d)
+                                        anchor.sync_all(d)
                                     }
                                 },
                                 truncate: super::super::super::truncate_and_sync_file,
@@ -5090,7 +5113,7 @@ mod tests {
                         .open_session_logs_with_ops::<String, StoreError, _, _, _, _>(
                             |_, _, _| Ok(()),
                             PairMaterializeOps {
-                                sync_dir: |_: &Path| {
+                                sync_dir: |_: &super::super::super::DirAnchor, _: &Path| {
                                     Err(StoreError::Backend("primary sync fail".to_owned()))
                                 },
                                 truncate: super::super::super::truncate_and_sync_file,
@@ -5335,7 +5358,7 @@ mod tests {
                                     .map_err(|err| StoreError::Backend(err.to_string()))
                             },
                             super::super::super::PairMaterializeOps {
-                                sync_dir,
+                                sync_dir: super::super::super::DirAnchor::sync_all,
                                 truncate: super::super::super::truncate_and_sync_file,
                                 remove: |_: &Path| Err(io::Error::other("event rollback denied")),
                             },
@@ -5509,7 +5532,7 @@ mod tests {
                             |_, _, _| Ok(()),
                             |_| Err(StoreError::Backend("commit boom".to_owned())),
                             super::super::super::PairMaterializeOps {
-                                sync_dir,
+                                sync_dir: super::super::super::DirAnchor::sync_all,
                                 truncate: super::super::super::truncate_and_sync_file,
                                 remove: super::super::super::remove_path,
                             },
@@ -5544,14 +5567,14 @@ mod tests {
                             |_, _, _| Ok(()),
                             |_| Err(StoreError::Backend("commit rejected".to_owned())),
                             PairMaterializeOps {
-                                sync_dir: |d: &Path| {
+                                sync_dir: |anchor: &super::super::super::DirAnchor, d: &Path| {
                                     sync_calls += 1;
                                     if sync_calls == 2 {
                                         saw_logs_absent_during_rollback_sync =
                                             !d.join(EVENT_LOG_FILE_NAME).exists()
                                                 && !d.join(CONTEXT_LOG_FILE_NAME).exists();
                                     }
-                                    sync_dir(d)
+                                    anchor.sync_all(d)
                                 },
                                 truncate: truncate_and_sync_file,
                                 remove: remove_path,
@@ -5574,10 +5597,10 @@ mod tests {
                             |_, _, _| Ok(()),
                             |_| Err(StoreError::Backend("commit rejected".to_owned())),
                             PairMaterializeOps {
-                                sync_dir: |d: &Path| {
+                                sync_dir: |anchor: &super::super::super::DirAnchor, d: &Path| {
                                     err_sync_calls += 1;
                                     if err_sync_calls == 1 {
-                                        sync_dir(d)
+                                        anchor.sync_all(d)
                                     } else {
                                         Err(StoreError::Backend("rollback fsync failed".to_owned()))
                                     }
@@ -5619,9 +5642,9 @@ mod tests {
                             |_, _, _| Ok(()),
                             |_| Err(StoreError::Backend("existing commit fail".to_owned())),
                             PairMaterializeOps {
-                                sync_dir: |d: &Path| {
+                                sync_dir: |anchor: &super::super::super::DirAnchor, d: &Path| {
                                     existing_sync_calls += 1;
-                                    sync_dir(d)
+                                    anchor.sync_all(d)
                                 },
                                 truncate: truncate_and_sync_file,
                                 remove: remove_path,
@@ -5647,7 +5670,7 @@ mod tests {
                                     .map_err(|err| StoreError::Backend(err.to_string()))
                             },
                             PairMaterializeOps {
-                                sync_dir: |_: &Path| {
+                                sync_dir: |_: &super::super::super::DirAnchor, _: &Path| {
                                     partial_sync_calls += 1;
                                     Err(StoreError::Backend(
                                         "partial rollback fsync err".to_owned(),
@@ -5889,7 +5912,7 @@ mod tests {
                     let ev_file = File::create(&ev_path).ok()?;
                     fs::remove_file(&ev_path).ok()?;
                     let mut rm = remove_path;
-                    let mut sd = sync_dir;
+                    let mut sd = DirAnchor::sync_all;
                     let res_missing = rollback_single_event_error(
                         &anchor,
                         d3.path(),
@@ -5922,6 +5945,29 @@ mod tests {
 
             #[cfg(unix)]
             #[test]
+            fn dir_anchor_sync_all_syncs_retained_handle_and_maps_errors() {
+                use super::super::super::DirAnchor;
+
+                let checked = (|| -> Option<()> {
+                    let d3 = TempSessionDir::new("dir-anchor-sync-all").ok()?;
+                    fs::create_dir_all(d3.path()).ok()?;
+                    let anchor = DirAnchor::open(d3.path()).ok()?;
+                    assert!(matches!(
+                        anchor.sync_all_with(d3.path(), |_| Err(io::Error::other("fd sync fail"))),
+                        Err(StoreError::Backend(ref msg)) if msg.contains("fd sync fail")
+                    ));
+                    let vanished_dir = d3.parent_path().join("vanished-after-open");
+                    fs::create_dir_all(&vanished_dir).ok()?;
+                    let vanished_anchor = DirAnchor::open(&vanished_dir).ok()?;
+                    fs::remove_dir(&vanished_dir).ok()?;
+                    assert_eq!(vanished_anchor.sync_all(&vanished_dir), Ok(()));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[cfg(unix)]
+            #[test]
             fn covers_create_new_locked_parent_dir_anchor_and_rollback_sync() {
                 use super::super::super::{DirAnchor, remove_path, rollback_published_log_error};
 
@@ -5932,7 +5978,7 @@ mod tests {
                     let other_dir = d3.parent_path().join("other-parent-anchor");
                     fs::create_dir_all(&other_dir).ok()?;
                     let mut rm = remove_path;
-                    let mut sd = sync_dir;
+                    let mut sd = DirAnchor::sync_all;
 
                     let pub_path = d3.path().join("pub_rb.jsonl");
                     let pub_file = File::create(&pub_path).ok()?;
@@ -5943,7 +5989,9 @@ mod tests {
                         &pub_path,
                         StoreError::Backend("primary".into()),
                         &mut rm,
-                        &mut |_: &Path| Err(StoreError::Backend("pub sync fail".into())),
+                        &mut |_: &DirAnchor, _: &Path| {
+                            Err(StoreError::Backend("pub sync fail".into()))
+                        },
                     );
                     assert!(matches!(
                         res_pub_sync,
@@ -8090,12 +8138,12 @@ mod proptests {
                             |_, _, _| Ok(()),
                             |_| Err(StoreError::Backend("prop commit fail".to_owned())),
                             super::super::super::PairMaterializeOps {
-                                sync_dir: |d: &Path| {
+                                sync_dir: |anchor: &super::super::super::DirAnchor, d: &Path| {
                                     sync_calls += 1;
                                     if sync_calls == 2 && fail_rollback_sync {
                                         Err(StoreError::Backend("prop rollback sync fail".to_owned()))
                                     } else {
-                                        super::super::super::sync_dir(d)
+                                        anchor.sync_all(d)
                                     }
                                 },
                                 truncate: super::super::super::truncate_and_sync_file,
