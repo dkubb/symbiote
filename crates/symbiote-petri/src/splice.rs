@@ -997,17 +997,9 @@ mod tests {
         mod default {
             use super::*;
 
-            #[expect(
-                clippy::module_inception,
-                reason = "RTI trait-method path mirrors Default::default"
-            )]
-            mod default {
-                use super::*;
-
-                #[test]
-                fn equals_empty_reservation() {
-                    assert_eq!(SpliceReservation::default(), SpliceReservation::empty());
-                }
+            #[test]
+            fn equals_empty_reservation() {
+                assert_eq!(SpliceReservation::default(), SpliceReservation::empty());
             }
         }
 
@@ -1693,18 +1685,10 @@ mod proptests {
         mod default {
             use super::*;
 
-            #[expect(
-                clippy::module_inception,
-                reason = "RTI trait-method path mirrors Default::default"
-            )]
-            mod default {
-                use super::*;
-
-                proptest! {
-                    #[test]
-                    fn default_matches_empty_invariant(_dummy in 0u8..=4u8) {
-                        prop_assert_eq!(SpliceReservation::default(), SpliceReservation::empty());
-                    }
+            proptest! {
+                #[test]
+                fn default_matches_empty_invariant(_dummy in 0u8..=4u8) {
+                    prop_assert_eq!(SpliceReservation::default(), SpliceReservation::empty());
                 }
             }
         }
