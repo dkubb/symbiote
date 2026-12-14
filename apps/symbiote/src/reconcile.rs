@@ -1582,13 +1582,25 @@ mod proptests {
                 }) else {
                     return Err(TestCaseError::fail("reconcile_session_jobs failed"));
                 };
-                let expected_count = if matches!(target, ReconcileTarget::All) { 2 } else { 1 };
-                let expected_remaining = 2 - expected_count;
+                let expected_ids: Vec<JobId> = match target {
+                    ReconcileTarget::Job(id) => vec![id],
+                    ReconcileTarget::All => vec![j2, j3],
+                };
+                let expected_remaining_ids: Vec<JobId> = match target {
+                    ReconcileTarget::Job(id) if id == j2 => vec![j3],
+                    ReconcileTarget::Job(_) => vec![j2],
+                    ReconcileTarget::All => Vec::new(),
+                };
+                let expected_count = expected_ids.len();
+                let expected_remaining = expected_remaining_ids.len();
                 let expected_disposition = if expected_remaining > 0 {
                     StatusDisposition::InDoubt
                 } else {
                     StatusDisposition::Active
                 };
+                let actual_ids: Vec<JobId> =
+                    summary.reconciled_jobs.iter().map(|entry| entry.original_job).collect();
+                prop_assert_eq!(actual_ids, expected_ids);
                 prop_assert_eq!(summary.reconciled_jobs.len(), expected_count);
                 prop_assert_eq!(summary.remaining_in_doubt.into_inner(), expected_remaining);
                 prop_assert_eq!(summary.disposition, expected_disposition);
@@ -1610,12 +1622,13 @@ mod proptests {
                 let Ok(post) = inspect_session_status(&state_dir) else {
                     return Err(TestCaseError::fail("post-reconcile inspect_session_status failed"));
                 };
-                let remaining_reconcilable = post
+                let actual_remaining_ids: Vec<JobId> = post
                     .jobs
                     .iter()
                     .filter(|j| is_reconcilable_phase(j.phase))
-                    .count();
-                prop_assert_eq!(remaining_reconcilable, expected_remaining);
+                    .map(|j| j.job_id)
+                    .collect();
+                prop_assert_eq!(actual_remaining_ids, expected_remaining_ids);
                 prop_assert_eq!(post.disposition, expected_disposition);
             }
         }
