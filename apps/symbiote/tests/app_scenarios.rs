@@ -2085,3 +2085,49 @@ fn app_17_run_plan_starter_catalog_executes_pattern_ref_splices_and_persists_cat
     })();
     assert_eq!(checked, Some(()));
 }
+
+/// Bound to `spec/features/app.feature` (`@APP-18`).
+#[test]
+fn app_18_symbiote_binary_alias_matches_sym_cli_behavior() {
+    let sym_bin = env!("CARGO_BIN_EXE_sym");
+    let alias_bin = env!("CARGO_BIN_EXE_symbiote");
+
+    for args in [vec!["--version"], vec!["--help"], vec!["schema"]] {
+        let primary = Command::new(sym_bin).args(&args).output();
+        let alias = Command::new(alias_bin).args(&args).output();
+        assert!(primary.is_ok());
+        assert!(alias.is_ok());
+        if let (Ok(sym_out), Ok(alias_out)) = (primary, alias) {
+            assert_eq!(sym_out.status.code(), Some(0));
+            assert_eq!(alias_out.status.code(), Some(0));
+            assert_eq!(alias_out.stdout, sym_out.stdout);
+            if args == ["--version"] {
+                let version_text = String::from_utf8_lossy(&alias_out.stdout);
+                assert!(version_text.starts_with("sym "));
+            }
+            if args == ["schema"] {
+                let parsed: Result<serde_json::Value, _> =
+                    serde_json::from_slice(&alias_out.stdout);
+                assert!(parsed.is_ok());
+            }
+        }
+    }
+
+    let unknown = Command::new(alias_bin).args(["demo", "--not-a-flag"]).output();
+    assert!(unknown.is_ok());
+    if let Ok(out) = unknown {
+        assert_eq!(out.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("unknown flag `--not-a-flag`"));
+    }
+
+    let secret =
+        Command::new(alias_bin).args(["schema", "--api-key=sk-alias-secret-marker"]).output();
+    assert!(secret.is_ok());
+    if let Ok(out) = secret {
+        assert_eq!(out.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("secret flag `--api-key` is forbidden"));
+        assert!(!stderr.contains("sk-alias-secret-marker"));
+    }
+}

@@ -158,3 +158,13 @@ Feature: Symbiote thin composition root CLI binary
       Then ConcurrentCliWorkerPort advertises the starter catalog patterns and Coordinator admits the dynamic Splice and completes the remediation child Job
       And plan_bindings.json persists catalog=starter so --resume with mismatched --catalog none fails closed while --resume with --catalog starter completes
       And combining --catalog starter with --worker-mode workspace-write fails closed before execution
+
+  Rule: The apps/symbiote package installs symbiote as an alias for sym
+
+    @APP-18
+    Scenario: Compiled symbiote binary alias matches sym CLI behavior
+      Given the compiled sym and symbiote executable binaries
+      When both binaries execute --version, --help, schema, and unknown flags
+      Then symbiote exits with code 0 on valid subcommands and reports sym
+      And symbiote emits identical schema JSON output to sym
+      And symbiote exits with code 2 on unknown flags and secret flags
