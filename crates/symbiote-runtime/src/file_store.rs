@@ -4351,8 +4351,11 @@ mod proptests {
     use symbiote_context::{Context, ContextId, ContextStore};
     use symbiote_event_log::EventId;
 
-    use super::{CONTEXTS_FILE_NAME, FileEventLogStore, load_context_store, save_context_store};
-    use crate::event_store::EventLogStore;
+    use super::{
+        CONTEXTS_FILE_NAME, FileEventLogStore, SessionPersistence, load_context_store,
+        save_context_store,
+    };
+    use crate::event_store::{ContextStoreSink as _, EventLogStore, StoreError};
 
     static PROP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
     const MAX_PROP_DIR_ATTEMPTS: usize = 64;
@@ -4519,6 +4522,102 @@ mod proptests {
                                     Ok(max_id + 1)
                                 );
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod session_persistence {
+        use super::*;
+
+        mod open_session_logs {
+            use std::io::Write as _;
+
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(12))]
+
+                #[test]
+                fn round_trips_paired_logs_truncates_torn_tails_and_respects_locks(
+                    seqs in prop::collection::vec(1u64..=32, 0..=6),
+                    ctx_items in prop::collection::vec("[a-z]{1,6}", 1..=4),
+                    torn_event in any::<bool>(),
+                    torn_context in any::<bool>(),
+                    lock_context in any::<bool>(),
+                ) {
+                    let dir = PropTempDir::new();
+                    prop_assert!(dir.is_ok());
+                    if let Ok(dir) = dir
+                        && let Ok(bundle) = SessionPersistence::open(dir.path())
+                        && let Ok((mut ev_store, mut ctx_log, mut ctxs)) =
+                            bundle.open_session_logs::<String>()
+                    {
+                        let mut expected_rejected = Vec::new();
+                        for seq in seqs {
+                            if let Ok(id) = EventId::try_new(2, seq) {
+                                prop_assert_eq!(ev_store.persist_rejected(id, "refused"), Ok(()));
+                                if !expected_rejected.contains(&id) {
+                                    expected_rejected.push(id);
+                                }
+                            }
+                        }
+                        if let Ok(ctx) = Context::try_new(ctx_items) {
+                            let interned =
+                                ctxs.intern_with_persist(ctx, |id, c| ctx_log.persist_context(id, c));
+                            prop_assert!(interned.is_ok());
+                        }
+                        let expected_ctx_len = ctxs.len();
+                        drop((ev_store, ctx_log));
+
+                        if torn_event
+                            && let Ok(mut f) =
+                                fs::OpenOptions::new().append(true).open(bundle.event_log_path())
+                        {
+                            let wrote = f.write_all(b"{\"kind\":\"rejected\",\"torn").is_ok();
+                            prop_assert!(wrote);
+                        }
+                        if torn_context
+                            && let Ok(mut f) =
+                                fs::OpenOptions::new().append(true).open(bundle.context_log_path())
+                        {
+                            let wrote = f.write_all(b"{\"kind\":\"entry\",\"torn").is_ok();
+                            prop_assert!(wrote);
+                        }
+                        let ev_before = fs::read(bundle.event_log_path()).ok();
+                        let ctx_before = fs::read(bundle.context_log_path()).ok();
+
+                        let lock_path = if lock_context {
+                            bundle.context_log_path()
+                        } else {
+                            bundle.event_log_path()
+                        };
+                        if let Ok(holder) =
+                            fs::OpenOptions::new().read(true).append(true).open(&lock_path)
+                            && holder.try_lock().is_ok()
+                        {
+                            prop_assert!(matches!(
+                                bundle.open_session_logs::<String>(),
+                                Err(StoreError::Backend(ref msg)) if msg.contains("exclusive lock")
+                            ));
+                            prop_assert_eq!(fs::read(bundle.event_log_path()).ok(), ev_before.clone());
+                            prop_assert_eq!(
+                                fs::read(bundle.context_log_path()).ok(),
+                                ctx_before.clone()
+                            );
+                            drop(holder.unlock());
+                        }
+
+                        let reopened = bundle.open_session_logs::<String>();
+                        prop_assert!(reopened.is_ok());
+                        if let Ok((ev_after, _ctx_log_after, ctx_after)) = reopened {
+                            prop_assert_eq!(
+                                ev_after.load_snapshot().map(|s| s.rejected),
+                                Ok(expected_rejected)
+                            );
+                            prop_assert_eq!(ctx_after.len(), expected_ctx_len);
                         }
                     }
                 }
