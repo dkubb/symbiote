@@ -214,7 +214,8 @@ exceptions:
 
 Every `pub trait` declared under `crates/` is classified in
 `PUBLIC_TRAIT_MANIFEST` (`xtask/src/verify_checks.rs`) and verified mechanically
-against `crates/symbiote-sim/src/` (`check_port_parity`):
+against both `crates/symbiote-sim/src/` (`check_port_parity`) and this table
+(`check_architecture_doc_parity`):
 
 | Crate | Trait | Kind | Role |
 | --- | --- | --- | --- |
