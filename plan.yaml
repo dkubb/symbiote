@@ -1092,11 +1092,13 @@ tasks:
 - id: T-BUG-VERIFY-PORT-PARITY-PASS63
   title: Fix port-parity bin-root heuristic, trailing-comma cfg, include predicates/paths, block super ancestry, and trait-alias calls
   description: 'Follow-up from Codex Pass 63 on T-BUG-VERIFY-PORT-PARITY-PASS56 (6 P1, 8 P2, 2 P3 in xtask/src/verify_checks.rs; 0 findings in ports.rs): (1) P1: use supplied root identity instead of parent_name == "bin" heuristic for nested modules under src/bin/; (2) P1: accept optional trailing comma in literal #[cfg(false,)] predicates; (3) P1: preserve cfg predicates on include!-collected imports/bindings and check compatibility against the implementation effective cfg; (4) P1: resolve #[path] and mod declarations inside included files relative to the included file directory while sharing enclosing lexical scope; (5) P1: preserve enclosing module ancestry for function-local use super:: and super::super::* imports; (6) P1: resolve trait identity on qualified calls (<SystemClock as Debug>::default()) so trait aliases cannot suppress known constructors; (7) P2: return Indeterminate on DPLL cutoff (never crediting parity), prevent self:: local modules from masquerading as external crates, fix module-order-independent Pending vs Opaque reexport resolution, validate intermediate paths on speculative glob candidates, treat forwarded $kw:ident macros conservatively, combine conditional macro_rules! safety across cfg branches, resolve namespace-qualified return aliases (aliases::Clock), and report incomplete resolution rather than silently truncating at 64 candidates; (8) P3: import core::hash::Hash + core::fmt::Debug in derived-method fixture and derive PartialEq on Sim in explicit-shadowing fixture.'
-  status: active
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-VERIFY-PORT-PARITY-PASS56
   git_branch: dkubb/fix/verify-port-parity-pass63
+  git_base_revision: bc03dc19997dab8f1e1510f9c215408a4e6a3c5a
+  git_head_revision: 3128b8b85daec1058a4575a90bf80febbfdd7372
 - id: T-VERIFY-RATCHET
   title: Add SDLC mechanical checks to xtask verify and fix cargo-deny
   description: 'Maturity: publishable. Promote overnight SDLC ratchet candidates into xtask verify: glossary forbidden-synonym check parsed from spec/GLOSSARY.md, OSS hardcoded personal-path check (/Users/, /home/), Verus cross-crate feature-forwarding check, mod-tests-before-proptests check, and fix .cargo/deny.toml so cargo xtask deny passes green.'
