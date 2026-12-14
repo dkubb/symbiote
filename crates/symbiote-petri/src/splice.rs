@@ -797,12 +797,123 @@ impl<A, G> WorkflowNet<A, G> {
 
 #[cfg(test)]
 mod tests {
-    use alloc::collections::BTreeMap;
+    use alloc::collections::{BTreeMap, BTreeSet};
+    use alloc::string::ToString;
     use alloc::vec;
+    use alloc::vec::Vec;
 
-    use super::{PlaceMap, SpliceError, rewrite_child_outputs};
-    use crate::id::{PlaceId, TransitionId};
-    use crate::net::MAX_OUTPUT_PLACES;
+    use super::{PlaceMap, SpliceError, SpliceReservation, rewrite_child_outputs};
+    use crate::id::{ExitOutputFanout, GuardTag, PlaceId, TransitionId};
+    use crate::net::{MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS, PetriNet, Transition};
+    use crate::port::InputPort;
+    use crate::workflow::WorkflowNet;
+
+    pub(super) fn p(raw: u16) -> Option<PlaceId> {
+        PlaceId::try_new(raw).ok()
+    }
+
+    pub(super) fn t(raw: u16) -> Option<TransitionId> {
+        TransitionId::try_new(raw).ok()
+    }
+
+    pub(super) fn g(raw: u16) -> Option<GuardTag> {
+        GuardTag::try_new(raw).ok()
+    }
+
+    pub(super) fn simple_wf(
+        p_in: u16,
+        p_out: u16,
+        tr_id: u16,
+        action: u8,
+    ) -> Option<WorkflowNet<u8, GuardTag>> {
+        let p1 = p(p_in)?;
+        let p2 = p(p_out)?;
+        let tr = Transition::try_atomic(
+            t(tr_id)?,
+            vec![InputPort::dependency(p1, None)],
+            vec![p2],
+            action,
+        )
+        .ok()?;
+        let net = PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?;
+        WorkflowNet::try_new(net, p1, p2, Vec::new()).ok()
+    }
+
+    pub(super) fn terminal_parent_wf() -> Option<WorkflowNet<u8, GuardTag>> {
+        let p1 = p(1)?;
+        let p2 = p(2)?;
+        let p3 = p(3)?;
+        let net = PetriNet::try_new(
+            vec![p1, p2, p3],
+            vec![
+                Transition::try_atomic(
+                    t(1)?,
+                    vec![InputPort::dependency(p1, Some(g(1)?))],
+                    vec![p2],
+                    1,
+                )
+                .ok()?,
+                Transition::try_atomic(
+                    t(2)?,
+                    vec![InputPort::dependency(p1, Some(g(2)?))],
+                    vec![p3],
+                    2,
+                )
+                .ok()?,
+            ],
+        )
+        .ok()?;
+        WorkflowNet::try_new(net, p1, p2, vec![p3]).ok()
+    }
+
+    pub(super) fn two_writer_child_wf() -> Option<WorkflowNet<u8, GuardTag>> {
+        let p1 = p(1)?;
+        let p2 = p(2)?;
+        let net = PetriNet::try_new(
+            vec![p1, p2],
+            vec![
+                Transition::try_atomic(
+                    t(1)?,
+                    vec![InputPort::dependency(p1, Some(g(1)?))],
+                    vec![p2],
+                    10,
+                )
+                .ok()?,
+                Transition::try_atomic(
+                    t(2)?,
+                    vec![InputPort::dependency(p1, Some(g(2)?))],
+                    vec![p2],
+                    11,
+                )
+                .ok()?,
+            ],
+        )
+        .ok()?;
+        WorkflowNet::try_new(net, p1, p2, Vec::new()).ok()
+    }
+
+    pub(super) fn child_with_mid_and_terminal() -> Option<WorkflowNet<u8, GuardTag>> {
+        let p1 = p(1)?;
+        let p2 = p(2)?;
+        let p3 = p(3)?;
+        let p4 = p(4)?;
+        let net = PetriNet::try_new(
+            vec![p1, p2, p3, p4],
+            vec![
+                Transition::try_atomic(
+                    t(1)?,
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2, p4],
+                    10,
+                )
+                .ok()?,
+                Transition::try_atomic(t(2)?, vec![InputPort::dependency(p2, None)], vec![p3], 11)
+                    .ok()?,
+            ],
+        )
+        .ok()?;
+        WorkflowNet::try_new(net, p1, p3, vec![p4]).ok()
+    }
 
     #[test]
     fn rewrite_child_outputs_independently_rejects_physical_arity_overflow() {
@@ -825,5 +936,1410 @@ mod tests {
                 max: MAX_OUTPUT_PLACES,
             })
         );
+    }
+
+    mod splice_error {
+        use super::*;
+
+        mod display {
+            use super::*;
+
+            mod fmt {
+                use super::*;
+
+                #[test]
+                fn formats_every_variant_with_diagnostic_details() {
+                    let cases = [
+                        (SpliceError::UnknownTargetTransition(TransitionId::const_new::<7>()), "7"),
+                        (SpliceError::PlaceLimitExceeded { total: 257, max: 256 }, "257"),
+                        (SpliceError::TransitionLimitExceeded { total: 258, max: 256 }, "258"),
+                        (
+                            SpliceError::OutputPortLimitExceeded {
+                                transition: TransitionId::const_new::<3>(),
+                                count: 66,
+                                max: 64,
+                            },
+                            "66",
+                        ),
+                        (
+                            SpliceError::TerminalInDegreeExceeded {
+                                place: PlaceId::const_new::<5>(),
+                                in_degree: 2,
+                            },
+                            "in-degree 2",
+                        ),
+                        (SpliceError::EmptyTargetOutputs, "at least one place"),
+                        (SpliceError::UnknownTargetOutputPlace(PlaceId::const_new::<9>()), "9"),
+                        (SpliceError::TargetOutputTargetsEntry(PlaceId::const_new::<1>()), "entry"),
+                    ];
+                    for (err, needle) in cases {
+                        let rendered = err.to_string();
+                        assert!(rendered.contains(needle));
+                    }
+                }
+            }
+        }
+    }
+
+    mod splice_reservation {
+        use super::*;
+
+        mod default {
+            use super::*;
+
+            #[expect(
+                clippy::module_inception,
+                reason = "RTI trait-method path mirrors Default::default"
+            )]
+            mod default {
+                use super::*;
+
+                #[test]
+                fn equals_empty_reservation() {
+                    assert_eq!(SpliceReservation::default(), SpliceReservation::empty());
+                }
+            }
+        }
+
+        mod empty {
+            use super::*;
+
+            #[test]
+            fn initializes_zero_reservations_and_unit_fanout() {
+                let res = SpliceReservation::empty();
+                assert_eq!(res.reserved_places(), &[]);
+                assert_eq!(res.reserved_transitions(), &[]);
+                assert_eq!(res.extra_logical_places(), 0);
+                assert_eq!(res.extra_transitions(), 0);
+                assert_eq!(res.extra_terminal_targets(), &[]);
+                assert_eq!(res.exit_output_fanout(), ExitOutputFanout::ONE);
+            }
+        }
+
+        mod with_reserved_places {
+            use super::*;
+
+            #[test]
+            fn records_reserved_place_slice() {
+                let places = [PlaceId::const_new::<3>(), PlaceId::const_new::<4>()];
+                let res = SpliceReservation::empty().with_reserved_places(&places);
+                assert_eq!(res.reserved_places(), &places);
+            }
+        }
+
+        mod with_reserved_transitions {
+            use super::*;
+
+            #[test]
+            fn records_reserved_transition_slice() {
+                let trs = [TransitionId::const_new::<2>(), TransitionId::const_new::<5>()];
+                let res = SpliceReservation::empty().with_reserved_transitions(&trs);
+                assert_eq!(res.reserved_transitions(), &trs);
+            }
+        }
+
+        mod with_extra_logical_places {
+            use super::*;
+
+            #[test]
+            fn records_extra_logical_place_count() {
+                let res = SpliceReservation::empty().with_extra_logical_places(17);
+                assert_eq!(res.extra_logical_places(), 17);
+            }
+        }
+
+        mod with_extra_transitions {
+            use super::*;
+
+            #[test]
+            fn records_extra_transition_count() {
+                let res = SpliceReservation::empty().with_extra_transitions(9);
+                assert_eq!(res.extra_transitions(), 9);
+            }
+        }
+
+        mod with_extra_terminal_targets {
+            use super::*;
+
+            #[test]
+            fn records_ancestor_terminal_targets() {
+                let terms = [PlaceId::const_new::<8>()];
+                let res = SpliceReservation::empty().with_extra_terminal_targets(&terms);
+                assert_eq!(res.extra_terminal_targets(), &terms);
+            }
+        }
+
+        mod with_exit_output_fanout {
+            use super::*;
+
+            #[test]
+            fn records_bounded_exit_output_fanout() {
+                let fanout = ExitOutputFanout::const_new::<40>();
+                let res = SpliceReservation::empty().with_exit_output_fanout(fanout);
+                assert_eq!(res.exit_output_fanout(), fanout);
+            }
+        }
+
+        mod reserved_places {
+            use super::*;
+
+            #[test]
+            fn returns_configured_reserved_places() {
+                let places = [PlaceId::const_new::<10>()];
+                assert_eq!(
+                    SpliceReservation::empty().with_reserved_places(&places).reserved_places(),
+                    &places
+                );
+            }
+        }
+
+        mod reserved_transitions {
+            use super::*;
+
+            #[test]
+            fn returns_configured_reserved_transitions() {
+                let trs = [TransitionId::const_new::<11>()];
+                assert_eq!(
+                    SpliceReservation::empty()
+                        .with_reserved_transitions(&trs)
+                        .reserved_transitions(),
+                    &trs
+                );
+            }
+        }
+
+        mod extra_logical_places {
+            use super::*;
+
+            #[test]
+            fn returns_configured_extra_logical_places() {
+                assert_eq!(
+                    SpliceReservation::empty().with_extra_logical_places(5).extra_logical_places(),
+                    5
+                );
+            }
+        }
+
+        mod extra_transitions {
+            use super::*;
+
+            #[test]
+            fn returns_configured_extra_transitions() {
+                assert_eq!(
+                    SpliceReservation::empty().with_extra_transitions(6).extra_transitions(),
+                    6
+                );
+            }
+        }
+
+        mod extra_terminal_targets {
+            use super::*;
+
+            #[test]
+            fn returns_configured_extra_terminal_targets() {
+                let terms = [PlaceId::const_new::<12>()];
+                assert_eq!(
+                    SpliceReservation::empty()
+                        .with_extra_terminal_targets(&terms)
+                        .extra_terminal_targets(),
+                    &terms
+                );
+            }
+        }
+
+        mod exit_output_fanout {
+            use super::*;
+
+            #[test]
+            fn returns_configured_exit_output_fanout() {
+                let fanout = ExitOutputFanout::const_new::<15>();
+                assert_eq!(
+                    SpliceReservation::empty().with_exit_output_fanout(fanout).exit_output_fanout(),
+                    fanout
+                );
+            }
+        }
+    }
+
+    mod spliced_workflow_net {
+        use super::*;
+
+        fn sample_spliced() -> Option<super::super::SplicedWorkflowNet<u8, GuardTag>> {
+            let parent = simple_wf(1, 2, 1, 1)?;
+            let child = child_with_mid_and_terminal()?;
+            parent.splice(TransitionId::const_new::<1>(), &child).ok()
+        }
+
+        mod workflow {
+            use super::*;
+
+            #[test]
+            fn borrows_resulting_workflow_net() {
+                let spliced = sample_spliced();
+                assert_eq!(spliced.as_ref().map(|s| s.workflow().net().places().len()), Some(5));
+            }
+        }
+
+        mod into_workflow {
+            use super::*;
+
+            #[test]
+            fn consumes_result_and_returns_identical_workflow() {
+                let checked = sample_spliced().map(|s| {
+                    let expected = s.workflow().clone();
+                    assert_eq!(s.into_workflow(), expected);
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod spliced_entry {
+            use super::*;
+
+            #[test]
+            fn matches_mapped_child_entry_place() {
+                let checked = sample_spliced().map(|s| {
+                    assert_eq!(s.spliced_entry(), s.place_map()[&PlaceId::const_new::<1>()]);
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod place_map {
+            use super::*;
+
+            #[test]
+            fn maps_every_non_exit_child_place_to_fresh_place() {
+                let checked = sample_spliced().map(|s| {
+                    assert_eq!(s.place_map().len(), 3);
+                    assert!(!s.place_map().contains_key(&PlaceId::const_new::<3>()));
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod transition_map {
+            use super::*;
+
+            #[test]
+            fn maps_every_child_transition_to_fresh_transition() {
+                let checked = sample_spliced().map(|s| {
+                    assert_eq!(s.transition_map().len(), 2);
+                    assert!(s.transition_map().contains_key(&TransitionId::const_new::<1>()));
+                    assert!(s.transition_map().contains_key(&TransitionId::const_new::<2>()));
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod into_parts {
+            use super::*;
+
+            #[test]
+            fn decomposes_into_matching_components() {
+                let checked = sample_spliced().map(|s| {
+                    let expected = (
+                        s.workflow().clone(),
+                        s.spliced_entry(),
+                        s.place_map().clone(),
+                        s.transition_map().clone(),
+                    );
+                    assert_eq!(s.into_parts(), expected);
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+    }
+
+    mod isolated_splice {
+        use super::*;
+
+        fn sample_isolated() -> Option<super::super::IsolatedSplice<u8, GuardTag>> {
+            let parent = simple_wf(1, 2, 1, 1)?;
+            let child = child_with_mid_and_terminal()?;
+            parent.splice_isolated(TransitionId::const_new::<1>(), &child).ok()
+        }
+
+        mod workflow {
+            use super::*;
+
+            #[test]
+            fn borrows_remapped_continuation_workflow() {
+                let iso = sample_isolated();
+                assert_eq!(iso.as_ref().map(|s| s.workflow().net().places().len()), Some(4));
+            }
+        }
+
+        mod into_workflow {
+            use super::*;
+
+            #[test]
+            fn consumes_result_and_returns_identical_continuation() {
+                let checked = sample_isolated().map(|s| {
+                    let expected = s.workflow().clone();
+                    assert_eq!(s.into_workflow(), expected);
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod spliced_entry {
+            use super::*;
+
+            #[test]
+            fn equals_continuation_workflow_entry() {
+                let checked = sample_isolated().map(|s| {
+                    assert_eq!(s.spliced_entry(), s.workflow().entry());
+                    assert_eq!(s.spliced_entry(), s.place_map()[&PlaceId::const_new::<1>()]);
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod spliced_exit {
+            use super::*;
+
+            #[test]
+            fn equals_continuation_workflow_exit() {
+                let checked = sample_isolated().map(|s| {
+                    assert_eq!(s.spliced_exit(), s.workflow().exit());
+                    assert_eq!(s.spliced_exit(), s.place_map()[&PlaceId::const_new::<3>()]);
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod target_outputs {
+            use super::*;
+
+            #[test]
+            fn returns_declared_target_output_places() {
+                let checked = sample_isolated().map(|s| {
+                    assert_eq!(s.target_outputs(), &[PlaceId::const_new::<2>()]);
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod place_map {
+            use super::*;
+
+            #[test]
+            fn maps_all_child_places_including_entry_and_exit() {
+                let checked = sample_isolated().map(|s| {
+                    assert_eq!(s.place_map().len(), 4);
+                    assert!(s.place_map().contains_key(&PlaceId::const_new::<3>()));
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod transition_map {
+            use super::*;
+
+            #[test]
+            fn maps_all_child_transitions() {
+                let checked = sample_isolated().map(|s| {
+                    assert_eq!(s.transition_map().len(), 2);
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod into_parts {
+            use super::*;
+
+            #[test]
+            fn decomposes_into_matching_components() {
+                let checked = sample_isolated().map(|s| {
+                    let expected = (
+                        s.workflow().clone(),
+                        s.target_outputs().to_vec(),
+                        s.place_map().clone(),
+                        s.transition_map().clone(),
+                    );
+                    assert_eq!(s.into_parts(), expected);
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+    }
+
+    mod workflow_net {
+        use super::*;
+
+        mod splice {
+            use super::*;
+
+            #[test]
+            fn splices_valid_child_and_rejects_unknown_target_and_terminal_violation() {
+                let checked = terminal_parent_wf()
+                    .zip(child_with_mid_and_terminal())
+                    .zip(two_writer_child_wf())
+                    .map(|((parent, child), bad_child)| {
+                        assert_eq!(
+                            parent.splice(TransitionId::const_new::<99>(), &child),
+                            Err(SpliceError::UnknownTargetTransition(
+                                TransitionId::const_new::<99>()
+                            ))
+                        );
+                        assert_eq!(
+                            parent.splice(TransitionId::const_new::<2>(), &bad_child),
+                            Err(SpliceError::TerminalInDegreeExceeded {
+                                place: PlaceId::const_new::<3>(),
+                                in_degree: 2,
+                            })
+                        );
+                        let res = parent.splice(TransitionId::const_new::<2>(), &child);
+                        assert!(res.is_ok());
+                        if let Ok(spliced) = res {
+                            assert_eq!(spliced.workflow().terminals().len(), 2);
+                        }
+                    });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod splice_with_reservation {
+            use super::*;
+
+            #[test]
+            fn enforces_reserved_ids_budgets_ancestor_terminals_and_fanout() {
+                let checked = simple_wf(1, 2, 1, 1)
+                    .zip(simple_wf(1, 2, 1, 2))
+                    .zip(two_writer_child_wf())
+                    .map(|((parent, child), bad_child)| {
+                        let res_p = [PlaceId::const_new::<3>()];
+                        let res_t = [TransitionId::const_new::<2>()];
+                        let reservation = SpliceReservation::empty()
+                            .with_reserved_places(&res_p)
+                            .with_reserved_transitions(&res_t);
+                        let ok = parent.splice_with_reservation(
+                            TransitionId::const_new::<1>(),
+                            &child,
+                            &reservation,
+                        );
+                        assert!(ok.is_ok());
+                        if let Ok(spliced) = ok {
+                            assert_ne!(spliced.spliced_entry(), PlaceId::const_new::<3>());
+                            assert_ne!(
+                                spliced.transition_map()[&TransitionId::const_new::<1>()],
+                                TransitionId::const_new::<2>()
+                            );
+                        }
+
+                        assert_eq!(
+                            parent.splice_with_reservation(
+                                TransitionId::const_new::<1>(),
+                                &child,
+                                &SpliceReservation::empty()
+                                    .with_extra_logical_places(MAX_PLACES - 2),
+                            ),
+                            Err(SpliceError::PlaceLimitExceeded {
+                                total: MAX_PLACES + 1,
+                                max: MAX_PLACES,
+                            })
+                        );
+                        assert_eq!(
+                            parent.splice_with_reservation(
+                                TransitionId::const_new::<1>(),
+                                &child,
+                                &SpliceReservation::empty()
+                                    .with_extra_transitions(MAX_TRANSITIONS - 1),
+                            ),
+                            Err(SpliceError::TransitionLimitExceeded {
+                                total: MAX_TRANSITIONS + 1,
+                                max: MAX_TRANSITIONS,
+                            })
+                        );
+
+                        let ancestor = [PlaceId::const_new::<77>()];
+                        assert_eq!(
+                            parent.splice_with_reservation(
+                                TransitionId::const_new::<1>(),
+                                &bad_child,
+                                &SpliceReservation::empty().with_extra_terminal_targets(&ancestor),
+                            ),
+                            Err(SpliceError::TerminalInDegreeExceeded {
+                                place: PlaceId::const_new::<77>(),
+                                in_degree: 2,
+                            })
+                        );
+
+                        let all_p: Vec<PlaceId> = (1u16..=4096).filter_map(p).collect();
+                        assert_eq!(
+                            parent.splice_with_reservation(
+                                TransitionId::const_new::<1>(),
+                                &child,
+                                &SpliceReservation::empty().with_reserved_places(&all_p),
+                            ),
+                            Err(SpliceError::PlaceLimitExceeded { total: 4097, max: MAX_PLACES })
+                        );
+                        let all_t: Vec<TransitionId> = (1u16..=4096).filter_map(t).collect();
+                        assert_eq!(
+                            parent.splice_with_reservation(
+                                TransitionId::const_new::<1>(),
+                                &child,
+                                &SpliceReservation::empty().with_reserved_transitions(&all_t),
+                            ),
+                            Err(SpliceError::TransitionLimitExceeded {
+                                total: 4097,
+                                max: MAX_TRANSITIONS,
+                            })
+                        );
+                    });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod splice_isolated {
+            use super::*;
+
+            #[test]
+            fn isolates_child_leaving_parent_unchanged_and_rejects_unknown_target() {
+                let checked =
+                    terminal_parent_wf().zip(simple_wf(1, 2, 1, 9)).map(|(parent, child)| {
+                        assert_eq!(
+                            parent.splice_isolated(TransitionId::const_new::<99>(), &child),
+                            Err(SpliceError::UnknownTargetTransition(
+                                TransitionId::const_new::<99>()
+                            ))
+                        );
+                        let res = parent.splice_isolated(TransitionId::const_new::<2>(), &child);
+                        assert!(res.is_ok());
+                        if let Ok(iso) = res {
+                            assert_eq!(iso.target_outputs(), &[PlaceId::const_new::<3>()]);
+                            let parent_places: BTreeSet<PlaceId> =
+                                parent.net().places().iter().copied().collect();
+                            for &fp in iso.workflow().net().places() {
+                                assert!(!parent_places.contains(&fp));
+                            }
+                        }
+                    });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod splice_isolated_with_reservation {
+            use super::*;
+
+            #[test]
+            fn validates_explicit_target_outputs_and_reservations() {
+                let checked =
+                    terminal_parent_wf().zip(simple_wf(1, 2, 1, 9)).map(|(parent, child)| {
+                        assert_eq!(
+                            parent.splice_isolated_with_reservation(
+                                TransitionId::const_new::<99>(),
+                                &child,
+                                &[PlaceId::const_new::<3>()],
+                                &SpliceReservation::empty(),
+                            ),
+                            Err(SpliceError::UnknownTargetTransition(
+                                TransitionId::const_new::<99>()
+                            ))
+                        );
+                        assert_eq!(
+                            parent.splice_isolated_with_reservation(
+                                TransitionId::const_new::<2>(),
+                                &child,
+                                &[],
+                                &SpliceReservation::empty(),
+                            ),
+                            Err(SpliceError::EmptyTargetOutputs)
+                        );
+                        assert_eq!(
+                            parent.splice_isolated_with_reservation(
+                                TransitionId::const_new::<2>(),
+                                &child,
+                                &[PlaceId::const_new::<99>()],
+                                &SpliceReservation::empty(),
+                            ),
+                            Err(SpliceError::UnknownTargetOutputPlace(PlaceId::const_new::<99>()))
+                        );
+                        assert_eq!(
+                            parent.splice_isolated_with_reservation(
+                                TransitionId::const_new::<2>(),
+                                &child,
+                                &[PlaceId::const_new::<1>()],
+                                &SpliceReservation::empty(),
+                            ),
+                            Err(SpliceError::TargetOutputTargetsEntry(PlaceId::const_new::<1>()))
+                        );
+                        assert_eq!(
+                            parent.splice_isolated_with_reservation(
+                                TransitionId::const_new::<2>(),
+                                &child,
+                                &[PlaceId::const_new::<3>(), PlaceId::const_new::<3>()],
+                                &SpliceReservation::empty(),
+                            ),
+                            Err(SpliceError::TerminalInDegreeExceeded {
+                                place: PlaceId::const_new::<3>(),
+                                in_degree: 2,
+                            })
+                        );
+                        let all_p: Vec<PlaceId> = (1u16..=4096).filter_map(p).collect();
+                        assert_eq!(
+                            parent.splice_isolated_with_reservation(
+                                TransitionId::const_new::<2>(),
+                                &child,
+                                &[PlaceId::const_new::<3>()],
+                                &SpliceReservation::empty().with_reserved_places(&all_p),
+                            ),
+                            Err(SpliceError::PlaceLimitExceeded { total: 4098, max: MAX_PLACES })
+                        );
+                        let all_t: Vec<TransitionId> = (1u16..=4096).filter_map(t).collect();
+                        assert_eq!(
+                            parent.splice_isolated_with_reservation(
+                                TransitionId::const_new::<2>(),
+                                &child,
+                                &[PlaceId::const_new::<3>()],
+                                &SpliceReservation::empty().with_reserved_transitions(&all_t),
+                            ),
+                            Err(SpliceError::TransitionLimitExceeded {
+                                total: 4097,
+                                max: MAX_TRANSITIONS,
+                            })
+                        );
+                        let ok = parent.splice_isolated_with_reservation(
+                            TransitionId::const_new::<2>(),
+                            &child,
+                            &[PlaceId::const_new::<3>()],
+                            &SpliceReservation::empty(),
+                        );
+                        assert!(ok.is_ok());
+                    });
+                assert_eq!(checked, Some(()));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use alloc::string::ToString;
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use core::num::NonZeroU8;
+
+    use proptest::prelude::*;
+
+    use super::tests::{g, p, simple_wf, t, terminal_parent_wf};
+    use super::{SpliceError, SpliceReservation};
+    use crate::id::{ExitOutputFanout, GuardTag, PlaceId, TransitionId};
+    use crate::net::{MAX_OUTPUT_PLACES, PetriNet, Transition};
+    use crate::port::InputPort;
+    use crate::workflow::WorkflowNet;
+
+    mod splice_error {
+        use super::*;
+
+        mod display {
+            use super::*;
+
+            mod fmt {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn renders_non_empty_messages_with_numeric_ids(
+                        id_raw in 1u16..=4096u16,
+                        count in 2usize..=512usize,
+                    ) {
+                        if let (Some(place), Some(tr)) = (p(id_raw), t(id_raw)) {
+                            let variants = [
+                                SpliceError::UnknownTargetTransition(tr),
+                                SpliceError::PlaceLimitExceeded { total: count, max: 256 },
+                                SpliceError::TransitionLimitExceeded { total: count, max: 256 },
+                                SpliceError::OutputPortLimitExceeded {
+                                    transition: tr,
+                                    count,
+                                    max: MAX_OUTPUT_PLACES,
+                                },
+                                SpliceError::TerminalInDegreeExceeded { place, in_degree: count },
+                                SpliceError::EmptyTargetOutputs,
+                                SpliceError::UnknownTargetOutputPlace(place),
+                                SpliceError::TargetOutputTargetsEntry(place),
+                            ];
+                            for err in variants {
+                                prop_assert!(!err.to_string().is_empty());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod splice_reservation {
+        use super::*;
+
+        mod default {
+            use super::*;
+
+            #[expect(
+                clippy::module_inception,
+                reason = "RTI trait-method path mirrors Default::default"
+            )]
+            mod default {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn default_matches_empty_invariant(_dummy in 0u8..=4u8) {
+                        prop_assert_eq!(SpliceReservation::default(), SpliceReservation::empty());
+                    }
+                }
+            }
+        }
+
+        mod empty {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn always_starts_with_unit_fanout_and_zero_budgets(_dummy in 0u8..=4u8) {
+                    let res = SpliceReservation::empty();
+                    prop_assert_eq!(res.exit_output_fanout(), ExitOutputFanout::ONE);
+                    prop_assert_eq!(res.extra_logical_places(), 0);
+                    prop_assert_eq!(res.extra_transitions(), 0);
+                }
+            }
+        }
+
+        mod with_reserved_places {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn preserves_supplied_place_slice(raws in prop::collection::vec(1u16..=512, 0..=8)) {
+                    let places: Vec<PlaceId> = raws.into_iter().filter_map(p).collect();
+                    let res = SpliceReservation::empty().with_reserved_places(&places);
+                    prop_assert_eq!(res.reserved_places(), places.as_slice());
+                }
+            }
+        }
+
+        mod with_reserved_transitions {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn preserves_supplied_transition_slice(raws in prop::collection::vec(1u16..=512, 0..=8)) {
+                    let trs: Vec<TransitionId> = raws.into_iter().filter_map(t).collect();
+                    let res = SpliceReservation::empty().with_reserved_transitions(&trs);
+                    prop_assert_eq!(res.reserved_transitions(), trs.as_slice());
+                }
+            }
+        }
+
+        mod with_extra_logical_places {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn preserves_supplied_count(count in 0usize..=512usize) {
+                    let res = SpliceReservation::empty().with_extra_logical_places(count);
+                    prop_assert_eq!(res.extra_logical_places(), count);
+                }
+            }
+        }
+
+        mod with_extra_transitions {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn preserves_supplied_count(count in 0usize..=512usize) {
+                    let res = SpliceReservation::empty().with_extra_transitions(count);
+                    prop_assert_eq!(res.extra_transitions(), count);
+                }
+            }
+        }
+
+        mod with_extra_terminal_targets {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn preserves_supplied_terminal_slice(raws in prop::collection::vec(1u16..=512, 0..=8)) {
+                    let terms: Vec<PlaceId> = raws.into_iter().filter_map(p).collect();
+                    let res = SpliceReservation::empty().with_extra_terminal_targets(&terms);
+                    prop_assert_eq!(res.extra_terminal_targets(), terms.as_slice());
+                }
+            }
+        }
+
+        mod with_exit_output_fanout {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn preserves_supplied_bounded_fanout(raw in 1u8..=64u8) {
+                    if let Some(nz) = NonZeroU8::new(raw)
+                        && let Ok(fanout) = ExitOutputFanout::try_new(nz)
+                    {
+                        let res = SpliceReservation::empty().with_exit_output_fanout(fanout);
+                        prop_assert_eq!(res.exit_output_fanout(), fanout);
+                    }
+                }
+            }
+        }
+
+        mod reserved_places {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn round_trips_reserved_places(raws in prop::collection::vec(1u16..=512, 0..=8)) {
+                    let places: Vec<PlaceId> = raws.into_iter().filter_map(p).collect();
+                    let res = SpliceReservation::empty().with_reserved_places(&places);
+                    prop_assert_eq!(res.reserved_places(), places.as_slice());
+                }
+            }
+        }
+
+        mod reserved_transitions {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn round_trips_reserved_transitions(raws in prop::collection::vec(1u16..=512, 0..=8)) {
+                    let trs: Vec<TransitionId> = raws.into_iter().filter_map(t).collect();
+                    let res = SpliceReservation::empty().with_reserved_transitions(&trs);
+                    prop_assert_eq!(res.reserved_transitions(), trs.as_slice());
+                }
+            }
+        }
+
+        mod extra_logical_places {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn round_trips_extra_logical_places(count in 0usize..=512usize) {
+                    prop_assert_eq!(
+                        SpliceReservation::empty()
+                            .with_extra_logical_places(count)
+                            .extra_logical_places(),
+                        count
+                    );
+                }
+            }
+        }
+
+        mod extra_transitions {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn round_trips_extra_transitions(count in 0usize..=512usize) {
+                    prop_assert_eq!(
+                        SpliceReservation::empty().with_extra_transitions(count).extra_transitions(),
+                        count
+                    );
+                }
+            }
+        }
+
+        mod extra_terminal_targets {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn round_trips_extra_terminal_targets(raws in prop::collection::vec(1u16..=512, 0..=8)) {
+                    let terms: Vec<PlaceId> = raws.into_iter().filter_map(p).collect();
+                    prop_assert_eq!(
+                        SpliceReservation::empty()
+                            .with_extra_terminal_targets(&terms)
+                            .extra_terminal_targets(),
+                        terms.as_slice()
+                    );
+                }
+            }
+        }
+
+        mod exit_output_fanout {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn round_trips_exit_output_fanout(raw in 1u8..=64u8) {
+                    if let Some(nz) = NonZeroU8::new(raw)
+                        && let Ok(fanout) = ExitOutputFanout::try_new(nz)
+                    {
+                        prop_assert_eq!(
+                            SpliceReservation::empty()
+                                .with_exit_output_fanout(fanout)
+                                .exit_output_fanout(),
+                            fanout
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    mod spliced_workflow_net {
+        use super::*;
+
+        mod workflow {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn preserves_parent_endpoints(p_base in 1u16..=500u16, c_base in 1u16..=500u16) {
+                    if let (Some(parent), Some(child)) = (
+                        simple_wf(p_base, p_base + 1, p_base, 1),
+                        simple_wf(c_base, c_base + 1, c_base, 2),
+                    ) && let Some(tid) = t(p_base)
+                        && let Ok(spliced) = parent.splice(tid, &child)
+                    {
+                        prop_assert_eq!(spliced.workflow().endpoints(), parent.endpoints());
+                    }
+                }
+            }
+        }
+
+        mod into_workflow {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn equals_borrowed_workflow(p_base in 1u16..=500u16, c_base in 1u16..=500u16) {
+                    if let (Some(parent), Some(child)) = (
+                        simple_wf(p_base, p_base + 1, p_base, 1),
+                        simple_wf(c_base, c_base + 1, c_base, 2),
+                    ) && let Some(tid) = t(p_base)
+                        && let Ok(spliced) = parent.splice(tid, &child)
+                    {
+                        let expected = spliced.workflow().clone();
+                        prop_assert_eq!(spliced.into_workflow(), expected);
+                    }
+                }
+            }
+        }
+
+        mod spliced_entry {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn is_fresh_and_disjoint_from_parent(p_base in 1u16..=500u16, c_base in 1u16..=500u16) {
+                    if let (Some(parent), Some(child)) = (
+                        simple_wf(p_base, p_base + 1, p_base, 1),
+                        simple_wf(c_base, c_base + 1, c_base, 2),
+                    ) && let Some(tid) = t(p_base)
+                        && let Ok(spliced) = parent.splice(tid, &child)
+                    {
+                        prop_assert!(!parent.net().has_place(spliced.spliced_entry()));
+                        prop_assert!(spliced.workflow().net().has_place(spliced.spliced_entry()));
+                    }
+                }
+            }
+        }
+
+        mod place_map {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn excludes_child_exit_and_avoids_parent_places(
+                    p_base in 1u16..=500u16,
+                    c_base in 1u16..=500u16,
+                ) {
+                    if let (Some(parent), Some(child)) = (
+                        simple_wf(p_base, p_base + 1, p_base, 1),
+                        simple_wf(c_base, c_base + 1, c_base, 2),
+                    ) && let Some(tid) = t(p_base)
+                        && let Ok(spliced) = parent.splice(tid, &child)
+                    {
+                        prop_assert!(!spliced.place_map().contains_key(&child.exit()));
+                        for &mapped in spliced.place_map().values() {
+                            prop_assert!(!parent.net().has_place(mapped));
+                        }
+                    }
+                }
+            }
+        }
+
+        mod transition_map {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn maps_child_transitions_disjoint_from_parent(
+                    p_base in 1u16..=500u16,
+                    c_base in 1u16..=500u16,
+                ) {
+                    if let (Some(parent), Some(child)) = (
+                        simple_wf(p_base, p_base + 1, p_base, 1),
+                        simple_wf(c_base, c_base + 1, c_base, 2),
+                    ) && let Some(tid) = t(p_base)
+                        && let Ok(spliced) = parent.splice(tid, &child)
+                    {
+                        for &mapped in spliced.transition_map().values() {
+                            prop_assert!(parent.net().transition(mapped).is_none());
+                        }
+                    }
+                }
+            }
+        }
+
+        mod into_parts {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn preserves_all_four_fields(p_base in 1u16..=500u16, c_base in 1u16..=500u16) {
+                    if let (Some(parent), Some(child)) = (
+                        simple_wf(p_base, p_base + 1, p_base, 1),
+                        simple_wf(c_base, c_base + 1, c_base, 2),
+                    ) && let Some(tid) = t(p_base)
+                        && let Ok(spliced) = parent.splice(tid, &child)
+                    {
+                        let expected = (
+                            spliced.workflow().clone(),
+                            spliced.spliced_entry(),
+                            spliced.place_map().clone(),
+                            spliced.transition_map().clone(),
+                        );
+                        prop_assert_eq!(spliced.into_parts(), expected);
+                    }
+                }
+            }
+        }
+    }
+
+    mod isolated_splice {
+        use super::*;
+
+        mod workflow {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn produces_independently_valid_continuation(
+                    p_base in 1u16..=500u16,
+                    c_base in 1u16..=500u16,
+                ) {
+                    if let (Some(parent), Some(child)) = (
+                        simple_wf(p_base, p_base + 1, p_base, 1),
+                        simple_wf(c_base, c_base + 1, c_base, 2),
+                    ) && let Some(tid) = t(p_base)
+                        && let Ok(iso) = parent.splice_isolated(tid, &child)
+                    {
+                        let wf = iso.workflow();
+                        let re_net = PetriNet::try_new(
+                            wf.net().places().to_vec(),
+                            wf.net().transitions().to_vec(),
+                        );
+                        prop_assert!(re_net.is_ok());
+                        if let Ok(net) = re_net {
+                            prop_assert_eq!(
+                                WorkflowNet::try_new(net, wf.entry(), wf.exit(), wf.terminals().to_vec()),
+                                Ok(wf.clone())
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        mod into_workflow {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn equals_borrowed_continuation_workflow(
+                    p_base in 1u16..=500u16,
+                    c_base in 1u16..=500u16,
+                ) {
+                    if let (Some(parent), Some(child)) = (
+                        simple_wf(p_base, p_base + 1, p_base, 1),
+                        simple_wf(c_base, c_base + 1, c_base, 2),
+                    ) && let Some(tid) = t(p_base)
+                        && let Ok(iso) = parent.splice_isolated(tid, &child)
+                    {
+                        let expected = iso.workflow().clone();
+                        prop_assert_eq!(iso.into_workflow(), expected);
+                    }
+                }
+            }
+        }
+
+        mod spliced_entry {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn equals_remapped_child_entry(p_base in 1u16..=500u16, c_base in 1u16..=500u16) {
+                    if let (Some(parent), Some(child)) = (
+                        simple_wf(p_base, p_base + 1, p_base, 1),
+                        simple_wf(c_base, c_base + 1, c_base, 2),
+                    ) && let Some(tid) = t(p_base)
+                        && let Ok(iso) = parent.splice_isolated(tid, &child)
+                    {
+                        prop_assert_eq!(iso.spliced_entry(), iso.place_map()[&child.entry()]);
+                        prop_assert!(!parent.net().has_place(iso.spliced_entry()));
+                    }
+                }
+            }
+        }
+
+        mod spliced_exit {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn equals_remapped_child_exit(p_base in 1u16..=500u16, c_base in 1u16..=500u16) {
+                    if let (Some(parent), Some(child)) = (
+                        simple_wf(p_base, p_base + 1, p_base, 1),
+                        simple_wf(c_base, c_base + 1, c_base, 2),
+                    ) && let Some(tid) = t(p_base)
+                        && let Ok(iso) = parent.splice_isolated(tid, &child)
+                    {
+                        prop_assert_eq!(iso.spliced_exit(), iso.place_map()[&child.exit()]);
+                        prop_assert!(!parent.net().has_place(iso.spliced_exit()));
+                    }
+                }
+            }
+        }
+
+        mod target_outputs {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn equals_parent_target_outputs(p_base in 1u16..=500u16, c_base in 1u16..=500u16) {
+                    if let (Some(parent), Some(child)) = (
+                        simple_wf(p_base, p_base + 1, p_base, 1),
+                        simple_wf(c_base, c_base + 1, c_base, 2),
+                    ) && let Some(tid) = t(p_base)
+                        && let Ok(iso) = parent.splice_isolated(tid, &child)
+                    {
+                        prop_assert_eq!(iso.target_outputs(), &[parent.exit()]);
+                    }
+                }
+            }
+        }
+
+        mod place_map {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn covers_every_child_place_disjoint_from_parent(
+                    p_base in 1u16..=500u16,
+                    c_base in 1u16..=500u16,
+                ) {
+                    if let (Some(parent), Some(child)) = (
+                        simple_wf(p_base, p_base + 1, p_base, 1),
+                        simple_wf(c_base, c_base + 1, c_base, 2),
+                    ) && let Some(tid) = t(p_base)
+                        && let Ok(iso) = parent.splice_isolated(tid, &child)
+                    {
+                        prop_assert_eq!(iso.place_map().len(), child.net().places().len());
+                        for &mapped in iso.place_map().values() {
+                            prop_assert!(!parent.net().has_place(mapped));
+                        }
+                    }
+                }
+            }
+        }
+
+        mod transition_map {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn covers_every_child_transition_disjoint_from_parent(
+                    p_base in 1u16..=500u16,
+                    c_base in 1u16..=500u16,
+                ) {
+                    if let (Some(parent), Some(child)) = (
+                        simple_wf(p_base, p_base + 1, p_base, 1),
+                        simple_wf(c_base, c_base + 1, c_base, 2),
+                    ) && let Some(tid) = t(p_base)
+                        && let Ok(iso) = parent.splice_isolated(tid, &child)
+                    {
+                        prop_assert_eq!(
+                            iso.transition_map().len(),
+                            child.net().transitions().len()
+                        );
+                        for &mapped in iso.transition_map().values() {
+                            prop_assert!(parent.net().transition(mapped).is_none());
+                        }
+                    }
+                }
+            }
+        }
+
+        mod into_parts {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn preserves_all_four_fields(p_base in 1u16..=500u16, c_base in 1u16..=500u16) {
+                    if let (Some(parent), Some(child)) = (
+                        simple_wf(p_base, p_base + 1, p_base, 1),
+                        simple_wf(c_base, c_base + 1, c_base, 2),
+                    ) && let Some(tid) = t(p_base)
+                        && let Ok(iso) = parent.splice_isolated(tid, &child)
+                    {
+                        let expected = (
+                            iso.workflow().clone(),
+                            iso.target_outputs().to_vec(),
+                            iso.place_map().clone(),
+                            iso.transition_map().clone(),
+                        );
+                        prop_assert_eq!(iso.into_parts(), expected);
+                    }
+                }
+            }
+        }
+    }
+
+    mod workflow_net {
+        use super::*;
+
+        mod splice {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn enforces_output_arity_product_across_exit_multiplicities(
+                    parent_exit_reps in 1usize..=8usize,
+                    child_exit_reps in 1usize..=16usize,
+                ) {
+                    if let (Some(p1), Some(p2), Some(t1)) = (p(1), p(2), t(1))
+                        && let Ok(pt) = Transition::try_atomic(
+                            t1,
+                            vec![InputPort::<GuardTag>::dependency(p1, None)],
+                            vec![p2; parent_exit_reps],
+                            1u8,
+                        )
+                        && let Ok(pnet) = PetriNet::try_new(vec![p1, p2], vec![pt])
+                        && let Ok(pwf) = WorkflowNet::try_new(pnet, p1, p2, Vec::new())
+                        && let Ok(ct) = Transition::try_atomic(
+                            t1,
+                            vec![InputPort::<GuardTag>::dependency(p1, None)],
+                            vec![p2; child_exit_reps],
+                            2u8,
+                        )
+                        && let Ok(cnet) = PetriNet::try_new(vec![p1, p2], vec![ct])
+                        && let Ok(cwf) = WorkflowNet::try_new(cnet, p1, p2, Vec::new())
+                    {
+                        let product = parent_exit_reps * child_exit_reps;
+                        let res = pwf.splice(t1, &cwf);
+                        prop_assert_eq!(res.is_ok(), product <= MAX_OUTPUT_PLACES);
+                    }
+                }
+            }
+        }
+
+        mod splice_with_reservation {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn enforces_transitive_fanout_product_across_all_bounded_fanouts(
+                    fanout_raw in 1u8..=64u8,
+                    child_exit_reps in 1usize..=8usize,
+                ) {
+                    if let (Some(nz), Some(parent), Some(p1), Some(p2), Some(t1)) =
+                        (NonZeroU8::new(fanout_raw), simple_wf(1, 2, 1, 1), p(1), p(2), t(1))
+                        && let Ok(fanout) = ExitOutputFanout::try_new(nz)
+                        && let Ok(ct) = Transition::try_atomic(
+                            t1,
+                            vec![InputPort::dependency(p1, None)],
+                            vec![p2; child_exit_reps],
+                            2u8,
+                        )
+                        && let Ok(cnet) = PetriNet::try_new(vec![p1, p2], vec![ct])
+                        && let Ok(cwf) = WorkflowNet::try_new(cnet, p1, p2, Vec::new())
+                    {
+                        let reservation =
+                            SpliceReservation::empty().with_exit_output_fanout(fanout);
+                        let product = usize::from(fanout_raw) * child_exit_reps;
+                        let res = parent.splice_with_reservation(t1, &cwf, &reservation);
+                        prop_assert_eq!(res.is_ok(), product <= MAX_OUTPUT_PLACES);
+                    }
+                }
+            }
+        }
+
+        mod splice_isolated {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn accepts_single_writer_and_rejects_multi_writer_on_terminal_target(
+                    extra_writer in any::<bool>(),
+                ) {
+                    if let (Some(parent), Some(p1), Some(p2), Some(t1), Some(t2), Some(g1), Some(g2)) =
+                        (terminal_parent_wf(), p(1), p(2), t(1), t(2), g(1), g(2))
+                    {
+                        let mut trs = Vec::new();
+                        if let Ok(tr1) = Transition::try_atomic(
+                            t1,
+                            vec![InputPort::dependency(p1, Some(g1))],
+                            vec![p2],
+                            10u8,
+                        ) {
+                            trs.push(tr1);
+                        }
+                        if extra_writer
+                            && let Ok(tr2) = Transition::try_atomic(
+                                t2,
+                                vec![InputPort::dependency(p1, Some(g2))],
+                                vec![p2],
+                                11u8,
+                            )
+                        {
+                            trs.push(tr2);
+                        }
+                        if let Ok(cnet) = PetriNet::try_new(vec![p1, p2], trs)
+                            && let Ok(cwf) = WorkflowNet::try_new(cnet, p1, p2, Vec::new())
+                        {
+                            let res = parent.splice_isolated(t2, &cwf);
+                            prop_assert_eq!(res.is_ok(), !extra_writer);
+                        }
+                    }
+                }
+            }
+        }
+
+        mod splice_isolated_with_reservation {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn rejects_invalid_explicit_target_output_counts_and_places(
+                    term_reps in 0usize..=4usize,
+                    include_entry in any::<bool>(),
+                    include_unknown in any::<bool>(),
+                ) {
+                    if let (Some(parent), Some(child), Some(t2), Some(p1), Some(p3), Some(p99)) =
+                        (terminal_parent_wf(), simple_wf(1, 2, 1, 9), t(2), p(1), p(3), p(99))
+                    {
+                        let mut outs = vec![p3; term_reps];
+                        if include_entry {
+                            outs.push(p1);
+                        }
+                        if include_unknown {
+                            outs.push(p99);
+                        }
+                        let res = parent.splice_isolated_with_reservation(
+                            t2,
+                            &child,
+                            &outs,
+                            &SpliceReservation::empty(),
+                        );
+                        let expected_ok = term_reps == 1 && !include_entry && !include_unknown;
+                        prop_assert_eq!(res.is_ok(), expected_ok);
+                    }
+                }
+            }
+        }
     }
 }
