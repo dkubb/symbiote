@@ -1205,11 +1205,11 @@ mod tests {
                 assert!(kind_err.as_deref().is_some_and(|msg| !msg.contains(&oversized_kind)));
 
                 let non_string_key =
-                    serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new(
+                    ::serde::de::value::MapDeserializer::<_, ::serde::de::value::Error>::new(
                         core::iter::once((1u32, 2u32)),
                     );
                 let non_str_err =
-                    <WorkflowAction as serde::Deserialize>::deserialize(non_string_key)
+                    <WorkflowAction as ::serde::Deserialize>::deserialize(non_string_key)
                         .err()
                         .map(|err| err.to_string());
                 assert!(non_str_err.as_deref().is_some_and(|msg| msg.contains("WorkflowAction field")));
@@ -1341,13 +1341,11 @@ mod tests {
         }
 
         #[cfg(feature = "serde")]
-        mod serialize {
-            #[expect(
-                clippy::module_inception,
-                reason = "RTI mirrors <WorkflowAction as Serialize>::serialize as serialize::serialize"
-            )]
+        mod serde {
+            use super::*;
+
             mod serialize {
-                use super::super::*;
+                use super::*;
                 use crate::compact_codec::{BinToken, encode_tokens};
 
                 #[test]
@@ -1403,16 +1401,8 @@ mod tests {
                     assert_eq!(checked, Some(()));
                 }
             }
-        }
-
-        #[cfg(feature = "serde")]
-        mod deserialize {
-            #[expect(
-                clippy::module_inception,
-                reason = "RTI mirrors <WorkflowAction as Deserialize>::deserialize as deserialize::deserialize"
-            )]
             mod deserialize {
-                use super::super::*;
+                use super::*;
                 use crate::compact_codec::{
                     BinToken, decode_tokens, decode_tokens_with_mode, encode_tokens,
                 };
@@ -1585,11 +1575,11 @@ mod tests {
                                 .is_some_and(|m| m.contains("<oversized>"))
                         );
                         let non_string_key =
-                            serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new(
+                            ::serde::de::value::MapDeserializer::<_, ::serde::de::value::Error>::new(
                                 core::iter::once((1u32, 2u32)),
                             );
                         assert!(
-                            <WorkflowAction as serde::Deserialize>::deserialize(non_string_key)
+                            <WorkflowAction as ::serde::Deserialize>::deserialize(non_string_key)
                                 .is_err()
                         );
                     });
@@ -1599,31 +1589,48 @@ mod tests {
         }
 
         #[cfg(feature = "proptest")]
-        mod arbitrary {
-            mod arbitrary_with {
-                use proptest::prelude::Arbitrary;
-                use proptest::strategy::{Strategy, ValueTree};
-                use proptest::test_runner::TestRunner;
+        mod proptest {
+            use super::*;
 
-                use super::super::*;
+            mod arbitrary {
+                use super::*;
 
-                #[test]
-                fn generates_both_native_and_llm_actions_deterministically() {
-                    let strategy = <WorkflowAction as Arbitrary>::arbitrary_with(());
-                    let mut runner = TestRunner::deterministic();
-                    let mut saw_native = false;
-                    let mut saw_llm = false;
-                    for _ in 0..32 {
-                        let generated = strategy.new_tree(&mut runner).map(|tree| {
-                            let action = tree.current();
-                            assert_ne!(action.as_native().is_some(), action.as_llm().is_some());
-                            saw_native |= action.is_native();
-                            saw_llm |= action.is_llm();
-                        });
-                        assert_eq!(generated, Ok(()));
+                #[expect(
+                    clippy::module_inception,
+                    reason = "RTI mirrors proptest::arbitrary::Arbitrary::arbitrary_with as proptest::arbitrary::arbitrary::arbitrary_with"
+                )]
+                mod arbitrary {
+                    use super::*;
+
+                    mod arbitrary_with {
+                        use ::proptest::prelude::Arbitrary;
+                        use ::proptest::strategy::{Strategy, ValueTree};
+                        use ::proptest::test_runner::TestRunner;
+
+                        use super::*;
+
+                        #[test]
+                        fn generates_both_native_and_llm_actions_deterministically() {
+                            let strategy = <WorkflowAction as Arbitrary>::arbitrary_with(());
+                            let mut runner = TestRunner::deterministic();
+                            let mut saw_native = false;
+                            let mut saw_llm = false;
+                            for _ in 0..32 {
+                                let generated = strategy.new_tree(&mut runner).map(|tree| {
+                                    let action = tree.current();
+                                    assert_ne!(
+                                        action.as_native().is_some(),
+                                        action.as_llm().is_some()
+                                    );
+                                    saw_native |= action.is_native();
+                                    saw_llm |= action.is_llm();
+                                });
+                                assert_eq!(generated, Ok(()));
+                            }
+                            assert!(saw_native);
+                            assert!(saw_llm);
+                        }
                     }
-                    assert!(saw_native);
-                    assert!(saw_llm);
                 }
             }
         }
@@ -2142,13 +2149,11 @@ mod proptests {
         }
 
         #[cfg(feature = "serde")]
-        mod serialize {
-            #[expect(
-                clippy::module_inception,
-                reason = "RTI mirrors <WorkflowAction as Serialize>::serialize as serialize::serialize"
-            )]
+        mod serde {
+            use super::*;
+
             mod serialize {
-                use super::super::*;
+                use super::*;
                 use crate::compact_codec::{BinToken, encode_tokens};
 
                 proptest! {
@@ -2212,16 +2217,8 @@ mod proptests {
                     }
                 }
             }
-        }
-
-        #[cfg(feature = "serde")]
-        mod deserialize {
-            #[expect(
-                clippy::module_inception,
-                reason = "RTI mirrors <WorkflowAction as Deserialize>::deserialize as deserialize::deserialize"
-            )]
             mod deserialize {
-                use super::super::*;
+                use super::*;
                 use crate::compact_codec::{
                     BinToken, decode_tokens, decode_tokens_with_mode, encode_tokens,
                 };
@@ -2326,23 +2323,37 @@ mod proptests {
         }
 
         #[cfg(feature = "proptest")]
-        mod arbitrary {
-            mod arbitrary_with {
-                use super::super::*;
+        mod proptest {
+            use super::*;
 
-                proptest! {
-                    #![proptest_config(ProptestConfig {
-                        max_local_rejects: 0,
-                        ..ProptestConfig::default()
-                    })]
+            mod arbitrary {
+                use super::*;
 
-                    #[test]
-                    fn generates_valid_native_and_llm_actions_without_rejections(
-                        action in <WorkflowAction as Arbitrary>::arbitrary_with(()),
-                    ) {
-                        prop_assert_ne!(action.as_native().is_some(), action.as_llm().is_some());
-                        prop_assert!(!action.label().as_str().is_empty());
-                        prop_assert!(action.label().as_str().len() <= 64);
+                #[expect(
+                    clippy::module_inception,
+                    reason = "RTI mirrors proptest::arbitrary::Arbitrary::arbitrary_with as proptest::arbitrary::arbitrary::arbitrary_with"
+                )]
+                mod arbitrary {
+                    use super::*;
+
+                    mod arbitrary_with {
+                        use super::*;
+
+                        proptest! {
+                            #![proptest_config(ProptestConfig {
+                                max_local_rejects: 0,
+                                ..ProptestConfig::default()
+                            })]
+
+                            #[test]
+                            fn generates_valid_native_and_llm_actions_without_rejections(
+                                action in <WorkflowAction as Arbitrary>::arbitrary_with(()),
+                            ) {
+                                prop_assert_ne!(action.as_native().is_some(), action.as_llm().is_some());
+                                prop_assert!(!action.label().as_str().is_empty());
+                                prop_assert!(action.label().as_str().len() <= 64);
+                            }
+                        }
                     }
                 }
             }
