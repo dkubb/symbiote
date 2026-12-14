@@ -197,3 +197,12 @@ Feature: Symbiote thin composition root CLI binary
       When contexts.jsonl is deleted, truncated past a referenced ContextId, or ends with a torn trailing line cutting off a referenced ContextId
       Then sym status reports disposition corrupt and context_status unavailable instead of active
       And deleted contexts.jsonl reports context_log_tail_health missing instead of clean
+
+  Rule: run-plan injects ClockPort from the CLI composition root for deterministic timing
+
+    @APP-22
+    Scenario: execute_plan_with_spawner_and_clock drives per-job timeouts and durable deadline recovery with virtual clocks
+      Given a plan.yaml executed via execute_plan_with_spawner_and_clock with an injected ManualClock or SimClock and zero real-time sleeps
+      When a hanging Job advances virtual time past its per-job timeout ceiling
+      Then ConcurrentCliWorkerPort enforces the timeout deterministically without real wall-clock waiting
+      And when a durable Session halts mid-flight with a persisted JobSubmitted deadline_epoch_ms and resumes with virtual time advanced past that durable deadline, run-plan marks the orphaned Job InDoubt fail-closed while preserving its durable deadline_epoch_ms

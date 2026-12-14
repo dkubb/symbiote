@@ -475,7 +475,7 @@ pub struct PlanRunSummary {
     pub scope_rollup: ScopeRollupList,
 }
 
-/// Closed outcome returned by [`execute_plan_with_spawner`].
+/// Closed outcome returned by [`execute_plan_with_spawner_and_clock`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlanExecutionOutput {
     /// Compilation-only dry-run plan inspection output.
@@ -536,29 +536,6 @@ fn validated_working_dir(field: &'static str, raw: &str) -> Result<WorkingDir, A
     Ok(dir)
 }
 
-enum PinnedBudgetAnchor {
-    Instant(std::time::Instant),
-    #[cfg(test)]
-    Manual {
-        clock: std::sync::Arc<symbiote_runtime::ManualClock>,
-        started_at: symbiote_runtime::MonotonicInstant,
-    },
-}
-
-impl PinnedBudgetAnchor {
-    fn remaining_ms(&self, budget_ms: u64) -> u64 {
-        let elapsed_ms = match self {
-            Self::Instant(started_at) => {
-                u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
-            }
-            #[cfg(test)]
-            Self::Manual { clock, started_at } => symbiote_runtime::ClockPort::now(clock.as_ref())
-                .saturating_duration_since(*started_at),
-        };
-        budget_ms.saturating_sub(elapsed_ms)
-    }
-}
-
 fn shortest_pinned_limit(
     timeout: Option<CliTimeoutSecs>,
     ceiling: Option<CliTimeoutSecs>,
@@ -579,51 +556,14 @@ fn shortest_pinned_limit(
     effective_budget_ms.map(|ms| (effective_timeout.unwrap_or(CliTimeoutSecs::DEFAULT), ms))
 }
 
-struct PinnedWorktreeSpawner<S> {
+struct PinnedWorktreeSpawner<S, Clk> {
     inner: S,
-    #[cfg(test)]
-    test_clock: Option<std::sync::Arc<symbiote_runtime::ManualClock>>,
-    #[cfg(test)]
-    validation_delay_ms: u64,
+    clock: Clk,
 }
 
-impl<S> PinnedWorktreeSpawner<S> {
-    const fn new(inner: S) -> Self {
-        Self {
-            inner,
-            #[cfg(test)]
-            test_clock: None,
-            #[cfg(test)]
-            validation_delay_ms: 0,
-        }
-    }
-
-    #[cfg(test)]
-    fn with_test_clock(
-        mut self,
-        clock: std::sync::Arc<symbiote_runtime::ManualClock>,
-        validation_delay_ms: u64,
-    ) -> Self {
-        self.test_clock = Some(clock);
-        self.validation_delay_ms = validation_delay_ms;
-        self
-    }
-
-    #[cfg(test)]
-    fn start_anchor(&self) -> PinnedBudgetAnchor {
-        if let Some(clock) = self.test_clock.as_ref() {
-            return PinnedBudgetAnchor::Manual {
-                clock: std::sync::Arc::clone(clock),
-                started_at: symbiote_runtime::ClockPort::now(clock.as_ref()),
-            };
-        }
-        PinnedBudgetAnchor::Instant(std::time::Instant::now())
-    }
-
-    #[cfg(not(test))]
-    fn start_anchor(&self) -> PinnedBudgetAnchor {
-        let _ = &self.inner;
-        PinnedBudgetAnchor::Instant(std::time::Instant::now())
+impl<S, Clk> PinnedWorktreeSpawner<S, Clk> {
+    const fn new(inner: S, clock: Clk) -> Self {
+        Self { inner, clock }
     }
 }
 
@@ -660,28 +600,23 @@ fn verify_pinned_working_dir(spec: &CommandSpec) -> Result<(), ProcessError> {
     Ok(())
 }
 
-impl<S: ProcessSpawner> PinnedWorktreeSpawner<S> {
+impl<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort> PinnedWorktreeSpawner<S, Clk> {
     fn verify_and_deduct_budget(
         &self,
         spec: &CommandSpec,
         timeout: Option<CliTimeoutSecs>,
         budget_ms: Option<u64>,
     ) -> Result<Option<(CliTimeoutSecs, u64)>, ProcessError> {
-        let anchor = self.start_anchor();
         let limit = shortest_pinned_limit(timeout, self.inner.max_timeout(), budget_ms);
         if let Some((limit_secs, 0)) = limit {
             return Err(ProcessError::TimedOut { timeout: limit_secs });
         }
+        let started_at = self.clock.now();
         verify_pinned_working_dir(spec)?;
-        #[cfg(test)]
-        if self.validation_delay_ms > 0
-            && let Some(clock) = self.test_clock.as_ref()
-        {
-            let _ = clock.advance_millis(self.validation_delay_ms);
-        }
         match limit {
             Some((limit_secs, limit_ms)) => {
-                let remaining_ms = anchor.remaining_ms(limit_ms);
+                let elapsed_ms = self.clock.now().saturating_duration_since(started_at);
+                let remaining_ms = limit_ms.saturating_sub(elapsed_ms);
                 if remaining_ms == 0 {
                     return Err(ProcessError::TimedOut { timeout: limit_secs });
                 }
@@ -692,7 +627,9 @@ impl<S: ProcessSpawner> PinnedWorktreeSpawner<S> {
     }
 }
 
-impl<S: ProcessSpawner> ProcessSpawner for PinnedWorktreeSpawner<S> {
+impl<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort> ProcessSpawner
+    for PinnedWorktreeSpawner<S, Clk>
+{
     type Handle = S::Handle;
 
     fn max_timeout(&self) -> Option<CliTimeoutSecs> {
@@ -743,6 +680,24 @@ impl<S: ProcessSpawner> ProcessSpawner for PinnedWorktreeSpawner<S> {
                 self.inner.spawn_with_stop_handle(spec, Some(limit), Some(remaining_ms))
             }
             None => self.inner.spawn_with_stop_handle(spec, None, None),
+        }
+    }
+
+    fn spawn_with_env_policy(
+        &mut self,
+        spec: &CommandSpec,
+        env_policy: &symbiote_adapter_cli::ChildEnvPolicy,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+    ) -> Result<Self::Handle, symbiote_adapter_cli::ProcessFailure> {
+        let deducted = self
+            .verify_and_deduct_budget(spec, timeout, budget_ms)
+            .map_err(symbiote_adapter_cli::ProcessFailure::from_error)?;
+        match deducted {
+            Some((limit, remaining_ms)) => {
+                self.inner.spawn_with_env_policy(spec, env_policy, Some(limit), Some(remaining_ms))
+            }
+            None => self.inner.spawn_with_env_policy(spec, env_policy, None, None),
         }
     }
 }
@@ -1386,16 +1341,18 @@ struct LoopProgress {
     blocked_polls: u64,
 }
 
-fn finish_budget_stop<S, C, SP, O>(
-    coord: &mut Coordinator<
-        String,
-        S,
-        symbiote_atlas::InMemoryPatternCatalog<CapabilityId, GuardTag>,
-        ConcurrentCliWorkerPort<SP>,
-        DeterministicEnv,
-        CausalFifoRanker,
-        C,
-    >,
+type PlanCoordinator<S, C, SP, Clk> = Coordinator<
+    String,
+    S,
+    symbiote_atlas::InMemoryPatternCatalog<CapabilityId, GuardTag>,
+    ConcurrentCliWorkerPort<SP, Clk>,
+    DeterministicEnv,
+    CausalFifoRanker,
+    C,
+>;
+
+fn finish_budget_stop<S, C, SP, Clk, O>(
+    coord: &mut PlanCoordinator<S, C, SP, Clk>,
     params: &PlanLoopParams<'_>,
     trigger: BudgetTrigger,
     counts: LoopProgress,
@@ -1404,6 +1361,7 @@ fn finish_budget_stop<S, C, SP, O>(
 where
     S: EventLogStore,
     SP: ProcessSpawner,
+    Clk: symbiote_runtime::ClockPort,
     O: FnMut(&str),
 {
     use symbiote_runtime::WorkerPort as _;
@@ -1441,13 +1399,14 @@ where
     }
 }
 
-fn emit_progressed_fact<SP, O>(
+fn emit_progressed_fact<SP, Clk, O>(
     accepted: &Accepted<Fact>,
     compiled: &CompiledPlan,
-    worker: &ConcurrentCliWorkerPort<SP>,
+    worker: &ConcurrentCliWorkerPort<SP, Clk>,
     progress: &mut O,
 ) where
     SP: ProcessSpawner,
+    Clk: symbiote_runtime::ClockPort,
     O: FnMut(&str),
 {
     let failure_diagnostic = match accepted.payload() {
@@ -1477,16 +1436,8 @@ where
     Ok(())
 }
 
-fn drive_plan_coordinator<S, C, SP, P, O>(
-    coord: &mut Coordinator<
-        String,
-        S,
-        symbiote_atlas::InMemoryPatternCatalog<CapabilityId, GuardTag>,
-        ConcurrentCliWorkerPort<SP>,
-        DeterministicEnv,
-        CausalFifoRanker,
-        C,
-    >,
+fn drive_plan_coordinator<S, C, SP, Clk, P, O>(
+    coord: &mut PlanCoordinator<S, C, SP, Clk>,
     params: &PlanLoopParams<'_>,
     sleep: &mut P,
     progress: &mut O,
@@ -1495,6 +1446,7 @@ where
     S: EventLogStore,
     C: ContextStoreSink<String>,
     SP: ProcessSpawner,
+    Clk: symbiote_runtime::ClockPort,
     P: FnMut(Duration),
     O: FnMut(&str),
 {
@@ -1672,9 +1624,14 @@ fn catalog_ids_for_mode(mode: CatalogMode) -> Vec<symbiote_atlas::PatternId> {
     }
 }
 
-fn execute_fresh_in_memory<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str)>(
+fn execute_fresh_in_memory<
+    S: ProcessSpawner,
+    Clk: symbiote_runtime::ClockPort,
+    P: FnMut(Duration),
+    O: FnMut(&str),
+>(
     params: &PlanLoopParams<'_>,
-    worker: ConcurrentCliWorkerPort<S>,
+    worker: ConcurrentCliWorkerPort<S, Clk>,
     sleep: &mut P,
     progress: &mut O,
 ) -> Result<PlanRunSummary, AppError> {
@@ -3105,11 +3062,16 @@ where
     )
 }
 
-fn execute_fresh_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str)>(
+fn execute_fresh_persistent<
+    S: ProcessSpawner,
+    Clk: symbiote_runtime::ClockPort,
+    P: FnMut(Duration),
+    O: FnMut(&str),
+>(
     state_dir: &StateDirPath,
     bindings: &PersistedPlanBindings,
     params: &PlanLoopParams<'_>,
-    worker: ConcurrentCliWorkerPort<S>,
+    worker: ConcurrentCliWorkerPort<S, Clk>,
     sleep: &mut P,
     progress: &mut O,
 ) -> Result<PlanRunSummary, AppError> {
@@ -3141,11 +3103,16 @@ fn execute_fresh_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str
     drive_plan_coordinator(&mut coord, params, sleep, progress)
 }
 
-fn execute_resumed_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str)>(
+fn execute_resumed_persistent<
+    S: ProcessSpawner,
+    Clk: symbiote_runtime::ClockPort,
+    P: FnMut(Duration),
+    O: FnMut(&str),
+>(
     state_dir: &StateDirPath,
     expected_bindings: &PersistedPlanBindings,
     params: &PlanLoopParams<'_>,
-    worker: ConcurrentCliWorkerPort<S>,
+    worker: ConcurrentCliWorkerPort<S, Clk>,
     sleep: &mut P,
     progress: &mut O,
 ) -> Result<PlanRunSummary, AppError> {
@@ -3186,21 +3153,24 @@ fn execute_resumed_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&s
 }
 
 /// Compile and execute (or dry-run) a `dag-chart` `plan.yaml` through
-/// [`ConcurrentCliWorkerPort`] using an injectable [`ProcessSpawner`], sleep
-/// strategy, and live NDJSON progress callback.
+/// [`ConcurrentCliWorkerPort`] using an injectable [`ProcessSpawner`],
+/// [`symbiote_runtime::ClockPort`], sleep strategy, and live NDJSON progress
+/// callback.
 ///
 /// # Errors
 ///
 /// Returns [`AppError`] when loading, parsing, compiling, routing, persistence,
 /// recovery, or `Coordinator` execution fails.
-pub fn execute_plan_with_spawner<S, P, O>(
+pub fn execute_plan_with_spawner_and_clock<S, Clk, P, O>(
     options: &RunPlanOptions,
     spawner: S,
+    clock: Clk,
     mut sleep: P,
     mut progress: O,
 ) -> Result<PlanExecutionOutput, AppError>
 where
     S: ProcessSpawner,
+    Clk: symbiote_runtime::ClockPort + Clone,
     P: FnMut(Duration),
     O: FnMut(&str),
 {
@@ -3250,9 +3220,10 @@ where
     if options.worker_mode == CliExecutionMode::WorkspaceWrite {
         router = router.with_unrouted_policy(UnroutedJobPolicy::FailClosed);
     }
-    let worker = ConcurrentCliWorkerPort::new(
+    let worker = ConcurrentCliWorkerPort::with_clock(
         provider_config,
-        PinnedWorktreeSpawner::new(spawner),
+        PinnedWorktreeSpawner::new(spawner, clock.clone()),
+        clock,
         catalog_ids_for_mode(options.catalog),
     )
     .with_task_router(router);
@@ -3313,9 +3284,59 @@ mod tests {
         BlockedPollCount, BoundedListError, CompiledStepList, InDoubtJobList, InDoubtJobSummary,
         MAX_COMPILED_STEPS, MAX_TOTAL_BLOCKED_POLLS, PlanExecutionOutput, PlanLoopParams,
         SyntheticStepPresence, build_plan_router, compiled_binding_for_job,
-        execute_plan_with_spawner, finalize_plan_summary, format_fact_progress_ndjson,
+        execute_plan_with_spawner_and_clock, finalize_plan_summary, format_fact_progress_ndjson,
         format_fact_progress_ndjson_with_diagnostic, load_and_compile_plan,
     };
+
+    fn execute_plan_with_spawner<S, P, O>(
+        options: &RunPlanOptions,
+        spawner: S,
+        sleep: P,
+        progress: O,
+    ) -> Result<PlanExecutionOutput, AppError>
+    where
+        S: ProcessSpawner,
+        P: FnMut(core::time::Duration),
+        O: FnMut(&str),
+    {
+        execute_plan_with_spawner_and_clock(
+            options,
+            spawner,
+            Arc::new(symbiote_runtime::ManualClock::new()),
+            sleep,
+            progress,
+        )
+    }
+
+    struct SteppingTestClock {
+        clock: Arc<symbiote_runtime::ManualClock>,
+        step_ms: u64,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl SteppingTestClock {
+        fn new(clock: Arc<symbiote_runtime::ManualClock>, step_ms: u64) -> Self {
+            Self { clock, step_ms, calls: std::sync::atomic::AtomicUsize::new(0) }
+        }
+    }
+
+    impl symbiote_runtime::ClockPort for SteppingTestClock {
+        fn now(&self) -> symbiote_runtime::MonotonicInstant {
+            let idx = self.calls.fetch_add(1, Ordering::AcqRel);
+            if idx % 2 == 1 && self.step_ms > 0 {
+                let _ = self.clock.advance_millis(self.step_ms);
+            }
+            self.clock.now()
+        }
+
+        fn now_epoch_millis(&self) -> symbiote_kernel::EpochMillis {
+            self.clock.now_epoch_millis()
+        }
+
+        fn sleep(&self, duration: core::time::Duration) {
+            self.clock.sleep(duration);
+        }
+    }
     use crate::cli::{
         CatalogMode, CliProviderChoice, ExecutionMode, MaxBlockedPolls, MaxTicks, OutputFormat,
         PlanFilterMode, PlanPath, PollIntervalMs, ResumeMode, RunPlanOptions, StateDirPath,
@@ -3937,8 +3958,144 @@ tasks:
         }
     }
 
-    mod execute_plan_with_spawner {
+    mod execute_plan_with_spawner_and_clock {
         use super::*;
+
+        #[test]
+        fn manual_clock_expires_hanging_job_deterministically_without_real_sleep() {
+            use symbiote_adapter_cli::{CliTimeoutSecs, StdProcessRunner};
+            use symbiote_runtime::{ClockPort as _, ManualClock};
+            use symbiote_sim::{SimChildScript, SimProcessControlPort};
+
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("clock-timeout").ok()?;
+                let plan_path = tmp.write_plan(
+                    "plan.yaml",
+                    "tasks:\n  - id: T-TIMEOUT\n    title: Timeout task\n    status: pending\n    depends_on: []\n",
+                )?;
+                let clock = Arc::new(ManualClock::at_epoch(
+                    symbiote_runtime::MonotonicInstant::ZERO,
+                    symbiote_kernel::EpochMillis::from_millis(1_700_000_000_000),
+                ));
+                let mut control = SimProcessControlPort::new();
+                control.push_child(SimChildScript::running());
+                let runner = StdProcessRunner::with_clock_control_and_timeout(
+                    Arc::clone(&clock),
+                    control,
+                    CliTimeoutSecs::const_new::<2>(),
+                );
+
+                let mut opts = base_options(plan_path);
+                opts.max_ticks = MaxTicks::const_new::<64>();
+                opts.max_blocked_polls = MaxBlockedPolls::const_new::<32>();
+                let sleep_clock = Arc::clone(&clock);
+                let mut events = Vec::new();
+                let res = execute_plan_with_spawner_and_clock(
+                    &opts,
+                    runner,
+                    Arc::clone(&clock),
+                    move |dur| {
+                        let _ = sleep_clock.advance(dur);
+                        let _ = sleep_clock.advance_millis(500);
+                    },
+                    |line| events.push(line.to_owned()),
+                );
+                assert!(matches!(res, Err(AppError::SessionHalted(HaltKind::Idle))));
+                assert!(clock.now().as_millis() >= 2_000);
+                assert!(events.iter().any(|line| line.contains("\"event\":\"job_failed\"")
+                    && line.contains("\"reason\":\"timed_out\"")));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn manual_clock_enforces_durable_deadline_across_resume_without_real_sleep() {
+            use symbiote_adapter_cli::{CliTimeoutSecs, StdProcessRunner};
+            use symbiote_runtime::{ClockPort as _, ManualClock};
+            use symbiote_sim::{SimChildScript, SimProcessControlPort};
+
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("clock-resume").ok()?;
+                let plan_path = tmp.write_plan(
+                    "plan.yaml",
+                    "tasks:\n  - id: T-A\n    title: Step A\n    status: pending\n    depends_on: []\n  - id: T-B\n    title: Step B\n    status: pending\n    depends_on: [T-A]\n",
+                )?;
+                let state_dir = tmp.state_dir("durable-deadline")?;
+
+                // Phase 1: submit and complete T-A, then stop right after T-B submits at epoch T0.
+                let epoch_t0 = symbiote_kernel::EpochMillis::from_millis(1_700_000_000_000);
+                let clock1 = Arc::new(ManualClock::at_epoch(
+                    symbiote_runtime::MonotonicInstant::ZERO,
+                    epoch_t0,
+                ));
+                let mut control1 = SimProcessControlPort::new();
+                let ok_a = json!({
+                    "status": "SUCCESS",
+                    "structured_output": { "outcome": 1, "context_delta": ["done-a"] }
+                })
+                .to_string()
+                .into_bytes();
+                control1.push_child(SimChildScript::completed(
+                    ProcessExit::SUCCESS,
+                    ok_a,
+                    Vec::new(),
+                ));
+                control1.push_child(SimChildScript::running());
+                let runner1 = StdProcessRunner::with_clock_control_and_timeout(
+                    Arc::clone(&clock1),
+                    control1,
+                    CliTimeoutSecs::const_new::<10>(),
+                );
+
+                let mut fresh_opts = base_options(plan_path.clone());
+                fresh_opts.capacity = Capacity::const_new::<1>();
+                fresh_opts.state_dir = Some(state_dir.clone());
+                fresh_opts.max_ticks = MaxTicks::const_new::<8>();
+                fresh_opts.max_blocked_polls = MaxBlockedPolls::const_new::<2>();
+                let res1 = execute_plan_with_spawner_and_clock(
+                    &fresh_opts,
+                    runner1,
+                    Arc::clone(&clock1),
+                    |_| {},
+                    |_| {},
+                );
+                assert!(matches!(res1, Err(AppError::JobsInDoubt(_))));
+
+                let events_raw =
+                    fs::read_to_string(Path::new(state_dir.as_str()).join("event_log.jsonl"))
+                        .ok()?;
+                let expected_deadline = epoch_t0.as_millis() + 10_000;
+                assert!(events_raw.contains(&format!("\"deadline_epoch_ms\":{expected_deadline}")));
+
+                // Phase 2: resume with ManualClock advanced 12s past epoch_t0 (> 10s deadline).
+                let clock2 = Arc::new(ManualClock::at_epoch(
+                    symbiote_runtime::MonotonicInstant::ZERO,
+                    symbiote_kernel::EpochMillis::from_millis(epoch_t0.as_millis() + 12_000),
+                ));
+                let mut resume_opts = base_options(plan_path);
+                resume_opts.capacity = Capacity::const_new::<1>();
+                resume_opts.state_dir = Some(state_dir);
+                resume_opts.resume = ResumeMode::Resume;
+                resume_opts.max_ticks = MaxTicks::const_new::<32>();
+                let runner2 = StdProcessRunner::with_clock_control_and_timeout(
+                    Arc::clone(&clock2),
+                    SimProcessControlPort::new(),
+                    CliTimeoutSecs::const_new::<10>(),
+                );
+                assert!(clock2.now_epoch_millis().as_millis() > expected_deadline);
+                let res2 = execute_plan_with_spawner_and_clock(
+                    &resume_opts,
+                    runner2,
+                    Arc::clone(&clock2),
+                    |_| {},
+                    |_| {},
+                );
+                assert!(matches!(res2, Err(AppError::JobsInDoubt(_))));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
 
         #[test]
         fn executes_diamond_plan_with_true_parallelism_and_synthetic_fork() {
@@ -4403,9 +4560,10 @@ tasks:
                     None,
                     symbiote_adapter_cli::CliExecutionMode::ReadOnly,
                 );
-                let worker = symbiote_adapter_cli::ConcurrentCliWorkerPort::new(
+                let worker = symbiote_adapter_cli::ConcurrentCliWorkerPort::with_clock(
                     cfg,
                     ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                    symbiote_runtime::ManualClock::new(),
                     Vec::new(),
                 )
                 .with_task_router(router);
@@ -5280,6 +5438,7 @@ tasks:
                 let canon_pinned = fs::canonicalize(&pinned_dir).ok()?;
                 let mut spawner = super::super::PinnedWorktreeSpawner::new(
                     ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                    symbiote_runtime::ManualClock::new(),
                 );
                 let spec = CommandSpec {
                     program: symbiote_adapter_cli::ProgramName::try_new("agy".to_owned()).ok()?,
@@ -5396,6 +5555,7 @@ tasks:
                 fs::remove_dir(&missing_dir).ok()?;
                 let mut pinned = super::super::PinnedWorktreeSpawner::new(
                     ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                    symbiote_runtime::ManualClock::new(),
                 );
                 let bad_spec = CommandSpec {
                     program: symbiote_adapter_cli::ProgramName::try_new("agy".to_owned()).ok()?,
@@ -5505,12 +5665,10 @@ tasks:
 
                 // Validation delay of 56ms is deducted from remaining budget before dispatch.
                 let clock = Arc::new(symbiote_runtime::ManualClock::new());
-                let mut pinned =
-                    super::super::PinnedWorktreeSpawner::new(ForwardingPinnedSpySpawner {
-                        ceiling: Some(ceiling),
-                        ..Default::default()
-                    })
-                    .with_test_clock(Arc::clone(&clock), 56);
+                let mut pinned = super::super::PinnedWorktreeSpawner::new(
+                    ForwardingPinnedSpySpawner { ceiling: Some(ceiling), ..Default::default() },
+                    SteppingTestClock::new(Arc::clone(&clock), 56),
+                );
                 assert_eq!(pinned.max_timeout(), Some(ceiling));
                 assert!(pinned.spawn_with_budget(&valid_spec, limit, 456).is_ok());
                 assert_eq!(pinned.inner.last_budget_ms, Some(400));
@@ -5519,12 +5677,10 @@ tasks:
                 assert_eq!(pinned.inner.dispatch_calls, 2);
 
                 // Validation taking 30ms when only 10ms remain rejects pre-dispatch with TimedOut.
-                let mut exhausted =
-                    super::super::PinnedWorktreeSpawner::new(ForwardingPinnedSpySpawner {
-                        ceiling: Some(ceiling),
-                        ..Default::default()
-                    })
-                    .with_test_clock(Arc::clone(&clock), 30);
+                let mut exhausted = super::super::PinnedWorktreeSpawner::new(
+                    ForwardingPinnedSpySpawner { ceiling: Some(ceiling), ..Default::default() },
+                    SteppingTestClock::new(Arc::clone(&clock), 30),
+                );
                 assert_eq!(
                     exhausted.spawn_with_budget(&valid_spec, limit, 10),
                     Err(ProcessError::TimedOut { timeout: limit })
@@ -6334,11 +6490,14 @@ tasks:
                         oversized_opts.worker_mode,
                     );
                     cfg.working_dir = Some(base_dir.clone());
-                    super::super::ConcurrentCliWorkerPort::new(
+                    let clock = Arc::new(symbiote_runtime::ManualClock::new());
+                    super::super::ConcurrentCliWorkerPort::with_clock(
                         cfg,
-                        super::super::PinnedWorktreeSpawner::new(ThreadedProcessSpawner::new(
-                            FakeProcessRunner::new(),
-                        )),
+                        super::super::PinnedWorktreeSpawner::new(
+                            ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                            Arc::clone(&clock),
+                        ),
+                        clock,
                         Vec::new(),
                     )
                     .with_task_router(router.clone())
@@ -7906,9 +8065,29 @@ mod proptests {
 
     use super::{
         BlockedPollCount, MAX_TOTAL_BLOCKED_POLLS, PlanExecutionOutput, build_plan_router,
-        compiled_binding_for_job, execute_plan_with_spawner, format_fact_progress_ndjson,
+        compiled_binding_for_job, execute_plan_with_spawner_and_clock, format_fact_progress_ndjson,
         format_fact_progress_ndjson_with_diagnostic, load_and_compile_plan,
     };
+
+    fn execute_plan_with_spawner<S, P, O>(
+        options: &RunPlanOptions,
+        spawner: S,
+        sleep: P,
+        progress: O,
+    ) -> Result<PlanExecutionOutput, crate::session::AppError>
+    where
+        S: symbiote_adapter_cli::ProcessSpawner,
+        P: FnMut(core::time::Duration),
+        O: FnMut(&str),
+    {
+        execute_plan_with_spawner_and_clock(
+            options,
+            spawner,
+            std::sync::Arc::new(symbiote_runtime::ManualClock::new()),
+            sleep,
+            progress,
+        )
+    }
     use crate::cli::{
         CliProviderChoice, ExecutionMode, MaxBlockedPolls, MaxTicks, OutputFormat, PlanFilterMode,
         PlanPath, PollIntervalMs, ResumeMode, RunPlanOptions,
@@ -8281,7 +8460,7 @@ tasks:
         }
     }
 
-    mod execute_plan_with_spawner {
+    mod execute_plan_with_spawner_and_clock {
         use super::*;
 
         #[test]
@@ -8702,6 +8881,30 @@ tasks:
                     }
                 }
 
+                struct PropSteppingClock {
+                    clock: std::sync::Arc<symbiote_runtime::ManualClock>,
+                    step_ms: u64,
+                    calls: std::sync::atomic::AtomicUsize,
+                }
+
+                impl symbiote_runtime::ClockPort for PropSteppingClock {
+                    fn now(&self) -> symbiote_runtime::MonotonicInstant {
+                        let idx = self.calls.fetch_add(1, Ordering::AcqRel);
+                        if idx % 2 == 1 && self.step_ms > 0 {
+                            let _ = self.clock.advance_millis(self.step_ms);
+                        }
+                        self.clock.now()
+                    }
+
+                    fn now_epoch_millis(&self) -> symbiote_kernel::EpochMillis {
+                        self.clock.now_epoch_millis()
+                    }
+
+                    fn sleep(&self, duration: core::time::Duration) {
+                        self.clock.sleep(duration);
+                    }
+                }
+
                 if let Ok(program) = ProgramName::try_new("agy".to_owned()) {
                     let spec = CommandSpec {
                         program,
@@ -8710,9 +8913,14 @@ tasks:
                         working_dir: None,
                     };
                     let clock = std::sync::Arc::new(symbiote_runtime::ManualClock::new());
-                    let mut pinned =
-                        super::super::PinnedWorktreeSpawner::new(PropPinnedSpy::default())
-                            .with_test_clock(clock, delay_ms);
+                    let mut pinned = super::super::PinnedWorktreeSpawner::new(
+                        PropPinnedSpy::default(),
+                        PropSteppingClock {
+                            clock,
+                            step_ms: delay_ms,
+                            calls: std::sync::atomic::AtomicUsize::new(0),
+                        },
+                    );
                     let limit = CliTimeoutSecs::const_new::<5>();
                     let res = pinned.spawn_with_budget(&spec, limit, budget_ms);
                     let remaining = budget_ms.saturating_sub(delay_ms);

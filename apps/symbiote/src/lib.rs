@@ -157,16 +157,18 @@ impl ProcessSpawner for SyncRunnerSpawner<'_> {
     }
 }
 
-fn execute_command_dyn<S, P, O>(
+fn execute_command_dyn<S, Clk, P, O>(
     command: &CliCommand,
     runner: &mut dyn ProcessRunner,
     spawner: S,
+    clock: Clk,
     env_get: &dyn Fn(&str) -> Option<String>,
     sleep: P,
     progress: O,
 ) -> Result<String, AppError>
 where
     S: ProcessSpawner,
+    Clk: ClockPort + Clone,
     P: FnMut(Duration),
     O: FnMut(&str),
 {
@@ -238,7 +240,8 @@ where
             Ok(format_session_summary(&summary, opts.format))
         }
         CliCommand::RunPlan(opts) => {
-            let output = execute_plan_with_spawner(opts, spawner, sleep, progress)?;
+            let output =
+                execute_plan_with_spawner_and_clock(opts, spawner, clock, sleep, progress)?;
             Ok(format_plan_execution_output(&output, opts.format))
         }
         CliCommand::Status(opts) => {
@@ -270,7 +273,7 @@ pub use crate::plan_runner::{
     BlockedPollCount, BoundedListError, CompiledStepList, CompiledStepSummary, InDoubtJobList,
     InDoubtJobSummary, MAX_COMPILED_STEPS, MAX_TOTAL_BLOCKED_POLLS, PlanDryRunSummary,
     PlanExecutionOutput, PlanRunSummary, SyntheticStepPresence, build_plan_router,
-    execute_plan_with_spawner, format_fact_progress_ndjson,
+    execute_plan_with_spawner_and_clock, format_fact_progress_ndjson,
     format_fact_progress_ndjson_with_diagnostic, load_and_compile_plan,
 };
 pub use crate::reconcile::{
@@ -294,6 +297,32 @@ pub use crate::status::{
     inspect_session_status,
 };
 
+/// Compile and execute (or dry-run) a `dag-chart` `plan.yaml` through
+/// [`symbiote_adapter_cli::ConcurrentCliWorkerPort`] using an injectable
+/// [`ProcessSpawner`], production [`SystemClock`], sleep strategy, and live
+/// NDJSON progress callback.
+///
+/// For deterministic virtual clocks (such as `ManualClock` or `SimClock`),
+/// call [`execute_plan_with_spawner_and_clock`].
+///
+/// # Errors
+///
+/// Returns [`AppError`] when loading, parsing, compiling, routing, persistence,
+/// recovery, or `Coordinator` execution fails.
+pub fn execute_plan_with_spawner<S, P, O>(
+    options: &RunPlanOptions,
+    spawner: S,
+    sleep: P,
+    progress: O,
+) -> Result<PlanExecutionOutput, AppError>
+where
+    S: ProcessSpawner,
+    P: FnMut(Duration),
+    O: FnMut(&str),
+{
+    execute_plan_with_spawner_and_clock(options, spawner, SystemClock::new(), sleep, progress)
+}
+
 /// Execute a parsed [`CliCommand`] using an injectable [`ProcessRunner`] and
 /// environment variable lookup closure.
 ///
@@ -310,16 +339,18 @@ where
     R: ProcessRunner,
     F: Fn(&str) -> Option<String>,
 {
+    let clock = SystemClock::new();
     match command {
         CliCommand::RunPlan(opts) => {
             let spawner = SyncRunnerSpawner(&mut runner);
-            let output = execute_plan_with_spawner(opts, spawner, |_| {}, |_| {})?;
+            let output = execute_plan_with_spawner_and_clock(opts, spawner, clock, |_| {}, |_| {})?;
             Ok(format_plan_execution_output(&output, opts.format))
         }
         _ => execute_command_dyn(
             command,
             &mut runner,
-            StdProcessRunner::new(),
+            StdProcessRunner::with_clock(clock),
+            clock,
             &env_get,
             |_| {},
             |_| {},
@@ -344,11 +375,12 @@ where
 {
     let command = parse_cli_args_os(args)?;
     let clock = SystemClock::new();
-    let mut runner = StdProcessRunner::new();
+    let mut runner = StdProcessRunner::with_clock(clock);
     execute_command_dyn(
         &command,
         &mut runner,
-        StdProcessRunner::new(),
+        StdProcessRunner::with_clock(clock),
+        clock,
         &|key| std::env::var(key).ok(),
         |duration| clock.sleep(duration),
         progress,
@@ -1100,6 +1132,58 @@ mod tests {
             assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
         }
     }
+
+    mod execute_plan_with_spawner {
+        use symbiote_adapter_cli::ThreadedProcessSpawner;
+
+        use super::super::{
+            CatalogMode, CliExecutionMode, CliProviderChoice, ExecutionMode, MaxBlockedPolls,
+            MaxTicks, OutputFormat, PlanExecutionOutput, PlanFilterMode, PlanPath, PollIntervalMs,
+            ResumeMode, RunPlanOptions, execute_plan_with_spawner,
+        };
+        use super::*;
+
+        #[test]
+        fn delegates_to_composition_root_system_clock_for_dry_run() {
+            let unique = std::process::id();
+            let dir = std::env::temp_dir().join(format!("symbiote-lib-exec-plan-{unique}"));
+            drop(std::fs::create_dir_all(&dir));
+            let plan_file = dir.join("plan.yaml");
+            let write_ok = std::fs::write(
+                &plan_file,
+                "tasks:\n  - id: T-1\n    title: Check\n    status: pending\n    depends_on: []\n",
+            );
+            assert!(write_ok.is_ok());
+            if let Some(raw) = plan_file.to_str()
+                && let Ok(plan_path) = PlanPath::try_new(raw.to_owned())
+            {
+                let opts = RunPlanOptions {
+                    plan_path,
+                    provider: CliProviderChoice::Agy,
+                    worker_mode: CliExecutionMode::ReadOnly,
+                    model: None,
+                    capacity: symbiote_scheduler::Capacity::const_new::<1>(),
+                    filter: PlanFilterMode::Runnable,
+                    catalog: CatalogMode::None,
+                    state_dir: None,
+                    resume: ResumeMode::Fresh,
+                    execution_mode: ExecutionMode::DryRun,
+                    max_ticks: MaxTicks::const_new::<16>(),
+                    poll_ms: PollIntervalMs::const_new::<1>(),
+                    max_blocked_polls: MaxBlockedPolls::const_new::<16>(),
+                    format: OutputFormat::Json,
+                };
+                let out = execute_plan_with_spawner(
+                    &opts,
+                    ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                    |_| {},
+                    |_| {},
+                );
+                assert!(matches!(out, Ok(PlanExecutionOutput::DryRun(_))));
+            }
+            drop(std::fs::remove_dir_all(&dir));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1133,6 +1217,51 @@ mod proptests {
                             prop_assert_eq!(v["splices_admitted"].as_u64(), Some(2));
                         }
                     }
+                }
+            }
+        }
+    }
+
+    mod execute_plan_with_spawner {
+        use proptest::prelude::*;
+        use symbiote_adapter_cli::{FakeProcessRunner, ThreadedProcessSpawner};
+
+        use super::super::{
+            CatalogMode, CliExecutionMode, CliProviderChoice, ExecutionMode, MaxBlockedPolls,
+            MaxTicks, OutputFormat, PlanFilterMode, PlanPath, PollIntervalMs, ResumeMode,
+            RunPlanOptions, execute_plan_with_spawner,
+        };
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(4))]
+
+            #[test]
+            fn rejects_nonexistent_plan_path_fail_closed(suffix in "[a-z0-9]{4,12}") {
+                let path = format!("/nonexistent-symbiote-plan-{suffix}/plan.yaml");
+                if let Ok(plan_path) = PlanPath::try_new(path) {
+                    let opts = RunPlanOptions {
+                        plan_path,
+                        provider: CliProviderChoice::Agy,
+                        worker_mode: CliExecutionMode::ReadOnly,
+                        model: None,
+                        capacity: symbiote_scheduler::Capacity::const_new::<1>(),
+                        filter: PlanFilterMode::Runnable,
+                        catalog: CatalogMode::None,
+                        state_dir: None,
+                        resume: ResumeMode::Fresh,
+                        execution_mode: ExecutionMode::DryRun,
+                        max_ticks: MaxTicks::const_new::<16>(),
+                        poll_ms: PollIntervalMs::const_new::<1>(),
+                        max_blocked_polls: MaxBlockedPolls::const_new::<16>(),
+                        format: OutputFormat::Json,
+                    };
+                    let out = execute_plan_with_spawner(
+                        &opts,
+                        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                        |_| {},
+                        |_| {},
+                    );
+                    prop_assert!(out.is_err());
                 }
             }
         }

@@ -17,22 +17,27 @@ use symbiote::{
     CliProviderChoice, ContextRecoveryStatus, ExecutionMode, GoalText, HaltKind, MaxBlockedPolls,
     MaxTicks, OutputFormat, PlanExecutionOutput, PlanFilterMode, PlanPath, PollIntervalMs,
     ProviderChoice, ResumeMode, RunPlanOptions, StateDirPath, StatusDisposition,
-    execute_command_with, execute_plan_with_spawner, execute_session_with_worker,
-    inspect_session_status, parse_cli_args, resolve_openresponses_config, run_cli,
-    starter_catalog_ids,
+    execute_command_with, execute_plan_with_spawner, execute_plan_with_spawner_and_clock,
+    execute_session_with_worker, inspect_session_status, parse_cli_args,
+    resolve_openresponses_config, run_cli, starter_catalog_ids,
 };
 use symbiote_adapter_cli::{
-    CommandSpec, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput, ProcessRunner,
-    ThreadedProcessSpawner,
+    CliTimeoutSecs, CommandSpec, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput,
+    ProcessRunner, StdProcessRunner, ThreadedProcessSpawner,
 };
 use symbiote_adapter_llm::{FakeHttpTransport, OpenResponsesWorkerPort};
-use symbiote_kernel::{CapabilityId, FailureKind, JobId, JobPhase, ROOT_SCOPE_ID, RevisionId};
+use symbiote_kernel::{
+    CapabilityId, EpochMillis, FailureKind, JobId, JobPhase, ROOT_SCOPE_ID, RevisionId,
+};
 use symbiote_petri::{
     GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
 };
-use symbiote_runtime::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};
+use symbiote_runtime::{
+    ClockPort, DispatchedJob, ExpansionProposal, ManualClock, MonotonicInstant, WorkerError,
+    WorkerPort, WorkerReport,
+};
 use symbiote_scheduler::Capacity;
-use symbiote_sim::EXPECTED_DEMO_CONTEXT;
+use symbiote_sim::{EXPECTED_DEMO_CONTEXT, SimChildScript, SimClock, SimProcessControlPort};
 
 fn canonical_context() -> Vec<String> {
     EXPECTED_DEMO_CONTEXT.iter().map(|s| (*s).to_owned()).collect()
@@ -2702,6 +2707,162 @@ tasks:
             .output()
             .ok()?;
         assert_eq!(resume_out.status.code(), Some(1));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+fn app_22_plan_options(
+    plan_path: PlanPath,
+    state_dir: Option<StateDirPath>,
+    resume: ResumeMode,
+    max_ticks: MaxTicks,
+    max_blocked_polls: MaxBlockedPolls,
+) -> RunPlanOptions {
+    RunPlanOptions {
+        plan_path,
+        provider: CliProviderChoice::Agy,
+        worker_mode: CliExecutionMode::ReadOnly,
+        model: None,
+        capacity: Capacity::const_new::<1>(),
+        filter: PlanFilterMode::Runnable,
+        catalog: CatalogMode::None,
+        state_dir,
+        resume,
+        execution_mode: ExecutionMode::Execute,
+        max_ticks,
+        poll_ms: PollIntervalMs::const_new::<1>(),
+        max_blocked_polls,
+        format: OutputFormat::Json,
+    }
+}
+
+fn app_22_verify_virtual_timeout(plan_path: PlanPath, ok_a: Vec<u8>) {
+    let sim_clock = Arc::new(SimClock::with_origin(
+        MonotonicInstant::ZERO,
+        EpochMillis::from_millis(1_700_000_000_000),
+    ));
+    let mut ctrl = SimProcessControlPort::new();
+    ctrl.push_child(SimChildScript::completed(ProcessExit::SUCCESS, ok_a, Vec::new()));
+    ctrl.push_child(SimChildScript::running());
+    let runner = StdProcessRunner::with_clock_control_and_timeout(
+        Arc::clone(&sim_clock),
+        ctrl,
+        CliTimeoutSecs::const_new::<2>(),
+    );
+    let opts = app_22_plan_options(
+        plan_path,
+        None,
+        ResumeMode::Fresh,
+        MaxTicks::const_new::<64>(),
+        MaxBlockedPolls::const_new::<32>(),
+    );
+    let sleep_clk = Arc::clone(&sim_clock);
+    let mut lines = Vec::new();
+    let res = execute_plan_with_spawner_and_clock(
+        &opts,
+        runner,
+        Arc::clone(&sim_clock),
+        move |dur| {
+            let _ = sleep_clk.advance(dur);
+            let _ = sleep_clk.advance(std::time::Duration::from_millis(500));
+        },
+        |line| lines.push(line.to_owned()),
+    );
+    assert!(matches!(res, Err(AppError::SessionHalted(HaltKind::Idle))));
+    assert!(sim_clock.now().as_millis() >= 2_000);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("\"event\":\"job_failed\"")
+                && l.contains("\"reason\":\"timed_out\""))
+    );
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-22`).
+#[test]
+fn app_22_plan_runner_injects_virtual_clock_for_timeouts_and_durable_deadline_recovery() {
+    let checked = (|| -> Option<()> {
+        let dir = ScenarioTempDir::new("app22").ok()?;
+        let plan_file = dir.0.join("plan.yaml");
+        fs::write(
+            &plan_file,
+            "tasks:\n  - id: T-A\n    title: First step\n    status: pending\n    depends_on: []\n  - id: T-B\n    title: Hanging step\n    status: pending\n    depends_on: [T-A]\n",
+        )
+        .ok()?;
+        let plan_path = PlanPath::try_new(plan_file.to_str()?.to_owned()).ok()?;
+        let ok_a = json!({
+            "status": "SUCCESS",
+            "structured_output": { "outcome": 1, "context_delta": ["step-a"] }
+        })
+        .to_string()
+        .into_bytes();
+
+        // 1. Per-job timeout expiry driven purely by SimClock (zero real sleeps).
+        app_22_verify_virtual_timeout(plan_path.clone(), ok_a.clone());
+
+        // 2. Durable deadline crash recovery: fresh run submits T-B with persisted
+        //    deadline_epoch_ms = T0 + 10_000, halts InDoubt on hung quiesce; resume with
+        //    ManualClock advanced past T0 + 12_000 still marks T-B InDoubt fail-closed and
+        //    preserves its durable deadline_epoch_ms in events.jsonl.
+        let state_dir_path = dir.0.join("state");
+        let state_dir = StateDirPath::try_new(state_dir_path.to_str()?.to_owned()).ok()?;
+        let t0 = EpochMillis::from_millis(1_700_000_000_000);
+        let clock_fresh = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, t0));
+        let mut ctrl_fresh = SimProcessControlPort::new();
+        ctrl_fresh.push_child(SimChildScript::completed(ProcessExit::SUCCESS, ok_a, Vec::new()));
+        ctrl_fresh.push_child(SimChildScript::running());
+        let runner_fresh = StdProcessRunner::with_clock_control_and_timeout(
+            Arc::clone(&clock_fresh),
+            ctrl_fresh,
+            CliTimeoutSecs::const_new::<10>(),
+        );
+        let fresh_opts = app_22_plan_options(
+            plan_path.clone(),
+            Some(state_dir.clone()),
+            ResumeMode::Fresh,
+            MaxTicks::const_new::<8>(),
+            MaxBlockedPolls::const_new::<2>(),
+        );
+        let fresh_res = execute_plan_with_spawner_and_clock(
+            &fresh_opts,
+            runner_fresh,
+            Arc::clone(&clock_fresh),
+            |_| {},
+            |_| {},
+        );
+        assert!(matches!(fresh_res, Err(AppError::JobsInDoubt(_))));
+
+        let events_raw = fs::read_to_string(state_dir_path.join("event_log.jsonl")).ok()?;
+        let expected_deadline = t0.as_millis() + 10_000;
+        assert!(events_raw.contains(&format!("\"deadline_epoch_ms\":{expected_deadline}")));
+
+        let clock_resume = Arc::new(ManualClock::at_epoch(
+            MonotonicInstant::ZERO,
+            EpochMillis::from_millis(t0.as_millis() + 12_000),
+        ));
+        let runner_resume = StdProcessRunner::with_clock_control_and_timeout(
+            Arc::clone(&clock_resume),
+            SimProcessControlPort::new(),
+            CliTimeoutSecs::const_new::<10>(),
+        );
+        let resume_opts = app_22_plan_options(
+            plan_path,
+            Some(state_dir.clone()),
+            ResumeMode::Resume,
+            MaxTicks::const_new::<32>(),
+            MaxBlockedPolls::const_new::<8>(),
+        );
+        let resume_res = execute_plan_with_spawner_and_clock(
+            &resume_opts,
+            runner_resume,
+            Arc::clone(&clock_resume),
+            |_| {},
+            |_| {},
+        );
+        assert!(matches!(resume_res, Err(AppError::JobsInDoubt(_))));
+        let status = inspect_session_status(&state_dir).ok()?;
+        assert_eq!(status.disposition, StatusDisposition::InDoubt);
         Some(())
     })();
     assert_eq!(checked, Some(()));
