@@ -495,12 +495,10 @@ fn aggregate_dst_coverage_by_crate(summary: &str) -> Vec<(String, CovCounts)> {
     per_crate.into_iter().collect()
 }
 
-fn run_dst_coverage(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
-    let target_dir = repo_root.join("target").join("dst-cov");
-    let target_env = target_dir.to_string_lossy().into_owned();
-
+fn plan_dst_coverage_run_args(extra_args: &[String]) -> Vec<String> {
     let mut run_args = vec![
         "llvm-cov".to_owned(),
+        "nextest".to_owned(),
         "--no-report".to_owned(),
         "-p".to_owned(),
         "symbiote-sim".to_owned(),
@@ -508,9 +506,23 @@ fn run_dst_coverage(repo_root: &Path, extra_args: &[String]) -> Result<(), Strin
         "sim_scenarios".to_owned(),
     ];
     if !extra_args.is_empty() {
-        run_args.push("--".to_owned());
+        let has_separator = extra_args.iter().any(|arg| arg == "--");
+        let has_emulated_libtest_flag = extra_args.iter().any(|arg| {
+            matches!(arg.as_str(), "--ignored" | "--include-ignored" | "--skip" | "--exact")
+        });
+        if !has_separator && has_emulated_libtest_flag {
+            run_args.push("--".to_owned());
+        }
         run_args.extend(extra_args.iter().cloned());
     }
+    run_args
+}
+
+fn run_dst_coverage(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
+    let target_dir = repo_root.join("target").join("dst-cov");
+    let target_env = target_dir.to_string_lossy().into_owned();
+
+    let run_args = plan_dst_coverage_run_args(extra_args);
     let run_arg_refs: Vec<&str> = run_args.iter().map(String::as_str).collect();
     run_status(repo_root, "cargo", &run_arg_refs, &[("CARGO_TARGET_DIR", target_env.clone())])?;
 
@@ -2348,7 +2360,7 @@ mod tests {
         discover_isolated_schemars_test_packages, discover_unified_check_features,
         discover_verus_packages, find_forbidden_tier0_manifest_dep, find_rust_hygiene_violations,
         has_manifest_feature, has_python_shebang, parse_package_name, parse_workspace_dependencies,
-        plan_test_invocations, resolve_repo_root,
+        plan_dst_coverage_run_args, plan_test_invocations, resolve_repo_root,
     };
 
     static TEST_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -2556,6 +2568,77 @@ TOTAL                                         600                70    88.33%   
         );
         assert_eq!(CovCounts::format_pct(200, 40), "80.00%");
         assert_eq!(CovCounts::format_pct(0, 0), "100.00%");
+    }
+
+    #[test]
+    fn plans_dst_coverage_nextest_run_args_and_passthrough_flags() {
+        assert_eq!(
+            plan_dst_coverage_run_args(&[]),
+            vec![
+                "llvm-cov",
+                "nextest",
+                "--no-report",
+                "-p",
+                "symbiote-sim",
+                "--test",
+                "sim_scenarios"
+            ]
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&["sim_01".to_owned()]),
+            vec![
+                "llvm-cov",
+                "nextest",
+                "--no-report",
+                "-p",
+                "symbiote-sim",
+                "--test",
+                "sim_scenarios",
+                "sim_01",
+            ]
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&["--run-ignored".to_owned(), "all".to_owned()]),
+            vec![
+                "llvm-cov",
+                "nextest",
+                "--no-report",
+                "-p",
+                "symbiote-sim",
+                "--test",
+                "sim_scenarios",
+                "--run-ignored",
+                "all",
+            ]
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&["--ignored".to_owned()]),
+            vec![
+                "llvm-cov",
+                "nextest",
+                "--no-report",
+                "-p",
+                "symbiote-sim",
+                "--test",
+                "sim_scenarios",
+                "--",
+                "--ignored",
+            ]
+        );
+        assert_eq!(
+            plan_dst_coverage_run_args(&["--".to_owned(), "--ignored".to_owned()]),
+            vec![
+                "llvm-cov",
+                "nextest",
+                "--no-report",
+                "-p",
+                "symbiote-sim",
+                "--test",
+                "sim_scenarios",
+                "--",
+                "--ignored",
+            ]
+        );
     }
 
     #[test]
