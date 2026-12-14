@@ -1015,7 +1015,6 @@ impl ProcessRunner for DiamondParallelScenarioRunner {
     }
 }
 
-/// Bound to `spec/features/app.feature` (`@APP-12`).
 fn assert_binary_status_completed(state_str: &str) {
     let bin = env!("CARGO_BIN_EXE_sym");
     let status_text = Command::new(bin).args(["status", state_str]).output();
@@ -1071,6 +1070,7 @@ tasks:
   - T-BRANCH-B
 ";
 
+/// Bound to `spec/features/app.feature` (`@APP-12`).
 #[test]
 fn app_12_run_plan_executes_concurrent_diamond_recovers_via_resume_and_reports_status() {
     let checked = (|| -> Option<()> {
