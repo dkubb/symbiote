@@ -1803,6 +1803,30 @@ fn validate_resume_state_readonly(
     Ok(ValidatedResumeState { _private: () })
 }
 
+fn validate_initial_context_for_store(
+    contexts: &ContextStore<String>,
+    initial_context: &Context<String>,
+) -> Result<(), AppError> {
+    initial_context
+        .check_byte_limit()
+        .map_err(|err| AppError::Runtime(RuntimeError::Context(err)))?;
+    let mut probe = contexts.clone();
+    let _ = probe
+        .intern(initial_context.clone())
+        .map_err(|err| AppError::Runtime(RuntimeError::Context(err)))?;
+    Ok(())
+}
+
+fn persist_bindings_if_initial_context_fits(
+    state_dir: &Path,
+    bindings: &PersistedPlanBindings,
+    contexts: &ContextStore<String>,
+    initial_context: &Context<String>,
+) -> Result<(), AppError> {
+    validate_initial_context_for_store(contexts, initial_context)?;
+    save_plan_bindings(state_dir, bindings)
+}
+
 fn execute_fresh_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str)>(
     state_dir: &StateDirPath,
     bindings: &PersistedPlanBindings,
@@ -1812,6 +1836,9 @@ fn execute_fresh_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str
     progress: &mut O,
 ) -> Result<PlanRunSummary, AppError> {
     let initial_context = initial_plan_context(params.options)?;
+    initial_context
+        .check_byte_limit()
+        .map_err(|err| AppError::Runtime(RuntimeError::Context(err)))?;
     validate_fresh_state_readonly(state_dir)?;
     let persistence = SessionPersistence::open(state_dir.as_str()).map_err(RuntimeError::Store)?;
     let store = persistence.open_event_log().map_err(RuntimeError::Store)?;
@@ -1826,7 +1853,12 @@ fn execute_fresh_persistent<S: ProcessSpawner, P: FnMut(Duration), O: FnMut(&str
     }
     let (context_log, contexts) =
         persistence.open_context_log::<String>().map_err(RuntimeError::Store)?;
-    save_plan_bindings(Path::new(state_dir.as_str()), bindings)?;
+    persist_bindings_if_initial_context_fits(
+        Path::new(state_dir.as_str()),
+        bindings,
+        &contexts,
+        &initial_context,
+    )?;
     let mut coord = Coordinator::with_context_sink(
         store,
         catalog_for_mode(params.options.catalog),
@@ -4121,6 +4153,67 @@ tasks:
                         Err(AppError::Io { operation: "sync plan bindings directory", .. })
                     ));
                 }
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn fresh_startup_validates_initial_context_bounds_before_writing_plan_bindings() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("ctx-before-bindings").ok()?;
+                let plan_path = tmp.write_plan(
+                    "single.yaml",
+                    "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+                )?;
+                let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+                let opts = base_options(plan_path.clone());
+                let (_, steps, base_dir) = super::super::build_plan_router_with_base(
+                    &plan_path,
+                    &compiled,
+                    ExecutionMode::Execute,
+                )
+                .ok()?;
+                let bindings = super::super::build_persisted_plan_bindings(
+                    &compiled, &steps, &opts, &base_dir,
+                );
+                let state_dir = tmp.path.join("state");
+                fs::create_dir(&state_dir).ok()?;
+                let bindings_path = state_dir.join("plan_bindings.json");
+
+                // 1. Exhausted ContextStore watermark (next_id: None) refuses without writing plan_bindings.json.
+                let exhausted =
+                    symbiote_context::ContextStore::<String>::from_entries_with_next_id([], None)
+                        .ok()?;
+                let small_ctx = symbiote_context::Context::try_new(vec!["init".to_owned()]).ok()?;
+                assert!(matches!(
+                    super::super::persist_bindings_if_initial_context_fits(
+                        &state_dir, &bindings, &exhausted, &small_ctx,
+                    ),
+                    Err(AppError::Runtime(symbiote_runtime::RuntimeError::Context(
+                        symbiote_context::ContextError::LimitExceeded
+                    )))
+                ));
+                assert!(!bindings_path.exists());
+
+                // 2. Oversized initial Context exceeding MAX_CONTEXT_TOTAL_BYTES refuses without writing plan_bindings.json.
+                let fresh_store = symbiote_context::ContextStore::<String>::new();
+                let oversized = symbiote_context::Context::try_new(vec![
+                    "x".repeat(symbiote_context::MAX_CONTEXT_TOTAL_BYTES + 1),
+                ])
+                .ok()?;
+                assert!(matches!(
+                    super::super::persist_bindings_if_initial_context_fits(
+                        &state_dir,
+                        &bindings,
+                        &fresh_store,
+                        &oversized,
+                    ),
+                    Err(AppError::Runtime(symbiote_runtime::RuntimeError::Context(
+                        symbiote_context::ContextError::ByteLimitExceeded
+                    )))
+                ));
+                assert!(!bindings_path.exists());
                 Some(())
             })();
             assert_eq!(checked, Some(()));
