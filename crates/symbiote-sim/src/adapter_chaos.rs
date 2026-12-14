@@ -1736,15 +1736,19 @@ mod tests {
             let cli_b = run_cli_adapter_chaos(42, CliProviderKind::Agy, FaultProfile::chaos());
             let llm_b = run_llm_adapter_chaos(42, FaultProfile::chaos());
 
-            assert_eq!(cli_a, cli_b);
-            assert_eq!(llm_a, llm_b);
-            if let Ok(rep) = cli_a {
-                assert_ne!(rep.submitted_deadlines.len(), 0);
-                assert!(rep.submitted_deadlines.iter().all(Option::is_some));
+            assert!(cli_a.is_ok(), "first CLI chaos run failed: {cli_a:?}");
+            assert!(cli_b.is_ok(), "second CLI chaos run failed: {cli_b:?}");
+            assert!(llm_a.is_ok(), "first LLM chaos run failed: {llm_a:?}");
+            assert!(llm_b.is_ok(), "second LLM chaos run failed: {llm_b:?}");
+            if let (Ok(rep_a), Ok(rep_b)) = (cli_a, cli_b) {
+                assert_eq!(rep_a, rep_b);
+                assert_ne!(rep_a.submitted_deadlines.len(), 0);
+                assert!(rep_a.submitted_deadlines.iter().all(Option::is_some));
             }
-            if let Ok(rep) = llm_a {
-                assert_ne!(rep.submitted_deadlines.len(), 0);
-                assert!(rep.submitted_deadlines.iter().all(Option::is_some));
+            if let (Ok(rep_a), Ok(rep_b)) = (llm_a, llm_b) {
+                assert_eq!(rep_a, rep_b);
+                assert_ne!(rep_a.submitted_deadlines.len(), 0);
+                assert!(rep_a.submitted_deadlines.iter().all(Option::is_some));
             }
         }
     }
