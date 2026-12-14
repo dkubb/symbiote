@@ -6851,35 +6851,46 @@ impl ImportScope {
         );
 
         for binding in &bindings {
-            let expanded = Self::expand_binding_prefix(&self.crate_ident, parent, binding);
+            let expanded = Self::expand_binding_prefixes(&self.crate_ident, parent, binding);
             match &binding.local_name {
                 Some(local) => {
-                    if let Some(path) = expanded {
-                        self.aliases.insert(local.clone(), vec![path]);
+                    if !expanded.is_empty() {
+                        self.aliases.insert(local.clone(), expanded);
                     }
                 }
                 None => {
                     if !binding.leading_colon
-                        && binding.path.len() == 1
-                        && binding.path[0] == "super"
-                        && let Some(parent_scope) = parent
+                        && !binding.path.is_empty()
+                        && binding.path.iter().all(|seg| seg == "super")
                     {
-                        for (k, v) in &parent_scope.aliases {
-                            self.super_glob_aliases.entry(k.clone()).or_insert_with(|| v.clone());
+                        let mut ancestor = parent;
+                        for _ in 1..binding.path.len() {
+                            ancestor = ancestor.and_then(|s| s.parent.as_deref());
                         }
-                        for (k, v) in &parent_scope.local_defs {
-                            self.super_glob_aliases
-                                .entry(k.clone())
-                                .or_insert_with(|| vec![v.clone()]);
+                        if let Some(ancestor_scope) = ancestor {
+                            for (k, v) in &ancestor_scope.aliases {
+                                self.super_glob_aliases
+                                    .entry(k.clone())
+                                    .or_insert_with(|| v.clone());
+                            }
+                            for (k, v) in &ancestor_scope.local_defs {
+                                self.super_glob_aliases
+                                    .entry(k.clone())
+                                    .or_insert_with(|| vec![v.clone()]);
+                            }
+                            for (k, v) in &ancestor_scope.super_glob_aliases {
+                                self.super_glob_aliases
+                                    .entry(k.clone())
+                                    .or_insert_with(|| v.clone());
+                            }
+                            for g in &ancestor_scope.globs {
+                                push_unique_candidate(&mut self.globs, g.clone());
+                            }
                         }
-                        for (k, v) in &parent_scope.super_glob_aliases {
-                            self.super_glob_aliases.entry(k.clone()).or_insert_with(|| v.clone());
+                    } else {
+                        for prefix in expanded {
+                            push_unique_candidate(&mut self.globs, prefix);
                         }
-                        for g in &parent_scope.globs {
-                            push_unique_candidate(&mut self.globs, g.clone());
-                        }
-                    } else if let Some(prefix) = expanded {
-                        push_unique_candidate(&mut self.globs, prefix);
                     }
                 }
             }
@@ -7015,16 +7026,16 @@ impl ImportScope {
         }
     }
 
-    fn expand_binding_prefix(
+    fn expand_binding_prefixes(
         crate_ident: &str,
         parent: Option<&Self>,
         binding: &SynUseBinding,
-    ) -> Option<Vec<String>> {
+    ) -> Vec<Vec<String>> {
         if binding.path.is_empty() {
-            return None;
+            return Vec::new();
         }
         if binding.leading_colon {
-            return Some(binding.path.clone());
+            return vec![binding.path.clone()];
         }
         let segs: Vec<&str> = binding.path.iter().map(String::as_str).collect();
         match segs.as_slice() {
@@ -7032,49 +7043,27 @@ impl ImportScope {
                 let mut out = Vec::with_capacity(1 + rest.len());
                 out.push(crate_ident.to_owned());
                 out.extend(rest.iter().map(|s| (*s).to_owned()));
-                Some(out)
+                vec![out]
             }
             ["self", rest @ ..] => {
                 if rest.is_empty() {
-                    None
+                    Vec::new()
                 } else {
-                    Some(rest.iter().map(|s| (*s).to_owned()).collect())
+                    vec![rest.iter().map(|s| (*s).to_owned()).collect()]
                 }
             }
             ["super", rest @ ..] => {
                 if let Some(parent_scope) = parent {
-                    if let Some((&first, tail)) = rest.split_first()
-                        && let Some(parent_target) = parent_scope
-                            .aliases
-                            .get(first)
-                            .and_then(|targets| targets.first())
-                            .or_else(|| parent_scope.local_defs.get(first))
-                            .or_else(|| {
-                                parent_scope
-                                    .super_glob_aliases
-                                    .get(first)
-                                    .and_then(|targets| targets.first())
-                            })
-                    {
-                        let mut out = parent_target.clone();
-                        out.extend(tail.iter().map(|s| (*s).to_owned()));
-                        return Some(out);
-                    }
-                    if rest.len() == 1
-                        && let Some(first_glob) = parent_scope.globs.first()
-                    {
-                        let mut out = first_glob.clone();
-                        out.push(rest[0].to_owned());
-                        return Some(out);
-                    }
+                    let tail: Vec<String> = rest.iter().map(|s| (*s).to_owned()).collect();
+                    return parent_scope.resolve_segments(&tail);
                 }
                 if rest.is_empty() {
-                    None
+                    Vec::new()
                 } else {
-                    Some(rest.iter().map(|s| (*s).to_owned()).collect())
+                    vec![rest.iter().map(|s| (*s).to_owned()).collect()]
                 }
             }
-            _ => Some(binding.path.clone()),
+            _ => vec![binding.path.clone()],
         }
     }
 
@@ -12787,6 +12776,94 @@ runs:
         assert!(
             err.contains("crates/demo-core/src/lib.rs") && err.contains("demo-rt::SystemClock"),
             "unexpected error: {err}"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn recursive_super_imports_preserve_all_parent_glob_candidates() -> Result<(), String> {
+        let comp = setup_composition_root_fixture("recursive-super-globs")?;
+        let concrete = [
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-cli",
+                type_name: "StdProcessRunner",
+                defining_file: "crates/demo-cli/src/runner.rs",
+            },
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-rt",
+                type_name: "SystemClock",
+                defining_file: "crates/demo-rt/src/clock.rs",
+            },
+        ];
+        let allowlist = [super::CompositionRootAllowance {
+            rel_file: "apps/demo-app/src/lib.rs",
+            allowed_ports: &["StdProcessRunner", "SystemClock"],
+        }];
+
+        // Explicit `use super::SystemClock;` with multiple parent globs (`demo_cli::*` before
+        // `demo_rt::*`) must preserve the `demo_rt::SystemClock` candidate.
+        comp.write(
+            "crates/demo-core/src/lib.rs",
+            "use demo_cli::*;\nuse demo_rt::*;\nmod child;\n",
+        )?;
+        comp.write(
+            "crates/demo-core/src/child.rs",
+            "use super::SystemClock;\npub fn bad() { let _ = SystemClock::new(); }\n",
+        )?;
+        let err = super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+            .err()
+            .ok_or_else(|| "expected super import from second parent glob to fail".to_owned())?;
+        assert!(
+            err.contains("crates/demo-core/src/child.rs") && err.contains("demo-rt::SystemClock"),
+            "unexpected error: {err}"
+        );
+
+        // Nested `use super::super::Real;` resolves grandparent aliases recursively.
+        comp.write(
+            "crates/demo-core/src/lib.rs",
+            concat!(
+                "use demo_rt::SystemClock as Real;\n",
+                "mod mid {\n",
+                "    mod leaf {\n",
+                "        use super::super::Real;\n",
+                "        pub fn bad() { let _ = Real::new(); }\n",
+                "    }\n",
+                "}\n",
+            ),
+        )?;
+        let nested_err =
+            super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+                .err()
+                .ok_or_else(|| "expected super::super::Real import violation to fail".to_owned())?;
+        assert!(
+            nested_err.contains("crates/demo-core/src/lib.rs")
+                && nested_err.contains("demo-rt::SystemClock"),
+            "unexpected error: {nested_err}"
+        );
+
+        // Nested `use super::super::*;` inherits grandparent bindings across multiple globs.
+        comp.write(
+            "crates/demo-core/src/lib.rs",
+            concat!(
+                "use demo_cli::*;\n",
+                "use demo_rt::*;\n",
+                "mod mid {\n",
+                "    mod leaf {\n",
+                "        use super::super::*;\n",
+                "        pub fn bad() { let _ = SystemClock::new(); }\n",
+                "    }\n",
+                "}\n",
+            ),
+        )?;
+        let super_glob_err =
+            super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+                .err()
+                .ok_or_else(|| "expected super::super::* import violation to fail".to_owned())?;
+        assert!(
+            super_glob_err.contains("crates/demo-core/src/lib.rs")
+                && super_glob_err.contains("demo-rt::SystemClock"),
+            "unexpected error: {super_glob_err}"
         );
 
         Ok(())
