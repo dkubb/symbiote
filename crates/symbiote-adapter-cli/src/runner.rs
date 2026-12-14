@@ -2996,7 +2996,7 @@ impl<R: ProcessRunner + Clone + Send + 'static> ProcessSpawner for ThreadedProce
     }
 
     fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
-        self.spawn_inner(spec, None)
+        self.spawn_inner(spec, None, None)
     }
 
     fn spawn_with_timeout(
@@ -3004,7 +3004,7 @@ impl<R: ProcessRunner + Clone + Send + 'static> ProcessSpawner for ThreadedProce
         spec: &CommandSpec,
         timeout: CliTimeoutSecs,
     ) -> Result<Self::Handle, ProcessError> {
-        self.spawn_inner(spec, Some((timeout, None)))
+        self.spawn_inner(spec, Some(timeout), None)
     }
 
     fn spawn_with_budget(
@@ -3013,7 +3013,16 @@ impl<R: ProcessRunner + Clone + Send + 'static> ProcessSpawner for ThreadedProce
         timeout: CliTimeoutSecs,
         budget_ms: u64,
     ) -> Result<Self::Handle, ProcessError> {
-        self.spawn_inner(spec, Some((timeout, Some(budget_ms))))
+        self.spawn_inner(spec, Some(timeout), Some(budget_ms))
+    }
+
+    fn spawn_with_stop_handle(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+    ) -> Result<Self::Handle, ProcessFailure> {
+        self.spawn_inner(spec, timeout, budget_ms).map_err(ProcessFailure::from_error)
     }
 }
 
@@ -3046,14 +3055,11 @@ impl<R: ProcessRunner + Clone + Send + 'static> ThreadedProcessSpawner<R> {
     fn spawn_inner(
         &mut self,
         spec: &CommandSpec,
-        timeout: Option<(CliTimeoutSecs, Option<u64>)>,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
     ) -> Result<ThreadedProcessHandle, ProcessError> {
         let started_at = std::time::Instant::now();
-        let effective_limit = shortest_cli_limit(
-            timeout.map(|(limit, _)| limit),
-            self.runner.max_timeout(),
-            timeout.and_then(|(_, budget_ms)| budget_ms),
-        );
+        let effective_limit = shortest_cli_limit(timeout, self.runner.max_timeout(), budget_ms);
         let mut runner = self.runner.prepare_threaded(spec);
         let owned_spec = spec.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -6948,6 +6954,19 @@ mod tests {
                 }
                 let got2 = seen_clamped.load(Ordering::Acquire);
                 assert!(got2 > 0 && got2 <= 975, "expected clamped budget, got {got2}");
+
+                let seen_stop_budget = Arc::new(AtomicU64::new(u64::MAX));
+                let mut spawner3 = ThreadedProcessSpawner::new(BudgetSpyRunner {
+                    prepare_delay_ms: 40,
+                    observed_budget_ms: Arc::clone(&seen_stop_budget),
+                });
+                let h3 = spawner3.spawn_with_stop_handle(&spec, None, Some(250));
+                assert!(h3.is_ok());
+                if let Ok(mut h) = h3 {
+                    assert!(poll_until_done(&mut h, Duration::from_secs(5)).is_ok());
+                }
+                let got3 = seen_stop_budget.load(Ordering::Acquire);
+                assert!(got3 > 0 && got3 <= 225, "expected stop-handle budget, got {got3}");
             });
             assert_eq!(checked, Some(()));
         }
