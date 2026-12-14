@@ -956,11 +956,90 @@ fn remaining_budget_ms(started_at: std::time::Instant, budget_ms: u64) -> u64 {
     budget_ms.saturating_sub(elapsed_ms)
 }
 
-impl<T: HttpTransport> HttpTransport for Arc<Mutex<T>> {
+/// Cloneable, mutex-serialized [`HttpTransport`] wrapper that stores the
+/// configured timeout ceiling outside the execution mutex so deadline queries
+/// remain lock-free and identical under contention.
+#[derive(Debug)]
+pub struct SharedHttpTransport<T> {
+    inner: Arc<Mutex<T>>,
+    max_timeout_secs: Option<TimeoutSecs>,
+}
+
+impl<T: HttpTransport> SharedHttpTransport<T> {
+    /// Wrap `transport` in shared mutex ownership while storing its configured
+    /// timeout ceiling outside the execution mutex.
+    #[must_use]
+    pub fn new(transport: T) -> Self {
+        let max_timeout_secs = transport.max_timeout_secs();
+        Self { inner: Arc::new(Mutex::new(transport)), max_timeout_secs }
+    }
+}
+
+impl<T> SharedHttpTransport<T> {
+    /// Acquire the inner execution mutex.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::sync::PoisonError`] if a previous lock holder panicked.
+    pub fn lock(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, T>, std::sync::PoisonError<std::sync::MutexGuard<'_, T>>>
+    {
+        self.inner.lock()
+    }
+}
+
+impl<T> Clone for SharedHttpTransport<T> {
+    fn clone(&self) -> Self {
+        Self { inner: Arc::clone(&self.inner), max_timeout_secs: self.max_timeout_secs }
+    }
+}
+
+impl<T: HttpTransport> HttpTransport for SharedHttpTransport<T> {
     fn max_timeout_secs(&self) -> Option<TimeoutSecs> {
-        self.try_lock().ok().and_then(|guard| guard.max_timeout_secs())
+        self.max_timeout_secs
     }
 
+    fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        self.inner.post_json(request)
+    }
+
+    fn post_json_with_budget(
+        &mut self,
+        request: &HttpRequest,
+        budget_ms: u64,
+    ) -> Result<HttpResponse, TransportError> {
+        self.inner.post_json_with_budget(request, budget_ms)
+    }
+
+    fn post_json_cancellable(
+        &mut self,
+        request: &HttpRequest,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<HttpResponse>, TransportError> {
+        self.inner.post_json_cancellable(request, cancelled)
+    }
+
+    fn post_json_cancellable_with_budget(
+        &mut self,
+        request: &HttpRequest,
+        budget_ms: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<HttpResponse>, TransportError> {
+        self.inner.post_json_cancellable_with_budget(request, budget_ms, cancelled)
+    }
+
+    fn post_json_with_stop_handle(
+        &mut self,
+        request: &HttpRequest,
+        budget_ms: Option<u64>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<HttpResponse>, TransportFailure> {
+        self.inner.post_json_with_stop_handle(request, budget_ms, cancelled)
+    }
+}
+
+impl<T: HttpTransport> HttpTransport for Arc<Mutex<T>> {
     fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
         let mut guard = self.lock().map_err(|_| {
             TransportError::IoFailed("shared HTTP transport lock poisoned".to_owned())
@@ -1614,26 +1693,21 @@ impl Drop for ThreadedHttpHandle {
 /// across blocking I/O, while [`FakeHttpTransport`] records every request and
 /// advances through its scripted response queue in order. For custom stateful
 /// transports that do not override `prepare_threaded`, wrap them in
-/// `Arc<Mutex<T>>` (which implements [`HttpTransport`]) or use interior
-/// synchronization.
+/// [`SharedHttpTransport`] (which stores timeout ceilings lock-free outside
+/// the execution mutex) or use interior synchronization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadedHttpTransportSpawner<T> {
     transport: T,
-    cached_max_timeout_secs: Option<TimeoutSecs>,
-}
-
-impl<T: HttpTransport> ThreadedHttpTransportSpawner<T> {
-    /// Wrap a cloneable [`HttpTransport`] for concurrent background execution,
-    /// snapshotting its configured timeout ceiling outside any execution mutex.
-    #[inline]
-    #[must_use]
-    pub fn new(transport: T) -> Self {
-        let cached_max_timeout_secs = transport.max_timeout_secs();
-        Self { transport, cached_max_timeout_secs }
-    }
 }
 
 impl<T> ThreadedHttpTransportSpawner<T> {
+    /// Wrap a cloneable [`HttpTransport`] for concurrent background execution.
+    #[inline]
+    #[must_use]
+    pub const fn new(transport: T) -> Self {
+        Self { transport }
+    }
+
     /// Borrow the underlying [`HttpTransport`].
     #[inline]
     #[must_use]
@@ -1655,7 +1729,7 @@ impl<T: HttpTransport + Clone + Send + 'static> HttpTransportSpawner
     type Handle = ThreadedHttpHandle;
 
     fn max_timeout_secs(&self) -> Option<TimeoutSecs> {
-        self.transport.max_timeout_secs().or(self.cached_max_timeout_secs)
+        self.transport.max_timeout_secs()
     }
 
     fn spawn_post_json(&mut self, request: &HttpRequest) -> Result<Self::Handle, TransportError> {
@@ -4153,6 +4227,76 @@ mod tests {
             }
         }
     }
+
+    mod shared_http_transport {
+        use super::super::SharedHttpTransport;
+        use super::*;
+
+        struct CappedFakeTransport {
+            ceiling: Option<TimeoutSecs>,
+            inner: FakeHttpTransport,
+        }
+
+        impl HttpTransport for CappedFakeTransport {
+            fn max_timeout_secs(&self) -> Option<TimeoutSecs> {
+                self.ceiling
+            }
+
+            fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+                self.inner.post_json(request)
+            }
+        }
+
+        mod new {
+            use super::*;
+
+            #[test]
+            fn preserves_ceiling_lock_free_while_mutex_is_held() {
+                let ceiling = TimeoutSecs::const_new::<2>();
+                let shared = SharedHttpTransport::new(CappedFakeTransport {
+                    ceiling: Some(ceiling),
+                    inner: FakeHttpTransport::new(),
+                });
+                let clone = shared.clone();
+                let guard = shared.lock();
+                assert!(guard.is_ok());
+                assert_eq!(clone.max_timeout_secs(), Some(ceiling));
+                drop(guard);
+                assert_eq!(clone.max_timeout_secs(), Some(ceiling));
+            }
+        }
+
+        mod http_transport {
+            use super::*;
+
+            #[test]
+            fn delegates_all_post_methods_through_shared_mutex() {
+                let checked = sample_request(Vec::new(), r#"{"shared":true}"#).map(|req| {
+                    let mut fake = FakeHttpTransport::new();
+                    for idx in 0..5 {
+                        fake.push_json_ok(format!(r#"{{"idx":{idx}}}"#));
+                    }
+                    let mut shared = SharedHttpTransport::new(CappedFakeTransport {
+                        ceiling: Some(TimeoutSecs::const_new::<4>()),
+                        inner: fake,
+                    });
+                    let flag = AtomicBool::new(false);
+                    assert_eq!(shared.max_timeout_secs(), Some(TimeoutSecs::const_new::<4>()));
+                    assert!(shared.post_json(&req).is_ok());
+                    assert!(shared.post_json_with_budget(&req, 500).is_ok());
+                    assert!(shared.post_json_cancellable(&req, &flag).is_ok());
+                    assert!(shared.post_json_cancellable_with_budget(&req, 500, &flag).is_ok());
+                    assert!(
+                        shared.post_json_with_stop_handle(&req, Some(500), Some(&flag)).is_ok()
+                    );
+                    if let Ok(guard) = shared.lock() {
+                        assert_eq!(guard.inner.recorded().len(), 5);
+                    }
+                });
+                assert_eq!(checked, Some(()));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4434,6 +4578,44 @@ mod proptests {
                     );
                     prop_assert_eq!(failure.error, err);
                     prop_assert!(failure.unconfirmed_stop.is_some());
+                }
+            }
+        }
+    }
+
+    mod shared_http_transport {
+        use super::super::SharedHttpTransport;
+        use super::*;
+
+        struct PropCappedTransport(Option<TimeoutSecs>);
+
+        impl HttpTransport for PropCappedTransport {
+            fn max_timeout_secs(&self) -> Option<TimeoutSecs> {
+                self.0
+            }
+
+            fn post_json(
+                &mut self,
+                _request: &HttpRequest,
+            ) -> Result<HttpResponse, TransportError> {
+                Err(TransportError::NoScriptedResponse)
+            }
+        }
+
+        mod new {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn ceiling_matches_while_mutex_held_or_released(raw in prop::option::of(1u16..=600)) {
+                    let ceiling = raw.and_then(|v| TimeoutSecs::try_new(v).ok());
+                    let shared = SharedHttpTransport::new(PropCappedTransport(ceiling));
+                    let clone = shared.clone();
+                    let guard = shared.lock();
+                    prop_assert!(guard.is_ok());
+                    prop_assert_eq!(clone.max_timeout_secs(), ceiling);
+                    drop(guard);
+                    prop_assert_eq!(clone.max_timeout_secs(), ceiling);
                 }
             }
         }

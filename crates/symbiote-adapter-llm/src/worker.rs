@@ -3070,49 +3070,46 @@ mod tests {
             assert_eq!(checked, Some(()));
         }
 
+        struct CappedBlockingTransport {
+            ceiling: TimeoutSecs,
+            gate: Option<(std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>)>,
+        }
+
+        impl HttpTransport for CappedBlockingTransport {
+            fn max_timeout_secs(&self) -> Option<TimeoutSecs> {
+                Some(self.ceiling)
+            }
+
+            fn post_json(&mut self, _req: &HttpRequest) -> Result<HttpResponse, TransportError> {
+                if let Some((entered_tx, release_rx)) = self.gate.take() {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                }
+                Ok(HttpResponse {
+                    status_code: HttpStatusCode::OK,
+                    body: json!({
+                        "id": "resp_nonblocking",
+                        "status": "completed",
+                        "output": [{
+                            "type": "message",
+                            "content": [{
+                                "type": "output_text",
+                                "text": r#"{"outcome":1,"context_delta":["done"]}"#
+                            }]
+                        }]
+                    })
+                    .to_string(),
+                })
+            }
+        }
+
         #[test]
         fn next_job_deadline_does_not_block_while_shared_transport_mutex_is_held() {
             use std::sync::mpsc;
 
             use symbiote_runtime::{EpochMillis, JobDeadlineTarget};
 
-            use crate::transport::ThreadedHttpTransportSpawner;
-
-            struct CappedBlockingTransport {
-                ceiling: TimeoutSecs,
-                gate: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
-            }
-
-            impl HttpTransport for CappedBlockingTransport {
-                fn max_timeout_secs(&self) -> Option<TimeoutSecs> {
-                    Some(self.ceiling)
-                }
-
-                fn post_json(
-                    &mut self,
-                    _req: &HttpRequest,
-                ) -> Result<HttpResponse, TransportError> {
-                    if let Some((entered_tx, release_rx)) = self.gate.take() {
-                        let _ = entered_tx.send(());
-                        let _ = release_rx.recv();
-                    }
-                    Ok(HttpResponse {
-                        status_code: HttpStatusCode::OK,
-                        body: json!({
-                            "id": "resp_nonblocking",
-                            "status": "completed",
-                            "output": [{
-                                "type": "message",
-                                "content": [{
-                                    "type": "output_text",
-                                    "text": r#"{"outcome":1,"context_delta":["done"]}"#
-                                }]
-                            }]
-                        })
-                        .to_string(),
-                    })
-                }
-            }
+            use crate::transport::{SharedHttpTransport, ThreadedHttpTransportSpawner};
 
             let checked = sample_config(false)
                 .zip(TimeoutSecs::try_new(4).ok())
@@ -3122,14 +3119,20 @@ mod tests {
                     let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
                     let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
                     let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
-                    let shared = Arc::new(Mutex::new(CappedBlockingTransport {
+                    let shared = SharedHttpTransport::new(CappedBlockingTransport {
                         ceiling,
                         gate: Some((entered_tx, release_rx)),
-                    }));
-                    let spawner = ThreadedHttpTransportSpawner::new(Arc::clone(&shared));
+                    });
+                    let spawner = ThreadedHttpTransportSpawner::new(shared.clone());
                     let mut port = ConcurrentOpenResponsesWorkerPort::with_clock(
-                        cfg.with_timeout_secs(cfg_timeout),
+                        cfg.clone().with_timeout_secs(cfg_timeout),
                         spawner,
+                        Arc::clone(&clock),
+                        Vec::new(),
+                    );
+                    let sync_port = OpenResponsesWorkerPort::with_clock(
+                        cfg.with_timeout_secs(cfg_timeout),
+                        shared.clone(),
                         Arc::clone(&clock),
                         Vec::new(),
                     );
@@ -3143,18 +3146,19 @@ mod tests {
                     assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_a }));
                     assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
 
-                    // While Job A holds the execution mutex, try_lock returns None without
-                    // blocking and next_job_deadline preserves the 4s transport ceiling.
-                    assert_eq!(shared.max_timeout_secs(), None);
+                    // While Job A holds the execution mutex, ceiling remains identical lock-free
+                    // on the transport, sync worker, concurrent worker, and newly built spawners.
                     let target_b = JobDeadlineTarget {
                         scope: ROOT_SCOPE_ID,
                         transition: TransitionId::const_new::<2>(),
                         capability: CapabilityId::const_new::<2>(),
                     };
-                    assert_eq!(
-                        port.next_job_deadline(target_b),
-                        Some(origin.saturating_add_millis(4_000))
-                    );
+                    let expected_deadline = Some(origin.saturating_add_millis(4_000));
+                    assert_eq!(shared.max_timeout_secs(), Some(ceiling));
+                    assert_eq!(sync_port.next_job_deadline(target_b), expected_deadline);
+                    assert_eq!(port.next_job_deadline(target_b), expected_deadline);
+                    let contended_spawner = ThreadedHttpTransportSpawner::new(shared.clone());
+                    assert_eq!(contended_spawner.max_timeout_secs(), Some(ceiling));
                     assert_eq!(
                         port.dispatch(make_job(job_b, CapabilityId::const_new::<2>(), vec![])),
                         Ok(())
@@ -3173,6 +3177,8 @@ mod tests {
                         }
                     }
                     assert_eq!(port.in_flight_count(), 0);
+                    assert_eq!(shared.max_timeout_secs(), Some(ceiling));
+                    assert_eq!(sync_port.next_job_deadline(target_b), expected_deadline);
                 });
             assert_eq!(checked, Some(()));
         }
