@@ -1,7 +1,9 @@
-Feature: Symbiote thin composition root CLI binary
+Feature: Symbiote composition root and CLI/session policy binary
   The apps/symbiote package composes symbiote-runtime, symbiote-sim,
-  symbiote-atlas, symbiote-adapter-cli, and symbiote-adapter-llm into a thin
-  CLI binary with fail-closed argument parsing and zero domain logic.
+  symbiote-atlas, symbiote-plan, symbiote-adapter-cli, and symbiote-adapter-llm
+  into the CLI binary with fail-closed argument parsing, plan-runner budget and
+  publication policy, offline operator reconciliation, and read-only session
+  inspection.
 
   Rule: The demo subcommand executes the clean hierarchical Splice simulation
 
