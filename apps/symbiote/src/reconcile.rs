@@ -780,582 +780,599 @@ mod tests {
         Some(())
     }
 
-    #[test]
-    fn reconciles_single_job_and_all_jobs_and_rejects_unreconcilable_without_mutation() {
-        let checked = (|| -> Option<()> {
-            let tmp = TempReconcileDir::new("single-and-all").ok()?;
-            let state_dir = tmp.state_dir()?;
-            seed_two_in_doubt_jobs(&state_dir)?;
-            let j1 = JobId::const_new::<1>();
+    mod reconcile_session_jobs {
+        use super::*;
 
-            assert_eq!(
-                inspect_session_status(&state_dir).ok()?.disposition,
-                StatusDisposition::InDoubt
-            );
+        #[test]
+        fn reconciles_single_job_and_all_jobs_and_rejects_unreconcilable_without_mutation() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempReconcileDir::new("single-and-all").ok()?;
+                let state_dir = tmp.state_dir()?;
+                seed_two_in_doubt_jobs(&state_dir)?;
+                let j1 = JobId::const_new::<1>();
 
-            // Refusing reconcile on already-succeeded job 1 leaves state_dir byte-for-byte unchanged.
-            let before_refusal = snapshot_dir(&tmp.path)?;
-            let ev = ReconcileEvidence::from_str("verified worker exited").ok()?;
-            let bad_job = reconcile_session_jobs(&ReconcileOptions {
-                state_dir: state_dir.clone(),
-                target: ReconcileTarget::Job(j1),
-                evidence: ev.clone(),
-                format: OutputFormat::Json,
-            });
-            assert!(matches!(bad_job, Err(AppError::InvalidConfig { field: "job", .. })));
-            assert_eq!(snapshot_dir(&tmp.path)?, before_refusal);
+                assert_eq!(
+                    inspect_session_status(&state_dir).ok()?.disposition,
+                    StatusDisposition::InDoubt
+                );
 
-            // Reconcile only job 2: replacement job queued, job 3 still InDoubt.
-            let one = reconcile_session_jobs(&ReconcileOptions {
-                state_dir: state_dir.clone(),
-                target: ReconcileTarget::Job(JobId::const_new::<2>()),
-                evidence: ev.clone(),
-                format: OutputFormat::Json,
-            })
-            .ok()?;
-            assert_eq!(one.reconciled_jobs.len(), 1);
-            assert_eq!(one.reconciled_jobs[0].original_job, JobId::const_new::<2>());
-            assert_eq!(one.remaining_in_doubt.into_inner(), 1);
+                // Refusing reconcile on already-succeeded job 1 leaves state_dir byte-for-byte unchanged.
+                let before_refusal = snapshot_dir(&tmp.path)?;
+                let ev = ReconcileEvidence::from_str("verified worker exited").ok()?;
+                let bad_job = reconcile_session_jobs(&ReconcileOptions {
+                    state_dir: state_dir.clone(),
+                    target: ReconcileTarget::Job(j1),
+                    evidence: ev.clone(),
+                    format: OutputFormat::Json,
+                });
+                assert!(matches!(bad_job, Err(AppError::InvalidConfig { field: "job", .. })));
+                assert_eq!(snapshot_dir(&tmp.path)?, before_refusal);
 
-            // Reconcile --all clears remaining job 3.
-            let rest = reconcile_session_jobs(&ReconcileOptions {
-                state_dir: state_dir.clone(),
-                target: ReconcileTarget::All,
-                evidence: ev.clone(),
-                format: OutputFormat::Text,
-            })
-            .ok()?;
-            assert_eq!(rest.reconciled_jobs.len(), 1);
-            assert_eq!(rest.reconciled_jobs[0].original_job, JobId::const_new::<3>());
-            assert_eq!(rest.remaining_in_doubt.into_inner(), 0);
-            assert_eq!(rest.disposition, StatusDisposition::Active);
+                // Reconcile only job 2: replacement job queued, job 3 still InDoubt.
+                let one = reconcile_session_jobs(&ReconcileOptions {
+                    state_dir: state_dir.clone(),
+                    target: ReconcileTarget::Job(JobId::const_new::<2>()),
+                    evidence: ev.clone(),
+                    format: OutputFormat::Json,
+                })
+                .ok()?;
+                assert_eq!(one.reconciled_jobs.len(), 1);
+                assert_eq!(one.reconciled_jobs[0].original_job, JobId::const_new::<2>());
+                assert_eq!(one.remaining_in_doubt.into_inner(), 1);
 
-            // Calling --all again with zero in-doubt jobs fails closed without mutating files.
-            let after_all = snapshot_dir(&tmp.path)?;
-            assert!(matches!(
-                reconcile_session_jobs(&ReconcileOptions {
-                    state_dir,
+                // Reconcile --all clears remaining job 3.
+                let rest = reconcile_session_jobs(&ReconcileOptions {
+                    state_dir: state_dir.clone(),
                     target: ReconcileTarget::All,
                     evidence: ev.clone(),
                     format: OutputFormat::Text,
-                }),
-                Err(AppError::InvalidConfig { field: "state_dir", .. })
-            ));
-            assert_eq!(snapshot_dir(&tmp.path)?, after_all);
+                })
+                .ok()?;
+                assert_eq!(rest.reconciled_jobs.len(), 1);
+                assert_eq!(rest.reconciled_jobs[0].original_job, JobId::const_new::<3>());
+                assert_eq!(rest.remaining_in_doubt.into_inner(), 0);
+                assert_eq!(rest.disposition, StatusDisposition::Active);
 
-            // Witness derivation is deterministic and non-zero; list bounds enforced.
-            let w1 = derive_retry_witness_id(SessionId::const_new::<1>(), j1, &ev);
-            let w2 = derive_retry_witness_id(SessionId::const_new::<1>(), j1, &ev);
-            assert_eq!(w1, w2);
-            let dead = ReconcileEvidence::from_str("dead").ok()?;
-            let exited = ReconcileEvidence::from_str("process exited").ok()?;
-            let w_dead = derive_retry_witness_id(SessionId::const_new::<1>(), j1, &dead);
-            let w_exited = derive_retry_witness_id(SessionId::const_new::<1>(), j1, &exited);
-            assert_ne!(w_dead, symbiote_kernel::RetryWitnessId::const_new::<1>());
-            assert_ne!(w_exited, symbiote_kernel::RetryWitnessId::const_new::<1>());
-            assert_ne!(w_dead, w_exited);
-            assert!(ReconciledJobList::try_new(Vec::new()).is_ok());
-            let mut rw = ReconcileWorker::default();
-            assert!(rw.poll_report().is_none());
-            Some(())
-        })();
-        assert_eq!(checked, Some(()));
-    }
+                // Calling --all again with zero in-doubt jobs fails closed without mutating files.
+                let after_all = snapshot_dir(&tmp.path)?;
+                assert!(matches!(
+                    reconcile_session_jobs(&ReconcileOptions {
+                        state_dir,
+                        target: ReconcileTarget::All,
+                        evidence: ev.clone(),
+                        format: OutputFormat::Text,
+                    }),
+                    Err(AppError::InvalidConfig { field: "state_dir", .. })
+                ));
+                assert_eq!(snapshot_dir(&tmp.path)?, after_all);
 
-    #[test]
-    fn reconcile_requires_matching_witness_kind_and_current_in_doubt_transition() {
-        let checked = (|| -> Option<()> {
-            let tmp = TempReconcileDir::new("evidence-matching").ok()?;
-            let state_dir = tmp.state_dir()?;
-            seed_two_in_doubt_jobs(&state_dir)?;
-            let j2 = JobId::const_new::<2>();
-            let j3 = JobId::const_new::<3>();
-            let session_id = SessionId::const_new::<1>();
+                // Witness derivation is deterministic and non-zero; list bounds enforced.
+                let w1 = derive_retry_witness_id(SessionId::const_new::<1>(), j1, &ev);
+                let w2 = derive_retry_witness_id(SessionId::const_new::<1>(), j1, &ev);
+                assert_eq!(w1, w2);
+                let dead = ReconcileEvidence::from_str("dead").ok()?;
+                let exited = ReconcileEvidence::from_str("process exited").ok()?;
+                let w_dead = derive_retry_witness_id(SessionId::const_new::<1>(), j1, &dead);
+                let w_exited = derive_retry_witness_id(SessionId::const_new::<1>(), j1, &exited);
+                assert_ne!(w_dead, symbiote_kernel::RetryWitnessId::const_new::<1>());
+                assert_ne!(w_exited, symbiote_kernel::RetryWitnessId::const_new::<1>());
+                assert_ne!(w_dead, w_exited);
+                assert!(ReconciledJobList::try_new(Vec::new()).is_ok());
+                let mut rw = ReconcileWorker::default();
+                assert!(rw.poll_report().is_none());
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
 
-            let ev_a = ReconcileEvidence::from_str("operator evidence A").ok()?;
-            let ev_b = ReconcileEvidence::from_str("operator evidence B").ok()?;
-            let witness_a = derive_retry_witness_id(session_id, j2, &ev_a);
-            let witness_b = derive_retry_witness_id(session_id, j2, &ev_b);
-            let witness_j3 = derive_retry_witness_id(session_id, j3, &ev_b);
+        #[test]
+        fn reconcile_requires_matching_witness_kind_and_current_in_doubt_transition() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempReconcileDir::new("evidence-matching").ok()?;
+                let state_dir = tmp.state_dir()?;
+                seed_two_in_doubt_jobs(&state_dir)?;
+                let j2 = JobId::const_new::<2>();
+                let j3 = JobId::const_new::<3>();
+                let session_id = SessionId::const_new::<1>();
 
-            // Seed stale explicit-policy evidence A and wrong-kind typed-semantics evidence B on j2,
-            // plus an earlier-transition evidence B on j3 that later reconciles back to Running.
-            let persistence = SessionPersistence::open(state_dir.as_str()).ok()?;
-            let store = persistence.open_event_log().ok()?;
-            let (ctx_log, ctxs) = persistence.open_context_log::<String>().ok()?;
-            let mut coord = Coordinator::recover_with_context_sink(
-                store,
-                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
-                ScriptedWorker::default(),
-                DeterministicEnv::new(),
-                SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
-                ctxs,
-                ctx_log,
-            )
-            .ok()?;
-            let stale_a_id = coord
-                .record_retry_evidence(
-                    j2,
-                    symbiote_kernel::RetrySafetyEvidence::explicit_policy(witness_a),
+                let ev_a = ReconcileEvidence::from_str("operator evidence A").ok()?;
+                let ev_b = ReconcileEvidence::from_str("operator evidence B").ok()?;
+                let witness_a = derive_retry_witness_id(session_id, j2, &ev_a);
+                let witness_b = derive_retry_witness_id(session_id, j2, &ev_b);
+                let witness_j3 = derive_retry_witness_id(session_id, j3, &ev_b);
+
+                // Seed stale explicit-policy evidence A and wrong-kind typed-semantics evidence B on j2,
+                // plus an earlier-transition evidence B on j3 that later reconciles back to Running.
+                let persistence = SessionPersistence::open(state_dir.as_str()).ok()?;
+                let store = persistence.open_event_log().ok()?;
+                let (ctx_log, ctxs) = persistence.open_context_log::<String>().ok()?;
+                let mut coord = Coordinator::recover_with_context_sink(
+                    store,
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    ScriptedWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    ctxs,
+                    ctx_log,
                 )
-                .ok()?
-                .id();
-            let wrong_kind_id = coord
-                .record_retry_evidence(
-                    j2,
-                    symbiote_kernel::RetrySafetyEvidence::typed_semantics(witness_b),
-                )
-                .ok()?
-                .id();
-            let old_j3_ev_id = coord
-                .record_retry_evidence(
-                    j3,
-                    symbiote_kernel::RetrySafetyEvidence::explicit_policy(witness_j3),
-                )
-                .ok()?
-                .id();
-            coord
-                .worker_mut()
-                .reports
-                .push_back(symbiote_runtime::WorkerReport::Reconciled { job: j3 });
-            drop(coord.tick().ok()?);
-            assert_eq!(coord.view().job(j3)?.phase, symbiote_kernel::JobPhase::Running);
-            drop(coord);
+                .ok()?;
+                let stale_a_id = coord
+                    .record_retry_evidence(
+                        j2,
+                        symbiote_kernel::RetrySafetyEvidence::explicit_policy(witness_a),
+                    )
+                    .ok()?
+                    .id();
+                let wrong_kind_id = coord
+                    .record_retry_evidence(
+                        j2,
+                        symbiote_kernel::RetrySafetyEvidence::typed_semantics(witness_b),
+                    )
+                    .ok()?
+                    .id();
+                let old_j3_ev_id = coord
+                    .record_retry_evidence(
+                        j3,
+                        symbiote_kernel::RetrySafetyEvidence::explicit_policy(witness_j3),
+                    )
+                    .ok()?
+                    .id();
+                coord
+                    .worker_mut()
+                    .reports
+                    .push_back(symbiote_runtime::WorkerReport::Reconciled { job: j3 });
+                drop(coord.tick().ok()?);
+                assert_eq!(coord.view().job(j3)?.phase, symbiote_kernel::JobPhase::Running);
+                drop(coord);
 
-            // Reconciling j2 with evidence B must record fresh explicit_policy(witness_b),
-            // ignoring stale_a_id and wrong_kind_id!
-            let rec_j2 = reconcile_session_jobs(&ReconcileOptions {
-                state_dir: state_dir.clone(),
-                target: ReconcileTarget::Job(j2),
-                evidence: ev_b.clone(),
-                format: OutputFormat::Json,
-            })
-            .ok()?;
-            assert_eq!(rec_j2.reconciled_jobs.len(), 1);
-            let ReconcileResolution::Retried { evidence_event: used_j2_ev, .. } =
-                rec_j2.reconciled_jobs[0].resolution
-            else {
-                return None;
-            };
-            assert_ne!(used_j2_ev, stale_a_id);
-            assert_ne!(used_j2_ev, wrong_kind_id);
-
-            // Reconciling j3 (which returned to Running after old_j3_ev_id) must record fresh
-            // evidence linked to the NEW JobInDoubt transition instead of reusing old_j3_ev_id!
-            let rec_j3 = reconcile_session_jobs(&ReconcileOptions {
-                state_dir: state_dir.clone(),
-                target: ReconcileTarget::Job(j3),
-                evidence: ev_b,
-                format: OutputFormat::Json,
-            })
-            .ok()?;
-            assert_eq!(rec_j3.reconciled_jobs.len(), 1);
-            let ReconcileResolution::Retried { evidence_event: used_j3_ev, .. } =
-                rec_j3.reconciled_jobs[0].resolution
-            else {
-                return None;
-            };
-            assert_ne!(used_j3_ev, old_j3_ev_id);
-            Some(())
-        })();
-        assert_eq!(checked, Some(()));
-    }
-
-    #[test]
-    fn reconcile_rejects_exhausted_retry_evidence_cap_without_mutating_state_dir() {
-        let checked = (|| -> Option<()> {
-            let tmp = TempReconcileDir::new("evidence-cap").ok()?;
-            let state_dir = tmp.state_dir()?;
-            seed_two_in_doubt_jobs(&state_dir)?;
-            let j2 = JobId::const_new::<2>();
-
-            let persistence = SessionPersistence::open(state_dir.as_str()).ok()?;
-            let store = persistence.open_event_log().ok()?;
-            let (ctx_log, ctxs) = persistence.open_context_log::<String>().ok()?;
-            let mut coord = Coordinator::recover_with_context_sink(
-                store,
-                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
-                ScriptedWorker::default(),
-                DeterministicEnv::new(),
-                SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
-                ctxs,
-                ctx_log,
-            )
-            .ok()?;
-            for idx in 1..=u64::try_from(symbiote_kernel::MAX_RETRY_EVIDENCE_PER_JOB).ok()? {
-                let w = symbiote_kernel::RetryWitnessId::try_new(idx).ok()?;
-                drop(
-                    coord
-                        .record_retry_evidence(
-                            j2,
-                            symbiote_kernel::RetrySafetyEvidence::typed_semantics(w),
-                        )
-                        .ok()?,
-                );
-            }
-            drop(coord);
-
-            let before = snapshot_dir(&tmp.path)?;
-            let ev = ReconcileEvidence::from_str("fresh non-matching evidence").ok()?;
-            let res = reconcile_session_jobs(&ReconcileOptions {
-                state_dir,
-                target: ReconcileTarget::All,
-                evidence: ev,
-                format: OutputFormat::Json,
-            });
-            assert!(matches!(
-                res,
-                Err(AppError::Runtime(symbiote_runtime::RuntimeError::Kernel(
-                    symbiote_kernel::KernelError::RetryEvidenceLimitExceeded { job, .. }
-                ))) if job == j2
-            ));
-            assert_eq!(snapshot_dir(&tmp.path)?, before);
-            Some(())
-        })();
-        assert_eq!(checked, Some(()));
-    }
-
-    #[test]
-    fn reconcile_prechecks_event_log_capacity_before_mutating_state_dir() {
-        let checked = (|| -> Option<()> {
-            let tmp = TempReconcileDir::new("capacity-precheck").ok()?;
-            let state_dir = tmp.state_dir()?;
-            seed_two_in_doubt_jobs(&state_dir)?;
-            let j2 = JobId::const_new::<2>();
-            let current_len = inspect_session_status(&state_dir).ok()?.accepted_events.into_inner();
-            let ev = ReconcileEvidence::from_str("verified worker exited").ok()?;
-            let before = snapshot_dir(&tmp.path)?;
-
-            // 1. Single InDoubt job requires 2 events (evidence + retry): 1 remaining slot must fail unchanged.
-            let single_res = super::reconcile_session_jobs_with_max_events(
-                &ReconcileOptions {
+                // Reconciling j2 with evidence B must record fresh explicit_policy(witness_b),
+                // ignoring stale_a_id and wrong_kind_id!
+                let rec_j2 = reconcile_session_jobs(&ReconcileOptions {
                     state_dir: state_dir.clone(),
                     target: ReconcileTarget::Job(j2),
-                    evidence: ev.clone(),
+                    evidence: ev_b.clone(),
                     format: OutputFormat::Json,
-                },
-                current_len + 1,
-            );
-            assert!(matches!(
-                single_res,
-                Err(AppError::Runtime(symbiote_runtime::RuntimeError::EventLogCapacityExceeded))
-            ));
-            assert_eq!(snapshot_dir(&tmp.path)?, before);
+                })
+                .ok()?;
+                assert_eq!(rec_j2.reconciled_jobs.len(), 1);
+                let ReconcileResolution::Retried { evidence_event: used_j2_ev, .. } =
+                    rec_j2.reconciled_jobs[0].resolution
+                else {
+                    return None;
+                };
+                assert_ne!(used_j2_ev, stale_a_id);
+                assert_ne!(used_j2_ev, wrong_kind_id);
 
-            // 2. `--all` over 2 InDoubt jobs requires 4 events: 3 remaining slots must fail unchanged.
-            let all_res = super::reconcile_session_jobs_with_max_events(
-                &ReconcileOptions {
+                // Reconciling j3 (which returned to Running after old_j3_ev_id) must record fresh
+                // evidence linked to the NEW JobInDoubt transition instead of reusing old_j3_ev_id!
+                let rec_j3 = reconcile_session_jobs(&ReconcileOptions {
                     state_dir: state_dir.clone(),
-                    target: ReconcileTarget::All,
-                    evidence: ev.clone(),
+                    target: ReconcileTarget::Job(j3),
+                    evidence: ev_b,
                     format: OutputFormat::Json,
-                },
-                current_len + 3,
-            );
-            assert!(matches!(
-                all_res,
-                Err(AppError::Runtime(symbiote_runtime::RuntimeError::EventLogCapacityExceeded))
-            ));
-            assert_eq!(snapshot_dir(&tmp.path)?, before);
+                })
+                .ok()?;
+                assert_eq!(rec_j3.reconciled_jobs.len(), 1);
+                let ReconcileResolution::Retried { evidence_event: used_j3_ev, .. } =
+                    rec_j3.reconciled_jobs[0].resolution
+                else {
+                    return None;
+                };
+                assert_ne!(used_j3_ev, old_j3_ev_id);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
 
-            // 3. Exact required headroom (4 remaining slots) succeeds cleanly.
-            let exact = super::reconcile_session_jobs_with_max_events(
-                &ReconcileOptions {
+        #[test]
+        fn reconcile_rejects_exhausted_retry_evidence_cap_without_mutating_state_dir() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempReconcileDir::new("evidence-cap").ok()?;
+                let state_dir = tmp.state_dir()?;
+                seed_two_in_doubt_jobs(&state_dir)?;
+                let j2 = JobId::const_new::<2>();
+
+                let persistence = SessionPersistence::open(state_dir.as_str()).ok()?;
+                let store = persistence.open_event_log().ok()?;
+                let (ctx_log, ctxs) = persistence.open_context_log::<String>().ok()?;
+                let mut coord = Coordinator::recover_with_context_sink(
+                    store,
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    ScriptedWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    ctxs,
+                    ctx_log,
+                )
+                .ok()?;
+                for idx in 1..=u64::try_from(symbiote_kernel::MAX_RETRY_EVIDENCE_PER_JOB).ok()? {
+                    let w = symbiote_kernel::RetryWitnessId::try_new(idx).ok()?;
+                    drop(
+                        coord
+                            .record_retry_evidence(
+                                j2,
+                                symbiote_kernel::RetrySafetyEvidence::typed_semantics(w),
+                            )
+                            .ok()?,
+                    );
+                }
+                drop(coord);
+
+                let before = snapshot_dir(&tmp.path)?;
+                let ev = ReconcileEvidence::from_str("fresh non-matching evidence").ok()?;
+                let res = reconcile_session_jobs(&ReconcileOptions {
                     state_dir,
                     target: ReconcileTarget::All,
                     evidence: ev,
                     format: OutputFormat::Json,
-                },
-                current_len + 4,
-            )
-            .ok()?;
-            assert_eq!(exact.reconciled_jobs.len(), 2);
-            assert_eq!(exact.remaining_in_doubt.into_inner(), 0);
-            Some(())
-        })();
-        assert_eq!(checked, Some(()));
-    }
+                });
+                assert!(matches!(
+                    res,
+                    Err(AppError::Runtime(symbiote_runtime::RuntimeError::Kernel(
+                        symbiote_kernel::KernelError::RetryEvidenceLimitExceeded { job, .. }
+                    ))) if job == j2
+                ));
+                assert_eq!(snapshot_dir(&tmp.path)?, before);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
 
-    #[test]
-    fn reconcile_resolves_cancel_requested_in_doubt_and_running_jobs_via_cancelled() {
-        let checked = (|| -> Option<()> {
-            let tmp = TempReconcileDir::new("cancel-requested").ok()?;
-            let state_dir = tmp.state_dir()?;
-            seed_two_in_doubt_jobs(&state_dir)?;
-            let j2 = JobId::const_new::<2>();
-            let j3 = JobId::const_new::<3>();
+        #[test]
+        fn reconcile_prechecks_event_log_capacity_before_mutating_state_dir() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempReconcileDir::new("capacity-precheck").ok()?;
+                let state_dir = tmp.state_dir()?;
+                seed_two_in_doubt_jobs(&state_dir)?;
+                let j2 = JobId::const_new::<2>();
+                let current_len =
+                    inspect_session_status(&state_dir).ok()?.accepted_events.into_inner();
+                let ev = ReconcileEvidence::from_str("verified worker exited").ok()?;
+                let before = snapshot_dir(&tmp.path)?;
 
-            // Leave j2 as (InDoubt, cancel_requested=true) and bring j3 back to (Running, cancel_requested=true).
-            let persistence = SessionPersistence::open(state_dir.as_str()).ok()?;
-            let store = persistence.open_event_log().ok()?;
-            let (ctx_log, ctxs) = persistence.open_context_log::<String>().ok()?;
-            let mut coord = Coordinator::recover_with_context_sink(
-                store,
-                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
-                ScriptedWorker::default(),
-                DeterministicEnv::new(),
-                SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
-                ctxs,
-                ctx_log,
-            )
-            .ok()?;
-            coord
-                .worker_mut()
-                .reports
-                .push_back(symbiote_runtime::WorkerReport::Reconciled { job: j2 });
-            coord
-                .worker_mut()
-                .reports
-                .push_back(symbiote_runtime::WorkerReport::Reconciled { job: j3 });
-            drop(coord.tick().ok()?);
-            drop(coord.tick().ok()?);
-            drop(coord.request_cancel(j2).ok()?);
-            drop(coord.mark_in_doubt(j2).ok()?);
-            drop(coord.request_cancel(j3).ok()?);
-            assert_eq!(coord.view().job(j2)?.phase, symbiote_kernel::JobPhase::InDoubt);
-            assert_eq!(coord.view().job(j3)?.phase, symbiote_kernel::JobPhase::Running);
-            drop(coord);
+                // 1. Single InDoubt job requires 2 events (evidence + retry): 1 remaining slot must fail unchanged.
+                let single_res = super::super::reconcile_session_jobs_with_max_events(
+                    &ReconcileOptions {
+                        state_dir: state_dir.clone(),
+                        target: ReconcileTarget::Job(j2),
+                        evidence: ev.clone(),
+                        format: OutputFormat::Json,
+                    },
+                    current_len + 1,
+                );
+                assert!(matches!(
+                    single_res,
+                    Err(AppError::Runtime(
+                        symbiote_runtime::RuntimeError::EventLogCapacityExceeded
+                    ))
+                ));
+                assert_eq!(snapshot_dir(&tmp.path)?, before);
 
-            let ev = ReconcileEvidence::from_str("verified cancelled worker exited").ok()?;
-            let current_len = inspect_session_status(&state_dir).ok()?.accepted_events.into_inner();
-            let before = snapshot_dir(&tmp.path)?;
+                // 2. `--all` over 2 InDoubt jobs requires 4 events: 3 remaining slots must fail unchanged.
+                let all_res = super::super::reconcile_session_jobs_with_max_events(
+                    &ReconcileOptions {
+                        state_dir: state_dir.clone(),
+                        target: ReconcileTarget::All,
+                        evidence: ev.clone(),
+                        format: OutputFormat::Json,
+                    },
+                    current_len + 3,
+                );
+                assert!(matches!(
+                    all_res,
+                    Err(AppError::Runtime(
+                        symbiote_runtime::RuntimeError::EventLogCapacityExceeded
+                    ))
+                ));
+                assert_eq!(snapshot_dir(&tmp.path)?, before);
 
-            // Total needed for --all: j2 needs 1 (JobCancelled), j3 needs 2 (JobInDoubt + JobCancelled) = 3.
-            // With only 2 slots left, refused call must leave state_dir byte-for-byte unchanged!
-            let tight = super::reconcile_session_jobs_with_max_events(
-                &ReconcileOptions {
+                // 3. Exact required headroom (4 remaining slots) succeeds cleanly.
+                let exact = super::super::reconcile_session_jobs_with_max_events(
+                    &ReconcileOptions {
+                        state_dir,
+                        target: ReconcileTarget::All,
+                        evidence: ev,
+                        format: OutputFormat::Json,
+                    },
+                    current_len + 4,
+                )
+                .ok()?;
+                assert_eq!(exact.reconciled_jobs.len(), 2);
+                assert_eq!(exact.remaining_in_doubt.into_inner(), 0);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn reconcile_resolves_cancel_requested_in_doubt_and_running_jobs_via_cancelled() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempReconcileDir::new("cancel-requested").ok()?;
+                let state_dir = tmp.state_dir()?;
+                seed_two_in_doubt_jobs(&state_dir)?;
+                let j2 = JobId::const_new::<2>();
+                let j3 = JobId::const_new::<3>();
+
+                // Leave j2 as (InDoubt, cancel_requested=true) and bring j3 back to (Running, cancel_requested=true).
+                let persistence = SessionPersistence::open(state_dir.as_str()).ok()?;
+                let store = persistence.open_event_log().ok()?;
+                let (ctx_log, ctxs) = persistence.open_context_log::<String>().ok()?;
+                let mut coord = Coordinator::recover_with_context_sink(
+                    store,
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    ScriptedWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    ctxs,
+                    ctx_log,
+                )
+                .ok()?;
+                coord
+                    .worker_mut()
+                    .reports
+                    .push_back(symbiote_runtime::WorkerReport::Reconciled { job: j2 });
+                coord
+                    .worker_mut()
+                    .reports
+                    .push_back(symbiote_runtime::WorkerReport::Reconciled { job: j3 });
+                drop(coord.tick().ok()?);
+                drop(coord.tick().ok()?);
+                drop(coord.request_cancel(j2).ok()?);
+                drop(coord.mark_in_doubt(j2).ok()?);
+                drop(coord.request_cancel(j3).ok()?);
+                assert_eq!(coord.view().job(j2)?.phase, symbiote_kernel::JobPhase::InDoubt);
+                assert_eq!(coord.view().job(j3)?.phase, symbiote_kernel::JobPhase::Running);
+                drop(coord);
+
+                let ev = ReconcileEvidence::from_str("verified cancelled worker exited").ok()?;
+                let current_len =
+                    inspect_session_status(&state_dir).ok()?.accepted_events.into_inner();
+                let before = snapshot_dir(&tmp.path)?;
+
+                // Total needed for --all: j2 needs 1 (JobCancelled), j3 needs 2 (JobInDoubt + JobCancelled) = 3.
+                // With only 2 slots left, refused call must leave state_dir byte-for-byte unchanged!
+                let tight = super::super::reconcile_session_jobs_with_max_events(
+                    &ReconcileOptions {
+                        state_dir: state_dir.clone(),
+                        target: ReconcileTarget::All,
+                        evidence: ev.clone(),
+                        format: OutputFormat::Json,
+                    },
+                    current_len + 2,
+                );
+                assert!(matches!(
+                    tight,
+                    Err(AppError::Runtime(
+                        symbiote_runtime::RuntimeError::EventLogCapacityExceeded
+                    ))
+                ));
+                assert_eq!(snapshot_dir(&tmp.path)?, before);
+
+                // With full headroom, --all resolves both cancel-requested jobs cleanly to Cancelled!
+                let summary = reconcile_session_jobs(&ReconcileOptions {
                     state_dir: state_dir.clone(),
+                    target: ReconcileTarget::All,
+                    evidence: ev,
+                    format: OutputFormat::Json,
+                })
+                .ok()?;
+                assert_eq!(summary.reconciled_jobs.len(), 2);
+                assert!(matches!(
+                    summary.reconciled_jobs[0].resolution,
+                    ReconcileResolution::Cancelled { .. }
+                ));
+                assert!(matches!(
+                    summary.reconciled_jobs[1].resolution,
+                    ReconcileResolution::Cancelled { .. }
+                ));
+                assert_eq!(summary.remaining_in_doubt.into_inner(), 0);
+                let post = inspect_session_status(&state_dir).ok()?;
+                assert_eq!(post.admission_count.into_inner(), 0);
+                assert_eq!(
+                    post.jobs.iter().find(|j| j.job_id == j2)?.phase,
+                    symbiote_kernel::JobPhase::Cancelled
+                );
+                assert_eq!(
+                    post.jobs.iter().find(|j| j.job_id == j3)?.phase,
+                    symbiote_kernel::JobPhase::Cancelled
+                );
+
+                // Verify both text and JSON formatting render cancelled resolutions cleanly.
+                let text = crate::format::format_reconcile_summary(&summary, OutputFormat::Text);
+                assert!(text.contains("resolution=cancelled"));
+                let json_str =
+                    crate::format::format_reconcile_summary(&summary, OutputFormat::Json);
+                let parsed: serde_json::Value = serde_json::from_str(&json_str).ok()?;
+                assert_eq!(parsed["reconciled_jobs"][0]["resolution"], "cancelled");
+                assert!(parsed["reconciled_jobs"][0]["cancelled_event"].is_string());
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn refused_reconcile_on_locked_context_log_preserves_torn_event_log_bytes() {
+            use std::io::Write as _;
+
+            let checked = (|| -> Option<()> {
+                let tmp = TempReconcileDir::new("locked-no-trunc").ok()?;
+                let state_dir = tmp.state_dir()?;
+                seed_two_in_doubt_jobs(&state_dir)?;
+
+                // Append a torn trailing line to event_log.jsonl and hold an exclusive lock on contexts.jsonl.
+                let mut ev_file = fs::OpenOptions::new()
+                    .append(true)
+                    .open(tmp.path.join("event_log.jsonl"))
+                    .ok()?;
+                ev_file.write_all(b"{\"kind\":\"accepted\",\"torn_tail").ok()?;
+                drop(ev_file);
+                let before = snapshot_dir(&tmp.path)?;
+
+                let ctx_lock = fs::OpenOptions::new()
+                    .read(true)
+                    .append(true)
+                    .open(tmp.path.join("contexts.jsonl"))
+                    .ok()?;
+                ctx_lock.try_lock().ok()?;
+
+                let ev = ReconcileEvidence::from_str("verified worker exited").ok()?;
+                let res = reconcile_session_jobs(&ReconcileOptions {
+                    state_dir,
+                    target: ReconcileTarget::All,
+                    evidence: ev,
+                    format: OutputFormat::Json,
+                });
+                assert!(matches!(
+                    res,
+                    Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
+                        symbiote_runtime::StoreError::Backend(ref msg)
+                    ))) if msg.contains("exclusive lock")
+                ));
+                assert_eq!(snapshot_dir(&tmp.path)?, before);
+
+                drop(ctx_lock.unlock());
+                drop(ctx_lock);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn reconcile_preflights_event_id_exhaustion_without_partial_writes() {
+            use symbiote_event_log::EventId;
+            use symbiote_runtime::{
+                COORDINATOR_PRODUCER, EnvError, EventLogStore as _, RuntimeError,
+            };
+
+            let checked = (|| -> Option<()> {
+                let tmp_ev = TempReconcileDir::new("event-id-exhausted").ok()?;
+                let state_ev = tmp_ev.state_dir()?;
+                seed_two_in_doubt_jobs(&state_ev)?;
+                let persistence = SessionPersistence::open(state_ev.as_str()).ok()?;
+                let mut store = persistence.open_event_log().ok()?;
+                let penultimate = EventId::try_new(1, 9_223_372_036_854_775_806).ok()?;
+                store.persist_rejected(penultimate, "pin near sequence limit").ok()?;
+                drop(store);
+
+                let before_ev = snapshot_dir(&tmp_ev.path)?;
+                let ev = ReconcileEvidence::from_str("verified worker exited").ok()?;
+                let res_ev = reconcile_session_jobs(&ReconcileOptions {
+                    state_dir: state_ev,
+                    target: ReconcileTarget::Job(JobId::const_new::<2>()),
+                    evidence: ev,
+                    format: OutputFormat::Json,
+                });
+                assert!(matches!(
+                    res_ev,
+                    Err(AppError::Runtime(RuntimeError::Env(EnvError::EventSeqExhausted(producer))))
+                        if producer == COORDINATOR_PRODUCER
+                ));
+                assert_eq!(snapshot_dir(&tmp_ev.path)?, before_ev);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn reconcile_preflights_replacement_job_id_exhaustion_without_partial_writes() {
+            use symbiote_kernel::{RevisionId, ScopeInstanceId};
+            use symbiote_runtime::{EnvError, RuntimeError};
+
+            let checked = (|| -> Option<()> {
+                let tmp_job = TempReconcileDir::new("job-id-exhausted").ok()?;
+                let state_job = tmp_job.state_dir()?;
+                let p_job = SessionPersistence::open(state_job.as_str()).ok()?;
+                let s_job = p_job.open_event_log().ok()?;
+                let (ctx_log, ctxs) = p_job.open_context_log::<String>().ok()?;
+                let wf = two_parallel_workflow()?;
+                let tag = GuardTag::const_new::<1>();
+                let j_fork = JobId::const_new::<9_223_372_036_854_775_804>();
+                let j_a = JobId::const_new::<9_223_372_036_854_775_805>();
+                let j_b = JobId::const_new::<9_223_372_036_854_775_806>();
+                let mut coord = Coordinator::with_context_sink(
+                    s_job,
+                    InMemoryPatternCatalog::new(),
+                    ScriptedWorker::default(),
+                    DeterministicEnv::with_initial_ids(
+                        j_fork,
+                        ScopeInstanceId::const_new::<2>(),
+                        RevisionId::const_new::<2>(),
+                    ),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    ctxs,
+                    ctx_log,
+                );
+                drop(
+                    coord
+                        .start_session(
+                            SessionId::const_new::<1>(),
+                            wf,
+                            Context::try_new(vec!["root".to_owned()]).ok()?,
+                            tag,
+                        )
+                        .ok()?,
+                );
+                drop(coord.tick().ok()?);
+                drop(coord.tick().ok()?);
+                coord
+                    .worker_mut()
+                    .reports
+                    .push_back(symbiote_runtime::WorkerReport::Started { job: j_fork });
+                coord.worker_mut().reports.push_back(symbiote_runtime::WorkerReport::Succeeded {
+                    job: j_fork,
+                    outcome: tag,
+                    context_delta: vec!["forked".to_owned()],
+                    expansion: None,
+                });
+                for _ in 0..6 {
+                    drop(coord.tick().ok()?);
+                }
+                drop(coord.mark_in_doubt(j_a).ok()?);
+                drop(coord.mark_in_doubt(j_b).ok()?);
+                drop(coord);
+
+                let ev = ReconcileEvidence::from_str("verified worker exited").ok()?;
+                let before_all = snapshot_dir(&tmp_job.path)?;
+                let res_all = reconcile_session_jobs(&ReconcileOptions {
+                    state_dir: state_job.clone(),
                     target: ReconcileTarget::All,
                     evidence: ev.clone(),
                     format: OutputFormat::Json,
-                },
-                current_len + 2,
-            );
-            assert!(matches!(
-                tight,
-                Err(AppError::Runtime(symbiote_runtime::RuntimeError::EventLogCapacityExceeded))
-            ));
-            assert_eq!(snapshot_dir(&tmp.path)?, before);
+                });
+                assert!(matches!(
+                    res_all,
+                    Err(AppError::Runtime(RuntimeError::Env(EnvError::JobIdExhausted)))
+                ));
+                assert_eq!(snapshot_dir(&tmp_job.path)?, before_all);
 
-            // With full headroom, --all resolves both cancel-requested jobs cleanly to Cancelled!
-            let summary = reconcile_session_jobs(&ReconcileOptions {
-                state_dir: state_dir.clone(),
-                target: ReconcileTarget::All,
-                evidence: ev,
-                format: OutputFormat::Json,
-            })
-            .ok()?;
-            assert_eq!(summary.reconciled_jobs.len(), 2);
-            assert!(matches!(
-                summary.reconciled_jobs[0].resolution,
-                ReconcileResolution::Cancelled { .. }
-            ));
-            assert!(matches!(
-                summary.reconciled_jobs[1].resolution,
-                ReconcileResolution::Cancelled { .. }
-            ));
-            assert_eq!(summary.remaining_in_doubt.into_inner(), 0);
-            let post = inspect_session_status(&state_dir).ok()?;
-            assert_eq!(post.admission_count.into_inner(), 0);
-            assert_eq!(
-                post.jobs.iter().find(|j| j.job_id == j2)?.phase,
-                symbiote_kernel::JobPhase::Cancelled
-            );
-            assert_eq!(
-                post.jobs.iter().find(|j| j.job_id == j3)?.phase,
-                symbiote_kernel::JobPhase::Cancelled
-            );
-
-            // Verify both text and JSON formatting render cancelled resolutions cleanly.
-            let text = crate::format::format_reconcile_summary(&summary, OutputFormat::Text);
-            assert!(text.contains("resolution=cancelled"));
-            let json_str = crate::format::format_reconcile_summary(&summary, OutputFormat::Json);
-            let parsed: serde_json::Value = serde_json::from_str(&json_str).ok()?;
-            assert_eq!(parsed["reconciled_jobs"][0]["resolution"], "cancelled");
-            assert!(parsed["reconciled_jobs"][0]["cancelled_event"].is_string());
-            Some(())
-        })();
-        assert_eq!(checked, Some(()));
-    }
-
-    #[test]
-    fn refused_reconcile_on_locked_context_log_preserves_torn_event_log_bytes() {
-        use std::io::Write as _;
-
-        let checked = (|| -> Option<()> {
-            let tmp = TempReconcileDir::new("locked-no-trunc").ok()?;
-            let state_dir = tmp.state_dir()?;
-            seed_two_in_doubt_jobs(&state_dir)?;
-
-            // Append a torn trailing line to event_log.jsonl and hold an exclusive lock on contexts.jsonl.
-            let mut ev_file =
-                fs::OpenOptions::new().append(true).open(tmp.path.join("event_log.jsonl")).ok()?;
-            ev_file.write_all(b"{\"kind\":\"accepted\",\"torn_tail").ok()?;
-            drop(ev_file);
-            let before = snapshot_dir(&tmp.path)?;
-
-            let ctx_lock = fs::OpenOptions::new()
-                .read(true)
-                .append(true)
-                .open(tmp.path.join("contexts.jsonl"))
+                let one = reconcile_session_jobs(&ReconcileOptions {
+                    state_dir: state_job.clone(),
+                    target: ReconcileTarget::Job(j_a),
+                    evidence: ev.clone(),
+                    format: OutputFormat::Json,
+                })
                 .ok()?;
-            ctx_lock.try_lock().ok()?;
+                assert!(matches!(
+                    one.reconciled_jobs[0].resolution,
+                    ReconcileResolution::Retried { replacement_job, .. }
+                        if replacement_job == JobId::const_new::<9_223_372_036_854_775_807>()
+                ));
 
-            let ev = ReconcileEvidence::from_str("verified worker exited").ok()?;
-            let res = reconcile_session_jobs(&ReconcileOptions {
-                state_dir,
-                target: ReconcileTarget::All,
-                evidence: ev,
-                format: OutputFormat::Json,
-            });
-            assert!(matches!(
-                res,
-                Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
-                    symbiote_runtime::StoreError::Backend(ref msg)
-                ))) if msg.contains("exclusive lock")
-            ));
-            assert_eq!(snapshot_dir(&tmp.path)?, before);
-
-            drop(ctx_lock.unlock());
-            drop(ctx_lock);
-            Some(())
-        })();
-        assert_eq!(checked, Some(()));
-    }
-
-    #[test]
-    fn reconcile_preflights_event_id_exhaustion_without_partial_writes() {
-        use symbiote_event_log::EventId;
-        use symbiote_runtime::{COORDINATOR_PRODUCER, EnvError, EventLogStore as _, RuntimeError};
-
-        let checked = (|| -> Option<()> {
-            let tmp_ev = TempReconcileDir::new("event-id-exhausted").ok()?;
-            let state_ev = tmp_ev.state_dir()?;
-            seed_two_in_doubt_jobs(&state_ev)?;
-            let persistence = SessionPersistence::open(state_ev.as_str()).ok()?;
-            let mut store = persistence.open_event_log().ok()?;
-            let penultimate = EventId::try_new(1, 9_223_372_036_854_775_806).ok()?;
-            store.persist_rejected(penultimate, "pin near sequence limit").ok()?;
-            drop(store);
-
-            let before_ev = snapshot_dir(&tmp_ev.path)?;
-            let ev = ReconcileEvidence::from_str("verified worker exited").ok()?;
-            let res_ev = reconcile_session_jobs(&ReconcileOptions {
-                state_dir: state_ev,
-                target: ReconcileTarget::Job(JobId::const_new::<2>()),
-                evidence: ev,
-                format: OutputFormat::Json,
-            });
-            assert!(matches!(
-                res_ev,
-                Err(AppError::Runtime(RuntimeError::Env(EnvError::EventSeqExhausted(producer))))
-                    if producer == COORDINATOR_PRODUCER
-            ));
-            assert_eq!(snapshot_dir(&tmp_ev.path)?, before_ev);
-            Some(())
-        })();
-        assert_eq!(checked, Some(()));
-    }
-
-    #[test]
-    fn reconcile_preflights_replacement_job_id_exhaustion_without_partial_writes() {
-        use symbiote_kernel::{RevisionId, ScopeInstanceId};
-        use symbiote_runtime::{EnvError, RuntimeError};
-
-        let checked = (|| -> Option<()> {
-            let tmp_job = TempReconcileDir::new("job-id-exhausted").ok()?;
-            let state_job = tmp_job.state_dir()?;
-            let p_job = SessionPersistence::open(state_job.as_str()).ok()?;
-            let s_job = p_job.open_event_log().ok()?;
-            let (ctx_log, ctxs) = p_job.open_context_log::<String>().ok()?;
-            let wf = two_parallel_workflow()?;
-            let tag = GuardTag::const_new::<1>();
-            let j_fork = JobId::const_new::<9_223_372_036_854_775_804>();
-            let j_a = JobId::const_new::<9_223_372_036_854_775_805>();
-            let j_b = JobId::const_new::<9_223_372_036_854_775_806>();
-            let mut coord = Coordinator::with_context_sink(
-                s_job,
-                InMemoryPatternCatalog::new(),
-                ScriptedWorker::default(),
-                DeterministicEnv::with_initial_ids(
-                    j_fork,
-                    ScopeInstanceId::const_new::<2>(),
-                    RevisionId::const_new::<2>(),
-                ),
-                SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
-                ctxs,
-                ctx_log,
-            );
-            drop(
-                coord
-                    .start_session(
-                        SessionId::const_new::<1>(),
-                        wf,
-                        Context::try_new(vec!["root".to_owned()]).ok()?,
-                        tag,
-                    )
-                    .ok()?,
-            );
-            drop(coord.tick().ok()?);
-            drop(coord.tick().ok()?);
-            coord
-                .worker_mut()
-                .reports
-                .push_back(symbiote_runtime::WorkerReport::Started { job: j_fork });
-            coord.worker_mut().reports.push_back(symbiote_runtime::WorkerReport::Succeeded {
-                job: j_fork,
-                outcome: tag,
-                context_delta: vec!["forked".to_owned()],
-                expansion: None,
-            });
-            for _ in 0..6 {
-                drop(coord.tick().ok()?);
-            }
-            drop(coord.mark_in_doubt(j_a).ok()?);
-            drop(coord.mark_in_doubt(j_b).ok()?);
-            drop(coord);
-
-            let ev = ReconcileEvidence::from_str("verified worker exited").ok()?;
-            let before_all = snapshot_dir(&tmp_job.path)?;
-            let res_all = reconcile_session_jobs(&ReconcileOptions {
-                state_dir: state_job.clone(),
-                target: ReconcileTarget::All,
-                evidence: ev.clone(),
-                format: OutputFormat::Json,
-            });
-            assert!(matches!(
-                res_all,
-                Err(AppError::Runtime(RuntimeError::Env(EnvError::JobIdExhausted)))
-            ));
-            assert_eq!(snapshot_dir(&tmp_job.path)?, before_all);
-
-            let one = reconcile_session_jobs(&ReconcileOptions {
-                state_dir: state_job.clone(),
-                target: ReconcileTarget::Job(j_a),
-                evidence: ev.clone(),
-                format: OutputFormat::Json,
-            })
-            .ok()?;
-            assert!(matches!(
-                one.reconciled_jobs[0].resolution,
-                ReconcileResolution::Retried { replacement_job, .. }
-                    if replacement_job == JobId::const_new::<9_223_372_036_854_775_807>()
-            ));
-
-            let before_last = snapshot_dir(&tmp_job.path)?;
-            let res_last = reconcile_session_jobs(&ReconcileOptions {
-                state_dir: state_job,
-                target: ReconcileTarget::Job(j_b),
-                evidence: ev,
-                format: OutputFormat::Json,
-            });
-            assert!(matches!(
-                res_last,
-                Err(AppError::Runtime(RuntimeError::Env(EnvError::JobIdExhausted)))
-            ));
-            assert_eq!(snapshot_dir(&tmp_job.path)?, before_last);
-            Some(())
-        })();
-        assert_eq!(checked, Some(()));
+                let before_last = snapshot_dir(&tmp_job.path)?;
+                let res_last = reconcile_session_jobs(&ReconcileOptions {
+                    state_dir: state_job,
+                    target: ReconcileTarget::Job(j_b),
+                    evidence: ev,
+                    format: OutputFormat::Json,
+                });
+                assert!(matches!(
+                    res_last,
+                    Err(AppError::Runtime(RuntimeError::Env(EnvError::JobIdExhausted)))
+                ));
+                assert_eq!(snapshot_dir(&tmp_job.path)?, before_last);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
     }
 }
