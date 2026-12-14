@@ -297,6 +297,9 @@ pub fn builtin_sdlc_patterns() -> [Pattern<WorkflowAction, GuardTag>; 4] {
 
 /// Register all four built-in SDLC `Pattern` entries deterministically in `catalog`.
 ///
+/// Preflights all four built-in `(PatternId, PatternVersion)` pairs before
+/// inserting so a duplicate collision leaves `catalog` unchanged.
+///
 /// # Errors
 ///
 /// Returns [`CatalogError::DuplicateVersion`] if any built-in `(PatternId, PatternVersion)`
@@ -304,7 +307,16 @@ pub fn builtin_sdlc_patterns() -> [Pattern<WorkflowAction, GuardTag>; 4] {
 pub fn register_builtin_sdlc_patterns(
     catalog: &mut impl PatternCatalog<WorkflowAction, GuardTag>,
 ) -> Result<(), CatalogError> {
-    for pattern in builtin_sdlc_patterns() {
+    let patterns = builtin_sdlc_patterns();
+    for pattern in &patterns {
+        if catalog.get(pattern.id(), pattern.version()).is_some() {
+            return Err(CatalogError::DuplicateVersion {
+                id: pattern.id().clone(),
+                version: pattern.version(),
+            });
+        }
+    }
+    for pattern in patterns {
         catalog.register(pattern)?;
     }
     Ok(())
@@ -534,6 +546,47 @@ mod tests {
 
     mod register_builtin_sdlc_patterns {
         use super::*;
+        use crate::action::WorkflowAction;
+        use crate::pattern::Pattern;
+        use symbiote_petri::GuardTag;
+
+        struct RejectingCatalog {
+            fail_on: usize,
+            calls: usize,
+        }
+
+        impl PatternCatalog<WorkflowAction, GuardTag> for RejectingCatalog {
+            fn register(
+                &mut self,
+                pattern: Pattern<WorkflowAction, GuardTag>,
+            ) -> Result<(), CatalogError> {
+                let idx = self.calls;
+                self.calls += 1;
+                if idx == self.fail_on {
+                    return Err(CatalogError::DuplicateVersion {
+                        id: pattern.id().clone(),
+                        version: pattern.version(),
+                    });
+                }
+                Ok(())
+            }
+
+            fn get(
+                &self,
+                _id: &PatternId,
+                _version: PatternVersion,
+            ) -> Option<&Pattern<WorkflowAction, GuardTag>> {
+                None
+            }
+
+            fn latest(&self, _id: &PatternId) -> Option<&Pattern<WorkflowAction, GuardTag>> {
+                None
+            }
+
+            fn list_ids(&self) -> Vec<PatternId> {
+                Vec::new()
+            }
+        }
 
         #[test]
         fn registers_all_four_patterns_sorted_and_rejects_duplicate_registration() {
@@ -563,6 +616,35 @@ mod tests {
                     CatalogError::DuplicateVersion { id, version: PatternVersion::const_new::<1>() }
                 });
             assert_eq!(register_builtin_sdlc_patterns(&mut catalog).err(), expected_dup);
+        }
+
+        #[test]
+        fn preflights_all_patterns_before_mutating_catalog_and_propagates_register_errors() {
+            let mut catalog = InMemoryPatternCatalog::new();
+            let integrate = sdlc_integrate_pattern();
+            assert_eq!(catalog.register(integrate.clone()), Ok(()));
+            assert_eq!(catalog.len(), 1);
+
+            let err = register_builtin_sdlc_patterns(&mut catalog);
+            assert_eq!(
+                err,
+                Err(CatalogError::DuplicateVersion {
+                    id: integrate.id().clone(),
+                    version: integrate.version(),
+                })
+            );
+            assert_eq!(catalog.len(), 1);
+            assert_eq!(catalog.list_ids(), alloc::vec![integrate.id().clone()]);
+
+            let mut rejecting = RejectingCatalog { fail_on: 1, calls: 0 };
+            let prop_err = register_builtin_sdlc_patterns(&mut rejecting);
+            assert_eq!(
+                prop_err,
+                Err(CatalogError::DuplicateVersion {
+                    id: sdlc_implement_and_gate_pattern().id().clone(),
+                    version: PatternVersion::const_new::<1>(),
+                })
+            );
         }
     }
 }

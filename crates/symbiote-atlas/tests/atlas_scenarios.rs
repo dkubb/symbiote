@@ -686,5 +686,20 @@ fn atlas_19_register_builtin_sdlc_patterns_seeds_sorted_and_rejects_duplicates()
             version: PatternVersion::const_new::<1>(),
         })
     );
+
+    let mut partial: InMemoryPatternCatalog<WorkflowAction, GuardTag> =
+        InMemoryPatternCatalog::new();
+    let integrate = sdlc_integrate_pattern();
+    partial.register(integrate.clone())?;
+    let preflight_err = register_builtin_sdlc_patterns(&mut partial);
+    assert_eq!(
+        preflight_err,
+        Err(CatalogError::DuplicateVersion {
+            id: integrate.id().clone(),
+            version: integrate.version(),
+        })
+    );
+    assert_eq!(partial.len(), 1);
+    assert_eq!(partial.list_ids(), vec![integrate.id().clone()]);
     Ok(())
 }

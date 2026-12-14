@@ -148,6 +148,7 @@ Feature: Externalized WorkflowNet Pattern Catalog and Combinators
       When register_builtin_sdlc_patterns runs once and then runs a second time
       Then the first call registers all four version 1 SDLC Patterns in sorted PatternId order
       And the second call fails with CatalogError::DuplicateVersion
+      And preflighting a partially seeded catalog fails with CatalogError::DuplicateVersion without mutating the catalog
 
   Rule: Pattern JsonSchema identity prevents generic parameter collisions
 
