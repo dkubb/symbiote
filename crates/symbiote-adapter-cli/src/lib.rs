@@ -13,7 +13,10 @@ mod routing;
 mod runner;
 mod worker;
 
-pub use crate::env_policy::{EnvVarName, EnvVarNameError, MAX_ENV_VAR_NAME_BYTES};
+pub use crate::env_policy::{
+    BASE_ALLOWED_CHILD_ENV_EXACT, CA_BUNDLE_ENV_VARS, CODEX_CONFIG_ENV_VARS, EnvVarName,
+    EnvVarNameError, MAX_ENV_VAR_NAME_BYTES, NETWORK_PROXY_ENV_VARS, OperationalEnvProfile,
+};
 pub use crate::envelope::{
     ExpansionDto, ParseError, ParsedProviderOutput, ProviderResponseDto, ResponseSchemaProfile,
     parse_provider_response, provider_response_json_schema, provider_response_openai_strict_schema,

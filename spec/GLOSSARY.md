@@ -57,3 +57,4 @@ docstrings. Never introduce silent synonyms.
 | `TaskBinding` | Noun | The deterministic association between a `CapabilityId`, its `TransitionId`, its `PlanStepKind`, and any bound `PlanTask` metadata. | `cap_entry`, `task_map_row` |
 | `CompiledPlan` | Noun | A validated `WorkflowNet` compiled from a filtered `TaskGraph` paired with its complete deterministic `CapabilityId`-to-`TaskBinding` catalog. | `compiled_dag`, `plan_bundle` |
 | `EnvVarName` | Noun | A validated POSIX environment variable name (`1..=128` ASCII bytes matching `[A-Za-z_][A-Za-z0-9_]*`) without `=`, whitespace, or control bytes. | `raw_env_key`, `env_var_str` |
+| `OperationalEnvProfile` | Noun | A closed set (`NetworkProxy`, `CaBundle`, `CodexConfig`) of non-secret operational child-process environment profiles. | `proxy_env_flag`, `env_preset` |

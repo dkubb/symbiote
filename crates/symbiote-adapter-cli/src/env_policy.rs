@@ -13,6 +13,81 @@ use vstd::prelude::{Seq, View, int, seq};
 /// Maximum ASCII byte length permitted in [`EnvVarName`] (`128`).
 pub const MAX_ENV_VAR_NAME_BYTES: usize = 128;
 
+/// Minimal non-secret baseline OS environment variables forwarded to every
+/// managed child process (`0` secrets).
+pub const BASE_ALLOWED_CHILD_ENV_EXACT: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "LANG",
+    "TMPDIR",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_RUNTIME_DIR",
+];
+
+/// Network proxy operational environment variable names forwarded when
+/// [`OperationalEnvProfile::NetworkProxy`] is enabled.
+pub const NETWORK_PROXY_ENV_VARS: &[&str] = &[
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+];
+
+/// TLS CA bundle operational environment variable names forwarded when
+/// [`OperationalEnvProfile::CaBundle`] is enabled.
+pub const CA_BUNDLE_ENV_VARS: &[&str] = &["SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE"];
+
+/// Non-secret Codex CLI configuration environment variable names forwarded when
+/// [`OperationalEnvProfile::CodexConfig`] is enabled.
+pub const CODEX_CONFIG_ENV_VARS: &[&str] = &["CODEX_HOME"];
+
+/// Closed set of non-secret operational child-process environment profiles.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OperationalEnvProfile {
+    /// Network proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
+    /// `NO_PROXY`, and lowercase variants).
+    #[verin(wire = "network-proxy")]
+    NetworkProxy,
+    /// TLS CA bundle variables (`SSL_CERT_FILE`, `SSL_CERT_DIR`,
+    /// `CURL_CA_BUNDLE`).
+    #[verin(wire = "ca-bundle")]
+    CaBundle,
+    /// Non-secret Codex CLI home directory variable (`CODEX_HOME`).
+    #[verin(wire = "codex-config")]
+    CodexConfig,
+}
+
+impl OperationalEnvProfile {
+    /// Return the static list of environment variable names permitted by this
+    /// [`OperationalEnvProfile`].
+    #[inline]
+    #[must_use]
+    pub const fn env_vars(self) -> &'static [&'static str] {
+        match self {
+            Self::NetworkProxy => NETWORK_PROXY_ENV_VARS,
+            Self::CaBundle => CA_BUNDLE_ENV_VARS,
+            Self::CodexConfig => CODEX_CONFIG_ENV_VARS,
+        }
+    }
+}
+
 #[verin::domain(bytes(1..=128), each_char(ascii_alphanumeric | '_'), error_copy)]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct PosixEnvVarChars(String);
@@ -102,6 +177,342 @@ verin::verus! {
                 seq![b'P', b'A', b'S', b'S', b'P', b'H', b'R', b'A', b'S', b'E'],
             )
             || spec_contains_subseq_ci(bytes, seq![b'B', b'E', b'A', b'R', b'E', b'R'])
+    }
+
+    /// Specification predicate checking whether `bytes` equals one of the 18
+    /// baseline minimal OS environment variable names.
+    pub open spec fn spec_is_base_env_name(bytes: Seq<u8>) -> bool {
+        bytes =~= seq![b'P', b'A', b'T', b'H']
+            || bytes =~= seq![b'H', b'O', b'M', b'E']
+            || bytes =~= seq![b'U', b'S', b'E', b'R']
+            || bytes =~= seq![b'L', b'O', b'G', b'N', b'A', b'M', b'E']
+            || bytes =~= seq![b'S', b'H', b'E', b'L', b'L']
+            || bytes =~= seq![b'T', b'E', b'R', b'M']
+            || bytes =~= seq![b'L', b'A', b'N', b'G']
+            || bytes =~= seq![b'T', b'M', b'P', b'D', b'I', b'R']
+            || bytes =~= seq![b'C', b'A', b'R', b'G', b'O', b'_', b'H', b'O', b'M', b'E']
+            || bytes =~= seq![b'R', b'U', b'S', b'T', b'U', b'P', b'_', b'H', b'O', b'M', b'E']
+            || bytes =~= seq![b'L', b'C', b'_', b'A', b'L', b'L']
+            || bytes =~= seq![b'L', b'C', b'_', b'C', b'T', b'Y', b'P', b'E']
+            || bytes =~= seq![b'L', b'C', b'_', b'M', b'E', b'S', b'S', b'A', b'G', b'E', b'S']
+            || bytes =~= seq![
+                b'X', b'D', b'G', b'_', b'C', b'O', b'N', b'F', b'I', b'G', b'_', b'H', b'O',
+                b'M', b'E',
+            ]
+            || bytes =~= seq![
+                b'X', b'D', b'G', b'_', b'C', b'A', b'C', b'H', b'E', b'_', b'H', b'O', b'M',
+                b'E',
+            ]
+            || bytes =~= seq![
+                b'X', b'D', b'G', b'_', b'D', b'A', b'T', b'A', b'_', b'H', b'O', b'M', b'E',
+            ]
+            || bytes =~= seq![
+                b'X', b'D', b'G', b'_', b'S', b'T', b'A', b'T', b'E', b'_', b'H', b'O', b'M',
+                b'E',
+            ]
+            || bytes =~= seq![
+                b'X', b'D', b'G', b'_', b'R', b'U', b'N', b'T', b'I', b'M', b'E', b'_', b'D',
+                b'I', b'R',
+            ]
+    }
+
+    /// Specification predicate checking whether `bytes` belongs to `profile`.
+    pub open spec fn spec_is_profile_env_name(
+        profile: OperationalEnvProfile,
+        bytes: Seq<u8>,
+    ) -> bool {
+        match profile {
+            OperationalEnvProfile::NetworkProxy => {
+                bytes =~= seq![b'H', b'T', b'T', b'P', b'_', b'P', b'R', b'O', b'X', b'Y']
+                    || bytes =~= seq![b'h', b't', b't', b'p', b'_', b'p', b'r', b'o', b'x', b'y']
+                    || bytes =~= seq![
+                        b'H', b'T', b'T', b'P', b'S', b'_', b'P', b'R', b'O', b'X', b'Y',
+                    ]
+                    || bytes =~= seq![
+                        b'h', b't', b't', b'p', b's', b'_', b'p', b'r', b'o', b'x', b'y',
+                    ]
+                    || bytes =~= seq![b'A', b'L', b'L', b'_', b'P', b'R', b'O', b'X', b'Y']
+                    || bytes =~= seq![b'a', b'l', b'l', b'_', b'p', b'r', b'o', b'x', b'y']
+                    || bytes =~= seq![b'N', b'O', b'_', b'P', b'R', b'O', b'X', b'Y']
+                    || bytes =~= seq![b'n', b'o', b'_', b'p', b'r', b'o', b'x', b'y']
+            }
+            OperationalEnvProfile::CaBundle => {
+                bytes =~= seq![
+                    b'S', b'S', b'L', b'_', b'C', b'E', b'R', b'T', b'_', b'F', b'I', b'L', b'E',
+                ]
+                    || bytes =~= seq![
+                        b'S', b'S', b'L', b'_', b'C', b'E', b'R', b'T', b'_', b'D', b'I', b'R',
+                    ]
+                    || bytes =~= seq![
+                        b'C', b'U', b'R', b'L', b'_', b'C', b'A', b'_', b'B', b'U', b'N', b'D',
+                        b'L', b'E',
+                    ]
+            }
+            OperationalEnvProfile::CodexConfig => {
+                bytes =~= seq![b'C', b'O', b'D', b'E', b'X', b'_', b'H', b'O', b'M', b'E']
+            }
+        }
+    }
+
+    spec fn spec_check_matches_at_ci_from(
+        haystack: Seq<u8>,
+        needle: Seq<u8>,
+        start: int,
+        j: int,
+    ) -> bool
+        decreases needle.len() - j,
+    {
+        if j >= needle.len() {
+            true
+        } else if start < 0 || start + needle.len() > haystack.len() || j < 0 {
+            false
+        } else {
+            spec_to_ascii_upper(haystack[start + j]) == needle[j]
+                && spec_check_matches_at_ci_from(haystack, needle, start, j + 1)
+        }
+    }
+
+    spec fn spec_check_contains_subseq_ci_from(
+        haystack: Seq<u8>,
+        needle: Seq<u8>,
+        start: int,
+    ) -> bool
+        decreases (haystack.len() + 1) - start,
+    {
+        if start < 0 || start + needle.len() > haystack.len() {
+            false
+        } else {
+            spec_check_matches_at_ci_from(haystack, needle, start, 0)
+                || spec_check_contains_subseq_ci_from(haystack, needle, start + 1)
+        }
+    }
+
+    spec fn spec_check_secret_like_bytes(bytes: Seq<u8>) -> bool {
+        spec_check_contains_subseq_ci_from(bytes, seq![b'K', b'E', b'Y'], 0)
+            || spec_check_contains_subseq_ci_from(bytes, seq![b'S', b'E', b'C', b'R', b'E', b'T'], 0)
+            || spec_check_contains_subseq_ci_from(bytes, seq![b'T', b'O', b'K', b'E', b'N'], 0)
+            || spec_check_contains_subseq_ci_from(
+                bytes,
+                seq![b'P', b'A', b'S', b'S', b'W', b'O', b'R', b'D'],
+                0,
+            )
+            || spec_check_contains_subseq_ci_from(bytes, seq![b'P', b'A', b'S', b'S', b'W', b'D'], 0)
+            || spec_check_contains_subseq_ci_from(
+                bytes,
+                seq![b'C', b'R', b'E', b'D', b'E', b'N', b'T', b'I', b'A', b'L'],
+                0,
+            )
+            || spec_check_contains_subseq_ci_from(bytes, seq![b'A', b'U', b'T', b'H'], 0)
+            || spec_check_contains_subseq_ci_from(bytes, seq![b'C', b'O', b'O', b'K', b'I', b'E'], 0)
+            || spec_check_contains_subseq_ci_from(
+                bytes,
+                seq![b'P', b'R', b'I', b'V', b'A', b'T', b'E'],
+                0,
+            )
+            || spec_check_contains_subseq_ci_from(
+                bytes,
+                seq![b'P', b'A', b'S', b'S', b'P', b'H', b'R', b'A', b'S', b'E'],
+                0,
+            )
+            || spec_check_contains_subseq_ci_from(bytes, seq![b'B', b'E', b'A', b'R', b'E', b'R'], 0)
+    }
+
+    proof fn lemma_check_matches_at_ci_from_equiv(
+        haystack: Seq<u8>,
+        needle: Seq<u8>,
+        start: int,
+        j: int,
+    )
+        requires
+            0 <= start,
+            start + needle.len() <= haystack.len(),
+            0 <= j <= needle.len(),
+        ensures
+            spec_check_matches_at_ci_from(haystack, needle, start, j) <==> forall|k: int|
+                j <= k < needle.len()
+                    ==> spec_to_ascii_upper(haystack[start + k]) == #[trigger] needle[k],
+        decreases needle.len() - j,
+    {
+        if j < needle.len() {
+            lemma_check_matches_at_ci_from_equiv(haystack, needle, start, j + 1);
+        }
+    }
+
+    proof fn lemma_check_contains_subseq_ci_from_equiv(
+        haystack: Seq<u8>,
+        needle: Seq<u8>,
+        start: int,
+    )
+        requires
+            0 <= start,
+            needle.len() > 0,
+        ensures
+            spec_check_contains_subseq_ci_from(haystack, needle, start) <==> exists|s: int|
+                start <= s
+                    && s + needle.len() <= haystack.len()
+                    && #[trigger] spec_matches_at_ci(haystack, needle, s),
+        decreases (haystack.len() + 1) - start,
+    {
+        if start + needle.len() <= haystack.len() {
+            lemma_check_matches_at_ci_from_equiv(haystack, needle, start, 0);
+            lemma_check_contains_subseq_ci_from_equiv(haystack, needle, start + 1);
+            if spec_check_matches_at_ci_from(haystack, needle, start, 0) {
+                assert(spec_matches_at_ci(haystack, needle, start));
+            }
+            if exists|s: int|
+                start <= s
+                    && s + needle.len() <= haystack.len()
+                    && #[trigger] spec_matches_at_ci(haystack, needle, s)
+            {
+                let s = choose|s: int|
+                    start <= s
+                        && s + needle.len() <= haystack.len()
+                        && #[trigger] spec_matches_at_ci(haystack, needle, s);
+                if s == start {
+                    assert(spec_check_matches_at_ci_from(haystack, needle, start, 0));
+                } else {
+                    assert(spec_matches_at_ci(haystack, needle, s));
+                    assert(spec_check_contains_subseq_ci_from(haystack, needle, start + 1));
+                }
+            }
+        }
+    }
+
+    proof fn lemma_check_secret_like_equiv(bytes: Seq<u8>)
+        ensures
+            spec_check_secret_like_bytes(bytes) <==> spec_is_secret_like_bytes(bytes),
+    {
+        lemma_check_contains_subseq_ci_from_equiv(bytes, seq![b'K', b'E', b'Y'], 0);
+        lemma_check_contains_subseq_ci_from_equiv(bytes, seq![b'S', b'E', b'C', b'R', b'E', b'T'], 0);
+        lemma_check_contains_subseq_ci_from_equiv(bytes, seq![b'T', b'O', b'K', b'E', b'N'], 0);
+        lemma_check_contains_subseq_ci_from_equiv(
+            bytes,
+            seq![b'P', b'A', b'S', b'S', b'W', b'O', b'R', b'D'],
+            0,
+        );
+        lemma_check_contains_subseq_ci_from_equiv(bytes, seq![b'P', b'A', b'S', b'S', b'W', b'D'], 0);
+        lemma_check_contains_subseq_ci_from_equiv(
+            bytes,
+            seq![b'C', b'R', b'E', b'D', b'E', b'N', b'T', b'I', b'A', b'L'],
+            0,
+        );
+        lemma_check_contains_subseq_ci_from_equiv(bytes, seq![b'A', b'U', b'T', b'H'], 0);
+        lemma_check_contains_subseq_ci_from_equiv(bytes, seq![b'C', b'O', b'O', b'K', b'I', b'E'], 0);
+        lemma_check_contains_subseq_ci_from_equiv(
+            bytes,
+            seq![b'P', b'R', b'I', b'V', b'A', b'T', b'E'],
+            0,
+        );
+        lemma_check_contains_subseq_ci_from_equiv(
+            bytes,
+            seq![b'P', b'A', b'S', b'S', b'P', b'H', b'R', b'A', b'S', b'E'],
+            0,
+        );
+        lemma_check_contains_subseq_ci_from_equiv(bytes, seq![b'B', b'E', b'A', b'R', b'E', b'R'], 0);
+    }
+
+    /// Proof that no baseline minimal OS environment variable name is secret-like.
+    pub proof fn lemma_base_env_never_secret_like(bytes: Seq<u8>)
+        requires
+            spec_is_base_env_name(bytes),
+        ensures
+            !spec_is_secret_like_bytes(bytes),
+    {
+        lemma_check_secret_like_equiv(bytes);
+        assert(!spec_check_secret_like_bytes(seq![b'P', b'A', b'T', b'H'])) by (compute_only);
+        assert(!spec_check_secret_like_bytes(seq![b'H', b'O', b'M', b'E'])) by (compute_only);
+        assert(!spec_check_secret_like_bytes(seq![b'U', b'S', b'E', b'R'])) by (compute_only);
+        assert(!spec_check_secret_like_bytes(seq![b'L', b'O', b'G', b'N', b'A', b'M', b'E'])) by (compute_only);
+        assert(!spec_check_secret_like_bytes(seq![b'S', b'H', b'E', b'L', b'L'])) by (compute_only);
+        assert(!spec_check_secret_like_bytes(seq![b'T', b'E', b'R', b'M'])) by (compute_only);
+        assert(!spec_check_secret_like_bytes(seq![b'L', b'A', b'N', b'G'])) by (compute_only);
+        assert(!spec_check_secret_like_bytes(seq![b'T', b'M', b'P', b'D', b'I', b'R'])) by (compute_only);
+        assert(!spec_check_secret_like_bytes(
+            seq![b'C', b'A', b'R', b'G', b'O', b'_', b'H', b'O', b'M', b'E'],
+        )) by (compute_only);
+        assert(!spec_check_secret_like_bytes(
+            seq![b'R', b'U', b'S', b'T', b'U', b'P', b'_', b'H', b'O', b'M', b'E'],
+        )) by (compute_only);
+        assert(!spec_check_secret_like_bytes(seq![b'L', b'C', b'_', b'A', b'L', b'L'])) by (compute_only);
+        assert(!spec_check_secret_like_bytes(seq![b'L', b'C', b'_', b'C', b'T', b'Y', b'P', b'E'])) by (compute_only);
+        assert(!spec_check_secret_like_bytes(
+            seq![b'L', b'C', b'_', b'M', b'E', b'S', b'S', b'A', b'G', b'E', b'S'],
+        )) by (compute_only);
+        assert(!spec_check_secret_like_bytes(seq![
+            b'X', b'D', b'G', b'_', b'C', b'O', b'N', b'F', b'I', b'G', b'_', b'H', b'O', b'M',
+            b'E',
+        ])) by (compute_only);
+        assert(!spec_check_secret_like_bytes(seq![
+            b'X', b'D', b'G', b'_', b'C', b'A', b'C', b'H', b'E', b'_', b'H', b'O', b'M', b'E',
+        ])) by (compute_only);
+        assert(!spec_check_secret_like_bytes(seq![
+            b'X', b'D', b'G', b'_', b'D', b'A', b'T', b'A', b'_', b'H', b'O', b'M', b'E',
+        ])) by (compute_only);
+        assert(!spec_check_secret_like_bytes(seq![
+            b'X', b'D', b'G', b'_', b'S', b'T', b'A', b'T', b'E', b'_', b'H', b'O', b'M', b'E',
+        ])) by (compute_only);
+        assert(!spec_check_secret_like_bytes(seq![
+            b'X', b'D', b'G', b'_', b'R', b'U', b'N', b'T', b'I', b'M', b'E', b'_', b'D', b'I',
+            b'R',
+        ])) by (compute_only);
+    }
+
+    /// Proof that no [`OperationalEnvProfile`] variable name is secret-like.
+    pub proof fn lemma_profile_env_never_secret_like(
+        profile: OperationalEnvProfile,
+        bytes: Seq<u8>,
+    )
+        requires
+            spec_is_profile_env_name(profile, bytes),
+        ensures
+            !spec_is_secret_like_bytes(bytes),
+    {
+        lemma_check_secret_like_equiv(bytes);
+        match profile {
+            OperationalEnvProfile::NetworkProxy => {
+                assert(!spec_check_secret_like_bytes(
+                    seq![b'H', b'T', b'T', b'P', b'_', b'P', b'R', b'O', b'X', b'Y'],
+                )) by (compute_only);
+                assert(!spec_check_secret_like_bytes(
+                    seq![b'h', b't', b't', b'p', b'_', b'p', b'r', b'o', b'x', b'y'],
+                )) by (compute_only);
+                assert(!spec_check_secret_like_bytes(seq![
+                    b'H', b'T', b'T', b'P', b'S', b'_', b'P', b'R', b'O', b'X', b'Y',
+                ])) by (compute_only);
+                assert(!spec_check_secret_like_bytes(seq![
+                    b'h', b't', b't', b'p', b's', b'_', b'p', b'r', b'o', b'x', b'y',
+                ])) by (compute_only);
+                assert(!spec_check_secret_like_bytes(
+                    seq![b'A', b'L', b'L', b'_', b'P', b'R', b'O', b'X', b'Y'],
+                )) by (compute_only);
+                assert(!spec_check_secret_like_bytes(
+                    seq![b'a', b'l', b'l', b'_', b'p', b'r', b'o', b'x', b'y'],
+                )) by (compute_only);
+                assert(!spec_check_secret_like_bytes(
+                    seq![b'N', b'O', b'_', b'P', b'R', b'O', b'X', b'Y'],
+                )) by (compute_only);
+                assert(!spec_check_secret_like_bytes(
+                    seq![b'n', b'o', b'_', b'p', b'r', b'o', b'x', b'y'],
+                )) by (compute_only);
+            }
+            OperationalEnvProfile::CaBundle => {
+                assert(!spec_check_secret_like_bytes(seq![
+                    b'S', b'S', b'L', b'_', b'C', b'E', b'R', b'T', b'_', b'F', b'I', b'L', b'E',
+                ])) by (compute_only);
+                assert(!spec_check_secret_like_bytes(seq![
+                    b'S', b'S', b'L', b'_', b'C', b'E', b'R', b'T', b'_', b'D', b'I', b'R',
+                ])) by (compute_only);
+                assert(!spec_check_secret_like_bytes(seq![
+                    b'C', b'U', b'R', b'L', b'_', b'C', b'A', b'_', b'B', b'U', b'N', b'D', b'L',
+                    b'E',
+                ])) by (compute_only);
+            }
+            OperationalEnvProfile::CodexConfig => {
+                assert(!spec_check_secret_like_bytes(
+                    seq![b'C', b'O', b'D', b'E', b'X', b'_', b'H', b'O', b'M', b'E'],
+                )) by (compute_only);
+            }
+        }
     }
 
     #[inline]
@@ -421,7 +832,67 @@ impl<'de> serde::Deserialize<'de> for EnvVarName {
 mod tests {
     use core::str::FromStr;
 
-    use super::{EnvVarName, EnvVarNameError, MAX_ENV_VAR_NAME_BYTES};
+    use super::{
+        BASE_ALLOWED_CHILD_ENV_EXACT, CA_BUNDLE_ENV_VARS, CODEX_CONFIG_ENV_VARS, EnvVarName,
+        EnvVarNameError, MAX_ENV_VAR_NAME_BYTES, NETWORK_PROXY_ENV_VARS, OperationalEnvProfile,
+    };
+
+    mod operational_env_profile {
+        use super::*;
+
+        mod env_vars {
+            use super::*;
+
+            #[test]
+            fn maps_every_closed_profile_to_valid_non_secret_names_and_round_trips_wire() {
+                assert_eq!(OperationalEnvProfile::members().len(), 3);
+                assert_eq!(OperationalEnvProfile::NetworkProxy.env_vars(), NETWORK_PROXY_ENV_VARS);
+                assert_eq!(OperationalEnvProfile::CaBundle.env_vars(), CA_BUNDLE_ENV_VARS);
+                assert_eq!(OperationalEnvProfile::CodexConfig.env_vars(), CODEX_CONFIG_ENV_VARS);
+
+                for &key in BASE_ALLOWED_CHILD_ENV_EXACT {
+                    assert_eq!(
+                        EnvVarName::try_new(key).as_ref().map(EnvVarName::is_secret_like),
+                        Ok(false),
+                        "baseline key `{key}` must be valid and non-secret"
+                    );
+                }
+
+                for (idx, &profile) in OperationalEnvProfile::members().iter().enumerate() {
+                    let wire = profile.as_str();
+                    assert_eq!(profile.to_string(), wire);
+                    assert_eq!(OperationalEnvProfile::verus_from_index(idx), Some(profile));
+                    assert_eq!(
+                        OperationalEnvProfile::verus_parse_bytes(wire.as_bytes()),
+                        Some(profile)
+                    );
+                    assert_eq!(OperationalEnvProfile::parse(wire), Ok(profile));
+                    assert_eq!(OperationalEnvProfile::from_str(wire), Ok(profile));
+                    let encoded = serde_json::to_string(&profile).ok();
+                    assert_eq!(
+                        encoded
+                            .as_deref()
+                            .and_then(|s| serde_json::from_str::<OperationalEnvProfile>(s).ok()),
+                        Some(profile)
+                    );
+                    for &key in profile.env_vars() {
+                        assert_eq!(
+                            EnvVarName::try_new(key).as_ref().map(EnvVarName::is_secret_like),
+                            Ok(false),
+                            "profile key `{key}` must be valid and non-secret"
+                        );
+                    }
+                }
+                assert_eq!(OperationalEnvProfile::verus_from_index(3), None);
+                assert_eq!(OperationalEnvProfile::verus_parse_bytes(b"unknown"), None);
+                assert!(OperationalEnvProfile::parse("unknown").is_err());
+                assert!(OperationalEnvProfile::from_str("unknown").is_err());
+                assert!(serde_json::from_str::<OperationalEnvProfile>("\"unknown\"").is_err());
+                assert!(serde_json::from_str::<OperationalEnvProfile>("123").is_err());
+                assert!(schemars::schema_for!(OperationalEnvProfile).as_object().is_some());
+            }
+        }
+    }
 
     mod env_var_name_error {
         use super::*;
@@ -666,7 +1137,36 @@ mod proptests {
 
     use proptest::prelude::*;
 
-    use super::{EnvVarName, EnvVarNameError, MAX_ENV_VAR_NAME_BYTES};
+    use super::{
+        CA_BUNDLE_ENV_VARS, CODEX_CONFIG_ENV_VARS, EnvVarName, EnvVarNameError,
+        MAX_ENV_VAR_NAME_BYTES, NETWORK_PROXY_ENV_VARS, OperationalEnvProfile,
+    };
+
+    mod operational_env_profile {
+        use super::*;
+
+        mod env_vars {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn returns_expected_non_secret_slice_and_round_trips_wire(idx in 0usize..3) {
+                    let profile = OperationalEnvProfile::members()[idx];
+                    let expected = match profile {
+                        OperationalEnvProfile::NetworkProxy => NETWORK_PROXY_ENV_VARS,
+                        OperationalEnvProfile::CaBundle => CA_BUNDLE_ENV_VARS,
+                        OperationalEnvProfile::CodexConfig => CODEX_CONFIG_ENV_VARS,
+                    };
+                    prop_assert_eq!(profile.env_vars(), expected);
+                    prop_assert_eq!(OperationalEnvProfile::parse(profile.as_str()), Ok(profile));
+                    for &key in profile.env_vars() {
+                        let parsed = EnvVarName::try_new(key);
+                        prop_assert_eq!(parsed.as_ref().map(EnvVarName::is_secret_like), Ok(false));
+                    }
+                }
+            }
+        }
+    }
 
     fn valid_posix_env_strategy() -> impl Strategy<Value = String> {
         "[A-Za-z_][A-Za-z0-9_]{0,63}"
