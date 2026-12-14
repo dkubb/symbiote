@@ -924,6 +924,25 @@ pub trait ProcessRunner {
         let _ = timeout;
         self.run_cancellable(spec, cancelled)
     }
+
+    /// Execute `spec` synchronously with `timeout` tightened to `budget_ms`
+    /// milliseconds unless `cancelled` is already set.
+    ///
+    /// Defaults to delegating to [`ProcessRunner::run_cancellable_with_timeout`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessError`] if spawning, stream I/O, or timeout enforcement fails.
+    fn run_cancellable_with_budget(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+        budget_ms: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<ProcessOutput>, ProcessError> {
+        let _ = budget_ms;
+        self.run_cancellable_with_timeout(spec, timeout, cancelled)
+    }
 }
 
 /// Non-destructive termination confirmation status reported by [`SpawnedProcess::poll_stop_status`].
@@ -1001,6 +1020,16 @@ pub trait ProcessSpawner {
     /// Concrete [`SpawnedProcess`] handle returned for each spawned command.
     type Handle: SpawnedProcess;
 
+    /// Return the spawner's upper timeout ceiling, if it clamps per-invocation
+    /// timeouts.
+    ///
+    /// [`StdProcessRunner`] and [`ThreadedProcessSpawner`] override this so
+    /// callers computing durable deadlines match the spawner's actual ceiling.
+    #[must_use]
+    fn max_timeout(&self) -> Option<CliTimeoutSecs> {
+        None
+    }
+
     /// Spawn `spec` without blocking on process completion.
     ///
     /// # Errors
@@ -1024,6 +1053,26 @@ pub trait ProcessSpawner {
     ) -> Result<Self::Handle, ProcessError> {
         let _ = timeout;
         self.spawn(spec)
+    }
+
+    /// Spawn `spec` without blocking while enforcing `timeout` tightened to
+    /// `budget_ms` milliseconds when `budget_ms` is shorter than
+    /// `timeout.as_millis()`.
+    ///
+    /// Defaults to delegating to [`ProcessSpawner::spawn_with_timeout`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessError`] if spawning the executable, setting up pipes,
+    /// or budget validation fails.
+    fn spawn_with_budget(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+        budget_ms: u64,
+    ) -> Result<Self::Handle, ProcessError> {
+        let _ = budget_ms;
+        self.spawn_with_timeout(spec, timeout)
     }
 }
 
@@ -2180,11 +2229,26 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessRunner for StdProcessRunner<C
         timeout: CliTimeoutSecs,
         cancelled: &AtomicBool,
     ) -> Result<Option<ProcessOutput>, ProcessError> {
+        let effective = if timeout < self.timeout { timeout } else { self.timeout };
+        self.run_cancellable_with_budget(spec, effective, effective.as_millis(), cancelled)
+    }
+
+    fn run_cancellable_with_budget(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+        budget_ms: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<ProcessOutput>, ProcessError> {
         if cancelled.load(AtomicOrdering::Acquire) {
             return Ok(None);
         }
         let effective = if timeout < self.timeout { timeout } else { self.timeout };
-        let mut handle = self.spawn_with_timeout(spec, effective)?;
+        if budget_ms == 0 {
+            return Err(ProcessError::TimedOut { timeout: effective });
+        }
+        let clamped_ms = effective.as_millis().min(budget_ms);
+        let mut handle = self.spawn_with_effective_budget(spec, effective, clamped_ms)?;
         drive_managed_to_completion(&mut handle.inner, Some(cancelled))
     }
 }
@@ -2297,6 +2361,10 @@ impl<C: ClockPort + Clone + Send + 'static> StdProcessRunner<C> {
 impl<C: ClockPort + Clone + Send + 'static> ProcessSpawner for StdProcessRunner<C> {
     type Handle = StdSpawnedProcess<C>;
 
+    fn max_timeout(&self) -> Option<CliTimeoutSecs> {
+        Some(self.timeout)
+    }
+
     fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
         self.spawn_with_timeout(spec, self.timeout)
     }
@@ -2308,6 +2376,20 @@ impl<C: ClockPort + Clone + Send + 'static> ProcessSpawner for StdProcessRunner<
     ) -> Result<Self::Handle, ProcessError> {
         let effective = if timeout < self.timeout { timeout } else { self.timeout };
         self.spawn_with_effective_budget(spec, effective, effective.as_millis())
+    }
+
+    fn spawn_with_budget(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+        budget_ms: u64,
+    ) -> Result<Self::Handle, ProcessError> {
+        let effective = if timeout < self.timeout { timeout } else { self.timeout };
+        if budget_ms == 0 {
+            return Err(ProcessError::TimedOut { timeout: effective });
+        }
+        let clamped_ms = effective.as_millis().min(budget_ms);
+        self.spawn_with_effective_budget(spec, effective, clamped_ms)
     }
 }
 
@@ -2462,6 +2544,10 @@ impl<R> ThreadedProcessSpawner<R> {
 impl<R: ProcessRunner + Clone + Send + 'static> ProcessSpawner for ThreadedProcessSpawner<R> {
     type Handle = ThreadedProcessHandle;
 
+    fn max_timeout(&self) -> Option<CliTimeoutSecs> {
+        self.runner.max_timeout()
+    }
+
     fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
         self.spawn_inner(spec, None)
     }
@@ -2471,7 +2557,16 @@ impl<R: ProcessRunner + Clone + Send + 'static> ProcessSpawner for ThreadedProce
         spec: &CommandSpec,
         timeout: CliTimeoutSecs,
     ) -> Result<Self::Handle, ProcessError> {
-        self.spawn_inner(spec, Some(timeout))
+        self.spawn_inner(spec, Some((timeout, None)))
+    }
+
+    fn spawn_with_budget(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+        budget_ms: u64,
+    ) -> Result<Self::Handle, ProcessError> {
+        self.spawn_inner(spec, Some((timeout, Some(budget_ms))))
     }
 }
 
@@ -2479,7 +2574,7 @@ impl<R: ProcessRunner + Clone + Send + 'static> ThreadedProcessSpawner<R> {
     fn spawn_inner(
         &mut self,
         spec: &CommandSpec,
-        timeout: Option<CliTimeoutSecs>,
+        timeout: Option<(CliTimeoutSecs, Option<u64>)>,
     ) -> Result<ThreadedProcessHandle, ProcessError> {
         let mut runner = self.runner.prepare_threaded(spec);
         let owned_spec = spec.clone();
@@ -2500,7 +2595,19 @@ impl<R: ProcessRunner + Clone + Send + 'static> ThreadedProcessSpawner<R> {
                         return;
                     }
                     let result = match timeout {
-                        Some(limit) => {
+                        Some((limit, Some(budget_ms))) => {
+                            match runner.run_cancellable_with_budget(
+                                &owned_spec,
+                                limit,
+                                budget_ms,
+                                &cancelled_worker,
+                            ) {
+                                Ok(Some(output)) => Ok(output),
+                                Ok(None) => return,
+                                Err(err) => Err(err),
+                            }
+                        }
+                        Some((limit, None)) => {
                             match runner.run_cancellable_with_timeout(
                                 &owned_spec,
                                 limit,
@@ -2685,6 +2792,25 @@ impl<R: ProcessRunner> ProcessRunner for Arc<Mutex<R>> {
             return Ok(None);
         }
         guard.run_cancellable_with_timeout(spec, timeout, cancelled)
+    }
+
+    fn run_cancellable_with_budget(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+        budget_ms: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<ProcessOutput>, ProcessError> {
+        if cancelled.load(AtomicOrdering::Acquire) {
+            return Ok(None);
+        }
+        let mut guard = self.lock().map_err(|_| {
+            ProcessError::IoFailed("shared process runner lock poisoned".to_owned())
+        })?;
+        if cancelled.load(AtomicOrdering::Acquire) {
+            return Ok(None);
+        }
+        guard.run_cancellable_with_budget(spec, timeout, budget_ms, cancelled)
     }
 }
 

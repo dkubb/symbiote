@@ -1696,18 +1696,53 @@ impl<S: ProcessSpawner, C: ClockPort> WorkerPort<String> for ConcurrentCliWorker
             match prepare_cli_job(&self.config, &self.catalog_ids, &self.task_router, &job) {
                 Ok(PreparedCliJob::Synthetic(outcome)) => InFlightCliJob::Synthetic(outcome),
                 Ok(PreparedCliJob::Command { spec, schema_file }) => {
-                    match self.spawner.spawn_with_timeout(&spec, self.config.timeout_secs) {
+                    let effective_timeout =
+                        effective_cli_timeout(self.config.timeout_secs, self.spawner.max_timeout());
+                    let (spawn_timeout, budget_ms, live_deadline) = match job.deadline_epoch_ms {
+                        Some(deadline_epoch) => {
+                            let now_epoch = self.clock.now_epoch_millis();
+                            if now_epoch.has_reached(deadline_epoch) {
+                                self.failure_diagnostics.record(
+                                    job.job_id,
+                                    CliFailureDiagnostic::from_kind(CliFailureKind::TimedOut, None),
+                                );
+                                self.reports.push_back(WorkerReport::Failed {
+                                    job: job.job_id,
+                                    reason: FailureKind::TimedOut,
+                                });
+                                return Ok(());
+                            }
+                            let remaining_ms = deadline_epoch
+                                .as_millis()
+                                .saturating_sub(now_epoch.as_millis())
+                                .min(effective_timeout.as_millis());
+                            let spawn_timeout =
+                                timeout_secs_for_remaining_ms(remaining_ms, effective_timeout);
+                            let live_deadline =
+                                self.clock.now().saturating_add_millis(remaining_ms);
+                            (spawn_timeout, Some(remaining_ms), live_deadline)
+                        }
+                        None => (
+                            effective_timeout,
+                            None,
+                            self.clock.now().saturating_add_millis(effective_timeout.as_millis()),
+                        ),
+                    };
+
+                    let spawn_result = match budget_ms {
+                        Some(remaining_ms) => {
+                            self.spawner.spawn_with_budget(&spec, spawn_timeout, remaining_ms)
+                        }
+                        None => self.spawner.spawn_with_timeout(&spec, spawn_timeout),
+                    };
+                    match spawn_result {
                         Ok(mut handle) => {
                             let retained_schema =
                                 schema_file.and_then(|file| handle.retain_resource(Box::new(file)));
-                            let deadline = self
-                                .clock
-                                .now()
-                                .saturating_add_millis(self.config.timeout_secs.as_millis());
                             InFlightCliJob::Process(LiveProcess {
                                 handle,
                                 state: LiveProcessState::Running,
-                                deadline,
+                                deadline: live_deadline,
                                 _schema_file: retained_schema,
                             })
                         }
@@ -1873,11 +1908,8 @@ impl<S: ProcessSpawner, C: ClockPort> WorkerPort<String> for ConcurrentCliWorker
         ) {
             return None;
         }
-        Some(
-            self.clock
-                .now_epoch_millis()
-                .saturating_add_millis(self.config.timeout_secs.as_millis()),
-        )
+        let effective = effective_cli_timeout(self.config.timeout_secs, self.spawner.max_timeout());
+        Some(self.clock.now_epoch_millis().saturating_add_millis(effective.as_millis()))
     }
 
     fn current_epoch_millis(&self) -> Option<EpochMillis> {
@@ -5063,6 +5095,120 @@ mod tests {
                 conc_port.next_job_deadline(cli_target),
                 Some(origin.saturating_add_millis(5_000))
             );
+        }
+
+        #[test]
+        fn concurrent_port_enforces_propagated_deadline_across_persistence_and_spawn_lag() {
+            use symbiote_kernel::EpochMillis;
+            use symbiote_runtime::JobDeadlineTarget;
+
+            use crate::runner::CliTimeoutSecs;
+
+            struct SlowSpawnHandle {
+                output: Option<ProcessOutput>,
+                killed: bool,
+            }
+
+            impl SpawnedProcess for SlowSpawnHandle {
+                fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                    Ok(self.output.take())
+                }
+
+                fn kill(&mut self) -> Result<(), ProcessError> {
+                    self.killed = true;
+                    Ok(())
+                }
+            }
+
+            struct LaggyBudgetSpawner {
+                cap: CliTimeoutSecs,
+                clock: Arc<ManualClock>,
+                spawn_lag_ms: u64,
+                observed: Vec<(CliTimeoutSecs, u64)>,
+            }
+
+            impl ProcessSpawner for LaggyBudgetSpawner {
+                type Handle = SlowSpawnHandle;
+
+                fn max_timeout(&self) -> Option<CliTimeoutSecs> {
+                    Some(self.cap)
+                }
+
+                fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                    let _ = self.clock.advance_millis(self.spawn_lag_ms);
+                    Ok(SlowSpawnHandle {
+                        output: Some(ProcessOutput {
+                            exit: ProcessExit::SUCCESS,
+                            stdout: r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"late\"]}"}"#
+                                .to_owned(),
+                            stderr: String::new(),
+                        }),
+                        killed: false,
+                    })
+                }
+
+                fn spawn_with_budget(
+                    &mut self,
+                    spec: &CommandSpec,
+                    timeout: CliTimeoutSecs,
+                    budget_ms: u64,
+                ) -> Result<Self::Handle, ProcessError> {
+                    self.observed.push((timeout, budget_ms));
+                    self.spawn(spec)
+                }
+            }
+
+            let origin = EpochMillis::from_millis(1_700_000_000_000);
+            let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
+            let cfg = CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<10>());
+            let cap = CliTimeoutSecs::const_new::<1>();
+            let spawner = LaggyBudgetSpawner {
+                cap,
+                clock: Arc::clone(&clock),
+                spawn_lag_ms: 100,
+                observed: Vec::new(),
+            };
+            let mut port =
+                ConcurrentCliWorkerPort::with_clock(cfg, spawner, Arc::clone(&clock), Vec::new());
+
+            // T = 0 ms: durable deadline clamps 10 s config against 1 s spawner cap -> 1_000 ms.
+            let target = JobDeadlineTarget {
+                scope: ROOT_SCOPE_ID,
+                transition: TransitionId::const_new::<1>(),
+                capability: CapabilityId::const_new::<1>(),
+            };
+            let durable_deadline = port.next_job_deadline(target);
+            assert_eq!(durable_deadline, Some(origin.saturating_add_millis(1_000)));
+
+            // T = 800 ms: persistence lag leaves 200 ms budget; spawn takes +100 ms (to 900 ms)
+            // without pushing live_deadline past 1_000 ms.
+            let _ = clock.advance_millis(800);
+            let j1 = JobId::const_new::<1>();
+            let mut job1 = make_job(j1, CapabilityId::const_new::<1>(), vec!["seed"]);
+            job1.deadline_epoch_ms = durable_deadline;
+            assert_eq!(port.dispatch(job1), Ok(()));
+            assert_eq!(port.spawner().observed, vec![(cap, 200)]);
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j1 }));
+
+            // T = 1_100 ms: past durable deadline (1_000 ms) -> TimedOut, never Succeeded.
+            let _ = clock.advance_millis(200);
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job: j1, reason: FailureKind::TimedOut })
+            );
+            assert_eq!(port.in_flight_count(), 0);
+
+            // Already-expired dispatch fails TimedOut immediately without spawning.
+            let j2 = JobId::const_new::<2>();
+            let mut job2 = make_job(j2, CapabilityId::const_new::<1>(), vec!["expired"]);
+            job2.deadline_epoch_ms = durable_deadline;
+            assert_eq!(port.dispatch(job2), Ok(()));
+            assert_eq!(port.spawner().observed.len(), 1);
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job: j2, reason: FailureKind::TimedOut })
+            );
+            assert_eq!(port.in_flight_count(), 0);
         }
 
         #[test]
