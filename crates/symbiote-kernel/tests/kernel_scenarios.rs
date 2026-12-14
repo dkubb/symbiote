@@ -4572,6 +4572,36 @@ fn assert_equal_text_sibling_composite_entry_and_overflow() -> TestResult {
     Ok(())
 }
 
+fn append_accepted_fact_for_replay(
+    base: &[Accepted<Fact>],
+    id: EventId,
+    fact: Fact,
+) -> Result<Vec<Accepted<Fact>>, Box<dyn core::error::Error>> {
+    let mut out = base.to_vec();
+    let mut replay_log = symbiote_event_log::EventLog::new();
+    for acc in &out {
+        drop(replay_log.restore_accepted(acc.id(), acc.payload().clone())?);
+    }
+    let forged = replay_log
+        .admit(Proposal::new(id, fact), |_, _| Ok::<(), core::convert::Infallible>(()))?;
+    out.push(forged);
+    Ok(out)
+}
+
+fn assert_cancel_forbids_retry_replay(
+    base: &[Accepted<Fact>],
+    id: EventId,
+    fact: Fact,
+    job: JobId,
+) -> TestResult {
+    let tampered = append_accepted_fact_for_replay(base, id, fact)?;
+    assert_eq!(
+        ExecutionState::replay(&tampered),
+        Err(KernelError::CancelRequestedForbidsRetry(job))
+    );
+    Ok(())
+}
+
 /// Bound to `spec/features/kernel.feature` (`@KERNEL-18`).
 #[test]
 fn kernel_18_cancel_requested_forbids_retry_and_preserves_reconcile_cancel() -> TestResult {
@@ -4604,28 +4634,28 @@ fn kernel_18_cancel_requested_forbids_retry_and_preserves_reconcile_cancel() -> 
         Some((JobPhase::InDoubt, true))
     );
 
-    let assert_tampered_replay_rejected =
-        |base: &[Accepted<Fact>], id: EventId, fact: Fact| -> TestResult {
-            let mut tampered = base.to_vec();
-            let mut replay_log = symbiote_event_log::EventLog::new();
-            for acc in &tampered {
-                drop(replay_log.restore_accepted(acc.id(), acc.payload().clone())?);
-            }
-            let forged = replay_log
-                .admit(Proposal::new(id, fact), |_, _| Ok::<(), core::convert::Infallible>(()))?;
-            tampered.push(forged);
-            assert_eq!(
-                ExecutionState::replay(&tampered),
-                Err(KernelError::CancelRequestedForbidsRetry(j1))
-            );
-            Ok(())
-        };
-
-    // Tampered Fact::RetryEvidenceRecorded on a CancelRequested Job fails ExecutionState::replay.
-    assert_tampered_replay_rejected(
+    // Historical Fact::RetryEvidenceRecorded after CancelRequested remains replay-compatible
+    // for pre-guard persisted logs, while still forbidding Fact::JobRetried during replay.
+    let legacy = append_accepted_fact_for_replay(
         d.state.event_log().accepted(),
         ev(1, 998)?,
         Fact::RetryEvidenceRecorded { job: j1, evidence, causes: vec![in_doubt.id()] },
+    )?;
+    let legacy_replayed = ExecutionState::replay(&legacy)?;
+    assert_eq!(
+        legacy_replayed.view().job(j1).map(|r| (r.phase, r.cancel_requested)),
+        Some((JobPhase::InDoubt, true))
+    );
+    assert_cancel_forbids_retry_replay(
+        &legacy,
+        ev(1, 999)?,
+        Fact::JobRetried {
+            superseded: j1,
+            replacement: j2,
+            evidence_event: ev(1, 998)?,
+            causes: vec![ev(1, 998)?, in_doubt.id()],
+        },
+        j1,
     )?;
 
     // ReconcileRunning preserves cancel_requested so AcknowledgeCancel + Cancelled complete cleanly.
@@ -4668,7 +4698,7 @@ fn kernel_18_cancel_requested_forbids_retry_and_preserves_reconcile_cancel() -> 
         Refusal::DomainRejected(KernelError::CancelRequestedForbidsRetry(j1))
     );
     assert_eq!(d2.state.view().job(j2), None);
-    assert_tampered_replay_rejected(
+    assert_cancel_forbids_retry_replay(
         d2.state.event_log().accepted(),
         ev(1, 999)?,
         Fact::JobRetried {
@@ -4677,6 +4707,7 @@ fn kernel_18_cancel_requested_forbids_retry_and_preserves_reconcile_cancel() -> 
             evidence_event: prior_evid.id(),
             causes: vec![prior_evid.id(), in_doubt_2.id()],
         },
+        j1,
     )?;
     Ok(())
 }

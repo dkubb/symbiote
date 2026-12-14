@@ -452,6 +452,12 @@ enum TransitionEffect {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ValidationMode {
+    Live,
+    Replay,
+}
+
 /// Move-once internal domain-checked transition witness minted by [`ExecutionState::validate_command`].
 ///
 /// External callers cannot construct or observe this type; it carries only the
@@ -730,7 +736,8 @@ impl ExecutionState {
         for event in events {
             let event_id = event.id();
             let command = state.command_from_fact(event_id, event.payload())?;
-            let witnessed = state.validate_command(event_id, command)?;
+            let witnessed =
+                state.validate_command_with_mode(event_id, command, ValidationMode::Replay)?;
             state.replay_step(event, witnessed, None)?;
         }
         Ok(state)
@@ -769,7 +776,8 @@ impl ExecutionState {
         for event in events {
             let event_id = event.id();
             let command = state.command_from_fact(event_id, event.payload())?;
-            let witnessed = state.validate_command(event_id, command)?;
+            let witnessed =
+                state.validate_command_with_mode(event_id, command, ValidationMode::Replay)?;
             let verified_contributions = state.verify_witnessed_contexts(&witnessed, contexts)?;
             state.replay_step(event, witnessed, verified_contributions)?;
         }
@@ -847,6 +855,15 @@ impl ExecutionState {
         event_id: EventId,
         command: Command,
     ) -> Result<WitnessedTransition, KernelError> {
+        self.validate_command_with_mode(event_id, command, ValidationMode::Live)
+    }
+
+    fn validate_command_with_mode(
+        &self,
+        event_id: EventId,
+        command: Command,
+        mode: ValidationMode,
+    ) -> Result<WitnessedTransition, KernelError> {
         match command {
             Command::StartSession {
                 session,
@@ -908,7 +925,7 @@ impl ExecutionState {
                 self.validate_simple_phase(event_id, job, LifecycleAction::ReconcileRunning)
             }
             Command::RecordRetryEvidence { job, evidence } => {
-                self.validate_record_retry_evidence(event_id, job, evidence)
+                self.validate_record_retry_evidence(event_id, job, evidence, mode)
             }
             Command::RetryJob { superseded, replacement, evidence_event } => {
                 self.validate_retry_job(event_id, superseded, replacement, evidence_event)
@@ -929,7 +946,7 @@ impl ExecutionState {
                 self.validate_report_failure(event_id, job, reason)
             }
             Command::RecordLateNotification { job, detail } => {
-                self.validate_late_notification(event_id, job, detail)
+                self.validate_late_notification(event_id, job, detail, mode)
             }
             Command::AdmitSplice { scope, source_result_event, new_revision } => {
                 self.validate_admit_splice(event_id, scope, source_result_event, new_revision)
@@ -1275,28 +1292,43 @@ impl ExecutionState {
         event_id: EventId,
         job: JobId,
         evidence: RetrySafetyEvidence,
+        mode: ValidationMode,
     ) -> Result<WitnessedTransition, KernelError> {
         let Some(job_state) = self.jobs.get(&job) else {
             return Err(KernelError::UnknownJob(job));
         };
-        let Some(next_count) = check_retry_evidence_allowed(
-            job_state.record.phase,
-            job_state.record.cancel_requested,
-            job_state.retry_evidence_count,
-        ) else {
-            if job_state.record.phase != JobPhase::InDoubt {
-                return Err(KernelError::InvalidPhaseTransition {
-                    job,
-                    phase: job_state.record.phase,
-                });
+        let next_count = match mode {
+            ValidationMode::Live => {
+                let Some(next_count) = check_retry_evidence_allowed(
+                    job_state.record.phase,
+                    job_state.record.cancel_requested,
+                    job_state.retry_evidence_count,
+                ) else {
+                    if job_state.record.phase != JobPhase::InDoubt {
+                        return Err(KernelError::InvalidPhaseTransition {
+                            job,
+                            phase: job_state.record.phase,
+                        });
+                    }
+                    if job_state.record.cancel_requested {
+                        return Err(KernelError::CancelRequestedForbidsRetry(job));
+                    }
+                    return Err(KernelError::RetryEvidenceLimitExceeded {
+                        job,
+                        max: MAX_RETRY_EVIDENCE_PER_JOB,
+                    });
+                };
+                next_count
             }
-            if job_state.record.cancel_requested {
-                return Err(KernelError::CancelRequestedForbidsRetry(job));
+            ValidationMode::Replay => {
+                if job_state.record.phase != JobPhase::InDoubt {
+                    return Err(KernelError::InvalidPhaseTransition {
+                        job,
+                        phase: job_state.record.phase,
+                    });
+                }
+                job_state.retry_evidence_count.increment().unwrap_or(RetryEvidenceCount::MAX)
             }
-            return Err(KernelError::RetryEvidenceLimitExceeded {
-                job,
-                max: MAX_RETRY_EVIDENCE_PER_JOB,
-            });
         };
         let mut raw_causes = Vec::with_capacity(2);
         raw_causes.extend(job_state.in_doubt_event);
@@ -1541,33 +1573,61 @@ impl ExecutionState {
         event_id: EventId,
         job: JobId,
         detail: String,
+        mode: ValidationMode,
     ) -> Result<WitnessedTransition, KernelError> {
         let Some(job_state) = self.jobs.get(&job) else {
             return Err(KernelError::UnknownJob(job));
         };
-        let Some((next_count, next_session_count)) = check_session_late_notification_allowed(
-            job_state.record.phase,
-            job_state.late_notification_count,
-            self.session_late_notification_count,
-        ) else {
-            if !matches!(
-                job_state.record.phase,
-                JobPhase::Retried | JobPhase::Failed | JobPhase::Cancelled
-            ) {
-                return Err(KernelError::LateNotificationRequiresTerminalPredecessor {
-                    job,
-                    phase: job_state.record.phase,
-                });
+        let (next_count, next_session_count) = match mode {
+            ValidationMode::Live => {
+                let Some(pair) = check_session_late_notification_allowed(
+                    job_state.record.phase,
+                    job_state.late_notification_count,
+                    self.session_late_notification_count,
+                ) else {
+                    if !matches!(
+                        job_state.record.phase,
+                        JobPhase::Retried | JobPhase::Failed | JobPhase::Cancelled
+                    ) {
+                        return Err(KernelError::LateNotificationRequiresTerminalPredecessor {
+                            job,
+                            phase: job_state.record.phase,
+                        });
+                    }
+                    if !job_state.late_notification_count.can_record() {
+                        return Err(KernelError::LateNotificationLimitExceeded {
+                            job,
+                            max: MAX_LATE_NOTIFICATIONS_PER_JOB,
+                        });
+                    }
+                    return Err(KernelError::SessionLateNotificationLimitExceeded {
+                        max: MAX_LATE_NOTIFICATIONS_PER_SESSION,
+                    });
+                };
+                pair
             }
-            if !job_state.late_notification_count.can_record() {
-                return Err(KernelError::LateNotificationLimitExceeded {
-                    job,
-                    max: MAX_LATE_NOTIFICATIONS_PER_JOB,
-                });
+            ValidationMode::Replay => {
+                if !matches!(
+                    job_state.record.phase,
+                    JobPhase::Retried | JobPhase::Failed | JobPhase::Cancelled
+                ) {
+                    return Err(KernelError::LateNotificationRequiresTerminalPredecessor {
+                        job,
+                        phase: job_state.record.phase,
+                    });
+                }
+                let Some(next_count) = job_state.late_notification_count.increment() else {
+                    return Err(KernelError::LateNotificationLimitExceeded {
+                        job,
+                        max: MAX_LATE_NOTIFICATIONS_PER_JOB,
+                    });
+                };
+                let next_session_count = self
+                    .session_late_notification_count
+                    .increment()
+                    .unwrap_or(SessionLateNotificationCount::MAX);
+                (next_count, next_session_count)
             }
-            return Err(KernelError::SessionLateNotificationLimitExceeded {
-                max: MAX_LATE_NOTIFICATIONS_PER_SESSION,
-            });
         };
         let fact =
             Fact::LateNotificationRecorded { job, detail, causes: vec![job_state.latest_event] };
@@ -4954,6 +5014,315 @@ mod tests {
                     );
                     Some(())
                 });
+                assert_eq!(checked, Some(()));
+            }
+
+            fn build_single_atomic_wf() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let t1 = TransitionId::const_new::<1>();
+                Transition::try_atomic(
+                    t1,
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2],
+                    CapabilityId::const_new::<1>(),
+                )
+                .ok()
+                .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok())
+            }
+
+            fn copy_to_raw_log(
+                state: &ExecutionState,
+            ) -> Option<symbiote_event_log::EventLog<crate::Fact>> {
+                let mut raw_log = symbiote_event_log::EventLog::new();
+                for ev in state.event_log().accepted() {
+                    drop(raw_log.restore_accepted(ev.id(), ev.payload().clone()).ok()?);
+                }
+                Some(raw_log)
+            }
+
+            #[test]
+            fn replays_historical_post_cancel_retry_evidence_while_rejecting_live_and_retried() {
+                use crate::{
+                    Fact, JobPhase, RetryEvidenceCount, RetrySafetyEvidence, RetryWitnessId,
+                };
+
+                let checked = (|| -> Option<()> {
+                    let wf = build_single_atomic_wf()?;
+                    let mut store = ContextStore::<u32>::new();
+                    let ctx = store.intern(Context::empty()).ok()?;
+                    let job = JobId::const_new::<1>();
+                    let mut state = ExecutionState::new();
+                    for (seq, cmd) in [
+                        (
+                            1,
+                            Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: wf,
+                                initial_context_id: ctx,
+                                entry_outcome: GuardTag::const_new::<1>(),
+                                run_salt: None,
+                            },
+                        ),
+                        (
+                            2,
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job,
+                                transition: TransitionId::const_new::<1>(),
+                                selected_indices: vec![0],
+                            },
+                        ),
+                        (3, Command::SubmitJob { job, deadline_epoch_ms: None }),
+                        (4, Command::RequestCancel { job }),
+                        (5, Command::MarkInDoubt { job }),
+                    ] {
+                        let ev = EventId::try_new(1, seq).ok()?;
+                        drop(state.apply_with_contexts(Proposal::new(ev, cmd), &store).ok()?);
+                    }
+                    let evidence =
+                        RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>());
+                    let e6 = EventId::try_new(1, 6).ok()?;
+                    assert_eq!(
+                        state.apply_with_contexts(
+                            Proposal::new(e6, Command::RecordRetryEvidence { job, evidence }),
+                            &store,
+                        ),
+                        Err(Refusal::DomainRejected(KernelError::CancelRequestedForbidsRetry(job)))
+                    );
+
+                    let mut raw_log = copy_to_raw_log(&state)?;
+                    let in_doubt_id = EventId::try_new(1, 5).ok()?;
+                    let hist_ev =
+                        Fact::RetryEvidenceRecorded { job, evidence, causes: vec![in_doubt_id] };
+                    drop(raw_log.admit(Proposal::new(e6, hist_ev), |_, _| Ok::<(), ()>(())).ok()?);
+
+                    let mut replayed = ExecutionState::replay(raw_log.accepted()).ok()?;
+                    let replayed_ctx =
+                        ExecutionState::replay_with_contexts(raw_log.accepted(), &store).ok()?;
+                    assert_eq!(replayed.view().job(job).map(|r| r.phase), Some(JobPhase::InDoubt));
+                    assert_eq!(replayed.view().job(job).map(|r| r.cancel_requested), Some(true));
+                    assert_eq!(
+                        replayed.view().retry_evidence_count(job),
+                        Some(RetryEvidenceCount::const_new::<1>())
+                    );
+                    assert_eq!(
+                        replayed_ctx.view().retry_evidence_count(job),
+                        Some(RetryEvidenceCount::const_new::<1>())
+                    );
+
+                    let e7 = EventId::try_new(1, 7).ok()?;
+                    let retry_cmd = Command::RetryJob {
+                        superseded: job,
+                        replacement: JobId::const_new::<2>(),
+                        evidence_event: e6,
+                    };
+                    assert_eq!(
+                        replayed.apply(Proposal::new(e7, retry_cmd)),
+                        Err(Refusal::DomainRejected(KernelError::CancelRequestedForbidsRetry(job)))
+                    );
+                    let forged_retry = Fact::JobRetried {
+                        superseded: job,
+                        replacement: JobId::const_new::<2>(),
+                        evidence_event: e6,
+                        causes: vec![e6, in_doubt_id],
+                    };
+                    drop(
+                        raw_log
+                            .admit(Proposal::new(e7, forged_retry), |_, _| Ok::<(), ()>(()))
+                            .ok()?,
+                    );
+                    assert_eq!(
+                        ExecutionState::replay(raw_log.accepted()),
+                        Err(KernelError::CancelRequestedForbidsRetry(job))
+                    );
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn replays_historical_retry_evidence_above_per_job_cap_while_blocking_live() {
+                use crate::{
+                    Fact, MAX_RETRY_EVIDENCE_PER_JOB, RetryEvidenceCount, RetrySafetyEvidence,
+                    RetryWitnessId,
+                };
+
+                let checked = (|| -> Option<()> {
+                    let wf = build_single_atomic_wf()?;
+                    let mut store = ContextStore::<u32>::new();
+                    let ctx = store.intern(Context::empty()).ok()?;
+                    let j1 = JobId::const_new::<1>();
+                    let mut state = ExecutionState::new();
+                    let mut seq = 1u64;
+                    for cmd in [
+                        Command::StartSession {
+                            session: SessionId::const_new::<1>(),
+                            workflow: wf,
+                            initial_context_id: ctx,
+                            entry_outcome: GuardTag::const_new::<1>(),
+                            run_salt: None,
+                        },
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: j1,
+                            transition: TransitionId::const_new::<1>(),
+                            selected_indices: vec![0],
+                        },
+                        Command::SubmitJob { job: j1, deadline_epoch_ms: None },
+                        Command::MarkInDoubt { job: j1 },
+                    ] {
+                        let ev = EventId::try_new(1, seq).ok()?;
+                        drop(state.apply_with_contexts(Proposal::new(ev, cmd), &store).ok()?);
+                        seq += 1;
+                    }
+                    let in_doubt_ev = EventId::try_new(1, 4).ok()?;
+                    for idx in 1u64..=16 {
+                        let evidence = RetrySafetyEvidence::typed_semantics(
+                            RetryWitnessId::try_new(idx).ok()?,
+                        );
+                        let ev = EventId::try_new(1, seq).ok()?;
+                        let cmd = Command::RecordRetryEvidence { job: j1, evidence };
+                        drop(state.apply_with_contexts(Proposal::new(ev, cmd), &store).ok()?);
+                        seq += 1;
+                    }
+                    let mut raw_log = copy_to_raw_log(&state)?;
+                    let ev17 =
+                        RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<17>());
+                    let fact17 = Fact::RetryEvidenceRecorded {
+                        job: j1,
+                        evidence: ev17,
+                        causes: vec![in_doubt_ev, EventId::try_new(1, seq - 1).ok()?],
+                    };
+                    drop(
+                        raw_log
+                            .admit(Proposal::new(EventId::try_new(1, seq).ok()?, fact17), |_, _| {
+                                Ok::<(), ()>(())
+                            })
+                            .ok()?,
+                    );
+                    let mut replayed =
+                        ExecutionState::replay_with_contexts(raw_log.accepted(), &store).ok()?;
+                    assert_eq!(
+                        replayed.view().retry_evidence_count(j1),
+                        Some(RetryEvidenceCount::MAX)
+                    );
+                    let ev18 =
+                        RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<18>());
+                    assert_eq!(
+                        replayed.apply(Proposal::new(
+                            EventId::try_new(1, seq + 1).ok()?,
+                            Command::RecordRetryEvidence { job: j1, evidence: ev18 },
+                        )),
+                        Err(Refusal::DomainRejected(KernelError::RetryEvidenceLimitExceeded {
+                            job: j1,
+                            max: MAX_RETRY_EVIDENCE_PER_JOB,
+                        }))
+                    );
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn replays_historical_late_notifications_above_session_cap_while_blocking_live() {
+                use crate::{
+                    Fact, LateNotificationCount, MAX_LATE_NOTIFICATIONS_PER_JOB,
+                    MAX_LATE_NOTIFICATIONS_PER_SESSION, RetrySafetyEvidence, RetryWitnessId,
+                    SessionLateNotificationCount,
+                };
+
+                let checked = (|| -> Option<()> {
+                    let wf = build_single_atomic_wf()?;
+                    let mut store = ContextStore::<u32>::new();
+                    let ctx = store.intern(Context::empty()).ok()?;
+                    let mut state = ExecutionState::new();
+                    let mut seq = 1u64;
+                    let mut push = |cmd: Command| -> Option<EventId> {
+                        let ev = EventId::try_new(1, seq).ok()?;
+                        seq += 1;
+                        drop(state.apply_with_contexts(Proposal::new(ev, cmd), &store).ok()?);
+                        Some(ev)
+                    };
+                    push(Command::StartSession {
+                        session: SessionId::const_new::<2>(),
+                        workflow: wf,
+                        initial_context_id: ctx,
+                        entry_outcome: GuardTag::const_new::<1>(),
+                        run_salt: None,
+                    })?;
+                    push(Command::CreateJob {
+                        scope: ROOT_SCOPE_ID,
+                        job: JobId::const_new::<1>(),
+                        transition: TransitionId::const_new::<1>(),
+                        selected_indices: vec![0],
+                    })?;
+                    let mut retired = Vec::new();
+                    let mut retired_latest = Vec::new();
+                    for step in 1u64..=9 {
+                        let cur = JobId::try_new(step).ok()?;
+                        let next = JobId::try_new(step + 1).ok()?;
+                        push(Command::SubmitJob { job: cur, deadline_epoch_ms: None })?;
+                        push(Command::MarkInDoubt { job: cur })?;
+                        let evidence = RetrySafetyEvidence::typed_semantics(
+                            RetryWitnessId::try_new(step).ok()?,
+                        );
+                        let ev_id = push(Command::RecordRetryEvidence { job: cur, evidence })?;
+                        let retry_ev_id = push(Command::RetryJob {
+                            superseded: cur,
+                            replacement: next,
+                            evidence_event: ev_id,
+                        })?;
+                        retired.push(cur);
+                        retired_latest.push(retry_ev_id);
+                    }
+                    for &job in &retired[..8] {
+                        for idx in 0..MAX_LATE_NOTIFICATIONS_PER_JOB {
+                            push(Command::RecordLateNotification {
+                                job,
+                                detail: format!("h-{idx}"),
+                            })?;
+                        }
+                    }
+                    let mut raw_log = copy_to_raw_log(&state)?;
+                    let fact513 = Fact::LateNotificationRecorded {
+                        job: retired[8],
+                        detail: "hist-513".to_owned(),
+                        causes: vec![retired_latest[8]],
+                    };
+                    let ev513 = EventId::try_new(1, seq).ok()?;
+                    drop(
+                        raw_log
+                            .admit(Proposal::new(ev513, fact513), |_, _| Ok::<(), ()>(()))
+                            .ok()?,
+                    );
+                    let mut replayed =
+                        ExecutionState::replay_with_contexts(raw_log.accepted(), &store).ok()?;
+                    assert_eq!(
+                        replayed.view().session_late_notification_count(),
+                        SessionLateNotificationCount::MAX
+                    );
+                    assert_eq!(
+                        replayed.view().late_notification_count(retired[8]),
+                        Some(LateNotificationCount::const_new::<1>())
+                    );
+                    assert_eq!(
+                        replayed.apply(Proposal::new(
+                            EventId::try_new(1, seq + 1).ok()?,
+                            Command::RecordLateNotification {
+                                job: retired[8],
+                                detail: "live-514".to_owned(),
+                            },
+                        )),
+                        Err(Refusal::DomainRejected(
+                            KernelError::SessionLateNotificationLimitExceeded {
+                                max: MAX_LATE_NOTIFICATIONS_PER_SESSION,
+                            }
+                        ))
+                    );
+                    Some(())
+                })();
                 assert_eq!(checked, Some(()));
             }
         }
