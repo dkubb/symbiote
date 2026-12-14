@@ -30,15 +30,30 @@ use crate::plan_runner::BoundedListError;
 use crate::session::{AppError, EventCount, checked_event_count};
 use crate::status::{MAX_STATUS_JOBS, StatusDisposition, inspect_session_status};
 
+/// Concrete resolution applied to a reconciled `Job`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReconcileResolution {
+    /// Non-cancelled `Job` superseded by a freshly queued replacement `Job`.
+    Retried {
+        /// Newly queued replacement `JobId` admitted via `Fact::JobRetried`.
+        replacement_job: JobId,
+        /// Durable `EventId` of the authorizing `Fact::RetryEvidenceRecorded`.
+        evidence_event: EventId,
+    },
+    /// Cancel-requested `Job` terminated via `Fact::JobCancelled`.
+    Cancelled {
+        /// Durable `EventId` of the persisted `Fact::JobCancelled`.
+        cancelled_event: EventId,
+    },
+}
+
 /// One reconciled `Job` transition emitted by [`reconcile_session_jobs`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ReconciledJobEntry {
     /// Original `InDoubt` (or orphaned `Submitted`/`Running`) `JobId`.
     pub original_job: JobId,
-    /// Newly queued replacement `JobId` admitted via `Fact::JobRetried`.
-    pub replacement_job: JobId,
-    /// Durable `EventId` of the authorizing `Fact::RetryEvidenceRecorded`.
-    pub evidence_event: EventId,
+    /// Concrete resolution applied to `original_job` (`Retried` or `Cancelled`).
+    pub resolution: ReconcileResolution,
 }
 
 /// Bounded ascending collection of [`ReconciledJobEntry`] records (`0..=MAX_STATUS_JOBS`).
@@ -446,6 +461,7 @@ fn reconcile_session_jobs_with_max_events(
     let mut reconciled = Vec::with_capacity(targets.len());
 
     for job_id in targets {
+        let cancel_requested = coord.view().job(job_id).is_some_and(|rec| rec.cancel_requested);
         if coord
             .view()
             .job(job_id)
@@ -453,33 +469,35 @@ fn reconcile_session_jobs_with_max_events(
         {
             drop(coord.mark_in_doubt(job_id)?);
         }
-        let witness = derive_retry_witness_id(session_id, job_id, &options.evidence);
-        let expected_safety = RetrySafetyEvidence::explicit_policy(witness);
-        let evidence_event = if let Some(existing_id) =
-            find_matching_evidence_for_current_in_doubt(coord.view(), job_id, expected_safety)
-        {
-            existing_id
+        let resolution = if cancel_requested {
+            let cancelled = coord.resolve_in_doubt_cancelled(job_id)?;
+            ReconcileResolution::Cancelled { cancelled_event: cancelled.id() }
         } else {
-            coord.record_retry_evidence(job_id, expected_safety)?.id()
+            let witness = derive_retry_witness_id(session_id, job_id, &options.evidence);
+            let expected_safety = RetrySafetyEvidence::explicit_policy(witness);
+            let evidence_event = if let Some(existing_id) =
+                find_matching_evidence_for_current_in_doubt(coord.view(), job_id, expected_safety)
+            {
+                existing_id
+            } else {
+                coord.record_retry_evidence(job_id, expected_safety)?.id()
+            };
+            let retried = coord.retry_job(job_id, evidence_event)?;
+            let replacement_job = match retried.payload() {
+                Fact::JobRetried { replacement, .. } => *replacement,
+                _ => {
+                    return Err(AppError::InvalidConfig {
+                        field: "job",
+                        detail: format!(
+                            "unexpected fact admitted when retrying job {}",
+                            job_id.as_u64()
+                        ),
+                    });
+                }
+            };
+            ReconcileResolution::Retried { replacement_job, evidence_event }
         };
-        let retried = coord.retry_job(job_id, evidence_event)?;
-        let replacement_job = match retried.payload() {
-            Fact::JobRetried { replacement, .. } => *replacement,
-            _ => {
-                return Err(AppError::InvalidConfig {
-                    field: "job",
-                    detail: format!(
-                        "unexpected fact admitted when retrying job {}",
-                        job_id.as_u64()
-                    ),
-                });
-            }
-        };
-        reconciled.push(ReconciledJobEntry {
-            original_job: job_id,
-            replacement_job,
-            evidence_event,
-        });
+        reconciled.push(ReconciledJobEntry { original_job: job_id, resolution });
     }
 
     drop(coord);
@@ -519,7 +537,8 @@ mod tests {
     use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
     use super::{
-        ReconcileWorker, ReconciledJobList, derive_retry_witness_id, reconcile_session_jobs,
+        ReconcileResolution, ReconcileWorker, ReconciledJobList, derive_retry_witness_id,
+        reconcile_session_jobs,
     };
     use crate::cli::{
         OutputFormat, ReconcileEvidence, ReconcileOptions, ReconcileTarget, StateDirPath,
@@ -844,7 +863,11 @@ mod tests {
             })
             .ok()?;
             assert_eq!(rec_j2.reconciled_jobs.len(), 1);
-            let used_j2_ev = rec_j2.reconciled_jobs[0].evidence_event;
+            let ReconcileResolution::Retried { evidence_event: used_j2_ev, .. } =
+                rec_j2.reconciled_jobs[0].resolution
+            else {
+                return None;
+            };
             assert_ne!(used_j2_ev, stale_a_id);
             assert_ne!(used_j2_ev, wrong_kind_id);
 
@@ -858,7 +881,12 @@ mod tests {
             })
             .ok()?;
             assert_eq!(rec_j3.reconciled_jobs.len(), 1);
-            assert_ne!(rec_j3.reconciled_jobs[0].evidence_event, old_j3_ev_id);
+            let ReconcileResolution::Retried { evidence_event: used_j3_ev, .. } =
+                rec_j3.reconciled_jobs[0].resolution
+            else {
+                return None;
+            };
+            assert_ne!(used_j3_ev, old_j3_ev_id);
             Some(())
         })();
         assert_eq!(checked, Some(()));
@@ -974,6 +1002,108 @@ mod tests {
             .ok()?;
             assert_eq!(exact.reconciled_jobs.len(), 2);
             assert_eq!(exact.remaining_in_doubt.into_inner(), 0);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn reconcile_resolves_cancel_requested_in_doubt_and_running_jobs_via_cancelled() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempReconcileDir::new("cancel-requested").ok()?;
+            let state_dir = tmp.state_dir()?;
+            seed_two_in_doubt_jobs(&state_dir)?;
+            let j2 = JobId::const_new::<2>();
+            let j3 = JobId::const_new::<3>();
+
+            // Leave j2 as (InDoubt, cancel_requested=true) and bring j3 back to (Running, cancel_requested=true).
+            let persistence = SessionPersistence::open(state_dir.as_str()).ok()?;
+            let store = persistence.open_event_log().ok()?;
+            let (ctx_log, ctxs) = persistence.open_context_log::<String>().ok()?;
+            let mut coord = Coordinator::recover_with_context_sink(
+                store,
+                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                ScriptedWorker::default(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                ctxs,
+                ctx_log,
+            )
+            .ok()?;
+            coord
+                .worker_mut()
+                .reports
+                .push_back(symbiote_runtime::WorkerReport::Reconciled { job: j2 });
+            coord
+                .worker_mut()
+                .reports
+                .push_back(symbiote_runtime::WorkerReport::Reconciled { job: j3 });
+            drop(coord.tick().ok()?);
+            drop(coord.tick().ok()?);
+            drop(coord.request_cancel(j2).ok()?);
+            drop(coord.mark_in_doubt(j2).ok()?);
+            drop(coord.request_cancel(j3).ok()?);
+            assert_eq!(coord.view().job(j2)?.phase, symbiote_kernel::JobPhase::InDoubt);
+            assert_eq!(coord.view().job(j3)?.phase, symbiote_kernel::JobPhase::Running);
+            drop(coord);
+
+            let ev = ReconcileEvidence::from_str("verified cancelled worker exited").ok()?;
+            let current_len = inspect_session_status(&state_dir).ok()?.accepted_events.into_inner();
+            let before = snapshot_dir(&tmp.path)?;
+
+            // Total needed for --all: j2 needs 1 (JobCancelled), j3 needs 2 (JobInDoubt + JobCancelled) = 3.
+            // With only 2 slots left, refused call must leave state_dir byte-for-byte unchanged!
+            let tight = super::reconcile_session_jobs_with_max_events(
+                &ReconcileOptions {
+                    state_dir: state_dir.clone(),
+                    target: ReconcileTarget::All,
+                    evidence: ev.clone(),
+                    format: OutputFormat::Json,
+                },
+                current_len + 2,
+            );
+            assert!(matches!(
+                tight,
+                Err(AppError::Runtime(symbiote_runtime::RuntimeError::EventLogCapacityExceeded))
+            ));
+            assert_eq!(snapshot_dir(&tmp.path)?, before);
+
+            // With full headroom, --all resolves both cancel-requested jobs cleanly to Cancelled!
+            let summary = reconcile_session_jobs(&ReconcileOptions {
+                state_dir: state_dir.clone(),
+                target: ReconcileTarget::All,
+                evidence: ev,
+                format: OutputFormat::Json,
+            })
+            .ok()?;
+            assert_eq!(summary.reconciled_jobs.len(), 2);
+            assert!(matches!(
+                summary.reconciled_jobs[0].resolution,
+                ReconcileResolution::Cancelled { .. }
+            ));
+            assert!(matches!(
+                summary.reconciled_jobs[1].resolution,
+                ReconcileResolution::Cancelled { .. }
+            ));
+            assert_eq!(summary.remaining_in_doubt.into_inner(), 0);
+            let post = inspect_session_status(&state_dir).ok()?;
+            assert_eq!(post.admission_count.into_inner(), 0);
+            assert_eq!(
+                post.jobs.iter().find(|j| j.job_id == j2)?.phase,
+                symbiote_kernel::JobPhase::Cancelled
+            );
+            assert_eq!(
+                post.jobs.iter().find(|j| j.job_id == j3)?.phase,
+                symbiote_kernel::JobPhase::Cancelled
+            );
+
+            // Verify both text and JSON formatting render cancelled resolutions cleanly.
+            let text = crate::format::format_reconcile_summary(&summary, OutputFormat::Text);
+            assert!(text.contains("resolution=cancelled"));
+            let json_str = crate::format::format_reconcile_summary(&summary, OutputFormat::Json);
+            let parsed: serde_json::Value = serde_json::from_str(&json_str).ok()?;
+            assert_eq!(parsed["reconciled_jobs"][0]["resolution"], "cancelled");
+            assert!(parsed["reconciled_jobs"][0]["cancelled_event"].is_string());
             Some(())
         })();
         assert_eq!(checked, Some(()));

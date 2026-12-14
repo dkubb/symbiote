@@ -212,7 +212,8 @@ pub use crate::plan_runner::{
     format_fact_progress_ndjson_with_diagnostic, load_and_compile_plan,
 };
 pub use crate::reconcile::{
-    ReconcileSummary, ReconciledJobEntry, ReconciledJobList, reconcile_session_jobs,
+    ReconcileResolution, ReconcileSummary, ReconciledJobEntry, ReconciledJobList,
+    reconcile_session_jobs,
 };
 pub use crate::session::{
     AppError, CAP_CODE, CAP_DRAFT, CAP_INTEGRATE, CAP_PLAN, CAP_REMEDIATE, CAP_TESTS, CAP_VERIFY,

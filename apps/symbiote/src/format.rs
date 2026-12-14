@@ -11,7 +11,7 @@ use crate::cli::OutputFormat;
 use crate::plan_runner::{
     CompiledStepSummary, PlanDryRunSummary, PlanExecutionOutput, PlanRunSummary,
 };
-use crate::reconcile::{ReconcileSummary, ReconciledJobEntry};
+use crate::reconcile::{ReconcileResolution, ReconcileSummary, ReconciledJobEntry};
 use crate::session::SessionSummary;
 use crate::status::{JobStatusSummary, SessionStatusSummary};
 
@@ -410,12 +410,18 @@ pub fn format_session_status(status: &SessionStatusSummary, format: OutputFormat
 fn reconciled_jobs_json(entries: &[ReconciledJobEntry]) -> Vec<Value> {
     entries
         .iter()
-        .map(|entry| {
-            json!({
+        .map(|entry| match entry.resolution {
+            ReconcileResolution::Retried { replacement_job, evidence_event } => json!({
                 "original_job": entry.original_job.as_u64(),
-                "replacement_job": entry.replacement_job.as_u64(),
-                "evidence_event": entry.evidence_event.to_string(),
-            })
+                "resolution": "retried",
+                "replacement_job": replacement_job.as_u64(),
+                "evidence_event": evidence_event.to_string(),
+            }),
+            ReconcileResolution::Cancelled { cancelled_event } => json!({
+                "original_job": entry.original_job.as_u64(),
+                "resolution": "cancelled",
+                "cancelled_event": cancelled_event.to_string(),
+            }),
         })
         .collect()
 }
@@ -442,13 +448,25 @@ pub fn format_reconcile_summary(summary: &ReconcileSummary, format: OutputFormat
     let _ = writeln!(out, "evidence: {}", summary.evidence.as_str());
     let _ = writeln!(out, "reconciled_jobs:");
     for entry in summary.reconciled_jobs.as_slice() {
-        let _ = writeln!(
-            out,
-            "  - original_job={} replacement_job={} evidence_event={}",
-            entry.original_job.as_u64(),
-            entry.replacement_job.as_u64(),
-            entry.evidence_event,
-        );
+        match entry.resolution {
+            ReconcileResolution::Retried { replacement_job, evidence_event } => {
+                let _ = writeln!(
+                    out,
+                    "  - original_job={} resolution=retried replacement_job={} evidence_event={}",
+                    entry.original_job.as_u64(),
+                    replacement_job.as_u64(),
+                    evidence_event,
+                );
+            }
+            ReconcileResolution::Cancelled { cancelled_event } => {
+                let _ = writeln!(
+                    out,
+                    "  - original_job={} resolution=cancelled cancelled_event={}",
+                    entry.original_job.as_u64(),
+                    cancelled_event,
+                );
+            }
+        }
     }
     let _ = writeln!(out, "remaining_in_doubt: {}", summary.remaining_in_doubt.into_inner());
     let _ = write!(out, "disposition: {}", summary.disposition.as_str());
