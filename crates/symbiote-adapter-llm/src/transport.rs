@@ -838,7 +838,7 @@ impl HttpTransport for FakeHttpTransport {
 
 impl<T: HttpTransport> HttpTransport for Arc<Mutex<T>> {
     fn max_timeout_secs(&self) -> Option<TimeoutSecs> {
-        self.lock().ok().and_then(|guard| guard.max_timeout_secs())
+        self.try_lock().ok().and_then(|guard| guard.max_timeout_secs())
     }
 
     fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
@@ -1287,16 +1287,21 @@ impl Drop for ThreadedHttpHandle {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadedHttpTransportSpawner<T> {
     transport: T,
+    cached_max_timeout_secs: Option<TimeoutSecs>,
+}
+
+impl<T: HttpTransport> ThreadedHttpTransportSpawner<T> {
+    /// Wrap a cloneable [`HttpTransport`] for concurrent background execution,
+    /// snapshotting its configured timeout ceiling outside any execution mutex.
+    #[inline]
+    #[must_use]
+    pub fn new(transport: T) -> Self {
+        let cached_max_timeout_secs = transport.max_timeout_secs();
+        Self { transport, cached_max_timeout_secs }
+    }
 }
 
 impl<T> ThreadedHttpTransportSpawner<T> {
-    /// Wrap a cloneable [`HttpTransport`] for concurrent background execution.
-    #[inline]
-    #[must_use]
-    pub const fn new(transport: T) -> Self {
-        Self { transport }
-    }
-
     /// Borrow the underlying [`HttpTransport`].
     #[inline]
     #[must_use]
@@ -1318,7 +1323,7 @@ impl<T: HttpTransport + Clone + Send + 'static> HttpTransportSpawner
     type Handle = ThreadedHttpHandle;
 
     fn max_timeout_secs(&self) -> Option<TimeoutSecs> {
-        self.transport.max_timeout_secs()
+        self.transport.max_timeout_secs().or(self.cached_max_timeout_secs)
     }
 
     fn spawn_post_json(&mut self, request: &HttpRequest) -> Result<Self::Handle, TransportError> {
