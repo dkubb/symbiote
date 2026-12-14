@@ -5310,10 +5310,10 @@ fn check_port_parity_with(
     let crates_dir = repo_root.join("crates");
     let packages = discover_package_dirs(&crates_dir)?;
     let mut discovered_traits: BTreeMap<(String, String), DiscoveredPubTrait> = BTreeMap::new();
-    let mut crate_reexports: BTreeMap<String, CrateRootReexports> = BTreeMap::new();
+    let mut crate_reexports: BTreeMap<String, CrateExportGraph> = BTreeMap::new();
     for (pkg_name, pkg_dir) in &packages {
         let mut crate_traits = Vec::new();
-        let mut reexports = CrateRootReexports::default();
+        let mut reexports = CrateExportGraph::default();
         collect_crate_pub_traits(pkg_dir, &mut crate_traits, &mut reexports)?;
         crate_reexports.insert(pkg_name.clone(), reexports);
         for trait_info in crate_traits {
@@ -5406,7 +5406,7 @@ fn check_port_parity_with(
 fn build_expected_port_paths(
     expected_ports: &BTreeMap<(String, String), (&str, &str)>,
     discovered_traits: &BTreeMap<(String, String), DiscoveredPubTrait>,
-    crate_reexports: &BTreeMap<String, CrateRootReexports>,
+    crate_reexports: &BTreeMap<String, CrateExportGraph>,
 ) -> BTreeMap<Vec<String>, (String, String)> {
     let mut expected_port_paths: BTreeMap<Vec<String>, (String, String)> = BTreeMap::new();
     for (key, &(crate_name, trait_name)) in expected_ports {
@@ -5425,8 +5425,8 @@ fn build_expected_port_paths(
         if let Some(reexports) = crate_reexports.get(crate_name) {
             let mut rel_target = trait_info.mod_path.clone();
             rel_target.push(trait_name.to_owned());
-            for exported_name in reexports.exported_root_names_for(&rel_target) {
-                expected_port_paths.insert(vec![crate_ident.clone(), exported_name], key.clone());
+            for exported_path in reexports.public_export_paths_for(crate_ident, &rel_target) {
+                expected_port_paths.insert(exported_path, key.clone());
             }
         }
     }
@@ -6222,54 +6222,293 @@ struct DiscoveredPubTrait {
     line: usize,
 }
 
-#[derive(Debug, Default)]
-struct CrateRootReexports {
-    explicit: Vec<(Vec<String>, String)>,
-    globs: Vec<Vec<String>>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExportBinding {
+    Local(Vec<String>),
+    Opaque,
 }
 
-impl CrateRootReexports {
-    fn record_from_root_items(&mut self, items: &[syn::Item], inherited_cfg: &CfgExpr) {
+#[derive(Debug, Default)]
+struct CrateModuleExportInfo {
+    local_defs: BTreeMap<String, (Vec<String>, bool)>,
+    private_aliases: BTreeMap<String, Vec<String>>,
+    explicit_pub_uses: Vec<(String, Vec<String>, bool)>,
+    glob_pub_uses: Vec<(Vec<String>, bool)>,
+}
+
+type ModuleExportMap = BTreeMap<Vec<String>, BTreeMap<String, ExportBinding>>;
+
+#[derive(Debug, Default)]
+struct CrateExportGraph {
+    modules: BTreeMap<Vec<String>, CrateModuleExportInfo>,
+}
+
+impl CrateExportGraph {
+    fn record_from_module_items(
+        &mut self,
+        mod_path: &[String],
+        items: &[syn::Item],
+        inherited_cfg: &CfgExpr,
+    ) {
+        let entry = self.modules.entry(mod_path.to_vec()).or_default();
+        for item in items {
+            if conjoin_attrs_cfg(inherited_cfg, item_attrs(item)).is_none() {
+                continue;
+            }
+            let (local_ident, is_pub_mod) = match item {
+                syn::Item::Trait(i) => (Some(&i.ident), false),
+                syn::Item::TraitAlias(i) => (Some(&i.ident), false),
+                syn::Item::Struct(i) => (Some(&i.ident), false),
+                syn::Item::Enum(i) => (Some(&i.ident), false),
+                syn::Item::Union(i) => (Some(&i.ident), false),
+                syn::Item::Type(i) => (Some(&i.ident), false),
+                syn::Item::Mod(i) => (Some(&i.ident), matches!(i.vis, syn::Visibility::Public(_))),
+                _ => (None, false),
+            };
+            if let Some(ident) = local_ident {
+                let name = unraw_ident(ident);
+                let mut full = mod_path.to_vec();
+                full.push(name.clone());
+                entry
+                    .local_defs
+                    .entry(name)
+                    .and_modify(|(_, prev_pub)| *prev_pub |= is_pub_mod)
+                    .or_insert((full, is_pub_mod));
+            }
+        }
         for binding in collect_item_use_bindings(
             items
                 .iter()
                 .filter(|item| conjoin_attrs_cfg(inherited_cfg, item_attrs(item)).is_some()),
         ) {
-            if !binding.is_exported || binding.leading_colon {
+            if binding.path.is_empty() {
                 continue;
             }
-            let stripped: Vec<String> = match binding.path.first().map(String::as_str) {
-                Some("crate" | "self") => binding.path.iter().skip(1).cloned().collect(),
-                _ => binding.path.clone(),
-            };
-            if stripped.is_empty() {
-                continue;
-            }
-            match binding.local_name {
-                Some(local) => self.explicit.push((stripped, local)),
-                None => {
-                    if !self.globs.contains(&stripped) {
-                        self.globs.push(stripped);
+            if binding.is_exported {
+                if let Some(local) = binding.local_name {
+                    entry.explicit_pub_uses.push((local, binding.path, binding.leading_colon));
+                } else {
+                    let glob = (binding.path, binding.leading_colon);
+                    if !entry.glob_pub_uses.contains(&glob) {
+                        entry.glob_pub_uses.push(glob);
                     }
                 }
+            } else if !binding.leading_colon
+                && let Some(local) = binding.local_name
+            {
+                entry.private_aliases.insert(local, binding.path);
             }
         }
     }
 
-    fn exported_root_names_for(&self, rel_target: &[String]) -> Vec<String> {
-        let mut names = Vec::new();
-        for (target, exported_name) in &self.explicit {
-            if target.as_slice() == rel_target && !names.contains(exported_name) {
-                names.push(exported_name.clone());
+    fn normalize_use_path(
+        mod_path: &[String],
+        raw: &[String],
+        leading_colon: bool,
+        mod_info: &CrateModuleExportInfo,
+    ) -> Option<Vec<String>> {
+        if leading_colon || raw.is_empty() {
+            return None;
+        }
+        let mut expanded = raw.to_vec();
+        for _ in 0..8 {
+            let first = expanded.first()?;
+            let Some(rep) = mod_info.private_aliases.get(first) else {
+                break;
+            };
+            if rep.first() == Some(first) {
+                break;
+            }
+            let mut next = rep.clone();
+            next.extend(expanded.iter().skip(1).cloned());
+            expanded = next;
+        }
+        let first = expanded.first().map(String::as_str)?;
+        match first {
+            "crate" => Some(expanded[1..].to_vec()),
+            "self" => {
+                let mut out = mod_path.to_vec();
+                out.extend(expanded[1..].iter().cloned());
+                Some(out)
+            }
+            "super" => {
+                let super_count = expanded.iter().take_while(|seg| seg.as_str() == "super").count();
+                if super_count > mod_path.len() {
+                    return None;
+                }
+                let mut out = mod_path[..mod_path.len() - super_count].to_vec();
+                out.extend(expanded[super_count..].iter().cloned());
+                Some(out)
+            }
+            _ if mod_path.is_empty() => Some(expanded),
+            _ if mod_info.local_defs.contains_key(first) => {
+                let mut out = mod_path.to_vec();
+                out.extend(expanded);
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_in_crate(
+        explicit_exports: &ModuleExportMap,
+        glob_exports: &ModuleExportMap,
+        path: &[String],
+    ) -> Option<ExportBinding> {
+        let mut cur = Vec::new();
+        for seg in path {
+            let found = explicit_exports
+                .get(&cur)
+                .and_then(|map| map.get(seg))
+                .or_else(|| glob_exports.get(&cur).and_then(|map| map.get(seg)));
+            match found {
+                Some(ExportBinding::Local(next)) => cur = next.clone(),
+                Some(ExportBinding::Opaque) => return Some(ExportBinding::Opaque),
+                None => return None,
             }
         }
-        if let Some((trait_name, mod_prefix)) = rel_target.split_last()
-            && self.globs.iter().any(|glob| glob.as_slice() == mod_prefix)
-            && !names.contains(trait_name)
-        {
-            names.push(trait_name.clone());
+        Some(ExportBinding::Local(cur))
+    }
+
+    fn resolve_reexports(&self) -> (ModuleExportMap, ModuleExportMap) {
+        let mut explicit_exports: ModuleExportMap = BTreeMap::new();
+        let mut glob_exports: ModuleExportMap = BTreeMap::new();
+        for (mod_path, info) in &self.modules {
+            let entry = explicit_exports.entry(mod_path.clone()).or_default();
+            for (name, (canonical, _)) in &info.local_defs {
+                entry.insert(name.clone(), ExportBinding::Local(canonical.clone()));
+            }
+            glob_exports.entry(mod_path.clone()).or_default();
         }
-        names
+
+        for _ in 0..16 {
+            let mut changed = false;
+            for (mod_path, info) in &self.modules {
+                for (local_name, raw_path, leading_colon) in &info.explicit_pub_uses {
+                    let resolved =
+                        Self::normalize_use_path(mod_path, raw_path, *leading_colon, info)
+                            .and_then(|p| {
+                                Self::resolve_in_crate(&explicit_exports, &glob_exports, &p)
+                            })
+                            .unwrap_or(ExportBinding::Opaque);
+                    let exp_map = explicit_exports.entry(mod_path.clone()).or_default();
+                    if exp_map.get(local_name) != Some(&resolved) {
+                        exp_map.insert(local_name.clone(), resolved);
+                        changed = true;
+                    }
+                    if let Some(g_map) = glob_exports.get_mut(mod_path)
+                        && g_map.remove(local_name).is_some()
+                    {
+                        changed = true;
+                    }
+                }
+            }
+            for (mod_path, info) in &self.modules {
+                for (raw_path, leading_colon) in &info.glob_pub_uses {
+                    let Some(local_path) =
+                        Self::normalize_use_path(mod_path, raw_path, *leading_colon, info)
+                    else {
+                        continue;
+                    };
+                    let Some(ExportBinding::Local(target_mod)) =
+                        Self::resolve_in_crate(&explicit_exports, &glob_exports, &local_path)
+                    else {
+                        continue;
+                    };
+                    let mut target_items: BTreeMap<String, ExportBinding> = BTreeMap::new();
+                    if let Some(t_globs) = glob_exports.get(&target_mod) {
+                        for (k, v) in t_globs {
+                            target_items.insert(k.clone(), v.clone());
+                        }
+                    }
+                    if let Some(t_exp) = explicit_exports.get(&target_mod) {
+                        for (k, v) in t_exp {
+                            target_items.insert(k.clone(), v.clone());
+                        }
+                    }
+                    for (name, binding) in target_items {
+                        if explicit_exports.get(mod_path).is_some_and(|exp| exp.contains_key(&name))
+                        {
+                            continue;
+                        }
+                        let g_map = glob_exports.entry(mod_path.clone()).or_default();
+                        match g_map.get(&name) {
+                            None => {
+                                g_map.insert(name, binding);
+                                changed = true;
+                            }
+                            Some(existing) if existing != &binding => {
+                                if *existing != ExportBinding::Opaque {
+                                    g_map.insert(name, ExportBinding::Opaque);
+                                    changed = true;
+                                }
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        (explicit_exports, glob_exports)
+    }
+
+    fn public_export_paths_for(
+        &self,
+        crate_ident: &str,
+        rel_target: &[String],
+    ) -> Vec<Vec<String>> {
+        let (explicit_exports, glob_exports) = self.resolve_reexports();
+        let mut results = Vec::new();
+        let mut queue: Vec<(Vec<String>, Vec<String>)> = vec![(Vec::new(), Vec::new())];
+        let mut visited: BTreeSet<(Vec<String>, Vec<String>)> = BTreeSet::new();
+
+        while let Some((public_prefix, mod_path)) = queue.pop() {
+            if !visited.insert((public_prefix.clone(), mod_path.clone())) {
+                continue;
+            }
+            let mod_info = self.modules.get(&mod_path);
+            let mut effective: BTreeMap<String, (ExportBinding, bool)> = BTreeMap::new();
+            if let Some(g_map) = glob_exports.get(&mod_path) {
+                for (name, binding) in g_map {
+                    effective.insert(name.clone(), (binding.clone(), true));
+                }
+            }
+            if let Some(e_map) = explicit_exports.get(&mod_path) {
+                for (name, binding) in e_map {
+                    let is_pub_reexport = mod_info.is_some_and(|info| {
+                        info.explicit_pub_uses.iter().any(|(n, _, _)| n == name)
+                    });
+                    let is_pub_mod = mod_info
+                        .and_then(|info| info.local_defs.get(name))
+                        .is_some_and(|(_, is_pub)| *is_pub);
+                    effective
+                        .insert(name.clone(), (binding.clone(), is_pub_reexport || is_pub_mod));
+                }
+            }
+            for (name, (binding, is_pub_edge)) in effective {
+                let ExportBinding::Local(dest) = binding else {
+                    continue;
+                };
+                if dest.as_slice() == rel_target {
+                    let mut full = Vec::with_capacity(2 + public_prefix.len());
+                    full.push(crate_ident.to_owned());
+                    full.extend(public_prefix.iter().cloned());
+                    full.push(name.clone());
+                    if !results.contains(&full) {
+                        results.push(full);
+                    }
+                }
+                if is_pub_edge && self.modules.contains_key(&dest) && public_prefix.len() < 8 {
+                    let mut next_prefix = public_prefix.clone();
+                    next_prefix.push(name);
+                    queue.push((next_prefix, dest));
+                }
+            }
+        }
+        results
     }
 }
 
@@ -6284,7 +6523,7 @@ fn format_mod_path(pkg_name: &str, mod_path: &[String]) -> String {
 fn collect_crate_pub_traits(
     pkg_dir: &Path,
     out: &mut Vec<DiscoveredPubTrait>,
-    reexports: &mut CrateRootReexports,
+    reexports: &mut CrateExportGraph,
 ) -> Result<(), String> {
     let mut safe_macro_rules = BTreeSet::new();
     let mut active_stack = BTreeSet::new();
@@ -6316,7 +6555,7 @@ fn collect_pub_traits_in_file(
     inherited_cfg: &CfgExpr,
     safe_macro_rules: &mut BTreeSet<String>,
     active_stack: &mut BTreeSet<PathBuf>,
-    reexports: &mut CrateRootReexports,
+    reexports: &mut CrateExportGraph,
     out: &mut Vec<DiscoveredPubTrait>,
 ) -> Result<(), String> {
     let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
@@ -6331,9 +6570,6 @@ fn collect_pub_traits_in_file(
         let Some(file_cfg) = conjoin_attrs_cfg(inherited_cfg, &parsed.attrs) else {
             return Ok(());
         };
-        if mod_path.is_empty() {
-            reexports.record_from_root_items(&parsed.items, &file_cfg);
-        }
         let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
         let (path_attr_dir, submod_dir) = module_search_dirs(file, is_root_or_path_attr);
         collect_pub_traits_in_items(
@@ -6372,9 +6608,10 @@ fn collect_pub_traits_in_items(
     items: &[syn::Item],
     safe_macro_rules: &mut BTreeSet<String>,
     active_stack: &mut BTreeSet<PathBuf>,
-    reexports: &mut CrateRootReexports,
+    reexports: &mut CrateExportGraph,
     out: &mut Vec<DiscoveredPubTrait>,
 ) -> Result<(), String> {
+    reexports.record_from_module_items(mod_path, items, inherited_cfg);
     for item in items {
         let Some(item_cfg) = conjoin_attrs_cfg(inherited_cfg, item_attrs(item)) else {
             continue;
@@ -6474,7 +6711,7 @@ fn collect_pub_traits_in_item_macro(
     item_macro: &syn::ItemMacro,
     safe_macro_rules: &mut BTreeSet<String>,
     active_stack: &mut BTreeSet<PathBuf>,
-    reexports: &mut CrateRootReexports,
+    reexports: &mut CrateExportGraph,
     out: &mut Vec<DiscoveredPubTrait>,
 ) -> Result<(), String> {
     if is_macro_rules_path(&item_macro.mac.path) {
@@ -12349,6 +12586,111 @@ runs:
                 && alias_err.contains("demo-rt::SystemClock"),
             "unexpected error: {alias_err}"
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn port_parity_resolves_transitive_reexports_and_explicit_glob_shadowing() -> Result<(), String>
+    {
+        let dir = TempDir::new("port-parity-reexport-identity")?;
+        dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+        dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+        let manifest = [super::PublicTraitManifestEntry {
+            crate_name: "demo-rt",
+            trait_name: "ClockPort",
+            kind: super::PublicTraitKind::Port,
+        }];
+
+        // Explicit external reexport shadows root glob `pub use v2::*;`.
+        dir.write(
+            "crates/demo-rt/src/lib.rs",
+            concat!(
+                "pub mod v2 {\n",
+                "    pub trait ClockPort {}\n",
+                "    pub struct Marker;\n",
+                "}\n",
+                "pub use v2::*;\n",
+                "pub use std::cmp::Eq as ClockPort;\n",
+            ),
+        )?;
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            "struct Sim;\nimpl demo_rt::ClockPort for Sim {}\n",
+        )?;
+        let shadow_err =
+            super::check_port_parity_with(&dir.path, &manifest).err().ok_or_else(|| {
+                "expected explicit reexport shadowing root glob to reject demo_rt::ClockPort"
+                    .to_owned()
+            })?;
+        assert!(shadow_err.contains("demo-rt::ClockPort"), "unexpected error: {shadow_err}");
+
+        // Leading-colon explicit reexport also shadows root glob.
+        dir.write(
+            "crates/demo-rt/src/lib.rs",
+            concat!(
+                "pub mod v2 { pub trait ClockPort {} }\n",
+                "pub use v2::*;\n",
+                "pub use ::std::cmp::Eq as ClockPort;\n",
+            ),
+        )?;
+        let leading_err = super::check_port_parity_with(&dir.path, &manifest)
+            .err()
+            .ok_or_else(|| "expected leading-colon explicit reexport to shadow glob".to_owned())?;
+        assert!(leading_err.contains("demo-rt::ClockPort"), "unexpected error: {leading_err}");
+
+        // Intermediate module shadowing propagates to root glob.
+        dir.write(
+            "crates/demo-rt/src/lib.rs",
+            concat!(
+                "pub mod v2 { pub trait ClockPort {} }\n",
+                "pub mod mid {\n",
+                "    pub use super::v2::*;\n",
+                "    pub use std::cmp::Eq as ClockPort;\n",
+                "}\n",
+                "pub use mid::*;\n",
+            ),
+        )?;
+        let mid_shadow_err =
+            super::check_port_parity_with(&dir.path, &manifest).err().ok_or_else(|| {
+                "expected intermediate module shadowing to block root glob".to_owned()
+            })?;
+        assert!(
+            mid_shadow_err.contains("demo-rt::ClockPort"),
+            "unexpected error: {mid_shadow_err}"
+        );
+
+        // Legitimate chained reexport through intermediate module succeeds at both root and mid.
+        dir.write(
+            "crates/demo-rt/src/lib.rs",
+            concat!(
+                "mod inner { pub trait ClockPort {} }\n",
+                "pub mod mid { pub use crate::inner::ClockPort; }\n",
+                "pub use mid::ClockPort;\n",
+            ),
+        )?;
+        assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            "struct Sim;\nimpl demo_rt::mid::ClockPort for Sim {}\n",
+        )?;
+        assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+        // Chained glob reexport through intermediate module also succeeds.
+        dir.write(
+            "crates/demo-rt/src/lib.rs",
+            concat!(
+                "mod inner { pub trait ClockPort {} }\n",
+                "pub mod mid { pub use super::inner::*; }\n",
+                "pub use mid::*;\n",
+            ),
+        )?;
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            "struct Sim;\nimpl demo_rt::ClockPort for Sim {}\n",
+        )?;
+        assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
 
         Ok(())
     }
