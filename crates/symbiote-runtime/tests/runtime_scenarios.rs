@@ -6045,3 +6045,138 @@ fn ordered_worker_port_recovery_retires_stale_ready_and_unacked_in_doubt_reports
     })();
     assert_eq!(checked, Some(()));
 }
+
+fn assert_single_step_completes_under_drain_only(tag: GuardTag) -> Option<()> {
+    let j1 = JobId::const_new::<1>();
+    let one_wf = sequence(vec![CapabilityId::const_new::<9>()]).ok()?;
+    let mut single = Coordinator::new(
+        InMemoryEventLogStore::new(),
+        InMemoryPatternCatalog::new(),
+        DurableAckWorker::default(),
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+        ContextStore::<String>::new(),
+    );
+    single
+        .start_session(
+            SessionId::const_new::<261>(),
+            one_wf,
+            Context::try_new(vec!["solo".to_owned()]).ok()?,
+            tag,
+        )
+        .ok()?;
+    assert_eq!(single.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+    assert_eq!(single.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+    single.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+    single.worker_mut().reports.push_back(WorkerReport::Succeeded {
+        job: j1,
+        outcome: tag,
+        context_delta: vec!["solo-done".to_owned()],
+        expansion: None,
+    });
+    assert_eq!(single.tick_drain_only().map(|o| o.kind()), Ok(TickKind::Progressed));
+    assert_eq!(single.tick_drain_only().map(|o| o.kind()), Ok(TickKind::Progressed));
+    let TickOutcome::Completed(exit_tokens) = single.tick_drain_only().ok()? else {
+        return None;
+    };
+    assert_eq!(exit_tokens.len(), 1);
+    Some(())
+}
+
+/// Bound to `spec/features/runtime.feature` (`@RT-26`).
+#[test]
+fn rt_26_drain_only_tick_mode_finishes_in_flight_jobs_without_submitting_new_jobs() {
+    use symbiote_atlas::fan_out_join;
+    use symbiote_runtime::TickMode;
+    use symbiote_scheduler::{AdmissionCount, BlockedCounts, CreatedJobCount};
+
+    let checked = (|| -> Option<()> {
+        let tag = GuardTag::const_new::<1>();
+        let wf = fan_out_join(
+            CapabilityId::const_new::<1>(),
+            vec![CapabilityId::const_new::<2>(), CapabilityId::const_new::<3>()],
+            CapabilityId::const_new::<4>(),
+        )
+        .ok()?;
+        let mut coord = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            DurableAckWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+            ContextStore::<String>::new(),
+        );
+        coord
+            .start_session(
+                SessionId::const_new::<260>(),
+                wf,
+                Context::try_new(vec!["root".to_owned()]).ok()?,
+                tag,
+            )
+            .ok()?;
+
+        // Run fork step (Job 1) to completion.
+        let j1 = JobId::const_new::<1>();
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+        coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job: j1,
+            outcome: tag,
+            context_delta: vec!["forked".to_owned()],
+            expansion: None,
+        });
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+        // Materialize both parallel branches (Job 2, Job 3), then submit and start ONLY Job 2.
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        let j2 = JobId::const_new::<2>();
+        let j3 = JobId::const_new::<3>();
+        coord.worker_mut().reports.push_back(WorkerReport::Started { job: j2 });
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(coord.view().job(j2).map(|r| r.phase), Some(JobPhase::Running));
+        assert_eq!(coord.view().job(j3).map(|r| r.phase), Some(JobPhase::Created));
+
+        // Drain-only stepping must NOT submit Job 3 even though Capacity 2 has free headroom.
+        assert_eq!(
+            coord.tick_drain_only(),
+            Ok(TickOutcome::Blocked(
+                BlockedCounts::try_new(
+                    AdmissionCount::const_new::<1>(),
+                    CreatedJobCount::const_new::<1>(),
+                )
+                .ok()?
+            ))
+        );
+        assert_eq!(coord.view().job(j3).map(|r| r.phase), Some(JobPhase::Created));
+
+        // Job 2 finishes during drain-only; Job 3 stays Created and drain reports Blocked(0, 1).
+        coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job: j2,
+            outcome: tag,
+            context_delta: vec!["branch-a".to_owned()],
+            expansion: None,
+        });
+        assert_eq!(
+            coord.tick_with_mode(TickMode::DrainOnly).map(|o| o.kind()),
+            Ok(TickKind::Progressed)
+        );
+        assert_eq!(coord.view().job(j2).map(|r| r.phase), Some(JobPhase::Succeeded));
+        assert_eq!(
+            coord.tick_drain_only(),
+            Ok(TickOutcome::Blocked(
+                BlockedCounts::try_new(
+                    AdmissionCount::const_new::<0>(),
+                    CreatedJobCount::const_new::<1>(),
+                )
+                .ok()?
+            ))
+        );
+        assert_eq!(coord.view().job(j3).map(|r| r.phase), Some(JobPhase::Created));
+        assert_single_step_completes_under_drain_only(tag)
+    })();
+    assert_eq!(checked, Some(()));
+}

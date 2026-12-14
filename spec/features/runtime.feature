@@ -265,3 +265,13 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       Then both Coordinators fail early with RuntimeError::Context(ContextError::ByteLimitExceeded) without writing partial durable state
       And when WorkerReport::Succeeded or a fan-in atomic Job exceeds MAX_CONTEXT_TOTAL_BYTES, both Coordinators retire the Job durably with FailureKind::ValidationRejected without stranding pending reports, blocking cancellation or sibling Jobs, writing oversized Contexts, or dispatching oversized inputs
       And when a Terminal side-branch Composite Transition join exceeds MAX_CONTEXT_TOTAL_BYTES, both Coordinators emit CompositeEntryRejectionReason::RecordTooLarge once and complete the healthy main path
+
+  Rule: Coordinator drain-only TickMode finishes in-flight Jobs without submitting new Jobs
+
+    @RT-26
+    Scenario: Coordinator::tick_drain_only and tick_with_mode(TickMode::DrainOnly) drain in-flight Jobs without submitting Created Jobs
+      Given a parallel WorkflowNet Session with one Running Job and one queued Created sibling Job under Capacity 2
+      When Coordinator steps with tick_drain_only and tick_with_mode(TickMode::DrainOnly)
+      Then Coordinator admits worker reports and structural transitions for the in-flight Job without submitting or dispatching the queued Created Job
+      And once zero in-flight Jobs remain, tick_drain_only reports Blocked with zero admitted Jobs and one queued Job rather than submitting new work
+      And on a single-step Session whose final Running Job succeeds during drain, tick_drain_only returns TickOutcome::Completed with the root exit Token

@@ -59,6 +59,18 @@ pub enum TickKind {
     Idle,
 }
 
+/// Closed two-state stepping mode for [`crate::Coordinator`].
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TickMode {
+    /// Normal stepping: process reports, structural transitions, and submit new `Created` `Job`s.
+    #[verin(wire = "normal")]
+    Normal,
+    /// Drain-only stepping: process reports and structural transitions without submitting new `Job`s.
+    #[verin(wire = "drain_only")]
+    DrainOnly,
+}
+
 /// Closed two-state ownership classification reported by [`crate::WorkerPort`].
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -962,6 +974,18 @@ verin::verus! {
             matches!(self, Self::TornTrailingLine)
         }
     }
+
+    impl TickMode {
+        /// Return `true` only when `self` permits submitting new `Created` `Job`s.
+        #[inline]
+        #[must_use]
+        pub const fn allows_job_submission(self) -> (out: bool)
+            ensures
+                out <==> matches!(self, TickMode::Normal),
+        {
+            matches!(self, Self::Normal)
+        }
+    }
 }
 
 impl SessionOriginDigest {
@@ -1076,8 +1100,8 @@ mod tests {
 
     use super::{
         ArtifactDigest, ArtifactStatus, LogTailHealth, SessionBinding, SessionOriginDigest,
-        SessionRunSalt, TickKind, WorkerJobOwnership, WorkerRetentionState, WorkerSessionError,
-        WorkerSessionSlot, fnv1a_128_hex,
+        SessionRunSalt, TickKind, TickMode, WorkerJobOwnership, WorkerRetentionState,
+        WorkerSessionError, WorkerSessionSlot, fnv1a_128_hex,
     };
 
     mod fnv1a_128_hex {
@@ -1302,6 +1326,51 @@ mod tests {
                 }
             }
             assert!(serde_json::from_str::<TickKind>("\"unknown\"").is_err());
+        }
+    }
+
+    mod tick_mode {
+        use super::*;
+
+        #[test]
+        fn enforces_two_state_closed_set_wire_round_trip() {
+            assert_eq!(TickMode::members(), &[TickMode::Normal, TickMode::DrainOnly]);
+            for (idx, &mode) in TickMode::members().iter().enumerate() {
+                assert_eq!(mode.index(), idx);
+                assert_eq!(*mode.refined_index().as_inner(), idx);
+                assert_eq!(TickMode::verus_from_index(idx), Some(mode));
+                assert_eq!(TickMode::parse(mode.as_str()), Ok(mode));
+                assert_eq!(TickMode::from_str(mode.as_str()), Ok(mode));
+                assert_eq!(TickMode::verus_parse_bytes(mode.as_str().as_bytes()), Some(mode));
+                assert_eq!(mode.to_string(), mode.as_str());
+            }
+            assert_eq!(TickMode::verus_from_index(2), None);
+            assert_eq!(TickMode::verus_parse_bytes(b"unknown"), None);
+            assert!(TickMode::parse("unknown").is_err());
+            assert!(TickMode::from_str("unknown").is_err());
+        }
+
+        mod allows_job_submission {
+            use super::*;
+
+            #[test]
+            fn returns_true_only_for_normal_mode() {
+                assert!(TickMode::Normal.allows_job_submission());
+                assert!(!TickMode::DrainOnly.allows_job_submission());
+            }
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn round_trips_json_and_rejects_unknown_wire_values() {
+            for &mode in TickMode::members() {
+                let encoded = serde_json::to_string(&mode);
+                assert!(encoded.is_ok());
+                if let Ok(json) = encoded {
+                    assert_eq!(serde_json::from_str::<TickMode>(&json).ok(), Some(mode));
+                }
+            }
+            assert!(serde_json::from_str::<TickMode>("\"unknown\"").is_err());
         }
     }
 
@@ -1867,8 +1936,8 @@ mod proptests {
 
     use super::{
         ArtifactDigest, ArtifactStatus, LogTailHealth, SessionBinding, SessionOriginDigest,
-        SessionRunSalt, TickKind, WorkerJobOwnership, WorkerRetentionState, WorkerSessionError,
-        WorkerSessionSlot, fnv1a_128_hex,
+        SessionRunSalt, TickKind, TickMode, WorkerJobOwnership, WorkerRetentionState,
+        WorkerSessionError, WorkerSessionSlot, fnv1a_128_hex,
     };
 
     mod fnv1a_128_hex {
@@ -2018,6 +2087,33 @@ mod proptests {
                         kind.is_terminal(),
                         matches!(kind, TickKind::Completed | TickKind::Stuck)
                     );
+                }
+            }
+        }
+    }
+
+    mod tick_mode {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn index_and_wire_representation_round_trip(idx in 0usize..2) {
+                let mode = TickMode::members()[idx];
+                prop_assert_eq!(mode.index(), idx);
+                prop_assert_eq!(TickMode::verus_from_index(idx), Some(mode));
+                prop_assert_eq!(TickMode::parse(mode.as_str()), Ok(mode));
+                prop_assert_eq!(TickMode::verus_parse_bytes(mode.as_str().as_bytes()), Some(mode));
+            }
+        }
+
+        mod allows_job_submission {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn matches_normal_variant(idx in 0usize..2) {
+                    let mode = TickMode::members()[idx];
+                    prop_assert_eq!(mode.allows_job_submission(), matches!(mode, TickMode::Normal));
                 }
             }
         }

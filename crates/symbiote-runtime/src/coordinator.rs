@@ -19,7 +19,7 @@ use symbiote_scheduler::{
 };
 
 use crate::domain::{
-    JobReportSeq, SessionBinding, SessionOriginDigest, SessionRunSalt, TickKind,
+    JobReportSeq, SessionBinding, SessionOriginDigest, SessionRunSalt, TickKind, TickMode,
     WorkerReportDigest, WorkerSessionError,
 };
 use crate::env::{EnvError, RuntimeEnv};
@@ -1270,6 +1270,44 @@ where
     /// Returns [`RuntimeError`] when persistence, identifier allocation, context
     /// derivation, or worker dispatch fails.
     pub fn tick(&mut self) -> Result<TickOutcome, RuntimeError> {
+        match self.tick_before_submission()? {
+            Some(outcome) => Ok(outcome),
+            None => self.schedule_or_diagnose(),
+        }
+    }
+
+    /// Execute one deterministic coordination tick in drain-only mode.
+    ///
+    /// Processes pending dispatch failures, worker reports, orphan reconciliation,
+    /// pending `Splice` resolution, composite scope exits/entries, and ready atomic
+    /// transition materialization without submitting or dispatching any new `Created`
+    /// `Job`s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when persistence, identifier allocation, context
+    /// derivation, or worker binding validation fails.
+    pub fn tick_drain_only(&mut self) -> Result<TickOutcome, RuntimeError> {
+        match self.tick_before_submission()? {
+            Some(outcome) => Ok(outcome),
+            None => Ok(self.diagnose_without_mutation()),
+        }
+    }
+
+    /// Execute one deterministic coordination tick under the explicit [`TickMode`].
+    ///
+    /// Delegates to [`Self::tick`] for [`TickMode::Normal`] and
+    /// [`Self::tick_drain_only`] for [`TickMode::DrainOnly`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when persistence, identifier allocation, context
+    /// derivation, worker binding validation, or worker dispatch fails.
+    pub fn tick_with_mode(&mut self, mode: TickMode) -> Result<TickOutcome, RuntimeError> {
+        if mode.allows_job_submission() { self.tick() } else { self.tick_drain_only() }
+    }
+
+    fn tick_before_submission(&mut self) -> Result<Option<TickOutcome>, RuntimeError> {
         verify_or_bind_worker(&mut self.worker, self.session_binding)?;
         let mut dropped_capped = self.sync_worker_after_mut()?;
 
@@ -1279,7 +1317,7 @@ where
                 reason: FailureKind::CapabilityError,
             })?;
             self.pending_dispatch_failure = None;
-            return Ok(TickOutcome::Progressed(accepted));
+            return Ok(Some(TickOutcome::Progressed(accepted)));
         }
 
         let mut skip_orphan_sweep = false;
@@ -1305,7 +1343,7 @@ where
                         skip_orphan_sweep = true;
                         break;
                     }
-                    return Ok(diagnosis);
+                    return Ok(Some(diagnosis));
                 }
                 continue;
             }
@@ -1323,13 +1361,13 @@ where
                 &pending.report,
             )?;
             let event_id = pending.ensure_event_id(&mut self.env)?;
-            return self.admit_pending_worker_command(report_job, event_id, command);
+            return self.admit_pending_worker_command(report_job, event_id, command).map(Some);
         }
 
         if !skip_orphan_sweep && let Some((job, command)) = self.next_unowned_recovered_job() {
             let accepted = self.apply_coordinator_command(command)?;
             let _ = self.recovered_jobs.remove(&job);
-            return Ok(TickOutcome::Progressed(accepted));
+            return Ok(Some(TickOutcome::Progressed(accepted)));
         }
 
         if let Some((scope, source_result_event)) =
@@ -1347,10 +1385,10 @@ where
                         source_result_event,
                         new_revision,
                     })
-                    .map(TickOutcome::Progressed),
+                    .map(|accepted| Some(TickOutcome::Progressed(accepted))),
                 None => self
                     .apply_coordinator_command(Command::RejectSplice { scope, source_result_event })
-                    .map(TickOutcome::Progressed),
+                    .map(|accepted| Some(TickOutcome::Progressed(accepted))),
             };
         }
 
@@ -1359,18 +1397,18 @@ where
         {
             return self
                 .apply_coordinator_command(Command::ExitComposite { child_scope, exit_token_index })
-                .map(TickOutcome::Progressed);
+                .map(|accepted| Some(TickOutcome::Progressed(accepted)));
         }
 
         if let Some(ready) = self.persisted.view().ready_composite_entries().into_iter().next() {
-            return self.enter_ready_composite(ready);
+            return self.enter_ready_composite(ready).map(Some);
         }
 
         if let Some(ready) = self.persisted.view().ready_atomic_transitions().into_iter().next() {
-            return self.materialize_ready_atomic(ready);
+            return self.materialize_ready_atomic(ready).map(Some);
         }
 
-        self.schedule_or_diagnose()
+        Ok(None)
     }
 
     fn materialize_ready_atomic(
@@ -2679,8 +2717,8 @@ mod tests {
 
     use super::{COORDINATOR_PRODUCER, Coordinator, RuntimeError, TickOutcome, WORKER_PRODUCER};
     use crate::domain::{
-        SessionBinding, SessionOriginDigest, TickKind, WorkerJobOwnership, WorkerSessionError,
-        WorkerSessionSlot,
+        SessionBinding, SessionOriginDigest, TickKind, TickMode, WorkerJobOwnership,
+        WorkerSessionError, WorkerSessionSlot,
     };
     use crate::env::{DeterministicEnv, EnvError};
     use crate::event_store::{EventLogSnapshot, EventLogStore, InMemoryEventLogStore, StoreError};
@@ -11861,6 +11899,171 @@ mod tests {
                 assert_eq!(checked, Some(()));
             }
         }
+
+        mod tick_drain_only {
+            use super::*;
+
+            #[test]
+            fn drains_in_flight_job_without_submitting_queued_created_jobs() {
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![
+                        CapabilityId::const_new::<1>(),
+                        CapabilityId::const_new::<2>(),
+                    ])
+                    .ok()?;
+                    let mut coord = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::new(),
+                        MockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                        ContextStore::new(),
+                    );
+                    let tag = GuardTag::const_new::<1>();
+                    drop(
+                        coord
+                            .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                            .ok()?,
+                    );
+
+                    // Create and submit Job 1 via normal ticks.
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.worker().dispatched.len(), 1);
+                    let j1 = JobId::const_new::<1>();
+
+                    // While Job 1 is Submitted with no report yet, tick_drain_only returns Blocked.
+                    assert_eq!(
+                        coord.tick_drain_only(),
+                        Ok(TickOutcome::Blocked(
+                            BlockedCounts::try_new(
+                                AdmissionCount::const_new::<1>(),
+                                CreatedJobCount::const_new::<0>(),
+                            )
+                            .ok()?
+                        ))
+                    );
+
+                    // Deliver Started and Succeeded for Job 1 during drain-only mode.
+                    coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                    coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: tag,
+                        context_delta: vec!["step-1".to_owned()],
+                        expansion: None,
+                    });
+                    assert_eq!(coord.tick_drain_only().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(coord.tick_drain_only().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    // Materializes step-2 as Created (structural step), then refuses submission!
+                    assert_eq!(coord.tick_drain_only().map(|o| o.kind()), Ok(TickKind::Progressed));
+                    assert_eq!(
+                        coord.tick_drain_only(),
+                        Ok(TickOutcome::Blocked(
+                            BlockedCounts::try_new(
+                                AdmissionCount::const_new::<0>(),
+                                CreatedJobCount::const_new::<1>(),
+                            )
+                            .ok()?
+                        ))
+                    );
+                    assert_eq!(coord.worker().dispatched.len(), 1);
+                    assert_eq!(
+                        coord.view().job(JobId::const_new::<2>()).map(|r| r.phase),
+                        Some(JobPhase::Created)
+                    );
+
+                    // Store failure propagates cleanly from tick_drain_only.
+                    let mut failing = Coordinator::new(
+                        FailingStore::new(false, false, false),
+                        InMemoryPatternCatalog::new(),
+                        MockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::new(),
+                    );
+                    let one_wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    drop(
+                        failing
+                            .start_session(
+                                SessionId::const_new::<2>(),
+                                one_wf,
+                                Context::empty(),
+                                tag,
+                            )
+                            .ok()?,
+                    );
+                    failing.store_mut().fail_accept = true;
+                    assert!(matches!(failing.tick_drain_only(), Err(RuntimeError::Store(_))));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod tick_with_mode {
+            use super::*;
+
+            #[test]
+            fn routes_normal_to_submit_and_drain_only_to_quiesce() {
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let mut coord = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::new(),
+                        MockWorker::default(),
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::new(),
+                    );
+                    let tag = GuardTag::const_new::<1>();
+                    drop(
+                        coord
+                            .start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag)
+                            .ok()?,
+                    );
+
+                    // Materialize Job 1 in DrainOnly mode, then verify DrainOnly does NOT submit it.
+                    assert_eq!(
+                        coord.tick_with_mode(TickMode::DrainOnly).map(|o| o.kind()),
+                        Ok(TickKind::Progressed)
+                    );
+                    assert_eq!(
+                        coord.tick_with_mode(TickMode::DrainOnly).map(|o| o.kind()),
+                        Ok(TickKind::Blocked)
+                    );
+                    assert_eq!(coord.worker().dispatched.len(), 0);
+
+                    // Normal mode submits Job 1; DrainOnly completes once reports arrive.
+                    assert_eq!(
+                        coord.tick_with_mode(TickMode::Normal).map(|o| o.kind()),
+                        Ok(TickKind::Progressed)
+                    );
+                    assert_eq!(coord.worker().dispatched.len(), 1);
+                    let j1 = JobId::const_new::<1>();
+                    coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                    coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: tag,
+                        context_delta: vec!["done".to_owned()],
+                        expansion: None,
+                    });
+                    assert_eq!(
+                        coord.tick_with_mode(TickMode::DrainOnly).map(|o| o.kind()),
+                        Ok(TickKind::Progressed)
+                    );
+                    assert_eq!(
+                        coord.tick_with_mode(TickMode::DrainOnly).map(|o| o.kind()),
+                        Ok(TickKind::Progressed)
+                    );
+                    assert_eq!(
+                        coord.tick_with_mode(TickMode::DrainOnly).map(|o| o.kind()),
+                        Ok(TickKind::Completed)
+                    );
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
     }
 }
 
@@ -11881,7 +12084,8 @@ mod proptests {
 
     use super::{Coordinator, RuntimeError, TickOutcome};
     use crate::domain::{
-        SessionBinding, TickKind, WorkerJobOwnership, WorkerSessionError, WorkerSessionSlot,
+        SessionBinding, TickKind, TickMode, WorkerJobOwnership, WorkerSessionError,
+        WorkerSessionSlot,
     };
     use crate::env::DeterministicEnv;
     use crate::event_store::{EventLogSnapshot, EventLogStore, InMemoryEventLogStore, StoreError};
@@ -14777,6 +14981,89 @@ mod proptests {
                             Some(JobPhase::Cancelled)
                         );
                         prop_assert_eq!(coord.view().admission_count(), 0);
+                    }
+                }
+            }
+        }
+
+        mod tick_drain_only {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn never_submits_created_jobs_and_propagates_store_errors(
+                    sid in 1u64..1000,
+                    fail_store in any::<bool>(),
+                ) {
+                    if let (Ok(session), Ok(wf)) = (
+                        SessionId::try_new(sid),
+                        sequence(vec![CapabilityId::const_new::<1>(), CapabilityId::const_new::<2>()]),
+                    ) {
+                        let mut coord = Coordinator::new(
+                            TransientFaultStore::default(),
+                            InMemoryPatternCatalog::new(),
+                            PropDurableWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                            ContextStore::<u16>::new(),
+                        );
+                        prop_assert!(
+                            coord
+                                .start_session(session, wf, Context::empty(), GuardTag::const_new::<1>())
+                                .is_ok()
+                        );
+                        if fail_store {
+                            coord.store_mut().fail_next = true;
+                            prop_assert!(matches!(coord.tick_drain_only(), Err(RuntimeError::Store(_))));
+                        } else {
+                            // Materializes Job 1 as Created, then never submits it.
+                            prop_assert_eq!(coord.tick_drain_only().map(|o| o.kind()), Ok(TickKind::Progressed));
+                            prop_assert_eq!(coord.tick_drain_only().map(|o| o.kind()), Ok(TickKind::Blocked));
+                            prop_assert_eq!(coord.view().admission_count(), 0);
+                            prop_assert_eq!(coord.view().created_jobs().len(), 1);
+                        }
+                    }
+                }
+            }
+        }
+
+        mod tick_with_mode {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn submits_only_in_normal_mode(
+                    sid in 1u64..1000,
+                    normal in any::<bool>(),
+                ) {
+                    if let (Ok(session), Ok(wf)) = (
+                        SessionId::try_new(sid),
+                        sequence(vec![CapabilityId::const_new::<1>()]),
+                    ) {
+                        let mut coord = Coordinator::new(
+                            InMemoryEventLogStore::new(),
+                            InMemoryPatternCatalog::new(),
+                            PropDurableWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::<u16>::new(),
+                        );
+                        prop_assert!(
+                            coord
+                                .start_session(session, wf, Context::empty(), GuardTag::const_new::<1>())
+                                .is_ok()
+                        );
+                        // Materialize Job 1 first.
+                        prop_assert_eq!(coord.tick_drain_only().map(|o| o.kind()), Ok(TickKind::Progressed));
+                        let mode = if normal { TickMode::Normal } else { TickMode::DrainOnly };
+                        let outcome = coord.tick_with_mode(mode);
+                        if normal {
+                            prop_assert_eq!(outcome.map(|o| o.kind()), Ok(TickKind::Progressed));
+                            prop_assert_eq!(coord.view().admission_count(), 1);
+                        } else {
+                            prop_assert_eq!(outcome.map(|o| o.kind()), Ok(TickKind::Blocked));
+                            prop_assert_eq!(coord.view().admission_count(), 0);
+                        }
                     }
                 }
             }
