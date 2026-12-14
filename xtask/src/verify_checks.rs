@@ -6149,10 +6149,7 @@ fn is_compile_error_macro_path(path: &syn::Path) -> bool {
 }
 
 fn is_safe_trait_discovery_metavar_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "ty" | "ident" | "literal" | "lifetime" | "path" | "pat" | "pat_param" | "vis" | "meta"
-    )
+    matches!(kind, "ty" | "literal" | "lifetime" | "path" | "pat" | "pat_param" | "vis" | "meta")
 }
 
 fn body_may_emit_trait_or_mod(
@@ -14820,6 +14817,54 @@ runs:
             err.contains("crates/demo-core/src/lib.rs") && err.contains("demo-rt::SystemClock"),
             "unexpected error: {err}"
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn forwarded_ident_metavariables_in_macro_rules_fail_closed() -> Result<(), String> {
+        let dir = TempDir::new("macro-rules-ident-forward")?;
+        dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+        dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+        dir.write(
+            "crates/symbiote-sim/src/lib.rs",
+            "struct Sim;\nimpl demo_rt::ClockPort for Sim {}\n",
+        )?;
+        let manifest = [super::PublicTraitManifestEntry {
+            crate_name: "demo-rt",
+            trait_name: "ClockPort",
+            kind: super::PublicTraitKind::Port,
+        }];
+
+        for (label, lib_src, macro_name) in [
+            (
+                "forwarded ident emitting pub trait",
+                concat!(
+                    "pub trait ClockPort {}\n",
+                    "macro_rules! emit { ($kw:ident) => { pub $kw HiddenPort {} }; }\n",
+                    "emit!(trait);\n",
+                ),
+                "emit!",
+            ),
+            (
+                "forwarded ident emitting mod",
+                concat!(
+                    "pub trait ClockPort {}\n",
+                    "macro_rules! emit_mod { ($kw:ident) => { $kw hidden; }; }\n",
+                    "emit_mod!(mod);\n",
+                ),
+                "emit_mod!",
+            ),
+        ] {
+            dir.write("crates/demo-rt/src/lib.rs", lib_src)?;
+            let err = super::check_port_parity_with(&dir.path, &manifest)
+                .err()
+                .ok_or_else(|| format!("expected `{label}` to fail closed"))?;
+            assert!(
+                err.contains(&format!("unsupported item macro invocation `{macro_name}`")),
+                "case `{label}` got unexpected error: {err}"
+            );
+        }
 
         Ok(())
     }
