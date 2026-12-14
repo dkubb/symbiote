@@ -1999,6 +1999,18 @@ mod tests {
                             Ok(llm)
                         );
 
+                        let valid_llm_compact = vec![
+                            BinToken::U32(1),
+                            BinToken::Str("review".to_owned()),
+                            BinToken::Str("gemini".to_owned()),
+                            BinToken::Str("gemini-2.5-pro".to_owned()),
+                            BinToken::U32(96_000),
+                        ];
+                        let mut invalid_llm_capability = valid_llm_compact.clone();
+                        invalid_llm_capability[1] = BinToken::Str("bogus".to_owned());
+                        let mut invalid_llm_provider = valid_llm_compact;
+                        invalid_llm_provider[2] = BinToken::U32(99);
+
                         let invalid_compact = [
                             vec![BinToken::NotEnum],
                             vec![BinToken::U32(2), BinToken::Str("format_check".to_owned())],
@@ -2008,12 +2020,8 @@ mod tests {
                                 BinToken::Str("format_check".to_owned()),
                             ],
                             vec![BinToken::U32(0), BinToken::Str("bogus".to_owned())],
-                            vec![BinToken::U32(1), BinToken::Str("bogus".to_owned())],
-                            vec![
-                                BinToken::U32(1),
-                                BinToken::Str("review".to_owned()),
-                                BinToken::U32(99),
-                            ],
+                            invalid_llm_capability,
+                            invalid_llm_provider,
                         ];
                         for bad in invalid_compact {
                             assert!(decode_tokens::<ActionExecutionPlan>(bad).is_err());
