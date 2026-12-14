@@ -7607,6 +7607,26 @@ impl<'ast> syn::visit::Visit<'ast> for ConcretePortExprVisitor<'_, '_> {
         syn::visit::visit_expr(self, expr);
     }
 
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        if self.ctx.violation.is_some() || self.err.is_some() {
+            return;
+        }
+        if has_cfg_test_attr(&arm.attrs) {
+            return;
+        }
+        syn::visit::visit_arm(self, arm);
+    }
+
+    fn visit_field_value(&mut self, field_value: &'ast syn::FieldValue) {
+        if self.ctx.violation.is_some() || self.err.is_some() {
+            return;
+        }
+        if has_cfg_test_attr(&field_value.attrs) {
+            return;
+        }
+        syn::visit::visit_field_value(self, field_value);
+    }
+
     fn visit_expr_path(&mut self, expr_path: &'ast syn::ExprPath) {
         if self.ctx.violation.is_some() || self.err.is_some() {
             return;
@@ -7731,7 +7751,7 @@ fn scan_expr_for_concrete_ports(
     ctx: &mut ConcretePortScanCtx<'_>,
 ) -> Result<(), String> {
     let mut visitor = ConcretePortExprVisitor { scope, self_port, ctx, err: None };
-    syn::visit::visit_expr(&mut visitor, expr);
+    syn::visit::Visit::visit_expr(&mut visitor, expr);
     if let Some(err) = visitor.err {
         return Err(err);
     }
@@ -10989,6 +11009,15 @@ runs:
                 "use demo_rt::SystemClock;\n",
                 "pub struct Service<C = SystemClock>(C);\n",
                 "pub fn accept_clock(clock: &SystemClock) -> u64 {\n",
+                "    #[cfg(test)]\n",
+                "    demo_rt::SystemClock::new();\n",
+                "    #[cfg(any())]\n",
+                "    demo_cli::StdProcessRunner::new();\n",
+                "    match 0u8 {\n",
+                "        #[cfg(test)]\n",
+                "        1 => { let _ = demo_rt::SystemClock::new(); }\n",
+                "        _ => {}\n",
+                "    }\n",
                 "    let _ = SystemClock::read_readonly();\n",
                 "    <SystemClock as demo_rt::clock::ClockPort>::now(clock)\n",
                 "}\n",
