@@ -729,26 +729,46 @@ impl schemars::JsonSchema for ActionExecutionPlan {
 }
 
 #[cfg(feature = "serde")]
-#[derive(serde::Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum ActionExecutionPlanWire<'a> {
-    Native { operation: NativeOperation },
-    Llm { capability: CapabilityClass, route: &'a ModelRoute },
-}
-
-#[cfg(feature = "serde")]
 impl serde::Serialize for ActionExecutionPlan {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
     {
-        let wire = match self {
-            Self::Native { operation } => ActionExecutionPlanWire::Native { operation: *operation },
-            Self::Llm { capability, route } => {
-                ActionExecutionPlanWire::Llm { capability: *capability, route }
+        use serde::ser::{SerializeMap, SerializeStruct};
+
+        if serializer.is_human_readable() {
+            match self {
+                Self::Native { operation } => {
+                    let mut map = serializer.serialize_map(Some(2))?;
+                    map.serialize_entry("kind", "native")?;
+                    map.serialize_entry("operation", operation)?;
+                    map.end()
+                }
+                Self::Llm { capability, route } => {
+                    let mut map = serializer.serialize_map(Some(3))?;
+                    map.serialize_entry("kind", "llm")?;
+                    map.serialize_entry("capability", capability)?;
+                    map.serialize_entry("route", route)?;
+                    map.end()
+                }
             }
-        };
-        wire.serialize(serializer)
+        } else {
+            match self {
+                Self::Native { operation } => {
+                    let mut state = serializer.serialize_struct("ActionExecutionPlan", 2)?;
+                    state.serialize_field("kind", "native")?;
+                    state.serialize_field("operation", operation)?;
+                    state.end()
+                }
+                Self::Llm { capability, route } => {
+                    let mut state = serializer.serialize_struct("ActionExecutionPlan", 3)?;
+                    state.serialize_field("kind", "llm")?;
+                    state.serialize_field("capability", capability)?;
+                    state.serialize_field("route", route)?;
+                    state.end()
+                }
+            }
+        }
     }
 }
 
@@ -852,14 +872,49 @@ impl<'de> serde::Deserialize<'de> for PlanKind {
 }
 
 #[cfg(feature = "serde")]
-struct ActionExecutionPlanVisitor;
+struct ActionExecutionPlanVisitor {
+    human_readable: bool,
+}
 
 #[cfg(feature = "serde")]
 impl<'de> serde::de::Visitor<'de> for ActionExecutionPlanVisitor {
     type Value = ActionExecutionPlan;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a tagged ActionExecutionPlan JSON object with kind `native` or `llm`")
+        f.write_str("a tagged ActionExecutionPlan with kind `native` or `llm`")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        if self.human_readable {
+            return Err(serde::de::Error::invalid_type(serde::de::Unexpected::Seq, &self));
+        }
+        let kind = seq
+            .next_element::<PlanKind>()?
+            .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+        let (plan, expected_len) = match kind {
+            PlanKind::Native => {
+                let operation = seq
+                    .next_element::<NativeOperation>()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+                (ActionExecutionPlan::Native { operation }, 2)
+            }
+            PlanKind::Llm => {
+                let capability = seq
+                    .next_element::<CapabilityClass>()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+                let route = seq
+                    .next_element::<ModelRoute>()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+                (ActionExecutionPlan::Llm { capability, route }, 3)
+            }
+        };
+        if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+            return Err(serde::de::Error::invalid_length(expected_len + 1, &self));
+        }
+        Ok(plan)
     }
 
     fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
@@ -938,7 +993,12 @@ impl<'de> serde::Deserialize<'de> for ActionExecutionPlan {
     where
         D: serde::Deserializer<'de>,
     {
-        deserializer.deserialize_map(ActionExecutionPlanVisitor)
+        let human_readable = deserializer.is_human_readable();
+        deserializer.deserialize_struct(
+            "ActionExecutionPlan",
+            EXECUTION_PLAN_FIELDS,
+            ActionExecutionPlanVisitor { human_readable },
+        )
     }
 }
 
@@ -1155,6 +1215,7 @@ mod tests {
                         let route_json = r#"{"provider":"gemini","model":"gemini-2.5-pro","token_budget":80000}"#;
                         let invalid_payloads = [
                             "123".to_owned(),
+                            r#"["native","verify_gate"]"#.to_owned(),
                             r"{1:2}".to_owned(),
                             r#"{"operation":"verify_gate"}"#.to_owned(),
                             r#"{"kind":"native","kind":"llm","operation":"verify_gate"}"#.to_owned(),

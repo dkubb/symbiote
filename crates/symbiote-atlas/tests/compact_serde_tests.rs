@@ -8,8 +8,9 @@ use core::fmt;
 use serde::de::{self, DeserializeSeed, SeqAccess, Visitor};
 use serde::ser::{self, Serialize, SerializeMap, SerializeSeq, SerializeStruct, Serializer};
 use symbiote_atlas::{
-    CapabilityClass, LlmTransition, ModelName, ModelRoute, NativeOperation, NativeTransition,
-    ProviderFamily, RoutingPolicy, StepLabel, TokenBudget, WorkflowAction, WorkflowCostSummary,
+    ActionExecutionPlan, CapabilityClass, LlmTransition, ModelName, ModelRoute, NativeOperation,
+    NativeTransition, ProviderFamily, RoutingPolicy, StepLabel, TokenBudget, WorkflowAction,
+    WorkflowCostSummary,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +20,7 @@ enum Value {
     U64(u64),
     Str(String),
     Seq(Vec<Value>),
+    Fail,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -357,6 +359,7 @@ impl<'de> de::Deserializer<'de> for CompactDeserializer {
                 iter: items.into_iter(),
                 human_readable: self.human_readable,
             }),
+            Value::Fail => Err(Error(String::from("injected deserialize failure"))),
         }
     }
 
@@ -457,6 +460,9 @@ fn workflow_actions_round_trip_compact_serde() -> Result<(), Box<dyn std::error:
         .is_err()
     );
     if let Value::Seq(mut extra) = encoded_native {
+        let mut fail_trailing = extra.clone();
+        fail_trailing.push(Value::Fail);
+        assert!(from_value::<WorkflowAction>(Value::Seq(fail_trailing), false).is_err());
         extra.push(Value::Str("trailing".to_owned()));
         assert!(from_value::<WorkflowAction>(Value::Seq(extra), false).is_err());
     }
@@ -553,6 +559,92 @@ fn routing_models_round_trip_compact_serde() -> Result<(), Box<dyn std::error::E
     if let Value::Seq(mut extra) = encoded_summary {
         extra.push(Value::U64(1));
         assert!(from_value::<WorkflowCostSummary>(Value::Seq(extra), false).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn action_execution_plans_round_trip_compact_serde() -> Result<(), Box<dyn std::error::Error>> {
+    let native_plan = ActionExecutionPlan::Native { operation: NativeOperation::FormatCheck };
+    let _hr_native = to_value(&native_plan, true, None)?;
+    for fail_step in 0..=4 {
+        assert!(to_value(&native_plan, true, Some(fail_step)).is_err());
+    }
+    for fail_step in 0..=2 {
+        assert!(to_value(&native_plan, false, Some(fail_step)).is_err());
+    }
+    let encoded_native = to_value(&native_plan, false, None)?;
+    assert_eq!(from_value::<ActionExecutionPlan>(encoded_native.clone(), false)?, native_plan);
+    assert!(from_value::<ActionExecutionPlan>(encoded_native.clone(), true).is_err());
+    assert!(from_value::<ActionExecutionPlan>(Value::Seq(vec![]), false).is_err());
+    assert!(from_value::<ActionExecutionPlan>(Value::Seq(vec![Value::U32(1)]), false).is_err());
+    assert!(
+        from_value::<ActionExecutionPlan>(Value::Seq(vec![Value::Str("native".to_owned())]), false)
+            .is_err()
+    );
+    assert!(
+        from_value::<ActionExecutionPlan>(
+            Value::Seq(vec![Value::Str("native".to_owned()), Value::Str("bogus".to_owned())]),
+            false
+        )
+        .is_err()
+    );
+    if let Value::Seq(mut extra) = encoded_native {
+        let mut fail_trailing = extra.clone();
+        fail_trailing.push(Value::Fail);
+        assert!(from_value::<ActionExecutionPlan>(Value::Seq(fail_trailing), false).is_err());
+        extra.push(Value::Str("trailing".to_owned()));
+        assert!(from_value::<ActionExecutionPlan>(Value::Seq(extra), false).is_err());
+    }
+
+    let route = ModelRoute::new(
+        ProviderFamily::Gemini,
+        ModelName::try_new("gemini-2.5-pro".to_owned())?,
+        TokenBudget::const_new::<96_000>(),
+    );
+    let llm_plan = ActionExecutionPlan::Llm { capability: CapabilityClass::Review, route };
+    let _hr_llm = to_value(&llm_plan, true, None)?;
+    for fail_step in 0..=6 {
+        assert!(to_value(&llm_plan, true, Some(fail_step)).is_err());
+    }
+    for fail_step in 0..=3 {
+        assert!(to_value(&llm_plan, false, Some(fail_step)).is_err());
+    }
+    let encoded_llm = to_value(&llm_plan, false, None)?;
+    assert_eq!(from_value::<ActionExecutionPlan>(encoded_llm.clone(), false)?, llm_plan);
+    assert!(from_value::<ActionExecutionPlan>(encoded_llm.clone(), true).is_err());
+    assert!(
+        from_value::<ActionExecutionPlan>(Value::Seq(vec![Value::Str("llm".to_owned())]), false)
+            .is_err()
+    );
+    assert!(
+        from_value::<ActionExecutionPlan>(
+            Value::Seq(vec![Value::Str("llm".to_owned()), Value::Str("bogus".to_owned())]),
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        from_value::<ActionExecutionPlan>(
+            Value::Seq(vec![Value::Str("llm".to_owned()), Value::Str("review".to_owned())]),
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        from_value::<ActionExecutionPlan>(
+            Value::Seq(vec![
+                Value::Str("llm".to_owned()),
+                Value::Str("review".to_owned()),
+                Value::U32(99),
+            ]),
+            false
+        )
+        .is_err()
+    );
+    if let Value::Seq(mut extra) = encoded_llm {
+        extra.push(Value::Str("trailing".to_owned()));
+        assert!(from_value::<ActionExecutionPlan>(Value::Seq(extra), false).is_err());
     }
     Ok(())
 }
