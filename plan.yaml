@@ -1418,11 +1418,13 @@ tasks:
 - id: T-BUG-DST-COV-PASS59
   title: Fix dst-cov post-separator lone hyphens and reject unsupported --build-dir-remap locally
   description: 'Follow-up from Codex Pass 59 on T-BUG-DST-COV-PASS55 (0 P1, 1 P2, 1 P3 in xtask/src/main.rs): (1) P2: collect lone hyphens (-) appearing between the first and second -- separators under --exact into trailing_literal_filters (--exact -- - -> -- --exact -- -, --exact -- - -- foo -> -- --exact -- - foo); (2) P3: reject --build-dir-remap locally with an actionable diagnostic because nextest 0.9.152 requires prohibited --binaries-metadata.'
-  status: active
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-DST-COV-PASS55
   git_branch: dkubb/fix/dst-cov-pass59
+  git_base_revision: c734367099afe3daeb9d952a08bdcaab467b8743
+  git_head_revision: 91303d74bf3d5db14ab2116ca132e86eac76af3b
 - id: T-BUG-COORD-RECOVERY-PASS62
   title: Fix multi-swap report retention, stale-worker fencing, ValidationRejected/session collision safety, and bounded cursor durability
   description: 'Follow-up from Codex Pass 62 on T-BUG-COORD-RECOVERY-PASS46 (5 P1, 6 P2, 2 P3): (1) P1: preserve distinct unresolved replacement worker reports across a second worker replacement and persistence failures in sync_worker_after_mut; (2) P1: track ownership reconciliation across actual worker replacement and report capture so CancelObserved and Reconciled-then-swapped Running jobs are always registered as orphans; (3) P1: fence stale queued work for retired jobs (including terminal Succeeded facts committed from a displaced worker or racing historical CancelRequested) before polling; (4) P1: require exact original-report evidence before auto-acknowledging ValidationRejected (never trust digest alone or weak metadata-free missing_pattern fallback); (5) P1: establish exact initial-context run identity at the worker attachment boundary so hash-colliding initial contexts cannot transfer reports between sessions (@RT-22); (6) P2: use durable sequence consumption as deduplication authority for sequenced workers, fail closed (or require explicit impl) instead of silently discarding nonempty metadata/cursor writes in EventLogStore defaults, validate fact/producer/job/metadata relationships on persist and replay, capture originating worker requires_cancel_token policy on pending CancelAcknowledged, bound durable capped-drop cursor records and avoid O(N^2) ready-queue retain scans on ordinary acks, and close all 6 RTI/assertion gaps; (7) P3: persist sequence-exhausted cursor state across fresh recovery (JobReportSeq::MAX) and track standalone cursor fault counts separately from rejected-event faults in FaultyEventLogStore.'
@@ -1431,3 +1433,11 @@ tasks:
   depends_on:
   - T-BUG-COORD-RECOVERY-PASS46
   - T-BUG-CONTEXT-PLAN-PASS52
+- id: T-BUG-VERIFY-PORT-PARITY-PASS63
+  title: Fix port-parity bin-root heuristic, trailing-comma cfg, include predicates/paths, block super ancestry, and trait-alias calls
+  description: 'Follow-up from Codex Pass 63 on T-BUG-VERIFY-PORT-PARITY-PASS56 (6 P1, 8 P2, 2 P3 in xtask/src/verify_checks.rs; 0 findings in ports.rs): (1) P1: use supplied root identity instead of parent_name == "bin" heuristic for nested modules under src/bin/; (2) P1: accept optional trailing comma in literal #[cfg(false,)] predicates; (3) P1: preserve cfg predicates on include!-collected imports/bindings and check compatibility against the implementation effective cfg; (4) P1: resolve #[path] and mod declarations inside included files relative to the included file directory while sharing enclosing lexical scope; (5) P1: preserve enclosing module ancestry for function-local use super:: and super::super::* imports; (6) P1: resolve trait identity on qualified calls (<SystemClock as Debug>::default()) so trait aliases cannot suppress known constructors; (7) P2: return Indeterminate on DPLL cutoff (never crediting parity), prevent self:: local modules from masquerading as external crates, fix module-order-independent Pending vs Opaque reexport resolution, validate intermediate paths on speculative glob candidates, treat forwarded $kw:ident macros conservatively, combine conditional macro_rules! safety across cfg branches, resolve namespace-qualified return aliases (aliases::Clock), and report incomplete resolution rather than silently truncating at 64 candidates; (8) P3: import core::hash::Hash + core::fmt::Debug in derived-method fixture and derive PartialEq on Sim in explicit-shadowing fixture.'
+  status: active
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-BUG-VERIFY-PORT-PARITY-PASS56
+  git_branch: dkubb/fix/verify-port-parity-pass63
