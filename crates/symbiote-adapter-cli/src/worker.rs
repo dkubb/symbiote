@@ -1238,28 +1238,28 @@ struct LiveProcess<H> {
 }
 
 impl<H: SpawnedProcess> LiveProcess<H> {
-    fn poll_step(
+    fn poll_step<C: ClockPort>(
         &mut self,
         job_id: JobId,
         provider: CliProviderKind,
-        now: MonotonicInstant,
+        clock: &C,
     ) -> Option<CompletedCliJob> {
         match &self.state {
-            LiveProcessState::Running => self.poll_running(job_id, provider, now),
-            LiveProcessState::Stopping { .. } => self.poll_stopping(job_id, provider, now),
+            LiveProcessState::Running => self.poll_running(job_id, provider, clock),
+            LiveProcessState::Stopping { .. } => self.poll_stopping(job_id, provider, clock),
             LiveProcessState::UnconfirmedStop { .. } => {
-                self.poll_unconfirmed_stop(job_id, provider, now)
+                self.poll_unconfirmed_stop(job_id, provider, clock)
             }
         }
     }
 
-    fn poll_running(
+    fn poll_running<C: ClockPort>(
         &mut self,
         job_id: JobId,
         provider: CliProviderKind,
-        now: MonotonicInstant,
+        clock: &C,
     ) -> Option<CompletedCliJob> {
-        if now.has_reached(self.deadline) {
+        if clock.now().has_reached(self.deadline) {
             if self.handle.kill().is_ok() {
                 return Some(StopReason::TimedOut.into_confirmed_completion(job_id));
             }
@@ -1272,6 +1272,9 @@ impl<H: SpawnedProcess> LiveProcess<H> {
 
         match self.handle.try_wait() {
             Ok(Some(output)) => {
+                if clock.now().has_reached(self.deadline) {
+                    return Some(StopReason::TimedOut.into_confirmed_completion(job_id));
+                }
                 let (report, diagnostic) = translate_cli_output(provider, job_id, &output);
                 Some(CompletedCliJob { job_id, report, follow_up: None, diagnostic })
             }
@@ -1303,11 +1306,11 @@ impl<H: SpawnedProcess> LiveProcess<H> {
         }
     }
 
-    fn poll_stopping(
+    fn poll_stopping<C: ClockPort>(
         &mut self,
         job_id: JobId,
         provider: CliProviderKind,
-        now: MonotonicInstant,
+        clock: &C,
     ) -> Option<CompletedCliJob> {
         let LiveProcessState::Stopping { reason, attempts_remaining } = &mut self.state else {
             return None;
@@ -1319,6 +1322,7 @@ impl<H: SpawnedProcess> LiveProcess<H> {
 
         match self.handle.poll_stop_status() {
             ProcessStopStatus::ConfirmedWithOutput(output) => {
+                let now = clock.now();
                 return Some(Self::complete_after_confirmed_exit(
                     job_id,
                     provider,
@@ -1329,6 +1333,7 @@ impl<H: SpawnedProcess> LiveProcess<H> {
                 ));
             }
             ProcessStopStatus::ConfirmedStopped => {
+                let now = clock.now();
                 return Some(Self::complete_after_confirmed_stop(
                     job_id,
                     reason,
@@ -1347,11 +1352,11 @@ impl<H: SpawnedProcess> LiveProcess<H> {
         None
     }
 
-    fn poll_unconfirmed_stop(
+    fn poll_unconfirmed_stop<C: ClockPort>(
         &mut self,
         job_id: JobId,
         provider: CliProviderKind,
-        now: MonotonicInstant,
+        clock: &C,
     ) -> Option<CompletedCliJob> {
         let LiveProcessState::UnconfirmedStop { reason } = &self.state else {
             return None;
@@ -1359,6 +1364,7 @@ impl<H: SpawnedProcess> LiveProcess<H> {
 
         match self.handle.poll_stop_status() {
             ProcessStopStatus::ConfirmedWithOutput(output) => {
+                let now = clock.now();
                 Some(Self::complete_after_confirmed_exit(
                     job_id,
                     provider,
@@ -1369,6 +1375,7 @@ impl<H: SpawnedProcess> LiveProcess<H> {
                 ))
             }
             ProcessStopStatus::ConfirmedStopped => {
+                let now = clock.now();
                 Some(Self::complete_after_confirmed_stop(job_id, reason, now, self.deadline))
             }
             ProcessStopStatus::StillRunning | ProcessStopStatus::Inconclusive => None,
@@ -1685,7 +1692,6 @@ impl<S: ProcessSpawner, C: ClockPort> WorkerPort<String> for ConcurrentCliWorker
             return Some(report);
         }
 
-        let now = self.clock.now();
         let mut completed: Option<(JobId, CompletedCliJob)> = None;
         for (&job_id, in_flight_job) in &mut self.in_flight {
             let maybe_done = match in_flight_job {
@@ -1695,7 +1701,9 @@ impl<S: ProcessSpawner, C: ClockPort> WorkerPort<String> for ConcurrentCliWorker
                     follow_up: None,
                     diagnostic: None,
                 }),
-                InFlightCliJob::Process(live) => live.poll_step(job_id, self.config.provider, now),
+                InFlightCliJob::Process(live) => {
+                    live.poll_step(job_id, self.config.provider, &self.clock)
+                }
             };
             if let Some(done) = maybe_done {
                 completed = Some((job_id, done));
@@ -4693,6 +4701,112 @@ mod tests {
                 1 + usize::from(MAX_STOPPING_KILL_ATTEMPTS)
             );
             assert_eq!(try_wait_calls.load(std::sync::atomic::Ordering::Acquire), 0);
+        }
+
+        #[test]
+        fn poll_crossing_deadline_classifies_late_cli_output_as_timed_out_without_extra_kill() {
+            use crate::runner::CliTimeoutSecs;
+
+            struct ClockAdvancingHandle {
+                clock: Arc<ManualClock>,
+                advance_ms: u64,
+                kill_calls: Arc<std::sync::atomic::AtomicUsize>,
+                return_output: bool,
+            }
+            impl SpawnedProcess for ClockAdvancingHandle {
+                fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                    let _ = self.clock.advance_millis(self.advance_ms);
+                    if self.return_output {
+                        Ok(Some(ProcessOutput {
+                            exit: ProcessExit::SUCCESS,
+                            stdout: r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"late\"]}"}"#.to_owned(),
+                            stderr: String::new(),
+                        }))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                fn kill(&mut self) -> Result<(), ProcessError> {
+                    let _ = self.kill_calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    Ok(())
+                }
+            }
+            struct ClockAdvancingSpawner(VecDeque<ClockAdvancingHandle>);
+            impl ProcessSpawner for ClockAdvancingSpawner {
+                type Handle = ClockAdvancingHandle;
+                fn spawn(&mut self, _: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                    self.0.pop_front().ok_or(ProcessError::NoScriptedResponse)
+                }
+            }
+
+            // Case 1: try_wait starts 1ms before deadline and crosses deadline while returning
+            // Ok(Some(output)) -> classifies as TimedOut without invoking kill().
+            let clock = Arc::new(ManualClock::new());
+            let kill_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut port = ConcurrentCliWorkerPort::with_clock(
+                CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<2>()),
+                ClockAdvancingSpawner(VecDeque::from([ClockAdvancingHandle {
+                    clock: Arc::clone(&clock),
+                    advance_ms: 5,
+                    kill_calls: Arc::clone(&kill_calls),
+                    return_output: true,
+                }])),
+                Arc::clone(&clock),
+                Vec::new(),
+            );
+            let j1 = JobId::const_new::<194>();
+            assert_eq!(port.dispatch(make_job(j1, CapabilityId::const_new::<1>(), vec![])), Ok(()));
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j1 }));
+            assert_eq!(clock.advance_millis(1_999), MonotonicInstant::from_millis(1_999));
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job: j1, reason: FailureKind::TimedOut })
+            );
+            assert_eq!(port.in_flight_count(), 0);
+            assert_eq!(kill_calls.load(std::sync::atomic::Ordering::Acquire), 0);
+
+            // Case 2: First in-flight job advances clock across second job's deadline during
+            // poll_report traversal -> second job sees fresh clock and times out immediately.
+            let clock2 = Arc::new(ManualClock::new());
+            let kills_a = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let kills_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut port2 = ConcurrentCliWorkerPort::with_clock(
+                CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<2>()),
+                ClockAdvancingSpawner(VecDeque::from([
+                    ClockAdvancingHandle {
+                        clock: Arc::clone(&clock2),
+                        advance_ms: 10,
+                        kill_calls: Arc::clone(&kills_a),
+                        return_output: false,
+                    },
+                    ClockAdvancingHandle {
+                        clock: Arc::clone(&clock2),
+                        advance_ms: 0,
+                        kill_calls: Arc::clone(&kills_b),
+                        return_output: true,
+                    },
+                ])),
+                Arc::clone(&clock2),
+                Vec::new(),
+            );
+            let ja = JobId::const_new::<195>();
+            let jb = JobId::const_new::<196>();
+            assert_eq!(
+                port2.dispatch(make_job(ja, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(
+                port2.dispatch(make_job(jb, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(port2.poll_report(), Some(WorkerReport::Started { job: ja }));
+            assert_eq!(port2.poll_report(), Some(WorkerReport::Started { job: jb }));
+            assert_eq!(clock2.advance_millis(1_995), MonotonicInstant::from_millis(1_995));
+            assert_eq!(
+                port2.poll_report(),
+                Some(WorkerReport::Failed { job: jb, reason: FailureKind::TimedOut })
+            );
+            assert_eq!(kills_b.load(std::sync::atomic::Ordering::Acquire), 1);
         }
 
         #[test]
