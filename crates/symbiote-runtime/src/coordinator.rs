@@ -563,11 +563,40 @@ impl<Item, S, P, W, E, R, C> Coordinator<Item, S, P, W, E, R, C> {
 
     /// Configure an explicit [`SessionRunSalt`] persisted in
     /// [`Fact::SessionStarted`] and mixed into the derived
-    /// [`SessionOriginDigest`] when [`Self::start_session`] runs.
+    /// [`SessionOriginDigest`] when [`Self::start_session`] runs, returning
+    /// `self` intact inside `Err((Box<Self>, err))` when called after
+    /// [`Self::start_session`] or after recovering a started `Session`.
     ///
     /// Keeps replay deterministic while allowing callers to disambiguate
     /// independent runs that share identical `SessionId`, `WorkflowNet`, and
-    /// initial `Context`.
+    /// initial `Context`, without dropping a live `Coordinator` or its worker
+    /// on rejection.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err((Box::new(self), RuntimeError::Kernel(KernelError::SessionAlreadyStarted)))`
+    /// when called after [`Self::start_session`] or after recovering a started
+    /// `Session`.
+    #[inline]
+    pub fn try_with_run_salt(
+        mut self,
+        run_salt: SessionRunSalt,
+    ) -> Result<Self, (Box<Self>, RuntimeError)> {
+        if self.session_binding.is_some() || self.persisted.view().session_id().is_some() {
+            return Err((Box::new(self), RuntimeError::Kernel(KernelError::SessionAlreadyStarted)));
+        }
+        self.run_salt = Some(run_salt);
+        Ok(self)
+    }
+
+    /// Configure an explicit [`SessionRunSalt`] persisted in
+    /// [`Fact::SessionStarted`] and mixed into the derived
+    /// [`SessionOriginDigest`] when [`Self::start_session`] runs.
+    ///
+    /// Consuming convenience wrapper over [`Self::try_with_run_salt`] that
+    /// drops `self` (and its owned worker) on failure. Callers holding an
+    /// active coordinator should use [`Self::try_with_run_salt`] to preserve
+    /// ownership on rejection.
     ///
     /// # Errors
     ///
@@ -575,12 +604,8 @@ impl<Item, S, P, W, E, R, C> Coordinator<Item, S, P, W, E, R, C> {
     /// [`KernelError::SessionAlreadyStarted`] when called after
     /// [`Self::start_session`] or after recovering a started `Session`.
     #[inline]
-    pub fn with_run_salt(mut self, run_salt: SessionRunSalt) -> Result<Self, RuntimeError> {
-        if self.session_binding.is_some() || self.persisted.view().session_id().is_some() {
-            return Err(RuntimeError::Kernel(KernelError::SessionAlreadyStarted));
-        }
-        self.run_salt = Some(run_salt);
-        Ok(self)
+    pub fn with_run_salt(self, run_salt: SessionRunSalt) -> Result<Self, RuntimeError> {
+        self.try_with_run_salt(run_salt).map_err(|(_coord, err)| err)
     }
 
     /// Return the configured [`SessionRunSalt`], if any.
@@ -7576,6 +7601,117 @@ mod tests {
             }
         }
 
+        mod try_with_run_salt {
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            use super::*;
+
+            struct DropSpyWorker {
+                inner: DurableMockWorker,
+                drops: Arc<AtomicUsize>,
+            }
+
+            impl Drop for DropSpyWorker {
+                fn drop(&mut self) {
+                    let _ = self.drops.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+
+            impl WorkerPort<String> for DropSpyWorker {
+                fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+                    self.inner.dispatch(job)
+                }
+
+                fn send_cancel(&mut self, job: JobId) {
+                    self.inner.send_cancel(job);
+                }
+
+                fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+                    self.inner.poll_report()
+                }
+
+                fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+                    self.inner.poll_durable_report()
+                }
+
+                fn acknowledge_report(&mut self, job: JobId) {
+                    self.inner.acknowledge_report(job);
+                }
+
+                fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+                    self.inner.unacknowledged_report()
+                }
+
+                fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+                    self.inner.job_ownership(job)
+                }
+
+                fn session_binding(&self) -> Option<SessionBinding> {
+                    self.inner.session_binding()
+                }
+
+                fn retention_state(&self) -> crate::domain::WorkerRetentionState {
+                    self.inner.retention_state()
+                }
+
+                fn bind_session(
+                    &mut self,
+                    binding: SessionBinding,
+                ) -> Result<(), WorkerSessionError> {
+                    self.inner.bind_session(binding)
+                }
+            }
+
+            #[test]
+            fn preserves_coordinator_and_worker_without_dropping_after_start() {
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                    let drops = Arc::new(AtomicUsize::new(0));
+                    let spy = DropSpyWorker {
+                        inner: DurableMockWorker::default(),
+                        drops: Arc::clone(&drops),
+                    };
+                    let salt_1 = crate::domain::SessionRunSalt::const_new::<1>();
+                    let salt_2 = crate::domain::SessionRunSalt::const_new::<2>();
+                    let mut coord = Coordinator::new(
+                        InMemoryEventLogStore::new(),
+                        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        spy,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::new(),
+                    )
+                    .try_with_run_salt(salt_1)
+                    .ok()?;
+                    assert_eq!(coord.run_salt(), Some(salt_1));
+                    drop(
+                        coord
+                            .start_session(
+                                SessionId::const_new::<84>(),
+                                wf,
+                                Context::empty(),
+                                GuardTag::const_new::<1>(),
+                            )
+                            .ok()?,
+                    );
+                    let Err((mut returned, err)) = coord.try_with_run_salt(salt_2) else {
+                        return None;
+                    };
+                    assert_eq!(err, RuntimeError::Kernel(KernelError::SessionAlreadyStarted));
+                    assert_eq!(drops.load(Ordering::SeqCst), 0);
+                    assert_eq!(returned.run_salt(), Some(salt_1));
+                    // Coordinator remains usable after rejection.
+                    assert!(matches!(returned.tick().ok()?, TickOutcome::Progressed(_)));
+                    assert_eq!(drops.load(Ordering::SeqCst), 0);
+                    drop(returned);
+                    assert_eq!(drops.load(Ordering::SeqCst), 1);
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
+
         mod with_run_salt {
             use super::*;
 
@@ -10723,6 +10859,64 @@ mod proptests {
                             try_rec_mismatch.err().map(|(_w, e)| e),
                             expected_mismatch
                         );
+                    }
+                }
+            }
+        }
+
+        mod try_with_run_salt {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(32))]
+
+                #[test]
+                fn returns_coordinator_intact_on_post_start_rejection_for_any_salt_pair(
+                    salt_a_raw in 1u64..=9_223_372_036_854_775_807,
+                    salt_b_raw in 1u64..=9_223_372_036_854_775_807,
+                ) {
+                    if let (Some(nz_a), Some(nz_b), Ok(wf)) = (
+                        core::num::NonZeroU64::new(salt_a_raw),
+                        core::num::NonZeroU64::new(salt_b_raw),
+                        sequence(vec![CapabilityId::const_new::<1>()]),
+                    ) && let (Ok(salt_a), Ok(salt_b)) = (
+                        crate::domain::SessionRunSalt::try_new(nz_a),
+                        crate::domain::SessionRunSalt::try_new(nz_b),
+                    ) {
+                        let Ok(mut coord) = Coordinator::new(
+                            InMemoryEventLogStore::new(),
+                            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            PropDurableWorker::default(),
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::<u16>::new(),
+                        )
+                        .try_with_run_salt(salt_a) else {
+                            prop_assert!(false, "fresh coordinator must accept run salt");
+                            return Ok(());
+                        };
+                        prop_assert_eq!(coord.run_salt(), Some(salt_a));
+                        prop_assert!(coord
+                            .start_session(
+                                SessionId::const_new::<1>(),
+                                wf,
+                                Context::empty(),
+                                GuardTag::const_new::<1>(),
+                            )
+                            .is_ok());
+                        let binding_before = coord.session_binding();
+                        let Err((returned, err)) = coord.try_with_run_salt(salt_b) else {
+                            prop_assert!(false, "post-start try_with_run_salt must fail");
+                            return Ok(());
+                        };
+                        prop_assert_eq!(
+                            err,
+                            RuntimeError::Kernel(
+                                symbiote_kernel::KernelError::SessionAlreadyStarted
+                            )
+                        );
+                        prop_assert_eq!(returned.run_salt(), Some(salt_a));
+                        prop_assert_eq!(returned.session_binding(), binding_before);
                     }
                 }
             }
