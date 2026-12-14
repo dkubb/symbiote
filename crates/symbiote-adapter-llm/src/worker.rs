@@ -3408,30 +3408,59 @@ mod tests {
             assert_eq!(checked, Some(()));
         }
 
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum HttpClockReadKind {
+            Mono,
+            Epoch,
+        }
+
         struct ScriptedHttpClock {
-            mono: Mutex<VecDeque<u64>>,
-            epoch: Mutex<VecDeque<u64>>,
+            steps: Mutex<VecDeque<(HttpClockReadKind, u64)>>,
+            transcript: Mutex<Vec<HttpClockReadKind>>,
+        }
+
+        impl ScriptedHttpClock {
+            fn new(steps: impl IntoIterator<Item = (HttpClockReadKind, u64)>) -> Self {
+                Self {
+                    steps: Mutex::new(steps.into_iter().collect()),
+                    transcript: Mutex::new(Vec::new()),
+                }
+            }
+
+            fn next_value(&self, expected: HttpClockReadKind) -> u64 {
+                if let Ok(mut log) = self.transcript.lock() {
+                    log.push(expected);
+                }
+                self.steps
+                    .lock()
+                    .ok()
+                    .and_then(|mut q| {
+                        let (kind, value) = q.front().copied()?;
+                        if kind != expected {
+                            return None;
+                        }
+                        if q.len() > 1 {
+                            let _ = q.pop_front();
+                        }
+                        Some(value)
+                    })
+                    .unwrap_or(0)
+            }
+
+            fn transcript(&self) -> Vec<HttpClockReadKind> {
+                self.transcript.lock().map_or_default(|log| log.clone())
+            }
         }
 
         impl ClockPort for ScriptedHttpClock {
             fn now(&self) -> MonotonicInstant {
-                let ms = self
-                    .mono
-                    .lock()
-                    .ok()
-                    .and_then(|mut q| if q.len() > 1 { q.pop_front() } else { q.front().copied() })
-                    .unwrap_or(0);
-                MonotonicInstant::from_millis(ms)
+                MonotonicInstant::from_millis(self.next_value(HttpClockReadKind::Mono))
             }
 
             fn now_epoch_millis(&self) -> symbiote_runtime::EpochMillis {
-                let ms = self
-                    .epoch
-                    .lock()
-                    .ok()
-                    .and_then(|mut q| if q.len() > 1 { q.pop_front() } else { q.front().copied() })
-                    .unwrap_or(0);
-                symbiote_runtime::EpochMillis::from_millis(ms)
+                symbiote_runtime::EpochMillis::from_millis(
+                    self.next_value(HttpClockReadKind::Epoch),
+                )
             }
 
             fn sleep(&self, _duration: Duration) {}
@@ -3472,6 +3501,8 @@ mod tests {
 
             use symbiote_runtime::EpochMillis;
 
+            use HttpClockReadKind::{Epoch, Mono};
+
             let checked =
                 sample_config(false).zip(TimeoutSecs::try_new(5).ok()).map(|(cfg, timeout)| {
                     let valid_response = HttpResponse {
@@ -3490,12 +3521,14 @@ mod tests {
                         .to_string(),
                     };
 
-                    // Case 1 (Pass 41 table): durable=1000, dispatch epoch=800, poll mono=950,
-                    // poll epoch=1050 -> MUST reject as TimedOut.
-                    let clock1 = Arc::new(ScriptedHttpClock {
-                        mono: Mutex::new(VecDeque::from([800, 950])),
-                        epoch: Mutex::new(VecDeque::from([800, 1_050])),
-                    });
+                    // Case 1 (Pass 41 table): durable=1000, dispatch mono=800 then epoch=800,
+                    // poll mono=950 then epoch=1050 -> MUST reject as TimedOut.
+                    let clock1 = Arc::new(ScriptedHttpClock::new([
+                        (Mono, 800),
+                        (Epoch, 800),
+                        (Mono, 950),
+                        (Epoch, 1_050),
+                    ]));
                     let cancelled1 = Arc::new(AtomicBool::new(false));
                     let mut port1 = ConcurrentOpenResponsesWorkerPort::with_clock(
                         cfg.clone().with_timeout_secs(timeout),
@@ -3503,7 +3536,7 @@ mod tests {
                             response: Some(valid_response.clone()),
                             cancelled: Arc::clone(&cancelled1),
                         }])),
-                        clock1,
+                        Arc::clone(&clock1),
                         Vec::new(),
                     );
                     let mut job1 =
@@ -3522,14 +3555,12 @@ mod tests {
                         })
                     );
                     assert!(cancelled1.load(Ordering::Acquire));
+                    assert_eq!(clock1.transcript(), vec![Mono, Epoch, Mono, Epoch]);
 
                     // Case 2: Preemption between monotonic anchor (800) and epoch sample (950)
-                    // with durable=1000 anchors live_deadline=850 -> poll at mono=900, epoch=999
-                    // still rejects as TimedOut.
-                    let clock2 = Arc::new(ScriptedHttpClock {
-                        mono: Mutex::new(VecDeque::from([800, 900])),
-                        epoch: Mutex::new(VecDeque::from([950, 999])),
-                    });
+                    // anchors live_deadline=850 so poll at mono=900 rejects immediately.
+                    let clock2 =
+                        Arc::new(ScriptedHttpClock::new([(Mono, 800), (Epoch, 950), (Mono, 900)]));
                     let cancelled2 = Arc::new(AtomicBool::new(false));
                     let mut port2 = ConcurrentOpenResponsesWorkerPort::with_clock(
                         cfg.with_timeout_secs(timeout),
@@ -3537,7 +3568,7 @@ mod tests {
                             response: Some(valid_response),
                             cancelled: Arc::clone(&cancelled2),
                         }])),
-                        clock2,
+                        Arc::clone(&clock2),
                         Vec::new(),
                     );
                     let mut job2 =
@@ -3556,6 +3587,7 @@ mod tests {
                         })
                     );
                     assert!(cancelled2.load(Ordering::Acquire));
+                    assert_eq!(clock2.transcript(), vec![Mono, Epoch, Mono]);
                 });
             assert_eq!(checked, Some(()));
         }

@@ -2838,27 +2838,52 @@ mod tests {
             assert_eq!(checked, Some(()));
         }
 
+        struct GatedSharedTransport {
+            inner: FakeHttpTransport,
+            gate: Option<(std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>)>,
+        }
+
+        impl HttpTransport for GatedSharedTransport {
+            fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+                if let Some((entered_tx, release_rx)) = self.gate.take() {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                }
+                self.inner.post_json(request)
+            }
+        }
+
+        #[derive(Clone)]
+        struct WaiterEntryProbeTransport {
+            inner: Arc<Mutex<GatedSharedTransport>>,
+            waiter_entered_tx: Arc<Mutex<Option<std::sync::mpsc::SyncSender<()>>>>,
+        }
+
+        impl HttpTransport for WaiterEntryProbeTransport {
+            fn post_json(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+                self.inner.post_json(request)
+            }
+
+            fn post_json_with_stop_handle(
+                &mut self,
+                request: &HttpRequest,
+                budget_ms: Option<u64>,
+                cancelled: Option<&AtomicBool>,
+            ) -> Result<Option<HttpResponse>, super::super::TransportFailure> {
+                if request.body.as_str() == r#"{"req":"cancelled"}"# {
+                    assert!(!cancelled.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)));
+                    if let Some(tx) = self.waiter_entered_tx.lock().ok().and_then(|mut s| s.take())
+                    {
+                        let _ = tx.send(());
+                    }
+                }
+                self.inner.post_json_with_stop_handle(request, budget_ms, cancelled)
+            }
+        }
+
         #[test]
         fn cancelled_work_waiting_on_shared_mutex_never_executes_after_unlock() {
             use std::sync::mpsc;
-
-            struct GatedSharedTransport {
-                inner: FakeHttpTransport,
-                gate: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
-            }
-
-            impl HttpTransport for GatedSharedTransport {
-                fn post_json(
-                    &mut self,
-                    request: &HttpRequest,
-                ) -> Result<HttpResponse, TransportError> {
-                    if let Some((entered_tx, release_rx)) = self.gate.take() {
-                        let _ = entered_tx.send(());
-                        let _ = release_rx.recv();
-                    }
-                    self.inner.post_json(request)
-                }
-            }
 
             let mut fake = FakeHttpTransport::new();
             fake.push_json_ok(r#"{"id":"blocker"}"#);
@@ -2866,11 +2891,15 @@ mod tests {
             fake.push_json_ok(r#"{"id":"second"}"#);
             let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
             let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+            let (waiter_entered_tx, waiter_entered_rx) = mpsc::sync_channel::<()>(1);
             let shared = Arc::new(Mutex::new(GatedSharedTransport {
                 inner: fake,
                 gate: Some((entered_tx, release_rx)),
             }));
-            let mut spawner = ThreadedHttpTransportSpawner::new(Arc::clone(&shared));
+            let mut spawner = ThreadedHttpTransportSpawner::new(WaiterEntryProbeTransport {
+                inner: Arc::clone(&shared),
+                waiter_entered_tx: Arc::new(Mutex::new(Some(waiter_entered_tx))),
+            });
 
             let checked = sample_request(Vec::new(), r#"{"req":"blocker"}"#)
                 .zip(sample_request(Vec::new(), r#"{"req":"cancelled"}"#))
@@ -2882,6 +2911,9 @@ mod tests {
 
                     let cancelled_handle = spawner.spawn_post_json(&cancelled_req);
                     assert!(cancelled_handle.is_ok());
+                    assert_eq!(waiter_entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                    // Wait while cancelled is false so the waiter passes the pre-lock check and blocks on mutex.lock().
+                    thread::sleep(Duration::from_millis(15));
 
                     if let (Ok(mut blocker), Ok(mut cancelled)) = (blocker_handle, cancelled_handle)
                     {
@@ -2891,8 +2923,14 @@ mod tests {
                             blocker.poll_stop_status(),
                             super::super::HttpStopStatus::StillRunning
                         );
-                        drop(cancelled.cancel());
+                        // Cancel the waiter while blocked on the mutex and confirm it stays StillRunning until unlock.
+                        assert!(cancelled.cancel().is_err());
                         assert!(cancelled.is_cancelled());
+                        thread::sleep(Duration::from_millis(15));
+                        assert_eq!(
+                            cancelled.poll_stop_status(),
+                            super::super::HttpStopStatus::StillRunning
+                        );
 
                         let _ = release_tx.send(());
 
@@ -2900,10 +2938,7 @@ mod tests {
                         while blocker.poll_stop_status()
                             != super::super::HttpStopStatus::ConfirmedStopped
                         {
-                            assert!(
-                                Instant::now() < deadline,
-                                "timed out waiting for blocker HTTP worker to exit"
-                            );
+                            assert!(Instant::now() < deadline);
                             thread::sleep(Duration::from_millis(1));
                         }
                         assert_eq!(blocker.cancel(), Ok(()));
@@ -2911,10 +2946,7 @@ mod tests {
                         while cancelled.poll_stop_status()
                             != super::super::HttpStopStatus::ConfirmedStopped
                         {
-                            assert!(
-                                Instant::now() < deadline,
-                                "timed out waiting for cancelled mutex HTTP worker to exit"
-                            );
+                            assert!(Instant::now() < deadline);
                             thread::sleep(Duration::from_millis(1));
                         }
                         assert_eq!(cancelled.cancel(), Ok(()));
@@ -3229,18 +3261,21 @@ mod tests {
                 }));
                 let mut waiter = Arc::clone(&shared);
                 let hold_lock = |shared_ref: Arc<Mutex<HttpBudgetSpyTransport>>| {
-                    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+                    let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel::<()>(1);
+                    let (start_tx, start_rx) = std::sync::mpsc::sync_channel::<()>(1);
                     let handle = thread::spawn(move || {
                         let guard = shared_ref.lock();
-                        let _ = tx.send(());
-                        thread::sleep(Duration::from_millis(35));
+                        let _ = locked_tx.send(());
+                        let _ = start_rx.recv();
+                        thread::sleep(Duration::from_millis(60));
                         drop(guard);
                     });
-                    assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(()));
-                    handle
+                    assert_eq!(locked_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                    (start_tx, handle)
                 };
 
-                let holder = hold_lock(Arc::clone(&shared));
+                let (start_tx, holder) = hold_lock(Arc::clone(&shared));
+                let _ = start_tx.send(());
                 assert!(matches!(
                     waiter.post_json_with_budget(&req, 15),
                     Err(TransportError::TimedOut(_))
@@ -3248,8 +3283,9 @@ mod tests {
                 assert_eq!(observed_mutex.load(Ordering::Acquire), u64::MAX);
                 drop(holder.join());
 
-                let holder2 = hold_lock(Arc::clone(&shared));
+                let (start_tx2, holder2) = hold_lock(Arc::clone(&shared));
                 let cancel = AtomicBool::new(false);
+                let _ = start_tx2.send(());
                 assert!(matches!(
                     waiter.post_json_cancellable_with_budget(&req, 15, &cancel),
                     Err(TransportError::TimedOut(_))
