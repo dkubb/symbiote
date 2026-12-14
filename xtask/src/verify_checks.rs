@@ -60,6 +60,7 @@ pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
     check_github_workflows_pinned(repo_root)?;
     check_verin_pin_parity(repo_root)?;
     check_port_parity(repo_root)?;
+    check_composition_root_isolation(repo_root)?;
     Ok(())
 }
 
@@ -6029,6 +6030,782 @@ fn collect_sim_impls_in_items(
     Ok(())
 }
 
+/// Closed-manifest entry naming one concrete real-world port implementation
+/// whose direct construction must remain confined to its defining file and
+/// explicit composition roots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ConcreteRealWorldPort {
+    crate_name: &'static str,
+    type_name: &'static str,
+    defining_file: &'static str,
+}
+
+/// Explicit per-file allowlist entry permitting direct construction of named
+/// concrete real-world port implementations outside their defining file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CompositionRootAllowance {
+    rel_file: &'static str,
+    allowed_ports: &'static [&'static str],
+}
+
+/// Closed list of concrete real-world port implementations across the workspace.
+const CONCRETE_REAL_WORLD_PORTS: &[ConcreteRealWorldPort] = &[
+    ConcreteRealWorldPort {
+        crate_name: "symbiote-adapter-cli",
+        type_name: "StdProcessRunner",
+        defining_file: "crates/symbiote-adapter-cli/src/runner.rs",
+    },
+    ConcreteRealWorldPort {
+        crate_name: "symbiote-adapter-cli",
+        type_name: "StdSpawnedProcess",
+        defining_file: "crates/symbiote-adapter-cli/src/runner.rs",
+    },
+    ConcreteRealWorldPort {
+        crate_name: "symbiote-adapter-cli",
+        type_name: "ThreadedProcessHandle",
+        defining_file: "crates/symbiote-adapter-cli/src/runner.rs",
+    },
+    ConcreteRealWorldPort {
+        crate_name: "symbiote-adapter-cli",
+        type_name: "ThreadedProcessSpawner",
+        defining_file: "crates/symbiote-adapter-cli/src/runner.rs",
+    },
+    ConcreteRealWorldPort {
+        crate_name: "symbiote-adapter-llm",
+        type_name: "CurlHttpTransport",
+        defining_file: "crates/symbiote-adapter-llm/src/transport.rs",
+    },
+    ConcreteRealWorldPort {
+        crate_name: "symbiote-adapter-llm",
+        type_name: "CurlSpawnedRequest",
+        defining_file: "crates/symbiote-adapter-llm/src/transport.rs",
+    },
+    ConcreteRealWorldPort {
+        crate_name: "symbiote-adapter-llm",
+        type_name: "ThreadedHttpHandle",
+        defining_file: "crates/symbiote-adapter-llm/src/transport.rs",
+    },
+    ConcreteRealWorldPort {
+        crate_name: "symbiote-adapter-llm",
+        type_name: "ThreadedHttpTransportSpawner",
+        defining_file: "crates/symbiote-adapter-llm/src/transport.rs",
+    },
+    ConcreteRealWorldPort {
+        crate_name: "symbiote-runtime",
+        type_name: "DurableContextStore",
+        defining_file: "crates/symbiote-runtime/src/file_store.rs",
+    },
+    ConcreteRealWorldPort {
+        crate_name: "symbiote-runtime",
+        type_name: "FileContextLog",
+        defining_file: "crates/symbiote-runtime/src/file_store.rs",
+    },
+    ConcreteRealWorldPort {
+        crate_name: "symbiote-runtime",
+        type_name: "FileEventLogStore",
+        defining_file: "crates/symbiote-runtime/src/file_store.rs",
+    },
+    ConcreteRealWorldPort {
+        crate_name: "symbiote-runtime",
+        type_name: "SessionPersistence",
+        defining_file: "crates/symbiote-runtime/src/file_store.rs",
+    },
+    ConcreteRealWorldPort {
+        crate_name: "symbiote-runtime",
+        type_name: "SystemClock",
+        defining_file: "crates/symbiote-runtime/src/clock.rs",
+    },
+];
+
+/// Explicit, shrinking-ratchet allowlist of non-defining files permitted to
+/// directly construct specific concrete real-world port implementations.
+///
+/// Any non-allowlisted construction fails `cargo xtask verify`, and any stale
+/// allowance whose file stops constructing that concrete port fails until pruned.
+const COMPOSITION_ROOT_ALLOWLIST: &[CompositionRootAllowance] = &[
+    // Top-level CLI composition root wiring production clock, process runner, and curl transport.
+    CompositionRootAllowance {
+        rel_file: "apps/symbiote/src/lib.rs",
+        allowed_ports: &["CurlHttpTransport", "StdProcessRunner", "SystemClock"],
+    },
+    // CLI `run-plan` composition-root boundary opening durable on-disk session persistence.
+    CompositionRootAllowance {
+        rel_file: "apps/symbiote/src/plan_runner.rs",
+        allowed_ports: &["FileContextLog", "SessionPersistence"],
+    },
+    // CLI `reconcile` composition-root boundary opening durable on-disk session persistence.
+    CompositionRootAllowance {
+        rel_file: "apps/symbiote/src/reconcile.rs",
+        allowed_ports: &["FileContextLog", "SessionPersistence"],
+    },
+    // CLI `status` composition-root boundary opening read-only durable session persistence.
+    CompositionRootAllowance {
+        rel_file: "apps/symbiote/src/status.rs",
+        allowed_ports: &["SessionPersistence"],
+    },
+    // `StdProcessRunner::new` default-clock convenience constructor (`with_clock` is injected).
+    CompositionRootAllowance {
+        rel_file: "crates/symbiote-adapter-cli/src/runner.rs",
+        allowed_ports: &["SystemClock"],
+    },
+    // `CliWorkerPort::new` / `ConcurrentCliWorkerPort::{new,from_runner}` convenience constructors.
+    CompositionRootAllowance {
+        rel_file: "crates/symbiote-adapter-cli/src/worker.rs",
+        allowed_ports: &["SystemClock", "ThreadedProcessSpawner"],
+    },
+    // `OpenResponsesWorkerPort::new` / `ConcurrentOpenResponsesWorkerPort::{new,from_transport}`.
+    CompositionRootAllowance {
+        rel_file: "crates/symbiote-adapter-llm/src/worker.rs",
+        allowed_ports: &["SystemClock", "ThreadedHttpTransportSpawner"],
+    },
+    // Dedicated real-adapter lifecycle and threaded-spawner parity harness in `symbiote-sim`.
+    CompositionRootAllowance {
+        rel_file: "crates/symbiote-sim/src/concurrent_adapter_chaos.rs",
+        allowed_ports: &[
+            "CurlHttpTransport",
+            "StdProcessRunner",
+            "ThreadedHttpTransportSpawner",
+            "ThreadedProcessSpawner",
+        ],
+    },
+    // Dedicated on-disk durability and crash-recovery parity harness in `symbiote-sim`.
+    CompositionRootAllowance {
+        rel_file: "crates/symbiote-sim/src/file_store_chaos.rs",
+        allowed_ports: &["FileContextLog", "FileEventLogStore", "SessionPersistence"],
+    },
+];
+
+/// Enforce composition-root isolation for concrete real-world port
+/// implementations across `crates/` and `apps/`.
+pub(crate) fn check_composition_root_isolation(repo_root: &Path) -> Result<(), String> {
+    check_composition_root_isolation_with(
+        repo_root,
+        CONCRETE_REAL_WORLD_PORTS,
+        COMPOSITION_ROOT_ALLOWLIST,
+    )
+}
+
+fn check_composition_root_isolation_with(
+    repo_root: &Path,
+    concrete_ports: &[ConcreteRealWorldPort],
+    allowlist: &[CompositionRootAllowance],
+) -> Result<(), String> {
+    let mut port_by_key: BTreeMap<(String, String), ConcreteRealWorldPort> = BTreeMap::new();
+    let mut known_type_names: BTreeSet<&str> = BTreeSet::new();
+    for &entry in concrete_ports {
+        let key = (entry.crate_name.replace('-', "_"), entry.type_name.to_owned());
+        if port_by_key.insert(key, entry).is_some() {
+            return Err(format!(
+                "duplicate `CONCRETE_REAL_WORLD_PORTS` entry `{}::{}`",
+                entry.crate_name, entry.type_name
+            ));
+        }
+        known_type_names.insert(entry.type_name);
+        verify_concrete_port_definition_exists(repo_root, entry)?;
+    }
+
+    let mut allowed_pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for entry in allowlist {
+        for &port_name in entry.allowed_ports {
+            if !known_type_names.contains(port_name) {
+                return Err(format!(
+                    "`COMPOSITION_ROOT_ALLOWLIST` for `{}` references unknown concrete port `{port_name}`",
+                    entry.rel_file
+                ));
+            }
+            if !allowed_pairs.insert((entry.rel_file, port_name)) {
+                return Err(format!(
+                    "duplicate `COMPOSITION_ROOT_ALLOWLIST` entry `({:?}, {:?})`",
+                    entry.rel_file, port_name
+                ));
+            }
+        }
+    }
+
+    let mut observed_allowances: BTreeSet<(String, String)> = BTreeSet::new();
+    for root in ["crates", "apps"] {
+        let packages = discover_package_dirs(&repo_root.join(root))?;
+        for (pkg_name, pkg_dir) in packages {
+            let crate_ident = pkg_name.replace('-', "_");
+            let files = collect_crate_non_test_files(&pkg_dir)?;
+            let mut active_stack = BTreeSet::new();
+            for (file, _) in files {
+                let rel_file = normalize_repo_rel_path(repo_root, &file);
+                scan_file_for_concrete_ports(
+                    repo_root,
+                    &pkg_dir,
+                    &crate_ident,
+                    &file,
+                    &rel_file,
+                    None,
+                    &port_by_key,
+                    &allowed_pairs,
+                    &mut active_stack,
+                    &mut observed_allowances,
+                )?;
+            }
+        }
+    }
+
+    for (rel_file, port_name) in &allowed_pairs {
+        if !observed_allowances.contains(&((*rel_file).to_owned(), (*port_name).to_owned())) {
+            return Err(format!(
+                "stale `COMPOSITION_ROOT_ALLOWLIST` entry: `{rel_file}` no longer directly constructs `{port_name}`"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn normalize_repo_rel_path(repo_root: &Path, file: &Path) -> String {
+    file.strip_prefix(repo_root).unwrap_or(file).to_string_lossy().replace('\\', "/")
+}
+
+fn verify_concrete_port_definition_exists(
+    repo_root: &Path,
+    entry: ConcreteRealWorldPort,
+) -> Result<(), String> {
+    let full_path = repo_root.join(entry.defining_file);
+    let content = fs::read_to_string(&full_path).map_err(|err| {
+        format!(
+            "concrete port `{}::{}` defining file `{}` unreadable: {err}",
+            entry.crate_name, entry.type_name, entry.defining_file
+        )
+    })?;
+    let parsed = syn::parse_file(&content)
+        .map_err(|err| format!("failed to parse `{}`: {err}", full_path.display()))?;
+    if !items_define_type(&parsed.items, entry.type_name) {
+        return Err(format!(
+            "stale `CONCRETE_REAL_WORLD_PORTS` entry: `{}` does not define `{}`",
+            entry.defining_file, entry.type_name
+        ));
+    }
+    Ok(())
+}
+
+fn items_define_type(items: &[syn::Item], type_name: &str) -> bool {
+    for item in items {
+        if item_is_cfg_test(item) {
+            continue;
+        }
+        match item {
+            syn::Item::Struct(s) if unraw_ident(&s.ident) == type_name => return true,
+            syn::Item::Enum(e) if unraw_ident(&e.ident) == type_name => return true,
+            syn::Item::Mod(m) => {
+                if let Some((_, mod_items)) = &m.content
+                    && items_define_type(mod_items, type_name)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn extend_scope_with_type_aliases(scope: &mut ImportScope, items: &[syn::Item]) {
+    for item in items {
+        if item_is_cfg_test(item) {
+            continue;
+        }
+        if let syn::Item::Type(item_type) = item
+            && let syn::Type::Path(type_path) = item_type.ty.as_ref()
+            && type_path.qself.is_none()
+        {
+            let alias = unraw_ident(&item_type.ident);
+            if let Some(resolved) = scope.resolve_path(&type_path.path).into_iter().next() {
+                scope.aliases.insert(alias, resolved);
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "AST scan threads explicit repository, package, scope, and allowlist state without hidden globals"
+)]
+fn scan_file_for_concrete_ports(
+    repo_root: &Path,
+    pkg_dir: &Path,
+    crate_ident: &str,
+    file: &Path,
+    rel_file: &str,
+    parent_scope: Option<&ImportScope>,
+    port_by_key: &BTreeMap<(String, String), ConcreteRealWorldPort>,
+    allowed_pairs: &BTreeSet<(&str, &str)>,
+    active_stack: &mut BTreeSet<PathBuf>,
+    observed_allowances: &mut BTreeSet<(String, String)>,
+) -> Result<(), String> {
+    let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    if !active_stack.insert(canonical.clone()) {
+        return Ok(());
+    }
+    let result = (|| {
+        let content = fs::read_to_string(file)
+            .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
+        let parsed = syn::parse_file(&content)
+            .map_err(|err| format!("failed to parse `{}`: {err}", file.display()))?;
+        let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
+        let mut scope = ImportScope::from_items(
+            crate_ident,
+            parent_scope,
+            parent_scope.is_some(),
+            &parsed.items,
+        );
+        extend_scope_with_type_aliases(&mut scope, &parsed.items);
+        let mut ctx = ConcretePortScanCtx {
+            repo_root,
+            pkg_dir,
+            file_dir,
+            crate_ident,
+            rel_file,
+            port_by_key,
+            allowed_pairs,
+            active_stack,
+            observed_allowances,
+            violation: None,
+        };
+        scan_items_for_concrete_ports(&parsed.items, &scope, None, &mut ctx)?;
+        if let Some(err) = ctx.violation {
+            return Err(err);
+        }
+        Ok(())
+    })();
+    active_stack.remove(&canonical);
+    result
+}
+
+struct ConcretePortScanCtx<'a> {
+    repo_root: &'a Path,
+    pkg_dir: &'a Path,
+    file_dir: &'a Path,
+    crate_ident: &'a str,
+    rel_file: &'a str,
+    port_by_key: &'a BTreeMap<(String, String), ConcreteRealWorldPort>,
+    allowed_pairs: &'a BTreeSet<(&'a str, &'a str)>,
+    active_stack: &'a mut BTreeSet<PathBuf>,
+    observed_allowances: &'a mut BTreeSet<(String, String)>,
+    violation: Option<String>,
+}
+
+impl ConcretePortScanCtx<'_> {
+    fn record_match(&mut self, matched: ConcreteRealWorldPort, line: usize) {
+        if self.violation.is_some() {
+            return;
+        }
+        if self.rel_file == matched.defining_file {
+            return;
+        }
+        if self.allowed_pairs.contains(&(self.rel_file, matched.type_name)) {
+            self.observed_allowances
+                .insert((self.rel_file.to_owned(), matched.type_name.to_owned()));
+            return;
+        }
+        self.violation = Some(format!(
+            "composition-root violation in `{}:{line}`: direct construction of concrete real-world port `{}::{}` is forbidden outside `{}` and explicit composition roots",
+            self.rel_file, matched.crate_name, matched.type_name, matched.defining_file
+        ));
+    }
+
+    fn match_resolved_type(&self, resolved: &[String]) -> Option<ConcreteRealWorldPort> {
+        if resolved.len() >= 2
+            && let (Some(crate_seg), Some(type_seg)) = (resolved.first(), resolved.last())
+            && let Some(&port) = self.port_by_key.get(&(crate_seg.clone(), type_seg.clone()))
+        {
+            return Some(port);
+        }
+        None
+    }
+
+    fn match_expr_path(
+        &self,
+        path: &syn::Path,
+        scope: &ImportScope,
+        self_port: Option<ConcreteRealWorldPort>,
+    ) -> Option<ConcreteRealWorldPort> {
+        let raw_segs: Vec<String> =
+            path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
+        if path.leading_colon.is_none()
+            && raw_segs.first().is_some_and(|s| s == "Self")
+            && let Some(port) = self_port
+        {
+            return Some(port);
+        }
+        for candidate in scope.resolve_path(path) {
+            if let Some(port) = self.match_resolved_type(&candidate) {
+                return Some(port);
+            }
+            // Associated function/const call: `ConcretePort::new` or `crate::mod::ConcretePort::open`.
+            if candidate.len() >= 3
+                && let Some(port) = self.match_resolved_type(&candidate[..candidate.len() - 1])
+            {
+                return Some(port);
+            }
+        }
+        None
+    }
+
+    fn match_type_path(
+        &self,
+        path: &syn::Path,
+        scope: &ImportScope,
+        self_port: Option<ConcreteRealWorldPort>,
+    ) -> Option<ConcreteRealWorldPort> {
+        let raw_segs: Vec<String> =
+            path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
+        if path.leading_colon.is_none()
+            && raw_segs.as_slice() == ["Self"]
+            && let Some(port) = self_port
+        {
+            return Some(port);
+        }
+        for candidate in scope.resolve_path(path) {
+            if let Some(port) = self.match_resolved_type(&candidate) {
+                return Some(port);
+            }
+        }
+        None
+    }
+}
+
+fn scan_items_for_concrete_ports(
+    items: &[syn::Item],
+    scope: &ImportScope,
+    self_port: Option<ConcreteRealWorldPort>,
+    ctx: &mut ConcretePortScanCtx<'_>,
+) -> Result<(), String> {
+    for item in items {
+        if ctx.violation.is_some() {
+            return Ok(());
+        }
+        if item_is_cfg_test(item) {
+            continue;
+        }
+        match item {
+            syn::Item::Fn(item_fn) => {
+                scan_block_for_concrete_ports(&item_fn.block, scope, self_port, ctx)?;
+            }
+            syn::Item::Const(item_const) => {
+                scan_expr_for_concrete_ports(&item_const.expr, scope, self_port, ctx)?;
+            }
+            syn::Item::Static(item_static) => {
+                scan_expr_for_concrete_ports(&item_static.expr, scope, self_port, ctx)?;
+            }
+            syn::Item::Impl(item_impl) => {
+                let impl_self_port = match item_impl.self_ty.as_ref() {
+                    syn::Type::Path(tp) if tp.qself.is_none() => {
+                        ctx.match_type_path(&tp.path, scope, self_port)
+                    }
+                    _ => None,
+                };
+                for impl_item in &item_impl.items {
+                    if ctx.violation.is_some() {
+                        return Ok(());
+                    }
+                    match impl_item {
+                        syn::ImplItem::Fn(method) if !has_cfg_test_attr(&method.attrs) => {
+                            scan_block_for_concrete_ports(
+                                &method.block,
+                                scope,
+                                impl_self_port,
+                                ctx,
+                            )?;
+                        }
+                        syn::ImplItem::Const(c) if !has_cfg_test_attr(&c.attrs) => {
+                            scan_expr_for_concrete_ports(&c.expr, scope, impl_self_port, ctx)?;
+                        }
+                        syn::ImplItem::Macro(m) if !has_cfg_test_attr(&m.attrs) => {
+                            scan_macro_for_concrete_ports(&m.mac, scope, impl_self_port, ctx)?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            syn::Item::Trait(item_trait) => {
+                for trait_item in &item_trait.items {
+                    if ctx.violation.is_some() {
+                        return Ok(());
+                    }
+                    match trait_item {
+                        syn::TraitItem::Fn(method)
+                            if !has_cfg_test_attr(&method.attrs)
+                                && let Some(body) = &method.default =>
+                        {
+                            scan_block_for_concrete_ports(body, scope, self_port, ctx)?;
+                        }
+                        syn::TraitItem::Const(c)
+                            if !has_cfg_test_attr(&c.attrs)
+                                && let Some((_, expr)) = &c.default =>
+                        {
+                            scan_expr_for_concrete_ports(expr, scope, self_port, ctx)?;
+                        }
+                        syn::TraitItem::Macro(m) if !has_cfg_test_attr(&m.attrs) => {
+                            scan_macro_for_concrete_ports(&m.mac, scope, self_port, ctx)?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            syn::Item::Mod(item_mod) => {
+                if let Some((_, mod_items)) = &item_mod.content {
+                    let mut child_scope =
+                        ImportScope::from_items(ctx.crate_ident, Some(scope), false, mod_items);
+                    extend_scope_with_type_aliases(&mut child_scope, mod_items);
+                    scan_items_for_concrete_ports(mod_items, &child_scope, None, ctx)?;
+                }
+            }
+            syn::Item::Macro(item_macro) => {
+                scan_macro_for_concrete_ports(&item_macro.mac, scope, self_port, ctx)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn scan_block_for_concrete_ports(
+    block: &syn::Block,
+    enclosing: &ImportScope,
+    self_port: Option<ConcreteRealWorldPort>,
+    ctx: &mut ConcretePortScanCtx<'_>,
+) -> Result<(), String> {
+    let local_items: Vec<syn::Item> = block
+        .stmts
+        .iter()
+        .filter_map(|stmt| match stmt {
+            syn::Stmt::Item(item) if !item_is_cfg_test(item) => Some(item.clone()),
+            _ => None,
+        })
+        .collect();
+    let local_scope = if local_items.is_empty() {
+        None
+    } else {
+        let mut s = ImportScope::from_items(ctx.crate_ident, Some(enclosing), true, &local_items);
+        extend_scope_with_type_aliases(&mut s, &local_items);
+        Some(s)
+    };
+    let scope = local_scope.as_ref().unwrap_or(enclosing);
+
+    for stmt in &block.stmts {
+        if ctx.violation.is_some() {
+            return Ok(());
+        }
+        match stmt {
+            syn::Stmt::Local(local) => {
+                if has_cfg_test_attr(&local.attrs) {
+                    continue;
+                }
+                if let Some(init) = &local.init {
+                    scan_expr_for_concrete_ports(&init.expr, scope, self_port, ctx)?;
+                    if let Some((_, diverge)) = &init.diverge {
+                        scan_expr_for_concrete_ports(diverge, scope, self_port, ctx)?;
+                    }
+                }
+            }
+            syn::Stmt::Item(item) => {
+                scan_items_for_concrete_ports(std::slice::from_ref(item), scope, self_port, ctx)?;
+            }
+            syn::Stmt::Expr(expr, _) => {
+                scan_expr_for_concrete_ports(expr, scope, self_port, ctx)?;
+            }
+            syn::Stmt::Macro(stmt_mac) => {
+                if !has_cfg_test_attr(&stmt_mac.attrs) {
+                    scan_macro_for_concrete_ports(&stmt_mac.mac, scope, self_port, ctx)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+struct ConcretePortExprVisitor<'a, 'b> {
+    scope: &'a ImportScope,
+    self_port: Option<ConcreteRealWorldPort>,
+    ctx: &'a mut ConcretePortScanCtx<'b>,
+    err: Option<String>,
+}
+
+impl<'ast> syn::visit::Visit<'ast> for ConcretePortExprVisitor<'_, '_> {
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        if self.ctx.violation.is_some() || self.err.is_some() {
+            return;
+        }
+        if let Err(err) = scan_block_for_concrete_ports(block, self.scope, self.self_port, self.ctx)
+        {
+            self.err = Some(err);
+        }
+    }
+
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        if self.ctx.violation.is_some() || self.err.is_some() {
+            return;
+        }
+        if let Err(err) = scan_items_for_concrete_ports(
+            std::slice::from_ref(item),
+            self.scope,
+            self.self_port,
+            self.ctx,
+        ) {
+            self.err = Some(err);
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'ast syn::Expr) {
+        if self.ctx.violation.is_some() || self.err.is_some() {
+            return;
+        }
+        if expr_is_cfg_test(expr) {
+            return;
+        }
+        syn::visit::visit_expr(self, expr);
+    }
+
+    fn visit_expr_path(&mut self, expr_path: &'ast syn::ExprPath) {
+        if self.ctx.violation.is_some() || self.err.is_some() {
+            return;
+        }
+        if let Some(qself) = &expr_path.qself
+            && let syn::Type::Path(tp) = qself.ty.as_ref()
+            && tp.qself.is_none()
+            && let Some(port) = self.ctx.match_type_path(&tp.path, self.scope, self.self_port)
+        {
+            let line = tp.path.segments.first().map_or(1, |s| s.ident.span().start().line);
+            self.ctx.record_match(port, line);
+            return;
+        }
+        if let Some(port) = self.ctx.match_expr_path(&expr_path.path, self.scope, self.self_port) {
+            let line = expr_path.path.segments.first().map_or(1, |s| s.ident.span().start().line);
+            self.ctx.record_match(port, line);
+            return;
+        }
+        syn::visit::visit_expr_path(self, expr_path);
+    }
+
+    fn visit_expr_struct(&mut self, expr_struct: &'ast syn::ExprStruct) {
+        if self.ctx.violation.is_some() || self.err.is_some() {
+            return;
+        }
+        if let Some(port) = self.ctx.match_type_path(&expr_struct.path, self.scope, self.self_port)
+        {
+            let line = expr_struct.path.segments.first().map_or(1, |s| s.ident.span().start().line);
+            self.ctx.record_match(port, line);
+            return;
+        }
+        syn::visit::visit_expr_struct(self, expr_struct);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if self.ctx.violation.is_some() || self.err.is_some() {
+            return;
+        }
+        if let Err(err) = scan_macro_for_concrete_ports(mac, self.scope, self.self_port, self.ctx) {
+            self.err = Some(err);
+        }
+    }
+}
+
+fn expr_is_cfg_test(expr: &syn::Expr) -> bool {
+    let attrs: &[syn::Attribute] = match expr {
+        syn::Expr::Array(e) => &e.attrs,
+        syn::Expr::Assign(e) => &e.attrs,
+        syn::Expr::Async(e) => &e.attrs,
+        syn::Expr::Await(e) => &e.attrs,
+        syn::Expr::Binary(e) => &e.attrs,
+        syn::Expr::Block(e) => &e.attrs,
+        syn::Expr::Break(e) => &e.attrs,
+        syn::Expr::Call(e) => &e.attrs,
+        syn::Expr::Cast(e) => &e.attrs,
+        syn::Expr::Closure(e) => &e.attrs,
+        syn::Expr::Const(e) => &e.attrs,
+        syn::Expr::Continue(e) => &e.attrs,
+        syn::Expr::Field(e) => &e.attrs,
+        syn::Expr::ForLoop(e) => &e.attrs,
+        syn::Expr::Group(e) => &e.attrs,
+        syn::Expr::If(e) => &e.attrs,
+        syn::Expr::Index(e) => &e.attrs,
+        syn::Expr::Let(e) => &e.attrs,
+        syn::Expr::Lit(e) => &e.attrs,
+        syn::Expr::Loop(e) => &e.attrs,
+        syn::Expr::Macro(e) => &e.attrs,
+        syn::Expr::Match(e) => &e.attrs,
+        syn::Expr::MethodCall(e) => &e.attrs,
+        syn::Expr::Paren(e) => &e.attrs,
+        syn::Expr::Path(e) => &e.attrs,
+        syn::Expr::Range(e) => &e.attrs,
+        syn::Expr::Reference(e) => &e.attrs,
+        syn::Expr::Repeat(e) => &e.attrs,
+        syn::Expr::Return(e) => &e.attrs,
+        syn::Expr::Struct(e) => &e.attrs,
+        syn::Expr::Try(e) => &e.attrs,
+        syn::Expr::TryBlock(e) => &e.attrs,
+        syn::Expr::Tuple(e) => &e.attrs,
+        syn::Expr::Unary(e) => &e.attrs,
+        syn::Expr::Unsafe(e) => &e.attrs,
+        syn::Expr::While(e) => &e.attrs,
+        syn::Expr::Yield(e) => &e.attrs,
+        _ => &[],
+    };
+    has_cfg_test_attr(attrs)
+}
+
+fn scan_expr_for_concrete_ports(
+    expr: &syn::Expr,
+    scope: &ImportScope,
+    self_port: Option<ConcreteRealWorldPort>,
+    ctx: &mut ConcretePortScanCtx<'_>,
+) -> Result<(), String> {
+    let mut visitor = ConcretePortExprVisitor { scope, self_port, ctx, err: None };
+    syn::visit::visit_expr(&mut visitor, expr);
+    if let Some(err) = visitor.err {
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn scan_macro_for_concrete_ports(
+    mac: &syn::Macro,
+    scope: &ImportScope,
+    self_port: Option<ConcreteRealWorldPort>,
+    ctx: &mut ConcretePortScanCtx<'_>,
+) -> Result<(), String> {
+    if is_inert_macro_path(&mac.path) || is_macro_rules_path(&mac.path) {
+        return Ok(());
+    }
+    if let Some(inc_file) = resolve_include_macro_file(mac, ctx.file_dir, ctx.pkg_dir)
+        && inc_file.is_file()
+    {
+        let inc_rel = normalize_repo_rel_path(ctx.repo_root, &inc_file);
+        return scan_file_for_concrete_ports(
+            ctx.repo_root,
+            ctx.pkg_dir,
+            ctx.crate_ident,
+            &inc_file,
+            &inc_rel,
+            Some(scope),
+            ctx.port_by_key,
+            ctx.allowed_pairs,
+            ctx.active_stack,
+            ctx.observed_allowances,
+        );
+    }
+    let expr_list_parser =
+        syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated;
+    if let Ok(exprs) = syn::parse::Parser::parse2(expr_list_parser, mac.tokens.clone()) {
+        for expr in &exprs {
+            scan_expr_for_concrete_ports(expr, scope, self_port, ctx)?;
+        }
+        return Ok(());
+    }
+    if let Ok(file) = syn::parse2::<syn::File>(mac.tokens.clone()) {
+        let mut child = ImportScope::from_items(ctx.crate_ident, Some(scope), true, &file.items);
+        extend_scope_with_type_aliases(&mut child, &file.items);
+        return scan_items_for_concrete_ports(&file.items, &child, self_port, ctx);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -8877,6 +9654,216 @@ runs:
             "struct SimTransport;\nimpl ::demo_rt::TransportPort for SimTransport {}\n",
         )?;
         assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+        Ok(())
+    }
+
+    #[test]
+    fn concrete_port_manifests_are_sorted_and_unique() {
+        for pair in super::CONCRETE_REAL_WORLD_PORTS.windows(2) {
+            let a = (pair[0].crate_name, pair[0].type_name);
+            let b = (pair[1].crate_name, pair[1].type_name);
+            assert!(a < b, "CONCRETE_REAL_WORLD_PORTS unsorted or duplicate: `{a:?}` >= `{b:?}`");
+        }
+        for pair in super::COMPOSITION_ROOT_ALLOWLIST.windows(2) {
+            assert!(
+                pair[0].rel_file < pair[1].rel_file,
+                "COMPOSITION_ROOT_ALLOWLIST unsorted: `{}` >= `{}`",
+                pair[0].rel_file,
+                pair[1].rel_file
+            );
+        }
+        for entry in super::COMPOSITION_ROOT_ALLOWLIST {
+            for pair in entry.allowed_ports.windows(2) {
+                assert!(
+                    pair[0] < pair[1],
+                    "allowed_ports for `{}` unsorted: `{}` >= `{}`",
+                    entry.rel_file,
+                    pair[0],
+                    pair[1]
+                );
+            }
+        }
+    }
+
+    fn setup_composition_root_fixture(label: &str) -> Result<TempDir, String> {
+        let dir = TempDir::new(label)?;
+        dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+        dir.write("crates/demo-rt/src/lib.rs", "pub mod clock;\npub use clock::SystemClock;\n")?;
+        dir.write(
+            "crates/demo-rt/src/clock.rs",
+            "pub struct SystemClock;\nimpl SystemClock { pub fn new() -> Self { SystemClock } }\n",
+        )?;
+        dir.write("crates/demo-cli/Cargo.toml", "[package]\nname = \"demo-cli\"\n")?;
+        dir.write(
+            "crates/demo-cli/src/lib.rs",
+            "pub mod runner;\npub use runner::StdProcessRunner;\n",
+        )?;
+        dir.write(
+            "crates/demo-cli/src/runner.rs",
+            "pub struct StdProcessRunner;\nimpl StdProcessRunner { pub fn new() -> Self { Self } }\n",
+        )?;
+        dir.write("crates/demo-core/Cargo.toml", "[package]\nname = \"demo-core\"\n")?;
+        dir.write(
+            "crates/demo-core/src/lib.rs",
+            concat!(
+                "use demo_rt::SystemClock;\n",
+                "pub struct Service<C = SystemClock>(C);\n",
+                "pub fn accept_clock(_clock: SystemClock) {}\n",
+                "#[cfg(test)]\n",
+                "mod tests {\n",
+                "    use demo_rt::SystemClock;\n",
+                "    use demo_cli::StdProcessRunner;\n",
+                "    fn ok_in_cfg_test() {\n",
+                "        let _ = SystemClock::new();\n",
+                "        let _ = StdProcessRunner::new();\n",
+                "    }\n",
+                "}\n",
+            ),
+        )?;
+        dir.write(
+            "crates/demo-core/tests/integration.rs",
+            "fn ok_in_tests_dir() { let _ = demo_rt::SystemClock::new(); }\n",
+        )?;
+        dir.write("apps/demo-app/Cargo.toml", "[package]\nname = \"demo-app\"\n")?;
+        dir.write(
+            "apps/demo-app/src/lib.rs",
+            concat!(
+                "use demo_rt::SystemClock;\n",
+                "use demo_cli::StdProcessRunner;\n",
+                "pub fn wire() {\n",
+                "    let _ = SystemClock::new();\n",
+                "    let _ = StdProcessRunner::new();\n",
+                "}\n",
+            ),
+        )?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn composition_root_isolation_rejects_non_root_construction_and_allows_roots_and_tests()
+    -> Result<(), String> {
+        let dir = setup_composition_root_fixture("composition-root-isolation")?;
+        let concrete = [
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-cli",
+                type_name: "StdProcessRunner",
+                defining_file: "crates/demo-cli/src/runner.rs",
+            },
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-rt",
+                type_name: "SystemClock",
+                defining_file: "crates/demo-rt/src/clock.rs",
+            },
+        ];
+        let allowlist = [super::CompositionRootAllowance {
+            rel_file: "apps/demo-app/src/lib.rs",
+            allowed_ports: &["StdProcessRunner", "SystemClock"],
+        }];
+
+        assert_eq!(
+            super::check_composition_root_isolation_with(&dir.path, &concrete, &allowlist),
+            Ok(())
+        );
+
+        for (label, snippet, expected_port) in [
+            (
+                "associated constructor",
+                "use demo_rt::SystemClock;\npub fn bad() { let _ = SystemClock::new(); }\n",
+                "demo-rt::SystemClock",
+            ),
+            (
+                "qualified constructor",
+                "pub fn bad() { let _ = demo_cli::StdProcessRunner::new(); }\n",
+                "demo-cli::StdProcessRunner",
+            ),
+            (
+                "unit struct expression",
+                "use demo_rt::SystemClock;\npub fn bad() { let _ = SystemClock; }\n",
+                "demo-rt::SystemClock",
+            ),
+            (
+                "aliased import",
+                "use demo_rt::SystemClock as Clock;\npub fn bad() { let _ = Clock::new(); }\n",
+                "demo-rt::SystemClock",
+            ),
+            (
+                "type alias",
+                "type MyRunner = demo_cli::StdProcessRunner;\npub fn bad() { let _ = MyRunner::new(); }\n",
+                "demo-cli::StdProcessRunner",
+            ),
+            (
+                "qualified self trait default",
+                "use demo_rt::SystemClock;\npub fn bad() { let _ = <SystemClock as Default>::default(); }\n",
+                "demo-rt::SystemClock",
+            ),
+            (
+                "macro argument",
+                "use demo_rt::SystemClock;\npub fn bad() { let _ = vec![SystemClock::new()]; }\n",
+                "demo-rt::SystemClock",
+            ),
+        ] {
+            dir.write("crates/demo-core/src/lib.rs", snippet)?;
+            let err =
+                super::check_composition_root_isolation_with(&dir.path, &concrete, &allowlist)
+                    .err()
+                    .ok_or_else(|| format!("expected `{label}` to fail composition-root check"))?;
+            assert!(
+                err.contains("crates/demo-core/src/lib.rs") && err.contains(expected_port),
+                "case `{label}` expected path and `{expected_port}`, got: {err}"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn composition_root_isolation_enforces_shrinking_allowlist_and_valid_definitions()
+    -> Result<(), String> {
+        let dir = setup_composition_root_fixture("composition-root-stale")?;
+        let concrete = [
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-cli",
+                type_name: "StdProcessRunner",
+                defining_file: "crates/demo-cli/src/runner.rs",
+            },
+            super::ConcreteRealWorldPort {
+                crate_name: "demo-rt",
+                type_name: "SystemClock",
+                defining_file: "crates/demo-rt/src/clock.rs",
+            },
+        ];
+        let allowlist = [super::CompositionRootAllowance {
+            rel_file: "apps/demo-app/src/lib.rs",
+            allowed_ports: &["StdProcessRunner", "SystemClock"],
+        }];
+
+        // Stale allowance must fail once the file stops constructing that concrete port.
+        dir.write(
+            "apps/demo-app/src/lib.rs",
+            "use demo_rt::SystemClock;\npub fn wire() { let _ = SystemClock::new(); }\n",
+        )?;
+        let stale_err =
+            super::check_composition_root_isolation_with(&dir.path, &concrete, &allowlist)
+                .err()
+                .ok_or_else(|| "expected stale composition-root allowance to fail".to_owned())?;
+        assert!(
+            stale_err.contains("stale `COMPOSITION_ROOT_ALLOWLIST`")
+                && stale_err.contains("StdProcessRunner"),
+            "unexpected error: {stale_err}"
+        );
+
+        // Stale concrete port definition must fail if renamed or removed.
+        dir.write("crates/demo-rt/src/clock.rs", "pub struct RenamedClock;\n")?;
+        let def_err =
+            super::check_composition_root_isolation_with(&dir.path, &concrete, &allowlist)
+                .err()
+                .ok_or_else(|| "expected missing concrete port definition to fail".to_owned())?;
+        assert!(
+            def_err.contains("stale `CONCRETE_REAL_WORLD_PORTS`")
+                && def_err.contains("SystemClock"),
+            "unexpected error: {def_err}"
+        );
+
         Ok(())
     }
 }
