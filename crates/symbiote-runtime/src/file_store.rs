@@ -624,6 +624,19 @@ fn truncate_and_sync_file(file: &mut File, len: u64) -> io::Result<()> {
     file.set_len(len).and_then(|()| file.sync_data())
 }
 
+enum CreateLockedError {
+    AlreadyExists(StoreError),
+    Fatal(StoreError),
+}
+
+impl CreateLockedError {
+    fn into_store_error(self) -> StoreError {
+        match self {
+            Self::AlreadyExists(err) | Self::Fatal(err) => err,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct LockedFile(File);
 
@@ -669,13 +682,13 @@ impl LockedFile {
         Self::try_open_existing_locked_with_hook(path, op, || {})
     }
 
-    fn create_new_locked_with_ops<F, L, R>(
+    fn create_new_locked_result_with_ops<F, L, R>(
         path: &Path,
         op: &str,
         before_publish: F,
         lock_fn: L,
         mut remove_fn: R,
-    ) -> Result<Self, StoreError>
+    ) -> Result<Self, CreateLockedError>
     where
         F: FnOnce(&Path),
         L: FnOnce(File, &Path) -> Result<Self, StoreError>,
@@ -688,11 +701,11 @@ impl LockedFile {
             .read(true)
             .append(true)
             .open(&tmp_path)
-            .map_err(|err| io_backend_error(op, path, &err))?;
+            .map_err(|err| CreateLockedError::Fatal(io_backend_error(op, path, &err)))?;
         let locked = match lock_fn(file, path) {
             Ok(locked) => locked,
             Err(err) => {
-                return Err(match remove_file_ignoring_not_found_with(&tmp_path, &mut remove_fn) {
+                let err = match remove_file_ignoring_not_found_with(&tmp_path, &mut remove_fn) {
                     Ok(()) => err,
                     Err(cleanup_err) => attach_cleanup_error(
                         &err,
@@ -700,7 +713,8 @@ impl LockedFile {
                         &tmp_path,
                         &cleanup_err,
                     ),
-                });
+                };
+                return Err(CreateLockedError::Fatal(err));
             }
         };
         before_publish(&tmp_path);
@@ -710,22 +724,50 @@ impl LockedFile {
             (Ok(()), Ok(())) => {
                 let check = locked_file_path_identity(locked.as_file(), path);
                 verify_published_locked_file(locked, check, path, op)
+                    .map_err(CreateLockedError::Fatal)
             }
             (Ok(()), Err(unlink_err)) => {
                 let err = io_backend_error("remove temporary log file", &tmp_path, &unlink_err);
-                Err(match remove_owned_locked_file_with(locked.as_file(), path, &mut remove_fn) {
-                    Ok(_) => err,
-                    Err(rollback_err) => StoreError::Backend(format!("{err}; {rollback_err}")),
-                })
+                let err =
+                    match remove_owned_locked_file_with(locked.as_file(), path, &mut remove_fn) {
+                        Ok(_) => err,
+                        Err(rollback_err) => StoreError::Backend(format!("{err}; {rollback_err}")),
+                    };
+                Err(CreateLockedError::Fatal(err))
             }
-            (Err(link_err), Ok(())) => Err(io_backend_error(op, path, &link_err)),
-            (Err(link_err), Err(unlink_err)) => Err(attach_cleanup_error(
-                &io_backend_error(op, path, &link_err),
-                "remove temporary log file",
-                &tmp_path,
-                &unlink_err,
-            )),
+            (Err(link_err), Ok(())) => {
+                let err = io_backend_error(op, path, &link_err);
+                if link_err.kind() == io::ErrorKind::AlreadyExists {
+                    Err(CreateLockedError::AlreadyExists(err))
+                } else {
+                    Err(CreateLockedError::Fatal(err))
+                }
+            }
+            (Err(link_err), Err(unlink_err)) => {
+                Err(CreateLockedError::Fatal(attach_cleanup_error(
+                    &io_backend_error(op, path, &link_err),
+                    "remove temporary log file",
+                    &tmp_path,
+                    &unlink_err,
+                )))
+            }
         }
+    }
+
+    fn create_new_locked_with_ops<F, L, R>(
+        path: &Path,
+        op: &str,
+        before_publish: F,
+        lock_fn: L,
+        remove_fn: R,
+    ) -> Result<Self, StoreError>
+    where
+        F: FnOnce(&Path),
+        L: FnOnce(File, &Path) -> Result<Self, StoreError>,
+        R: FnMut(&Path) -> io::Result<()>,
+    {
+        Self::create_new_locked_result_with_ops(path, op, before_publish, lock_fn, remove_fn)
+            .map_err(CreateLockedError::into_store_error)
     }
 
     fn create_new_locked_with_hook<F>(
@@ -743,28 +785,54 @@ impl LockedFile {
         Self::create_new_locked_with_hook(path, op, |_| {})
     }
 
-    fn open_or_create_locked_with_hooks<L, P>(
+    fn open_or_create_locked_with_ops<L, P, K, R>(
         path: &Path,
         op: &str,
         mut before_lock: L,
         before_publish: P,
+        lock_fn: K,
+        remove_fn: R,
     ) -> Result<Self, StoreError>
     where
         L: FnMut(),
         P: FnOnce(&Path),
+        K: FnOnce(File, &Path) -> Result<Self, StoreError>,
+        R: FnMut(&Path) -> io::Result<()>,
     {
         if let Some(existing) =
             Self::try_open_existing_locked_with_hook(path, op, &mut before_lock)?
         {
             return Ok(existing);
         }
-        match Self::create_new_locked_with_hook(path, op, before_publish) {
+        match Self::create_new_locked_result_with_ops(path, op, before_publish, lock_fn, remove_fn)
+        {
             Ok(created) => Ok(created),
-            Err(create_err) => {
+            Err(CreateLockedError::AlreadyExists(create_err)) => {
                 Self::try_open_existing_locked_with_hook(path, op, &mut before_lock)?
                     .ok_or(create_err)
             }
+            Err(CreateLockedError::Fatal(create_err)) => Err(create_err),
         }
+    }
+
+    fn open_or_create_locked_with_hooks<L, P>(
+        path: &Path,
+        op: &str,
+        before_lock: L,
+        before_publish: P,
+    ) -> Result<Self, StoreError>
+    where
+        L: FnMut(),
+        P: FnOnce(&Path),
+    {
+        Self::open_or_create_locked_with_ops(
+            path,
+            op,
+            before_lock,
+            before_publish,
+            Self::lock,
+            remove_path,
+        )
     }
 
     #[cfg(test)]
@@ -4476,6 +4544,114 @@ mod tests {
             }
 
             #[test]
+            fn open_or_create_locked_only_falls_back_on_clean_already_exists() {
+                let checked = (|| -> Option<()> {
+                    let dir = TempSessionDir::new("outer-opener-fallback").ok()?;
+                    fs::create_dir_all(dir.path()).ok()?;
+
+                    // 1. Leaked destination after temp-remove + rollback failure MUST propagate
+                    //    both cleanup errors through the outer opener rather than reopening!
+                    let p_leaked = dir.path().join("leaked_cleanup.jsonl");
+                    let err_leaked = LockedFile::open_or_create_locked_with_ops(
+                        &p_leaked,
+                        "open leaked log",
+                        || {},
+                        |_| {},
+                        LockedFile::lock,
+                        |_: &Path| Err(io::Error::other("all unlinks denied")),
+                    );
+                    assert!(matches!(
+                        err_leaked,
+                        Err(StoreError::Backend(ref msg))
+                            if msg.contains("remove temporary log file")
+                                && msg.contains("roll back newly created log")
+                                && msg.contains("all unlinks denied")
+                    ));
+                    assert!(p_leaked.is_file());
+
+                    // 2. AlreadyExists with failing temp cleanup MUST NOT fall back and swallow it.
+                    let p_raced_clean = dir.path().join("raced_cleanup.jsonl");
+                    let err_raced_clean = LockedFile::open_or_create_locked_with_ops(
+                        &p_raced_clean,
+                        "open raced cleanup log",
+                        || {},
+                        |_| {
+                            drop(fs::write(&p_raced_clean, b"competitor"));
+                        },
+                        LockedFile::lock,
+                        |_: &Path| Err(io::Error::other("temp cleanup denied")),
+                    );
+                    assert!(matches!(
+                        err_raced_clean,
+                        Err(StoreError::Backend(ref msg))
+                            if msg.contains("remove temporary log file")
+                                && msg.contains("temp cleanup denied")
+                    ));
+
+                    // 3. Non-AlreadyExists hard_link failure (e.g. tmp vanished before hard_link)
+                    //    returns Fatal without falling back.
+                    let p_non_exists = dir.path().join("non_exists_link.jsonl");
+                    let err_non_exists = LockedFile::open_or_create_locked_with_ops(
+                        &p_non_exists,
+                        "open missing tmp log",
+                        || {},
+                        |tmp_path| {
+                            drop(fs::remove_file(tmp_path));
+                        },
+                        LockedFile::lock,
+                        super::super::super::remove_path,
+                    );
+                    assert!(matches!(
+                        err_non_exists,
+                        Err(StoreError::Backend(ref msg)) if msg.contains("open missing tmp log")
+                    ));
+
+                    // 4. Clean AlreadyExists falls back, and surfaces AlreadyExists if competitor
+                    //    unlinks the file before fallback lock completes.
+                    let p_vanished = dir.path().join("vanished_competitor.jsonl");
+                    let err_vanished = LockedFile::open_or_create_locked_with_hooks(
+                        &p_vanished,
+                        "open vanished competitor log",
+                        || {
+                            drop(fs::remove_file(&p_vanished));
+                        },
+                        |_| {
+                            drop(fs::write(&p_vanished, b"transient"));
+                        },
+                    );
+                    assert!(matches!(
+                        err_vanished,
+                        Err(StoreError::Backend(ref msg))
+                            if msg.contains("open vanished competitor log")
+                    ));
+
+                    // 5. On Unix, replaced temp file before hard_link fails closed through the
+                    //    outer opener instead of reopening the hijacked destination.
+                    #[cfg(unix)]
+                    {
+                        let p_hijacked = dir.path().join("hijacked_outer.jsonl");
+                        let err_hijacked = LockedFile::open_or_create_locked_with_hooks(
+                            &p_hijacked,
+                            "open hijacked log",
+                            || {},
+                            |tmp_path| {
+                                drop(fs::remove_file(tmp_path));
+                                drop(fs::write(tmp_path, b"hijacked"));
+                            },
+                        );
+                        assert!(matches!(
+                            err_hijacked,
+                            Err(StoreError::Backend(ref msg))
+                                if msg.contains("published destination identity does not match")
+                        ));
+                        assert_eq!(fs::read(&p_hijacked).ok().as_deref(), Some(&b"hijacked"[..]));
+                    }
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
             fn surfaces_cleanup_errors_on_pair_create_and_snapshot_rename_failures() {
                 let checked = (|| -> Option<()> {
                     let pair_dir = TempSessionDir::new("pair-ctx-fail-clean").ok()?;
@@ -5875,6 +6051,38 @@ mod proptests {
                     );
                     prop_assert!(is_mismatch);
                     prop_assert_eq!(fs::read(&target).ok(), Some(payload));
+                }
+
+                #[test]
+                fn outer_opener_propagates_cleanup_errors_without_reopening_leaked_file(
+                    reason in "[a-z0-9_-]{3,24}",
+                    race_competitor in any::<bool>(),
+                ) {
+                    let Ok(dir) = PropTempDir::new() else {
+                        return Err(TestCaseError::fail("failed to create temp dir"));
+                    };
+                    prop_assert!(fs::create_dir_all(dir.path()).is_ok());
+                    let target = dir.path().join(EVENT_LOG_FILE_NAME);
+                    let target_for_publish = target.clone();
+                    let err_label = reason.clone();
+                    let res = super::super::super::LockedFile::open_or_create_locked_with_ops(
+                        &target,
+                        "open prop log",
+                        || {},
+                        move |_| {
+                            if race_competitor {
+                                drop(fs::write(&target_for_publish, b"raced"));
+                            }
+                        },
+                        super::super::super::LockedFile::lock,
+                        move |_: &Path| Err(io::Error::other(err_label.clone())),
+                    );
+                    let has_cleanup_err = matches!(
+                        res,
+                        Err(StoreError::Backend(ref msg))
+                            if msg.contains("remove temporary log file") && msg.contains(&reason)
+                    );
+                    prop_assert!(has_cleanup_err);
                 }
             }
         }
