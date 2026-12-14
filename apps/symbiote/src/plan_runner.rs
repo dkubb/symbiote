@@ -2025,6 +2025,9 @@ struct PlanBindingsSaveOps<W, S, R> {
 }
 
 fn finish_plan_bindings_write_error<R>(
+    dir_anchor: &PlanDirAnchor,
+    state_dir: &Path,
+    tmp_identity: PlanFileIdentity,
     tmp_path: &Path,
     err: &io::Error,
     remove_fn: &mut R,
@@ -2032,13 +2035,15 @@ fn finish_plan_bindings_write_error<R>(
 where
     R: FnMut(&Path) -> io::Result<()>,
 {
-    let detail = match remove_plan_file_ignoring_not_found_with(tmp_path, remove_fn) {
-        Ok(()) => format!("`{}`: {err}", tmp_path.display()),
-        Err(cleanup_err) => format!(
-            "`{}`: {err}; failed to remove temporary file: {cleanup_err}",
-            tmp_path.display()
-        ),
-    };
+    let detail =
+        match remove_owned_plan_file_with(dir_anchor, state_dir, tmp_identity, tmp_path, remove_fn)
+        {
+            Ok(_) => format!("`{}`: {err}", tmp_path.display()),
+            Err(cleanup_err) => format!(
+                "`{}`: {err}; failed to remove temporary file: {cleanup_err}",
+                tmp_path.display()
+            ),
+        };
     AppError::Io { operation: "write temporary plan bindings file", detail }
 }
 
@@ -2065,9 +2070,17 @@ where
     #[cfg(not(unix))]
     drop(tmp_file);
     if let Err(err) = write_res {
+        let write_err = finish_plan_bindings_write_error(
+            dir_anchor,
+            state_dir,
+            tmp_identity,
+            &tmp_path,
+            &err,
+            &mut ops.remove,
+        );
         #[cfg(unix)]
         drop(tmp_file);
-        return Err(finish_plan_bindings_write_error(&tmp_path, &err, &mut ops.remove));
+        return Err(write_err);
     }
     before_publish(&tmp_path);
     if let Err(err) = verify_plan_dir_and_file_identity(
@@ -2088,9 +2101,15 @@ where
         return Err(err);
     }
     let link_res = fs::hard_link(&tmp_path, &target_path);
-    let unlink_res = remove_plan_file_ignoring_not_found_with(&tmp_path, &mut ops.remove);
+    let unlink_res = remove_owned_plan_file_with(
+        dir_anchor,
+        state_dir,
+        tmp_identity,
+        &tmp_path,
+        &mut ops.remove,
+    );
     let res = match (link_res, unlink_res) {
-        (Ok(()), Ok(())) => {
+        (Ok(()), Ok(_)) => {
             verify_plan_dir_and_file_identity(
                 dir_anchor.check_path(state_dir),
                 tmp_identity.check_path(&target_path),
@@ -2136,7 +2155,7 @@ where
             };
             Err(AppError::Io { operation: "remove temporary plan bindings file", detail })
         }
-        (Err(err), Ok(())) => Err(AppError::Io {
+        (Err(err), Ok(_)) => Err(AppError::Io {
             operation: "atomically publish plan bindings file",
             detail: format!("`{}`: {err}", target_path.display()),
         }),
@@ -6549,7 +6568,7 @@ tasks:
 
         #[cfg(unix)]
         #[test]
-        fn save_plan_bindings_preserves_replaced_symlink_on_rollback() {
+        fn save_plan_bindings_preserves_replaced_symlink_and_write_fail_dir_swap() {
             let checked = (|| -> Option<()> {
                 let tmp = TempPlanDir::new("bindings-symlink-write-swap").ok()?;
                 let plan_path = tmp.write_plan(
@@ -6568,6 +6587,7 @@ tasks:
                     &compiled, &steps, &opts, &base_dir,
                 );
                 let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
+                let replacement = br#"{"owner":"replacement"}"#;
 
                 // 1. Pass 54 P1 #4: replacing plan_bindings.json with a symlink pointing to the
                 //    renamed original inode MUST fail identity check and preserve the symlink!
@@ -6601,6 +6621,46 @@ tasks:
                 ));
                 assert!(fs::symlink_metadata(&target5).ok()?.file_type().is_symlink());
                 assert!(moved5.is_file());
+
+                // 2. Pass 54 P1 #3: replacing the directory during write_and_sync failure MUST
+                //    preserve the replacement directory's temp file untouched!
+                let dir6 = tmp.path.join("write-fail-dir-swap");
+                let old6 = tmp.path.join("write-fail-dir-old");
+                let other6 = tmp.path.join("write-fail-dir-other");
+                fs::create_dir(&dir6).ok()?;
+                fs::create_dir(&other6).ok()?;
+                let anchor6 = super::super::PlanDirAnchor::open(&dir6).ok()?;
+                let mut replaced_tmp_name6: Option<std::ffi::OsString> = None;
+                let res6 = super::super::save_plan_bindings_bytes_with_anchor_and_ops(
+                    &dir6,
+                    &anchor6,
+                    &encoded,
+                    |_| {},
+                    super::super::PlanBindingsSaveOps {
+                        write_and_sync: |_: &mut fs::File, _: &[u8]| {
+                            if let Ok(entries) = fs::read_dir(&dir6) {
+                                for entry in entries.flatten() {
+                                    let name = entry.file_name();
+                                    replaced_tmp_name6 = Some(name.clone());
+                                    drop(fs::write(other6.join(&name), replacement));
+                                }
+                            }
+                            drop(fs::rename(&dir6, &old6));
+                            drop(fs::rename(&other6, &dir6));
+                            Err(io::Error::other("write failed mid-swap"))
+                        },
+                        sync_dir: super::super::PlanDirAnchor::sync_all,
+                        remove: super::super::remove_plan_path,
+                    },
+                );
+                assert!(matches!(
+                    res6,
+                    Err(AppError::Io { operation: "write temporary plan bindings file", ref detail })
+                        if detail.contains("write failed mid-swap")
+                            && detail.contains("removed or replaced")
+                ));
+                let tmp_name6 = replaced_tmp_name6?;
+                assert_eq!(fs::read(dir6.join(&tmp_name6)).ok().as_deref(), Some(&replacement[..]));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
