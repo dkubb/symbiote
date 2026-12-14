@@ -1224,6 +1224,8 @@ mod tests {
         struct StubWorker {
             reports: VecDeque<WorkerReport<u8>>,
             cancels: Vec<(JobId, Option<symbiote_event_log::EventId>)>,
+            deadline: Option<symbiote_kernel::EpochMillis>,
+            now_epoch: Option<symbiote_kernel::EpochMillis>,
         }
 
         impl WorkerPort<u8> for StubWorker {
@@ -1245,6 +1247,60 @@ mod tests {
 
             fn poll_report(&mut self) -> Option<WorkerReport<u8>> {
                 self.reports.pop_front()
+            }
+
+            fn next_job_deadline(
+                &self,
+                _target: super::super::JobDeadlineTarget,
+            ) -> Option<symbiote_kernel::EpochMillis> {
+                self.deadline
+            }
+
+            fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+                self.now_epoch
+            }
+        }
+
+        mod worker_port {
+            use super::*;
+
+            mod next_job_deadline {
+                use super::*;
+
+                #[test]
+                fn delegates_to_inner_worker() {
+                    let target = super::super::super::super::JobDeadlineTarget {
+                        scope: ROOT_SCOPE_ID,
+                        transition: TransitionId::const_new::<1>(),
+                        capability: CapabilityId::const_new::<1>(),
+                    };
+                    let deadline = symbiote_kernel::EpochMillis::from_millis(1_700_000_005_000);
+                    let port = OrderedWorkerPort::new(StubWorker {
+                        deadline: Some(deadline),
+                        ..StubWorker::default()
+                    });
+                    assert_eq!(port.next_job_deadline(target), Some(deadline));
+
+                    let none_port = OrderedWorkerPort::new(StubWorker::default());
+                    assert_eq!(none_port.next_job_deadline(target), None);
+                }
+            }
+
+            mod current_epoch_millis {
+                use super::*;
+
+                #[test]
+                fn delegates_to_inner_worker() {
+                    let now = symbiote_kernel::EpochMillis::from_millis(1_700_000_000_000);
+                    let port = OrderedWorkerPort::new(StubWorker {
+                        now_epoch: Some(now),
+                        ..StubWorker::default()
+                    });
+                    assert_eq!(port.current_epoch_millis(), Some(now));
+
+                    let none_port = OrderedWorkerPort::new(StubWorker::default());
+                    assert_eq!(none_port.current_epoch_millis(), None);
+                }
             }
         }
 
@@ -1724,6 +1780,79 @@ mod proptests {
                             port.verify_session_binding(binding_a),
                             Err(WorkerSessionError::AlreadyBound(binding_b))
                         );
+                    }
+                }
+            }
+        }
+
+        struct PropDeadlineWorker {
+            deadline: Option<symbiote_kernel::EpochMillis>,
+            now_epoch: Option<symbiote_kernel::EpochMillis>,
+        }
+
+        impl WorkerPort<u8> for PropDeadlineWorker {
+            fn dispatch(&mut self, _job: DispatchedJob<u8>) -> Result<(), WorkerError> {
+                Ok(())
+            }
+
+            fn send_cancel(&mut self, _job: JobId) {}
+
+            fn poll_report(&mut self) -> Option<WorkerReport<u8>> {
+                None
+            }
+
+            fn next_job_deadline(
+                &self,
+                _target: JobDeadlineTarget,
+            ) -> Option<symbiote_kernel::EpochMillis> {
+                self.deadline
+            }
+
+            fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+                self.now_epoch
+            }
+        }
+
+        mod worker_port {
+            use super::*;
+
+            mod next_job_deadline {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn forwards_any_optional_deadline_from_inner_worker(
+                        raw_deadline in prop::option::of(any::<u64>()),
+                    ) {
+                        let expected = raw_deadline.map(symbiote_kernel::EpochMillis::from_millis);
+                        let port = OrderedWorkerPort::new(PropDeadlineWorker {
+                            deadline: expected,
+                            now_epoch: None,
+                        });
+                        let target = JobDeadlineTarget {
+                            scope: symbiote_kernel::ROOT_SCOPE_ID,
+                            transition: symbiote_petri::TransitionId::const_new::<1>(),
+                            capability: CapabilityId::const_new::<1>(),
+                        };
+                        prop_assert_eq!(port.next_job_deadline(target), expected);
+                    }
+                }
+            }
+
+            mod current_epoch_millis {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn forwards_any_optional_epoch_from_inner_worker(
+                        raw_epoch in prop::option::of(any::<u64>()),
+                    ) {
+                        let expected = raw_epoch.map(symbiote_kernel::EpochMillis::from_millis);
+                        let port = OrderedWorkerPort::new(PropDeadlineWorker {
+                            deadline: None,
+                            now_epoch: expected,
+                        });
+                        prop_assert_eq!(port.current_epoch_millis(), expected);
                     }
                 }
             }
