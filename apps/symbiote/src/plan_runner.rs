@@ -1981,17 +1981,6 @@ fn validate_initial_context_for_store(
     Ok(())
 }
 
-#[cfg(test)]
-fn persist_bindings_if_initial_context_fits(
-    state_dir: &Path,
-    bindings: &PersistedPlanBindings,
-    contexts: &ContextStore<String>,
-    initial_context: &Context<String>,
-) -> Result<(), AppError> {
-    validate_initial_context_for_store(contexts, initial_context)?;
-    save_plan_bindings(state_dir, bindings)
-}
-
 struct LockedOpenError(AppError);
 
 impl fmt::Display for LockedOpenError {
@@ -4587,18 +4576,26 @@ tasks:
                 let bindings = super::super::build_persisted_plan_bindings(
                     &compiled, &steps, &opts, &base_dir,
                 );
-                let state_dir = tmp.path.join("state");
-                fs::create_dir(&state_dir).ok()?;
-                let bindings_path = state_dir.join("plan_bindings.json");
+                let state_path = tmp.path.join("state");
+                fs::create_dir(&state_path).ok()?;
+                let state_dir = tmp.state_dir("state")?;
+                let bindings_path = state_path.join("plan_bindings.json");
+                let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
+                let empty_snap = symbiote_runtime::EventLogSnapshot::new();
 
-                // 1. Exhausted ContextStore watermark (next_id: None) refuses without writing plan_bindings.json.
+                // 1. Production fresh-state guard rejects an exhausted ContextStore watermark
+                //    before any logs or plan_bindings.json are created.
                 let exhausted =
                     symbiote_context::ContextStore::<String>::from_entries_with_next_id([], None)
                         .ok()?;
                 let small_ctx = symbiote_context::Context::try_new(vec!["init".to_owned()]).ok()?;
                 assert!(matches!(
-                    super::super::persist_bindings_if_initial_context_fits(
-                        &state_dir, &bindings, &exhausted, &small_ctx,
+                    super::super::validate_fresh_state_under_guard(
+                        &state_dir,
+                        &state_path,
+                        &empty_snap,
+                        &exhausted,
+                        &small_ctx,
                     ),
                     Err(AppError::Runtime(symbiote_runtime::RuntimeError::Context(
                         symbiote_context::ContextError::LimitExceeded
@@ -4606,16 +4603,18 @@ tasks:
                 ));
                 assert!(!bindings_path.exists());
 
-                // 2. Oversized initial Context exceeding MAX_CONTEXT_TOTAL_BYTES refuses without writing plan_bindings.json.
+                // 2. Both the production fresh-state guard and full fresh startup helper reject an
+                //    oversized initial Context without creating logs or plan_bindings.json.
                 let fresh_store = symbiote_context::ContextStore::<String>::new();
                 let oversized = symbiote_context::Context::try_new(vec![
                     "x".repeat(symbiote_context::MAX_CONTEXT_TOTAL_BYTES + 1),
                 ])
                 .ok()?;
                 assert!(matches!(
-                    super::super::persist_bindings_if_initial_context_fits(
+                    super::super::validate_fresh_state_under_guard(
                         &state_dir,
-                        &bindings,
+                        &state_path,
+                        &empty_snap,
                         &fresh_store,
                         &oversized,
                     ),
@@ -4623,7 +4622,21 @@ tasks:
                         symbiote_context::ContextError::ByteLimitExceeded
                     )))
                 ));
+                assert!(matches!(
+                    super::super::open_fresh_persistent_logs_and_bindings_with_hooks(
+                        &state_dir,
+                        &encoded,
+                        &oversized,
+                        |_| Ok(()),
+                        |_| Ok(()),
+                    ),
+                    Err(AppError::Runtime(symbiote_runtime::RuntimeError::Context(
+                        symbiote_context::ContextError::ByteLimitExceeded
+                    )))
+                ));
                 assert!(!bindings_path.exists());
+                assert!(!state_path.join("event_log.jsonl").exists());
+                assert!(!state_path.join("contexts.jsonl").exists());
                 Some(())
             })();
             assert_eq!(checked, Some(()));
