@@ -402,6 +402,7 @@ pub struct Coordinator<Item, S, P, W, E, R = CausalFifoRanker, C = NoopContextSi
     context_sink: C,
     pending_report: Option<WorkerReport<Item>>,
     pending_report_durable: bool,
+    pending_report_event_id: Option<EventId>,
     pending_dispatch_failure: Option<JobId>,
     recovered_jobs: BTreeSet<JobId>,
     session_binding: Option<SessionBinding>,
@@ -492,6 +493,7 @@ impl<Item, S, P, W, E, R, C> Coordinator<Item, S, P, W, E, R, C> {
             context_sink,
             pending_report: None,
             pending_report_durable: false,
+            pending_report_event_id: None,
             pending_dispatch_failure: None,
             recovered_jobs: BTreeSet::new(),
             session_binding: None,
@@ -735,6 +737,7 @@ where
             context_sink,
             pending_report,
             pending_report_durable,
+            pending_report_event_id: None,
             pending_dispatch_failure: None,
             recovered_jobs,
             session_binding,
@@ -1118,6 +1121,7 @@ where
                         == Some(&polled);
                 self.pending_report = Some(polled);
                 self.pending_report_durable = durable;
+                self.pending_report_event_id = None;
             }
             let Some(report) = self.pending_report.as_ref() else {
                 break;
@@ -1125,6 +1129,7 @@ where
             if is_capped_late_notification(self.persisted.view(), report) {
                 if let Some(completed_report) = self.pending_report.take() {
                     self.pending_report_durable = false;
+                    self.pending_report_event_id = None;
                     self.acknowledge_pending_report(&completed_report);
                 }
                 dropped_capped += 1;
@@ -1214,7 +1219,11 @@ where
             &mut self.worker,
         ));
         if self.pending_report_durable {
-            self.pending_report = self.worker.unacknowledged_report().map(normalize_worker_report);
+            let next_report = self.worker.unacknowledged_report().map(normalize_worker_report);
+            if next_report != self.pending_report {
+                self.pending_report_event_id = None;
+            }
+            self.pending_report = next_report;
             self.pending_report_durable = self.pending_report.is_some();
         }
         self.needs_cancel_redelivery = false;
@@ -1240,8 +1249,14 @@ where
         report_job: JobId,
         command: Command,
     ) -> Result<TickOutcome, RuntimeError> {
-        let event_id = self.env.next_event_id(WORKER_PRODUCER).map_err(RuntimeError::Env)?;
-        match self.admit_worker_command_with_id(report_job, event_id, command) {
+        let event_id = if let Some(id) = self.pending_report_event_id {
+            id
+        } else {
+            let id = self.env.next_event_id(WORKER_PRODUCER).map_err(RuntimeError::Env)?;
+            self.pending_report_event_id = Some(id);
+            id
+        };
+        let result = match self.admit_worker_command_with_id(report_job, event_id, command) {
             Err((RuntimeError::Store(err), PersistErrorOrigin::AcceptedJobSucceeded))
                 if err.is_permanent_record_error() =>
             {
@@ -1257,7 +1272,12 @@ where
             }
             Err((err, _)) => Err(err),
             Ok(outcome) => Ok(outcome),
+        };
+        if matches!(result, Err(RuntimeError::Store(StoreError::DuplicateEvent(dup))) if dup == event_id)
+        {
+            self.pending_report_event_id = None;
         }
+        result
     }
 
     fn acknowledge_pending_report(&mut self, report: &WorkerReport<Item>) {
@@ -1283,6 +1303,7 @@ where
                 PersistedOutcome::Accepted(accepted) => {
                     if let Some(completed_report) = self.pending_report.take() {
                         self.pending_report_durable = false;
+                        self.pending_report_event_id = None;
                         self.acknowledge_pending_report(&completed_report);
                     }
                     Ok(TickOutcome::Progressed(accepted))
@@ -1293,6 +1314,7 @@ where
                 PersistedOutcome::Refused { id, refusal } => {
                     if let Some(completed_report) = self.pending_report.take() {
                         self.pending_report_durable = false;
+                        self.pending_report_event_id = None;
                         self.acknowledge_pending_report(&completed_report);
                     }
                     Ok(TickOutcome::ReportRefused { id, reason: refusal.to_string() })
@@ -4248,6 +4270,7 @@ mod tests {
                     context_sink: super::super::NoopContextSink,
                     pending_report: None,
                     pending_report_durable: false,
+                    pending_report_event_id: None,
                     pending_dispatch_failure: None,
                     recovered_jobs: BTreeSet::new(),
                     session_binding: None,
@@ -4537,6 +4560,7 @@ mod tests {
                     context_sink: super::super::NoopContextSink,
                     pending_report: None,
                     pending_report_durable: false,
+                    pending_report_event_id: None,
                     pending_dispatch_failure: None,
                     recovered_jobs: BTreeSet::new(),
                     session_binding: None,
@@ -4569,6 +4593,7 @@ mod tests {
                     context_sink: super::super::NoopContextSink,
                     pending_report: None,
                     pending_report_durable: false,
+                    pending_report_event_id: None,
                     pending_dispatch_failure: None,
                     recovered_jobs: BTreeSet::new(),
                     session_binding: None,
@@ -4600,6 +4625,7 @@ mod tests {
                     context_sink: super::super::NoopContextSink,
                     pending_report: None,
                     pending_report_durable: false,
+                    pending_report_event_id: None,
                     pending_dispatch_failure: None,
                     recovered_jobs: BTreeSet::new(),
                     session_binding: None,
@@ -4642,6 +4668,7 @@ mod tests {
                     context_sink: super::super::NoopContextSink,
                     pending_report: None,
                     pending_report_durable: false,
+                    pending_report_event_id: None,
                     pending_dispatch_failure: None,
                     recovered_jobs: BTreeSet::new(),
                     session_binding: None,
@@ -7538,14 +7565,110 @@ mod tests {
                 assert!(matches!(
                     fallback,
                     TickOutcome::Progressed(ref acc)
-                        if matches!(
-                            acc.payload(),
-                            Fact::JobFailed { job, reason: FailureKind::ValidationRejected, .. }
-                                if *job == j1
-                        )
+                        if acc.id() == EventId::try_new(2, 2).ok()?
+                            && matches!(
+                                acc.payload(),
+                                Fact::JobFailed { job, reason: FailureKind::ValidationRejected, .. }
+                                    if *job == j1
+                            )
                 ));
                 assert_eq!(coord.view().admission_count(), 0);
                 assert_eq!(coord.tick(), Ok(TickOutcome::Idle));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn transient_fallback_retry_preserves_uncommitted_event_id_at_final_local_seq() {
+            struct TransientFallbackStore {
+                inner: InMemoryEventLogStore,
+                fail_next_failure: bool,
+            }
+
+            impl EventLogStore for TransientFallbackStore {
+                fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+                    self.inner.load_snapshot()
+                }
+
+                fn persist_accepted(
+                    &mut self,
+                    event: &symbiote_event_log::Accepted<Fact>,
+                ) -> Result<(), StoreError> {
+                    if matches!(event.payload(), Fact::JobSucceeded { .. }) {
+                        return Err(StoreError::RecordTooLarge {
+                            actual: 5_000_000,
+                            limit: 4_194_304,
+                        });
+                    }
+                    if self.fail_next_failure && matches!(event.payload(), Fact::JobFailed { .. }) {
+                        self.fail_next_failure = false;
+                        return Err(StoreError::Backend("transient io on fallback".to_owned()));
+                    }
+                    self.inner.persist_accepted(event)
+                }
+
+                fn persist_rejected(
+                    &mut self,
+                    id: EventId,
+                    reason: &str,
+                ) -> Result<(), StoreError> {
+                    self.inner.persist_rejected(id, reason)
+                }
+            }
+
+            let checked = (|| -> Option<()> {
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                let mut max_env = DeterministicEnv::new();
+                max_env.set_producer_next_seq(
+                    WORKER_PRODUCER,
+                    symbiote_event_log::LocalSeq::const_new::<9_223_372_036_854_775_806>(),
+                );
+                let mut coord = Coordinator::new(
+                    TransientFallbackStore {
+                        inner: InMemoryEventLogStore::new(),
+                        fail_next_failure: true,
+                    },
+                    InMemoryPatternCatalog::new(),
+                    MockWorker::default(),
+                    max_env,
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                drop(
+                    coord
+                        .start_session(SessionId::const_new::<2>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: vec!["ok".to_owned()],
+                    expansion: None,
+                });
+                assert_eq!(
+                    coord.tick(),
+                    Err(RuntimeError::Store(StoreError::Backend(
+                        "transient io on fallback".to_owned()
+                    )))
+                );
+                let final_fallback = coord.tick().ok()?;
+                assert!(matches!(
+                    final_fallback,
+                    TickOutcome::Progressed(ref acc)
+                        if acc.id() == EventId::try_new(2, 9_223_372_036_854_775_807).ok()?
+                            && matches!(
+                                acc.payload(),
+                                Fact::JobFailed { job, reason: FailureKind::ValidationRejected, .. }
+                                    if *job == j1
+                            )
+                ));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -8308,6 +8431,7 @@ mod tests {
                     context_sink: super::super::NoopContextSink,
                     pending_report: None,
                     pending_report_durable: false,
+                    pending_report_event_id: None,
                     pending_dispatch_failure: None,
                     recovered_jobs: BTreeSet::new(),
                     session_binding: None,
