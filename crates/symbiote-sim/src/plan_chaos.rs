@@ -492,9 +492,21 @@ fn count_transitive_edges(compiled: &CompiledPlan) -> usize {
         .count()
 }
 
+fn expected_plan_leaves(filtered: &TaskGraph) -> Vec<TaskId> {
+    let referenced_deps: BTreeSet<&TaskId> =
+        filtered.tasks().iter().flat_map(|task| task.depends_on().iter()).collect();
+    filtered
+        .tasks()
+        .iter()
+        .filter(|task| !referenced_deps.contains(task.id()))
+        .map(|task| task.id().clone())
+        .collect()
+}
+
 fn verify_compiled_plan_wiring(
     workflow: &WorkflowNet<CapabilityId, GuardTag>,
     compiled: &CompiledPlan,
+    expected_leaves: &[TaskId],
 ) -> bool {
     let mut place_producer: BTreeMap<PlaceId, TransitionId> = BTreeMap::new();
     for tr in workflow.net().transitions() {
@@ -551,20 +563,23 @@ fn verify_compiled_plan_wiring(
         }
     }
 
+    let expect_join = expected_leaves.len() > 1;
     let join_binding = compiled.bindings().values().find(|b| b.kind() == PlanStepKind::PlanJoin);
-    if compiled.has_plan_join() != join_binding.is_some() {
+    if compiled.has_plan_join() != expect_join || join_binding.is_some() != expect_join {
         return false;
     }
     if let Some(join) = join_binding {
+        if join.depends_on() != expected_leaves {
+            return false;
+        }
         let Some(join_tr) = workflow.net().transition(join.transition_id()) else {
             return false;
         };
-        if join_tr.inputs().len() != join.depends_on().len()
-            || join_tr.outputs() != [workflow.exit()]
+        if join_tr.inputs().len() != expected_leaves.len() || join_tr.outputs() != [workflow.exit()]
         {
             return false;
         }
-        for (port, leaf_id) in join_tr.inputs().iter().zip(join.depends_on().iter()) {
+        for (port, leaf_id) in join_tr.inputs().iter().zip(expected_leaves.iter()) {
             let Some(leaf_binding) = compiled.binding_for_task(leaf_id) else {
                 return false;
             };
@@ -600,7 +615,8 @@ fn verify_compiled_plan_metadata(graph: &TaskGraph, compiled: &CompiledPlan) -> 
             return false;
         }
     }
-    verify_compiled_plan_wiring(compiled.workflow(), compiled)
+    let expected_leaves = expected_plan_leaves(&filtered);
+    verify_compiled_plan_wiring(compiled.workflow(), compiled, &expected_leaves)
 }
 
 fn task_output_labels(task_id: &TaskId, task_outputs: usize) -> Vec<String> {
@@ -1382,7 +1398,8 @@ mod tests {
                 assert!(verify_compiled_plan_metadata(&graph, &compiled));
 
                 let mutated_wf = miswire_task_input_producer(&compiled, "T-00", "T-01", "T-03")?;
-                assert!(!verify_compiled_plan_wiring(&mutated_wf, &compiled));
+                let expected_leaves = super::super::expected_plan_leaves(&graph);
+                assert!(!verify_compiled_plan_wiring(&mutated_wf, &compiled, &expected_leaves));
 
                 let worker = super::super::build_plan_worker(
                     &compiled,
@@ -1648,9 +1665,19 @@ tasks:
                 assert!(compiled.is_ok());
                 if let Ok(compiled) = compiled {
                     assert!(compiled.has_plan_join());
+                    let expected_leaves = super::super::expected_plan_leaves(&graph);
                     assert!(super::super::verify_compiled_plan_wiring(
                         compiled.workflow(),
-                        &compiled
+                        &compiled,
+                        &expected_leaves,
+                    ));
+                    // Reversing the graph-derived leaf order fails even when binding and ports agree.
+                    let mut reversed_expected = expected_leaves.clone();
+                    reversed_expected.reverse();
+                    assert!(!super::super::verify_compiled_plan_wiring(
+                        compiled.workflow(),
+                        &compiled,
+                        &reversed_expected,
                     ));
 
                     let join_info = compiled
@@ -1696,7 +1723,8 @@ tasks:
                             if let Ok(mutated_wf) = mutated_wf {
                                 assert!(!super::super::verify_compiled_plan_wiring(
                                     &mutated_wf,
-                                    &compiled
+                                    &compiled,
+                                    &expected_leaves,
                                 ));
                             }
                         }
