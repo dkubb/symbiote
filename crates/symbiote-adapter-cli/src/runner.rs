@@ -2774,6 +2774,13 @@ fn reap_joined_worker(
     }
 }
 
+enum ThreadedStopState {
+    Running,
+    ConfirmedStopped,
+    UnconfirmedWithHandle(BoxedSpawnedProcess),
+    UnconfirmedPermanent,
+}
+
 /// Non-blocking [`SpawnedProcess`] handle backed by a background thread executing a [`ProcessRunner`].
 ///
 /// [`SpawnedProcess::kill`] marks the handle cancelled so work that has not yet
@@ -2784,19 +2791,25 @@ fn reap_joined_worker(
 /// (`ProcessSpawner`) when real OS process termination is required.
 pub struct ThreadedProcessHandle {
     receiver: Option<mpsc::Receiver<ThreadedProcessOutcome>>,
-    unconfirmed_stop: Option<BoxedSpawnedProcess>,
+    state: ThreadedStopState,
     exited_rx: Option<mpsc::Receiver<()>>,
     resource_tx: Option<mpsc::Sender<Box<dyn core::any::Any + Send>>>,
     cancelled: Arc<AtomicBool>,
-    completed: bool,
 }
 
 impl fmt::Debug for ThreadedProcessHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ThreadedProcessHandle")
             .field("cancelled", &self.is_cancelled())
-            .field("completed", &self.completed)
-            .field("has_unconfirmed_stop", &self.unconfirmed_stop.is_some())
+            .field("completed", &matches!(self.state, ThreadedStopState::ConfirmedStopped))
+            .field(
+                "has_unconfirmed_stop",
+                &matches!(
+                    self.state,
+                    ThreadedStopState::UnconfirmedWithHandle(_)
+                        | ThreadedStopState::UnconfirmedPermanent
+                ),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -2822,82 +2835,101 @@ impl ThreadedProcessHandle {
         }
     }
 
-    fn absorb_unconfirmed_stop_from_receiver(&mut self) {
-        if let Some(outcome) = self.receiver.take().and_then(|rx| rx.try_recv().ok())
-            && let Some(stop) = outcome.unconfirmed_stop
-        {
-            self.unconfirmed_stop = Some(stop);
+    fn absorb_outcome_from_receiver(&mut self) -> Option<Result<ProcessOutput, ProcessError>> {
+        match self.receiver.take().and_then(|rx| rx.try_recv().ok()) {
+            Some(ThreadedProcessOutcome { result, unconfirmed_stop: Some(stop) }) => {
+                self.state = ThreadedStopState::UnconfirmedWithHandle(stop);
+                Some(result)
+            }
+            Some(ThreadedProcessOutcome {
+                result: err @ Err(ProcessError::UnconfirmedTermination(_)),
+                unconfirmed_stop: None,
+            }) => {
+                self.state = ThreadedStopState::UnconfirmedPermanent;
+                Some(err)
+            }
+            Some(ThreadedProcessOutcome { result, unconfirmed_stop: None }) => {
+                self.state = ThreadedStopState::ConfirmedStopped;
+                Some(result)
+            }
+            None => {
+                self.state = ThreadedStopState::ConfirmedStopped;
+                None
+            }
         }
     }
 }
 
 impl SpawnedProcess for ThreadedProcessHandle {
     fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
-        if self.completed {
-            return Err(ProcessError::IoFailed("process handle already completed".to_owned()));
-        }
-        if self.unconfirmed_stop.is_some() {
-            return Err(ProcessError::UnconfirmedTermination(
-                "process termination remains unconfirmed".to_owned(),
-            ));
+        match self.state {
+            ThreadedStopState::ConfirmedStopped => {
+                return Err(ProcessError::IoFailed("process handle already completed".to_owned()));
+            }
+            ThreadedStopState::UnconfirmedWithHandle(_)
+            | ThreadedStopState::UnconfirmedPermanent => {
+                return Err(ProcessError::UnconfirmedTermination(
+                    "process termination remains unconfirmed".to_owned(),
+                ));
+            }
+            ThreadedStopState::Running => {}
         }
         if !self.check_thread_exited() {
             return Ok(None);
         }
-        match self.receiver.take().and_then(|rx| rx.try_recv().ok()) {
-            Some(ThreadedProcessOutcome { result, unconfirmed_stop: Some(stop) }) => {
-                self.unconfirmed_stop = Some(stop);
-                result.map(Some)
-            }
-            Some(ThreadedProcessOutcome { result, unconfirmed_stop: None }) => {
-                self.completed = true;
-                result.map(Some)
-            }
-            None => {
-                self.completed = true;
-                Err(ProcessError::IoFailed("worker thread exited without output".to_owned()))
-            }
+        match self.absorb_outcome_from_receiver() {
+            Some(result) => result.map(Some),
+            None => Err(ProcessError::IoFailed("worker thread exited without output".to_owned())),
         }
     }
 
     fn kill(&mut self) -> Result<(), ProcessError> {
         self.cancelled.store(true, AtomicOrdering::Release);
-        if !self.check_thread_exited() {
-            return Err(ProcessError::IoFailed(
-                "cooperative cancellation requested while background thread is still executing"
-                    .to_owned(),
-            ));
+        if matches!(self.state, ThreadedStopState::Running) {
+            if !self.check_thread_exited() {
+                return Err(ProcessError::IoFailed(
+                    "cooperative cancellation requested while background thread is still executing"
+                        .to_owned(),
+                ));
+            }
+            drop(self.absorb_outcome_from_receiver());
         }
-        self.absorb_unconfirmed_stop_from_receiver();
-        if let Some(stop) = self.unconfirmed_stop.as_mut() {
-            stop.kill()?;
-            self.unconfirmed_stop = None;
+        match &mut self.state {
+            ThreadedStopState::ConfirmedStopped => Ok(()),
+            ThreadedStopState::UnconfirmedWithHandle(stop) => {
+                stop.kill()?;
+                self.state = ThreadedStopState::ConfirmedStopped;
+                Ok(())
+            }
+            ThreadedStopState::UnconfirmedPermanent | ThreadedStopState::Running => {
+                Err(ProcessError::UnconfirmedTermination(
+                    "process termination remains unconfirmed without a stop handle".to_owned(),
+                ))
+            }
         }
-        self.completed = true;
-        Ok(())
     }
 
     fn poll_stop_status(&mut self) -> ProcessStopStatus {
-        if self.completed {
-            return ProcessStopStatus::ConfirmedStopped;
+        if matches!(self.state, ThreadedStopState::Running) {
+            if !self.check_thread_exited() {
+                return ProcessStopStatus::StillRunning;
+            }
+            drop(self.absorb_outcome_from_receiver());
         }
-        if !self.check_thread_exited() {
-            return ProcessStopStatus::StillRunning;
-        }
-        self.absorb_unconfirmed_stop_from_receiver();
-        if let Some(stop) = self.unconfirmed_stop.as_mut() {
-            return match stop.poll_stop_status() {
+        match &mut self.state {
+            ThreadedStopState::ConfirmedStopped => ProcessStopStatus::ConfirmedStopped,
+            ThreadedStopState::UnconfirmedWithHandle(stop) => match stop.poll_stop_status() {
                 ProcessStopStatus::ConfirmedStopped | ProcessStopStatus::ConfirmedWithOutput(_) => {
-                    self.unconfirmed_stop = None;
-                    self.completed = true;
+                    self.state = ThreadedStopState::ConfirmedStopped;
                     ProcessStopStatus::ConfirmedStopped
                 }
                 ProcessStopStatus::StillRunning => ProcessStopStatus::StillRunning,
                 ProcessStopStatus::Inconclusive => ProcessStopStatus::Inconclusive,
-            };
+            },
+            ThreadedStopState::UnconfirmedPermanent | ThreadedStopState::Running => {
+                ProcessStopStatus::Inconclusive
+            }
         }
-        self.completed = true;
-        ProcessStopStatus::ConfirmedStopped
     }
 
     fn retain_resource(
@@ -3059,7 +3091,9 @@ impl<R: ProcessRunner + Clone + Send + 'static> ThreadedProcessSpawner<R> {
                         (Err(error), unconfirmed_stop)
                     }
                 };
-                if unconfirmed_stop.is_some() || !cancelled_worker.load(AtomicOrdering::Acquire) {
+                let must_deliver = unconfirmed_stop.is_some()
+                    || matches!(outcome, Err(ProcessError::UnconfirmedTermination(_)));
+                if must_deliver || !cancelled_worker.load(AtomicOrdering::Acquire) {
                     drop(tx.send(ThreadedProcessOutcome { result: outcome, unconfirmed_stop }));
                 }
             })
@@ -3071,11 +3105,10 @@ impl<R: ProcessRunner + Clone + Send + 'static> ThreadedProcessSpawner<R> {
 
         Ok(ThreadedProcessHandle {
             receiver: Some(rx),
-            unconfirmed_stop: None,
+            state: ThreadedStopState::Running,
             exited_rx: Some(exited_rx),
             resource_tx: Some(resource_tx),
             cancelled,
-            completed: false,
         })
     }
 }
@@ -6951,6 +6984,83 @@ mod tests {
                     }
                 },
             );
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn threaded_handle_retains_unconfirmed_termination_without_stop_handle() {
+            use std::sync::mpsc;
+
+            struct GatedNoHandleUnconfirmed {
+                entered_tx: Option<mpsc::SyncSender<()>>,
+                release_rx: Option<mpsc::Receiver<()>>,
+            }
+
+            impl ProcessRunner for GatedNoHandleUnconfirmed {
+                fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                    if let Some(tx) = self.entered_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release_rx.take() {
+                        let _ = rx.recv();
+                    }
+                    Err(ProcessError::UnconfirmedTermination("cancelled race".to_owned()))
+                }
+            }
+
+            // Case 1: FakeProcessRunner returns UnconfirmedTermination with no retained stop handle.
+            let checked = sample_spec("cli-unconfirmed-no-handle", &[], "").map(|spec| {
+                let mut fake = FakeProcessRunner::new();
+                fake.push_error(ProcessError::UnconfirmedTermination("no handle".to_owned()));
+                let mut spawner = ThreadedProcessSpawner::new(fake);
+                let handle = spawner.spawn(&spec);
+                assert!(handle.is_ok());
+                if let Ok(mut h) = handle {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let err = loop {
+                        match h.try_wait() {
+                            Ok(None) => {
+                                assert!(Instant::now() < deadline);
+                                thread::sleep(Duration::from_millis(1));
+                            }
+                            other => break other,
+                        }
+                    };
+                    assert_eq!(
+                        err,
+                        Err(ProcessError::UnconfirmedTermination("no handle".to_owned()))
+                    );
+                    assert!(matches!(h.try_wait(), Err(ProcessError::UnconfirmedTermination(_))));
+                    assert!(matches!(h.kill(), Err(ProcessError::UnconfirmedTermination(_))));
+                    assert_eq!(h.poll_stop_status(), super::super::ProcessStopStatus::Inconclusive);
+                }
+
+                // Case 2: Cancellation arrives before outcome delivery; unconfirmed error is NOT suppressed.
+                let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+                let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+                let shared = Arc::new(Mutex::new(GatedNoHandleUnconfirmed {
+                    entered_tx: Some(entered_tx),
+                    release_rx: Some(release_rx),
+                }));
+                let mut cancel_spawner = ThreadedProcessSpawner::new(shared);
+                let handle2 = cancel_spawner.spawn(&spec);
+                assert!(handle2.is_ok());
+                if let Ok(mut h2) = handle2 {
+                    assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                    assert!(h2.kill().is_err());
+                    let _ = release_tx.send(());
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while h2.poll_stop_status() == super::super::ProcessStopStatus::StillRunning {
+                        assert!(Instant::now() < deadline);
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    assert_eq!(
+                        h2.poll_stop_status(),
+                        super::super::ProcessStopStatus::Inconclusive
+                    );
+                    assert!(matches!(h2.kill(), Err(ProcessError::UnconfirmedTermination(_))));
+                }
+            });
             assert_eq!(checked, Some(()));
         }
 

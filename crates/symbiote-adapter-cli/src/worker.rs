@@ -6134,6 +6134,30 @@ mod tests {
             assert_eq!(conc_port.retention_state(), WorkerRetentionState::Clean);
         }
 
+        #[test]
+        fn concurrent_cli_worker_retains_capacity_on_threaded_unconfirmed_without_handle() {
+            use symbiote_runtime::WorkerRetentionState;
+
+            let mut fake = FakeProcessRunner::new();
+            fake.push_error(ProcessError::UnconfirmedTermination("no stop handle".to_owned()));
+            let mut port =
+                ConcurrentCliWorkerPort::from_runner(CliProviderConfig::agy(), fake, Vec::new());
+            let job = JobId::const_new::<7>();
+            assert_eq!(
+                port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+
+            for _ in 0..32 {
+                assert_eq!(port.poll_report(), None);
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
+            assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+            assert_eq!(port.in_flight_count(), 1);
+        }
+
         struct ScriptedClock {
             mono: Mutex<VecDeque<u64>>,
             epoch: Mutex<VecDeque<u64>>,
