@@ -79,7 +79,7 @@ struct PersistedPlanBindings {
     #[serde(default)]
     worker_mode: CliExecutionMode,
     #[serde(default)]
-    catalog: Option<String>,
+    catalog: CatalogMode,
     #[serde(default)]
     provider: Option<String>,
     #[serde(default)]
@@ -1468,7 +1468,7 @@ fn build_persisted_plan_bindings(
     PersistedPlanBindings {
         filter: options.filter.as_str().to_owned(),
         worker_mode: options.worker_mode,
-        catalog: Some(options.catalog.as_str().to_owned()),
+        catalog: options.catalog,
         provider: Some(options.provider.as_str().to_owned()),
         model: options.model.as_ref().map(|m| m.as_str().to_owned()),
         base_dir: Some(base_dir.as_str().to_owned()),
@@ -1713,15 +1713,13 @@ fn verify_resumed_plan(
             ),
         });
     }
-    let persisted_catalog =
-        persisted_bindings.catalog.as_deref().unwrap_or(CatalogMode::None.as_str());
-    let expected_catalog =
-        expected_bindings.catalog.as_deref().unwrap_or(CatalogMode::None.as_str());
-    if persisted_catalog != expected_catalog {
+    if persisted_bindings.catalog != expected_bindings.catalog {
         return Err(AppError::InvalidConfig {
             field: "catalog",
             detail: format!(
-                "resumed catalog `{expected_catalog}` does not match persisted catalog `{persisted_catalog}` in plan_bindings.json",
+                "resumed catalog `{}` does not match persisted catalog `{}` in plan_bindings.json",
+                expected_bindings.catalog.as_str(),
+                persisted_bindings.catalog.as_str(),
             ),
         });
     }
@@ -3846,6 +3844,111 @@ tasks:
         }
 
         #[test]
+        fn persisted_plan_bindings_rejects_null_and_unknown_catalog_while_defaulting_omission() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("catalog-bindings-validation").ok()?;
+                let plan_path = tmp.write_plan(
+                    "two.yaml",
+                    "tasks:\n- id: T-A\n  title: First\n  status: pending\n- id: T-B\n  title: Second\n  status: pending\n  depends_on:\n  - T-A\n",
+                )?;
+                let state_dir = tmp.state_dir("state")?;
+                let mut fake = FakeProcessRunner::new();
+                fake.push_stdout(agy_ok("a-done"));
+                let mut part1 = base_options(plan_path);
+                part1.catalog = CatalogMode::Starter;
+                part1.state_dir = Some(state_dir);
+                part1.max_ticks = MaxTicks::const_new::<4>();
+                assert_eq!(
+                    execute_plan_with_spawner(
+                        &part1,
+                        ThreadedProcessSpawner::new(fake),
+                        std::thread::sleep,
+                        |_| {},
+                    ),
+                    Err(AppError::TickBudgetExceeded {
+                        limit: MaxTicks::const_new::<4>(),
+                        resumability: BudgetStopResumability::Resumable,
+                    })
+                );
+
+                let bindings_path = tmp.path.join("state/plan_bindings.json");
+                let original_bytes = fs::read(&bindings_path).ok()?;
+                let original_val = serde_json::from_slice::<Value>(&original_bytes).ok()?;
+
+                let mut resume_none = part1.clone();
+                resume_none.catalog = CatalogMode::None;
+                resume_none.resume = ResumeMode::Resume;
+                resume_none.max_ticks = MaxTicks::const_new::<32>();
+
+                // 1. Mismatching persisted "starter" vs resumed "none" fails with field="catalog".
+                assert!(matches!(
+                    execute_plan_with_spawner(
+                        &resume_none,
+                        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                        |_| {},
+                        |_| {},
+                    ),
+                    Err(AppError::InvalidConfig { field: "catalog", .. })
+                ));
+
+                // 2. Explicit JSON null and unknown catalog strings fail closed as corrupt.
+                for bad_val in [Value::Null, Value::String("rogue".to_owned())] {
+                    let mut mutated = original_val.clone();
+                    if let Some(obj) = mutated.as_object_mut() {
+                        drop(obj.insert("catalog".to_owned(), bad_val));
+                    }
+                    fs::write(&bindings_path, serde_json::to_vec(&mutated).ok()?).ok()?;
+                    assert!(matches!(
+                        execute_plan_with_spawner(
+                            &resume_none,
+                            ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                            |_| {},
+                            |_| {},
+                        ),
+                        Err(AppError::InvalidConfig { field: "state_dir", ref detail })
+                            if detail.contains("plan_bindings.json")
+                    ));
+                }
+
+                // 3. Omitted catalog key (legacy file) defaults to CatalogMode::None:
+                //    rejects --catalog starter, accepts --catalog none.
+                let mut legacy_val = original_val;
+                if let Some(obj) = legacy_val.as_object_mut() {
+                    drop(obj.remove("catalog"));
+                }
+                fs::write(&bindings_path, serde_json::to_vec(&legacy_val).ok()?).ok()?;
+                let mut resume_starter = part1;
+                resume_starter.resume = ResumeMode::Resume;
+                resume_starter.max_ticks = MaxTicks::const_new::<32>();
+                assert!(matches!(
+                    execute_plan_with_spawner(
+                        &resume_starter,
+                        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                        |_| {},
+                        |_| {},
+                    ),
+                    Err(AppError::InvalidConfig { field: "catalog", .. })
+                ));
+
+                // 5. Restoring original "starter" bindings lets matching --catalog starter finish.
+                fs::write(&bindings_path, &original_bytes).ok()?;
+                let mut resume_fake = FakeProcessRunner::new();
+                resume_fake.push_stdout(agy_ok("b-done"));
+                assert!(
+                    execute_plan_with_spawner(
+                        &resume_starter,
+                        ThreadedProcessSpawner::new(resume_fake),
+                        std::thread::sleep,
+                        |_| {},
+                    )
+                    .is_ok()
+                );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
         fn temp_plan_dir_preserves_preexisting_marker_on_collision_and_early_error() {
             let checked = (|| -> Option<()> {
                 let sandbox = TempPlanDir::new("collision-sandbox").ok()?;
@@ -5637,6 +5740,45 @@ tasks:
                     prop_assert!(state_path.join("contexts.jsonl").is_file());
                     prop_assert!(state_path.join("plan_bindings.json").is_file());
                     drop((store, ctx_log));
+                }
+            }
+
+            #[test]
+            fn persisted_plan_bindings_catalog_rejects_null_and_unknown_values(
+                unknown in "[a-z0-9_-]{1,20}".prop_filter(
+                    "exclude valid catalog modes",
+                    |s| s != "none" && s != "starter"
+                ),
+            ) {
+                let omitted = r#"{"filter":"runnable","bindings":[]}"#;
+                let parsed_omitted: Result<super::super::PersistedPlanBindings, _> =
+                    serde_json::from_str(omitted);
+                prop_assert!(parsed_omitted.is_ok());
+                if let Ok(bindings) = parsed_omitted {
+                    prop_assert_eq!(bindings.catalog, crate::cli::CatalogMode::None);
+                }
+
+                let explicit_null = r#"{"filter":"runnable","catalog":null,"bindings":[]}"#;
+                prop_assert!(
+                    serde_json::from_str::<super::super::PersistedPlanBindings>(explicit_null)
+                        .is_err()
+                );
+
+                let bad_json = format!(
+                    "{{\"filter\":\"runnable\",\"catalog\":\"{unknown}\",\"bindings\":[]}}"
+                );
+                prop_assert!(
+                    serde_json::from_str::<super::super::PersistedPlanBindings>(&bad_json).is_err()
+                );
+
+                for &mode in crate::cli::CatalogMode::members() {
+                    let valid_json = format!(
+                        "{{\"filter\":\"runnable\",\"catalog\":\"{}\",\"bindings\":[]}}",
+                        mode.as_str()
+                    );
+                    let decoded: Result<super::super::PersistedPlanBindings, _> =
+                        serde_json::from_str(&valid_json);
+                    prop_assert_eq!(decoded.ok().map(|b| b.catalog), Some(mode));
                 }
             }
         }
