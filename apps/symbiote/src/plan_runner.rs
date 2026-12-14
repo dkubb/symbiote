@@ -2262,7 +2262,17 @@ where
                 sync_dir,
             )?;
             match sync_dir(dir_anchor, state_dir) {
-                Ok(()) => Ok(()),
+                Ok(()) => verify_published_plan_target_with_recovery(
+                    dir_anchor,
+                    state_dir,
+                    tmp_identity,
+                    dir_anchor.check_path(state_dir),
+                    tmp_identity.check_path(target_path),
+                    target_path,
+                    "verify published plan bindings file",
+                    remove,
+                    sync_dir,
+                ),
                 Err(sync_err) => match rollback_owned_plan_file_with_sync(
                     dir_anchor,
                     state_dir,
@@ -6659,6 +6669,65 @@ tasks:
                         if detail.contains("unlinked or replaced")
                 ));
                 assert_eq!(fs::read(&target2).ok().as_deref(), Some(&replacement[..]));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn save_plan_bindings_rejects_target_replaced_during_dir_sync() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("bindings-swap-during-sync").ok()?;
+                let plan_path = tmp.write_plan(
+                    "single.yaml",
+                    "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+                )?;
+                let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+                let opts = base_options(plan_path.clone());
+                let (_, steps, base_dir) = super::super::build_plan_router_with_base(
+                    &plan_path,
+                    &compiled,
+                    ExecutionMode::Execute,
+                )
+                .ok()?;
+                let bindings = super::super::build_persisted_plan_bindings(
+                    &compiled, &steps, &opts, &base_dir,
+                );
+                let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
+                let replacement = br#"{"owner":"replacement"}"#;
+
+                // Pass 54 P1 #2b: replacing plan_bindings.json during a succeeding dir sync
+                // MUST fail closed on post-sync verification and preserve replacement untouched!
+                let dir3 = tmp.path.join("swap-during-sync");
+                fs::create_dir(&dir3).ok()?;
+                let anchor3 = super::super::PlanDirAnchor::open(&dir3).ok()?;
+                let target3 = dir3.join("plan_bindings.json");
+                let res3 = super::super::save_plan_bindings_bytes_with_anchor_and_ops(
+                    &dir3,
+                    &anchor3,
+                    &encoded,
+                    |_| {},
+                    super::super::PlanBindingsSaveOps {
+                        write_and_sync: super::super::write_and_sync_plan_file,
+                        sync_dir: |anchor: &super::super::PlanDirAnchor, d: &Path| {
+                            anchor.sync_all(d)?;
+                            fs::remove_file(&target3)
+                                .and_then(|()| fs::write(&target3, replacement))
+                                .map_err(|err| AppError::Io {
+                                    operation: "swap target during sync",
+                                    detail: err.to_string(),
+                                })
+                        },
+                        remove: super::super::remove_plan_path,
+                    },
+                );
+                assert!(matches!(
+                    res3,
+                    Err(AppError::Io { operation: "verify published plan bindings file", ref detail })
+                        if detail.contains("unlinked or replaced")
+                ));
+                assert_eq!(fs::read(&target3).ok().as_deref(), Some(&replacement[..]));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
