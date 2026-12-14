@@ -11,12 +11,14 @@ use std::time::{Duration, Instant};
 use symbiote_adapter_cli::{
     CapabilityTaskRouter, ChildEnvPolicy, CliExecutionMode, CliFailureClass, CliFailureDiagnostic,
     CliProviderConfig, CliProviderKind, CliTaskRoute, CliTimeoutSecs, CliWorkerPort, CommandArgs,
-    CommandSpec, CommandStdin, ConcurrentCliWorkerPort, ExitCode, FakeProcessRunner, ProcessError,
-    ProcessExit, ProcessOutput, ProcessRunner, ProcessSpawner, ProgramName, PromptText,
+    CommandSpec, CommandStdin, ConcurrentCliWorkerPort, ConfirmedTermination, ExitCode,
+    FakeProcessRunner, MAX_COMMAND_STDIN_BYTES, MAX_PROMPT_BYTES, ProcessError, ProcessExit,
+    ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus, ProgramName, PromptText,
     ResponseSchemaProfile, SecretEnvVarName, SharedProcessRunner, SpawnedProcess, StdProcessRunner,
-    StdSpawnedProcess, SyntheticOutcome, TaskRoute, TaskRouteKey, WorkingDir, build_command_spec,
-    provider_response_json_schema, provider_response_openai_strict_schema, render_job_prompt,
-    render_job_prompt_for_profile, render_routed_job_prompt_for_profile,
+    StdSpawnedProcess, StdinDeliveryState, SyntheticOutcome, TaskRoute, TaskRouteKey,
+    TerminationProofBasis, WorkingDir, build_command_spec, provider_response_json_schema,
+    provider_response_openai_strict_schema, render_job_prompt, render_job_prompt_for_profile,
+    render_routed_job_prompt_for_profile,
 };
 use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, fan_out_join,
@@ -325,17 +327,17 @@ fn acli_03_malformed_outputs_fail_closed_with_validation_rejected() {
 #[test]
 fn acli_04_nonzero_exit_spawn_failure_and_provider_error_map_to_capability_error() {
     let cases = [
-        Ok(ProcessOutput {
-            exit: ProcessExit::Exited(ExitCode::const_new::<42>()),
-            stdout: String::new(),
-            stderr: "cli crashed".to_owned(),
-        }),
+        Ok(ProcessOutput::new(
+            ProcessExit::Exited(ExitCode::const_new::<42>()),
+            String::new(),
+            "cli crashed".to_owned(),
+        )),
         Err(ProcessError::SpawnFailed { program: "codex".to_owned(), detail: "ENOENT".to_owned() }),
-        Ok(ProcessOutput {
-            exit: ProcessExit::SUCCESS,
-            stdout: r#"{"type":"turn.failed","error":{"message":"backend error"}}"#.to_owned(),
-            stderr: String::new(),
-        }),
+        Ok(ProcessOutput::new(
+            ProcessExit::SUCCESS,
+            r#"{"type":"turn.failed","error":{"message":"backend error"}}"#,
+            String::new(),
+        )),
     ];
 
     for (idx, scripted) in cases.into_iter().enumerate() {
@@ -575,11 +577,12 @@ fn acli_08_std_process_runner_handles_stdin_exit_codes_and_spawn_errors() {
             });
             assert_eq!(
                 echo,
-                Ok(ProcessOutput {
-                    exit: ProcessExit::SUCCESS,
-                    stdout: "symbiote-roundtrip".to_owned(),
-                    stderr: String::new(),
-                })
+                Ok(ProcessOutput::new(
+                    ProcessExit::SUCCESS,
+                    "symbiote-roundtrip".to_owned(),
+                    String::new()
+                )
+                .with_stdin_delivery(StdinDeliveryState::Delivered))
             );
 
             let fail = runner.run(&CommandSpec {
@@ -590,11 +593,11 @@ fn acli_08_std_process_runner_handles_stdin_exit_codes_and_spawn_errors() {
             });
             assert_eq!(
                 fail,
-                Ok(ProcessOutput {
-                    exit: ProcessExit::Exited(ExitCode::const_new::<5>()),
-                    stdout: String::new(),
-                    stderr: "err".to_owned(),
-                })
+                Ok(ProcessOutput::new(
+                    ProcessExit::Exited(ExitCode::const_new::<5>()),
+                    String::new(),
+                    "err".to_owned()
+                ))
             );
 
             let missing = runner.run(&CommandSpec {
@@ -673,13 +676,13 @@ impl ProcessRunner for BarrierParallelRunner {
             let _ = rx.recv();
         }
         let delta = if spec.stdin.contains("CapabilityId: 2") { "branch-a" } else { "branch-b" };
-        Ok(ProcessOutput {
-            exit: ProcessExit::SUCCESS,
-            stdout: format!(
+        Ok(ProcessOutput::new(
+            ProcessExit::SUCCESS,
+            format!(
                 "{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"{{\\\"outcome\\\":1,\\\"context_delta\\\":[\\\"{delta}\\\"]}}\"}}}}"
             ),
-            stderr: String::new(),
-        })
+            String::new(),
+        ))
     }
 }
 
@@ -891,13 +894,13 @@ impl ProcessRunner for RecordingConcurrentRunner {
             guard.push(spec.clone());
         }
         let tag = if spec.stdin.contains("Task A instructions") { "done-a" } else { "done-b" };
-        Ok(ProcessOutput {
-            exit: ProcessExit::SUCCESS,
-            stdout: format!(
+        Ok(ProcessOutput::new(
+            ProcessExit::SUCCESS,
+            format!(
                 "{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"{{\\\"outcome\\\":1,\\\"context_delta\\\":[\\\"{tag}\\\"]}}\"}}}}"
             ),
-            stderr: String::new(),
-        })
+            String::new(),
+        ))
     }
 }
 
@@ -1124,11 +1127,7 @@ impl ProcessRunner for SpliceRoutingRunner {
             "type": "item.completed",
             "item": { "type": "agent_message", "text": payload.to_string() }
         });
-        Ok(ProcessOutput {
-            exit: ProcessExit::SUCCESS,
-            stdout: stream.to_string(),
-            stderr: String::new(),
-        })
+        Ok(ProcessOutput::new(ProcessExit::SUCCESS, stream.to_string(), String::new()))
     }
 }
 
@@ -1306,11 +1305,11 @@ fn acli_12_scoped_router_isolates_child_scope_and_spliced_transitions() {
 
 fn build_failure_diagnostic_runner() -> FakeProcessRunner {
     let mut runner = FakeProcessRunner::new();
-    runner.push_output(ProcessOutput {
-        exit: ProcessExit::Exited(ExitCode::const_new::<2>()),
-        stdout: String::new(),
-        stderr: "bad flag\nsee --help".to_owned(),
-    });
+    runner.push_output(ProcessOutput::new(
+        ProcessExit::Exited(ExitCode::const_new::<2>()),
+        String::new(),
+        "bad flag\nsee --help".to_owned(),
+    ));
     runner.push_error(ProcessError::SpawnFailed {
         program: "agy".to_owned(),
         detail: "not found".to_owned(),
@@ -2011,11 +2010,11 @@ impl ProcessRunner for CodexSchemaCaptureRunner {
                 file_schema,
             });
         }
-        Ok(ProcessOutput {
-            exit: ProcessExit::SUCCESS,
-            stdout: r#"{"outcome":1,"context_delta":["codex-ok"],"expansion":null}"#.to_owned(),
-            stderr: String::new(),
-        })
+        Ok(ProcessOutput::new(
+            ProcessExit::SUCCESS,
+            r#"{"outcome":1,"context_delta":["codex-ok"],"expansion":null}"#,
+            String::new(),
+        ))
     }
 }
 
@@ -2604,5 +2603,106 @@ fn acli_18_provider_secret_isolation_and_zero_diagnostic_leakage() {
             .env("AWS_SECRET_ACCESS_KEY", AWS_CANARY)
             .status();
         assert!(status.is_ok_and(|s| s.success()));
+    }
+}
+
+/// Bound to `spec/features/adapter-cli.feature` (`@ACLI-19`).
+#[cfg(unix)]
+#[test]
+fn acli_19_stdin_delivery_state_confirmed_termination_and_prompt_to_stdin() {
+    const {
+        assert!(MAX_PROMPT_BYTES <= MAX_COMMAND_STDIN_BYTES);
+    }
+    let prompt = PromptText::try_new("hello from validated prompt".to_owned());
+    assert!(prompt.is_ok());
+    let Ok(prompt) = prompt else {
+        return;
+    };
+    let stdin_from_ref = CommandStdin::from(&prompt);
+    let stdin_from_owned = prompt.into_command_stdin();
+    assert_eq!(stdin_from_ref, stdin_from_owned);
+
+    let mut runner = StdProcessRunner::new();
+    let sh = ProgramName::try_new("/bin/sh".to_owned());
+    assert!(sh.is_ok());
+    let Ok(sh) = sh else {
+        return;
+    };
+
+    // 1. Empty stdin -> StdinDeliveryState::NotProvided
+    let empty_args = CommandArgs::try_new(vec!["-c".to_owned(), "printf ok".to_owned()]);
+    assert!(empty_args.is_ok());
+    if let Ok(args) = empty_args {
+        let out = runner.run(&CommandSpec {
+            program: sh.clone(),
+            args,
+            stdin: CommandStdin::empty(),
+            working_dir: None,
+        });
+        assert_eq!(
+            out,
+            Ok(ProcessOutput::new(ProcessExit::SUCCESS, "ok", "")
+                .with_stdin_delivery(StdinDeliveryState::NotProvided))
+        );
+    }
+
+    // 2. Consumed stdin -> StdinDeliveryState::Delivered
+    let cat_args = CommandArgs::try_new(vec!["-c".to_owned(), "cat".to_owned()]);
+    assert!(cat_args.is_ok());
+    if let Ok(args) = cat_args {
+        let out = runner.run(&CommandSpec {
+            program: sh.clone(),
+            args,
+            stdin: stdin_from_owned,
+            working_dir: None,
+        });
+        assert_eq!(
+            out,
+            Ok(ProcessOutput::new(ProcessExit::SUCCESS, "hello from validated prompt", "")
+                .with_stdin_delivery(StdinDeliveryState::Delivered))
+        );
+    }
+
+    // 3. Early-exit child closing stdin before reading large payload -> ChildExitedEarly
+    let early_args = CommandArgs::try_new(vec!["-c".to_owned(), "exit 0".to_owned()]);
+    let big_stdin = CommandStdin::try_new("x".repeat(262_144));
+    assert!(early_args.is_ok() && big_stdin.is_ok());
+    if let (Ok(args), Ok(stdin)) = (early_args, big_stdin) {
+        let out = runner.run(&CommandSpec { program: sh.clone(), args, stdin, working_dir: None });
+        assert!(out.is_ok());
+        if let Ok(out) = out {
+            assert_eq!(out.exit, ProcessExit::SUCCESS);
+            assert!(matches!(
+                out.stdin_delivery,
+                StdinDeliveryState::ChildExitedEarly | StdinDeliveryState::Delivered
+            ));
+        }
+    }
+
+    // 4. Spawned child terminated via kill() yields ConfirmedStopped carrying an OS-group witness.
+    let sleep_args = CommandArgs::try_new(vec!["-c".to_owned(), "sleep 30".to_owned()]);
+    assert!(sleep_args.is_ok());
+    if let Ok(args) = sleep_args {
+        let spawned = runner.spawn(&CommandSpec {
+            program: sh,
+            args,
+            stdin: CommandStdin::empty(),
+            working_dir: None,
+        });
+        assert!(spawned.is_ok());
+        if let Ok(mut handle) = spawned {
+            assert_eq!(handle.poll_stop_status(), ProcessStopStatus::StillRunning);
+            assert_eq!(handle.kill(), Ok(()));
+            let stop_status = handle.poll_stop_status();
+            assert!(stop_status.is_confirmed());
+            assert_eq!(
+                stop_status.termination().map(ConfirmedTermination::basis),
+                Some(TerminationProofBasis::LeaderAndGroupReaped)
+            );
+            assert_eq!(
+                stop_status.termination().map(ConfirmedTermination::is_os_group_confirmed),
+                Some(true)
+            );
+        }
     }
 }

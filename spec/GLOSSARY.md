@@ -61,3 +61,5 @@ docstrings. Never introduce silent synonyms.
 | `OperationalEnvVarName` | Noun | A validated non-secret `EnvVarName` permitted for operational child-process passthrough after rejecting secret-shaped names. | `non_secret_env_str` |
 | `SecretEnvVarName` | Noun | A validated `EnvVarName` explicitly nominated for scoped per-provider opt-in secret forwarding. | `secret_env_str`, `credential_env_key` |
 | `ChildEnvPolicy` | Noun | A bounded, validated child-process environment passthrough policy separating minimal baseline, non-secret operational profiles and variables, and explicit per-provider opt-in secret variable names. | `env_whitelist`, `child_env_allowlist` |
+| `StdinDeliveryState` | Noun | A closed classification (`NotProvided`, `Delivered`, or `ChildExitedEarly`) recording how child process standard input bytes completed. | `stdin_broken_pipe_flag`, `epipe_bool` |
+| `ConfirmedTermination` | Noun | A sealed witness minted only when child process and process-group reaping or worker exit confirms termination. | `stop_flag`, `reaped_bool` |

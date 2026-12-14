@@ -275,11 +275,11 @@ struct ScriptedProcessHandle {
 impl SpawnedProcess for ScriptedProcessHandle {
     fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
         if self.killed {
-            return Ok(Some(ProcessOutput {
-                exit: ProcessExit::Signaled,
-                stdout: String::new(),
-                stderr: "killed".to_owned(),
-            }));
+            return Ok(Some(ProcessOutput::new(
+                ProcessExit::Signaled,
+                String::new(),
+                "killed".to_owned(),
+            )));
         }
         if self.polls_remaining > 0 {
             self.polls_remaining -= 1;
@@ -468,11 +468,11 @@ fn stage_concurrent_cli_job(
         port.spawner_mut().push_handle(ScriptedProcessHandle {
             polls_remaining: polls,
             cancel_errors_remaining: 0,
-            outcome: Some(Ok(ProcessOutput {
-                exit: ProcessExit::SUCCESS,
-                stdout: format_cli_ok_stdout(provider, delta),
-                stderr: String::new(),
-            })),
+            outcome: Some(Ok(ProcessOutput::new(
+                ProcessExit::SUCCESS,
+                format_cli_ok_stdout(provider, delta),
+                String::new(),
+            ))),
             killed: false,
         });
         return;
@@ -485,11 +485,11 @@ fn stage_concurrent_cli_job(
         port.spawner_mut().push_handle(ScriptedProcessHandle {
             polls_remaining: 16,
             cancel_errors_remaining: cancel_errs,
-            outcome: Some(Ok(ProcessOutput {
-                exit: ProcessExit::SUCCESS,
-                stdout: format_cli_ok_stdout(provider, "side-1"),
-                stderr: String::new(),
-            })),
+            outcome: Some(Ok(ProcessOutput::new(
+                ProcessExit::SUCCESS,
+                format_cli_ok_stdout(provider, "side-1"),
+                String::new(),
+            ))),
             killed: false,
         });
     } else if cap == CAP_CONC_SIDE_2 {
@@ -513,11 +513,11 @@ fn stage_concurrent_cli_job(
         port.spawner_mut().push_handle(ScriptedProcessHandle {
             polls_remaining: 1,
             cancel_errors_remaining: 5,
-            outcome: Some(Ok(ProcessOutput {
-                exit: ProcessExit::Exited(ExitCode::const_new::<7>()),
-                stdout: String::new(),
-                stderr: "finished while cancel pending".to_owned(),
-            })),
+            outcome: Some(Ok(ProcessOutput::new(
+                ProcessExit::Exited(ExitCode::const_new::<7>()),
+                String::new(),
+                "finished while cancel pending".to_owned(),
+            ))),
             killed: false,
         });
     }
@@ -871,16 +871,16 @@ fn verify_curl_http_transport_chaos() -> bool {
 
     let mut runner = FakeProcessRunner::new();
     runner.push_stdout(format!("{}\n200", format_llm_ok_body("curl-sync")));
-    runner.push_output(ProcessOutput {
-        exit: ProcessExit::Exited(ExitCode::const_new::<28>()),
-        stdout: String::new(),
-        stderr: "operation timed out".to_owned(),
-    });
-    runner.push_output(ProcessOutput {
-        exit: ProcessExit::Exited(ExitCode::const_new::<7>()),
-        stdout: String::new(),
-        stderr: "failed to connect".to_owned(),
-    });
+    runner.push_output(ProcessOutput::new(
+        ProcessExit::Exited(ExitCode::const_new::<28>()),
+        String::new(),
+        "operation timed out".to_owned(),
+    ));
+    runner.push_output(ProcessOutput::new(
+        ProcessExit::Exited(ExitCode::const_new::<7>()),
+        String::new(),
+        "failed to connect".to_owned(),
+    ));
     runner.push_stdout("missing-status-trailer");
     runner.push_stdout("body\nnot-a-code");
     runner.push_stdout("body\n999");
@@ -925,11 +925,11 @@ fn verify_curl_spawner_port(
     spawner.push_handle(ScriptedProcessHandle {
         polls_remaining: 2,
         cancel_errors_remaining: 0,
-        outcome: Some(Ok(ProcessOutput {
-            exit: ProcessExit::SUCCESS,
-            stdout: format!("{}\n200", format_llm_ok_body("curl-spawned")),
-            stderr: String::new(),
-        })),
+        outcome: Some(Ok(ProcessOutput::new(
+            ProcessExit::SUCCESS,
+            format!("{}\n200", format_llm_ok_body("curl-spawned")),
+            String::new(),
+        ))),
         killed: false,
     });
     let mut curl_spawner = CurlHttpTransport::new(spawner);
@@ -947,11 +947,11 @@ fn verify_curl_spawner_port(
     spawner2.push_handle(ScriptedProcessHandle {
         polls_remaining: 1,
         cancel_errors_remaining: 0,
-        outcome: Some(Ok(ProcessOutput {
-            exit: ProcessExit::SUCCESS,
-            stdout: format!("{}\n200", format_llm_ok_body("curl-port")),
-            stderr: String::new(),
-        })),
+        outcome: Some(Ok(ProcessOutput::new(
+            ProcessExit::SUCCESS,
+            format!("{}\n200", format_llm_ok_body("curl-port")),
+            String::new(),
+        ))),
         killed: false,
     });
     let Ok(wf) = symbiote_atlas::sequence(vec![CAP_CONC_WORK_A]) else {

@@ -629,10 +629,6 @@ mod tests {
             fn kill(&mut self) -> Result<(), symbiote_adapter_cli::ProcessError> {
                 Ok(())
             }
-
-            fn poll_stop_status(&mut self) -> symbiote_adapter_cli::ProcessStopStatus {
-                symbiote_adapter_cli::ProcessStopStatus::ConfirmedStopped
-            }
         }
 
         #[derive(Default)]
@@ -653,11 +649,11 @@ mod tests {
                 _spec: &symbiote_adapter_cli::CommandSpec,
             ) -> Result<symbiote_adapter_cli::ProcessOutput, symbiote_adapter_cli::ProcessError>
             {
-                Ok(symbiote_adapter_cli::ProcessOutput {
-                    exit: symbiote_adapter_cli::ProcessExit::SUCCESS,
-                    stdout: "run".to_owned(),
-                    stderr: String::new(),
-                })
+                Ok(symbiote_adapter_cli::ProcessOutput::new(
+                    symbiote_adapter_cli::ProcessExit::SUCCESS,
+                    "run".to_owned(),
+                    String::new(),
+                ))
             }
 
             fn run_with_budget(
@@ -669,11 +665,11 @@ mod tests {
             {
                 self.last_timeout = Some(timeout);
                 self.last_budget_ms = Some(budget_ms);
-                Ok(symbiote_adapter_cli::ProcessOutput {
-                    exit: symbiote_adapter_cli::ProcessExit::SUCCESS,
-                    stdout: "budget".to_owned(),
-                    stderr: String::new(),
-                })
+                Ok(symbiote_adapter_cli::ProcessOutput::new(
+                    symbiote_adapter_cli::ProcessExit::SUCCESS,
+                    "budget".to_owned(),
+                    String::new(),
+                ))
             }
 
             fn run_cancellable_with_budget(
@@ -702,11 +698,11 @@ mod tests {
                 self.last_timeout = timeout;
                 self.last_budget_ms = budget_ms;
                 match self.next_stop_mode {
-                    0 => Ok(Some(symbiote_adapter_cli::ProcessOutput {
-                        exit: symbiote_adapter_cli::ProcessExit::SUCCESS,
-                        stdout: "stop-ok".to_owned(),
-                        stderr: String::new(),
-                    })),
+                    0 => Ok(Some(symbiote_adapter_cli::ProcessOutput::new(
+                        symbiote_adapter_cli::ProcessExit::SUCCESS,
+                        "stop-ok".to_owned(),
+                        String::new(),
+                    ))),
                     1 => Ok(None),
                     _ => Err(symbiote_adapter_cli::ProcessFailure::with_unconfirmed_stop(
                         symbiote_adapter_cli::ProcessError::UnconfirmedTermination(
@@ -750,11 +746,7 @@ mod tests {
             let active = AtomicBool::new(false);
             assert_eq!(
                 wrapper.run_cancellable(&spec, &active),
-                Ok(Some(ProcessOutput {
-                    exit: ProcessExit::SUCCESS,
-                    stdout: "ok".to_owned(),
-                    stderr: String::new(),
-                }))
+                Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, "ok".to_owned(), String::new())))
             );
         }
 

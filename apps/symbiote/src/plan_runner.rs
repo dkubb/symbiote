@@ -3454,11 +3454,7 @@ tasks:
             } else {
                 "join-done"
             };
-            Ok(ProcessOutput {
-                exit: ProcessExit::SUCCESS,
-                stdout: agy_ok(tag),
-                stderr: String::new(),
-            })
+            Ok(ProcessOutput::new(ProcessExit::SUCCESS, agy_ok(tag), String::new()))
         }
     }
 
@@ -5330,11 +5326,7 @@ tasks:
                 if let Ok(mut count) = self.plain.lock() {
                     *count += 1;
                 }
-                Ok(ProcessOutput {
-                    exit: ProcessExit::SUCCESS,
-                    stdout: agy_ok("plain"),
-                    stderr: String::new(),
-                })
+                Ok(ProcessOutput::new(ProcessExit::SUCCESS, agy_ok("plain"), String::new()))
             }
 
             fn run_with_timeout(
@@ -5345,11 +5337,7 @@ tasks:
                 if let Ok(mut calls) = self.timed.lock() {
                     calls.push(timeout);
                 }
-                Ok(ProcessOutput {
-                    exit: ProcessExit::SUCCESS,
-                    stdout: agy_ok("timed"),
-                    stderr: String::new(),
-                })
+                Ok(ProcessOutput::new(ProcessExit::SUCCESS, agy_ok("timed"), String::new()))
             }
 
             fn run_cancellable_with_timeout(
@@ -5361,11 +5349,11 @@ tasks:
                 if let Ok(mut calls) = self.cancellable_timed.lock() {
                     calls.push(timeout);
                 }
-                Ok(Some(ProcessOutput {
-                    exit: ProcessExit::SUCCESS,
-                    stdout: agy_ok("cancellable-timed"),
-                    stderr: String::new(),
-                }))
+                Ok(Some(ProcessOutput::new(
+                    ProcessExit::SUCCESS,
+                    agy_ok("cancellable-timed"),
+                    String::new(),
+                )))
             }
         }
 
@@ -5437,11 +5425,11 @@ tasks:
 
         impl symbiote_adapter_cli::SpawnedProcess for StubPinnedProc {
             fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
-                Ok(Some(ProcessOutput {
-                    exit: ProcessExit::SUCCESS,
-                    stdout: "pinned-ok".to_owned(),
-                    stderr: String::new(),
-                }))
+                Ok(Some(ProcessOutput::new(
+                    ProcessExit::SUCCESS,
+                    "pinned-ok".to_owned(),
+                    String::new(),
+                )))
             }
             fn kill(&mut self) -> Result<(), ProcessError> {
                 Ok(())
@@ -8683,11 +8671,7 @@ tasks:
 
                 impl SpawnedProcess for PropPinnedProc {
                     fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
-                        Ok(Some(ProcessOutput {
-                            exit: ProcessExit::SUCCESS,
-                            stdout: String::new(),
-                            stderr: String::new(),
-                        }))
+                        Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, String::new(), String::new())))
                     }
 
                     fn kill(&mut self) -> Result<(), ProcessError> {

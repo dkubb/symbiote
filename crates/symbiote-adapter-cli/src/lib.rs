@@ -37,12 +37,13 @@ pub use crate::routing::{
 };
 pub use crate::runner::{
     BoxedSpawnedProcess, CliTimeoutSecs, CommandArgs, CommandArgsError, CommandSpec, CommandStdin,
-    CommandStdinError, DEFAULT_CLI_TIMEOUT_SECS, ExitCode, FailedProcessExit, FakeProcessRunner,
-    MAX_CLI_TIMEOUT_SECS, MAX_COMMAND_ARGS, MAX_COMMAND_STDIN_BYTES, MAX_PROCESS_OUTPUT_BYTES,
-    NonZeroExitCode, ProcessError, ProcessExit, ProcessFailure, ProcessOutput, ProcessRunner,
-    ProcessSpawner, ProcessStopStatus, ProgramName, ProgramNameError, SharedProcessRunner,
-    SpawnedProcess, StdProcessRunner, StdSpawnedProcess, ThreadedProcessHandle,
-    ThreadedProcessSpawner, WorkingDir, ZeroExitCodeError,
+    CommandStdinError, ConfirmedTermination, DEFAULT_CLI_TIMEOUT_SECS, ExitCode, FailedProcessExit,
+    FakeProcessRunner, MAX_CLI_TIMEOUT_SECS, MAX_COMMAND_ARGS, MAX_COMMAND_STDIN_BYTES,
+    MAX_PROCESS_OUTPUT_BYTES, NonZeroExitCode, ProcessError, ProcessExit, ProcessFailure,
+    ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus, ProgramName, ProgramNameError,
+    SharedProcessRunner, SpawnedProcess, StdProcessRunner, StdSpawnedProcess, StdinDeliveryState,
+    TerminationProofBasis, ThreadedProcessHandle, ThreadedProcessSpawner, WorkingDir,
+    ZeroExitCodeError,
 };
 pub use crate::worker::{
     CliFailureClass, CliFailureDiagnostic, CliFailureDiagnosticError, CliFailureSummary,

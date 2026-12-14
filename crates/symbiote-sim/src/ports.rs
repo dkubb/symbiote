@@ -967,11 +967,7 @@ mod tests {
             #[test]
             fn enqueues_both_output_and_error_variants_in_fifo_order() -> Result<(), String> {
                 let spec = sample_spec("codex")?;
-                let out = ProcessOutput {
-                    exit: ProcessExit::SUCCESS,
-                    stdout: "ok".to_owned(),
-                    stderr: String::new(),
-                };
+                let out = ProcessOutput::new(ProcessExit::SUCCESS, "ok".to_owned(), String::new());
                 let err = ProcessError::IoFailed("boom".to_owned());
 
                 let mut runner = SimProcessRunner::new();
@@ -1008,11 +1004,8 @@ mod tests {
                 #[test]
                 fn replays_scripted_outcomes_and_records_specs() -> Result<(), String> {
                     let spec = sample_spec("codex")?;
-                    let out = ProcessOutput {
-                        exit: ProcessExit::SUCCESS,
-                        stdout: "ok".to_owned(),
-                        stderr: String::new(),
-                    };
+                    let out =
+                        ProcessOutput::new(ProcessExit::SUCCESS, "ok".to_owned(), String::new());
                     let mut runner = SimProcessRunner::new();
                     runner.push_result(Ok(out.clone()));
                     runner.push_result(Err(ProcessError::IoFailed("boom".to_owned())));
@@ -1030,11 +1023,8 @@ mod tests {
                 fn advances_shared_queue_and_records_on_parent() -> Result<(), String> {
                     let spec_a = sample_spec("codex")?;
                     let spec_b = sample_spec("agy")?;
-                    let out = ProcessOutput {
-                        exit: ProcessExit::SUCCESS,
-                        stdout: "first".to_owned(),
-                        stderr: String::new(),
-                    };
+                    let out =
+                        ProcessOutput::new(ProcessExit::SUCCESS, "first".to_owned(), String::new());
                     let err = ProcessError::IoFailed("second".to_owned());
 
                     let mut parent = SimProcessRunner::new();
@@ -1058,11 +1048,8 @@ mod tests {
                 -> Result<(), String> {
                     let spec_a = sample_spec("codex")?;
                     let spec_b = sample_spec("agy")?;
-                    let out = ProcessOutput {
-                        exit: ProcessExit::SUCCESS,
-                        stdout: "first".to_owned(),
-                        stderr: String::new(),
-                    };
+                    let out =
+                        ProcessOutput::new(ProcessExit::SUCCESS, "first".to_owned(), String::new());
                     let err = ProcessError::IoFailed("second".to_owned());
 
                     let mut parent = SimProcessRunner::new();
@@ -1984,11 +1971,7 @@ mod proptests {
                     err_msg in "[a-z0-9]{1,16}",
                 ) {
                     let spec = prop_spec("codex")?;
-                    let out = ProcessOutput {
-                        exit: ProcessExit::SUCCESS,
-                        stdout,
-                        stderr: String::new(),
-                    };
+                    let out = ProcessOutput::new(ProcessExit::SUCCESS, stdout, String::new());
                     let err = ProcessError::IoFailed(err_msg);
                     let mut runner = SimProcessRunner::new();
                     runner.push_result(Ok(out.clone()));
@@ -2028,11 +2011,7 @@ mod proptests {
                     #[test]
                     fn replays_scripted_outcome_and_records_spec(stdout in "[a-z0-9]{1,16}") {
                         let spec = prop_spec("codex")?;
-                        let out = ProcessOutput {
-                            exit: ProcessExit::SUCCESS,
-                            stdout,
-                            stderr: String::new(),
-                        };
+                        let out = ProcessOutput::new(ProcessExit::SUCCESS, stdout, String::new());
                         let mut runner = SimProcessRunner::new();
                         runner.push_result(Ok(out.clone()));
                         prop_assert_eq!(runner.run(&spec), Ok(out));
@@ -2052,11 +2031,8 @@ mod proptests {
                     ) {
                         let spec_a = prop_spec("codex")?;
                         let spec_b = prop_spec("agy")?;
-                        let expected_out = ProcessOutput {
-                            exit: ProcessExit::SUCCESS,
-                            stdout,
-                            stderr: String::new(),
-                        };
+                        let expected_out =
+                            ProcessOutput::new(ProcessExit::SUCCESS, stdout, String::new());
                         let expected_err = ProcessError::IoFailed(err_msg);
 
                         let mut parent = SimProcessRunner::new();
@@ -2083,11 +2059,8 @@ mod proptests {
                     ) {
                         let spec_a = prop_spec("codex")?;
                         let spec_b = prop_spec("agy")?;
-                        let expected_out = ProcessOutput {
-                            exit: ProcessExit::SUCCESS,
-                            stdout,
-                            stderr: String::new(),
-                        };
+                        let expected_out =
+                            ProcessOutput::new(ProcessExit::SUCCESS, stdout, String::new());
                         let expected_err = ProcessError::IoFailed(err_msg);
 
                         let mut parent = SimProcessRunner::new();

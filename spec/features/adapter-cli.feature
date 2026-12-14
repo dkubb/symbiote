@@ -170,3 +170,12 @@ Feature: Local CLI provider adapter for agy and codex
       Then codex receives proxy, CA, CODEX_HOME, and OPENAI_API_KEY only
       And agy receives proxy and CA without CODEX_HOME or OPENAI_API_KEY
       And failure diagnostics never leak secret or proxy values
+
+  Rule: Process outcomes carry StdinDeliveryState and ConfirmedTermination witnesses
+
+    @ACLI-19
+    Scenario: ProcessOutput records StdinDeliveryState and ProcessStopStatus carries ConfirmedTermination
+      Given a StdProcessRunner and a validated PromptText payload
+      When PromptText converts infallibly into CommandStdin and StdProcessRunner runs commands with empty stdin, consumed stdin, and early-exit broken-pipe stdin
+      Then ProcessOutput records StdinDeliveryState as NotProvided, Delivered, and ChildExitedEarly respectively
+      And ProcessStopStatus returns ConfirmedStopped carrying a sealed ConfirmedTermination witness only after process-group termination and reaping complete

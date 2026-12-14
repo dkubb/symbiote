@@ -1389,11 +1389,11 @@ mod tests {
 
                 // Non-zero exit fails the Plan job so Session halts in Idle.
                 let mut failing_runner = FakeProcessRunner::new();
-                failing_runner.push_output(ProcessOutput {
-                    exit: ProcessExit::Exited(ExitCode::const_new::<1>()),
-                    stdout: String::new(),
-                    stderr: "provider failed".to_owned(),
-                });
+                failing_runner.push_output(ProcessOutput::new(
+                    ProcessExit::Exited(ExitCode::const_new::<1>()),
+                    String::new(),
+                    "provider failed".to_owned(),
+                ));
                 let worker_fail = CliWorkerPort::new(
                     build_cli_provider_config(
                         CliProviderKind::Agy,

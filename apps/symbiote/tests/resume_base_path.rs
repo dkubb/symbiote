@@ -74,9 +74,9 @@ impl SpawnedProcess for ReadyHandle {
 }
 
 fn success_handle(expansion: &Value) -> ReadyHandle {
-    ReadyHandle(Some(ProcessOutput {
-        exit: ProcessExit::SUCCESS,
-        stdout: json!({
+    ReadyHandle(Some(ProcessOutput::new(
+        ProcessExit::SUCCESS,
+        json!({
             "status": "SUCCESS",
             "structured_output": {
                 "outcome": 1,
@@ -85,8 +85,8 @@ fn success_handle(expansion: &Value) -> ReadyHandle {
             }
         })
         .to_string(),
-        stderr: String::new(),
-    }))
+        String::new(),
+    )))
 }
 
 struct RecordingSpawner<'a> {

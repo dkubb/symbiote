@@ -1586,9 +1586,9 @@ impl<H: SpawnedProcess> SpawnedHttpRequest for CurlSpawnedRequest<H> {
 
     fn poll_stop_status(&mut self) -> HttpStopStatus {
         match self.handle.poll_stop_status() {
-            ProcessStopStatus::ConfirmedWithOutput(output) => interpret_curl_output(&output)
+            ProcessStopStatus::ConfirmedWithOutput { output, .. } => interpret_curl_output(&output)
                 .map_or(HttpStopStatus::ConfirmedStopped, HttpStopStatus::ConfirmedWithResponse),
-            ProcessStopStatus::ConfirmedStopped => HttpStopStatus::ConfirmedStopped,
+            ProcessStopStatus::ConfirmedStopped(_) => HttpStopStatus::ConfirmedStopped,
             ProcessStopStatus::StillRunning => HttpStopStatus::StillRunning,
             ProcessStopStatus::Inconclusive => HttpStopStatus::Inconclusive,
         }
@@ -2319,11 +2319,11 @@ mod tests {
                             &mut self,
                             _spec: &CommandSpec,
                         ) -> Result<ProcessOutput, ProcessError> {
-                            Ok(ProcessOutput {
-                                exit: ProcessExit::SUCCESS,
-                                stdout: String::new(),
-                                stderr: String::new(),
-                            })
+                            Ok(ProcessOutput::new(
+                                ProcessExit::SUCCESS,
+                                String::new(),
+                                String::new(),
+                            ))
                         }
 
                         fn run_with_env_policy(
@@ -2588,27 +2588,26 @@ mod tests {
                         program: "curl".to_owned(),
                         detail: "missing".to_owned(),
                     });
-                    runner.push_output(ProcessOutput {
-                        exit: ProcessExit::Exited(ExitCode::const_new::<28>()),
-                        stdout: String::new(),
-                        stderr: "Operation timed out Authorization: Bearer sk-stderr-leak"
-                            .to_owned(),
-                    });
-                    runner.push_output(ProcessOutput {
-                        exit: ProcessExit::Exited(ExitCode::const_new::<28>()),
-                        stdout: String::new(),
-                        stderr: "   ".to_owned(),
-                    });
-                    runner.push_output(ProcessOutput {
-                        exit: ProcessExit::Exited(ExitCode::const_new::<7>()),
-                        stdout: String::new(),
-                        stderr: "Failed to connect sk-connect-leak".to_owned(),
-                    });
-                    runner.push_output(ProcessOutput {
-                        exit: ProcessExit::Exited(ExitCode::const_new::<56>()),
-                        stdout: String::new(),
-                        stderr: String::new(),
-                    });
+                    runner.push_output(ProcessOutput::new(
+                        ProcessExit::Exited(ExitCode::const_new::<28>()),
+                        String::new(),
+                        "Operation timed out Authorization: Bearer sk-stderr-leak".to_owned(),
+                    ));
+                    runner.push_output(ProcessOutput::new(
+                        ProcessExit::Exited(ExitCode::const_new::<28>()),
+                        String::new(),
+                        "   ".to_owned(),
+                    ));
+                    runner.push_output(ProcessOutput::new(
+                        ProcessExit::Exited(ExitCode::const_new::<7>()),
+                        String::new(),
+                        "Failed to connect sk-connect-leak".to_owned(),
+                    ));
+                    runner.push_output(ProcessOutput::new(
+                        ProcessExit::Exited(ExitCode::const_new::<56>()),
+                        String::new(),
+                        String::new(),
+                    ));
                     runner.push_stdout("no-newline-status");
                     runner.push_stdout("body\nnot-a-number sk-stdout-leak");
                     runner.push_stdout("body\n000");
@@ -2835,11 +2834,11 @@ mod tests {
                     spawner.handles.push_back(Ok(MockCurlProcess {
                         polls: VecDeque::from([
                             Ok(None),
-                            Ok(Some(ProcessOutput {
-                                exit: ProcessExit::SUCCESS,
-                                stdout: "{\"id\":\"r1\",\"status\":\"completed\"}\n200".to_owned(),
-                                stderr: String::new(),
-                            })),
+                            Ok(Some(ProcessOutput::new(
+                                ProcessExit::SUCCESS,
+                                "{\"id\":\"r1\",\"status\":\"completed\"}\n200",
+                                String::new(),
+                            ))),
                         ]),
                         killed: Arc::clone(&killed_ok),
                         kill_error: None,
@@ -3701,11 +3700,11 @@ mod tests {
 
         impl SpawnedProcess for CurlCeilingSpyHandle {
             fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
-                Ok(Some(ProcessOutput {
-                    exit: ProcessExit::SUCCESS,
-                    stdout: "{\"ok\":true}\n200".to_owned(),
-                    stderr: String::new(),
-                }))
+                Ok(Some(ProcessOutput::new(
+                    ProcessExit::SUCCESS,
+                    "{\"ok\":true}\n200",
+                    String::new(),
+                )))
             }
 
             fn kill(&mut self) -> Result<(), ProcessError> {
@@ -3738,11 +3737,7 @@ mod tests {
             ) -> Result<ProcessOutput, ProcessError> {
                 self.last_timeout = Some(timeout);
                 self.last_budget_ms = Some(budget_ms);
-                Ok(ProcessOutput {
-                    exit: ProcessExit::SUCCESS,
-                    stdout: "{\"ok\":true}\n200".to_owned(),
-                    stderr: String::new(),
-                })
+                Ok(ProcessOutput::new(ProcessExit::SUCCESS, "{\"ok\":true}\n200", String::new()))
             }
         }
 
@@ -3911,12 +3906,12 @@ mod tests {
                 match self.0.load(std::sync::atomic::Ordering::Acquire) {
                     0 => symbiote_adapter_cli::ProcessStopStatus::StillRunning,
                     1 => symbiote_adapter_cli::ProcessStopStatus::Inconclusive,
-                    _ => symbiote_adapter_cli::ProcessStopStatus::ConfirmedWithOutput(
-                        symbiote_adapter_cli::ProcessOutput {
-                            exit: symbiote_adapter_cli::ProcessExit::Signaled,
-                            stdout: String::new(),
-                            stderr: String::new(),
-                        },
+                    _ => symbiote_adapter_cli::ProcessStopStatus::confirmed_with_output(
+                        symbiote_adapter_cli::ProcessOutput::new(
+                            symbiote_adapter_cli::ProcessExit::Signaled,
+                            String::new(),
+                            String::new(),
+                        ),
                     ),
                 }
             }
@@ -4462,11 +4457,7 @@ mod tests {
             impl ProcessRunner for CustomCancellableRunner {
                 fn run(&mut self, _: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
                     let _ = self.run_calls.fetch_add(1, AtomicOrdering::AcqRel);
-                    Ok(ProcessOutput {
-                        exit: ProcessExit::SUCCESS,
-                        stdout: "{}\n200".to_owned(),
-                        stderr: String::new(),
-                    })
+                    Ok(ProcessOutput::new(ProcessExit::SUCCESS, "{}\n200", String::new()))
                 }
                 fn run_cancellable(
                     &mut self,
@@ -4526,11 +4517,11 @@ mod tests {
             impl ProcessRunner for NonCloneRunner {
                 fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
                     self.calls += 1;
-                    Ok(ProcessOutput {
-                        exit: ProcessExit::SUCCESS,
-                        stdout: "{\"ok\":true}\n200".to_owned(),
-                        stderr: String::new(),
-                    })
+                    Ok(ProcessOutput::new(
+                        ProcessExit::SUCCESS,
+                        "{\"ok\":true}\n200",
+                        String::new(),
+                    ))
                 }
             }
 
@@ -4613,24 +4604,50 @@ mod tests {
                 }
             }
 
+            let confirmed_stopped = {
+                use symbiote_adapter_cli::{
+                    CommandArgs, CommandStdin, FakeProcessRunner, ProgramName,
+                    ThreadedProcessSpawner,
+                };
+                let mut spawner = ThreadedProcessSpawner::new(FakeProcessRunner::new());
+                let dummy = CommandSpec {
+                    program: ProgramName::CURL,
+                    args: CommandArgs::empty(),
+                    stdin: CommandStdin::empty(),
+                    working_dir: None,
+                };
+                let mut done_handle = spawner.spawn(&dummy);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    if let Ok(handle) = done_handle.as_mut() {
+                        let status = handle.poll_stop_status();
+                        if status.is_confirmed() {
+                            break status;
+                        }
+                    }
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            };
+
             let checked = sample_request(Vec::new(), r#"{"ok":true}"#).map(|request| {
                 let proc_handle = ScriptedStopProcess(VecDeque::from([
                     ProcessStopStatus::StillRunning,
                     ProcessStopStatus::Inconclusive,
                     // Nonzero curl exit (e.g. exit 7) is a confirmed stopped process.
-                    ProcessStopStatus::ConfirmedWithOutput(ProcessOutput {
-                        exit: ProcessExit::Exited(ExitCode::const_new::<7>()),
-                        stdout: String::new(),
-                        stderr: "connect failed".to_owned(),
-                    }),
+                    ProcessStopStatus::confirmed_with_output(ProcessOutput::new(
+                        ProcessExit::Exited(ExitCode::const_new::<7>()),
+                        String::new(),
+                        "connect failed",
+                    )),
                     // Already-reaped process (e.g. TimedOut) is confirmed stopped.
-                    ProcessStopStatus::ConfirmedStopped,
+                    confirmed_stopped,
                     // Valid 200 response preserves response interpretation.
-                    ProcessStopStatus::ConfirmedWithOutput(ProcessOutput {
-                        exit: ProcessExit::SUCCESS,
-                        stdout: "{}\n200".to_owned(),
-                        stderr: String::new(),
-                    }),
+                    ProcessStopStatus::confirmed_with_output(ProcessOutput::new(
+                        ProcessExit::SUCCESS,
+                        "{}\n200",
+                        String::new(),
+                    )),
                 ]));
                 let mut transport = CurlHttpTransport::new(ScriptedStopSpawner(Some(proc_handle)));
                 let spawned = transport.spawn_post_json(&request);

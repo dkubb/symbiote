@@ -1074,11 +1074,11 @@ fn stage_cli_response(
             } else {
                 ProcessExit::Signaled
             };
-            shared.0.borrow_mut().runner_mut().push_output(ProcessOutput {
+            shared.0.borrow_mut().runner_mut().push_output(ProcessOutput::new(
                 exit,
-                stdout: String::new(),
-                stderr: "cli crashed".to_owned(),
-            });
+                String::new(),
+                "cli crashed",
+            ));
         }
         2 => {
             let err = if rng.chance_percent(50) {

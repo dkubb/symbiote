@@ -998,15 +998,15 @@ impl ProcessRunner for DiamondParallelScenarioRunner {
         if let Ok(mut guard) = self.calls.lock() {
             guard.push(label.to_owned());
         }
-        Ok(ProcessOutput {
-            exit: ProcessExit::SUCCESS,
-            stdout: json!({
+        Ok(ProcessOutput::new(
+            ProcessExit::SUCCESS,
+            json!({
                 "status": "SUCCESS",
                 "structured_output": { "outcome": 1, "context_delta": [label] }
             })
             .to_string(),
-            stderr: String::new(),
-        })
+            String::new(),
+        ))
     }
 }
 
@@ -1309,11 +1309,7 @@ impl ProcessRunner for CountingScenarioRunner {
         if let Ok(mut guard) = self.calls.lock() {
             *guard += 1;
         }
-        Ok(ProcessOutput {
-            exit: ProcessExit::SUCCESS,
-            stdout: self.output.clone(),
-            stderr: String::new(),
-        })
+        Ok(ProcessOutput::new(ProcessExit::SUCCESS, self.output.clone(), String::new()))
     }
 }
 
@@ -1486,7 +1482,7 @@ impl ProcessRunner for ChildScopeSpliceRunner {
             }
             agy_success_stdout("child-done")
         };
-        Ok(ProcessOutput { exit: ProcessExit::SUCCESS, stdout, stderr: String::new() })
+        Ok(ProcessOutput::new(ProcessExit::SUCCESS, stdout, String::new()))
     }
 }
 
@@ -1811,11 +1807,11 @@ fn app_15_run_plan_progress_ndjson_surfaces_job_failed_diagnostics() {
 
         // 1. Non-zero exit code surfaces failure_class=process_exit and exit_code=2 without echoing raw stderr.
         let mut exit_runner = FakeProcessRunner::new();
-        exit_runner.push_output(ProcessOutput {
-            exit: ProcessExit::Exited(symbiote_adapter_cli::ExitCode::const_new::<2>()),
-            stdout: String::new(),
-            stderr: "unknown flag --bad\nTOKEN=stderr-secret".to_owned(),
-        });
+        exit_runner.push_output(ProcessOutput::new(
+            ProcessExit::Exited(symbiote_adapter_cli::ExitCode::const_new::<2>()),
+            String::new(),
+            "unknown flag --bad\nTOKEN=stderr-secret".to_owned(),
+        ));
         let exit_failed = run_failed_plan_job_ndjson(&opts, exit_runner)?;
         assert_eq!(exit_failed["reason"], "capability_error");
         assert_eq!(exit_failed["failure_class"], "process_exit");
@@ -2250,11 +2246,11 @@ impl ProcessRunner for TaskCountingRunner {
         {
             let _ = barrier.wait();
         }
-        Ok(ProcessOutput {
-            exit: ProcessExit::SUCCESS,
-            stdout: agy_success_stdout(&format!("done-{task_name}")),
-            stderr: String::new(),
-        })
+        Ok(ProcessOutput::new(
+            ProcessExit::SUCCESS,
+            agy_success_stdout(&format!("done-{task_name}")),
+            String::new(),
+        ))
     }
 }
 

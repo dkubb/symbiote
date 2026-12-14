@@ -1019,7 +1019,8 @@ impl UnconfirmedCliStop {
     ) -> Option<(WorkerReport<String>, CliFailureDiagnostic)> {
         let handle = self.handle.0.as_mut()?;
         match handle.poll_stop_status() {
-            ProcessStopStatus::ConfirmedStopped | ProcessStopStatus::ConfirmedWithOutput(_) => {
+            ProcessStopStatus::ConfirmedStopped(_)
+            | ProcessStopStatus::ConfirmedWithOutput { .. } => {
                 let diag = self.diagnostic.clone();
                 let report = WorkerReport::Failed { job: job_id, reason: diag.reason() };
                 Some((report, diag))
@@ -1585,7 +1586,7 @@ impl<H: SpawnedProcess> LiveProcess<H> {
         }
 
         match self.handle.poll_stop_status() {
-            ProcessStopStatus::ConfirmedWithOutput(output) => {
+            ProcessStopStatus::ConfirmedWithOutput { output, .. } => {
                 return Some(Self::complete_after_confirmed_exit(
                     job_id,
                     provider,
@@ -1596,7 +1597,7 @@ impl<H: SpawnedProcess> LiveProcess<H> {
                     self.deadline_epoch_ms,
                 ));
             }
-            ProcessStopStatus::ConfirmedStopped => {
+            ProcessStopStatus::ConfirmedStopped(_) => {
                 return Some(Self::complete_after_confirmed_stop(
                     job_id,
                     reason,
@@ -1627,7 +1628,7 @@ impl<H: SpawnedProcess> LiveProcess<H> {
         };
 
         match self.handle.poll_stop_status() {
-            ProcessStopStatus::ConfirmedWithOutput(output) => {
+            ProcessStopStatus::ConfirmedWithOutput { output, .. } => {
                 Some(Self::complete_after_confirmed_exit(
                     job_id,
                     provider,
@@ -1638,7 +1639,7 @@ impl<H: SpawnedProcess> LiveProcess<H> {
                     self.deadline_epoch_ms,
                 ))
             }
-            ProcessStopStatus::ConfirmedStopped => Some(Self::complete_after_confirmed_stop(
+            ProcessStopStatus::ConfirmedStopped(_) => Some(Self::complete_after_confirmed_stop(
                 job_id,
                 reason,
                 clock,
@@ -2610,11 +2611,11 @@ mod tests {
                     detail: "missing".to_owned(),
                 });
                 // Job 2: non-zero exit -> CapabilityError.
-                runner.push_output(ProcessOutput {
-                    exit: ProcessExit::Exited(ExitCode::const_new::<1>()),
-                    stdout: String::new(),
-                    stderr: "failed".to_owned(),
-                });
+                runner.push_output(ProcessOutput::new(
+                    ProcessExit::Exited(ExitCode::const_new::<1>()),
+                    String::new(),
+                    "failed".to_owned(),
+                ));
                 // Job 3: provider-reported error in JSONL -> CapabilityError.
                 runner.push_stdout(r#"{"type":"error","message":"quota exceeded"}"#);
                 // Job 4: empty stdout -> ValidationRejected.
@@ -2689,17 +2690,17 @@ mod tests {
             fn records_detailed_diagnostics_for_exit_gateway_prompt_limit_and_eviction() {
                 let mut runner = FakeProcessRunner::new();
                 // Job 1: signaled exit with empty stderr falls back to stdout excerpt.
-                runner.push_output(ProcessOutput {
-                    exit: ProcessExit::Signaled,
-                    stdout: "  killed\nby\tsignal  ".to_owned(),
-                    stderr: "   ".to_owned(),
-                });
+                runner.push_output(ProcessOutput::new(
+                    ProcessExit::Signaled,
+                    "  killed\nby\tsignal  ".to_owned(),
+                    "   ".to_owned(),
+                ));
                 // Job 2: non-zero exit with empty stdout and stderr uses exit display.
-                runner.push_output(ProcessOutput {
-                    exit: ProcessExit::Exited(ExitCode::const_new::<42>()),
-                    stdout: String::new(),
-                    stderr: String::new(),
-                });
+                runner.push_output(ProcessOutput::new(
+                    ProcessExit::Exited(ExitCode::const_new::<42>()),
+                    String::new(),
+                    String::new(),
+                ));
                 // Job 3: malformed JSON receipt.
                 runner.push_stdout("{not-json");
                 // Job 4: missing assistant text.
@@ -3286,12 +3287,11 @@ mod tests {
                     fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
                         self.invocations += 1;
                         let _ = self.clock.advance_millis(self.advance_on_run_ms);
-                        Ok(ProcessOutput {
-                            exit: ProcessExit::SUCCESS,
-                            stdout: r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"late\"]}"}"#
-                                .to_owned(),
-                            stderr: String::new(),
-                        })
+                        Ok(ProcessOutput::new(
+                            ProcessExit::SUCCESS,
+                            r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"late\"]}"}"#,
+                            String::new(),
+                        ))
                     }
 
                     fn run_with_budget(
@@ -3377,13 +3377,13 @@ mod tests {
                     let _ = rx.recv();
                 }
                 let tag = if spec.stdin.contains("CapabilityId: 1") { "job-1" } else { "job-2" };
-                Ok(ProcessOutput {
-                    exit: ProcessExit::SUCCESS,
-                    stdout: format!(
+                Ok(ProcessOutput::new(
+                    ProcessExit::SUCCESS,
+                    format!(
                         "{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"{{\\\"outcome\\\":1,\\\"context_delta\\\":[\\\"{tag}\\\"]}}\"}}}}"
                     ),
-                    stderr: String::new(),
-                })
+                    String::new(),
+                ))
             }
         }
 
@@ -3516,12 +3516,11 @@ mod tests {
             let killed_1 = Arc::new(std::sync::atomic::AtomicBool::new(false));
             spawner.next.push_back(Ok(ScriptedHandle::new(None, Arc::clone(&killed_1))));
             spawner.next.push_back(Ok(ScriptedHandle::new(
-                Some(Ok(ProcessOutput {
-                    exit: ProcessExit::SUCCESS,
-                    stdout: r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"second-first\"]}"}"#
-                        .to_owned(),
-                    stderr: String::new(),
-                })),
+                Some(Ok(ProcessOutput::new(
+                    ProcessExit::SUCCESS,
+                    r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"second-first\"]}"}"#,
+                    String::new(),
+                ))),
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
             )));
 
@@ -3872,12 +3871,11 @@ mod tests {
             let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let mut spawner = ScriptedSpawner::default();
             spawner.next.push_back(Ok(ScriptedHandle {
-                ready: Some(Ok(ProcessOutput {
-                    exit: ProcessExit::SUCCESS,
-                    stdout: r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"natural\"]}"}"#
-                        .to_owned(),
-                    stderr: String::new(),
-                })),
+                ready: Some(Ok(ProcessOutput::new(
+                    ProcessExit::SUCCESS,
+                    r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"natural\"]}"}"#,
+                    String::new(),
+                ))),
                 killed: Arc::clone(&killed),
                 kill_results: VecDeque::from([
                     Err(ProcessError::IoFailed("EPERM".to_owned())),
@@ -4036,12 +4034,11 @@ mod tests {
             let handle = PollErrorThenLateSuccessHandle {
                 polls: VecDeque::from([
                     Err(ProcessError::IoFailed("stream exceeded byte limit".to_owned())),
-                    Ok(Some(ProcessOutput {
-                        exit: ProcessExit::SUCCESS,
-                        stdout: r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"late\"]}"}"#
-                            .to_owned(),
-                        stderr: String::new(),
-                    })),
+                    Ok(Some(ProcessOutput::new(
+                        ProcessExit::SUCCESS,
+                        r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"late\"]}"}"#,
+                        String::new(),
+                    ))),
                 ]),
             };
             let mut port = ConcurrentCliWorkerPort::new(
@@ -4105,12 +4102,11 @@ mod tests {
             let handle_late = ScriptedPollFailureHandle {
                 polls: VecDeque::from([
                     Err(ProcessError::IoFailed("stream exceeded byte limit".to_owned())),
-                    Ok(Some(ProcessOutput {
-                        exit: ProcessExit::SUCCESS,
-                        stdout: r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"late\"]}"}"#
-                            .to_owned(),
-                        stderr: String::new(),
-                    })),
+                    Ok(Some(ProcessOutput::new(
+                        ProcessExit::SUCCESS,
+                        r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"late\"]}"}"#,
+                        String::new(),
+                    ))),
                 ]),
                 kills: VecDeque::from([
                     Err(ProcessError::IoFailed("EPERM".to_owned())),
@@ -4195,12 +4191,11 @@ mod tests {
                             *guard = Some(path);
                         }
                     }
-                    Ok(ProcessOutput {
-                        exit: ProcessExit::SUCCESS,
-                        stdout: r#"{"outcome":1,"context_delta":["schema-ok"],"expansion":null}"#
-                            .to_owned(),
-                        stderr: String::new(),
-                    })
+                    Ok(ProcessOutput::new(
+                        ProcessExit::SUCCESS,
+                        r#"{"outcome":1,"context_delta":["schema-ok"],"expansion":null}"#,
+                        String::new(),
+                    ))
                 }
             }
 
@@ -4246,13 +4241,11 @@ mod tests {
             impl SpawnedProcess for HoldingHandle {
                 fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
                     if self.ready.load(std::sync::atomic::Ordering::Acquire) {
-                        Ok(Some(ProcessOutput {
-                            exit: ProcessExit::SUCCESS,
-                            stdout:
-                                r#"{"outcome":1,"context_delta":["conc-schema"],"expansion":null}"#
-                                    .to_owned(),
-                            stderr: String::new(),
-                        }))
+                        Ok(Some(ProcessOutput::new(
+                            ProcessExit::SUCCESS,
+                            r#"{"outcome":1,"context_delta":["conc-schema"],"expansion":null}"#,
+                            String::new(),
+                        )))
                     } else {
                         Ok(None)
                     }
@@ -4730,11 +4723,7 @@ mod tests {
                         self.existed_at_end
                             .store(path.is_file(), std::sync::atomic::Ordering::Release);
                     }
-                    Ok(ProcessOutput {
-                        exit: ProcessExit::SUCCESS,
-                        stdout: String::new(),
-                        stderr: String::new(),
-                    })
+                    Ok(ProcessOutput::new(ProcessExit::SUCCESS, String::new(), String::new()))
                 }
             }
 
@@ -5228,7 +5217,9 @@ mod tests {
             // UnconfirmedStop recognizes ConfirmedStopped, emits TimedOut, and frees capacity.
             assert_eq!(clock.advance_millis(2_500), MonotonicInstant::from_millis(2_500));
             if let Ok(mut guard) = status.lock() {
-                *guard = ProcessStopStatus::ConfirmedStopped;
+                *guard = ProcessStopStatus::ConfirmedStopped(
+                    crate::runner::ConfirmedTermination::from_reaped_group(),
+                );
             }
             assert_eq!(
                 port.poll_report(),
@@ -5257,11 +5248,11 @@ mod tests {
                 fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
                     let _ = self.clock.advance_millis(self.advance_ms);
                     if self.return_output {
-                        Ok(Some(ProcessOutput {
-                            exit: ProcessExit::SUCCESS,
-                            stdout: r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"late\"]}"}"#.to_owned(),
-                            stderr: String::new(),
-                        }))
+                        Ok(Some(ProcessOutput::new(
+                            ProcessExit::SUCCESS,
+                            r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"late\"]}"}"#,
+                            String::new(),
+                        )))
                     } else {
                         Ok(None)
                     }
@@ -5449,12 +5440,11 @@ mod tests {
                 fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
                     let _ = self.clock.advance_millis(self.spawn_lag_ms);
                     Ok(SlowSpawnHandle {
-                        output: Some(ProcessOutput {
-                            exit: ProcessExit::SUCCESS,
-                            stdout: r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"late\"]}"}"#
-                                .to_owned(),
-                            stderr: String::new(),
-                        }),
+                        output: Some(ProcessOutput::new(
+                            ProcessExit::SUCCESS,
+                            r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"late\"]}"}"#,
+                            String::new(),
+                        )),
                         killed: false,
                     })
                 }
@@ -5536,11 +5526,11 @@ mod tests {
             impl SpawnedProcess for CountingRefuseStopHandle {
                 fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
                     if self.released.load(std::sync::atomic::Ordering::Acquire) {
-                        Ok(Some(ProcessOutput {
-                            exit: ProcessExit::Signaled,
-                            stdout: String::new(),
-                            stderr: String::new(),
-                        }))
+                        Ok(Some(ProcessOutput::new(
+                            ProcessExit::Signaled,
+                            String::new(),
+                            String::new(),
+                        )))
                     } else {
                         Ok(None)
                     }
@@ -5719,12 +5709,11 @@ mod tests {
                             file_schema,
                         });
                     }
-                    Ok(ProcessOutput {
-                        exit: ProcessExit::SUCCESS,
-                        stdout: r#"{"outcome":1,"context_delta":["codex-ok"],"expansion":null}"#
-                            .to_owned(),
-                        stderr: String::new(),
-                    })
+                    Ok(ProcessOutput::new(
+                        ProcessExit::SUCCESS,
+                        r#"{"outcome":1,"context_delta":["codex-ok"],"expansion":null}"#,
+                        String::new(),
+                    ))
                 }
             }
 
@@ -5851,16 +5840,16 @@ mod tests {
             let timeout = CliTimeoutSecs::const_new::<2>();
             let clock = Arc::new(ManualClock::new());
             let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let ready_output = ProcessOutput {
-                exit: ProcessExit::SUCCESS,
-                stdout: serde_json::json!({
+            let ready_output = ProcessOutput::new(
+                ProcessExit::SUCCESS,
+                serde_json::json!({
                     "status": "SUCCESS",
                     "conversation_id": "conv-late",
                     "structured_output": { "outcome": 1, "context_delta": ["late"] }
                 })
                 .to_string(),
-                stderr: String::new(),
-            };
+                String::new(),
+            );
             let mut spawner = ScriptedSpawner::default();
             spawner
                 .next
@@ -5917,16 +5906,16 @@ mod tests {
                         let _ = entered_tx.send(());
                         let _ = release_rx.recv();
                     }
-                    Ok(ProcessOutput {
-                        exit: ProcessExit::SUCCESS,
-                        stdout: serde_json::json!({
+                    Ok(ProcessOutput::new(
+                        ProcessExit::SUCCESS,
+                        serde_json::json!({
                             "status": "SUCCESS",
                             "conversation_id": "conv-nonblocking",
                             "structured_output": { "outcome": 1, "context_delta": ["done"] }
                         })
                         .to_string(),
-                        stderr: String::new(),
-                    })
+                        String::new(),
+                    ))
                 }
             }
 
@@ -6013,7 +6002,9 @@ mod tests {
                 match self.0.load(std::sync::atomic::Ordering::Acquire) {
                     0 => crate::runner::ProcessStopStatus::StillRunning,
                     1 => crate::runner::ProcessStopStatus::Inconclusive,
-                    _ => crate::runner::ProcessStopStatus::ConfirmedStopped,
+                    _ => crate::runner::ProcessStopStatus::ConfirmedStopped(
+                        crate::runner::ConfirmedTermination::from_reaped_group(),
+                    ),
                 }
             }
         }
@@ -6454,16 +6445,16 @@ mod tests {
 
             use symbiote_runtime::EpochMillis;
 
-            let valid_output = ProcessOutput {
-                exit: ProcessExit::SUCCESS,
-                stdout: serde_json::json!({
+            let valid_output = ProcessOutput::new(
+                ProcessExit::SUCCESS,
+                serde_json::json!({
                     "status": "SUCCESS",
                     "conversation_id": "conv-durable",
                     "structured_output": { "outcome": 1, "context_delta": ["late"] }
                 })
                 .to_string(),
-                stderr: String::new(),
-            };
+                String::new(),
+            );
 
             // Case 1 (Pass 41 table): durable=1000, dispatch mono=800 then epoch=800,
             // poll mono=950 then epoch=1050 -> MUST reject as TimedOut even though mono < 1000.
@@ -6753,7 +6744,7 @@ mod tests {
                 fn poll_stop_status(&mut self) -> ProcessStopStatus {
                     self.output.take().map_or(
                         ProcessStopStatus::StillRunning,
-                        ProcessStopStatus::ConfirmedWithOutput,
+                        ProcessStopStatus::confirmed_with_output,
                     )
                 }
             }
@@ -6772,11 +6763,11 @@ mod tests {
             let mut port = ConcurrentCliWorkerPort::with_clock(
                 CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<1>()),
                 LateExitOnStopSpawner(Some(LateExitOnStopHandle {
-                    output: Some(ProcessOutput {
-                        exit: ProcessExit::SUCCESS,
-                        stdout: r#"{"status":"SUCCESS","conversation_id":"c1","structured_output":{"outcome":1,"context_delta":[]}}"#.to_owned(),
-                        stderr: String::new(),
-                    }),
+                    output: Some(ProcessOutput::new(
+                        ProcessExit::SUCCESS,
+                        r#"{"status":"SUCCESS","conversation_id":"c1","structured_output":{"outcome":1,"context_delta":[]}}"#,
+                        String::new(),
+                    )),
                 })),
                 Arc::clone(&clock),
                 Vec::new(),
@@ -7129,11 +7120,11 @@ mod proptests {
             fn nonzero_exit_always_maps_to_capability_error(raw_code in 1u8..=255) {
                 let code = ExitCode::new(raw_code);
                 let mut runner = FakeProcessRunner::new();
-                runner.push_output(ProcessOutput {
-                    exit: ProcessExit::Exited(code),
-                    stdout: r#"{"outcome":1,"context_delta":[]}"#.to_owned(),
-                    stderr: "nonzero".to_owned(),
-                });
+                runner.push_output(ProcessOutput::new(
+                    ProcessExit::Exited(code),
+                    r#"{"outcome":1,"context_delta":[]}"#,
+                    "nonzero",
+                ));
                 let mut port = CliWorkerPort::new(CliProviderConfig::agy(), runner, Vec::new());
                 let job_id = JobId::const_new::<2>();
                 let job = DispatchedJob {
@@ -7441,7 +7432,9 @@ mod proptests {
                 match self.0.load(Ordering::Acquire) {
                     0 => ProcessStopStatus::StillRunning,
                     1 => ProcessStopStatus::Inconclusive,
-                    _ => ProcessStopStatus::ConfirmedStopped,
+                    _ => ProcessStopStatus::ConfirmedStopped(
+                        crate::runner::ConfirmedTermination::from_reaped_group(),
+                    ),
                 }
             }
         }

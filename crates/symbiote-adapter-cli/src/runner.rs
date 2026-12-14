@@ -836,7 +836,232 @@ pub struct CommandSpec {
     pub working_dir: Option<WorkingDir>,
 }
 
-/// Captured termination status and UTF-8 output streams from a completed child process.
+/// Closed classification recording how child process standard input completed.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StdinDeliveryState {
+    /// No standard input payload was configured for the child process.
+    #[verin(wire = "not_provided")]
+    NotProvided,
+    /// All configured standard input bytes were written and the pipe closed cleanly.
+    #[verin(wire = "delivered")]
+    Delivered,
+    /// Child process closed its standard input pipe early (`BrokenPipe`) before
+    /// reading every byte while still completing with an exit outcome.
+    #[verin(wire = "child_exited_early")]
+    ChildExitedEarly,
+}
+
+impl Default for StdinDeliveryState {
+    #[inline]
+    fn default() -> Self {
+        Self::NotProvided
+    }
+}
+
+/// Closed classification of the mechanical proof basis that confirmed a child
+/// process and its managed process group are no longer running.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TerminationProofBasis {
+    /// Direct child leader was reaped while process-group inspection confirmed
+    /// zero live members remained.
+    #[verin(wire = "leader_and_group_reaped")]
+    LeaderAndGroupReaped,
+    /// Direct child leader was reaped under restricted process visibility and
+    /// a post-reap absence probe confirmed the process group is gone.
+    #[verin(wire = "leader_reaped_group_absent")]
+    LeaderReapedGroupAbsent,
+    /// Background worker thread exited with no retained unconfirmed child handle.
+    #[verin(wire = "threaded_worker_exited")]
+    ThreadedWorkerExited,
+    /// A [`SpawnedProcess`] handle returned completed [`ProcessOutput`] via
+    /// [`SpawnedProcess::try_wait`].
+    #[verin(wire = "output_reaped")]
+    OutputReaped,
+}
+
+verin::verus! {
+    impl StdinDeliveryState {
+        /// Spec predicate for [`Self::is_complete`].
+        pub open spec fn spec_is_complete(self) -> bool {
+            self == StdinDeliveryState::NotProvided || self == StdinDeliveryState::Delivered
+        }
+
+        /// Spec predicate for [`Self::was_interrupted_by_early_exit`].
+        pub open spec fn spec_was_interrupted_by_early_exit(self) -> bool {
+            self == StdinDeliveryState::ChildExitedEarly
+        }
+
+        /// Spec predicate for [`Self::had_payload`].
+        pub open spec fn spec_had_payload(self) -> bool {
+            self != StdinDeliveryState::NotProvided
+        }
+
+        /// Return `true` when standard input either had no payload or finished
+        /// writing without hitting an early-exit broken pipe.
+        #[inline]
+        #[must_use]
+        pub const fn is_complete(self) -> (out: bool)
+            ensures
+                out == self.spec_is_complete(),
+        {
+            matches!(self, Self::NotProvided | Self::Delivered)
+        }
+
+        /// Return `true` if and only if the child exited early before reading
+        /// all standard input bytes (`BrokenPipe`).
+        #[inline]
+        #[must_use]
+        pub const fn was_interrupted_by_early_exit(self) -> (out: bool)
+            ensures
+                out == self.spec_was_interrupted_by_early_exit(),
+        {
+            matches!(self, Self::ChildExitedEarly)
+        }
+
+        /// Return `true` when non-empty standard input bytes were provided.
+        #[inline]
+        #[must_use]
+        pub const fn had_payload(self) -> (out: bool)
+            ensures
+                out == self.spec_had_payload(),
+        {
+            !matches!(self, Self::NotProvided)
+        }
+    }
+
+    /// Formal proof that [`StdinDeliveryState::is_complete`] and
+    /// [`StdinDeliveryState::was_interrupted_by_early_exit`] partition all
+    /// states cleanly and that early exit implies a payload was provided.
+    pub proof fn lemma_stdin_delivery_partition(state: StdinDeliveryState)
+        ensures
+            state.spec_is_complete() != state.spec_was_interrupted_by_early_exit(),
+            state.spec_was_interrupted_by_early_exit() ==> state.spec_had_payload(),
+    {
+    }
+
+    impl TerminationProofBasis {
+        /// Spec predicate for [`Self::is_os_group_proof`].
+        pub open spec fn spec_is_os_group_proof(self) -> bool {
+            self == TerminationProofBasis::LeaderAndGroupReaped
+                || self == TerminationProofBasis::LeaderReapedGroupAbsent
+        }
+
+        /// Return `true` when termination was proved at the OS process-group
+        /// boundary rather than only via a threaded or synthetic wrapper.
+        #[inline]
+        #[must_use]
+        pub const fn is_os_group_proof(self) -> (out: bool)
+            ensures
+                out == self.spec_is_os_group_proof(),
+        {
+            matches!(self, Self::LeaderAndGroupReaped | Self::LeaderReapedGroupAbsent)
+        }
+    }
+
+    /// Sealed witness proving a child process and its managed process group
+    /// reached confirmed termination.
+    ///
+    /// Fields are private and constructors are crate-sealed so no caller can
+    /// fabricate a confirmed stop outcome without executing a verified reap or
+    /// termination-confirmation path.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct ConfirmedTermination {
+        basis: TerminationProofBasis,
+    }
+
+    impl ConfirmedTermination {
+        /// Spec accessor for the proof basis recorded inside this witness.
+        pub closed spec fn spec_basis(self) -> TerminationProofBasis {
+            self.basis
+        }
+
+        /// Mint a witness after both process-group stop confirmation and leader
+        /// reaping succeeded.
+        #[inline]
+        #[must_use]
+        pub(crate) const fn from_reaped_group() -> (out: Self)
+            ensures
+                out.spec_basis() == TerminationProofBasis::LeaderAndGroupReaped,
+                out.spec_basis().spec_is_os_group_proof(),
+        {
+            Self { basis: TerminationProofBasis::LeaderAndGroupReaped }
+        }
+
+        /// Mint a witness after leader reaping and post-reap group-absence
+        /// confirmation succeeded under restricted process visibility.
+        #[inline]
+        #[must_use]
+        pub(crate) const fn from_reaped_group_absent() -> (out: Self)
+            ensures
+                out.spec_basis() == TerminationProofBasis::LeaderReapedGroupAbsent,
+                out.spec_basis().spec_is_os_group_proof(),
+        {
+            Self { basis: TerminationProofBasis::LeaderReapedGroupAbsent }
+        }
+
+        /// Mint a witness after a background worker thread exited cleanly with
+        /// no retained unconfirmed stop handle.
+        #[inline]
+        #[must_use]
+        pub(crate) const fn from_threaded_worker_exit() -> (out: Self)
+            ensures
+                out.spec_basis() == TerminationProofBasis::ThreadedWorkerExited,
+                !out.spec_basis().spec_is_os_group_proof(),
+        {
+            Self { basis: TerminationProofBasis::ThreadedWorkerExited }
+        }
+
+        /// Mint a witness when a [`SpawnedProcess`] handle returned completed
+        /// [`ProcessOutput`] from [`SpawnedProcess::try_wait`].
+        #[inline]
+        #[must_use]
+        pub(crate) const fn from_output_reaped() -> (out: Self)
+            ensures
+                out.spec_basis() == TerminationProofBasis::OutputReaped,
+                !out.spec_basis().spec_is_os_group_proof(),
+        {
+            Self { basis: TerminationProofBasis::OutputReaped }
+        }
+
+        /// Return the mechanical [`TerminationProofBasis`] that minted this witness.
+        #[inline]
+        #[must_use]
+        pub const fn basis(self) -> (out: TerminationProofBasis)
+            ensures
+                out == self.spec_basis(),
+        {
+            self.basis
+        }
+
+        /// Return `true` when this witness was minted by an OS process-group
+        /// reaping or post-reap absence proof.
+        #[inline]
+        #[must_use]
+        pub const fn is_os_group_confirmed(self) -> (out: bool)
+            ensures
+                out == self.spec_basis().spec_is_os_group_proof(),
+        {
+            self.basis.is_os_group_proof()
+        }
+    }
+
+    /// Formal proof that both OS reaping proof bases are classified as
+    /// OS-group-confirmed while threaded and synthetic output bases are not.
+    pub proof fn lemma_os_group_witnesses_are_confirmed()
+        ensures
+            TerminationProofBasis::LeaderAndGroupReaped.spec_is_os_group_proof(),
+            TerminationProofBasis::LeaderReapedGroupAbsent.spec_is_os_group_proof(),
+            !TerminationProofBasis::ThreadedWorkerExited.spec_is_os_group_proof(),
+            !TerminationProofBasis::OutputReaped.spec_is_os_group_proof(),
+    {
+    }
+}
+
+/// Captured termination status, stdin delivery classification, and UTF-8 output
+/// streams from a completed child process.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessOutput {
     /// Structured process exit outcome (bounded [`ExitCode`] or signal termination).
@@ -845,6 +1070,30 @@ pub struct ProcessOutput {
     pub stdout: String,
     /// Captured standard error decoded lossily to UTF-8.
     pub stderr: String,
+    /// Closed classification recording how standard input bytes completed.
+    pub stdin_delivery: StdinDeliveryState,
+}
+
+impl ProcessOutput {
+    /// Construct a [`ProcessOutput`] with [`StdinDeliveryState::NotProvided`].
+    #[inline]
+    #[must_use]
+    pub fn new(exit: ProcessExit, stdout: impl Into<String>, stderr: impl Into<String>) -> Self {
+        Self {
+            exit,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+            stdin_delivery: StdinDeliveryState::NotProvided,
+        }
+    }
+
+    /// Override the recorded [`StdinDeliveryState`] on this [`ProcessOutput`].
+    #[inline]
+    #[must_use]
+    pub const fn with_stdin_delivery(mut self, stdin_delivery: StdinDeliveryState) -> Self {
+        self.stdin_delivery = stdin_delivery;
+        self
+    }
 }
 
 /// Typed error returned when [`ProcessRunner::run`] cannot complete an invocation.
@@ -941,21 +1190,13 @@ trait OrphanStopHandle: Send {
 
 impl OrphanStopHandle for BoxedSpawnedProcess {
     fn try_confirm_stopped(&mut self) -> bool {
-        self.kill().is_ok()
-            || matches!(
-                self.poll_stop_status(),
-                ProcessStopStatus::ConfirmedStopped | ProcessStopStatus::ConfirmedWithOutput(_)
-            )
+        self.kill().is_ok() || self.poll_stop_status().is_confirmed()
     }
 }
 
 impl<C: ManagedChild + Send> OrphanStopHandle for ManagedProcess<C, SystemClock> {
     fn try_confirm_stopped(&mut self) -> bool {
-        self.kill().is_ok()
-            || matches!(
-                self.poll_stop_status(),
-                ProcessStopStatus::ConfirmedStopped | ProcessStopStatus::ConfirmedWithOutput(_)
-            )
+        self.kill().is_ok() || self.poll_stop_status().is_confirmed()
     }
 }
 
@@ -1225,15 +1466,66 @@ pub trait ProcessRunner {
 /// Non-destructive termination confirmation status reported by [`SpawnedProcess::poll_stop_status`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcessStopStatus {
-    /// Execution is confirmed terminated and reaped with captured output.
-    ConfirmedWithOutput(ProcessOutput),
+    /// Execution is confirmed terminated and reaped with captured output and
+    /// its sealed [`ConfirmedTermination`] witness.
+    ConfirmedWithOutput {
+        /// Captured child process output.
+        output: ProcessOutput,
+        /// Sealed proof witness confirming termination completed.
+        termination: ConfirmedTermination,
+    },
     /// Execution is confirmed terminated and reaped without usable output
-    /// (for example, already terminated by timeout or cancellation).
-    ConfirmedStopped,
+    /// (for example, already terminated by timeout or cancellation), carrying
+    /// its sealed [`ConfirmedTermination`] witness.
+    ConfirmedStopped(ConfirmedTermination),
     /// Execution is still running.
     StillRunning,
     /// Termination state could not be confirmed; callers must retain capacity conservatively.
     Inconclusive,
+}
+
+impl ProcessStopStatus {
+    /// Construct [`Self::ConfirmedWithOutput`] carrying a witness minted from a
+    /// completed [`ProcessOutput`].
+    #[inline]
+    #[must_use]
+    pub const fn confirmed_with_output(output: ProcessOutput) -> Self {
+        Self::ConfirmedWithOutput {
+            output,
+            termination: ConfirmedTermination::from_output_reaped(),
+        }
+    }
+
+    /// Return `true` when termination has been confirmed with a sealed
+    /// [`ConfirmedTermination`] witness.
+    #[inline]
+    #[must_use]
+    pub const fn is_confirmed(&self) -> bool {
+        matches!(self, Self::ConfirmedWithOutput { .. } | Self::ConfirmedStopped(_))
+    }
+
+    /// Return the sealed [`ConfirmedTermination`] witness when termination is
+    /// confirmed, or `None` while still running or inconclusive.
+    #[inline]
+    #[must_use]
+    pub const fn termination(&self) -> Option<ConfirmedTermination> {
+        match self {
+            Self::ConfirmedWithOutput { termination, .. } | Self::ConfirmedStopped(termination) => {
+                Some(*termination)
+            }
+            Self::StillRunning | Self::Inconclusive => None,
+        }
+    }
+
+    /// Consume this status and return its captured [`ProcessOutput`], if any.
+    #[inline]
+    #[must_use]
+    pub fn into_output(self) -> Option<ProcessOutput> {
+        match self {
+            Self::ConfirmedWithOutput { output, .. } => Some(output),
+            Self::ConfirmedStopped(_) | Self::StillRunning | Self::Inconclusive => None,
+        }
+    }
 }
 
 /// Injectable handle to a running child process supporting non-blocking
@@ -1269,7 +1561,7 @@ pub trait SpawnedProcess: Send {
     #[must_use]
     fn poll_stop_status(&mut self) -> ProcessStopStatus {
         match self.try_wait() {
-            Ok(Some(output)) => ProcessStopStatus::ConfirmedWithOutput(output),
+            Ok(Some(output)) => ProcessStopStatus::confirmed_with_output(output),
             Ok(None) => ProcessStopStatus::StillRunning,
             Err(_) => ProcessStopStatus::Inconclusive,
         }
@@ -1960,26 +2252,6 @@ enum StreamSlot<T> {
     Ready(io::Result<T>),
 }
 
-fn poll_stream_slot<T>(
-    slot: &mut Option<StreamSlot<T>>,
-    stream_name: &str,
-) -> Result<bool, ProcessError> {
-    match slot {
-        None | Some(StreamSlot::Ready(_)) => Ok(true),
-        Some(StreamSlot::Pending(rx)) => match rx.try_recv() {
-            Ok(result) => {
-                *slot = Some(StreamSlot::Ready(result));
-                Ok(true)
-            }
-            Err(TryRecvError::Empty) => Ok(false),
-            Err(TryRecvError::Disconnected) => {
-                *slot = None;
-                Err(ProcessError::IoFailed(format!("{stream_name} stream thread disconnected")))
-            }
-        },
-    }
-}
-
 struct OutputStreamSlot {
     rx: Option<mpsc::Receiver<StreamChunk>>,
     bytes: Vec<u8>,
@@ -2040,9 +2312,8 @@ impl OutputStreamSlot {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StdinPoll {
-    Complete,
     Pending,
-    BrokenPipe,
+    Resolved(StdinDeliveryState),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2053,7 +2324,7 @@ struct StreamPollStatus {
 
 impl StreamPollStatus {
     const fn all_ready(self) -> bool {
-        !matches!(self.stdin, StdinPoll::Pending) && self.outputs_ready
+        matches!(self.stdin, StdinPoll::Resolved(_)) && self.outputs_ready
     }
 }
 
@@ -2071,17 +2342,37 @@ impl StreamSlots {
     }
 
     fn poll_all(&mut self) -> Result<StreamPollStatus, ProcessError> {
-        let stdin_ready = poll_stream_slot(&mut self.stdin, "stdin")?;
-        let stdin = if !stdin_ready {
-            StdinPoll::Pending
-        } else if let Some(StreamSlot::Ready(Err(err))) = &self.stdin {
-            if err.kind() == io::ErrorKind::BrokenPipe {
-                StdinPoll::BrokenPipe
-            } else {
+        let stdin = match &mut self.stdin {
+            None => StdinPoll::Resolved(StdinDeliveryState::NotProvided),
+            Some(StreamSlot::Ready(Ok(()))) => StdinPoll::Resolved(StdinDeliveryState::Delivered),
+            Some(StreamSlot::Ready(Err(err))) if err.kind() == io::ErrorKind::BrokenPipe => {
+                StdinPoll::Resolved(StdinDeliveryState::ChildExitedEarly)
+            }
+            Some(StreamSlot::Ready(Err(err))) => {
                 return Err(ProcessError::IoFailed(err.to_string()));
             }
-        } else {
-            StdinPoll::Complete
+            Some(StreamSlot::Pending(rx)) => match rx.try_recv() {
+                Ok(Ok(())) => {
+                    self.stdin = Some(StreamSlot::Ready(Ok(())));
+                    StdinPoll::Resolved(StdinDeliveryState::Delivered)
+                }
+                Ok(Err(err)) if err.kind() == io::ErrorKind::BrokenPipe => {
+                    self.stdin = Some(StreamSlot::Ready(Err(err)));
+                    StdinPoll::Resolved(StdinDeliveryState::ChildExitedEarly)
+                }
+                Ok(Err(err)) => {
+                    let detail = err.to_string();
+                    self.stdin = Some(StreamSlot::Ready(Err(err)));
+                    return Err(ProcessError::IoFailed(detail));
+                }
+                Err(TryRecvError::Empty) => StdinPoll::Pending,
+                Err(TryRecvError::Disconnected) => {
+                    self.stdin = None;
+                    return Err(ProcessError::IoFailed(
+                        "stdin stream thread disconnected".to_owned(),
+                    ));
+                }
+            },
         };
 
         let stdout_ready = match self.stdout.as_mut() {
@@ -2234,8 +2525,44 @@ enum ActiveChild<C> {
     },
 }
 
+enum ManagedLifecycle<C> {
+    Active(ActiveChild<C>),
+    Confirmed(ConfirmedTermination),
+    OrphanAdopted,
+}
+
+impl<C> ManagedLifecycle<C> {
+    const fn is_active(&self) -> bool {
+        matches!(self, Self::Active(_))
+    }
+
+    const fn as_active(&self) -> Option<&ActiveChild<C>> {
+        match self {
+            Self::Active(active) => Some(active),
+            Self::Confirmed(_) | Self::OrphanAdopted => None,
+        }
+    }
+
+    const fn as_active_mut(&mut self) -> Option<&mut ActiveChild<C>> {
+        match self {
+            Self::Active(active) => Some(active),
+            Self::Confirmed(_) | Self::OrphanAdopted => None,
+        }
+    }
+
+    fn take_active(&mut self) -> Option<ActiveChild<C>> {
+        if !self.is_active() {
+            return None;
+        }
+        match core::mem::replace(self, Self::OrphanAdopted) {
+            Self::Active(active) => Some(active),
+            Self::Confirmed(_) | Self::OrphanAdopted => None,
+        }
+    }
+}
+
 struct ManagedProcess<C, Clk = SystemClock> {
-    lifecycle: Option<ActiveChild<C>>,
+    lifecycle: ManagedLifecycle<C>,
     streams: StreamSlots,
     clock: Clk,
     deadline: MonotonicInstant,
@@ -2247,27 +2574,31 @@ struct ManagedProcess<C, Clk = SystemClock> {
 
 impl<C, Clk> ManagedProcess<C, Clk> {
     const fn is_active(&self) -> bool {
-        self.lifecycle.is_some()
+        self.lifecycle.is_active()
     }
 }
 
 impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
     #[cfg(any(target_os = "linux", test))]
     fn persist_reap_state(&mut self, updated: ChildReapState) {
-        match self.lifecycle.as_mut() {
+        match self.lifecycle.as_active_mut() {
             Some(ActiveChild::Draining { reap_state, .. }) => *reap_state = updated,
             Some(ActiveChild::Running(_)) => match updated {
                 ChildReapState::Unreaped => {}
                 ChildReapState::GroupKillSentUnreaped => {
-                    if let Some(ActiveChild::Running(child)) = self.lifecycle.take() {
-                        self.lifecycle = Some(ActiveChild::RunningAfterGroupKill(child));
+                    if let Some(ActiveChild::Running(child)) = self.lifecycle.take_active() {
+                        self.lifecycle =
+                            ManagedLifecycle::Active(ActiveChild::RunningAfterGroupKill(child));
                     }
                 }
                 ChildReapState::LeaderReapedAwaitingGroup(_) => {
                     let exited_at = self.clock.now();
-                    if let Some(ActiveChild::Running(child)) = self.lifecycle.take() {
-                        self.lifecycle =
-                            Some(ActiveChild::Draining { child, exited_at, reap_state: updated });
+                    if let Some(ActiveChild::Running(child)) = self.lifecycle.take_active() {
+                        self.lifecycle = ManagedLifecycle::Active(ActiveChild::Draining {
+                            child,
+                            exited_at,
+                            reap_state: updated,
+                        });
                     }
                 }
                 #[cfg(not(unix))]
@@ -2276,9 +2607,14 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
             Some(ActiveChild::RunningAfterGroupKill(_)) => {
                 if matches!(updated, ChildReapState::LeaderReapedAwaitingGroup(_)) {
                     let exited_at = self.clock.now();
-                    if let Some(ActiveChild::RunningAfterGroupKill(child)) = self.lifecycle.take() {
-                        self.lifecycle =
-                            Some(ActiveChild::Draining { child, exited_at, reap_state: updated });
+                    if let Some(ActiveChild::RunningAfterGroupKill(child)) =
+                        self.lifecycle.take_active()
+                    {
+                        self.lifecycle = ManagedLifecycle::Active(ActiveChild::Draining {
+                            child,
+                            exited_at,
+                            reap_state: updated,
+                        });
                     }
                 }
             }
@@ -2287,7 +2623,7 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
     }
 
     fn try_abort_active(&mut self) -> Result<(), ProcessError> {
-        let mut reap_state = match self.lifecycle.as_ref() {
+        let mut reap_state = match self.lifecycle.as_active() {
             None => {
                 self.streams.clear();
                 return Ok(());
@@ -2299,11 +2635,11 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
         };
         #[cfg(not(unix))]
         if matches!(reap_state, ChildReapState::FullyReaped(_)) {
-            self.lifecycle = None;
+            self.lifecycle = ManagedLifecycle::Confirmed(ConfirmedTermination::from_reaped_group());
             self.streams.clear();
             return Ok(());
         }
-        let outcome = match self.lifecycle.as_mut() {
+        let outcome = match self.lifecycle.as_active_mut() {
             Some(ActiveChild::Running(child) | ActiveChild::Draining { child, .. }) => {
                 reap_after_group_kill(child, &mut reap_state, &self.clock)
             }
@@ -2311,11 +2647,11 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
             Some(ActiveChild::RunningAfterGroupKill(child)) => {
                 reap_after_group_kill(child, &mut reap_state, &self.clock)
             }
-            None => Ok(ProcessExit::SUCCESS),
+            None => Ok((ProcessExit::SUCCESS, ConfirmedTermination::from_reaped_group())),
         };
         match outcome {
-            Ok(_) => {
-                self.lifecycle = None;
+            Ok((_, witness)) => {
+                self.lifecycle = ManagedLifecycle::Confirmed(witness);
                 self.streams.clear();
                 Ok(())
             }
@@ -2345,7 +2681,7 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
             });
         let leader_state = if should_probe {
             self.last_leader_probe = Some(now);
-            match self.lifecycle.as_mut() {
+            match self.lifecycle.as_active_mut() {
                 Some(ActiveChild::Running(child)) => child
                     .poll_leader_state()
                     .map_err(|err| ProcessError::IoFailed(err.to_string()))?,
@@ -2368,9 +2704,9 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
             }
             LeaderPoll::ExitedUnreaped => {
                 let exited_at = self.clock.now();
-                match self.lifecycle.take() {
+                match self.lifecycle.take_active() {
                     Some(ActiveChild::Running(child)) => {
-                        self.lifecycle = Some(ActiveChild::Draining {
+                        self.lifecycle = ManagedLifecycle::Active(ActiveChild::Draining {
                             child,
                             exited_at,
                             reap_state: ChildReapState::Unreaped,
@@ -2378,20 +2714,21 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
                     }
                     #[cfg(any(target_os = "linux", test))]
                     Some(ActiveChild::RunningAfterGroupKill(child)) => {
-                        self.lifecycle = Some(ActiveChild::Draining {
+                        self.lifecycle = ManagedLifecycle::Active(ActiveChild::Draining {
                             child,
                             exited_at,
                             reap_state: ChildReapState::GroupKillSentUnreaped,
                         });
                     }
-                    other => self.lifecycle = other,
+                    Some(other) => self.lifecycle = ManagedLifecycle::Active(other),
+                    None => {}
                 }
             }
             #[cfg(not(unix))]
             LeaderPoll::Reaped(exit) => {
                 let exited_at = self.clock.now();
-                if let Some(ActiveChild::Running(child)) = self.lifecycle.take() {
-                    self.lifecycle = Some(ActiveChild::Draining {
+                if let Some(ActiveChild::Running(child)) = self.lifecycle.take_active() {
+                    self.lifecycle = ManagedLifecycle::Active(ActiveChild::Draining {
                         child,
                         exited_at,
                         reap_state: ChildReapState::FullyReaped(exit),
@@ -2417,7 +2754,7 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
     }
 
     fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
-        if self.lifecycle.is_none() {
+        if !self.is_active() {
             return Err(ProcessError::IoFailed("process handle already completed".to_owned()));
         }
 
@@ -2439,11 +2776,11 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
 
         #[cfg(any(target_os = "linux", test))]
         let is_running = matches!(
-            self.lifecycle,
+            self.lifecycle.as_active(),
             Some(ActiveChild::Running(_) | ActiveChild::RunningAfterGroupKill(_))
         );
         #[cfg(not(any(target_os = "linux", test)))]
-        let is_running = matches!(self.lifecycle, Some(ActiveChild::Running(_)));
+        let is_running = matches!(self.lifecycle.as_active(), Some(ActiveChild::Running(_)));
         if is_running && !self.advance_running_leader(&mut stream_status)? {
             return Ok(None);
         }
@@ -2452,7 +2789,8 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
             return Err(self.abort_on_timeout());
         }
 
-        let Some(ActiveChild::Draining { child, exited_at, reap_state }) = self.lifecycle.as_mut()
+        let Some(ActiveChild::Draining { child, exited_at, reap_state }) =
+            self.lifecycle.as_active_mut()
         else {
             return Ok(None);
         };
@@ -2465,9 +2803,11 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
 
         // Terminate any lingering descendants while the zombie leader still pins its PGID,
         // then reap the leader so neither descendants nor blocked reader threads survive.
-        let exit = match *reap_state {
+        let (exit, witness) = match *reap_state {
             #[cfg(not(unix))]
-            ChildReapState::FullyReaped(already_reaped) => already_reaped,
+            ChildReapState::FullyReaped(already_reaped) => {
+                (already_reaped, ConfirmedTermination::from_reaped_group())
+            }
             #[cfg(any(target_os = "linux", test))]
             ChildReapState::GroupKillSentUnreaped
             | ChildReapState::LeaderReapedAwaitingGroup(_) => {
@@ -2476,23 +2816,24 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
             ChildReapState::Unreaped => reap_after_group_kill(child, reap_state, &self.clock)?,
         };
 
-        self.lifecycle = None;
+        self.lifecycle = ManagedLifecycle::Confirmed(witness);
         if self.clock.now().has_reached(self.deadline) {
             self.streams.clear();
             return Err(ProcessError::TimedOut { timeout: self.timeout });
         }
-        if !stream_status.all_ready() && matches!(stream_status.stdin, StdinPoll::Pending) {
+        let StdinPoll::Resolved(stdin_delivery) = stream_status.stdin else {
             self.streams.clear();
             return Err(ProcessError::IoFailed(
                 "stdin write did not complete before post-exit drain deadline".to_owned(),
             ));
-        }
+        };
         let (stdout_bytes, stderr_bytes) = self.streams.take_ready_outputs();
 
         Ok(Some(ProcessOutput {
             exit,
             stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
             stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+            stdin_delivery,
         }))
     }
 
@@ -2503,23 +2844,27 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
     fn poll_stop_status(&mut self) -> ProcessStopStatus {
         #[cfg(any(target_os = "linux", test))]
         let mut newly_reaped: Option<ProcessExit> = None;
-        let confirmed = match self.lifecycle.as_mut() {
-            None => ProcessStopStatus::ConfirmedStopped,
+        let confirmed = match &mut self.lifecycle {
+            ManagedLifecycle::Confirmed(witness) => ProcessStopStatus::ConfirmedStopped(*witness),
+            ManagedLifecycle::OrphanAdopted => ProcessStopStatus::Inconclusive,
             #[cfg(not(unix))]
-            Some(ActiveChild::Draining { reap_state: ChildReapState::FullyReaped(_), .. }) => {
-                ProcessStopStatus::ConfirmedStopped
-            }
+            ManagedLifecycle::Active(ActiveChild::Draining {
+                reap_state: ChildReapState::FullyReaped(_),
+                ..
+            }) => ProcessStopStatus::ConfirmedStopped(ConfirmedTermination::from_reaped_group()),
             #[cfg(any(target_os = "linux", test))]
-            Some(ActiveChild::Draining {
+            ManagedLifecycle::Active(ActiveChild::Draining {
                 child,
                 reap_state: ChildReapState::LeaderReapedAwaitingGroup(_),
                 ..
             }) => match child.confirm_reaped_group_absent() {
-                Ok(true) => ProcessStopStatus::ConfirmedStopped,
+                Ok(true) => ProcessStopStatus::ConfirmedStopped(
+                    ConfirmedTermination::from_reaped_group_absent(),
+                ),
                 Ok(false) => ProcessStopStatus::StillRunning,
                 Err(_) => ProcessStopStatus::Inconclusive,
             },
-            Some(active) => {
+            ManagedLifecycle::Active(active) => {
                 #[cfg(any(target_os = "linux", test))]
                 let can_reap_restricted = matches!(
                     active,
@@ -2538,7 +2883,9 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
                     Ok(LeaderPoll::Running) => ProcessStopStatus::StillRunning,
                     Ok(LeaderPoll::ExitedUnreaped) => match child.confirm_group_stopped() {
                         Ok(GroupStopState::NoLiveMembers) => match child.try_wait_exit() {
-                            Ok(Some(_)) => ProcessStopStatus::ConfirmedStopped,
+                            Ok(Some(_)) => ProcessStopStatus::ConfirmedStopped(
+                                ConfirmedTermination::from_reaped_group(),
+                            ),
                             Ok(None) => ProcessStopStatus::StillRunning,
                             Err(_) => ProcessStopStatus::Inconclusive,
                         },
@@ -2549,7 +2896,9 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
                                 Ok(Some(exit)) => {
                                     newly_reaped = Some(exit);
                                     match child.confirm_reaped_group_absent() {
-                                        Ok(true) => ProcessStopStatus::ConfirmedStopped,
+                                        Ok(true) => ProcessStopStatus::ConfirmedStopped(
+                                            ConfirmedTermination::from_reaped_group_absent(),
+                                        ),
                                         Ok(false) => ProcessStopStatus::StillRunning,
                                         Err(_) => ProcessStopStatus::Inconclusive,
                                     }
@@ -2563,13 +2912,15 @@ impl<C: ManagedChild, Clk: ClockPort> ManagedProcess<C, Clk> {
                         Err(_) => ProcessStopStatus::Inconclusive,
                     },
                     #[cfg(not(unix))]
-                    Ok(LeaderPoll::Reaped(_)) => ProcessStopStatus::ConfirmedStopped,
+                    Ok(LeaderPoll::Reaped(_)) => ProcessStopStatus::ConfirmedStopped(
+                        ConfirmedTermination::from_reaped_group(),
+                    ),
                     Err(_) => ProcessStopStatus::Inconclusive,
                 }
             }
         };
-        if matches!(confirmed, ProcessStopStatus::ConfirmedStopped) {
-            self.lifecycle = None;
+        if let ProcessStopStatus::ConfirmedStopped(witness) = confirmed {
+            self.lifecycle = ManagedLifecycle::Confirmed(witness);
             self.streams.clear();
         } else {
             #[cfg(any(target_os = "linux", test))]
@@ -2597,7 +2948,7 @@ fn reap_after_group_kill<C: ManagedChild, Clk: ClockPort>(
     child: &mut C,
     reap_state: &mut ChildReapState,
     clock: &Clk,
-) -> Result<ProcessExit, ProcessError> {
+) -> Result<(ProcessExit, ConfirmedTermination), ProcessError> {
     #[cfg(any(target_os = "linux", test))]
     let needs_group_kill = !matches!(*reap_state, ChildReapState::LeaderReapedAwaitingGroup(_));
     #[cfg(not(any(target_os = "linux", test)))]
@@ -2641,7 +2992,7 @@ fn reap_after_group_kill<C: ManagedChild, Clk: ClockPort>(
         #[cfg(any(target_os = "linux", test))]
         if let ChildReapState::LeaderReapedAwaitingGroup(exit) = *reap_state {
             match child.confirm_reaped_group_absent() {
-                Ok(true) => return Ok(exit),
+                Ok(true) => return Ok((exit, ConfirmedTermination::from_reaped_group_absent())),
                 Ok(false) => {
                     pause_reap_attempt(attempt, clock);
                     continue;
@@ -2650,7 +3001,7 @@ fn reap_after_group_kill<C: ManagedChild, Clk: ClockPort>(
             }
         }
         match child.try_wait_exit() {
-            Ok(Some(exit)) => return Ok(exit),
+            Ok(Some(exit)) => return Ok((exit, ConfirmedTermination::from_reaped_group())),
             Ok(None) => pause_reap_attempt(attempt, clock),
             Err(err) => return Err(ProcessError::IoFailed(err.to_string())),
         }
@@ -2680,10 +3031,7 @@ fn confirm_managed_abort<C: ManagedChild, Clk: ClockPort>(
             Ok(()) => return Ok(()),
             Err(err) => {
                 last_err = Some(err);
-                if matches!(
-                    managed.poll_stop_status(),
-                    ProcessStopStatus::ConfirmedStopped | ProcessStopStatus::ConfirmedWithOutput(_)
-                ) {
+                if managed.poll_stop_status().is_confirmed() {
                     return Ok(());
                 }
                 if attempt < MAX_SYNC_CLEANUP_RETRIES {
@@ -2989,8 +3337,10 @@ impl<C: ManagedChild + Send + 'static, Clk: ClockPort> ManagedProcess<C, Clk> {
         }
         if self.kill().is_err() {
             self.streams.clear();
+            let lifecycle =
+                core::mem::replace(&mut self.lifecycle, ManagedLifecycle::OrphanAdopted);
             let orphan = ManagedProcess {
-                lifecycle: self.lifecycle.take(),
+                lifecycle,
                 streams: StreamSlots { stdin: None, stdout: None, stderr: None },
                 clock: SystemClock::new(),
                 deadline: MonotonicInstant::ZERO,
@@ -3041,7 +3391,7 @@ impl<C: ClockPort + Clone + Send + 'static> StdProcessRunner<C> {
         let stderr_pipe = child.stderr.take();
         let mut handle = StdSpawnedProcess {
             inner: ManagedProcess {
-                lifecycle: Some(ActiveChild::Running(child)),
+                lifecycle: ManagedLifecycle::Active(ActiveChild::Running(child)),
                 streams: StreamSlots { stdin: None, stdout: None, stderr: None },
                 clock: self.clock.clone(),
                 deadline,
@@ -3157,7 +3507,7 @@ fn reap_joined_worker(
 
 enum ThreadedStopState {
     Running,
-    ConfirmedStopped,
+    ConfirmedStopped(ConfirmedTermination),
     UnconfirmedWithHandle(BoxedSpawnedProcess),
     UnconfirmedPermanent,
 }
@@ -3182,7 +3532,7 @@ impl fmt::Debug for ThreadedProcessHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ThreadedProcessHandle")
             .field("cancelled", &self.is_cancelled())
-            .field("completed", &matches!(self.state, ThreadedStopState::ConfirmedStopped))
+            .field("completed", &matches!(self.state, ThreadedStopState::ConfirmedStopped(_)))
             .field(
                 "has_unconfirmed_stop",
                 &matches!(
@@ -3230,11 +3580,15 @@ impl ThreadedProcessHandle {
                 Some(err)
             }
             Some(ThreadedProcessOutcome { result, unconfirmed_stop: None }) => {
-                self.state = ThreadedStopState::ConfirmedStopped;
+                self.state = ThreadedStopState::ConfirmedStopped(
+                    ConfirmedTermination::from_threaded_worker_exit(),
+                );
                 Some(result)
             }
             None => {
-                self.state = ThreadedStopState::ConfirmedStopped;
+                self.state = ThreadedStopState::ConfirmedStopped(
+                    ConfirmedTermination::from_threaded_worker_exit(),
+                );
                 None
             }
         }
@@ -3244,7 +3598,7 @@ impl ThreadedProcessHandle {
 impl SpawnedProcess for ThreadedProcessHandle {
     fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
         match self.state {
-            ThreadedStopState::ConfirmedStopped => {
+            ThreadedStopState::ConfirmedStopped(_) => {
                 return Err(ProcessError::IoFailed("process handle already completed".to_owned()));
             }
             ThreadedStopState::UnconfirmedWithHandle(_)
@@ -3276,10 +3630,19 @@ impl SpawnedProcess for ThreadedProcessHandle {
             drop(self.absorb_outcome_from_receiver());
         }
         match &mut self.state {
-            ThreadedStopState::ConfirmedStopped => Ok(()),
+            ThreadedStopState::ConfirmedStopped(_) => Ok(()),
             ThreadedStopState::UnconfirmedWithHandle(stop) => {
                 stop.kill()?;
-                self.state = ThreadedStopState::ConfirmedStopped;
+                let witness = match stop.poll_stop_status() {
+                    ProcessStopStatus::ConfirmedStopped(witness)
+                    | ProcessStopStatus::ConfirmedWithOutput { termination: witness, .. } => {
+                        witness
+                    }
+                    ProcessStopStatus::StillRunning | ProcessStopStatus::Inconclusive => {
+                        ConfirmedTermination::from_threaded_worker_exit()
+                    }
+                };
+                self.state = ThreadedStopState::ConfirmedStopped(witness);
                 Ok(())
             }
             ThreadedStopState::UnconfirmedPermanent | ThreadedStopState::Running => {
@@ -3298,11 +3661,14 @@ impl SpawnedProcess for ThreadedProcessHandle {
             drop(self.absorb_outcome_from_receiver());
         }
         match &mut self.state {
-            ThreadedStopState::ConfirmedStopped => ProcessStopStatus::ConfirmedStopped,
+            ThreadedStopState::ConfirmedStopped(witness) => {
+                ProcessStopStatus::ConfirmedStopped(*witness)
+            }
             ThreadedStopState::UnconfirmedWithHandle(stop) => match stop.poll_stop_status() {
-                ProcessStopStatus::ConfirmedStopped | ProcessStopStatus::ConfirmedWithOutput(_) => {
-                    self.state = ThreadedStopState::ConfirmedStopped;
-                    ProcessStopStatus::ConfirmedStopped
+                ProcessStopStatus::ConfirmedStopped(witness)
+                | ProcessStopStatus::ConfirmedWithOutput { termination: witness, .. } => {
+                    self.state = ThreadedStopState::ConfirmedStopped(witness);
+                    ProcessStopStatus::ConfirmedStopped(witness)
                 }
                 ProcessStopStatus::StillRunning => ProcessStopStatus::StillRunning,
                 ProcessStopStatus::Inconclusive => ProcessStopStatus::Inconclusive,
@@ -3582,11 +3948,7 @@ impl FakeProcessRunner {
 
     /// Enqueue a successful zero-exit [`ProcessOutput`] with `stdout` and empty `stderr`.
     pub fn push_stdout(&mut self, stdout: impl Into<String>) {
-        self.push_output(ProcessOutput {
-            exit: ProcessExit::SUCCESS,
-            stdout: stdout.into(),
-            stderr: String::new(),
-        });
+        self.push_output(ProcessOutput::new(ProcessExit::SUCCESS, stdout, String::new()));
     }
 
     /// Enqueue an explicit [`ProcessOutput`] (including non-zero exit codes or signals).
@@ -3940,11 +4302,12 @@ mod tests {
     use crate::env_policy::{ChildEnvPolicy, OperationalEnvVarName, SecretEnvVarName};
 
     use super::{
-        CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, DEFAULT_CLI_TIMEOUT_SECS, ExitCode,
-        FailedProcessExit, FakeProcessRunner, MAX_CLI_TIMEOUT_SECS, MAX_COMMAND_ARGS,
-        MAX_COMMAND_STDIN_BYTES, MAX_PROCESS_OUTPUT_BYTES, NonZeroExitCode, ProcessError,
-        ProcessExit, ProcessOutput, ProcessRunner, ProcessSpawner, ProgramName, SpawnedProcess,
-        StdProcessRunner, ThreadedProcessSpawner, WorkingDir,
+        CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ConfirmedTermination,
+        DEFAULT_CLI_TIMEOUT_SECS, ExitCode, FailedProcessExit, FakeProcessRunner,
+        MAX_CLI_TIMEOUT_SECS, MAX_COMMAND_ARGS, MAX_COMMAND_STDIN_BYTES, MAX_PROCESS_OUTPUT_BYTES,
+        NonZeroExitCode, ProcessError, ProcessExit, ProcessOutput, ProcessRunner, ProcessSpawner,
+        ProcessStopStatus, ProgramName, SpawnedProcess, StdProcessRunner, StdinDeliveryState,
+        TerminationProofBasis, ThreadedProcessSpawner, WorkingDir,
     };
 
     fn poll_until_done<H: SpawnedProcess>(
@@ -4181,6 +4544,156 @@ mod tests {
         }
     }
 
+    mod stdin_delivery_state {
+        use verin::ClosedSet as _;
+
+        use super::*;
+
+        #[test]
+        fn partitions_closed_states_and_round_trips_wire_values() {
+            assert_eq!(StdinDeliveryState::default(), StdinDeliveryState::NotProvided);
+            assert_eq!(
+                StdinDeliveryState::members(),
+                &[
+                    StdinDeliveryState::NotProvided,
+                    StdinDeliveryState::Delivered,
+                    StdinDeliveryState::ChildExitedEarly,
+                ]
+            );
+            assert!(StdinDeliveryState::NotProvided.is_complete());
+            assert!(!StdinDeliveryState::NotProvided.was_interrupted_by_early_exit());
+            assert!(!StdinDeliveryState::NotProvided.had_payload());
+
+            assert!(StdinDeliveryState::Delivered.is_complete());
+            assert!(!StdinDeliveryState::Delivered.was_interrupted_by_early_exit());
+            assert!(StdinDeliveryState::Delivered.had_payload());
+
+            assert!(!StdinDeliveryState::ChildExitedEarly.is_complete());
+            assert!(StdinDeliveryState::ChildExitedEarly.was_interrupted_by_early_exit());
+            assert!(StdinDeliveryState::ChildExitedEarly.had_payload());
+
+            for (idx, &state) in StdinDeliveryState::members().iter().enumerate() {
+                assert_eq!(state.index(), idx);
+                assert_eq!(StdinDeliveryState::parse(state.as_str()), Ok(state));
+                let encoded = serde_json::to_string(&state).ok();
+                assert_eq!(
+                    encoded
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<StdinDeliveryState>(s).ok()),
+                    Some(state)
+                );
+            }
+            assert!(schemars::schema_for!(StdinDeliveryState).as_object().is_some());
+        }
+    }
+
+    mod termination_proof_basis {
+        use verin::ClosedSet as _;
+
+        use super::*;
+
+        #[test]
+        fn classifies_os_group_proofs_and_round_trips_wire_values() {
+            assert_eq!(
+                TerminationProofBasis::members(),
+                &[
+                    TerminationProofBasis::LeaderAndGroupReaped,
+                    TerminationProofBasis::LeaderReapedGroupAbsent,
+                    TerminationProofBasis::ThreadedWorkerExited,
+                    TerminationProofBasis::OutputReaped,
+                ]
+            );
+            assert!(TerminationProofBasis::LeaderAndGroupReaped.is_os_group_proof());
+            assert!(TerminationProofBasis::LeaderReapedGroupAbsent.is_os_group_proof());
+            assert!(!TerminationProofBasis::ThreadedWorkerExited.is_os_group_proof());
+            assert!(!TerminationProofBasis::OutputReaped.is_os_group_proof());
+
+            for (idx, &basis) in TerminationProofBasis::members().iter().enumerate() {
+                assert_eq!(basis.index(), idx);
+                assert_eq!(TerminationProofBasis::parse(basis.as_str()), Ok(basis));
+                let encoded = serde_json::to_string(&basis).ok();
+                assert_eq!(
+                    encoded
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<TerminationProofBasis>(s).ok()),
+                    Some(basis)
+                );
+            }
+            assert!(schemars::schema_for!(TerminationProofBasis).as_object().is_some());
+        }
+    }
+
+    mod confirmed_termination {
+        use super::*;
+
+        #[test]
+        fn preserves_proof_basis_and_os_group_classification() {
+            let group = ConfirmedTermination::from_reaped_group();
+            assert_eq!(group.basis(), TerminationProofBasis::LeaderAndGroupReaped);
+            assert!(group.is_os_group_confirmed());
+
+            let absent = ConfirmedTermination::from_reaped_group_absent();
+            assert_eq!(absent.basis(), TerminationProofBasis::LeaderReapedGroupAbsent);
+            assert!(absent.is_os_group_confirmed());
+
+            let threaded = ConfirmedTermination::from_threaded_worker_exit();
+            assert_eq!(threaded.basis(), TerminationProofBasis::ThreadedWorkerExited);
+            assert!(!threaded.is_os_group_confirmed());
+
+            let output = ConfirmedTermination::from_output_reaped();
+            assert_eq!(output.basis(), TerminationProofBasis::OutputReaped);
+            assert!(!output.is_os_group_confirmed());
+        }
+    }
+
+    mod process_output {
+        use super::*;
+
+        #[test]
+        fn defaults_stdin_delivery_to_not_provided_and_allows_explicit_override() {
+            let base = ProcessOutput::new(ProcessExit::SUCCESS, "out", "err");
+            assert_eq!(base.exit, ProcessExit::SUCCESS);
+            assert_eq!(base.stdout, "out");
+            assert_eq!(base.stderr, "err");
+            assert_eq!(base.stdin_delivery, StdinDeliveryState::NotProvided);
+
+            let early = base.with_stdin_delivery(StdinDeliveryState::ChildExitedEarly);
+            assert_eq!(early.stdin_delivery, StdinDeliveryState::ChildExitedEarly);
+        }
+    }
+
+    mod process_stop_status {
+        use super::*;
+
+        #[test]
+        fn exposes_confirmed_witness_and_optional_output_across_all_variants() {
+            let out = ProcessOutput::new(ProcessExit::SUCCESS, "ok", "");
+            let with_out = ProcessStopStatus::confirmed_with_output(out.clone());
+            assert!(with_out.is_confirmed());
+            assert_eq!(
+                with_out.termination().map(ConfirmedTermination::basis),
+                Some(TerminationProofBasis::OutputReaped)
+            );
+            assert_eq!(with_out.into_output(), Some(out));
+
+            let witness = ConfirmedTermination::from_reaped_group();
+            let stopped = ProcessStopStatus::ConfirmedStopped(witness);
+            assert!(stopped.is_confirmed());
+            assert_eq!(stopped.termination(), Some(witness));
+            assert_eq!(stopped.into_output(), None);
+
+            let running = ProcessStopStatus::StillRunning;
+            assert!(!running.is_confirmed());
+            assert_eq!(running.termination(), None);
+            assert_eq!(running.into_output(), None);
+
+            let inconclusive = ProcessStopStatus::Inconclusive;
+            assert!(!inconclusive.is_confirmed());
+            assert_eq!(inconclusive.termination(), None);
+            assert_eq!(inconclusive.into_output(), None);
+        }
+    }
+
     mod cli_timeout_secs {
         use core::num::NonZeroU16;
 
@@ -4319,19 +4832,20 @@ mod tests {
                             )| {
                                 assert_eq!(
                                     runner.run(&echo_spec),
-                                    Ok(ProcessOutput {
-                                        exit: ProcessExit::SUCCESS,
-                                        stdout: "hello-symbiote".to_owned(),
-                                        stderr: String::new(),
-                                    })
+                                    Ok(ProcessOutput::new(
+                                        ProcessExit::SUCCESS,
+                                        "hello-symbiote".to_owned(),
+                                        String::new()
+                                    )
+                                    .with_stdin_delivery(StdinDeliveryState::Delivered))
                                 );
                                 assert_eq!(
                                     runner.run(&empty_stdin_spec),
-                                    Ok(ProcessOutput {
-                                        exit: ProcessExit::SUCCESS,
-                                        stdout: "ok".to_owned(),
-                                        stderr: String::new(),
-                                    })
+                                    Ok(ProcessOutput::new(
+                                        ProcessExit::SUCCESS,
+                                        "ok".to_owned(),
+                                        String::new()
+                                    ))
                                 );
 
                                 let dir_spec = CommandSpec {
@@ -4346,11 +4860,11 @@ mod tests {
 
                                 assert_eq!(
                                     runner.run(&fail_spec),
-                                    Ok(ProcessOutput {
-                                        exit: ProcessExit::Exited(ExitCode::const_new::<7>()),
-                                        stdout: String::new(),
-                                        stderr: "boom".to_owned(),
-                                    })
+                                    Ok(ProcessOutput::new(
+                                        ProcessExit::Exited(ExitCode::const_new::<7>()),
+                                        String::new(),
+                                        "boom".to_owned()
+                                    ))
                                 );
 
                                 assert!(matches!(
@@ -4430,11 +4944,12 @@ mod tests {
                             let sync_broken = runner.run(&closed_stdin);
                             assert_eq!(
                                 sync_broken,
-                                Ok(ProcessOutput {
-                                    exit: ProcessExit::SUCCESS,
-                                    stdout: "ok".to_owned(),
-                                    stderr: String::new(),
-                                })
+                                Ok(ProcessOutput::new(
+                                    ProcessExit::SUCCESS,
+                                    "ok".to_owned(),
+                                    String::new()
+                                )
+                                .with_stdin_delivery(StdinDeliveryState::ChildExitedEarly))
                             );
                             let conc_broken = runner
                                 .spawn(&closed_stdin)
@@ -4449,11 +4964,12 @@ mod tests {
                                 let out = runner.run(&nonzero_broken);
                                 assert_eq!(
                                     out,
-                                    Ok(ProcessOutput {
-                                        exit: ProcessExit::Exited(ExitCode::const_new::<7>()),
-                                        stdout: String::new(),
-                                        stderr: String::new(),
-                                    })
+                                    Ok(ProcessOutput::new(
+                                        ProcessExit::Exited(ExitCode::const_new::<7>()),
+                                        String::new(),
+                                        String::new()
+                                    )
+                                    .with_stdin_delivery(StdinDeliveryState::ChildExitedEarly))
                                 );
                             }
                         });
@@ -4723,6 +5239,8 @@ mod tests {
         }
 
         mod process_spawner {
+            use crate::runner::ManagedLifecycle;
+
             use super::*;
 
             #[test]
@@ -4757,11 +5275,12 @@ mod tests {
                             let out = poll_until_done(&mut handle, Duration::from_secs(5));
                             assert_eq!(
                                 out,
-                                Ok(ProcessOutput {
-                                    exit: ProcessExit::SUCCESS,
-                                    stdout: "spawn-stdin-payload".to_owned(),
-                                    stderr: String::new(),
-                                })
+                                Ok(ProcessOutput::new(
+                                    ProcessExit::SUCCESS,
+                                    "spawn-stdin-payload".to_owned(),
+                                    String::new()
+                                )
+                                .with_stdin_delivery(StdinDeliveryState::Delivered))
                             );
                             assert!(format!("{handle:?}").contains("active: false"));
                             assert!(handle.try_wait().is_err());
@@ -4774,11 +5293,11 @@ mod tests {
                             let out = poll_until_done(&mut handle, Duration::from_secs(5));
                             assert_eq!(
                                 out,
-                                Ok(ProcessOutput {
-                                    exit: ProcessExit::Exited(ExitCode::const_new::<9>()),
-                                    stdout: String::new(),
-                                    stderr: "err".to_owned(),
-                                })
+                                Ok(ProcessOutput::new(
+                                    ProcessExit::Exited(ExitCode::const_new::<9>()),
+                                    String::new(),
+                                    "err".to_owned()
+                                ))
                             );
                         }
 
@@ -4880,11 +5399,11 @@ mod tests {
                                 Err(err) => {
                                     assert_eq!(
                                         Err::<ProcessOutput, _>(err),
-                                        Ok(ProcessOutput {
-                                            exit: ProcessExit::SUCCESS,
-                                            stdout: String::new(),
-                                            stderr: String::new(),
-                                        })
+                                        Ok(ProcessOutput::new(
+                                            ProcessExit::SUCCESS,
+                                            String::new(),
+                                            String::new()
+                                        ))
                                     );
                                     break;
                                 }
@@ -4897,11 +5416,11 @@ mod tests {
                         );
                         assert_eq!(
                             final_output,
-                            Some(ProcessOutput {
-                                exit: ProcessExit::SUCCESS,
-                                stdout: "done".to_owned(),
-                                stderr: String::new(),
-                            })
+                            Some(ProcessOutput::new(
+                                ProcessExit::SUCCESS,
+                                "done".to_owned(),
+                                String::new()
+                            ))
                         );
                     }
 
@@ -5111,11 +5630,11 @@ mod tests {
                                 Err(err) => {
                                     assert_eq!(
                                         Err::<ProcessOutput, _>(err),
-                                        Ok(ProcessOutput {
-                                            exit: ProcessExit::SUCCESS,
-                                            stdout: String::new(),
-                                            stderr: String::new(),
-                                        })
+                                        Ok(ProcessOutput::new(
+                                            ProcessExit::SUCCESS,
+                                            String::new(),
+                                            String::new()
+                                        ))
                                     );
                                     break;
                                 }
@@ -5124,11 +5643,11 @@ mod tests {
                         assert!(saw_pending);
                         assert_eq!(
                             final_output,
-                            Some(ProcessOutput {
-                                exit: ProcessExit::SUCCESS,
-                                stdout: "early-eof".to_owned(),
-                                stderr: String::new(),
-                            })
+                            Some(ProcessOutput::new(
+                                ProcessExit::SUCCESS,
+                                "early-eof".to_owned(),
+                                String::new()
+                            ))
                         );
                     }
                 });
@@ -5244,7 +5763,9 @@ mod tests {
                     Arc::clone(&reap_calls),
                 );
                 let mut managed = ManagedProcess {
-                    lifecycle: Some(ActiveChild::Running(child)),
+                    lifecycle: super::super::super::ManagedLifecycle::Active(ActiveChild::Running(
+                        child,
+                    )),
                     streams: StreamSlots {
                         stdin: None,
                         stdout: Some(OutputStreamSlot::ready_ok(b"preserved-stdout".to_vec())),
@@ -5294,7 +5815,9 @@ mod tests {
                     Arc::clone(&reap_calls),
                 );
                 let mut managed = ManagedProcess {
-                    lifecycle: Some(ActiveChild::Running(child)),
+                    lifecycle: super::super::super::ManagedLifecycle::Active(ActiveChild::Running(
+                        child,
+                    )),
                     streams: StreamSlots {
                         stdin: None,
                         stdout: Some(OutputStreamSlot::ready_ok(b"real-stdout".to_vec())),
@@ -5316,11 +5839,11 @@ mod tests {
                 assert_eq!(managed.try_wait(), Ok(None));
                 assert_eq!(
                     managed.try_wait(),
-                    Ok(Some(ProcessOutput {
-                        exit: ProcessExit::SUCCESS,
-                        stdout: "real-stdout".to_owned(),
-                        stderr: "real-stderr".to_owned(),
-                    }))
+                    Ok(Some(ProcessOutput::new(
+                        ProcessExit::SUCCESS,
+                        "real-stdout".to_owned(),
+                        "real-stderr".to_owned()
+                    )))
                 );
                 assert!(!managed.is_active());
             }
@@ -5344,7 +5867,9 @@ mod tests {
                     Arc::clone(&reap_calls),
                 );
                 let mut managed = ManagedProcess {
-                    lifecycle: Some(ActiveChild::Running(child)),
+                    lifecycle: super::super::super::ManagedLifecycle::Active(ActiveChild::Running(
+                        child,
+                    )),
                     streams: StreamSlots { stdin: None, stdout: None, stderr: None },
                     clock: ManualClock::new(),
                     deadline: MonotonicInstant::from_millis(60_000),
@@ -5368,7 +5893,9 @@ mod tests {
                 let stuck_child =
                     FakeManagedChild::new(vec![], vec![], vec![Ok(())], Arc::clone(&stuck_reaps));
                 let mut stuck_managed = ManagedProcess {
-                    lifecycle: Some(ActiveChild::Running(stuck_child)),
+                    lifecycle: super::super::super::ManagedLifecycle::Active(ActiveChild::Running(
+                        stuck_child,
+                    )),
                     streams: StreamSlots { stdin: None, stdout: None, stderr: None },
                     clock: Arc::clone(&stuck_clock),
                     deadline: MonotonicInstant::from_millis(60_000),
@@ -5615,7 +6142,9 @@ mod tests {
                         .collect(),
                 );
                 let mut live_managed = ManagedProcess {
-                    lifecycle: Some(ActiveChild::Running(live_child)),
+                    lifecycle: super::super::super::ManagedLifecycle::Active(ActiveChild::Running(
+                        live_child,
+                    )),
                     streams: StreamSlots { stdin: None, stdout: None, stderr: None },
                     clock: ManualClock::new(),
                     deadline: MonotonicInstant::from_millis(60_000),
@@ -5641,7 +6170,9 @@ mod tests {
                 )
                 .with_group_checks(vec![Err(io::Error::other("inconclusive ps"))]);
                 let mut inc_managed = ManagedProcess {
-                    lifecycle: Some(ActiveChild::Running(inc_child)),
+                    lifecycle: super::super::super::ManagedLifecycle::Active(ActiveChild::Running(
+                        inc_child,
+                    )),
                     streams: StreamSlots { stdin: None, stdout: None, stderr: None },
                     clock: ManualClock::new(),
                     deadline: MonotonicInstant::from_millis(60_000),
@@ -5670,7 +6201,9 @@ mod tests {
                     Ok(GroupStopState::NoLiveMembers),
                 ]);
                 let mut ok_managed = ManagedProcess {
-                    lifecycle: Some(ActiveChild::Running(ok_child)),
+                    lifecycle: super::super::super::ManagedLifecycle::Active(ActiveChild::Running(
+                        ok_child,
+                    )),
                     streams: StreamSlots { stdin: None, stdout: None, stderr: None },
                     clock: ManualClock::new(),
                     deadline: MonotonicInstant::from_millis(60_000),
@@ -5688,7 +6221,9 @@ mod tests {
                 child: FakeManagedChild,
             ) -> super::super::super::ManagedProcess<FakeManagedChild, ManualClock> {
                 super::super::super::ManagedProcess {
-                    lifecycle: Some(super::super::super::ActiveChild::Running(child)),
+                    lifecycle: super::super::super::ManagedLifecycle::Active(
+                        super::super::super::ActiveChild::Running(child),
+                    ),
                     streams: super::super::super::StreamSlots {
                         stdin: None,
                         stdout: None,
@@ -5726,11 +6261,11 @@ mod tests {
                 let mut true_managed = managed_for_test(true_child);
                 assert_eq!(
                     true_managed.try_wait(),
-                    Ok(Some(ProcessOutput {
-                        exit: ProcessExit::SUCCESS,
-                        stdout: String::new(),
-                        stderr: String::new(),
-                    }))
+                    Ok(Some(ProcessOutput::new(
+                        ProcessExit::SUCCESS,
+                        String::new(),
+                        String::new()
+                    )))
                 );
                 assert!(!true_managed.is_active());
                 assert_eq!(reaps_true.load(Ordering::Acquire), 1);
@@ -5762,7 +6297,7 @@ mod tests {
 
                 assert_eq!(desc_managed.poll_stop_status(), ProcessStopStatus::StillRunning);
                 assert_eq!(desc_managed.poll_stop_status(), ProcessStopStatus::Inconclusive);
-                assert_eq!(desc_managed.poll_stop_status(), ProcessStopStatus::ConfirmedStopped);
+                assert!(desc_managed.poll_stop_status().is_confirmed());
                 assert!(!desc_managed.is_active());
                 assert_eq!(reaps_desc.load(Ordering::Acquire), 1);
                 assert_eq!(kills_desc.load(Ordering::Acquire), 1);
@@ -5882,10 +6417,12 @@ mod tests {
                 .with_group_checks(vec![Ok(GroupStopState::RestrictedVisibility)])
                 .with_reaped_group_absent_checks(vec![Ok(true)]);
                 let mut poll_ok_managed = managed_for_test(poll_ok_child);
-                if let Some(ActiveChild::Running(child)) = poll_ok_managed.lifecycle.take() {
-                    poll_ok_managed.lifecycle = Some(ActiveChild::RunningAfterGroupKill(child));
+                if let Some(ActiveChild::Running(child)) = poll_ok_managed.lifecycle.take_active() {
+                    poll_ok_managed.lifecycle = super::super::super::ManagedLifecycle::Active(
+                        ActiveChild::RunningAfterGroupKill(child),
+                    );
                 }
-                assert_eq!(poll_ok_managed.poll_stop_status(), ProcessStopStatus::ConfirmedStopped);
+                assert!(poll_ok_managed.poll_stop_status().is_confirmed());
                 assert_eq!(reaps_poll.load(Ordering::Acquire), 1);
                 assert_eq!(kills_poll.load(Ordering::Acquire), 0);
 
@@ -5939,7 +6476,9 @@ mod tests {
                 );
                 assert_eq!(
                     poll_pending_managed.poll_stop_status(),
-                    ProcessStopStatus::ConfirmedStopped
+                    ProcessStopStatus::ConfirmedStopped(
+                        super::super::super::ConfirmedTermination::from_reaped_group_absent()
+                    )
                 );
 
                 // After reaping in poll_stop_status under RunningAfterGroupKill, a subsequent
@@ -5955,8 +6494,12 @@ mod tests {
                 .with_group_checks(vec![Ok(GroupStopState::RestrictedVisibility)])
                 .with_reaped_group_absent_checks(vec![Err(io::Error::other("eperm")), Ok(true)]);
                 let mut poll_eperm_managed = managed_for_test(poll_eperm_child);
-                if let Some(ActiveChild::Running(child)) = poll_eperm_managed.lifecycle.take() {
-                    poll_eperm_managed.lifecycle = Some(ActiveChild::RunningAfterGroupKill(child));
+                if let Some(ActiveChild::Running(child)) =
+                    poll_eperm_managed.lifecycle.take_active()
+                {
+                    poll_eperm_managed.lifecycle = super::super::super::ManagedLifecycle::Active(
+                        ActiveChild::RunningAfterGroupKill(child),
+                    );
                 }
                 assert_eq!(poll_eperm_managed.poll_stop_status(), ProcessStopStatus::Inconclusive);
                 assert_eq!(poll_eperm_managed.kill(), Ok(()));
@@ -6014,11 +6557,13 @@ mod tests {
                 let kill_calls = Arc::new(AtomicUsize::new(0));
                 let (reaped_tx, reaped_rx) = mpsc::sync_channel::<()>(1);
                 let mut managed = ManagedProcess {
-                    lifecycle: Some(ActiveChild::Running(SignalingChild {
-                        allow_reap: Arc::clone(&allow_reap),
-                        kill_calls: Arc::clone(&kill_calls),
-                        reaped_tx: Some(reaped_tx),
-                    })),
+                    lifecycle: super::super::super::ManagedLifecycle::Active(ActiveChild::Running(
+                        SignalingChild {
+                            allow_reap: Arc::clone(&allow_reap),
+                            kill_calls: Arc::clone(&kill_calls),
+                            reaped_tx: Some(reaped_tx),
+                        },
+                    )),
                     streams: StreamSlots { stdin: None, stdout: None, stderr: None },
                     clock: ManualClock::new(),
                     deadline: MonotonicInstant::from_millis(60_000),
@@ -6058,7 +6603,9 @@ mod tests {
                     Arc::clone(&reap_calls),
                 );
                 let mut managed = ManagedProcess {
-                    lifecycle: Some(ActiveChild::Running(child)),
+                    lifecycle: super::super::super::ManagedLifecycle::Active(ActiveChild::Running(
+                        child,
+                    )),
                     streams: StreamSlots {
                         stdin: None,
                         stdout: Some(OutputStreamSlot::pending(rx)),
@@ -6103,7 +6650,9 @@ mod tests {
                     Arc::clone(&reap_calls),
                 );
                 let mut managed = ManagedProcess {
-                    lifecycle: Some(ActiveChild::Running(child)),
+                    lifecycle: super::super::super::ManagedLifecycle::Active(ActiveChild::Running(
+                        child,
+                    )),
                     streams: StreamSlots {
                         stdin: None,
                         stdout: Some(OutputStreamSlot::ready_err(
@@ -6152,7 +6701,9 @@ mod tests {
                     Arc::new(AtomicUsize::new(0)),
                 );
                 let mut managed_err = ManagedProcess {
-                    lifecycle: Some(ActiveChild::Running(child_err)),
+                    lifecycle: super::super::super::ManagedLifecycle::Active(ActiveChild::Running(
+                        child_err,
+                    )),
                     streams: StreamSlots {
                         stdin: Some(StreamSlot::Ready(Err(io::Error::new(
                             io::ErrorKind::PermissionDenied,
@@ -6184,7 +6735,9 @@ mod tests {
                     Arc::new(AtomicUsize::new(0)),
                 );
                 let mut managed_pending = ManagedProcess {
-                    lifecycle: Some(ActiveChild::Running(child_pending)),
+                    lifecycle: super::super::super::ManagedLifecycle::Active(ActiveChild::Running(
+                        child_pending,
+                    )),
                     streams: StreamSlots {
                         stdin: Some(StreamSlot::Pending(rx)),
                         stdout: Some(OutputStreamSlot::ready_ok(b"ok".to_vec())),
@@ -6223,7 +6776,9 @@ mod tests {
                     Arc::clone(&reap_calls),
                 );
                 let mut managed = ManagedProcess {
-                    lifecycle: Some(ActiveChild::Running(child)),
+                    lifecycle: super::super::super::ManagedLifecycle::Active(ActiveChild::Running(
+                        child,
+                    )),
                     streams: StreamSlots {
                         stdin: None,
                         stdout: Some(OutputStreamSlot::ready_err(
@@ -6280,7 +6835,9 @@ mod tests {
                 }
 
                 let mut managed = ManagedProcess {
-                    lifecycle: Some(ActiveChild::Running(ReapFailsOnce { reap_failed: false })),
+                    lifecycle: super::super::super::ManagedLifecycle::Active(ActiveChild::Running(
+                        ReapFailsOnce { reap_failed: false },
+                    )),
                     streams: StreamSlots { stdin: None, stdout: None, stderr: None },
                     clock: ManualClock::new(),
                     deadline: MonotonicInstant::from_millis(60_000),
@@ -6318,7 +6875,9 @@ mod tests {
                     Arc::clone(&reap_calls),
                 );
                 let mut managed = ManagedProcess {
-                    lifecycle: Some(ActiveChild::Running(child)),
+                    lifecycle: super::super::super::ManagedLifecycle::Active(ActiveChild::Running(
+                        child,
+                    )),
                     streams: StreamSlots { stdin: None, stdout: None, stderr: None },
                     clock: Arc::clone(&clock),
                     deadline: clock.now().saturating_add_millis(timeout.as_millis()),
@@ -6350,7 +6909,7 @@ mod tests {
                     Arc::clone(&reap_calls2),
                 );
                 let mut managed2 = ManagedProcess {
-                    lifecycle: Some(ActiveChild::Running(child2)),
+                    lifecycle: ManagedLifecycle::Active(ActiveChild::Running(child2)),
                     streams: StreamSlots { stdin: None, stdout: None, stderr: None },
                     clock: Arc::clone(&clock2),
                     deadline: clock2.now().saturating_add_millis(timeout.as_millis()),
@@ -6394,7 +6953,7 @@ mod tests {
                     Arc::clone(&reaps),
                 );
                 let mut managed = ManagedProcess {
-                    lifecycle: Some(ActiveChild::Running(child)),
+                    lifecycle: ManagedLifecycle::Active(ActiveChild::Running(child)),
                     streams: StreamSlots {
                         stdin: None,
                         stdout: Some(OutputStreamSlot::ready_ok(b"late-success".to_vec())),
@@ -6425,7 +6984,7 @@ mod tests {
                     Arc::clone(&reaps2),
                 );
                 let mut draining = ManagedProcess {
-                    lifecycle: Some(ActiveChild::Running(child2)),
+                    lifecycle: ManagedLifecycle::Active(ActiveChild::Running(child2)),
                     streams: StreamSlots {
                         stdin: None,
                         stdout: Some(OutputStreamSlot::pending(rx)),
@@ -6468,7 +7027,7 @@ mod tests {
                     Arc::clone(&reaps3),
                 );
                 let mut crossing = ManagedProcess {
-                    lifecycle: Some(ActiveChild::Running(child3)),
+                    lifecycle: ManagedLifecycle::Active(ActiveChild::Running(child3)),
                     streams: StreamSlots {
                         stdin: None,
                         stdout: Some(OutputStreamSlot::ready_ok(b"crossed-deadline".to_vec())),
@@ -6540,7 +7099,9 @@ mod tests {
                     kill_calls: Arc::clone(&kill_calls),
                 };
                 let mut managed = ManagedProcess {
-                    lifecycle: Some(ActiveChild::Running(child)),
+                    lifecycle: super::super::super::ManagedLifecycle::Active(ActiveChild::Running(
+                        child,
+                    )),
                     streams: StreamSlots { stdin: None, stdout: None, stderr: None },
                     clock: Arc::clone(&clock),
                     deadline: clock.now().saturating_add_millis(timeout.as_millis()),
@@ -6555,11 +7116,11 @@ mod tests {
                 assert_eq!(managed.poll_stop_status(), ProcessStopStatus::StillRunning);
                 assert_eq!(managed.poll_stop_status(), ProcessStopStatus::Inconclusive);
                 assert_eq!(managed.poll_stop_status(), ProcessStopStatus::StillRunning);
-                assert_eq!(managed.poll_stop_status(), ProcessStopStatus::ConfirmedStopped);
+                assert!(managed.poll_stop_status().is_confirmed());
                 assert!(!managed.is_active());
                 assert_eq!(kill_calls.load(Ordering::Acquire), 0);
                 // Subsequent polls continue reporting ConfirmedStopped (never "already completed").
-                assert_eq!(managed.poll_stop_status(), ProcessStopStatus::ConfirmedStopped);
+                assert!(managed.poll_stop_status().is_confirmed());
             }
 
             #[test]
@@ -6589,7 +7150,9 @@ mod tests {
                     Arc::clone(&reaps1),
                 );
                 let mut managed1 = ManagedProcess {
-                    lifecycle: Some(ActiveChild::Running(child1)),
+                    lifecycle: super::super::super::ManagedLifecycle::Active(ActiveChild::Running(
+                        child1,
+                    )),
                     streams: StreamSlots { stdin: None, stdout: None, stderr: None },
                     clock: Arc::clone(&clock1),
                     deadline: clock1.now().saturating_add_millis(timeout.as_millis()),
@@ -6619,7 +7182,7 @@ mod tests {
                     Arc::clone(&reaps2),
                 );
                 let mut managed2 = ManagedProcess {
-                    lifecycle: Some(ActiveChild::Running(child2)),
+                    lifecycle: ManagedLifecycle::Active(ActiveChild::Running(child2)),
                     streams: StreamSlots { stdin: None, stdout: None, stderr: None },
                     clock: Arc::clone(&clock2),
                     deadline: clock2.now().saturating_add_millis(timeout.as_millis()),
@@ -6663,7 +7226,7 @@ mod tests {
                     Arc::clone(&reaps3),
                 );
                 let mut managed3 = ManagedProcess {
-                    lifecycle: Some(ActiveChild::Running(child3)),
+                    lifecycle: ManagedLifecycle::Active(ActiveChild::Running(child3)),
                     streams: StreamSlots { stdin: None, stdout: None, stderr: None },
                     clock: Arc::clone(&clock3),
                     deadline: clock3.now().saturating_add_millis(timeout.as_millis()),
@@ -6687,7 +7250,9 @@ mod tests {
                     Arc::clone(&reaps4),
                 );
                 let mut managed4 = ManagedProcess {
-                    lifecycle: Some(ActiveChild::Running(init_child)),
+                    lifecycle: super::super::super::ManagedLifecycle::Active(ActiveChild::Running(
+                        init_child,
+                    )),
                     streams: StreamSlots { stdin: None, stdout: None, stderr: None },
                     clock: ManualClock::new(),
                     deadline: MonotonicInstant::from_millis(2_000),
@@ -6713,7 +7278,9 @@ mod tests {
                     Arc::clone(&reaps5),
                 );
                 let mut managed5 = ManagedProcess {
-                    lifecycle: Some(ActiveChild::Running(stuck_init_child)),
+                    lifecycle: super::super::super::ManagedLifecycle::Active(ActiveChild::Running(
+                        stuck_init_child,
+                    )),
                     streams: StreamSlots { stdin: None, stdout: None, stderr: None },
                     clock: ManualClock::new(),
                     deadline: MonotonicInstant::from_millis(2_000),
@@ -6744,11 +7311,11 @@ mod tests {
                 impl ProcessRunner for CustomCancellableRunner {
                     fn run(&mut self, _: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
                         let _ = self.run_calls.fetch_add(1, Ordering::AcqRel);
-                        Ok(ProcessOutput {
-                            exit: ProcessExit::SUCCESS,
-                            stdout: "ran".to_owned(),
-                            stderr: String::new(),
-                        })
+                        Ok(ProcessOutput::new(
+                            ProcessExit::SUCCESS,
+                            "ran".to_owned(),
+                            String::new(),
+                        ))
                     }
 
                     fn run_cancellable(
@@ -6799,11 +7366,11 @@ mod tests {
                     );
                     assert_eq!(
                         out,
-                        Ok(Some(ProcessOutput {
-                            exit: ProcessExit::SUCCESS,
-                            stdout: "ok\n".to_owned(),
-                            stderr: String::new(),
-                        }))
+                        Ok(Some(ProcessOutput::new(
+                            ProcessExit::SUCCESS,
+                            "ok\n".to_owned(),
+                            String::new()
+                        )))
                     );
                 });
                 assert_eq!(checked, Some(()));
@@ -6953,11 +7520,11 @@ mod tests {
                     );
                     assert_eq!(
                         run_out,
-                        Ok(ProcessOutput {
-                            exit: ProcessExit::SUCCESS,
-                            stdout: "ok\n".to_owned(),
-                            stderr: String::new(),
-                        })
+                        Ok(ProcessOutput::new(
+                            ProcessExit::SUCCESS,
+                            "ok\n".to_owned(),
+                            String::new()
+                        ))
                     );
                     assert_descendant_marker_dead(&marker_file, "completion drain run");
 
@@ -6973,11 +7540,11 @@ mod tests {
                         );
                         assert_eq!(
                             wait_out,
-                            Ok(ProcessOutput {
-                                exit: ProcessExit::SUCCESS,
-                                stdout: "ok\n".to_owned(),
-                                stderr: String::new(),
-                            })
+                            Ok(ProcessOutput::new(
+                                ProcessExit::SUCCESS,
+                                "ok\n".to_owned(),
+                                String::new()
+                            ))
                         );
                         assert_descendant_marker_dead(&marker_file, "completion drain spawn");
                     }
@@ -7078,11 +7645,11 @@ mod tests {
                 {
                     let _ = rx.recv();
                 }
-                Ok(ProcessOutput {
-                    exit: ProcessExit::SUCCESS,
-                    stdout: spec.stdin.as_str().to_owned(),
-                    stderr: String::new(),
-                })
+                Ok(ProcessOutput::new(
+                    ProcessExit::SUCCESS,
+                    spec.stdin.as_str().to_owned(),
+                    String::new(),
+                ))
             }
         }
 
@@ -7138,10 +7705,7 @@ mod tests {
                             thread::sleep(Duration::from_millis(1));
                         }
                         assert!(handle.is_cancelled());
-                        assert_eq!(
-                            handle.poll_stop_status(),
-                            super::super::ProcessStopStatus::ConfirmedStopped
-                        );
+                        assert!(handle.poll_stop_status().is_confirmed());
                         assert!(handle.try_wait().is_err());
                         assert!(handle.retain_resource(Box::new(42u8)).is_some());
                     }
@@ -7324,17 +7888,13 @@ mod tests {
                         let _ = release_tx.send(());
 
                         let deadline = Instant::now() + Duration::from_secs(5);
-                        while blocker.poll_stop_status()
-                            != super::super::ProcessStopStatus::ConfirmedStopped
-                        {
+                        while !blocker.poll_stop_status().is_confirmed() {
                             assert!(Instant::now() < deadline);
                             thread::sleep(Duration::from_millis(1));
                         }
                         assert_eq!(blocker.kill(), Ok(()));
 
-                        while cancelled.poll_stop_status()
-                            != super::super::ProcessStopStatus::ConfirmedStopped
-                        {
+                        while !cancelled.poll_stop_status().is_confirmed() {
                             assert!(Instant::now() < deadline);
                             thread::sleep(Duration::from_millis(1));
                         }
@@ -7446,8 +8006,7 @@ mod tests {
                     assert_eq!(h.try_wait(), Ok(None));
                     let _ = release_tx.send(());
                     let deadline = Instant::now() + Duration::from_secs(5);
-                    while h.poll_stop_status() != super::super::ProcessStopStatus::ConfirmedStopped
-                    {
+                    while !h.poll_stop_status().is_confirmed() {
                         assert!(Instant::now() < deadline);
                         thread::sleep(Duration::from_millis(1));
                     }
@@ -7464,11 +8023,11 @@ mod tests {
             let checked = sample_spec("cli-drop-ok", &[], "").map(|ok_spec| {
                 let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
                 let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
-                let expected = ProcessOutput {
-                    exit: ProcessExit::SUCCESS,
-                    stdout: "after-drop".to_owned(),
-                    stderr: String::new(),
-                };
+                let expected = ProcessOutput::new(
+                    ProcessExit::SUCCESS,
+                    "after-drop".to_owned(),
+                    String::new(),
+                );
                 let runner = DropBlockingRunner {
                     run_entered_tx: None,
                     return_output: Some(expected.clone()),
@@ -7529,11 +8088,11 @@ mod tests {
             let checked = sample_spec("cli-tls-drop", &[], "").map(|spec| {
                 let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
                 let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
-                let expected = ProcessOutput {
-                    exit: ProcessExit::SUCCESS,
-                    stdout: "after-tls-drop".to_owned(),
-                    stderr: String::new(),
-                };
+                let expected = ProcessOutput::new(
+                    ProcessExit::SUCCESS,
+                    "after-tls-drop".to_owned(),
+                    String::new(),
+                );
                 let runner = TlsDropBlockingRunner {
                     pending_gate: Arc::new(Mutex::new(Some(DropGate {
                         entered_tx,
@@ -7553,8 +8112,7 @@ mod tests {
                     assert!(h.kill().is_err());
                     let _ = release_tx.send(());
                     let deadline = Instant::now() + Duration::from_secs(5);
-                    while h.poll_stop_status() != super::super::ProcessStopStatus::ConfirmedStopped
-                    {
+                    while !h.poll_stop_status().is_confirmed() {
                         assert!(Instant::now() < deadline);
                         thread::sleep(Duration::from_millis(1));
                     }
@@ -7589,11 +8147,7 @@ mod tests {
                 budget_ms: u64,
             ) -> Result<ProcessOutput, ProcessError> {
                 self.observed_budget_ms.store(budget_ms, std::sync::atomic::Ordering::Release);
-                Ok(ProcessOutput {
-                    exit: ProcessExit::SUCCESS,
-                    stdout: "ok".to_owned(),
-                    stderr: String::new(),
-                })
+                Ok(ProcessOutput::new(ProcessExit::SUCCESS, "ok".to_owned(), String::new()))
             }
 
             fn run_cancellable_with_budget(
@@ -7723,11 +8277,7 @@ mod tests {
                 budget_ms: u64,
             ) -> Result<ProcessOutput, ProcessError> {
                 self.observed_budget_ms.store(budget_ms, std::sync::atomic::Ordering::Release);
-                Ok(ProcessOutput {
-                    exit: ProcessExit::SUCCESS,
-                    stdout: "ok".to_owned(),
-                    stderr: String::new(),
-                })
+                Ok(ProcessOutput::new(ProcessExit::SUCCESS, "ok".to_owned(), String::new()))
             }
 
             fn run_cancellable_with_budget(
@@ -7962,7 +8512,9 @@ mod tests {
                     match self.0.load(Ordering::Acquire) {
                         0 => super::super::ProcessStopStatus::StillRunning,
                         1 => super::super::ProcessStopStatus::Inconclusive,
-                        _ => super::super::ProcessStopStatus::ConfirmedStopped,
+                        _ => super::super::ProcessStopStatus::ConfirmedStopped(
+                            super::super::ConfirmedTermination::from_reaped_group(),
+                        ),
                     }
                 }
             }
@@ -8020,7 +8572,9 @@ mod tests {
                     state.store(2, Ordering::Release);
                     assert_eq!(
                         h.poll_stop_status(),
-                        super::super::ProcessStopStatus::ConfirmedStopped
+                        super::super::ProcessStopStatus::ConfirmedStopped(
+                            super::super::ConfirmedTermination::from_reaped_group()
+                        )
                     );
                     assert_eq!(h.kill(), Ok(()));
                 }
@@ -8049,7 +8603,9 @@ mod tests {
 
             fn poll_stop_status(&mut self) -> super::super::ProcessStopStatus {
                 if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
-                    super::super::ProcessStopStatus::ConfirmedStopped
+                    super::super::ProcessStopStatus::ConfirmedStopped(
+                        super::super::ConfirmedTermination::from_reaped_group(),
+                    )
                 } else {
                     super::super::ProcessStopStatus::StillRunning
                 }
@@ -8164,13 +8720,17 @@ mod tests {
                         );
                         assert_eq!(
                             a.poll_stop_status(),
-                            super::super::ProcessStopStatus::ConfirmedStopped
+                            super::super::ProcessStopStatus::ConfirmedStopped(
+                                super::super::ConfirmedTermination::from_reaped_group()
+                            )
                         );
 
                         stopped_b.store(true, Ordering::Release);
                         assert_eq!(
                             b.poll_stop_status(),
-                            super::super::ProcessStopStatus::ConfirmedStopped
+                            super::super::ProcessStopStatus::ConfirmedStopped(
+                                super::super::ConfirmedTermination::from_reaped_group()
+                            )
                         );
                     }
                 },
@@ -8319,11 +8879,11 @@ mod tests {
             assert_eq!(runner.recorded(), []);
 
             runner.push_stdout("first");
-            runner.push_output(ProcessOutput {
-                exit: ProcessExit::Exited(ExitCode::const_new::<2>()),
-                stdout: String::new(),
-                stderr: "bad".to_owned(),
-            });
+            runner.push_output(ProcessOutput::new(
+                ProcessExit::Exited(ExitCode::const_new::<2>()),
+                String::new(),
+                "bad".to_owned(),
+            ));
             runner.push_error(ProcessError::IoFailed("pipe closed".to_owned()));
             assert_eq!(runner.remaining(), 3);
 
@@ -8334,19 +8894,19 @@ mod tests {
                 .map(|(((spec_a, spec_b), spec_c), spec_d)| {
                     assert_eq!(
                         runner.run(&spec_a),
-                        Ok(ProcessOutput {
-                            exit: ProcessExit::SUCCESS,
-                            stdout: "first".to_owned(),
-                            stderr: String::new(),
-                        })
+                        Ok(ProcessOutput::new(
+                            ProcessExit::SUCCESS,
+                            "first".to_owned(),
+                            String::new()
+                        ))
                     );
                     assert_eq!(
                         runner.run(&spec_b),
-                        Ok(ProcessOutput {
-                            exit: ProcessExit::Exited(ExitCode::const_new::<2>()),
-                            stdout: String::new(),
-                            stderr: "bad".to_owned(),
-                        })
+                        Ok(ProcessOutput::new(
+                            ProcessExit::Exited(ExitCode::const_new::<2>()),
+                            String::new(),
+                            "bad".to_owned()
+                        ))
                     );
                     assert_eq!(
                         runner.run(&spec_c),
@@ -8358,11 +8918,11 @@ mod tests {
                 });
             assert_eq!(checked, Some(()));
 
-            let preloaded = FakeProcessRunner::with_responses([Ok(ProcessOutput {
-                exit: ProcessExit::SUCCESS,
-                stdout: "pre".to_owned(),
-                stderr: String::new(),
-            })]);
+            let preloaded = FakeProcessRunner::with_responses([Ok(ProcessOutput::new(
+                ProcessExit::SUCCESS,
+                "pre".to_owned(),
+                String::new(),
+            ))]);
             assert_eq!(preloaded.remaining(), 1);
         }
 
@@ -8453,15 +9013,14 @@ mod tests {
 
                 #[test]
                 fn delegates_try_wait_to_inner_handle() {
-                    let expected = ProcessOutput {
-                        exit: ProcessExit::SUCCESS,
-                        stdout: "ok".to_owned(),
-                        stderr: String::new(),
-                    };
+                    let expected =
+                        ProcessOutput::new(ProcessExit::SUCCESS, "ok".to_owned(), String::new());
                     let mut boxed = BoxedSpawnedProcess::new(Box::new(StubHandle {
                         wait_result: Ok(Some(expected.clone())),
                         kill_result: Ok(()),
-                        stop_status: ProcessStopStatus::ConfirmedStopped,
+                        stop_status: ProcessStopStatus::ConfirmedStopped(
+                            super::super::super::super::ConfirmedTermination::from_reaped_group(),
+                        ),
                         consume_resource: false,
                     }));
                     assert_eq!(boxed.try_wait(), Ok(Some(expected)));
@@ -8992,11 +9551,7 @@ mod tests {
 
             fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
                 self.plain_calls += 1;
-                Ok(ProcessOutput {
-                    exit: ProcessExit::SUCCESS,
-                    stdout: "plain".to_owned(),
-                    stderr: String::new(),
-                })
+                Ok(ProcessOutput::new(ProcessExit::SUCCESS, "plain".to_owned(), String::new()))
             }
 
             fn run_with_budget(
@@ -9008,11 +9563,7 @@ mod tests {
                 self.last_timeout = Some(timeout);
                 self.last_budget_ms = Some(budget_ms);
                 self.last_cancellable = false;
-                Ok(ProcessOutput {
-                    exit: ProcessExit::SUCCESS,
-                    stdout: "budget".to_owned(),
-                    stderr: String::new(),
-                })
+                Ok(ProcessOutput::new(ProcessExit::SUCCESS, "budget".to_owned(), String::new()))
             }
 
             fn run_cancellable_with_budget(
@@ -9025,11 +9576,11 @@ mod tests {
                 self.last_timeout = Some(timeout);
                 self.last_budget_ms = Some(budget_ms);
                 self.last_cancellable = true;
-                Ok(Some(ProcessOutput {
-                    exit: ProcessExit::SUCCESS,
-                    stdout: "cancellable-budget".to_owned(),
-                    stderr: String::new(),
-                }))
+                Ok(Some(ProcessOutput::new(
+                    ProcessExit::SUCCESS,
+                    "cancellable-budget".to_owned(),
+                    String::new(),
+                )))
             }
         }
 
@@ -9209,8 +9760,9 @@ mod proptests {
     use proptest::prelude::*;
 
     use super::{
-        CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ExitCode, FakeProcessRunner,
-        MAX_CLI_TIMEOUT_SECS, ProcessError, ProcessExit, ProcessOutput, ProcessRunner, ProgramName,
+        CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ConfirmedTermination, ExitCode,
+        FakeProcessRunner, MAX_CLI_TIMEOUT_SECS, ProcessError, ProcessExit, ProcessOutput,
+        ProcessRunner, ProcessStopStatus, ProgramName, StdinDeliveryState, TerminationProofBasis,
     };
 
     mod command_stdin {
@@ -9299,6 +9851,102 @@ mod proptests {
         }
     }
 
+    mod stdin_delivery_state {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn partitions_complete_and_early_exit_for_every_member(idx in 0usize..3) {
+                let state = StdinDeliveryState::members()[idx];
+                prop_assert_ne!(state.is_complete(), state.was_interrupted_by_early_exit());
+                if state.was_interrupted_by_early_exit() {
+                    prop_assert!(state.had_payload());
+                }
+                prop_assert_eq!(StdinDeliveryState::parse(state.as_str()), Ok(state));
+            }
+        }
+    }
+
+    mod termination_proof_basis {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_confirmed_termination_classification_for_every_member(idx in 0usize..4) {
+                let basis = TerminationProofBasis::members()[idx];
+                let witness = match basis {
+                    TerminationProofBasis::LeaderAndGroupReaped => {
+                        ConfirmedTermination::from_reaped_group()
+                    }
+                    TerminationProofBasis::LeaderReapedGroupAbsent => {
+                        ConfirmedTermination::from_reaped_group_absent()
+                    }
+                    TerminationProofBasis::ThreadedWorkerExited => {
+                        ConfirmedTermination::from_threaded_worker_exit()
+                    }
+                    TerminationProofBasis::OutputReaped => {
+                        ConfirmedTermination::from_output_reaped()
+                    }
+                };
+                prop_assert_eq!(witness.basis(), basis);
+                prop_assert_eq!(witness.is_os_group_confirmed(), basis.is_os_group_proof());
+                prop_assert_eq!(TerminationProofBasis::parse(basis.as_str()), Ok(basis));
+            }
+        }
+    }
+
+    mod process_output {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn preserves_fields_across_stdin_delivery_variants(
+                code in any::<u8>(),
+                stdout in "[a-z0-9]{0,16}",
+                stderr in "[a-z0-9]{0,16}",
+                idx in 0usize..3,
+            ) {
+                let state = StdinDeliveryState::members()[idx];
+                let out = ProcessOutput::new(ProcessExit::Exited(ExitCode::new(code)), stdout.clone(), stderr.clone())
+                    .with_stdin_delivery(state);
+                prop_assert_eq!(out.exit, ProcessExit::Exited(ExitCode::new(code)));
+                prop_assert_eq!(out.stdout, stdout);
+                prop_assert_eq!(out.stderr, stderr);
+                prop_assert_eq!(out.stdin_delivery, state);
+            }
+        }
+    }
+
+    mod process_stop_status {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn confirmed_iff_termination_witness_present(variant in 0u8..4, body in "[a-z]{0,8}") {
+                let status = match variant {
+                    0 => ProcessStopStatus::confirmed_with_output(ProcessOutput::new(
+                        ProcessExit::SUCCESS,
+                        body.clone(),
+                        String::new(),
+                    )),
+                    1 => ProcessStopStatus::ConfirmedStopped(
+                        ConfirmedTermination::from_reaped_group(),
+                    ),
+                    2 => ProcessStopStatus::StillRunning,
+                    _ => ProcessStopStatus::Inconclusive,
+                };
+                prop_assert_eq!(status.is_confirmed(), status.termination().is_some());
+                prop_assert_eq!(status.is_confirmed(), variant <= 1);
+                let out = status.into_output();
+                if variant == 0 {
+                    prop_assert_eq!(out.map(|o| o.stdout), Some(body));
+                } else {
+                    prop_assert_eq!(out, None);
+                }
+            }
+        }
+    }
+
     mod fake_process_runner {
         use super::*;
 
@@ -9324,11 +9972,7 @@ mod proptests {
                         let out = runner.run(&spec);
                         prop_assert_eq!(
                             out,
-                            Ok(ProcessOutput {
-                                exit: ProcessExit::SUCCESS,
-                                stdout: payload.clone(),
-                                stderr: String::new(),
-                            })
+                            Ok(ProcessOutput::new(ProcessExit::SUCCESS, payload.clone(), String::new()))
                         );
                         expected_specs.push(spec);
                     }
@@ -9413,11 +10057,11 @@ mod proptests {
 
         impl SpawnedProcess for PropHandle {
             fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
-                Ok(Some(ProcessOutput {
-                    exit: ProcessExit::SUCCESS,
-                    stdout: self.stdout.clone(),
-                    stderr: String::new(),
-                }))
+                Ok(Some(ProcessOutput::new(
+                    ProcessExit::SUCCESS,
+                    self.stdout.clone(),
+                    String::new(),
+                )))
             }
 
             fn kill(&mut self) -> Result<(), ProcessError> {
@@ -9432,7 +10076,9 @@ mod proptests {
                 match self.status_idx % 3 {
                     0 => ProcessStopStatus::StillRunning,
                     1 => ProcessStopStatus::Inconclusive,
-                    _ => ProcessStopStatus::ConfirmedStopped,
+                    _ => ProcessStopStatus::ConfirmedStopped(
+                        super::super::ConfirmedTermination::from_reaped_group(),
+                    ),
                 }
             }
 
@@ -9518,7 +10164,10 @@ mod proptests {
                         let expected_status = match status_idx % 3 {
                             0 => ProcessStopStatus::StillRunning,
                             1 => ProcessStopStatus::Inconclusive,
-                            _ => ProcessStopStatus::ConfirmedStopped,
+                            _ => ProcessStopStatus::ConfirmedStopped(
+                                super::super::super::super::ConfirmedTermination::from_reaped_group(
+                                ),
+                            ),
                         };
                         prop_assert_eq!(boxed.poll_stop_status(), expected_status);
                     }
@@ -9946,11 +10595,7 @@ mod proptests {
         impl ProcessRunner for PropBudgetDefaultRunner {
             fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
                 self.plain_calls += 1;
-                Ok(ProcessOutput {
-                    exit: ProcessExit::SUCCESS,
-                    stdout: "plain".to_owned(),
-                    stderr: String::new(),
-                })
+                Ok(ProcessOutput::new(ProcessExit::SUCCESS, "plain".to_owned(), String::new()))
             }
 
             fn run_with_budget(
@@ -9960,11 +10605,7 @@ mod proptests {
                 budget_ms: u64,
             ) -> Result<ProcessOutput, ProcessError> {
                 self.last_budget_ms = Some(budget_ms);
-                Ok(ProcessOutput {
-                    exit: ProcessExit::SUCCESS,
-                    stdout: "budget".to_owned(),
-                    stderr: String::new(),
-                })
+                Ok(ProcessOutput::new(ProcessExit::SUCCESS, "budget".to_owned(), String::new()))
             }
 
             fn run_cancellable_with_budget(
@@ -9975,11 +10616,11 @@ mod proptests {
                 _cancelled: &AtomicBool,
             ) -> Result<Option<ProcessOutput>, ProcessError> {
                 self.last_budget_ms = Some(budget_ms);
-                Ok(Some(ProcessOutput {
-                    exit: ProcessExit::SUCCESS,
-                    stdout: "budget".to_owned(),
-                    stderr: String::new(),
-                }))
+                Ok(Some(ProcessOutput::new(
+                    ProcessExit::SUCCESS,
+                    "budget".to_owned(),
+                    String::new(),
+                )))
             }
         }
 
