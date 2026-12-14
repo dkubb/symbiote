@@ -16,6 +16,7 @@ mod worker;
 pub use crate::env_policy::{
     BASE_ALLOWED_CHILD_ENV_EXACT, CA_BUNDLE_ENV_VARS, CODEX_CONFIG_ENV_VARS, EnvVarName,
     EnvVarNameError, MAX_ENV_VAR_NAME_BYTES, NETWORK_PROXY_ENV_VARS, OperationalEnvProfile,
+    OperationalEnvVarName, OperationalEnvVarNameError,
 };
 pub use crate::envelope::{
     ExpansionDto, ParseError, ParsedProviderOutput, ProviderResponseDto, ResponseSchemaProfile,

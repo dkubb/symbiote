@@ -747,6 +747,104 @@ verin::verus! {
             is_secret_like_posix_bytes(self.inner.as_str().as_bytes())
         }
     }
+
+    /// Typed error returned when constructing an [`OperationalEnvVarName`] fails
+    /// POSIX syntax validation or rejects a secret-shaped name.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum OperationalEnvVarNameError {
+        /// Raw input was not a valid POSIX [`EnvVarName`].
+        InvalidName(EnvVarNameError),
+        /// Valid POSIX name matched a secret-indicating token and cannot be
+        /// added to non-secret operational passthrough.
+        SecretLikeName,
+    }
+
+    /// Validated non-secret operational environment variable name.
+    ///
+    /// Structurally rejects secret-shaped variable names (such as `*_API_KEY`,
+    /// `*_SECRET`, `*_TOKEN`, `*_PASSWORD`, `*_AUTH`, `*_CREDENTIAL`) so
+    /// operational passthrough cannot smuggle secret forwarding.
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct OperationalEnvVarName {
+        inner: EnvVarName,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    impl View for OperationalEnvVarName {
+        type V = Seq<u8>;
+
+        closed spec fn view(&self) -> Seq<u8> {
+            self.inner@
+        }
+    }
+
+    impl OperationalEnvVarName {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            spec_is_valid_posix_env_name(self.inner@) && !spec_is_secret_like_bytes(self.inner@)
+        }
+
+        /// Validate that `name` is not secret-shaped and wrap it as an
+        /// [`OperationalEnvVarName`].
+        ///
+        /// # Errors
+        ///
+        /// Returns [`OperationalEnvVarNameError::SecretLikeName`] when
+        /// `name.is_secret_like()` is `true`.
+        pub fn from_env_var_name(name: EnvVarName) -> (out: Result<
+            Self,
+            OperationalEnvVarNameError,
+        >)
+            ensures
+                match out {
+                    Ok(op) => op@ == name@
+                        && spec_is_valid_posix_env_name(op@)
+                        && !spec_is_secret_like_bytes(op@),
+                    Err(OperationalEnvVarNameError::SecretLikeName) => spec_is_secret_like_bytes(
+                        name@,
+                    ),
+                    Err(OperationalEnvVarNameError::InvalidName(_)) => false,
+                },
+        {
+            proof {
+                vstd::prelude::use_type_invariant(&name);
+            }
+            if name.is_secret_like() {
+                return Err(OperationalEnvVarNameError::SecretLikeName);
+            }
+            Ok(Self { inner: name })
+        }
+
+        /// Borrow the validated non-secret environment variable name as `&str`.
+        #[inline]
+        #[must_use]
+        pub fn as_str(&self) -> (out: &str)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self@,
+                spec_is_valid_posix_env_name(self@),
+                !spec_is_secret_like_bytes(self@),
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.inner.as_str()
+        }
+
+        /// Borrow the underlying validated [`EnvVarName`].
+        #[inline]
+        #[must_use]
+        pub fn as_env_var_name(&self) -> (out: &EnvVarName)
+            ensures
+                out@ == self@,
+                spec_is_valid_posix_env_name(out@),
+                !spec_is_secret_like_bytes(out@),
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            &self.inner
+        }
+    }
 }
 
 impl fmt::Display for EnvVarNameError {
@@ -828,6 +926,82 @@ impl<'de> serde::Deserialize<'de> for EnvVarName {
     }
 }
 
+impl fmt::Display for OperationalEnvVarNameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidName(err) => err.fmt(f),
+            Self::SecretLikeName => f.write_str(
+                "secret-shaped environment variable name must use explicit secret forwarding",
+            ),
+        }
+    }
+}
+
+impl core::error::Error for OperationalEnvVarNameError {}
+
+impl Clone for OperationalEnvVarName {
+    fn clone(&self) -> Self {
+        Self { inner: self.inner.clone() }
+    }
+}
+
+impl OperationalEnvVarName {
+    /// Validate `raw` as a non-secret POSIX environment variable name and
+    /// construct an [`OperationalEnvVarName`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OperationalEnvVarNameError::InvalidName`] when `raw` fails
+    /// POSIX [`EnvVarName`] validation, or
+    /// [`OperationalEnvVarNameError::SecretLikeName`] when `raw` contains a
+    /// secret-indicating token.
+    pub fn try_new(raw: impl Into<String>) -> Result<Self, OperationalEnvVarNameError> {
+        let name = EnvVarName::try_new(raw).map_err(OperationalEnvVarNameError::InvalidName)?;
+        Self::from_env_var_name(name)
+    }
+}
+
+impl fmt::Display for OperationalEnvVarName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for OperationalEnvVarName {
+    type Err = OperationalEnvVarNameError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::try_new(s.to_owned())
+    }
+}
+
+impl TryFrom<&str> for OperationalEnvVarName {
+    type Error = OperationalEnvVarNameError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::from_str(value)
+    }
+}
+
+impl serde::Serialize for OperationalEnvVarName {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.inner.serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for OperationalEnvVarName {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let name = EnvVarName::deserialize(deserializer)?;
+        Self::from_env_var_name(name).map_err(serde::de::Error::custom)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::str::FromStr;
@@ -835,7 +1009,176 @@ mod tests {
     use super::{
         BASE_ALLOWED_CHILD_ENV_EXACT, CA_BUNDLE_ENV_VARS, CODEX_CONFIG_ENV_VARS, EnvVarName,
         EnvVarNameError, MAX_ENV_VAR_NAME_BYTES, NETWORK_PROXY_ENV_VARS, OperationalEnvProfile,
+        OperationalEnvVarName, OperationalEnvVarNameError,
     };
+
+    mod operational_env_var_name_error {
+        use super::*;
+
+        mod fmt {
+            use super::*;
+
+            mod display {
+                use super::*;
+
+                mod fmt {
+                    use super::*;
+
+                    #[test]
+                    fn displays_both_invalid_name_and_secret_like_variants() {
+                        let invalid =
+                            OperationalEnvVarNameError::InvalidName(EnvVarNameError::LeadingDigit);
+                        assert!(invalid.to_string().contains("digit"));
+
+                        let secret = OperationalEnvVarNameError::SecretLikeName;
+                        assert!(secret.to_string().contains("secret"));
+
+                        for err in [invalid, secret] {
+                            let dyn_err: &dyn core::error::Error = &err;
+                            assert_eq!(dyn_err.to_string(), err.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod operational_env_var_name {
+        use super::*;
+
+        mod try_new {
+            use super::*;
+
+            #[test]
+            fn accepts_operational_names_and_rejects_invalid_or_secret_names() {
+                let codex = OperationalEnvVarName::try_new("CODEX_HOME");
+                assert_eq!(codex.as_ref().map(OperationalEnvVarName::as_str), Ok("CODEX_HOME"));
+                assert_eq!(codex.as_ref().map(|v| v.as_env_var_name().as_str()), Ok("CODEX_HOME"));
+
+                assert_eq!(
+                    OperationalEnvVarName::try_new("9BAD"),
+                    Err(OperationalEnvVarNameError::InvalidName(EnvVarNameError::LeadingDigit))
+                );
+                assert_eq!(
+                    OperationalEnvVarName::try_new("OPENAI_API_KEY"),
+                    Err(OperationalEnvVarNameError::SecretLikeName)
+                );
+                assert_eq!(
+                    OperationalEnvVarName::try_new("aws_secret_access_key"),
+                    Err(OperationalEnvVarNameError::SecretLikeName)
+                );
+                assert_eq!(
+                    OperationalEnvVarName::try_new("GITHUB_TOKEN"),
+                    Err(OperationalEnvVarNameError::SecretLikeName)
+                );
+            }
+        }
+
+        mod clone {
+            use super::*;
+
+            #[test]
+            fn clones_preserving_exact_operational_name() {
+                let name = OperationalEnvVarName::try_new("NODE_EXTRA_CA_CERTS").ok();
+                assert_eq!(name.clone(), name);
+            }
+        }
+
+        mod fmt {
+            use super::*;
+
+            mod display {
+                use super::*;
+
+                mod fmt {
+                    use super::*;
+
+                    #[test]
+                    fn formats_inner_operational_name() {
+                        let name = OperationalEnvVarName::try_new("CODEX_HOME").ok();
+                        assert_eq!(
+                            name.as_ref().map(ToString::to_string).as_deref(),
+                            Some("CODEX_HOME")
+                        );
+                    }
+                }
+            }
+        }
+
+        mod from_str {
+            use super::*;
+
+            #[test]
+            fn parses_operational_and_rejects_secret_names() {
+                assert_eq!(
+                    OperationalEnvVarName::from_str("CODEX_HOME")
+                        .as_ref()
+                        .map(OperationalEnvVarName::as_str),
+                    Ok("CODEX_HOME")
+                );
+                assert_eq!(
+                    OperationalEnvVarName::from_str("GEMINI_API_KEY"),
+                    Err(OperationalEnvVarNameError::SecretLikeName)
+                );
+            }
+        }
+
+        mod try_from {
+            use super::*;
+
+            mod str {
+                use super::*;
+
+                #[test]
+                fn converts_str_and_rejects_secret_names() {
+                    assert_eq!(
+                        OperationalEnvVarName::try_from("SSL_CERT_FILE")
+                            .as_ref()
+                            .map(OperationalEnvVarName::as_str),
+                        Ok("SSL_CERT_FILE")
+                    );
+                    assert_eq!(
+                        OperationalEnvVarName::try_from("DB_PASSWORD"),
+                        Err(OperationalEnvVarNameError::SecretLikeName)
+                    );
+                }
+            }
+        }
+
+        mod serde {
+            use super::*;
+
+            mod serialize {
+                use super::*;
+
+                #[test]
+                fn serializes_as_json_string() {
+                    let name = OperationalEnvVarName::try_new("CODEX_HOME").ok();
+                    let encoded = name.as_ref().and_then(|v| serde_json::to_string(v).ok());
+                    assert_eq!(encoded.as_deref(), Some("\"CODEX_HOME\""));
+                }
+            }
+
+            mod deserialize {
+                use super::*;
+
+                #[test]
+                fn deserializes_operational_and_rejects_secret_or_invalid_json() {
+                    let parsed = serde_json::from_str::<OperationalEnvVarName>("\"CODEX_HOME\"");
+                    assert_eq!(
+                        parsed.as_ref().map(OperationalEnvVarName::as_str).ok(),
+                        Some("CODEX_HOME")
+                    );
+                    assert!(
+                        serde_json::from_str::<OperationalEnvVarName>("\"OPENAI_API_KEY\"")
+                            .is_err()
+                    );
+                    assert!(serde_json::from_str::<OperationalEnvVarName>("\"1BAD\"").is_err());
+                    assert!(serde_json::from_str::<OperationalEnvVarName>("123").is_err());
+                }
+            }
+        }
+    }
 
     mod operational_env_profile {
         use super::*;
@@ -1140,7 +1483,211 @@ mod proptests {
     use super::{
         CA_BUNDLE_ENV_VARS, CODEX_CONFIG_ENV_VARS, EnvVarName, EnvVarNameError,
         MAX_ENV_VAR_NAME_BYTES, NETWORK_PROXY_ENV_VARS, OperationalEnvProfile,
+        OperationalEnvVarName, OperationalEnvVarNameError,
     };
+
+    mod operational_env_var_name_error {
+        use super::*;
+
+        mod fmt {
+            use super::*;
+
+            mod display {
+                use super::*;
+
+                mod fmt {
+                    use super::*;
+
+                    proptest! {
+                        #[test]
+                        fn formats_both_variants_non_empty(actual in 0usize..=256) {
+                            let inv = OperationalEnvVarNameError::InvalidName(
+                                EnvVarNameError::ByteLen { actual },
+                            );
+                            prop_assert!(inv.to_string().contains(&actual.to_string()));
+                            prop_assert!(
+                                OperationalEnvVarNameError::SecretLikeName
+                                    .to_string()
+                                    .contains("secret")
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod operational_env_var_name {
+        use super::*;
+
+        mod try_new {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn accepts_clean_names_and_rejects_secret_or_invalid_names(
+                    clean_idx in 0usize..6,
+                    token_idx in 0usize..5,
+                    digit in b'0'..=b'9',
+                ) {
+                    const CLEAN: [&str; 6] = [
+                        "CODEX_HOME",
+                        "HTTP_PROXY",
+                        "SSL_CERT_FILE",
+                        "CURL_CA_BUNDLE",
+                        "NODE_EXTRA_CA_CERTS",
+                        "CUSTOM_DIR_1",
+                    ];
+                    const SECRETS: [&str; 5] = [
+                        "OPENAI_API_KEY",
+                        "AWS_SECRET_ACCESS_KEY",
+                        "GITHUB_TOKEN",
+                        "DB_PASSWORD",
+                        "PROXY_AUTH",
+                    ];
+
+                    let ok = OperationalEnvVarName::try_new(CLEAN[clean_idx]);
+                    prop_assert_eq!(ok.as_ref().map(OperationalEnvVarName::as_str), Ok(CLEAN[clean_idx]));
+                    prop_assert_eq!(
+                        ok.as_ref().map(|v| v.as_env_var_name().as_str()),
+                        Ok(CLEAN[clean_idx])
+                    );
+
+                    prop_assert_eq!(
+                        OperationalEnvVarName::try_new(SECRETS[token_idx]),
+                        Err(OperationalEnvVarNameError::SecretLikeName)
+                    );
+                    let bad = format!("{}X", char::from(digit));
+                    prop_assert_eq!(
+                        OperationalEnvVarName::try_new(bad),
+                        Err(OperationalEnvVarNameError::InvalidName(EnvVarNameError::LeadingDigit))
+                    );
+                }
+            }
+        }
+
+        mod clone {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn clone_equals_original(idx in 0usize..4) {
+                    const CLEAN: [&str; 4] = ["CODEX_HOME", "HTTP_PROXY", "SSL_CERT_FILE", "CUSTOM_DIR"];
+                    if let Ok(op) = OperationalEnvVarName::try_new(CLEAN[idx]) {
+                        let cloned = op.clone();
+                        prop_assert_eq!(cloned.as_str(), op.as_str());
+                        prop_assert_eq!(cloned, op);
+                    }
+                }
+            }
+        }
+
+        mod fmt {
+            use super::*;
+
+            mod display {
+                use super::*;
+
+                mod fmt {
+                    use super::*;
+
+                    proptest! {
+                        #[test]
+                        fn display_matches_as_str(idx in 0usize..4) {
+                            const CLEAN: [&str; 4] = ["CODEX_HOME", "HTTP_PROXY", "SSL_CERT_FILE", "CUSTOM_DIR"];
+                            if let Ok(op) = OperationalEnvVarName::try_new(CLEAN[idx]) {
+                                prop_assert_eq!(op.to_string(), CLEAN[idx]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        mod from_str {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn agrees_with_try_new(idx in 0usize..4) {
+                    const CLEAN: [&str; 4] = ["CODEX_HOME", "HTTP_PROXY", "SSL_CERT_FILE", "CUSTOM_DIR"];
+                    prop_assert_eq!(
+                        OperationalEnvVarName::from_str(CLEAN[idx]),
+                        OperationalEnvVarName::try_new(CLEAN[idx])
+                    );
+                    prop_assert_eq!(
+                        OperationalEnvVarName::from_str("API_KEY"),
+                        Err(OperationalEnvVarNameError::SecretLikeName)
+                    );
+                }
+            }
+        }
+
+        mod try_from {
+            use super::*;
+
+            mod str {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn agrees_with_from_str(idx in 0usize..4) {
+                        const CLEAN: [&str; 4] = ["CODEX_HOME", "HTTP_PROXY", "SSL_CERT_FILE", "CUSTOM_DIR"];
+                        prop_assert_eq!(
+                            OperationalEnvVarName::try_from(CLEAN[idx]),
+                            OperationalEnvVarName::from_str(CLEAN[idx])
+                        );
+                        prop_assert_eq!(
+                            OperationalEnvVarName::try_from("SECRET_VAL"),
+                            Err(OperationalEnvVarNameError::SecretLikeName)
+                        );
+                    }
+                }
+            }
+        }
+
+        mod serde {
+            use super::*;
+
+            mod serialize {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn serializes_to_exact_json_string(idx in 0usize..4) {
+                        const CLEAN: [&str; 4] = ["CODEX_HOME", "HTTP_PROXY", "SSL_CERT_FILE", "CUSTOM_DIR"];
+                        if let Ok(op) = OperationalEnvVarName::try_new(CLEAN[idx]) {
+                            prop_assert_eq!(
+                                serde_json::to_string(&op).ok(),
+                                Some(format!("\"{}\"", CLEAN[idx]))
+                            );
+                        }
+                    }
+                }
+            }
+
+            mod deserialize {
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn round_trips_clean_and_rejects_secret_names(idx in 0usize..4) {
+                        const CLEAN: [&str; 4] = ["CODEX_HOME", "HTTP_PROXY", "SSL_CERT_FILE", "CUSTOM_DIR"];
+                        let json = format!("\"{}\"", CLEAN[idx]);
+                        let decoded = serde_json::from_str::<OperationalEnvVarName>(&json).ok();
+                        prop_assert_eq!(
+                            decoded.as_ref().map(OperationalEnvVarName::as_str),
+                            Some(CLEAN[idx])
+                        );
+                        prop_assert!(
+                            serde_json::from_str::<OperationalEnvVarName>("\"OPENAI_API_KEY\"")
+                                .is_err()
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     mod operational_env_profile {
         use super::*;
