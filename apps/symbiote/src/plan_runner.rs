@@ -4498,28 +4498,29 @@ tasks:
                 )?;
                 let mut opts = base_options(plan_path);
                 opts.execution_mode = ExecutionMode::DryRun;
-                opts.catalog = CatalogMode::Starter;
-                opts.worker_mode = CliExecutionMode::WorkspaceWrite;
-                assert!(matches!(
-                    execute_plan_with_spawner(
+                for (catalog, worker_mode, expect_conflict) in [
+                    (CatalogMode::None, CliExecutionMode::ReadOnly, false),
+                    (CatalogMode::None, CliExecutionMode::WorkspaceWrite, false),
+                    (CatalogMode::Starter, CliExecutionMode::ReadOnly, false),
+                    (CatalogMode::Starter, CliExecutionMode::WorkspaceWrite, true),
+                ] {
+                    opts.catalog = catalog;
+                    opts.worker_mode = worker_mode;
+                    let res = execute_plan_with_spawner(
                         &opts,
                         ThreadedProcessSpawner::new(FakeProcessRunner::new()),
                         |_| {},
                         |_| {},
-                    ),
-                    Err(AppError::InvalidConfig { field: "catalog", .. })
-                ));
-
-                opts.worker_mode = CliExecutionMode::ReadOnly;
-                assert!(matches!(
-                    execute_plan_with_spawner(
-                        &opts,
-                        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
-                        |_| {},
-                        |_| {},
-                    ),
-                    Ok(PlanExecutionOutput::DryRun(_))
-                ));
+                    );
+                    if expect_conflict {
+                        assert!(matches!(
+                            res,
+                            Err(AppError::InvalidConfig { field: "catalog", .. })
+                        ));
+                    } else {
+                        assert!(matches!(res, Ok(PlanExecutionOutput::DryRun(_))));
+                    }
+                }
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -6896,8 +6897,8 @@ tasks:
                     if let (Some(raw), Ok(capacity)) = (file_path.to_str(), Capacity::try_new(cap))
                         && let Ok(plan_path) = PlanPath::try_new(raw.to_owned())
                     {
-                        let opts = RunPlanOptions {
-                            plan_path: plan_path.clone(),
+                        let base_opts = RunPlanOptions {
+                            plan_path,
                             provider: CliProviderChoice::Agy,
                             worker_mode: symbiote_adapter_cli::CliExecutionMode::ReadOnly,
                             model: None,
@@ -6912,36 +6913,55 @@ tasks:
                             max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
                             format: OutputFormat::Json,
                         };
-                        let conflict = RunPlanOptions {
-                            plan_path,
-                            worker_mode: symbiote_adapter_cli::CliExecutionMode::WorkspaceWrite,
-                            catalog: crate::cli::CatalogMode::Starter,
-                            ..opts.clone()
-                        };
-                        let conflict_out = execute_plan_with_spawner(
-                            &conflict,
-                            ThreadedProcessSpawner::new(FakeProcessRunner::new()),
-                            |_| {},
-                            |_| {},
-                        );
-                        let is_catalog_err = matches!(
-                            conflict_out,
-                            Err(crate::AppError::InvalidConfig { field: "catalog", .. })
-                        );
-                        prop_assert!(is_catalog_err);
-                        let out = execute_plan_with_spawner(
-                            &opts,
-                            ThreadedProcessSpawner::new(FakeProcessRunner::new()),
-                            |_| {},
-                            |_| {},
-                        );
-                        prop_assert!(out.is_ok());
-                        if let Ok(PlanExecutionOutput::DryRun(dry)) = out {
-                            prop_assert_eq!(dry.task_count.into_inner(), count);
-                            let expected_synthetic = usize::from(count > 1) * 2;
-                            prop_assert_eq!(dry.transition_count.into_inner(), count + expected_synthetic);
-                            prop_assert_eq!(dry.has_plan_fork.is_present(), count > 1);
-                            prop_assert_eq!(dry.has_plan_join.is_present(), count > 1);
+                        for (catalog, worker_mode, expect_conflict) in [
+                            (
+                                crate::cli::CatalogMode::None,
+                                symbiote_adapter_cli::CliExecutionMode::ReadOnly,
+                                false,
+                            ),
+                            (
+                                crate::cli::CatalogMode::None,
+                                symbiote_adapter_cli::CliExecutionMode::WorkspaceWrite,
+                                false,
+                            ),
+                            (
+                                crate::cli::CatalogMode::Starter,
+                                symbiote_adapter_cli::CliExecutionMode::ReadOnly,
+                                false,
+                            ),
+                            (
+                                crate::cli::CatalogMode::Starter,
+                                symbiote_adapter_cli::CliExecutionMode::WorkspaceWrite,
+                                true,
+                            ),
+                        ] {
+                            let case_opts =
+                                RunPlanOptions { worker_mode, catalog, ..base_opts.clone() };
+                            let out = execute_plan_with_spawner(
+                                &case_opts,
+                                ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                                |_| {},
+                                |_| {},
+                            );
+                            if expect_conflict {
+                                let is_catalog_err = matches!(
+                                    out,
+                                    Err(crate::AppError::InvalidConfig { field: "catalog", .. })
+                                );
+                                prop_assert!(is_catalog_err);
+                            } else {
+                                prop_assert!(out.is_ok());
+                                if let Ok(PlanExecutionOutput::DryRun(dry)) = out {
+                                    prop_assert_eq!(dry.task_count.into_inner(), count);
+                                    let expected_synthetic = usize::from(count > 1) * 2;
+                                    prop_assert_eq!(
+                                        dry.transition_count.into_inner(),
+                                        count + expected_synthetic
+                                    );
+                                    prop_assert_eq!(dry.has_plan_fork.is_present(), count > 1);
+                                    prop_assert_eq!(dry.has_plan_join.is_present(), count > 1);
+                                }
+                            }
                         }
                     }
                 }
