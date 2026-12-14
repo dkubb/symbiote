@@ -158,8 +158,11 @@ impl<W: WorkerPort<String>> WorkerPort<String> for SharedWorker<W> {
         self.0.borrow().job_ownership(job)
     }
 
-    fn next_job_deadline(&self) -> Option<symbiote_kernel::EpochMillis> {
-        self.0.borrow().next_job_deadline()
+    fn next_job_deadline(
+        &self,
+        target: symbiote_runtime::JobDeadlineTarget,
+    ) -> Option<symbiote_kernel::EpochMillis> {
+        self.0.borrow().next_job_deadline(target)
     }
 
     fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
@@ -289,8 +292,11 @@ impl<W: WorkerPort<String>> WorkerPort<String> for DelayedSharedWorker<W> {
         self.inner.job_ownership(job)
     }
 
-    fn next_job_deadline(&self) -> Option<symbiote_kernel::EpochMillis> {
-        self.inner.next_job_deadline()
+    fn next_job_deadline(
+        &self,
+        target: symbiote_runtime::JobDeadlineTarget,
+    ) -> Option<symbiote_kernel::EpochMillis> {
+        self.inner.next_job_deadline(target)
     }
 
     fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
@@ -1677,17 +1683,31 @@ mod tests {
             let shared = super::super::SharedWorker::new(inner);
             let delayed = super::super::DelayedSharedWorker::new(shared.clone(), 42, true);
 
+            let target = symbiote_runtime::JobDeadlineTarget {
+                scope: symbiote_kernel::ROOT_SCOPE_ID,
+                transition: symbiote_petri::TransitionId::const_new::<1>(),
+                capability: symbiote_kernel::CapabilityId::const_new::<1>(),
+            };
             assert_eq!(shared.current_epoch_millis(), Some(origin));
             assert_eq!(delayed.current_epoch_millis(), Some(origin));
-            assert_eq!(shared.next_job_deadline(), Some(origin.saturating_add_millis(7_000)));
-            assert_eq!(delayed.next_job_deadline(), Some(origin.saturating_add_millis(7_000)));
+            assert_eq!(shared.next_job_deadline(target), Some(origin.saturating_add_millis(7_000)));
+            assert_eq!(
+                delayed.next_job_deadline(target),
+                Some(origin.saturating_add_millis(7_000))
+            );
 
             let _ = clock.advance_millis(1_500);
             let advanced = origin.saturating_add_millis(1_500);
             assert_eq!(shared.current_epoch_millis(), Some(advanced));
             assert_eq!(delayed.current_epoch_millis(), Some(advanced));
-            assert_eq!(shared.next_job_deadline(), Some(advanced.saturating_add_millis(7_000)));
-            assert_eq!(delayed.next_job_deadline(), Some(advanced.saturating_add_millis(7_000)));
+            assert_eq!(
+                shared.next_job_deadline(target),
+                Some(advanced.saturating_add_millis(7_000))
+            );
+            assert_eq!(
+                delayed.next_job_deadline(target),
+                Some(advanced.saturating_add_millis(7_000))
+            );
         }
     }
 }

@@ -72,6 +72,17 @@ impl fmt::Display for WorkerError {
 
 impl core::error::Error for WorkerError {}
 
+/// Target routing identity of a `Job` awaiting durable deadline evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct JobDeadlineTarget {
+    /// Owning `ScopeInstanceId`.
+    pub scope: ScopeInstanceId,
+    /// Target atomic `TransitionId`.
+    pub transition: TransitionId,
+    /// Target atomic `CapabilityId`.
+    pub capability: CapabilityId,
+}
+
 /// Submitted atomic `Job` payload delivered from `Coordinator` to [`WorkerPort`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -248,9 +259,11 @@ pub trait WorkerPort<Item> {
     }
 
     /// Return the durable wall-clock deadline that will apply to a newly
-    /// submitted `Job`, or `None` when this worker enforces no bounded deadline.
+    /// submitted `Job` described by `target`, or `None` when this worker
+    /// enforces no bounded deadline for that job (such as a synthetic
+    /// in-process routing step).
     #[must_use]
-    fn next_job_deadline(&self) -> Option<EpochMillis> {
+    fn next_job_deadline(&self, _target: JobDeadlineTarget) -> Option<EpochMillis> {
         None
     }
 

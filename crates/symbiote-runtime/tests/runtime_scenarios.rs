@@ -4203,7 +4203,10 @@ mod durable_persistence_scenarios {
             }
         }
 
-        fn next_job_deadline(&self) -> Option<symbiote_runtime::EpochMillis> {
+        fn next_job_deadline(
+            &self,
+            _target: symbiote_runtime::JobDeadlineTarget,
+        ) -> Option<symbiote_runtime::EpochMillis> {
             use symbiote_runtime::ClockPort;
 
             Some(self.clock.now_epoch_millis().saturating_add_millis(self.timeout_ms))

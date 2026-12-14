@@ -50,7 +50,7 @@ pub use crate::file_store::{
     MAX_JSON_NESTING_DEPTH, SessionPersistence, load_context_store, save_context_store,
 };
 pub use crate::worker::{
-    DispatchedJob, ExpansionProposal, MAX_OUT_OF_ORDER_REPORTS_PER_JOB, OrderedWorkerPort,
-    PerJobReportOrderer, ReportOrderError, SequencedWorkerReport, WorkerError, WorkerPort,
-    WorkerReport,
+    DispatchedJob, ExpansionProposal, JobDeadlineTarget, MAX_OUT_OF_ORDER_REPORTS_PER_JOB,
+    OrderedWorkerPort, PerJobReportOrderer, ReportOrderError, SequencedWorkerReport, WorkerError,
+    WorkerPort, WorkerReport,
 };

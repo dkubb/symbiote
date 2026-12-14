@@ -235,8 +235,11 @@ impl<W: WorkerPort<String>> WorkerPort<String> for SharedPort<W> {
         self.0.borrow().job_ownership(job)
     }
 
-    fn next_job_deadline(&self) -> Option<symbiote_kernel::EpochMillis> {
-        self.0.borrow().next_job_deadline()
+    fn next_job_deadline(
+        &self,
+        target: symbiote_runtime::JobDeadlineTarget,
+    ) -> Option<symbiote_kernel::EpochMillis> {
+        self.0.borrow().next_job_deadline(target)
     }
 
     fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
@@ -1457,12 +1460,17 @@ mod tests {
             );
             let port = super::super::SharedPort::new(inner);
 
+            let target = symbiote_runtime::JobDeadlineTarget {
+                scope: symbiote_kernel::ROOT_SCOPE_ID,
+                transition: symbiote_petri::TransitionId::const_new::<1>(),
+                capability: symbiote_kernel::CapabilityId::const_new::<1>(),
+            };
             assert_eq!(port.current_epoch_millis(), Some(origin));
-            assert_eq!(port.next_job_deadline(), Some(origin.saturating_add_millis(9_000)));
+            assert_eq!(port.next_job_deadline(target), Some(origin.saturating_add_millis(9_000)));
             let _ = clock.advance_millis(2_000);
             let advanced = origin.saturating_add_millis(2_000);
             assert_eq!(port.current_epoch_millis(), Some(advanced));
-            assert_eq!(port.next_job_deadline(), Some(advanced.saturating_add_millis(9_000)));
+            assert_eq!(port.next_job_deadline(target), Some(advanced.saturating_add_millis(9_000)));
         }
     }
 }

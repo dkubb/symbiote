@@ -8,8 +8,8 @@ use symbiote_adapter_cli::{
 use symbiote_atlas::PatternId;
 use symbiote_kernel::{FailureKind, JobId};
 use symbiote_runtime::{
-    ClockPort, DispatchedJob, EpochMillis, MonotonicInstant, SessionBinding, SystemClock,
-    WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport, WorkerRetentionState,
+    ClockPort, DispatchedJob, EpochMillis, JobDeadlineTarget, MonotonicInstant, SessionBinding,
+    SystemClock, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport, WorkerRetentionState,
     WorkerSessionError, WorkerSessionSlot,
 };
 
@@ -277,7 +277,7 @@ impl<T: HttpTransport> WorkerPort<String> for OpenResponsesWorkerPort<T> {
         self.session.bind_or_verify_with_state(binding, retention)
     }
 
-    fn next_job_deadline(&self) -> Option<EpochMillis> {
+    fn next_job_deadline(&self, _target: JobDeadlineTarget) -> Option<EpochMillis> {
         Some(
             SystemClock::new()
                 .now_epoch_millis()
@@ -791,7 +791,7 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
         self.session.bind_or_verify_with_state(binding, retention)
     }
 
-    fn next_job_deadline(&self) -> Option<EpochMillis> {
+    fn next_job_deadline(&self, _target: JobDeadlineTarget) -> Option<EpochMillis> {
         Some(
             self.clock
                 .now_epoch_millis()

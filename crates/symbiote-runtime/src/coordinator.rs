@@ -1480,7 +1480,11 @@ where
         };
         let _ = input.context().check_byte_limit().map_err(RuntimeError::Context)?;
 
-        let deadline_epoch_ms = self.worker.next_job_deadline();
+        let deadline_epoch_ms = self.worker.next_job_deadline(crate::JobDeadlineTarget {
+            scope,
+            transition,
+            capability: *input.capability(),
+        });
         let accepted =
             self.apply_coordinator_command(Command::SubmitJob { job: job_id, deadline_epoch_ms })?;
         match self.worker.dispatch(DispatchedJob { job_id, scope, transition, input }) {

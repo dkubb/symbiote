@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use symbiote_atlas::PatternId;
 use symbiote_kernel::{FailureKind, JobId};
 use symbiote_runtime::{
-    ClockPort, DispatchedJob, EpochMillis, MonotonicInstant, SessionBinding, SystemClock,
-    WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport, WorkerRetentionState,
+    ClockPort, DispatchedJob, EpochMillis, JobDeadlineTarget, MonotonicInstant, SessionBinding,
+    SystemClock, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport, WorkerRetentionState,
     WorkerSessionError, WorkerSessionSlot,
 };
 
@@ -20,7 +20,7 @@ use crate::provider::{
     build_command_spec_with_output_schema, extract_cli_assistant_text,
 };
 use crate::routing::{
-    CapabilityTaskRouter, SyntheticOutcome, TaskRoute, UnroutedJobPolicy,
+    CapabilityTaskRouter, SyntheticOutcome, TaskRoute, TaskRouteKey, UnroutedJobPolicy,
     render_routed_job_prompt_for_profile,
 };
 use crate::runner::{
@@ -1161,7 +1161,17 @@ impl<R: ProcessRunner> WorkerPort<String> for CliWorkerPort<R> {
         self.session.bind_or_verify_with_state(binding, retention)
     }
 
-    fn next_job_deadline(&self) -> Option<EpochMillis> {
+    fn next_job_deadline(&self, target: JobDeadlineTarget) -> Option<EpochMillis> {
+        if matches!(
+            self.task_router.get(TaskRouteKey::new(
+                target.scope,
+                target.transition,
+                target.capability
+            )),
+            Some(TaskRoute::Synthetic(_))
+        ) {
+            return None;
+        }
         Some(
             SystemClock::new()
                 .now_epoch_millis()
@@ -1770,7 +1780,17 @@ impl<S: ProcessSpawner, C: ClockPort> WorkerPort<String> for ConcurrentCliWorker
         self.session.bind_or_verify_with_state(binding, retention)
     }
 
-    fn next_job_deadline(&self) -> Option<EpochMillis> {
+    fn next_job_deadline(&self, target: JobDeadlineTarget) -> Option<EpochMillis> {
+        if matches!(
+            self.task_router.get(TaskRouteKey::new(
+                target.scope,
+                target.transition,
+                target.capability
+            )),
+            Some(TaskRoute::Synthetic(_))
+        ) {
+            return None;
+        }
         Some(
             self.clock
                 .now_epoch_millis()
@@ -4807,6 +4827,66 @@ mod tests {
                 Some(WorkerReport::Failed { job: jb, reason: FailureKind::TimedOut })
             );
             assert_eq!(kills_b.load(std::sync::atomic::Ordering::Acquire), 1);
+        }
+
+        #[test]
+        fn next_job_deadline_returns_none_for_synthetic_routes_and_some_for_cli_routes() {
+            use symbiote_kernel::EpochMillis;
+
+            use crate::runner::CliTimeoutSecs;
+
+            let syn_transition = TransitionId::const_new::<1>();
+            let syn_cap = CapabilityId::const_new::<1>();
+            let cli_transition = TransitionId::const_new::<2>();
+            let cli_cap = CapabilityId::const_new::<2>();
+
+            let mut router = CapabilityTaskRouter::new();
+            assert_eq!(
+                router.insert(
+                    TaskRouteKey::root(syn_transition, syn_cap),
+                    TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>())),
+                ),
+                Ok(None)
+            );
+            assert_eq!(
+                router.insert(
+                    TaskRouteKey::root(cli_transition, cli_cap),
+                    TaskRoute::Cli(CliTaskRoute::new(None, None)),
+                ),
+                Ok(None)
+            );
+
+            let syn_target = symbiote_runtime::JobDeadlineTarget {
+                scope: ROOT_SCOPE_ID,
+                transition: syn_transition,
+                capability: syn_cap,
+            };
+            let cli_target = symbiote_runtime::JobDeadlineTarget {
+                scope: ROOT_SCOPE_ID,
+                transition: cli_transition,
+                capability: cli_cap,
+            };
+
+            let cfg = CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<5>());
+            let sync_port = CliWorkerPort::new(cfg.clone(), FakeProcessRunner::new(), Vec::new())
+                .with_task_router(router.clone());
+            assert_eq!(sync_port.next_job_deadline(syn_target), None);
+            assert!(sync_port.next_job_deadline(cli_target).is_some());
+
+            let origin = EpochMillis::from_millis(1_700_000_000_000);
+            let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
+            let conc_port = ConcurrentCliWorkerPort::with_clock(
+                cfg,
+                crate::runner::ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                clock,
+                Vec::new(),
+            )
+            .with_task_router(router);
+            assert_eq!(conc_port.next_job_deadline(syn_target), None);
+            assert_eq!(
+                conc_port.next_job_deadline(cli_target),
+                Some(origin.saturating_add_millis(5_000))
+            );
         }
 
         #[test]
