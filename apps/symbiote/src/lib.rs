@@ -21,8 +21,8 @@ use std::sync::atomic::AtomicBool;
 
 pub use symbiote_adapter_cli::CliExecutionMode;
 use symbiote_adapter_cli::{
-    CliProviderKind, CliTimeoutSecs, CliWorkerPort, CommandSpec, ProcessError, ProcessOutput,
-    ProcessRunner, ProcessSpawner, SpawnedProcess, StdProcessRunner,
+    CliProviderKind, CliTimeoutSecs, CliWorkerPort, CommandSpec, ProcessError, ProcessFailure,
+    ProcessOutput, ProcessRunner, ProcessSpawner, SpawnedProcess, StdProcessRunner,
 };
 use symbiote_adapter_llm::{CurlHttpTransport, OpenResponsesWorkerPort};
 use symbiote_runtime::{ClockPort, SystemClock};
@@ -31,6 +31,10 @@ use symbiote_sim::{FaultProfile, run_hierarchical_splice_demo, run_seed_sweep};
 struct DynProcessRunner<'a>(&'a mut dyn ProcessRunner);
 
 impl ProcessRunner for DynProcessRunner<'_> {
+    fn max_timeout(&self) -> Option<CliTimeoutSecs> {
+        self.0.max_timeout()
+    }
+
     fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
         self.0.run(spec)
     }
@@ -41,6 +45,15 @@ impl ProcessRunner for DynProcessRunner<'_> {
         timeout: CliTimeoutSecs,
     ) -> Result<ProcessOutput, ProcessError> {
         self.0.run_with_timeout(spec, timeout)
+    }
+
+    fn run_with_budget(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+        budget_ms: u64,
+    ) -> Result<ProcessOutput, ProcessError> {
+        self.0.run_with_budget(spec, timeout, budget_ms)
     }
 
     fn run_cancellable(
@@ -58,6 +71,26 @@ impl ProcessRunner for DynProcessRunner<'_> {
         cancelled: &AtomicBool,
     ) -> Result<Option<ProcessOutput>, ProcessError> {
         self.0.run_cancellable_with_timeout(spec, timeout, cancelled)
+    }
+
+    fn run_cancellable_with_budget(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+        budget_ms: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<ProcessOutput>, ProcessError> {
+        self.0.run_cancellable_with_budget(spec, timeout, budget_ms, cancelled)
+    }
+
+    fn run_with_stop_handle(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+        self.0.run_with_stop_handle(spec, timeout, budget_ms, cancelled)
     }
 }
 
@@ -82,6 +115,10 @@ struct SyncRunnerSpawner<'a>(&'a mut dyn ProcessRunner);
 impl ProcessSpawner for SyncRunnerSpawner<'_> {
     type Handle = ReadyProcessHandle;
 
+    fn max_timeout(&self) -> Option<CliTimeoutSecs> {
+        self.0.max_timeout()
+    }
+
     fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
         self.0.run(spec).map(|output| ReadyProcessHandle(Some(output)))
     }
@@ -92,6 +129,31 @@ impl ProcessSpawner for SyncRunnerSpawner<'_> {
         timeout: CliTimeoutSecs,
     ) -> Result<Self::Handle, ProcessError> {
         self.0.run_with_timeout(spec, timeout).map(|output| ReadyProcessHandle(Some(output)))
+    }
+
+    fn spawn_with_budget(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+        budget_ms: u64,
+    ) -> Result<Self::Handle, ProcessError> {
+        self.0
+            .run_with_budget(spec, timeout, budget_ms)
+            .map(|output| ReadyProcessHandle(Some(output)))
+    }
+
+    fn spawn_with_stop_handle(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+    ) -> Result<Self::Handle, ProcessFailure> {
+        match self.0.run_with_stop_handle(spec, timeout, budget_ms, None)? {
+            Some(output) => Ok(ReadyProcessHandle(Some(output))),
+            None => Err(ProcessFailure::from_error(ProcessError::IoFailed(
+                "process completed without captured output".to_owned(),
+            ))),
+        }
     }
 }
 
@@ -821,6 +883,201 @@ mod tests {
                 assert!(!owned_path.exists());
             }
             assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
+        }
+    }
+
+    mod wrapper_forwarding {
+        use core::str::FromStr;
+        use std::sync::atomic::AtomicBool;
+
+        use symbiote_adapter_cli::{
+            BoxedSpawnedProcess, CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin,
+            ProcessError, ProcessExit, ProcessFailure, ProcessOutput, ProcessRunner,
+            ProcessSpawner, ProcessStopStatus, ProgramName, SpawnedProcess,
+        };
+
+        use super::super::{DynProcessRunner, SyncRunnerSpawner};
+
+        struct StubHandle;
+
+        impl SpawnedProcess for StubHandle {
+            fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                Ok(None)
+            }
+
+            fn kill(&mut self) -> Result<(), ProcessError> {
+                Ok(())
+            }
+
+            fn poll_stop_status(&mut self) -> ProcessStopStatus {
+                ProcessStopStatus::ConfirmedStopped
+            }
+        }
+
+        #[derive(Default)]
+        struct ForwardingSpyRunner {
+            ceiling: Option<CliTimeoutSecs>,
+            last_budget_ms: Option<u64>,
+            last_timeout: Option<CliTimeoutSecs>,
+            next_stop_mode: u8,
+        }
+
+        impl ProcessRunner for ForwardingSpyRunner {
+            fn max_timeout(&self) -> Option<CliTimeoutSecs> {
+                self.ceiling
+            }
+
+            fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                Ok(ProcessOutput {
+                    exit: ProcessExit::SUCCESS,
+                    stdout: "run".to_owned(),
+                    stderr: String::new(),
+                })
+            }
+
+            fn run_with_budget(
+                &mut self,
+                _spec: &CommandSpec,
+                timeout: CliTimeoutSecs,
+                budget_ms: u64,
+            ) -> Result<ProcessOutput, ProcessError> {
+                self.last_timeout = Some(timeout);
+                self.last_budget_ms = Some(budget_ms);
+                Ok(ProcessOutput {
+                    exit: ProcessExit::SUCCESS,
+                    stdout: "budget".to_owned(),
+                    stderr: String::new(),
+                })
+            }
+
+            fn run_cancellable_with_budget(
+                &mut self,
+                spec: &CommandSpec,
+                timeout: CliTimeoutSecs,
+                budget_ms: u64,
+                _cancelled: &AtomicBool,
+            ) -> Result<Option<ProcessOutput>, ProcessError> {
+                self.run_with_budget(spec, timeout, budget_ms).map(Some)
+            }
+
+            fn run_with_stop_handle(
+                &mut self,
+                _spec: &CommandSpec,
+                timeout: Option<CliTimeoutSecs>,
+                budget_ms: Option<u64>,
+                _cancelled: Option<&AtomicBool>,
+            ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+                self.last_timeout = timeout;
+                self.last_budget_ms = budget_ms;
+                match self.next_stop_mode {
+                    0 => Ok(Some(ProcessOutput {
+                        exit: ProcessExit::SUCCESS,
+                        stdout: "stop-ok".to_owned(),
+                        stderr: String::new(),
+                    })),
+                    1 => Ok(None),
+                    _ => Err(ProcessFailure::with_unconfirmed_stop(
+                        ProcessError::UnconfirmedTermination("still alive".to_owned()),
+                        BoxedSpawnedProcess::new(Box::new(StubHandle)),
+                    )),
+                }
+            }
+        }
+
+        #[test]
+        fn dyn_runner_and_sync_spawner_forward_ceiling_budget_and_stop_handle() {
+            let ceiling = CliTimeoutSecs::const_new::<12>();
+            let call_timeout = CliTimeoutSecs::const_new::<7>();
+            let spec = ProgramName::from_str("echo").ok().map(|program| CommandSpec {
+                program,
+                args: CommandArgs::default(),
+                stdin: CommandStdin::default(),
+                working_dir: None,
+            });
+            assert!(spec.is_some());
+            let Some(spec) = spec else {
+                return;
+            };
+
+            let mut spy = ForwardingSpyRunner { ceiling: Some(ceiling), ..Default::default() };
+            let cancel = AtomicBool::new(false);
+            {
+                let mut dyn_runner = DynProcessRunner(&mut spy);
+                assert_eq!(dyn_runner.max_timeout(), Some(ceiling));
+                let out = dyn_runner.run_with_budget(&spec, call_timeout, 432);
+                assert_eq!(out.as_ref().map(|o| o.stdout.as_str()), Ok("budget"));
+                let out_c =
+                    dyn_runner.run_cancellable_with_budget(&spec, call_timeout, 321, &cancel);
+                assert!(out_c.is_ok());
+            }
+            assert_eq!(spy.last_timeout, Some(call_timeout));
+            assert_eq!(spy.last_budget_ms, Some(321));
+
+            spy.next_stop_mode = 2;
+            {
+                let mut dyn_runner = DynProcessRunner(&mut spy);
+                let err = dyn_runner.run_with_stop_handle(
+                    &spec,
+                    Some(call_timeout),
+                    Some(210),
+                    Some(&cancel),
+                );
+                assert!(matches!(
+                    err,
+                    Err(ProcessFailure {
+                        error: ProcessError::UnconfirmedTermination(_),
+                        unconfirmed_stop: Some(_)
+                    })
+                ));
+            }
+            assert_eq!(spy.last_budget_ms, Some(210));
+
+            spy.next_stop_mode = 0;
+            {
+                let mut spawner = SyncRunnerSpawner(&mut spy);
+                assert_eq!(spawner.max_timeout(), Some(ceiling));
+                let budgeted = spawner.spawn_with_budget(&spec, call_timeout, 555);
+                assert!(budgeted.is_ok());
+                if let Ok(mut h) = budgeted {
+                    assert_eq!(
+                        h.try_wait().as_ref().map(|o| o.as_ref().map(|p| p.stdout.as_str())),
+                        Ok(Some("budget"))
+                    );
+                }
+                let ok_stop = spawner.spawn_with_stop_handle(&spec, Some(call_timeout), Some(666));
+                assert!(ok_stop.is_ok());
+                if let Ok(mut h) = ok_stop {
+                    assert_eq!(
+                        h.try_wait().as_ref().map(|o| o.as_ref().map(|p| p.stdout.as_str())),
+                        Ok(Some("stop-ok"))
+                    );
+                }
+            }
+            assert_eq!(spy.last_budget_ms, Some(666));
+
+            spy.next_stop_mode = 1;
+            {
+                let mut spawner = SyncRunnerSpawner(&mut spy);
+                assert!(matches!(
+                    spawner.spawn_with_stop_handle(&spec, Some(call_timeout), Some(777)),
+                    Err(ProcessFailure {
+                        error: ProcessError::IoFailed(_),
+                        unconfirmed_stop: None
+                    })
+                ));
+            }
+
+            spy.next_stop_mode = 2;
+            {
+                let mut spawner = SyncRunnerSpawner(&mut spy);
+                assert!(matches!(
+                    spawner.spawn_with_stop_handle(&spec, Some(call_timeout), Some(888)),
+                    Err(ProcessFailure {
+                        error: ProcessError::UnconfirmedTermination(_),
+                        unconfirmed_stop: Some(_)
+                    })
+                ));
+            }
         }
     }
 }
